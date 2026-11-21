@@ -19,6 +19,7 @@ from agent_py_agent.agent.gateway_parts.io import (
 )
 from agent_py_agent.agent.gateway_parts.owner_retention import (
     _publish_receipt_segment,
+    lookup_sealed_receipt,
     retire_archived_gateway_turn_locks_slice,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -110,16 +111,31 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
     _, identity = _old_birth(True)
     _write_stop_fact(paths, identity=identity)
     paths.root.joinpath("archive").mkdir()
-    requests = ("aged-a", "aged-b", "young-c")
-    with gateway_turn_transition(paths, requests[0]), gateway_turn_transition(paths, requests[2]):
+    requests = ("aged-a", "aged-b", "legacy-c", "young-d")
+    with gateway_turn_transition(paths, requests[0]), gateway_turn_transition(paths, requests[3]):
         pass
-    _publish_receipt_segment(paths, [
-        (request_id, [(f"requests/terminal/{request_id}.json", json.dumps({
+    paths.done.mkdir(parents=True)
+    chunks = {request_id: paths.done / f"{request_id}.chunks.jsonl" for request_id in requests}
+    chunk_bytes = b'{"kind":"progress"}\n'
+    for chunk in chunks.values():
+        chunk.write_bytes(chunk_bytes)
+    refs = paths.root / "input_receipts" / "by_turn" / hashlib.sha256(requests[0].encode()).hexdigest()
+    refs.mkdir(parents=True)
+    ref = refs / "live.json"
+    ref.write_bytes(b"{}")
+    bundles = []
+    for request_id, chunk in chunks.items():
+        row = {
             "id": request_id, "schema_version": "gateway_terminal_request.v1", "status": "done",
             "turn_phase": "closed", "completed_at": 99 if request_id.startswith("young-") else 1,
-        }).encode())])
-        for request_id in requests
-    ])
+        }
+        if not request_id.startswith("legacy-"):
+            row["client_capabilities"] = {"chunk_replay_protocol": "sealed_v1"}
+        bundles.append((request_id, [
+            (f"requests/terminal/{request_id}.json", json.dumps(row).encode()),
+            (chunk.relative_to(paths.root).as_posix(), chunk_bytes),
+        ]))
+    _publish_receipt_segment(paths, bundles)
     cursor = ""
     with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
         assert drained
@@ -130,6 +146,17 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
             assert not report["errors"] and report["scanned_entries"] == 1
             cursor = report["resume_after"]
         assert report["complete"] and not cursor
-        assert not _turn_lock(paths, "aged-a").exists()
+        assert _turn_lock(paths, "aged-a").is_file()
+        assert chunks["aged-a"].is_file()
         assert not _turn_lock(paths, "aged-b").exists()
-        assert _turn_lock(paths, "young-c").is_file()
+        assert not chunks["aged-b"].exists()
+        assert chunks["legacy-c"].is_file()
+        assert _turn_lock(paths, "young-d").is_file() and chunks["young-d"].is_file()
+
+        ref.unlink()
+        report = retire_archived_gateway_turn_locks_slice(paths, before=50, max_entries=1, max_ms=1000)
+        assert report["retired_locks"] == report["retired_chunks"] == 1 and not report["errors"]
+        assert not _turn_lock(paths, "aged-a").exists() and not chunks["aged-a"].exists()
+        for chunk in chunks.values():
+            relative = chunk.relative_to(paths.root).as_posix()
+            assert lookup_sealed_receipt(paths, relative, no_repair=True) == chunk_bytes
