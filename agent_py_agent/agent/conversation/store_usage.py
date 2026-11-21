@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -23,7 +24,11 @@ from ..common.json_io import (
     locked_json_path,
     seal_private_jsonl_tail_unlocked,
 )
-from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+from ..concurrency.daemon_executor import (
+    DeferredCall,
+    DurableDaemonThreadPoolExecutor,
+    SharedDeferredCalls,
+)
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
@@ -123,8 +128,11 @@ def reset_unknown_purpose_key_counts() -> None:
         _UNKNOWN_PURPOSE_KEYS["overflow_count"] = 0
 
 
-# 投影排空的复用守护池：工作由持久凭据兜底，进程退出或调度失败时遗留凭据由原维护修复，不让线程随每次发布生灭。
-_USAGE_SOURCE_DRAINS = DurableDaemonThreadPoolExecutor(thread_name_prefix="usage-source-drain")
+# 一个慢索引不阻塞其他 owner，忙库回退不占用物理工位。所有写后义务仍由持久凭据承担。
+USAGE_SOURCE_DRAIN_WORKERS_COUNT = 2
+USAGE_SOURCE_DRAIN_IDLE_SECONDS = 1.0
+USAGE_SOURCE_PENDING_PER_PATH_COUNT = 32_768
+USAGE_SOURCE_PENDING_PROCESS_COUNT = 65_536
 
 
 class UsageProjectionCombiner:
@@ -136,14 +144,17 @@ class UsageProjectionCombiner:
     # 忙库只重试一秒，随后交回原后台维护。
     _window_seconds = 0.025
     _batch_limit = 256
+    _pending_limit = USAGE_SOURCE_PENDING_PER_PATH_COUNT
     _repair_limit = 16
     _retry_seconds = 1.0
 
     def __init__(self):
+        self._pid = os.getpid()
         self._pending: deque[UsageIntent] = deque()
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         self._active = False
+        self._inflight_count = 0
 
     @classmethod
     def for_path(cls, path: Path) -> UsageProjectionCombiner:
@@ -161,26 +172,43 @@ class UsageProjectionCombiner:
             cls._paths[key] = current
             return current
 
-    def submit(self, intent: UsageIntent) -> None:
+    def submit(self, intent: UsageIntent) -> bool:
         with self._lock:
-            self._pending.append(intent)
+            if len(self._pending) + self._inflight_count >= self._pending_limit or not _USAGE_SOURCE_INTENT_SLOTS.acquire(blocking=False):
+                return False
+            try:
+                self._pending.append(intent)
+            except BaseException:
+                _USAGE_SOURCE_INTENT_SLOTS.release()
+                raise
             if self._active:
-                return
+                return True
             self._active = True
         self._schedule(None, time.monotonic() + self._retry_seconds)
+        return True
 
-    def _schedule(self, repair, retry_until):
-        # 当选排空者只在复用守护池上运行：提交者发布持久凭据后即返回，不在自己的栈上读快照、提交或清理凭据。
+    def _schedule(self, repair, retry_until, *, delay=0.0):
+        # 发布者在持久凭据落盘后即返回。只有真正可执行的片进入物理池，慢库等待由到期线程管理。
         try:
-            _USAGE_SOURCE_DRAINS.submit(Context().run, self._run, repair, retry_until)
+            if delay:
+                Context().run(self._defer, repair, retry_until, delay)
+            else:
+                _USAGE_SOURCE_DRAINS.submit(Context().run, self._run, repair, retry_until)
         except BaseException:
-            # 调度失败只退役当选者；已发布的持久凭据仍是待提交证明，由原维护修复恢复。
             self._retire()
             raise
 
+    def _defer(self, repair, retry_until, delay):
+        _USAGE_SOURCE_RETRIES.start(DeferredCall(lambda: self._schedule(repair, retry_until)), delay)
+
+    def _clear_pending(self):
+        if self._pending:
+            _USAGE_SOURCE_INTENT_SLOTS.release(len(self._pending))
+            self._pending.clear()
+
     def _retire(self):
         with self._lock:
-            self._pending.clear()
+            self._clear_pending()
             self._release()
 
     def _release(self):
@@ -205,17 +233,15 @@ class UsageProjectionCombiner:
                 if progressed:
                     retry_until = time.monotonic() + self._retry_seconds
                 elif time.monotonic() >= retry_until:
-                    self._pending.clear()
+                    self._clear_pending()
                     self._release()
                     return
-            if not progressed:
-                time.sleep(self._window_seconds)
         except BaseException as error:
             self._retire()
             if isinstance(error, Exception):
                 _log_usage_source_error(error)
             raise
-        self._schedule(repair, retry_until)
+        self._schedule(repair, retry_until, delay=0.0 if progressed else self._window_seconds)
 
     def _drain_window(self, repair):
         deadline = time.monotonic() + self._window_seconds
@@ -223,6 +249,7 @@ class UsageProjectionCombiner:
         while time.monotonic() < deadline:
             with self._lock:
                 batch = [self._pending.popleft() for _ in range(min(len(self._pending), self._batch_limit))]
+                self._inflight_count = len(batch)
             if not batch:
                 if repair is not None:
                     index, store, budget = repair
@@ -237,28 +264,55 @@ class UsageProjectionCombiner:
                         repair = (index, store, budget) if report['coverage'] == 'partial' and budget > 0 else None
                         progressed = True
                 break
-            store = batch[-1].store
-            index = store._source_index()
+            requeued = False
             try:
-                applied = index.apply_intents(batch, deadline=deadline)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-                if isinstance(error, BlockingIOError) or (
-                    isinstance(error, sqlite3.Error) and getattr(error, 'sqlite_errorcode', 0) & 255
-                    in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                ):
+                store = batch[-1].store
+                index = store._source_index()
+                try:
+                    applied = index.apply_intents(batch, deadline=deadline)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                    if isinstance(error, BlockingIOError) or (
+                        isinstance(error, sqlite3.Error) and getattr(error, 'sqlite_errorcode', 0) & 255
+                        in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                    ):
+                        with self._lock:
+                            self._pending.extendleft(reversed(batch))
+                            self._inflight_count = 0
+                        requeued = True
+                        break
+                    # 批次可能已提交但清理未完成。原凭据和幂等来源更新负责恢复。
+                    _log_usage_source_error(error)
+                    needs_repair = True
+                else:
+                    needs_repair = index._needs_prepare or len(applied) != len(batch)
+                if needs_repair:
+                    # 合批不减修复量：每条需修复的凭据仍各得一个修复片的核查项（_repair_limit），与逐条提交时相同。
+                    repair = index, store, len(batch) * self._repair_limit + (repair[2] if repair is not None else 0)
+            finally:
+                if not requeued:
                     with self._lock:
-                        self._pending.extendleft(reversed(batch))
-                    break
-                # 批次可能已提交但清理未完成。原凭据和幂等来源更新负责恢复。
-                _log_usage_source_error(error)
-                needs_repair = True
-            else:
-                needs_repair = index._needs_prepare or len(applied) != len(batch)
-            if needs_repair:
-                # 合批不减修复量：每条需修复的凭据仍各得一个修复片的核查项（_repair_limit），与逐条提交时相同。
-                repair = index, store, len(batch) * self._repair_limit + (repair[2] if repair is not None else 0)
+                        self._inflight_count = 0
+                        _USAGE_SOURCE_INTENT_SLOTS.release(len(batch))
             progressed = True
         return progressed, repair
+
+
+def _reset_usage_source_drain_resources():
+    global _USAGE_SOURCE_DRAINS, _USAGE_SOURCE_RETRIES, _USAGE_SOURCE_INTENT_SLOTS
+    # fork 只复制活跃任务和同步对象的内存；父进程写后责任仍在持久凭据上。
+    UsageProjectionCombiner._paths = weakref.WeakValueDictionary()
+    UsageProjectionCombiner._paths_lock = threading.Lock()
+    _USAGE_SOURCE_DRAINS = DurableDaemonThreadPoolExecutor(
+        max_workers=USAGE_SOURCE_DRAIN_WORKERS_COUNT, thread_name_prefix="usage-source-drain",
+        idle_timeout_seconds=USAGE_SOURCE_DRAIN_IDLE_SECONDS,
+    )
+    _USAGE_SOURCE_RETRIES = SharedDeferredCalls("usage-source-retry")
+    _USAGE_SOURCE_INTENT_SLOTS = threading.BoundedSemaphore(USAGE_SOURCE_PENDING_PROCESS_COUNT)
+
+
+_reset_usage_source_drain_resources()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_usage_source_drain_resources)
 
 
 def _log_usage_source_error(error):
@@ -413,10 +467,13 @@ class ModelUsageStore:
     def _refresh_usage_source(self, thread_id, before, token, after=None):
         try:
             combiner = self._usage_combiner
-            if combiner is None:
+            if combiner is None or combiner._pid != os.getpid():
                 combiner = UsageProjectionCombiner.for_path(self._source_index().path)
                 self._usage_combiner = combiner
-            combiner.submit(UsageIntent(token, thread_id, before, self, after_stamp=after))
+            if not combiner.submit(UsageIntent(token, thread_id, before, self, after_stamp=after)):
+                logging.getLogger(__name__).warning(
+                    "USAGE_SOURCE_QUEUE_CAPACITY effect=canonical_preserved next=retry_pending_in_maintenance",
+                )
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             # 原事件已提交；可重建来源投影失败只失去覆盖，不能重复记费或阻断原模型回合。
             _log_usage_source_error(error)

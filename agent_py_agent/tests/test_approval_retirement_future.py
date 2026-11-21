@@ -1,4 +1,4 @@
-"""Count0 可恢复派发必须把原退休错误保留在同一逻辑 Future。"""
+"""退休未结穿过原Count0 executor，必须由原Future接收且不普通终结。"""
 import contextvars
 import hashlib
 import json
@@ -14,7 +14,7 @@ from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_authority
 from agent_py_agent.agent.contracts.tool_approval import build_tool_approval_request
 from agent_py_agent.agent.conversation import agent_tool_approval as approval
-from agent_py_agent.agent.gateway_parts import queue_service, request_execution, request_worker
+from agent_py_agent.agent.gateway_parts import queue_service, request_execution
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
@@ -74,27 +74,24 @@ def test_count0_original_future_keeps_actual_waiter_retirement(tmp_path, monkeyp
 
     def actual_handler(actual_agent, actual_paths, actual_path, worker_id, *, claim):
         assert actual_agent is agent and actual_paths is paths and actual_path == claim.path
-        return (yield from request_execution._handle_gateway_request_steps(
-            actual_agent, actual_path, worker_id=worker_id,
-        ))
+        return request_execution._handle_gateway_request(actual_agent, actual_path, worker_id=worker_id)
 
     def fake_business(context, on_chunk):
         # 原handler/审计/lease/observer/catch真实运行；仅无模型业务体发布原typed审批并取消。
-        yield from ()
         return original_waiter(context['agent'], paths, context['request_path'], claim.lease_owner, claim=claim)
 
-    monkeypatch.setattr(request_execution, '_execute_gateway_request_body_steps', fake_business)
-    monkeypatch.setattr(request_worker, '_process_claimed_gateway_request_path_steps', actual_handler)
+    monkeypatch.setattr(request_execution, '_execute_gateway_request_body', fake_business)
+    monkeypatch.setattr(loops, '_process_claimed_gateway_request_path', actual_handler)
     dispatcher = loops._RequestDispatcher(GatewayRunContext(agent, paths, Path('synthetic.yaml')), paths)
     submitted = []
-    submit = dispatcher._continuations.submit
+    submit = dispatcher._executor.submit
 
     def observe_submit(*args, **kwargs):
         future = submit(*args, **kwargs)
         submitted.append(future)
         return future
 
-    monkeypatch.setattr(dispatcher._continuations, 'submit', observe_submit)
+    monkeypatch.setattr(dispatcher._executor, 'submit', observe_submit)
     try:
         dispatcher._submit(claim, 'synthetic-user-key', 'synthetic-conversation-key')
         assert ready.wait(5)

@@ -1,8 +1,6 @@
 """审批纯退休债务与真实run生命周期分开；真实执行器ask门前计数为零。"""
 import threading
 from dataclasses import replace
-from functools import partial
-from types import GeneratorType
 
 import pytest
 
@@ -65,10 +63,9 @@ def install_original_approval_loop(world, monkeypatch, lock_kind, seen):
     tool.runtime_policy = replace(tool.runtime_policy, approval_policy=ApprovalPolicy('always'), promotes_task=True)
 
     _assert_original_runtime_mixin_origin()
-    original_loop = getattr(runtime_mixin, "_execute_runtime_loop", None)
-    original_steps = runtime_mixin._execute_runtime_loop_steps
+    original_loop = runtime_mixin._execute_runtime_loop
 
-    def fake_loop(agent, loop_params, *, delegate):
+    def fake_loop(agent, loop_params):
         params = agent._current_run_params
         if seen.pop('create_grandchild', False):
             parent = agent.subagents.load(params.run_id)
@@ -83,7 +80,7 @@ def install_original_approval_loop(world, monkeypatch, lock_kind, seen):
             if "followup_started" in seen:
                 seen["followup_started"].set()
                 assert seen["followup_release"].wait(5)
-            return delegate(agent, loop_params)
+            return original_loop(agent, loop_params)
         seen['params'] = params
         seen['thread_id'] = params.task_attributes.get('agent_thread_id') or params.task_attributes['conversation_thread_id']
         attempt = agent.subagents.runtime_db.get_attempt(params.attempt_id)
@@ -162,15 +159,7 @@ def install_original_approval_loop(world, monkeypatch, lock_kind, seen):
         seen['resolver_return'] = result
         return result
 
-    def fake_steps(agent, loop_params, *, park):
-        result = fake_loop(agent, loop_params, delegate=partial(original_steps, park=park))
-        if isinstance(result, GeneratorType):
-            return (yield from result)
-        return result
-
-    if original_loop is not None:
-        monkeypatch.setattr(runtime_mixin, '_execute_runtime_loop', partial(fake_loop, delegate=original_loop))
-    monkeypatch.setattr(runtime_mixin, '_execute_runtime_loop_steps', fake_steps)
+    monkeypatch.setattr(runtime_mixin, '_execute_runtime_loop', fake_loop)
     return tool
 
 
