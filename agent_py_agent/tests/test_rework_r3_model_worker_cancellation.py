@@ -384,6 +384,8 @@ def test_wall_guard_can_park_one_physical_model_call(monkeypatch, ending):
 
 @pytest.mark.parametrize("phase", ["stop", "timeout"])
 def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch, phase):
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
     from agent_py_agent.agent.gateway_parts.request_continuation import (
         GatewayRequestContinuations,
@@ -415,6 +417,8 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
         "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "worker",
     }))
     claim = GatewayClaim(path, "request", "attempt", 7, "worker")
+    with gateway_turn_transition(gateway_paths_from_root(path.parent.parent.parent), claim.request_id):
+        pass
 
     def gateway_steps():
         with register_interruptible("original-request-name"):
@@ -448,3 +452,24 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
             future.result(5)
         assert continuations.drain().result(5) is None
     assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1
+
+
+def test_rejected_gateway_model_executor_leaves_no_active_continuation(tmp_path):
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+    path = tmp_path / "unstarted.json"
+    claim = GatewayClaim(path, "unstarted", "attempt", 1, "worker")
+    executor = ThreadPoolExecutor(max_workers=1)
+    executor.shutdown()
+    controller = GatewayRequestContinuations(executor)
+    states = []
+
+    def steps():
+        states.append("entered")
+        yield None
+
+    with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+        controller.submit(claim, steps)
+    assert controller.drain().result(2) is None
+    assert not states and not path.exists() and controller._observer is None

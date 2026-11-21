@@ -9,7 +9,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 
 from ..backends.errors import ProviderTimeoutError
 from ..concurrency.interrupt import (
@@ -77,9 +77,10 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str) -> s
 
     paths = gateway_paths_from_root(claim.path.parent.parent.parent)
     try:
-        with continuation_interrupt_scope(None), try_gateway_turn_transition(paths, claim.request_id) as acquired:
+        with continuation_interrupt_scope(None), try_gateway_turn_transition(paths, claim.request_id, create=False) as acquired:
             if not acquired:
-                return "retry"
+                source = read_json_snapshot(claim.path, context="gateway.model_wait.closeout_source")
+                return "retry" if source.load_error or _claim_matches(claim, source.payload) else "stale"
             update_json_file_atomic(claim.path, update, require_existing=True, blocking=False)
     except FileNotFoundError:
         return "stale"
@@ -185,12 +186,24 @@ class GatewayRequestContinuations:
             if self._draining:
                 raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
             self._active.add(continuation)
+        dispatch_decided = Event()
+        accepted = False
+
+        def start_if_accepted() -> None:
+            dispatch_decided.wait()
+            if accepted:
+                self._advance(continuation)
+
         try:
-            self._executor.submit(self._advance, continuation)
-        except BaseException:
-            # 交还给原派发者登记 submit 故障，不把出生不明确认成成功。
-            continuation.interrupt.cancel()
+            self._executor.submit(start_if_accepted)
+        except BaseException as error:
+            # 执行器可能已追加队列才报告扩容失败。未收到成功提交回执的执行片不能打开原请求。
+            self._finish(continuation, error=error)
             raise
+        else:
+            accepted = True
+        finally:
+            dispatch_decided.set()
         return continuation.result
 
     def drain(self) -> Future:
