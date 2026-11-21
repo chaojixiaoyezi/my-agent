@@ -1647,7 +1647,7 @@ def test_pre_replacement_state_write_error_recovers_intent_releases_lease_and_ad
 def test_commit_state_merge_read_error_recovers_intent_releases_lease_and_advances(harvest_case, monkeypatch):
     monkeypatch.setattr(source_worker, "wake_audit_source_worker", lambda *_args: True)
     target = ws.state_dir(harvest_case.state.owner_home) / f"{harvest_case.state.watch_id}.json"
-    original_read_text = Path.read_text
+    original_read_bytes = Path.read_bytes
     faults = 0
 
     def fail_once(self, *args, **kwargs):
@@ -1655,9 +1655,9 @@ def test_commit_state_merge_read_error_recovers_intent_releases_lease_and_advanc
         if self == target and faults == 0 and hv._harvest_transaction_path(harvest_case.state).exists():
             faults += 1
             raise OSError(errno.EIO, "simulated I/O error")
-        return original_read_text(self, *args, **kwargs)
+        return original_read_bytes(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_once)
+    monkeypatch.setattr(Path, "read_bytes", fail_once)
     fd_before = _harvester_open_fd_count()
     with pytest.raises(OSError) as exc_info:
         _run(harvest_case)

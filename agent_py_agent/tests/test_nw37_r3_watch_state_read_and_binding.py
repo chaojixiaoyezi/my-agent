@@ -50,8 +50,8 @@ class _SnapshotAdapter:
     path: Path
     raw: bytes
 
-    def read_text(self, encoding: str = "utf-8") -> str:
-        return self.raw.decode(encoding)
+    def read_bytes(self) -> bytes:
+        return self.raw
 
     def __str__(self) -> str:
         return str(self.path)
@@ -150,20 +150,20 @@ def test_read_json_object_report_status_eio_and_controls(
     assert counts["status_errors"] == 1
 
     # Direct byte-read EIO and EACCES remain reported with context, path, and fd_delta == 0.
-    original_read_text = Path.read_text
+    original_read_bytes = Path.read_bytes
     for err_no in (errno.EIO, errno.EACCES):
         read_errors = 0
 
-        def _read_fail(path: Path, *args, **kwargs) -> str:
+        def _read_fail(path: Path, *args, **kwargs) -> bytes:
             nonlocal read_errors
             if path == target:
                 read_errors += 1
                 raise OSError(err_no, "simulated I/O error")
-            return original_read_text(path, *args, **kwargs)
+            return original_read_bytes(path, *args, **kwargs)
 
         fd_before = _open_fd_count()
         with monkeypatch.context() as patcher:
-            patcher.setattr(Path, "read_text", _read_fail)
+            patcher.setattr(Path, "read_bytes", _read_fail)
             err_report = json_io.read_json_object_report(target, context="watch_state.merge")
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
@@ -248,7 +248,7 @@ def test_persist_state_preserves_durable_facts_under_status_eio_and_rejects_read
         canonical = ws.state_dir(owner_home) / f"{state.watch_id}.json"
         original_stat = Path.stat
         original_exists = Path.exists
-        original_read_text = Path.read_text
+        original_read_bytes = Path.read_bytes
         counts = {"exists_calls": 0, "status_errors": 0, "read_errors": 0}
 
         def _exists_py314(path: Path, *, follow_symlinks: bool = True) -> bool:
@@ -307,15 +307,15 @@ def test_persist_state_preserves_durable_facts_under_status_eio_and_rejects_read
         )
         before_bytes = canonical.read_bytes()
 
-        def _read_eio_once(path: Path, *args, **kwargs) -> str:
+        def _read_eio_once(path: Path, *args, **kwargs) -> bytes:
             if path == canonical and counts["read_errors"] == 0:
                 counts["read_errors"] += 1
                 raise OSError(errno.EIO, "simulated I/O error")
-            return original_read_text(path, *args, **kwargs)
+            return original_read_bytes(path, *args, **kwargs)
 
         with monkeypatch.context() as patcher:
             patcher.setattr(Path, "exists", _exists_py314)
-            patcher.setattr(Path, "read_text", _read_eio_once)
+            patcher.setattr(Path, "read_bytes", _read_eio_once)
             with pytest.raises(OSError) as exc_info:
                 ws.persist_state(stale_again)
 
@@ -363,19 +363,19 @@ def test_harvester_commit_read_eio_retains_transaction_intent_and_conflict_stays
         marker = harvester_module._harvest_transaction_path(state)
         assert marker.exists()
 
-        original_read_text = Path.read_text
+        original_read_bytes = Path.read_bytes
         reads_failed = 0
 
-        def _read_eio_once(path: Path, *args, **kwargs) -> str:
+        def _read_eio_once(path: Path, *args, **kwargs) -> bytes:
             nonlocal reads_failed
             if path == canonical and reads_failed == 0:
                 reads_failed += 1
                 raise OSError(errno.EIO, "simulated I/O error")
-            return original_read_text(path, *args, **kwargs)
+            return original_read_bytes(path, *args, **kwargs)
 
         fd_before = _open_fd_count()
         with monkeypatch.context() as patcher:
-            patcher.setattr(Path, "read_text", _read_eio_once)
+            patcher.setattr(Path, "read_bytes", _read_eio_once)
             with pytest.raises(OSError) as exc_info:
                 harvester_module._commit_harvest_transaction(state, tx)
         fd_after = _open_fd_count()

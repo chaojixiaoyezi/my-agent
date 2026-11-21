@@ -13,11 +13,12 @@ import threading
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from . import cache_freshness, text_file_window
 from .cache_freshness import cache_stat_signature
@@ -70,12 +71,28 @@ class _PathLock:
         return self.lock.locked()
 
 
-# 弱值字典:某路径的锁无任何线程持有/等待时被 GC 自动摘除 → 长跑进程锁表只随"活跃文件数"而非
-# "历史见过的文件数"增长,根治无界泄漏(审计 #16,对照 _TEXT_LINES_CACHE 的 FIFO 上限同理)。
-_JSON_FILE_LOCKS: weakref.WeakValueDictionary[str, _PathLock] = weakref.WeakValueDictionary()
-# 同一弱表的诊断名称，不另建锁表；保留旧内部名称以兼容已有调用。
-_PATH_LOCKS = _JSON_FILE_LOCKS
-_JSON_FILE_LOCKS_GUARD = threading.Lock()
+# 分片只按规范路径；每片弱引用只保留仍被等待者或持有者引用的锁。
+_PATH_LOCK_SHARD_COUNT = 16
+_PATH_LOCK_ROOTS_PER_SHARD = 32
+_PATH_LOCK_SHARDS = tuple(
+    (threading.Lock(), weakref.WeakValueDictionary(), OrderedDict())
+    for _ in range(_PATH_LOCK_SHARD_COUNT)
+)
+
+
+def _path_lock_snapshot() -> dict[str, _PathLock]:
+    """在诊断中读取活跃锁的短暂投影。"""
+    active = {}
+    for guard, locks, _roots in _PATH_LOCK_SHARDS:
+        with guard:
+            active.update(locks.items())
+    return active
+
+
+class _JsonByteSource(Protocol):
+    def read_bytes(self) -> bytes: ...
+
+    def __str__(self) -> str: ...
 
 
 # LLM: deadline仅是原调用方传入的单调时钟资源上界，不授予路径/owner/执行权；过期不启动下一IO，原source在门外处理未结。
@@ -125,7 +142,7 @@ def read_json_object(path: Path, *, parse_nested_string: bool = False) -> dict[s
 
 
 def read_json_object_report(
-    path: Path,
+    path: _JsonByteSource,
     *,
     parse_nested_string: bool = False,
     context: str = "json_io.read_json_object",
@@ -134,7 +151,11 @@ def read_json_object_report(
 
     try:
         # 3.14t：二进制一次读完再解析，不为每次读取新建 TextIOWrapper（_PyCodec_Lookup 驻留互斥锁热点）。
-        payload = json.loads(path.read_bytes())
+        text = path.read_bytes().decode()
+        # 与原 UTF-8 文本读统一换行，保留坏 JSON 的行列位置和 BOM 拒绝行为。
+        if "\r" in text:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        payload = json.loads(text)
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:
@@ -149,7 +170,7 @@ def read_json_object_report(
     )
 
 
-def _json_object_load_error(path: Path, exc: BaseException, context: str) -> dict[str, object]:
+def _json_object_load_error(path: _JsonByteSource, exc: BaseException, context: str) -> dict[str, object]:
     report = runtime_error_report(exc, context=context)
     report["path"] = str(path)
     return report
@@ -370,9 +391,9 @@ def write_private_text_file_atomic_unlocked(
         ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes
                 else _encode_text(content))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
             os.chmod(tmp, 0o600)
             handle.write(data)
@@ -704,13 +725,61 @@ def _tighten_private_file(path: Path) -> None:
 # LLM: common与Gateway共用此唯一工厂；返回包装的强引用必须保留至等待和临界区全部结束。
 # 函数用途: 取得同一规范路径可弱缓存的线程锁句柄。
 def path_thread_lock(path: Path) -> _PathLock:
-    key = str(path.resolve())
-    with _JSON_FILE_LOCKS_GUARD:
-        handle = _JSON_FILE_LOCKS.get(key)
+    key = _path_lock_key(path)
+    guard, locks, _roots = _PATH_LOCK_SHARDS[hash(key) % _PATH_LOCK_SHARD_COUNT]
+    with guard:
+        handle = locks.get(key)
         if handle is None:
             handle = _PathLock()
-            _JSON_FILE_LOCKS[key] = handle
+            locks[key] = handle
         return handle
+
+
+def _path_lock_key(path: Path) -> str:
+    # 保留 Windows 实际大小写/挂载点及非常规路径的原解析。
+    if os.name == "nt" or path.name in ("", ".."):
+        return str(path.resolve())
+    absolute = path.absolute()
+    parent = str(absolute.parent)
+    try:
+        root_info = os.stat(parent)
+        try:
+            entry = os.lstat(absolute)
+        except FileNotFoundError:
+            entry = None
+        if not stat.S_ISDIR(root_info.st_mode) or (entry is not None and stat.S_ISLNK(entry.st_mode)):
+            return str(path.resolve())
+    except OSError:
+        return str(path.resolve())
+
+    identity = (root_info.st_dev, root_info.st_ino)
+    guard, _locks, roots = _PATH_LOCK_SHARDS[hash(parent) % _PATH_LOCK_SHARD_COUNT]
+    with guard:
+        cached = roots.get(parent)
+        if cached is not None:
+            roots.move_to_end(parent)
+    if cached is not None and cached[0] == identity and _root_matches(cached[1], identity, parent):
+        return os.path.join(cached[1], absolute.name)
+
+    canonical = str(absolute.parent.resolve())
+    if not _root_matches(canonical, identity):
+        return str(path.resolve())
+    with guard:
+        roots[parent] = (identity, canonical)
+        roots.move_to_end(parent)
+        if len(roots) > _PATH_LOCK_ROOTS_PER_SHARD:
+            roots.popitem(last=False)
+    return os.path.join(canonical, absolute.name)
+
+
+def _root_matches(canonical: str, identity: tuple[int, int], observed: str | None = None) -> bool:
+    if canonical == observed:
+        return True  # 已按同一路径取得目录身份。
+    try:
+        current = os.lstat(canonical)
+    except OSError:
+        return False
+    return stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino) == identity
 
 
 _path_lock = path_thread_lock
@@ -745,18 +814,38 @@ def locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callabl
 # LLM: 持有 _PathLock 强引用到释放，非阻塞失败不能释放别人的锁；文件锁失败也必须释放已取得的线程锁。
 # LLM: 可选birth_commit沿原链透传，不缓存callback，也不把线程锁/flock等待搬进Root。
 # 函数用途: 按原顺序取线程/OS锁，全部退出归还，FD出生可固定委托。
+_LOCK_ORDER_ENTRY_POINTS: tuple = ()
+
+
+def _lock_order_entry_points():
+    # concurrency 的公开入口也链接回本模块。首次取锁时再绑定，之后避免热路径导入。
+    global _LOCK_ORDER_ENTRY_POINTS
+    if not _LOCK_ORDER_ENTRY_POINTS:
+        from ..concurrency.lock_order import (
+            category_for_path,
+            lock_wait_start,
+            ordered_lock,
+            record_lock_timing,
+        )
+
+        _LOCK_ORDER_ENTRY_POINTS = (category_for_path, ordered_lock, lock_wait_start, record_lock_timing)
+    return _LOCK_ORDER_ENTRY_POINTS
+
+
 @contextmanager
 def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None, category=None,
                       deadline_s: float | None = None, on_file_busy: Callable | None = None):
-    category_for_path, ordered_lock = _lock_order_entry_points()
+    category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
     handle = path_thread_lock(path)  # 保持包装强引用直到临界区结束。
     level = category_for_path(path, category)
-    thread_lock = (ordered_lock(level, handle.lock, blocking=blocking) if deadline_s is None
-                   else _deadline_thread_lock(level, handle.lock, deadline_s))
-    with thread_lock as acquired:
+    lock_options = {} if deadline_s is None else {"deadline_s": deadline_s}
+    with ordered_lock(level, handle.lock, blocking=blocking, **lock_options) as acquired:
         if not acquired:
-            raise BlockingIOError("共享文件线程锁繁忙")
+            reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
+            raise BlockingIOError(reason)
         options = {} if birth_commit is None else {"birth_commit": birth_commit}
+        if level is not None:
+            options["category"] = level
         if on_file_busy is not None:
             with _file_lock_after_busy_hook(path, blocking, options, deadline_s, on_file_busy):
                 yield
@@ -765,40 +854,6 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
             options["deadline_s"] = deadline_s
         with _locked_file_path(path, blocking=blocking, **options):
             yield
-
-
-_LOCK_ORDER_ENTRY_POINTS: tuple = ()
-
-
-# LLM: lock_order 与本模块互不导入；首次调用后缓存函数对象，热路径不再每次执行函数级 import（3.14t 导入锁争用点）。
-# 函数用途: 取 lock_order 的 category_for_path 与 ordered_lock。
-def _lock_order_entry_points():
-    global _LOCK_ORDER_ENTRY_POINTS
-    if not _LOCK_ORDER_ENTRY_POINTS:
-        from ..concurrency.lock_order import category_for_path, ordered_lock
-
-        _LOCK_ORDER_ENTRY_POINTS = (category_for_path, ordered_lock)
-    return _LOCK_ORDER_ENTRY_POINTS
-
-
-@contextmanager
-def _deadline_thread_lock(level, lock, deadline_s):
-    from ..concurrency.lock_order import check_order, is_strict, note_acquired, note_released
-
-    lock_id = id(lock)
-    if is_strict():
-        check_order(level, lock_id, try_acquire=False)
-    remaining = deadline_s - time.monotonic()
-    if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
-        raise BlockingIOError("共享文件线程锁取锁超时")
-    try:
-        note_acquired(level, lock_id, try_acquire=False)
-        try:
-            yield True
-        finally:
-            note_released(lock_id)
-    finally:
-        lock.release()
 
 
 # LLM: 锁文件必须与数据文件同口径私有：文件 0600、不跟随符号链接，缺失目录按 0700 新建、已存在的目录
@@ -833,32 +888,38 @@ def _file_lock_after_busy_hook(path: Path, blocking: bool, options: dict, deadli
 
 @contextmanager
 def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
-                      deadline_s: float | None = None):
+                      deadline_s: float | None = None, category=None):
     options = {} if birth_commit is None else {"birth_commit": birth_commit}
     if deadline_s is not None:
         options["deadline_s"] = deadline_s
-    descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
+    _, _, lock_wait_start, record_lock_timing = _lock_order_entry_points()
+    started_at = lock_wait_start("file")
+    acquired_at = None
     try:
-        yield
-    finally:
+        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
+        acquired_at = time.monotonic_ns() if started_at is not None else None
         try:
-            _funlock_descriptor(descriptor)
+            yield descriptor
         finally:
-            os.close(descriptor)
+            try:
+                _funlock_descriptor(descriptor)
+            finally:
+                os.close(descriptor)
+    finally:
+        record_lock_timing(category, "file", started_at, acquired_at)
 
 
 @contextmanager
 def terminal_json_path(path: Path, *, blocking: bool = True):
     """终态提交后显式申请清除 sidecar；实际脱链是退出前最后一个受保护动作。"""
-    from ..concurrency.lock_order import category_for_path, ordered_lock
-
+    category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
     handle = path_thread_lock(path)
     requested = []
-    with ordered_lock(category_for_path(path, None), handle.lock, blocking=blocking) as acquired:
+    level = category_for_path(path, None)
+    with ordered_lock(level, handle.lock, blocking=blocking) as acquired:
         if not acquired:
             raise BlockingIOError("共享文件线程锁繁忙")
-        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking)
-        try:
+        with _locked_file_path(path, blocking=blocking, category=level) as descriptor:
             yield lambda: requested.append(True)
             if requested:
                 lock_path = path.with_name(path.name + ".lock")
@@ -866,13 +927,7 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
                     path.lstat()
                 except FileNotFoundError:
                     if _descriptor_matches_lock_path(descriptor, lock_path):
-                        observed = lock_path.lstat()
-                        current = os.fstat(descriptor)
-                        if stat.S_ISREG(observed.st_mode) and (observed.st_dev, observed.st_ino) == (current.st_dev, current.st_ino):
-                            lock_path.unlink()
-        finally:
-            _funlock_descriptor(descriptor)
-            os.close(descriptor)
+                        lock_path.unlink()
 
 
 # LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
@@ -923,13 +978,16 @@ def _flock_until(descriptor: int, deadline_s: float) -> None:
 # LLM: 加锁方身份核对（json_io 侧）：比较描述符与锁路径的 (st_dev, st_ino)，只看 inode 身份，
 #   不看 mtime/权限；路径缺失或不可 stat 一律视为不匹配（fail-closed），由调用方重开重试。
 # 函数用途: 核对锁描述符与锁路径当前指向同一个 inode。
-def _descriptor_matches_lock_path(descriptor: int, lock_path: Path) -> bool:
+def _descriptor_matches_lock_path(descriptor: int, lock_path: Path, *, directory_fd: int | None = None) -> bool:
     try:
         fd_stat = os.fstat(descriptor)
-        path_stat = os.stat(lock_path)
+        path_stat = (os.lstat(lock_path) if directory_fd is None
+                     else os.stat(lock_path.name, dir_fd=directory_fd, follow_symlinks=False))
     except OSError:
         return False
-    return (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
+    return (stat.S_ISREG(fd_stat.st_mode) and stat.S_ISREG(path_stat.st_mode)
+            and fd_stat.st_nlink == path_stat.st_nlink == 1
+            and (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino))
 
 
 # LLM: 调用方给的是完整锁路径；这里把绝对路径拆成“已存在的最近祖先 + 其余缺失段”（与其余锁/目录调用点共用

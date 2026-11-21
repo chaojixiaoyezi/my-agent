@@ -68,16 +68,14 @@ def test_gateway_transition_64_threads_have_no_lost_updates(tmp_path):
 def test_2000_path_locks_are_collected_after_release(tmp_path):
     factory = getattr(json_io, "path_thread_lock", None)
     assert callable(factory), "缺少公共路径锁工厂"
-    cache = getattr(json_io, "_PATH_LOCKS", None)
-    assert isinstance(cache, weakref.WeakValueDictionary)
     handles = [factory(tmp_path / f"file-{index}.json") for index in range(2000)]
     keys = {str((tmp_path / f"file-{index}.json").resolve()) for index in range(2000)}
     refs = [weakref.ref(handle) for handle in handles]
-    assert keys.issubset(cache)
+    assert keys.issubset(json_io._path_lock_snapshot())
     handles.clear()
     gc.collect()
     assert all(ref() is None for ref in refs)
-    assert keys.isdisjoint(cache)
+    assert keys.isdisjoint(json_io._path_lock_snapshot())
 
 
 # LLM: 两个模块必须共用线程锁，即使OS锁层被测试替身移除也不能互相闯入。

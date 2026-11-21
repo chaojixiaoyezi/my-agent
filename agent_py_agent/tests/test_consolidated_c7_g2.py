@@ -2205,16 +2205,16 @@ def test_cursor_read_error_does_not_reclaim_from_start(owner_home, monkeypatch):
     hv.submit_verdicts(state, consumer="judge-a", verdicts=[_verdict(ack_id) for ack_id in ids[:2]])
     sidecar = hv._read_sidecar_path(state)
     before = sidecar.read_bytes()
-    original = Path.read_text
+    original = Path.read_bytes
     calls = {"failed": 0}
 
-    def flaky_read_text(self, *args, **kwargs):
+    def flaky_read_bytes(self, *args, **kwargs):
         if self == sidecar and not calls["failed"]:
             calls["failed"] += 1
             raise OSError(errno.EIO, "simulated I/O error")
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
     failed, backlog = hv.read_spool_records(state, max_candidates=4, consumer="judge-a")
 
     assert calls["failed"] == 1 and failed == []

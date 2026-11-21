@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import traceback
 import weakref
+from bisect import bisect_left
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -34,6 +36,79 @@ _THREAD_COUNTER_NAMES = ("acquisitions", "tries", "uncategorised")
 _THREAD_COUNTERS: list = []
 _LAST: dict = {}
 _PATH_CATEGORY: ContextVar[tuple | None] = ContextVar("lockdep_path_category", default=None)
+
+
+_TIMING_SAMPLE_STRIDE = 16
+_TIMING_UPPER_NS = (10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000,
+                    50_000_000, 100_000_000, 500_000_000, 1_000_000_000, 5_000_000_000)
+_TIMING_SHARDS = tuple((threading.Lock(), {}) for _ in range(8))
+_TIMING_LEVELS = frozenset(LockLevel)
+
+
+def lock_wait_start(kind: str = "thread") -> int | None:
+    """按线程固定频率抽样，只在样本命中时读取单调时钟。"""
+    if kind == "file":
+        index = getattr(_LOCAL, "file_sample_index", 0)
+        _LOCAL.file_sample_index = (index + 1) % _TIMING_SAMPLE_STRIDE
+    else:
+        index = getattr(_LOCAL, "thread_sample_index", 0)
+        _LOCAL.thread_sample_index = (index + 1) % _TIMING_SAMPLE_STRIDE
+    return time.monotonic_ns() if index == 0 else None
+
+
+@dataclass
+class _TimingDistribution:
+    counts: list[int] = field(default_factory=lambda: [0] * (len(_TIMING_UPPER_NS) + 1))
+    total_ns: int = 0
+    maximum_ns: int = 0
+
+    def observe(self, duration_ns: int) -> None:
+        self.counts[bisect_left(_TIMING_UPPER_NS, duration_ns)] += 1
+        self.total_ns += duration_ns
+        self.maximum_ns = max(self.maximum_ns, duration_ns)
+
+    def merge(self, other: _TimingDistribution) -> None:
+        self.counts = [left + right for left, right in zip(self.counts, other.counts, strict=True)]
+        self.total_ns += other.total_ns
+        self.maximum_ns = max(self.maximum_ns, other.maximum_ns)
+
+    def report(self) -> dict:
+        return {"samples": sum(self.counts), "counts": self.counts,
+                "total_ns": self.total_ns, "max_ns": self.maximum_ns}
+
+
+def record_lock_timing(level, kind: str, started_at: int | None, acquired_at: int | None) -> None:
+    """记录固定锁层的采样，未取到的闸单列，诊断不参与授权。"""
+    if started_at is None or kind not in ("thread", "file"):
+        return
+    ended_at = time.monotonic_ns()
+    key = (LockLevel(level).name if level in _TIMING_LEVELS else "UNCATEGORISED", kind)
+    guard, rows = _TIMING_SHARDS[threading.get_native_id() % len(_TIMING_SHARDS)]
+    with guard:
+        distributions = rows.get(key)
+        if distributions is None:
+            distributions = rows[key] = (_TimingDistribution(), _TimingDistribution(), _TimingDistribution())
+        wait, hold, failed_wait = distributions
+        if acquired_at is None:
+            failed_wait.observe(max(0, ended_at - started_at))
+        else:
+            wait.observe(max(0, acquired_at - started_at))
+            hold.observe(max(0, ended_at - acquired_at))
+
+
+def _lock_timing_snapshot() -> dict:
+    merged = {}
+    for guard, rows in _TIMING_SHARDS:
+        with guard:
+            for key, distributions in rows.items():
+                if key not in merged:
+                    merged[key] = (_TimingDistribution(), _TimingDistribution(), _TimingDistribution())
+                for target, source in zip(merged[key], distributions, strict=True):
+                    target.merge(source)
+    return {"sample_stride": _TIMING_SAMPLE_STRIDE, "bucket_upper_ns": _TIMING_UPPER_NS,
+            "rows": [{"level": level, "kind": kind, "wait": wait.report(), "hold": hold.report(),
+                      "failed_wait": failed_wait.report()}
+                     for (level, kind), (wait, hold, failed_wait) in sorted(merged.items())]}
 
 
 @contextmanager
@@ -83,6 +158,10 @@ def reset_for_tests() -> None:
     global _LAST
     configure(strict=False)
     _LOCAL.held = []
+    _LOCAL.file_sample_index = _LOCAL.thread_sample_index = 0
+    for guard, rows in _TIMING_SHARDS:
+        with guard:
+            rows.clear()
     with _STATS_LOCK:
         for name in _COUNTS:
             _COUNTS[name] = 0
@@ -191,25 +270,37 @@ def lockdep_snapshot() -> dict:
         for _ref, counters in _THREAD_COUNTERS:
             for name, value in zip(_THREAD_COUNTER_NAMES, counters, strict=True):
                 totals[name] += value
-        return {**totals, "last_violations": dict(_LAST)}
+        violations = dict(_LAST)
+    return {**totals, "last_violations": violations, "timing": _lock_timing_snapshot()}
 
 
 @contextmanager
-def ordered_lock(level, lock_obj, *, blocking=True):
+def ordered_lock(level, lock_obj, *, blocking=True, deadline_s=None):
     # 严格模式先检查再等待，避免测试先真的死锁；生产只对成功获取计数。
+    try_acquire = not blocking and deadline_s is None
     if _STRICT:
-        check_order(level, id(lock_obj), try_acquire=not blocking)
-    acquired = lock_obj.acquire(blocking=blocking)
-    tracked = False
+        check_order(level, id(lock_obj), try_acquire=try_acquire)
+    started_at = lock_wait_start()
+    acquired_at = None
+    acquired = tracked = False
     try:
+        if deadline_s is None:
+            acquired = lock_obj.acquire(blocking=blocking)
+        else:
+            remaining = deadline_s - time.monotonic()
+            acquired = remaining > 0 and lock_obj.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
         if acquired:
-            note_acquired(level, id(lock_obj), try_acquire=not blocking)
+            acquired_at = time.monotonic_ns() if started_at is not None else None
+            note_acquired(level, id(lock_obj), try_acquire=try_acquire)
             tracked = True
         yield acquired
     finally:
-        if acquired:
-            try:
-                if tracked:
-                    note_released(id(lock_obj))
-            finally:
-                lock_obj.release()
+        try:
+            if acquired:
+                try:
+                    if tracked:
+                        note_released(id(lock_obj))
+                finally:
+                    lock_obj.release()
+        finally:
+            record_lock_timing(level, "thread", started_at, acquired_at)
