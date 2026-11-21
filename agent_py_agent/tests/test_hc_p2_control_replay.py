@@ -70,6 +70,8 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert new["details"]["thread_id"] != thread, new
         next_turn = client.ask(owner, _FREE, timeout=18)
         assert client.wait_result(owner, next_turn)["ok"]
+        next_record = json.loads((client.paths.terminal / f"{next_turn}.json").read_bytes())
+        assert next_record["conversation_claim"]["thread_id"] == new["details"]["thread_id"]
         assert not client.processing(turn) and not client.processing(replay_id)
         ledger = client.paths.root / "input_receipts" / f"{replay_id}.json"
         _until(lambda: ledger.exists() and json.loads(ledger.read_bytes())["state"] == "consumed",

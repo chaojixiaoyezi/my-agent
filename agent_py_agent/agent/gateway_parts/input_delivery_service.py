@@ -868,7 +868,10 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
             binding = gateway_input_guidance_binding(receipt, store)
             consumed = binding is not None and binding[0].status == "consumed"
     except Exception as exc:
-        if is_replay and isinstance(exc, (BlockingIOError, sqlite3.OperationalError)):
+        if is_replay and (isinstance(exc, BlockingIOError) or (
+            isinstance(exc, sqlite3.OperationalError)
+            and getattr(exc, "sqlite_errorcode", 0) & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+        )):
             return receipt.state
         _raise_input_transport_uncertain(exc)
         _write_terminal_unknown(paths, receipt, exc)
