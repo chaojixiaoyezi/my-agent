@@ -47,6 +47,9 @@ from .control_service import (
 from .event_points import command_completed
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 from .io import (
+    GatewayHTTPEffectReference,
+    GatewayLockDeadlineExpired,
+    bind_gateway_http_effect_reference,
     gateway_turn_transition,
     read_json_file_report,
     try_gateway_turn_transition,
@@ -54,6 +57,7 @@ from .io import (
     write_json_file_atomic,
 )
 from .paths import GatewayPaths
+from .queue_service import QueuedStopCleanupPending
 
 _CONTROL_OPERATION_SCHEMA = "gateway_control_operation.v2"
 _CONTROL_INPUT_DIGEST_LEGACY_VERSION = 1
@@ -679,6 +683,7 @@ def execute_gateway_control_operation(
                              if raw_command_text != command_text else "")
     digest_text = _secret_bound_digest_text(command_text, secret_command_sha256)
     operation_id, input_digest = gateway_control_operation_identity(scope, digest_text)
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference("control", operation_id))
     operation_input = _ControlOperationInput(command_text, input_digest, secret_command_sha256)
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if acquired:
@@ -794,16 +799,17 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
         else:
             from .model_profile_service import execute_model_text_control
             result = execute_model_text_control(None, command, effect_scope, metadata_source=model_transaction)
+    except GatewayLockDeadlineExpired:
+        # 已提交 executing；原 status 对账将它结为 unknown，无需再次执行命令。
+        raise
     except Exception as exc:  # noqa: BLE001 - any partial command effect must remain unknown.
         if model_transaction is not None:
             from .model_metadata_transaction import raise_model_transport_error
             raise_model_transport_error(exc)
-        uncertain = replace(
-            executing,
-            state="terminal_unknown",
-            error=runtime_error_report(exc, context="gateway.control_operation.execute"),
-            updated_at=time.time(),
-        )
+        error = runtime_error_report(exc, context="gateway.control_operation.execute")
+        if isinstance(exc, QueuedStopCleanupPending):
+            error.update(error_code=exc.error_code, effect_outcome="committed")
+        uncertain = replace(executing, state="terminal_unknown", error=error, updated_at=time.time())
         _write_control_operation_json(
             gateway_control_operation_path(paths, operation_id),
             uncertain.to_dict(),
@@ -841,12 +847,15 @@ def _write_control_operation_json(path, payload, *, model_transaction=None, owne
                 or path != gateway_control_operation_path(owner_management_source.paths, owner_management_source.receipt.operation_id)):
             raise ValueError("control receipt source binding is invalid")
         owner_management_source.commit_control_receipt(payload)
-        return
-    if model_transaction is None:
+    elif model_transaction is None:
         write_json_file_atomic(path, payload)
-        return
-    from .multiprocess_local_control import _write_original_control_receipt
-    model_transaction.perform(lambda: _write_original_control_receipt(model_transaction, path, payload))
+    else:
+        from .multiprocess_local_control import _write_original_control_receipt
+
+        model_transaction.perform(lambda: _write_original_control_receipt(model_transaction, path, payload))
+    if payload.get("state") == "executing":
+        bind_gateway_http_effect_reference(GatewayHTTPEffectReference(
+            "control", payload["operation_id"], "gateway_control_status_reconcile"))
 
 
 # LLM: v2（tref2）：命令事件要用权威会话线程（与工具事件同源）。新执行的回执在写盘前按冻结的渠道
@@ -975,6 +984,10 @@ def read_gateway_control_operation(
         report = read_json_object_report(path, context="gateway.control_operation.read")
     else:
         report = read_json_file_report(path, context="gateway.control_operation.read")
+        if report.lock_busy:
+            raise GatewayLockDeadlineExpired(
+                "控制回执暂时忙，本次查询未执行控制操作；请用同一 operation_id 重试查询。"
+            )
     if report.load_error is not None:
         raise DataCorruptionError("gateway control operation receipt is unreadable")
     if not report.payload:
@@ -1021,6 +1034,15 @@ def gateway_control_operation_status_payload(
                 "delivery_status": "unknown",
             }
         )
+    elif receipt.error.get("error_code") == QueuedStopCleanupPending.error_code:
+        payload.update({
+            "ok": False,
+            "message": str(receipt.error.get("message") or "排队取消已提交，原车道清理待确认。请刷新原回合状态。"),
+            "request_id": receipt.expected_turn_id,
+            "delivery_status": "unknown",
+            "error_code": QueuedStopCleanupPending.error_code,
+            "details": {"effect_outcome": "committed", "cleanup_pending": True},
+        })
     else:
         payload.update(
             {
@@ -1212,6 +1234,7 @@ def prepare_coordinator_control_operation(source):
     if type(source) is not _CoordinatorControlTransport:
         raise GlobalWriteError('control_http_source_required', 'control_transport')
     source.require_current()
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference('control', source.operation_id))
     with try_gateway_control_operation_transition(source.paths, source.operation_id) as acquired:
         raw = read_control_operation_raw(source.paths, source.operation_id, deadline=source.deadline)
         existing = _coordinator_control_receipt(source, raw)
@@ -1221,7 +1244,10 @@ def prepare_coordinator_control_operation(source):
             raise GlobalWriteError('control_operation_busy', 'control_transport')
         receipt = source.prepare_receipt()
         _validate_control_operation_receipt(receipt)
-        return source.publish(receipt, raw)
+        committed = source.publish(receipt, raw)
+        bind_gateway_http_effect_reference(GatewayHTTPEffectReference(
+            "control", committed.operation_id, "gateway_control_dispatch"))
+        return committed
 
 
 # LLM: 原完整raw只由固定原路径读取；不可读/非法/身份不符必须拒绝，不能默认{}修复或丢未知字段后回写。

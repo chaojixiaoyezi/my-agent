@@ -56,8 +56,15 @@ from .http_handlers import (
     handle_session_channels,
     handle_status,
     handle_stop,
+    send_gateway_lock_busy,
 )
-from .io import update_json_file_atomic
+from . import http_lanes
+from .io import (
+    GatewayLockDeadlineExpired,
+    gateway_request_deadline_scope,
+    gateway_request_response_committed,
+    update_json_file_atomic,
+)
 from .multiprocess_http_transport import original_http_birth, require_http_transport
 from .local_client_token import LocalClientCredentialError, ensure_local_client_credential
 from .http_routes import GATEWAY_HTTP_ROUTES as GATEWAY_HTTP_ROUTES, match_gateway_http_route
@@ -213,6 +220,30 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
     # LLM: push头在读body前隔离到唯一POST路由，即使混带Gateway/Plugin凭据也不能提升；其余原认证、C与私卡边界不变。
     # 函数用途: 先隔离单向推送凭据，再沿原路由档位核验并分派请求。
     def _dispatch_route(self, method: str) -> None:
+        budget = (http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS
+                  if (method, self.path) in http_lanes.HTTP_STATUS_LANE_ROUTES
+                  else http_lanes.HTTP_REQUEST_DEADLINE_SECONDS)
+        with gateway_request_deadline_scope(budget, http=True, enqueued_at=http_lanes.http_enqueued_at.get()):
+            self._headers_committed = False
+            try:
+                self._dispatch_gateway_route(method)
+            except GatewayLockDeadlineExpired as error:
+                if self._headers_committed:
+                    # 流式响应已经发表，只能结束连接，不能再送一套 HTTP 状态行。
+                    self.close_connection = True
+                    return
+                try:
+                    send_gateway_lock_busy(self, error)
+                except OSError as exc:
+                    if not _is_client_disconnect_error(exc):
+                        raise
+
+    def end_headers(self) -> None:
+        self._headers_committed = True
+        gateway_request_response_committed()
+        super().end_headers()
+
+    def _dispatch_gateway_route(self, method: str) -> None:
         self._inject_auth_middleware()
         if any(key.casefold() == "x-agent-push-token" for key in self.headers) and (method, self.path) != ("POST", "/remote-agent/push"):
             self._send_json(403, {"ok": False, "error_code": "REMOTE_PUSH_TOKEN_SCOPE_DENIED"})

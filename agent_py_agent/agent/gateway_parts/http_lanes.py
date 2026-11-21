@@ -15,9 +15,11 @@ from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.lifo_work_queue import CancellableWorkQueue as _CancellableWorkQueue
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket, complete_request_length
 from .http_routes import match_gateway_http_route
+from .io import gateway_request_deadline_scope
 from .multiprocess_http_transport import HTTPBirthGateBusy
 
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
+http_enqueued_at: ContextVar[float | None] = ContextVar('gateway_http_enqueued_at', default=None)
 
 # 就绪分类时最多窥视的请求首行字节数：只用于选择车道，首行更长时按普通车道处理，不影响请求本身。
 HTTP_CONTROL_PEEK_BYTES = 8192
@@ -35,6 +37,10 @@ HTTP_STOP_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
 })
 # 状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
 HTTP_FAST_LANE_WORKERS_COUNT = 2
+# 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
+HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
+# 其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。
+HTTP_REQUEST_DEADLINE_SECONDS = 10.0
 
 
 # LLM: 只解析已窥视的首行；不认识或不在控制类的路由返回 None，不授予任何身份。
@@ -527,8 +533,11 @@ class HTTPLaneRouter:
         if not ticket.claim_running():
             return
         token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
+        # 从实际入队点算一次单调截止，交给共用 HTTP 分发器沿用。
+        budget = HTTP_STATUS_LANE_DEADLINE_SECONDS if ticket.lane == 'status' else HTTP_REQUEST_DEADLINE_SECONDS
         try:
-            self.server._finish_http_request(ticket.request, ticket.client_address)
+            with gateway_request_deadline_scope(budget, http=True, enqueued_at=ticket.enqueued_at):
+                self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
             lane_queue_ms.reset(token)
             ticket.close_once(self.server)

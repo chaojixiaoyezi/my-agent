@@ -37,7 +37,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         with readonly_sqlite_connection(path, blocking=blocking, deadline=deadline) as db:
             yield db
         return
-    with _projection_directory(path) as (parent_fd, verify), locked_json_path(path, blocking=blocking):
+    # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
+    lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
+    with _projection_directory(path) as (parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
         check_io_deadline(deadline)
         verify()
         identity = _regular_identity(path)

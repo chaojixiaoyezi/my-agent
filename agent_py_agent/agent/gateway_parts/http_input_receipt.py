@@ -6,6 +6,7 @@ from ..common.fast_dataclass import fast_frozen
 from . import input_delivery_service as inputs
 from .control_plane import server_wait_projection
 from .im_dispatch_policy import IM_DISPATCH_KEY
+from .io import GatewayLockDeadlineExpired
 from .multiprocess_input_receipt import CoordinatorInputReceiptSource
 
 
@@ -67,7 +68,7 @@ def handle_coordinator_input(handler, server, request: CoordinatorInputRequest):
     request_id = request.request_id
     try:
         return _handle_coordinator_input(handler, server, request)
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit, GatewayLockDeadlineExpired):
         raise
     except (*_UNCERTAIN, GlobalWriteError) as error:
         handler._send_json(503, {'error': 'input acceptance durability is unconfirmed',

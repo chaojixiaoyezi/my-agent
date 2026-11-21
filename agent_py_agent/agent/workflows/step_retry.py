@@ -88,6 +88,7 @@ def continuing_retry(step):
     return bool(facts.get('retry')) and facts.get('effect_outcome') == 'not_started'
 
 
+# 等待步骤重试时按此间隔检查工作流停止信号。
 _WORKFLOW_STOP_POLL_SECONDS = 0.2
 
 

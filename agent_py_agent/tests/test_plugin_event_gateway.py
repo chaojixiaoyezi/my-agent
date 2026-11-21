@@ -237,7 +237,7 @@ def test_prompt_fault_or_disable_never_breaks_queue(gateway, monkeypatch, fault)
         # 旧 /ask 现在经 http_handlers 的私有原子写落盘（不再走 Path.write_text）；按模块属性打桩才能命中真调用点。
         def fail_write(*_args, **_kwargs):
             raise OSError('queue unavailable')
-        monkeypatch.setattr(http_handlers, 'write_private_json_file_atomic_no_newline', fail_write)
+        monkeypatch.setattr(http_handlers, 'write_json_file_atomic', fail_write)
     handler = _Handler({'prompt': 'normal', 'conversation_id': 'c-1'})
     http_handlers.handle_ask(handler, server, lambda: 'fault-1')
     assert handler.replies[-1][0] == (500 if fault == 'queue_error' else 202)

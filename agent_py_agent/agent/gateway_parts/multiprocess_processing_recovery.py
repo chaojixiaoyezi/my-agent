@@ -791,7 +791,9 @@ def _prepare_requeued_stop(gate, path):
     from .multiprocess_unroutable_closeout import unroutable_reason
     from .queued_steer_expiry import _has_execution_responsibility
 
-    report = read_json_file_report(path)
+    report = read_json_file_report(path, blocking=False)
+    if report.lock_busy:
+        raise BlockingIOError("requeued_stop_request_busy")
     payload = report.payload
     if (report.load_error is not None or not payload or not _has_execution_responsibility(payload)
             or not unroutable_reason(gate.paths, payload, gate=gate)):

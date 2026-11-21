@@ -22,6 +22,7 @@ _DAY_SHARD = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 _PROGRESS_NAME = '.retention_progress.json'
 _PROGRESS_SCHEMA = 'background_dispatch_log_retention_progress.v3'
 # Shared on-disk format limit for both progress readers and writers.
+# 限制分段清理游标检查点的大小，使下一轮可以有界续扫。
 _PROGRESS_MAX_BYTES = 65536
 _MARKER_SUFFIX = '.exit.json'
 

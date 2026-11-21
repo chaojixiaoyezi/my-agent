@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
+from . import http_lanes
 from .http_handlers import (
     _can_read_finished_request,
     _denial_body,
@@ -21,7 +22,11 @@ from .http_handlers import (
     handle_result,
     host_paths_visible_to_viewer,
 )
-from .io import STREAM_CHUNK_READ_MAX_BYTES
+from .io import (
+    STREAM_CHUNK_READ_MAX_BYTES,
+    GatewayLockDeadlineExpired,
+    gateway_request_deadline_scope,
+)
 from .paths import gateway_chunk_path, gateway_chunk_path_candidates
 from .request_event_hub import hub_for_paths
 
@@ -93,10 +98,11 @@ class RequestReplayReader:
     # 函数用途: 从原队列或终态记录读取尝试号，不从通知序号猜测。
     def _attempt(self):
         from .io import read_json_file_report
-        for folder in (self.paths.processing, self.paths.done, self.paths.failed, self.paths.inbox, self.paths.terminal):
-            record = read_json_file_report(folder / f"{self.request_id}.json", context="gateway.events.attempt").payload
-            if record:
-                return str(record.get("execution_attempt_id") or "pending")
+        with gateway_request_deadline_scope(http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True):
+            for folder in (self.paths.processing, self.paths.done, self.paths.failed, self.paths.inbox, self.paths.terminal):
+                record = read_json_file_report(folder / f"{self.request_id}.json", context="gateway.events.attempt").payload
+                if record:
+                    return str(record.get("execution_attempt_id") or "pending")
         return "pending"
 
     # LLM: Archived chunk candidates follow the original queue root, never an owner-selected path.
@@ -155,7 +161,8 @@ class RequestReplayReader:
 # 函数用途: 校验原请求归属，认证撤销或跨用户读取立即停止。
 def _require_access(handler, server, request_id):
     user_id, permission = _request_identity(handler)
-    state = _can_read_finished_request(server.paths, _ResultAccessContext(request_id, user_id, permission))
+    with gateway_request_deadline_scope(http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True):
+        state = _can_read_finished_request(server.paths, _ResultAccessContext(request_id, user_id, permission))
     if state is not _FinishedRequestAccess.ALLOWED:
         raise PermissionError("request_event_access_denied")
     return permission
@@ -197,44 +204,49 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
     from .request_worker import _WAIT_POLL_STEPS_SECONDS
     hub = hub_for_paths(server.paths)
     signal = hub.signal(("request", request_id)) if hub is not None else None
-    reader = RequestReplayReader(server.paths, request_id, cursor)
     heartbeat = _WAIT_POLL_STEPS_SECONDS[-1] if hub is None or hub.fallback_poll_seconds <= 0 else hub.fallback_poll_seconds
     try:
+        reader = RequestReplayReader(server.paths, request_id, cursor)
         yield "heartbeat", {"request_id": request_id}, ""
         while True:
             if ticket is not None:
                 ticket.wait(0)
             permission = _require_access(handler, server, request_id)
-            rows, more = reader.read_page()
-            if reader.reset_required:
-                yield "reset", {"request_id": request_id, "reset_required": True}, ""
-                reader.reset_required = False
-            channel = _request_channel(handler)[1]
-            preserve = host_paths_visible_to_viewer(channel, can_access_all_users=permission is None or permission.can_access_all_users,
-                chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", ""))
-            for text, row_cursor in rows:
-                events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
-                for event in events:
+            try:
+                rows, more = reader.read_page()
+                if reader.reset_required:
+                    yield "reset", {"request_id": request_id, "reset_required": True}, ""
+                    reader.reset_required = False
+                channel = _request_channel(handler)[1]
+                preserve = host_paths_visible_to_viewer(channel, can_access_all_users=permission is None or permission.can_access_all_users,
+                    chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", ""))
+                for text, row_cursor in rows:
+                    events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
+                    for event in events:
+                        _require_access(handler, server, request_id)
+                        yield "progress", {"request_id": request_id, "event": event}, row_cursor
+                if more:
+                    continue
+                view = _ResultView(handler, request_id)
+                with gateway_request_deadline_scope(http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True):
+                    handle_result(view, server, terminal_only=True)
+                if view.result is not None:
+                    # 终态可能在本页读取之后提交：最后再读一遍尾部，不能先发终态而漏掉最后一批。
+                    tail, more_tail = reader.read_page()
+                    if tail or more_tail:
+                        for text, row_cursor in tail:
+                            events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
+                            for event in events:
+                                _require_access(handler, server, request_id)
+                                yield "progress", {"request_id": request_id, "event": event}, row_cursor
+                        if more_tail:
+                            continue
                     _require_access(handler, server, request_id)
-                    yield "progress", {"request_id": request_id, "event": event}, row_cursor
-            if more:
-                continue
-            view = _ResultView(handler, request_id)
-            handle_result(view, server, terminal_only=True)
-            if view.result is not None:
-                # 终态可能在本页读取之后提交：最后再读一遍尾部，不能先发终态而漏掉最后一批。
-                tail, more_tail = reader.read_page()
-                if tail or more_tail:
-                    for text, row_cursor in tail:
-                        events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
-                        for event in events:
-                            _require_access(handler, server, request_id)
-                            yield "progress", {"request_id": request_id, "event": event}, row_cursor
-                    if more_tail:
-                        continue
-                _require_access(handler, server, request_id)
-                yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()
-                return
+                    yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()
+                    return
+            except GatewayLockDeadlineExpired:
+                # 本次游标或终态未读全，等下一次提示或心跳再试。
+                pass
             if signal is not None:
                 signal.wait(heartbeat, None if ticket is None else ticket.stop_event)
             elif ticket is not None:
@@ -320,6 +332,8 @@ def handle_request_events(handler, server):
                 _require_access(handler, server, request_id)
                 handler.wfile.write(encode_sse(frame))
                 handler.wfile.flush()
+    except GatewayLockDeadlineExpired:
+        raise
     except (NativeStreamStopped, OSError, ValueError, RuntimeError, TypeError):
         if not headers_sent:
             handler._send_json(503, {"error": {"code": "HOST_NOT_READY"}})

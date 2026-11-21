@@ -21,9 +21,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
@@ -141,19 +143,32 @@ def write_json_file(path: Path, payload: dict) -> None:
 # LLM: R1在原private JSON锁内核原header和输入，不能在检查与replace间让迁移写者插入；deadline不授予权限。
 #   canonical终态/输入回执先登记可重放变更，再沿同一writer发布；索引不决定业务状态或确认结算。
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
-def write_json_file_atomic(path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None) -> None:
+def write_json_file_atomic(
+    path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
+) -> None:
     check_io_deadline(deadline)
     require_schema_generation(payload)
-    with locked_private_json_path(path, blocking=blocking):
+    with _private_json_lock(path, blocking=blocking):
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         check_io_deadline(deadline)
         from .recovery_pending_index import record_canonical_change
 
-        record_canonical_change(path, blocking=blocking, deadline=deadline)
+        armed = _armed_request_deadline() if blocking else None
+        if armed is not None and armed.http:
+            projection_deadline = armed.deadline if deadline is None else min(armed.deadline, deadline)
+            try:
+                record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
+            except BlockingIOError as error:
+                # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
+                raise GatewayLockDeadlineExpired() from error
+        else:
+            record_canonical_change(path, blocking=blocking, deadline=deadline)
+        # 写前登记成功后保留已有恢复责任，并沿原调用合同完成 canonical 写入。
+        _mark_gateway_request_started()
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
-        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=True, **options)
+        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
 
 
 # LLM: Gateway 临时文件清理只吞 OSError，不影响替换首因；调用方负责确定该路径确为自身暂存文件。
@@ -203,6 +218,10 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
                 check_io_deadline(deadline)
                 payload = json.loads(path.read_text(encoding="utf-8"))
     except (BlockingIOError, InterruptedError) as exc:
+        if isinstance(exc, GatewayLockDeadlineExpired):
+            request = _gateway_request_deadline()
+            if request is not None and request.http:
+                raise
         # LLM: BlockingIOError/InterruptedError 都是 OSError 子类，必须在下面的 catch-all 之前单独
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
         #   不能当成数据损坏；load_error 仍带上诊断，其余只认 load_error 的调用方行为不变。
@@ -287,6 +306,7 @@ def update_json_file_atomic(
             return updated
         options = {} if deadline is None else {"deadline": deadline}
         check_io_deadline(deadline)
+        _mark_gateway_request_started()
         write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
         return updated
 
@@ -373,11 +393,175 @@ def _updated_json_dict(updater: Callable[[dict], dict], current: dict) -> dict:
     return updated
 
 
-# LLM: 默认仍原阻塞/序列化/锁序；C可显式非阻塞复用原try锁，争用必须报错而不跳过半边提交。
-# 函数用途: 在同一原文件事务内可选立即拒绝锁忙，不新增writer或假成功。
+class GatewayLockDeadlineExpired(BlockingIOError):
+    """请求共享的 Gateway 锁等待预算已耗尽。"""
+
+    error_code = "GATEWAY_LOCK_BUSY"
+    effect_outcome = "not_started"
+
+    def __init__(self, message: str = "gateway request lock deadline expired"):
+        super().__init__(message)
+        if gateway_request_effect_started():
+            self.effect_outcome = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayHTTPEffectReference:
+    kind: Literal["control", "input", "request"]
+    identifier: str
+    reconciliation_owner: str = ""
+
+
+@dataclass
+class _GatewayRequestDeadline:
+    deadline: float
+    owner_thread: int
+    http: bool = False
+    started: bool = False
+    response_committed: bool = False
+    effect_reference: GatewayHTTPEffectReference | None = None
+
+
+_REQUEST_DEADLINE: ContextVar[_GatewayRequestDeadline | None] = ContextVar("gateway_request_deadline", default=None)
+_GATEWAY_LOCK_DEPTH: ContextVar[int] = ContextVar("gateway_lock_depth", default=0)
+
+
+def _gateway_request_deadline() -> _GatewayRequestDeadline | None:
+    record = _REQUEST_DEADLINE.get()
+    if record is not None and record.owner_thread == threading.get_ident():
+        return record
+    return None
+
+
+@contextmanager
+def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueued_at: float | None = None):
+    """沿用已有 HTTP 截止点。新线程不会继承其它线程的等待预算。"""
+    existing = _gateway_request_deadline()
+    if http and existing is not None and existing.http and not existing.response_committed:
+        yield existing
+        return
+    start = time.monotonic() if enqueued_at is None else enqueued_at
+    record = _GatewayRequestDeadline(start + max(0.0, float(seconds)), threading.get_ident(), http)
+    token = _REQUEST_DEADLINE.set(record)
+    try:
+        yield record
+    finally:
+        _REQUEST_DEADLINE.reset(token)
+
+
+def gateway_request_remaining_seconds() -> float | None:
+    record = _gateway_request_deadline()
+    if record is None or (not record.http and record.started):
+        return None
+    return max(0.0, record.deadline - time.monotonic())
+
+
+def _armed_request_deadline() -> _GatewayRequestDeadline | None:
+    record = _gateway_request_deadline()
+    if record is None or (not record.http and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
+        return None
+    return record
+
+
+def gateway_request_effect_started() -> bool:
+    record = _gateway_request_deadline()
+    return record is not None and record.started
+
+
+def bind_gateway_http_effect_reference(reference: GatewayHTTPEffectReference) -> None:
+    record = _gateway_request_deadline()
+    if record is not None and record.http:
+        current = record.effect_reference
+        if current is not None and (current.kind, current.identifier) != (reference.kind, reference.identifier):
+            # 同请求中顺带更新的另一条记录不能取代原 HTTP 操作身份。
+            return
+        if current is None or reference.reconciliation_owner:
+            record.effect_reference = reference
+        if reference.reconciliation_owner:
+            record.started = True
+
+
+def gateway_http_effect_reference() -> GatewayHTTPEffectReference | None:
+    record = _gateway_request_deadline()
+    return record.effect_reference if record is not None else None
+
+
+def gateway_request_response_committed() -> None:
+    # SSE 发布首帧后可以为独立读操作开新预算。普通 handler 仍受原截止点约束。
+    record = _gateway_request_deadline()
+    if record is not None and record.http:
+        record.response_committed = True
+
+
+def _mark_gateway_request_started() -> None:
+    # 写前变更登记及原子替换都可能在报错前留下 durable 效果，由原事务负责收尾。
+    record = _gateway_request_deadline()
+    if record is not None:
+        record.started = True
+
+
+# LLM: 层数只记在当前上下文，进出成对；用于区分最外层首锁与事务内嵌套锁。
+# 函数用途: 在持锁期间把当前上下文的 Gateway 锁层数加一。
+@contextmanager
+def _held_gateway_lock():
+    token = _GATEWAY_LOCK_DEPTH.set(_GATEWAY_LOCK_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _GATEWAY_LOCK_DEPTH.reset(token)
+
+
+# HTTP 在取锁前核同一截止点，派发候选保留一次无争用试锁。
+# 每轮都走原线程锁、flock 和 inode 校验，失败时两层锁均已归还。
+@contextmanager
+def _deadline_bounded_transition(path: Path, category, armed: _GatewayRequestDeadline):
+    deadline = armed.deadline
+    delay = 0.001
+    while True:
+        _check_http_lock_deadline(armed)
+        with try_locked_file_transition(path, category=category) as acquired:
+            if acquired:
+                _check_http_lock_deadline(armed)
+                yield
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GatewayLockDeadlineExpired()
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.016)
+
+
+def _check_http_lock_deadline(armed: _GatewayRequestDeadline) -> None:
+    if armed.http and time.monotonic() >= armed.deadline:
+        raise GatewayLockDeadlineExpired()
+
+
+# 私有 JSON 写锁有争用时使用请求原截止点；锁内沿原原子写与清理合同。
+@contextmanager
+def _private_json_lock(path: Path, *, blocking: bool = True):
+    armed = _armed_request_deadline() if blocking else None
+    if armed is None:
+        with locked_private_json_path(path, blocking=blocking), _held_gateway_lock():
+            yield
+        return
+    _check_http_lock_deadline(armed)
+    with ExitStack() as held:
+        try:
+            held.enter_context(locked_private_json_path(path, blocking=False))
+        except BlockingIOError:
+            try:
+                held.enter_context(locked_private_json_path(path, deadline_s=armed.deadline))
+            except BlockingIOError as error:
+                raise GatewayLockDeadlineExpired() from error
+        _check_http_lock_deadline(armed)
+        held.enter_context(_held_gateway_lock())
+        yield
+
+
+# HTTP 内外层阻塞锁共享绝对截止。出错时沿既有 receipt/恢复账本收尾。
 @contextmanager
 def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
-    from ..concurrency.lock_order import category_for_path, ordered_lock
+    from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
     if not blocking:
         with try_locked_file_transition(path, category=category) as acquired:
@@ -385,9 +569,17 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
                 raise BlockingIOError("original_file_transition_busy")
             yield
         return
+    armed = _armed_request_deadline()
     handle = path_thread_lock(path)
+    if armed is not None:
+        if armed.http:
+            # 重试型 try-lock 会等待，必须保留原阻塞路径的锁序检查。
+            check_order(category_for_path(path, category), id(handle.lock), try_acquire=False)
+        with _deadline_bounded_transition(path, category, armed):
+            yield
+        return
     with ordered_lock(category_for_path(path, category), handle.lock):
-        with _locked_file_path(path):
+        with _locked_file_path(path), _held_gateway_lock():
             yield
 
 
@@ -437,7 +629,7 @@ def try_existing_file_transition_at(directory_fd: int, path: Path):
 
 
 # LLM: Gateway 只读状态探测不能排队等待供应商 IO；返回 False 时无修改权，只能保留或重放已有原子回执。
-#   common包装强引用覆盖整个等待/释放窗口，OS句柄关闭异常也必须归还线程锁。
+#   common包装强引用覆盖整个等待/释放窗口，OS句柄关闭异常也必须归还线程锁。取得期间计入 Gateway 锁层数（嵌套取锁不受请求截止约束）。
 # 函数用途: 尝试领取逻辑文件事务锁，锁正被使用时立即返回 False 而不是阻塞。
 @contextmanager
 def try_locked_file_transition(path: Path, *, category=None):
@@ -463,7 +655,8 @@ def try_locked_file_transition(path: Path, *, category=None):
             return
         note_acquired(category_for_path(path, category), id(handle.lock), try_acquire=True)
         tracked = True
-        yield True
+        with _held_gateway_lock():
+            yield True
     finally:
         try:
             try:

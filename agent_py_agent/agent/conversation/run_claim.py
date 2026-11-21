@@ -67,6 +67,24 @@ class ConversationRunLaneRequest:
     acquire_transition: Callable[[str, Callable], dict | None] | None = None
     # 这一回合携带用户消息（网关前台用户回合）：从开始排队到退出车道都登记为“用户回合在场”，见 user_input_turn_on_lane。
     carries_user_input: bool = False
+    # 等车道的最长秒数（L01）；0 表示沿原合同一直等到中断。到期抛 ConversationLaneDeferred，调用方归还准入名额后重排。
+    wait_seconds: float = 0.0
+    # 每次领取被拒后在锁外收到持有者摘要（store_claims._refusal_summary）；可抛 ConversationLaneDeferred 提前让出。
+    on_refused: Callable[[dict], None] | None = None
+    gateway_execution_identity: dict[str, object] | None = None
+
+
+# LLM: 只在领取车道之前抛出：此时尚未持有 claim、未调用模型或工具，效果为 not_started；
+#   reason 为结构化原因码（claim_wait_expired / conversation_pinned），holder_task_id 只作诊断与钉住提示。
+# 类用途: 表示本回合在取得会话执行车道前让出，调用方应把同一请求放回队列而不是记失败。
+class ConversationLaneDeferred(RuntimeError):
+    error_code = "CONVERSATION_LANE_DEFERRED"
+    operation_entered = False
+
+    def __init__(self, reason: str, *, holder_task_id: str = "") -> None:
+        self.reason = str(reason or "")
+        self.holder_task_id = str(holder_task_id or "")
+        super().__init__(f"conversation lane deferred before execution: {self.reason}")
 
 
 # LLM: 续约间隔默认只由租约 TTL 推导（配置里已没有单独的心跳键，原 background_claim_heartbeat_interval_seconds
@@ -210,27 +228,40 @@ class ConversationRunClaimHeartbeat:
 
 # LLM: Acquisition retains cancellation/cadence; a host transition serializes each attempt with
 # terminalization, closing the write-ahead-bind/acquire race without holding a lock while waiting.
+#   L01：wait_seconds>0 时等待有截止（单调时钟，从开始等车道算起），到期抛 ConversationLaneDeferred；
+#   on_refused 在每次被拒后于锁外收到持有者摘要，可据权威事实提前让出（抛同一异常）或在关闭孤儿钉住后立即重试。
 # 函数用途: 等待并领取会话执行权，每次领取可与停止原子裁决；等待时不持锁、不调用模型。
 def _acquire_conversation_run_claim(request: ConversationRunLaneRequest) -> dict:
+    deadline = _monotonic_now() + request.wait_seconds if request.wait_seconds > 0 else None
+    refusals: list[dict] = []
     while True:
         if request.interrupt_check():
             raise InterruptedError("conversation turn interrupted while waiting for execution lane")
-        acquire = partial(
-            request.store.claims.acquire,
-            {
-                "thread_id": request.thread_id,
-                "task_id": request.claim_task_id,
-                "reason": request.reason,
-                "lease_seconds": request.lease_seconds,
-                "recover_same_task_only": request.recover_same_task_only,
-            }
-        )
+        refusals.clear()
+        options = {
+            "thread_id": request.thread_id,
+            "task_id": request.claim_task_id,
+            "reason": request.reason,
+            "lease_seconds": request.lease_seconds,
+            "recover_same_task_only": request.recover_same_task_only,
+        }
+        if request.gateway_execution_identity is not None:
+            options["gateway_execution_identity"] = request.gateway_execution_identity
+        if request.on_refused is not None:
+            options["refusal_observer"] = refusals.append
+        acquire = partial(request.store.claims.acquire, options)
         claim = (
             request.acquire_transition("claim_conversation", acquire)
             if request.acquire_transition is not None else acquire()
         )
         if claim is not None:
             return claim
+        if request.on_refused is not None and refusals and request.on_refused(refusals[-1]) is True:
+            # 观察者已按权威事实结束挡路的孤儿钉住（每次都是一份真实 claim 的终态变化）：立即重试领取。
+            continue
+        if deadline is not None and _monotonic_now() >= deadline:
+            holder = str(refusals[-1].get("task_id") or "") if refusals else ""
+            raise ConversationLaneDeferred("claim_wait_expired", holder_task_id=holder)
         time.sleep(max(0.05, request.retry_seconds))
 
 
@@ -388,6 +419,7 @@ def conversation_claim_interrupt_name(claim_id: str) -> str:
 
 
 __all__ = [
+    "ConversationLaneDeferred",
     "ConversationRunClaimHeartbeat",
     "ConversationRunLaneRequest",
     "claim_heartbeat_interval_seconds",

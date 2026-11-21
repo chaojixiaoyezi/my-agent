@@ -20,6 +20,7 @@ from ..user_space.owner_resolver import OwnerIdentity
 from .io import (
     gateway_turn_transition,
     read_json_file_report,
+    try_gateway_turn_transition,
     write_json_file_atomic,
 )
 from .multiprocess_admission_fs import (
@@ -32,6 +33,8 @@ from .multiprocess_records import (
     deserialize_record,
     record_digest,
     release_admission,
+    require_terminal_claim_match,
+    same_transport_claim,
     serialize_record,
     validate_record,
 )
@@ -368,7 +371,7 @@ class PersistentAdmission:
     #   不会造成漏算。released 不再占用。
     # 函数用途: 扫描预留目录并汇总当前占用快照。
     def occupied_snapshot(self) -> dict:
-        snapshot = {"total": 0, "per_owner": {}, "per_session": {}, "unreadable": 0}
+        snapshot = {"total": 0, "per_owner": {}, "per_session": {}, "lane_owners": {}, "unreadable": 0}
         controller = getattr(self, "_runtime_takeover", None)
         if controller is not None:
             from .multiprocess_executor_active_index import index_for
@@ -401,7 +404,7 @@ class PersistentAdmission:
         # 完整平台观察在任何T/M/L之前；锁内重读原不可变来源，变更则本条保留重试。
         with requeued_closeout_scope(self, request_path) as rejection:
             if rejection is not None:
-                return _blocked("unroutable_closeout_pending")
+                return _blocked("request_busy" if isinstance(rejection, BlockingIOError) else "unroutable_closeout_pending")
             return self._try_close_unroutable_pending(request_path, snapshot=snapshot)
 
     def _try_close_unroutable_pending(self, request_path: Path, *, snapshot: dict | None = None) -> dict | None:
@@ -415,10 +418,12 @@ class PersistentAdmission:
 
         if request_path.parent != self.paths.inbox:
             return _blocked("request_identity_conflict")
-        with gateway_turn_transition(self.paths, request_path.stem), self._commit_scope() as rejection:
-            if rejection:
-                return rejection
-            report = read_json_file_report(request_path, context="gateway.admission.unroutable.read")
+        with try_gateway_turn_transition(self.paths, request_path.stem) as acquired:
+            if not acquired:
+                return _blocked("request_busy")
+            report = read_json_file_report(request_path, context="gateway.admission.unroutable.read", blocking=False)
+            if report.lock_busy:
+                return _blocked("request_busy")
             if report.load_error is not None:
                 return _blocked("request_unavailable")
             current = report.payload
@@ -434,7 +439,10 @@ class PersistentAdmission:
             owner = frozen_request_owner(current)
             if owner is None:
                 return _blocked("owner_scope_unavailable")
-            decision = close_out_unroutable_pending_locked(self, request_path, current, owner, reason)
+            with self._commit_scope() as rejection:
+                if rejection:
+                    return rejection
+                decision = close_out_unroutable_pending_locked(self, request_path, current, owner, reason)
         if decision.get("status") != "expired":
             return decision
         try:
@@ -453,9 +461,11 @@ class PersistentAdmission:
     def admit(self, request_path: Path, ownership, limits, snapshot: dict | None = None) -> dict:
         from .multiprocess_processing_recovery import requeued_closeout_scope
 
+        if request_path.parent != self.paths.inbox:
+            return _blocked("request_identity_conflict")
         with requeued_closeout_scope(self, request_path) as rejection:
             if rejection is not None:
-                return _blocked("unroutable_closeout_pending")
+                return _blocked("request_busy" if isinstance(rejection, BlockingIOError) else "unroutable_closeout_pending")
             return self._admit_prepared(request_path, ownership, limits, snapshot)
 
     def _admit_prepared(self, request_path: Path, ownership, limits, snapshot: dict | None = None) -> dict:
@@ -474,7 +484,9 @@ class PersistentAdmission:
 
         current = snapshot
         if current is None:
-            report = read_json_file_report(request_path, context="gateway.admission.quota.prepare")
+            report = read_json_file_report(request_path, context="gateway.admission.quota.prepare", blocking=False)
+            if report.lock_busy:
+                return _blocked("request_busy")
             current = report.payload if report.load_error is None else None
         if isinstance(current, dict):
             try:
@@ -482,13 +494,22 @@ class PersistentAdmission:
                     return _blocked("curator_quota_migration_pending")
             except (OSError, ValueError, TypeError):
                 return _blocked("curator_quota_unavailable")
-        with gateway_turn_transition(self.paths, request_path.stem), _runtime_decision_scope(self):
-            rejection = _runtime_owner_rejection(self, owner)
-            if rejection:
-                return rejection
-            decision = self._admit_locked(request_path, ownership, limits, snapshot)
-            if decision.get("status") != "expired":
-                return _remember_runtime_commit(self, request_path, decision)
+        with try_gateway_turn_transition(self.paths, request_path.stem) as acquired:
+            if not acquired:
+                return _blocked("request_busy")
+            report = read_json_file_report(request_path, context="gateway.admission.request.read", blocking=False)
+            if report.lock_busy:
+                return _blocked("request_busy")
+            if report.load_error is not None:
+                return _blocked("request_unavailable")
+            expiry = _observe_steer_expiry(self.paths, report.payload)
+            with _runtime_decision_scope(self):
+                rejection = _runtime_owner_rejection(self, owner)
+                if rejection:
+                    return rejection
+                decision = self._admit_locked(request_path, report.payload, ownership, limits, current, expiry)
+                if decision.get("status") != "expired":
+                    return _remember_runtime_commit(self, request_path, decision)
         if decision.get("closeout") == "unroutable":
             from .multiprocess_unroutable_closeout import project_unroutable_closeout
 
@@ -506,17 +527,15 @@ class PersistentAdmission:
         self.release_if_terminal(request_path.stem)
         return decision if settled else _blocked("queued_steer_settlement_pending")
 
-    # LLM: 锁内重读请求文件（并发等待信号写者可能已更新字段），再决定复用、新建或暂停；
+    # LLM: 当次请求已在同一个 T 锁内完成非阻塞实读，再进入 C 门核对归属和运输代次；
     #   文件已被移走返回 raced，不写任何预留。mc4-1706：锁内重算会话归属并要求与锁外一致，
     #   不一致或算不出都暂停（session_scope_unavailable / request_scope_drift），不能拿旧结果扣名额。
     #   有原InputReceipt时先核完整输入/typed owner，不从被改队列重新自洽签名；无receipt维持原显式旧合同，不补账。
     # LLM: ControlPlane元数据host不能成为C执行者；在原prepared与归属校验后、任何新P3之前仅作限制性拒绝，原P2隔离原因仍由外层先返回。
     # 函数用途: 请求锁内核实原输入并作准入决策；过期判定不能绕过prepared/owner/P3校验，也不新建占位。
-    def _admit_locked(self, request_path: Path, ownership, limits, snapshot) -> dict:
+    def _admit_locked(self, request_path: Path, current: dict, ownership, limits, snapshot, expiry) -> dict:
         owner, session_scope = ownership
         request_id = request_path.stem
-        report = read_json_file_report(request_path, context="gateway.admission.request.read")
-        current = report.payload if report.load_error is None else {}
         if not current:
             return {"status": "raced", "reason": "request_moved"}
         if str(current.get("id") or "") != request_id:
@@ -524,7 +543,7 @@ class PersistentAdmission:
         from .input_delivery_service import require_gateway_prepared_identity
 
         try:
-            require_gateway_prepared_identity(self.paths, current)
+            require_gateway_prepared_identity(self.paths, current, blocking=False)
         except BlockingIOError:
             return _blocked("input_receipt_busy")
         except OSError:
@@ -536,8 +555,11 @@ class PersistentAdmission:
             return _blocked("session_scope_unavailable")
         if locked_scope != session_scope:
             return _blocked("request_scope_drift")
-        if snapshot is not None and _ownership_projection(snapshot) != _ownership_projection(current):
-            return _blocked("request_scope_drift")
+        if snapshot is not None:
+            if _ownership_projection(snapshot) != _ownership_projection(current):
+                return _blocked("request_scope_drift")
+            if not same_transport_claim(snapshot, current):
+                return _blocked("request_claim_changed")
         from .control_plane import GatewayControlPlane
         from .multiprocess_route import owner_worker
 
@@ -558,7 +580,7 @@ class PersistentAdmission:
                 return close_out_unroutable_pending_locked(self, request_path, current, owner, reason)
             if current.get("route") is not None:
                 return _blocked("reservation_missing")
-            expired = _expire_pending_steer_locked(self, request_path, current, owner)
+            expired = _expire_pending_steer_locked(self, request_path, current, owner, expiry)
             if expired is not None:
                 return expired
             return self._create_and_publish(request_path, current, ownership, limits)
@@ -566,7 +588,7 @@ class PersistentAdmission:
             return _blocked("reservation_released")
         decision = self._reuse_and_publish(request_path, current, existing, ownership)
         if decision.get("status") == "admitted":
-            expired = _expire_pending_steer_locked(self, request_path, decision["request"], owner)
+            expired = _expire_pending_steer_locked(self, request_path, decision["request"], owner, expiry)
             if expired is not None:
                 return expired
         return decision
@@ -750,24 +772,48 @@ class PersistentAdmission:
         return verify_claimable_reservation(request_payload, reservation)
 
 
-# LLM: 仅原T→controller区调用，过期写入必须先确认真实C来源；纯记录合同无副作用拒绝，不造P3或运行身份。
-# 函数用途: 让过期排队插话在原多进程安全门内结清，输入或终态不可读时拒绝派发。
-def _expire_pending_steer_locked(gate, path, current, owner):
-    from .queued_steer_expiry import (
-        _expiry_coordinator_source,
-        expire_queued_steer_locked,
-        queued_steer_expiry_response,
-    )
+def _observe_steer_expiry(paths, request):
+    """门外读取原终态；终态锁忙时保留请求，让调度器继续处理其它 owner。"""
+    from .queued_steer_expiry import queued_steer_expiry_response
 
+    if not request:
+        return None, None
     try:
-        if queued_steer_expiry_response(gate.paths, current) is None:
-            return None
+        response = queued_steer_expiry_response(paths, request, blocking=False)
+    except BlockingIOError:
+        return None, _blocked("target_turn_busy")
+    except (OSError, ValueError, RuntimeError, DataCorruptionError):
+        return None, _blocked("target_turn_unavailable")
+    if response is None:
+        return None, None
+    # ended_at 可在提交时生成。原目标和终态状态是用于核对的事实。
+    return (response["expected_turn_id"], response["status"]), None
+
+
+def _expire_pending_steer_locked(gate, path, current, owner, precheck):
+    """在原 T/C 短区间非阻塞核对门外目标事实，再提交规范过期终态。"""
+    from .queued_steer_expiry import _expiry_coordinator_source, expire_queued_steer_locked
+
+    # 无路由退休有自己的规范终态。只有进入插话过期分支才消费此预检。
+    expected, rejection = precheck
+    if rejection:
+        return rejection
+    observed, rejection = _observe_steer_expiry(gate.paths, current)
+    if rejection:
+        return rejection
+    if observed != expected:
+        return _blocked("target_turn_changed")
+    if observed is None:
+        return None
+    try:
         _expiry_coordinator_source(gate)
         with _runtime_commit_scope(gate, owner) as rejection:
             if rejection:
                 return rejection
-            response = expire_queued_steer_locked(gate.paths, path, current, retain_inbox=True)
+            response = expire_queued_steer_locked(gate.paths, path, current, retain_inbox=True, blocking=False)
         return {"status": "expired", "response": response} if response else {"status": "raced"}
+    except BlockingIOError:
+        return _blocked("target_turn_busy")
     except (OSError, ValueError, RuntimeError, DataCorruptionError):
         return _blocked("target_turn_unavailable")
 
@@ -1030,19 +1076,20 @@ def _count_reservation_record(record: dict, snapshot: dict) -> None:
     key = _session_key(record.get("session_scope") or {})
     if key is not None:
         snapshot["per_session"][key] = snapshot["per_session"].get(key, 0) + 1
+        # 物理槽退出或回队均保留原 P3 会话归属，直到规范终态结清。
+        snapshot["lane_owners"].setdefault(key, set()).add(record["request_id"])
 
 
 # LLM: 限额判断只读快照（结构化字段），原因码与既有进程内实现一致，便于上层沿用等待语义。
 #   mc3-p3-align：同会话检查按预计算的键集合（v2 摘要 + v1 遗留明文并集），任一命中即忙。
 # 函数用途: 按全局/每用户/同会话三层判断本次准入是否超限，返回原因码或空串。
 def _limit_rejection(snapshot: dict, owner_sha: str, session_keys: tuple, limits) -> str:
+    if any(snapshot["lane_owners"].get(key) for key in session_keys):
+        return "conversation_busy"
     if snapshot["total"] >= max(1, int(limits.global_inflight)):
         return "global_inflight"
     if snapshot["per_owner"].get(owner_sha, 0) >= max(1, int(limits.user_inflight)):
         return "user_inflight"
-    for key in session_keys:
-        if snapshot["per_session"].get(key, 0) >= 1:
-            return "conversation_busy"
     return ""
 
 
@@ -1228,35 +1275,68 @@ def _release_settled_if_terminal(gate, request_id: str) -> bool:
 def release_reservation_if_terminal(gate, request_id: str) -> dict:
     from .multiprocess_curator_accounting import prepare_quota_release
 
-    terminal = _terminal_payload(gate.paths, request_id)
-    original = _read_reservation(reservation_file(gate.paths, request_id))
-    if terminal is not None and not (isinstance(original, dict) and original.get("state") == "released"):
-        try:
-            if not prepare_quota_release(gate, terminal):
-                return {"released": False, "reason": "curator_quota_settlement_pending"}
-        except (OSError, ValueError, TypeError):
-            return {"released": False, "reason": "curator_quota_settlement_pending"}
     record_path = reservation_file(gate.paths, request_id)
-    with gateway_turn_transition(gate.paths, request_id), _runtime_decision_scope(gate):
-        return _release_reservation_locked(gate, record_path, request_id)
+    with try_gateway_turn_transition(gate.paths, request_id) as acquired:
+        if not acquired:
+            return {"released": False, "reason": "request_busy"}
+        candidate, reason = _load_release_candidate(gate, record_path, request_id)
+        if candidate is None:
+            return {"released": False, "reason": reason}
+        record, terminal, updated = candidate
+        if record["state"] != "released":
+            try:
+                if not prepare_quota_release(gate, terminal):
+                    return {"released": False, "reason": "curator_quota_settlement_pending"}
+            except (OSError, ValueError, TypeError):
+                return {"released": False, "reason": "curator_quota_settlement_pending"}
+        with _runtime_decision_scope(gate):
+            return _commit_release(gate, record_path, record, terminal, updated)
 
 
-# LLM: 重复释放仍先读规范终态经release_admission校验；纯记录幂等不写，当前自身未结摘要另补目录耐久。
-#   缺终态/冲突/不可读一律拒绝；写失败不清摘要，但rename已成功时不能声称原文件字节未变。
-# 函数用途: T/运行时内存内核规范终态，只有本次租约仍当前才写释放或完成自身收尾。
-def _release_reservation_locked(gate, record_path: Path, request_id: str) -> dict:
+def _load_release_candidate(gate, record_path, request_id):
+    """原 T 内核实读结果，先拒绝旧终态再进入 quota 或 C 提交门。"""
+    from .queue_service import _pending_observation_report
+
     record = _read_reservation(record_path)
     if record is None:
-        return {"released": False, "reason": "no_reservation"}
+        return None, "no_reservation"
     if record is _UNREADABLE:
-        return {"released": False, "reason": "reservation_unreadable"}
-    terminal = _terminal_payload(gate.paths, request_id)
-    if terminal is None:
-        return {"released": False, "reason": "terminal_missing"}
+        return None, "reservation_unreadable"
+    try:
+        report = read_json_file_report(gate.paths.terminal / f"{request_id}.json",
+                                       context="gateway.admission.terminal.read", blocking=False)
+    except DataCorruptionError:
+        return None, "terminal_unavailable"
+    if report.load_error is not None:
+        return None, "terminal_busy" if report.lock_busy else "terminal_unavailable"
+    terminal = report.payload
+    if not terminal:
+        return None, "terminal_missing"
     try:
         updated = release_admission(record, terminal)
+        for directory in (gate.paths.inbox, gate.paths.processing):
+            # 原 T 已冻结运输代次。队列观察只需核对原子发表的字节，无需争用热记录的 JSON 读锁。
+            report = _pending_observation_report(directory / f"{request_id}.json")
+            if report.load_error is not None:
+                return None, "request_unavailable"
+            if report.payload:
+                require_terminal_claim_match(report.payload, terminal)
     except MultiprocessRecordError as exc:
-        return {"released": False, "reason": exc.reason}
+        return None, exc.reason
+    return (record, terminal, updated), ""
+
+
+def _release_reservation_locked(gate, record_path: Path, request_id: str) -> dict:
+    """原生拒绝的收尾已持原 T/C 门，同样核规范终态和同代运输事实。"""
+    candidate, reason = _load_release_candidate(gate, record_path, request_id)
+    if candidate is None:
+        return {"released": False, "reason": reason}
+    return _commit_release(gate, record_path, *candidate)
+
+
+def _commit_release(gate, record_path, record, terminal, updated):
+    """同一 T 下提交经核验的终态，写失败保留原 P3 对账责任。"""
+    request_id = record["request_id"]
     _locate_admitted_user_input(gate.paths, request_id)
     if record.get("state") == "released":
         return _finish_runtime_released(gate, record_path, record, terminal)
@@ -1365,16 +1445,6 @@ def release_settled_reservations(gate) -> dict:
     return {"released": released, "scanned": scanned}
 
 
-# LLM: 终态读取失败、损坏或不存在都按"没有规范终态"处理（fail-closed 不释放）。
-# 函数用途: 读取一个请求的规范终态信封。
-def _terminal_payload(paths, request_id: str) -> dict | None:
-    path = paths.terminal / f"{request_id}.json"
-    report = read_json_file_report(path, context="gateway.admission.terminal.read")
-    if report.load_error is not None or not report.payload:
-        return None
-    return report.payload
-
-
 # LLM: 认领前校验"有路由 + 有有效 occupied 预留且逐字段一致"；这是 worker 侧拒绝门的纯函数版本，
 #   P3 在 C 的 durable 派发里先用它做写读回自检。mc4-1705：预留必须整体过 P0 校验器
 #   （schema/字段/owner/路由/状态全部合法），不能只查状态位。
@@ -1398,6 +1468,13 @@ def verify_claimable_reservation(request_payload: dict, reservation) -> dict:
         return {"ok": False, "error_code": "ADMISSION_RESERVATION_CONFLICT", "reason": "request_id"}
     if validated.get("route") != route:
         return {"ok": False, "error_code": "ADMISSION_RESERVATION_CONFLICT", "reason": "route_mismatch"}
+    try:
+        scope = session_scope_for_request(request_payload)
+        matches = _legacy_scope_matches(request_payload, validated, scope)
+    except (MultiprocessRecordError, TypeError, ValueError):
+        matches = None
+    if matches is None:
+        return {"ok": False, "error_code": "ADMISSION_RESERVATION_CONFLICT", "reason": "session_scope_mismatch"}
     return {"ok": True}
 
 

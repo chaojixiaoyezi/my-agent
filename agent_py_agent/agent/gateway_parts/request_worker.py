@@ -50,10 +50,14 @@ from ..observability.concurrency_metrics import (
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError
 from .io import (
+    GatewayJsonReadReport,
+    GatewayLockDeadlineExpired,
     append_gateway_history_once,
+    gateway_request_deadline_scope,
     gateway_response_path,
     read_json_file,
     read_json_file_report,
+    try_gateway_turn_transition,
     update_json_file_atomic,
     write_json_file_atomic,
 )
@@ -68,6 +72,7 @@ from .queue_service import (
 from .recovery import (
     GATEWAY_SAFE_RESTART_CAUSE,
     _gateway_request_attempts,
+    _recovery_first_eligible_at,
     gateway_terminal_projection_folder,
 )
 from .request_binding import gateway_turn_transition
@@ -98,6 +103,14 @@ _PENDING_SCAN_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 单个pending请求文件允许进入扫描缓存的最大字节数
 _PENDING_SCAN_CACHE_MAX_FILE_BYTES = 65536
 _WAIT_POLL_STEPS_SECONDS: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2)
+# 派发线程对单个候选记录首把锁的最长等待秒数（L02：记录忙就延后到下一轮，不挡其他 owner）。
+GATEWAY_DISPATCH_LOCK_WAIT_SECONDS = 0.01
+# 到期可运行的恢复请求等待超过该秒数后按原进队时间与新请求同级竞争（L04 老化）。
+GATEWAY_RECOVERY_AGING_SECONDS = 30.0
+# 每轮派发扫描每个 owner 最多提升的到期恢复请求数（L04 owner 公平份额）。
+GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT = 1
+# 取得车道前让出的请求回队后最早再派发的延迟秒数（L01）；同会话由钉住保序，这里只避免空转重领。
+GATEWAY_LANE_DEFER_SECONDS = 1.0
 
 
 @fast_frozen
@@ -227,6 +240,19 @@ def _archive_epoch_fenced(paths, path, folder, request_id, response, store, bind
 class _PendingGatewayRequest:
     path: Path
     payload: dict
+    # 扫描时记录锁忙（L02）：本轮不准入、不改写，留到下一轮重读。
+    busy: bool = False
+
+
+# LLM: L01 会话钉住只是调度提示，权威仍是持久 claim 文件；记录原请求、代次与会话线程，供准入在授槽前核对。
+# 类用途: 保存某会话车道当前钉给哪条原请求。
+@fast_frozen
+@dataclass(frozen=True, slots=True)
+class ConversationPin:
+    request_id: str
+    lease_epoch: int = 0
+    thread_id: str = ""
+    execution_attempt_id: str = ""
 
 
 # LLM: mtime 在扫描**之前**取样（should_scan 里），record_scan 记的就是这份扫描前的值。请求先写 .tmp 再 rename，
@@ -300,6 +326,7 @@ class GatewayAdmission:
     派发路径动,claim 的原子性保证不会双记。"""
 
     # LLM: Zero preserves existing callers; dispatch can supply the configured owner-pool limit per scan.
+    #   _pins 是 L01 会话钉住表（只在内存，由 claim 领取/拒绝/收尾与派发扫描维护），锁内只读写字典，不碰文件。
     # 函数用途: 初始化线程安全的在途计数及可选owner容量。
     def __init__(self, owner_limit: int = 0) -> None:
         self._lock = threading.Lock()
@@ -307,6 +334,7 @@ class GatewayAdmission:
         self._per_user: dict[str, int] = {}
         self._per_conversation: dict[str, int] = {}
         self._total = 0
+        self._pins: dict[str, ConversationPin] = {}
 
     def try_acquire(
         self,
@@ -324,7 +352,9 @@ class GatewayAdmission:
         ) == ""
 
     # LLM: 准入失败必须给出**结构化原因**(哪一层限流),排队等待信号与诊断都只认这个原因码,
-    # 不从文案或调用顺序推断。返回空串=已获取；只读pre_acquire在计数前与release串行复核原目标。
+    # 不从文案或调用顺序推断。返回空串=已获取；pre_acquire仅为旧调用方保留，派发路径在锁外读事实（L02）。
+    #   L01：会话已钉给另一条原请求（或同请求的更旧代次快照）时回 conversation_pinned，不占任何名额；
+    #   request_id 为空的旧调用方不参与钉住核对。
     # 函数用途: 尝试获取准入并返回容量或会话忙原因，不在池内等待。
     def try_acquire_report(
         self,
@@ -336,12 +366,18 @@ class GatewayAdmission:
         owner_limit: int | None = None,
         pool_can_acquire: Callable[[], bool] | None = None,
         pre_acquire: Callable[[], str] | None = None,
+        request_id: str = "",
+        lease_epoch: int = 0,
+        execution_attempt_id: str = "",
     ) -> str:
+        if pre_acquire is not None:
+            rejection = pre_acquire()
+            if rejection:
+                return rejection
+        pool_available = pool_can_acquire is None or pool_can_acquire()
         with self._lock:
-            if pre_acquire is not None:
-                rejection = pre_acquire()
-                if rejection:
-                    return rejection
+            if self._pin_blocks(conversation_key, request_id, execution_attempt_id, lease_epoch):
+                return "conversation_pinned"
             if self._total >= max(1, global_limit):
                 return "global_inflight"
             if self._per_user.get(user_key, 0) >= max(1, user_limit):
@@ -349,7 +385,7 @@ class GatewayAdmission:
             capacity = self._owner_limit if owner_limit is None else owner_limit
             if capacity > 0 and not self._per_user.get(user_key, 0) and len(self._per_user) >= capacity:
                 return "owner_capacity"
-            if pool_can_acquire is not None and not pool_can_acquire():
+            if not pool_available:
                 return "owner_capacity"
             if conversation_key and self._per_conversation.get(conversation_key, 0) >= 1:
                 return "conversation_busy"
@@ -361,6 +397,16 @@ class GatewayAdmission:
             self._total += 1
         gateway_inflight(1)
         return ""
+
+    def _pin_blocks(self, conversation_key: str, request_id: str, execution_attempt_id: str, lease_epoch: int) -> bool:
+        pin = self._pins.get(conversation_key) if conversation_key and request_id else None
+        return pin is not None and (
+            pin.request_id, pin.execution_attempt_id, pin.lease_epoch
+        ) != (request_id, execution_attempt_id, lease_epoch)
+
+    def pin_blocks(self, conversation_key: str, request_id: str, *, execution_attempt_id: str, lease_epoch: int) -> bool:
+        with self._lock:
+            return self._pin_blocks(conversation_key, request_id, execution_attempt_id, lease_epoch)
 
     def release(self, user_key: str, *, conversation_key: str = "") -> None:
         with self._lock:
@@ -382,8 +428,95 @@ class GatewayAdmission:
                 "per_conversation": dict(self._per_conversation),
             }
 
+    # LLM: replace=True 只给权威来源（claim 领取成功、claim 拒绝时读到的持有者）；扫描推断只在空位时补登，不覆盖权威记录。
+    # 函数用途: 登记某会话车道钉给哪条原请求，返回登记后生效的钉住记录。
+    def pin_conversation(self, conversation_key: str, pin: ConversationPin, *, replace: bool = True) -> ConversationPin | None:
+        if not conversation_key or not pin.request_id:
+            return None
+        with self._lock:
+            current = self._pins.get(conversation_key)
+            if current is None or (
+                replace and current.request_id == pin.request_id
+                and (pin.lease_epoch > current.lease_epoch or (
+                    pin.lease_epoch == current.lease_epoch and current.execution_attempt_id == pin.execution_attempt_id
+                ))
+            ):
+                self._pins[conversation_key] = current = pin
+            return current
+
+    # LLM: 只解除仍属同一原请求的钉住；迟到的旧收尾不能解掉后来者的钉住。
+    # 函数用途: 原请求 claim 结束（终态、回队释放、孤儿关闭）后解除会话钉住。
+    def release_conversation_pin(
+        self, conversation_key: str, request_id: str, *,
+        expected_attempt_id: str = "", expected_lease_epoch: int = 0,
+    ) -> bool:
+        with self._lock:
+            current = self._pins.get(conversation_key)
+            if current is None or (
+                current.request_id, current.execution_attempt_id, current.lease_epoch
+            ) != (request_id, expected_attempt_id, expected_lease_epoch):
+                return False
+            del self._pins[conversation_key]
+            return True
+
+    # LLM: 只拷贝内存字典；调用方在锁外核对原请求是否仍在队列，再用 drop_stale_pins 按原对象复核后删除。
+    # 函数用途: 返回当前全部会话钉住的快照。
+    def conversation_pins(self) -> dict[str, ConversationPin]:
+        with self._lock:
+            return dict(self._pins)
+
+    # LLM: 锁外判定的过期钉住只有在仍是同一记录时才删除（版本复核），期间被重新登记的新钉住保留。
+    # 函数用途: 删除锁外确认原请求已不在 inbox/processing 的钉住，返回删除条数。
+    def drop_stale_pins(self, stale: list[tuple[str, ConversationPin]]) -> int:
+        dropped = 0
+        with self._lock:
+            for conversation_key, pin in stale:
+                if self._pins.get(conversation_key) is pin:
+                    del self._pins[conversation_key]
+                    dropped += 1
+        return dropped
+
 
 admission = GatewayAdmission()
+
+
+# LLM: 迟导入避免 request_binding/recovery 与本模块循环；读取模块属性，测试替换 admission 后同样生效。
+#   replace=False 只用于“排位”类钉住（等普通持有者超时回队），不覆盖 claim 领取/拒绝得来的权威钉住。
+# 函数用途: 供其它模块按权威 claim 事实登记会话钉住。
+def pin_gateway_conversation(
+    payload: dict, request_id: str, *, lease_epoch: int | None = None, thread_id: str = "",
+    execution_attempt_id: str | None = None, replace: bool = True,
+) -> None:
+    conversation_key = request_conversation_key(payload)
+    if conversation_key and request_id:
+        identity = gateway_conversation_execution_identity(payload) if payload.get("id") == request_id else {
+            "execution_attempt_id": "", "lease_epoch": 0,
+        }
+        admission.pin_conversation(
+            conversation_key,
+            ConversationPin(
+                request_id, identity["lease_epoch"] if lease_epoch is None else lease_epoch, thread_id,
+                identity["execution_attempt_id"] if execution_attempt_id is None else execution_attempt_id,
+            ),
+            replace=replace,
+        )
+
+
+def release_gateway_conversation_pin(
+    payload: dict, request_id: str, *,
+    expected_attempt_id: str | None = None, expected_lease_epoch: int | None = None,
+) -> bool:
+    conversation_key = request_conversation_key(payload)
+    if not conversation_key or not request_id:
+        return False
+    identity = gateway_conversation_execution_identity(payload) if payload.get("id") == request_id else {
+        "execution_attempt_id": "", "lease_epoch": 0,
+    }
+    return admission.release_conversation_pin(
+        conversation_key, request_id,
+        expected_attempt_id=identity["execution_attempt_id"] if expected_attempt_id is None else expected_attempt_id,
+        expected_lease_epoch=identity["lease_epoch"] if expected_lease_epoch is None else expected_lease_epoch,
+    )
 
 
 def request_user_key(payload: dict) -> str:
@@ -507,32 +640,31 @@ def dispatch_pending_requests(
     ensure_gateway_folders(paths)
     if hold_reason:
         for request in _iter_pending_requests(paths):
-            _record_admission_wait(request, reason=hold_reason, paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+            if request.busy:
+                continue
+            with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+                _record_admission_wait(request, reason=hold_reason, paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
         return 0
     if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
         return 0
     claimed = 0
     blocked = 0
     deferred_present = False
-    for request in _iter_pending_requests(paths):
-        from .multiprocess_unroutable_closeout import resume_unroutable_closeout
-        from .queued_steer_expiry import resume_expired_steer
-
-        # 已封存退休答复先偿还补交责任；不能被steer专用校验或恢复退避截走。
-        resumed = resume_unroutable_closeout(paths, request.path, admission_gate=admission_gate)
-        if resumed is None:
-            resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
-        if resumed is not None:
-            blocked += int(resumed == "blocked")
-            continue
-        if _request_deferred_until_later(request):
+    requests = _iter_pending_requests(paths)
+    pins = _reconcile_conversation_pins(paths, requests) if admission_gate is None else {}
+    for request in _fair_dispatch_order(requests, pins, time.time()):
+        if request.busy:
+            # L02：记录锁忙只延后本条，不阻塞其余 owner；下一轮必扫。
             deferred_present = True
-            # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
-            _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
             continue
-        outcome = _admit_and_submit(paths, request, (limits, submit, admission_gate))
+        try:
+            with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+                outcome = _dispatch_pending_request(paths, request, (limits, submit, admission_gate))
+        except GatewayLockDeadlineExpired:
+            outcome = "busy"  # 本候选首锁在截止内未取得且未开工：只延后本条，继续扫描其余 owner
         claimed += 1 if outcome == "claimed" else 0
         blocked += 1 if outcome == "blocked" else 0
+        deferred_present = deferred_present or outcome in {"deferred", "busy", "raced"}
     if scan_gate is not None:
         # 被限流的请求在 inbox 不产生新 mtime:blocked>0 时视同"还有活",强制下轮重扫补位。
         scan_gate.record_scan(
@@ -540,6 +672,124 @@ def dispatch_pending_requests(
         )
     gateway_admission_blocked_set(blocked)
     return claimed
+
+
+# LLM: 单条候选的原派发顺序不变：先偿还封存补交，再看退避，最后准入；整段在候选自己的请求截止作用域内，
+#   首把锁有争用时按截止延后（返回 busy），不阻塞派发线程。
+# 函数用途: 派发一条待处理请求，返回 claimed/blocked/deferred/busy/expired/raced 之一。
+def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayRequest, lane: tuple) -> str:
+    from .multiprocess_unroutable_closeout import resume_unroutable_closeout
+    from .queued_steer_expiry import resume_expired_steer
+
+    admission_gate = lane[2]
+    # 已封存退休答复先偿还补交责任；不能被steer专用校验或恢复退避截走。
+    resumed = resume_unroutable_closeout(paths, request.path, admission_gate=admission_gate)
+    if resumed is None:
+        resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
+    if resumed is not None:
+        return "blocked" if resumed == "blocked" else "resumed"
+    if _request_deferred_until_later(request):
+        # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
+        _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+        return "deferred"
+    return _admit_and_submit(paths, request, lane)
+
+
+# LLM: L01 钉住表的派发前对账，全部在 GatewayAdmission 锁外完成：先按 processing→inbox 顺序 stat 原请求，
+#   原请求已不在两处的钉住按“同一记录”复核后删除；再把本轮 pending 中带写前车道绑定的请求补登为钉住
+#   （只在该会话没有钉住时补登，重启后重建同一依赖）。返回本轮仍持钉住的会话快照。
+# 函数用途: 让过期钉住不永久扣住后继，同时让重启后的扫描先于后继认出原请求。
+def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGatewayRequest]) -> dict[str, ConversationPin]:
+    pending_ids = {request.path.stem for request in requests}
+    stale = []
+    for conversation_key, pin in admission.conversation_pins().items():
+        if pin.request_id not in pending_ids and _pin_request_missing(paths, pin.request_id):
+            stale.append((conversation_key, pin))
+    if stale:
+        admission.drop_stale_pins(stale)
+    for request in requests:
+        binding = request.payload.get("conversation_claim") if request.payload else None
+        request_id = request.path.stem
+        if (isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
+                and binding.get("request_id") == request_id and binding.get("task_id") == f"gateway:{request_id}"):
+            pin_gateway_conversation(request.payload, request_id, thread_id=str(binding.get("thread_id") or ""), replace=False)
+        elif request.payload.get("id") == request_id and _pending_admission_attempt_id(request.payload):
+            pin_gateway_conversation(request.payload, request_id, replace=False)
+    return admission.conversation_pins()
+
+
+def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
+    name = f"{request_id}.json"
+    try:
+        with try_gateway_turn_transition(paths, request_id) as acquired:
+            if not acquired:
+                return False
+            for directory in (paths.processing, paths.inbox):
+                try:
+                    (directory / name).stat()
+                except FileNotFoundError:
+                    continue
+                return False
+            return True
+    except OSError:
+        return False
+
+
+# LLM: L04 只调整扫描内顺序，不改准入上限：到期、可运行、从未因处理租约失败（processing_failure_count==0，
+#   保留失败上限与坏请求隔离）的恢复请求，在持有会话钉住或等待满 GATEWAY_RECOVERY_AGING_SECONDS 后，
+#   每个 owner 每轮至多提升 GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT 条，按原 created_at 与新请求同级竞争；
+#   年龄取持久的 requeued_at/not_before_at，跨回队和重启保留。其余顺序与 _pending_request_entry_sort_key 一致。
+# 函数用途: 给本轮派发生成带老化与 owner 公平份额的顺序。
+def _fair_dispatch_order(
+    requests: list[_PendingGatewayRequest], pins: dict[str, ConversationPin], now: float,
+) -> list[_PendingGatewayRequest]:
+    shares: dict[str, int] = {}
+    promoted: set[str] = set()
+    for request in requests:
+        if not _recovery_promotable(request, pins, now):
+            continue
+        owner = request_user_key(request.payload)
+        if shares.get(owner, 0) >= GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT:
+            continue
+        shares[owner] = shares.get(owner, 0) + 1
+        promoted.add(request.path.stem)
+    if not promoted:
+        return requests
+
+    def order(request: _PendingGatewayRequest) -> tuple[int, float, str]:
+        rank, created_at, name = _pending_request_entry_sort_key(request)
+        return (1 if request.path.stem in promoted else rank, created_at, name)
+
+    return sorted(requests, key=order)
+
+
+# LLM: 只认结构化字段；坏计数按不可提升处理（不重置失败预算）。安全重启续跑本就排第一，不在此提升。
+# 函数用途: 判断一条恢复请求本轮是否可以按老化/钉住提升。
+def _recovery_promotable(request: _PendingGatewayRequest, pins: dict[str, ConversationPin], now: float) -> bool:
+    payload = request.payload
+    if request.busy or not payload or _pending_request_entry_sort_key(request)[0] != 2:
+        return False
+    if _request_deferred_until_later(request):
+        return False
+    failures = payload.get("processing_failure_count", 0)
+    if isinstance(failures, bool) or not isinstance(failures, int) or failures != 0:
+        return False
+    pin = pins.get(request_conversation_key(payload))
+    if pin is not None:
+        identity = gateway_conversation_execution_identity(payload)
+        return (
+            pin.request_id == request.path.stem
+            and pin.execution_attempt_id == identity["execution_attempt_id"]
+            and pin.lease_epoch == identity["lease_epoch"]
+        )
+    ready_since = 0.0
+    for key in ("requeued_at", "not_before_at"):
+        try:
+            ready_since = max(ready_since, float(payload.get(key) or 0.0))
+        except (TypeError, ValueError):
+            return False
+    ready_since = ready_since or _request_created_at(payload, request.path)
+    return now - _recovery_first_eligible_at(payload, ready_since) >= GATEWAY_RECOVERY_AGING_SECONDS
 
 
 
@@ -564,19 +814,32 @@ def _admit_and_submit(
         queued_steer_pre_acquire,
     )
 
-    blocked_reason = admission.try_acquire_report(
-        user_key,
-        limits.user_inflight,
-        limits.global_inflight,
-        conversation_key=conversation_key,
-        owner_limit=limits.owner_inflight or None,
-        pool_can_acquire=partial(limits.pool_can_acquire, request.payload) if limits.pool_can_acquire is not None else None,
-        pre_acquire=partial(queued_steer_pre_acquire, paths, request.payload),
-    )
+    # L02：结束目标/封存终态等记录事实在准入互斥之外读（受候选截止约束，锁忙按 target_turn_unavailable 排队）。
+    blocked_reason = queued_steer_pre_acquire(paths, request.payload)
+    if not blocked_reason:
+        blocked_reason = admission.try_acquire_report(
+            user_key,
+            limits.user_inflight,
+            limits.global_inflight,
+            conversation_key=conversation_key,
+            owner_limit=limits.owner_inflight or None,
+            pool_can_acquire=partial(limits.pool_can_acquire, request.payload) if limits.pool_can_acquire is not None else None,
+            request_id=request.path.stem,
+            **gateway_conversation_execution_identity(request.payload),
+        )
+        if not blocked_reason and _steer_targets_turn(request.payload):
+            # 目标回合可能在锁外读之后、占到会话名额之前结束；持名额复核一次，结束则归还名额走原过期收口。
+            try:
+                blocked_reason = queued_steer_pre_acquire(paths, request.payload)
+            except BaseException:
+                admission.release(user_key, conversation_key=conversation_key)
+                raise
+            if blocked_reason:
+                admission.release(user_key, conversation_key=conversation_key)
     if blocked_reason == "expired_target_turn":
         try:
             with gateway_turn_transition(paths, request.path.stem):
-                expired = expire_queued_steer_locked(paths, request.path, request.payload, retain_inbox=True)
+                expired = expire_queued_steer_locked(paths, request.path, request.payload, retain_inbox=True, blocking=False)
             if expired is not None:
                 return "expired" if project_expired_steer(paths, request.path.stem) else "blocked"
             return "raced"
@@ -588,25 +851,25 @@ def _admit_and_submit(
         _record_admission_wait(request, reason=blocked_reason)
         return "blocked"
     handed_off = False
-    scheduler = gateway_conversation_scheduler(paths)
     reserved = None
-    if scheduler is not None:
-        from ..conversation.conversation_actor import Admit
-
-        reserved = Admit(user_key, conversation_key or request.path.stem, request.path.stem)
-        if scheduler.sequencer.decide(reserved).action != "admit":
-            admission.release(user_key, conversation_key=conversation_key)
-            _record_admission_wait(request, reason="conversation_busy")
-            return "blocked"
     try:
-        claim = claim_request(paths, request.path)
+        scheduler = gateway_conversation_scheduler(paths)
+        if scheduler is not None:
+            from ..conversation.conversation_actor import Admit
+
+            candidate = Admit(user_key, conversation_key or request.path.stem, request.path.stem)
+            if scheduler.sequencer.decide(candidate).action != "admit":
+                _record_admission_wait(request, reason="conversation_busy")
+                return "blocked"
+            reserved = candidate
+        claim = claim_request(paths, request.path, admission_snapshot=request.payload)
         if claim is None:
-            return "raced"  # 别的扫描抢先认领了:坑退回
+            return "raced"
         submit(claim, user_key, conversation_key)
         handed_off = True
     finally:
         if not handed_off:
-            # 移交前任何出口都不能漏坑;已认领请求留在 processing,由恢复扫描收尸。
+            # 移交前任何出口都归还名额。已认领请求由原恢复流程继续负责。
             admission.release(user_key, conversation_key=conversation_key)
             if reserved is not None:
                 from ..conversation.conversation_actor import TurnFinished
@@ -614,6 +877,33 @@ def _admit_and_submit(
                 scheduler.post(TurnFinished(reserved.owner_key, reserved.conversation_key, reserved.request_id))
     return "claimed"
 
+
+
+def _admission_record_identity(payload: dict) -> tuple:
+    metadata = payload.get("metadata")
+    target = metadata.get("expected_turn_id") if isinstance(metadata, dict) else None
+    return (
+        payload.get("id"), payload.get("kind"), request_user_key(payload), request_conversation_key(payload),
+        gateway_conversation_execution_identity(payload), target,
+    )
+
+
+def gateway_admission_snapshot_matches(path: Path, expected: dict, current: dict) -> bool:
+    if _admission_record_identity(expected) != _admission_record_identity(current):
+        return False
+    if _request_deferred_until_later(_PendingGatewayRequest(path, current)):
+        return False
+    return not admission.pin_blocks(
+        request_conversation_key(current), path.stem, **gateway_conversation_execution_identity(current),
+    )
+
+
+# LLM: 只看结构化 metadata.expected_turn_id；是否真能过期仍由 queued_steer_pre_acquire 按原合同判定。
+# 函数用途: 判断请求是否是指向某个目标回合的排队插话，需要在占到会话名额后复核目标。
+def _steer_targets_turn(payload: dict) -> bool:
+    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+    target = metadata.get("expected_turn_id") if isinstance(metadata, dict) else None
+    return isinstance(target, str) and bool(target.strip())
 
 
 # LLM: 内存快照只可省略同原因节流写；真正写入仍沿原T→JSON重读/CAS，不能用扫描正文覆盖当前身份。
@@ -748,7 +1038,7 @@ def _process_gateway_requests(
     processed = 0
     deferred_present = False
     for request in _iter_pending_requests(paths):
-        if _request_deferred_until_later(request):
+        if request.busy or _request_deferred_until_later(request):
             deferred_present = True
             continue
         if _process_gateway_request_path(agent, paths, request.path, worker_id):
@@ -844,8 +1134,15 @@ def _cache_verified_pending_payload(request_path: Path, payload: dict[str, Any])
 # LLM: 被替换的reader完整旁路；热命中在锁外深拷贝且再次核对伴随.lock安全性，返回副本永不暴露缓存嵌套对象。
 # 函数用途: 加速扫描/排序的payload读取，未命中或探针失败仍沿原文件锁和错误报告读取。
 def _read_pending_request_payload(request_path: Path, *, context: str) -> dict[str, Any]:
+    return _read_pending_request_report(request_path, context=context).payload
+
+
+# LLM: L02 扫描读在派发截止作用域内进行：记录锁忙时只得到 lock_busy 报告，调用方把该条标记为忙并延后，
+#   不在派发线程上等单条记录；其余缓存/替身读口语义与 _read_pending_request_payload 一致。
+# 函数用途: 读取一条 pending 记录并保留锁忙分类。
+def _read_pending_request_report(request_path: Path, *, context: str):
     if read_json_file_report is not _DEFAULT_READ_JSON_FILE_REPORT:
-        return read_json_file_report(request_path, context=context).payload
+        return read_json_file_report(request_path, context=context)
     key = _pending_scan_cache_key(request_path)
     if key is not None:
         with _PENDING_SCAN_CACHE_LOCK:
@@ -855,7 +1152,7 @@ def _read_pending_request_payload(request_path: Path, *, context: str) -> dict[s
         if cached is not None:
             if _lock_sidecar_is_safe(request_path):
                 try:
-                    return copy.deepcopy(cached)
+                    return GatewayJsonReadReport(copy.deepcopy(cached))
                 except RecursionError:
                     pass
             with _PENDING_SCAN_CACHE_LOCK:
@@ -863,7 +1160,7 @@ def _read_pending_request_payload(request_path: Path, *, context: str) -> dict[s
     report = read_json_file_report(request_path, context=context)
     if report.load_error is None and not report.lock_busy and isinstance(report.payload, dict) and report.payload:
         _cache_verified_pending_payload(request_path, report.payload)
-    return report.payload
+    return report
 
 
 # LLM: 只清本inbox路径分量内未见项，不按字符串前缀误伤相邻队列；锁内只遍历推导容量内的缓存，不做文件IO。
@@ -876,14 +1173,17 @@ def _prune_pending_scan_cache(inbox: Path, seen_paths: set[str]) -> None:
 
 
 # LLM: 缓存只加速静态payload读取，保留原排序与逐拍延迟判定；扫描完成清已消失项，claim和等待更新仍各走原锁内复读。
+#   L02：每条记录的读取各自受派发截止约束，锁忙的记录标成 busy（空正文）留到下一轮，不让一把记录锁挡住整轮扫描。
 # 函数用途: 返回隔离的待处理请求快照，并清本队列不再存在的缓存。
 def _iter_pending_requests(paths: GatewayPaths) -> list[_PendingGatewayRequest]:
     entries = []
     seen_paths = set()
     for request_path in paths.inbox.glob("*.json"):
         seen_paths.add(str(request_path))
-        payload = _read_pending_request_payload(request_path, context="gateway.worker.pending_scan.read")
-        entries.append(_PendingGatewayRequest(request_path, payload))
+        with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+            report = _read_pending_request_report(request_path, context="gateway.worker.pending_scan.read")
+        busy = bool(getattr(report, "lock_busy", False))
+        entries.append(_PendingGatewayRequest(request_path, {} if busy else report.payload, busy))
     _prune_pending_scan_cache(paths.inbox, seen_paths)
     return sorted(entries, key=_pending_request_entry_sort_key)
 
@@ -1492,6 +1792,35 @@ def _requeue_history_preparation(context, paths, pending):
     return requeued
 
 
+# LLM: L01 车道让出只发生在取得 claim 之前（未调模型/工具，effect=not_started）：沿原代次短事务回队，保留优先级与
+#   原 created_at（排位/年龄不丢），worker 返回后由原 executor 归还内存准入名额。
+#   - 挡路的是另一条 Gateway 钉住请求：会话已钉给它（_gateway_lane_refused），本请求留 inbox 不占名额，等它终态；
+#   - 等自己仍被别处持有的钉住 claim 到期：不碰 claim（conversation_store=None），钉住保持给本请求；
+#   - 等普通后台持有者到期：把会话钉给本请求，后到的同会话请求不能趁回队空档插到它前面。
+# 函数用途: 将等车道超时或被钉住挡住的已认领请求放回 inbox，并维持会话内顺序。
+def _requeue_lane_deferred(context, paths, deferred):
+    from ..conversation.run_claim import ConversationLaneDeferred
+    from .queue_service import GatewayClaim
+    from .recovery import requeue_current_processing_request
+    from .request_binding import GatewayActiveTurnTransition
+
+    payload = context.request_payload
+    if type(deferred) is not ConversationLaneDeferred or payload.get('kind') != 'ask':
+        raise DataCorruptionError('GATEWAY_LANE_DEFERRED_IDENTITY_MISMATCH: original unstarted claim required')
+    claim = GatewayClaim(context.processing_path, context.request_id, str(payload.get('execution_attempt_id') or ''),
+                         payload.get('lease_epoch'), str(payload.get('lease_owner') or context.worker_id))
+    transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
+    own_holder = deferred.holder_task_id == f"gateway:{context.request_id}"
+    requeued = requeue_current_processing_request(
+        paths, claim, transition, not_before_at=time.time() + GATEWAY_LANE_DEFER_SECONDS, preserve_priority=True,
+        deferred_reason=f"{deferred.error_code}:{deferred.reason}",
+        conversation_store=None if own_holder else context.agent.conversation_store,
+        preserve_pin_identity=deferred.reason != "conversation_pinned")
+    if requeued:
+        _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
+    return requeued
+
+
 # LLM: Only pre-business acquisition calls this; original T/P5 gate plus JSON lease/fingerprint CAS retain identity and reject pending/terminal collisions.
 # 函数用途: 将尚未开始业务的同一claim回到inbox，成功退出原transition后释放内存actor，不生成终态或释放持久P3。
 def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_payload: dict) -> bool:
@@ -1528,6 +1857,7 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
 # LLM: Caller holds the atomic owner lease through business and canonical settlement; post-business capacity errors must never trigger requeue/replay.
 # 函数用途: 在已固定的owner租用内执行和收尾，保留审批债务、未知结果与SQLite作用域的原边界。
 def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple) -> bool:
+    from ..conversation.run_claim import ConversationLaneDeferred
     from .request_binding import record_gateway_request_stage
     from .request_errors import GatewayHistoryPreparationPending
     from .request_transactions import request_transaction_ports_scope
@@ -1552,10 +1882,12 @@ def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, pat
         try:
             try:
                 response = _process_claimed_gateway_request(context)
-            except GatewayHistoryPreparationPending as pending:
+            except (GatewayHistoryPreparationPending, ConversationLaneDeferred) as pending:
                 if retirement_observation.pending_error is not None:
                     _raise_with_pending_approval_retirement(pending, retirement_observation)
                 try:
+                    if type(pending) is ConversationLaneDeferred:
+                        return _requeue_lane_deferred(context, paths, pending)
                     return _requeue_history_preparation(context, paths, pending)
                 except InterruptedError:
                     # stop 可在准备完成与回队间到达；只有仍是原代次的明确取消才走既有取消收尾。
@@ -1740,6 +2072,35 @@ def _request_lease_epoch(request_payload: dict) -> int:
         return max(0, int(request_payload.get("lease_epoch") or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _pending_admission_attempt_id(payload: dict) -> str:
+    pending = payload.get("pending_admission_attempt")
+    if (isinstance(pending, dict) and pending.get("request_id") == payload.get("id")
+            and type(pending.get("lease_epoch")) is int and pending["lease_epoch"] == _request_lease_epoch(payload)):
+        attempt = pending.get("execution_attempt_id")
+        if isinstance(attempt, str):
+            return attempt
+    return ""
+
+
+def gateway_conversation_execution_identity(payload: dict) -> dict[str, str | int]:
+    """投影执行代次，包括已回队请求的准入或恢复身份。"""
+    lease_epoch = _request_lease_epoch(payload)
+    attempt_id = payload.get("execution_attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        attempt_id = _pending_admission_attempt_id(payload)
+        if not attempt_id:
+            marker = payload.get("active_turn_recovery")
+            attempt_id = (
+                marker.get("dead_execution_attempt_id")
+                if isinstance(marker, dict) and marker.get("schema_version") == "gateway_active_turn_recovery.v1"
+                and marker.get("request_id") == payload.get("id") else ""
+            )
+    return {
+        "execution_attempt_id": attempt_id if isinstance(attempt_id, str) else "",
+        "lease_epoch": lease_epoch,
+    }
 
 
 # LLM: 供应商故障重排的统一出口：从响应标记读次数与错误码，调 recovery 写回队列；重排失败返回 False，

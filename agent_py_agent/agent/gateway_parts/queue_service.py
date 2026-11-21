@@ -21,9 +21,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
+    GatewayLockDeadlineExpired,
     gateway_request_fingerprint,
     gateway_response_path,
     gateway_turn_transition,
@@ -245,11 +246,35 @@ def ensure_gateway_folders(paths: GatewayPaths) -> None:
     paths.responses.mkdir(parents=True, exist_ok=True)
 
 
-def settle_pending_stop_locked(paths: GatewayPaths, path: Path, payload: dict) -> bool:
-    """在原 T 内结算从未领取的停止回合，保留原请求身份及唯一终态。"""
+class QueuedStopCleanupPending(RecoverableRuntimeError):
+    error_code = "GATEWAY_QUEUED_STOP_CLEANUP_PENDING"
+
+
+def finish_settled_pending_stop_locked(payload: dict, request_id: str, conversation_store: object | None) -> None:
+    """以调用方在原 T 内核实的排队终态重试原车道清理。"""
+    from .recovery import _finish_gateway_conversation_claim
+    from .request_worker import release_gateway_conversation_pin
+
+    try:
+        _finish_gateway_conversation_claim(payload, request_id, conversation_store, release_pin=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise QueuedStopCleanupPending(
+            f"排队取消已提交，原车道清理待确认（{type(exc).__name__}）。请刷新该回合状态或重新请求停止原回合。"
+        ) from exc
+    release_gateway_conversation_pin(payload, request_id)
+
+
+def settle_pending_stop_locked(
+    paths: GatewayPaths, path: Path, payload: dict, *, conversation_store: object | None = None,
+) -> bool:
+    """在原 T 内发表唯一排队终态，并同步清理原执行车道。"""
     if (path.parent != paths.inbox or payload.get("id") != path.stem
             or payload.get("status", "pending") != "pending" or payload.get("cancel_requested") is not True
-            or payload.get("turn_phase") != "closing" or payload.get("execution_attempt_id")):
+            or payload.get("turn_phase") != "closing" or payload.get("execution_attempt_id")
+            or (paths.processing / path.name).exists()):
+        return False
+    if payload.get("conversation_claim") is not None and conversation_store is None:
+        # 缺原 owner 的存储时由原停止入口重新解析归属后收口。
         return False
     from .recovery import (
         _commit_gateway_terminal_request,
@@ -262,12 +287,15 @@ def settle_pending_stop_locked(paths: GatewayPaths, path: Path, payload: dict) -
     stopped_at = payload.get("cancel_requested_at")
     response = {
         "id": path.stem, "ok": False, "status": "cancelled", "response": "",
-        "error_code": "CANCELLED", "error": "回合在开始执行前已取消。",
+        "error_code": "CANCELLED", "error": "已取消排队中的回合。",
+        "cancel_stage": "queued",
         "ended_at": stopped_at, "updated_at": stopped_at,
         "channel_delivery": silent_user_stop_delivery(),
     }
     terminal = _terminal_gateway_request_payload(path.stem, payload, response)
+    # 终态先发表。进程若在车道清理前退出，既有终态可证明请求不会再执行；后继或原停止重试可安全收回车道。
     _commit_gateway_terminal_request(paths, path, gateway_terminal_projection_folder(paths, response), path.stem, terminal)
+    finish_settled_pending_stop_locked(terminal, path.stem, conversation_store)
     notify_committed(paths, path.stem, "terminal")
     return True
 
@@ -281,6 +309,7 @@ def claim_request(
     worker_snapshot=None,
     coordinator_snapshot=None,
     claim_mode: str = "queue_worker",
+    admission_snapshot: dict | None = None,
 ) -> GatewayClaim | None:
     from contextlib import ExitStack
 
@@ -315,10 +344,15 @@ def claim_request(
             from .multiprocess_coordinator_claim import coordinator_claim_scope
 
             claim_scopes.enter_context(coordinator_claim_scope(paths, request_path, coordinator_snapshot))
-        report = read_json_file_report(
-            request_path,
-            context="gateway.claim.request.read",
-        )
+        options = {} if admission_snapshot is None else {"blocking": False}
+        report = read_json_file_report(request_path, context="gateway.claim.request.read", **options)
+        if admission_snapshot is not None:
+            from .request_worker import gateway_admission_snapshot_matches
+
+            if report.lock_busy:
+                raise GatewayLockDeadlineExpired("队列记录正在被更新，本次未领取；稍后重新核对同一请求。")
+            if not gateway_admission_snapshot_matches(request_path, admission_snapshot, report.payload):
+                return None
         if report.load_error is not None or not report.payload:
             from .owner_retention import gateway_terminal_exists
             if gateway_terminal_exists(paths, request_path.name):

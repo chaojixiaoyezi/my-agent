@@ -31,7 +31,7 @@ from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES
-from .http_lanes import HTTP_STOP_LANE_ROUTES, HTTPLaneRouter, lane_queue_ms
+from .http_lanes import HTTP_STOP_LANE_ROUTES, HTTPLaneRouter, http_enqueued_at, lane_queue_ms
 from .multiprocess_http_transport import (
     HTTPBirthGateBusy,
     http_request_work_scope,
@@ -255,9 +255,11 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._reject_overloaded_request(request)
             return
         token = lane_queue_ms.set(int((start - enqueued_at) * 1000))
+        enqueue_token = http_enqueued_at.set(enqueued_at)
         try:
             self._finish_http_request(request, client_address)
         finally:
+            http_enqueued_at.reset(enqueue_token)
             lane_queue_ms.reset(token)
             self.shutdown_request(request)
 

@@ -864,7 +864,31 @@ def _stop_request_owner_matches(payload, scope):
     return (owner is None or owner == scope.resolved_owner) and _request_matches_scope(payload, scope)
 
 
-def _stop_queued_turns(paths: GatewayPaths, scope: GatewayControlScope, thread_ids: tuple[str, ...]) -> int:
+def _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, conversation_store) -> bool:
+    from .queue_service import finish_settled_pending_stop_locked
+    from .request_worker import gateway_conversation_execution_identity
+    from .response_renderer import read_gateway_terminal_envelope_report
+
+    if expected is None or conversation_store is None:
+        return False
+    report = read_gateway_terminal_envelope_report(
+        paths.terminal / f"{request_id}.json", request_id=request_id, include_sealed=True,
+    )
+    payload = report.payload
+    result = payload.get("terminal_response")
+    if (report.load_error is not None or not isinstance(result, dict)
+            or result.get("cancel_stage") != "queued" or result.get("status") != "cancelled"
+            or not _stop_request_owner_matches(payload, scope)
+            or _stop_request_thread_id(payload) not in thread_ids
+            or gateway_conversation_execution_identity(payload)["execution_attempt_id"] != expected.execution_attempt_id):
+        return False
+    finish_settled_pending_stop_locked(payload, request_id, conversation_store)
+    return True
+
+
+def _stop_queued_turns(
+    paths: GatewayPaths, scope: GatewayControlScope, thread_ids: tuple[str, ...], *, conversation_store=None,
+) -> int:
     """在原 T 下重读 inbox 或同一请求的待启动 claim，再提交原取消事实。"""
     if scope.metadata.get("target_control_message_id"):
         return 0
@@ -883,6 +907,8 @@ def _stop_queued_turns(paths: GatewayPaths, scope: GatewayControlScope, thread_i
             continue
         with gateway_turn_transition(paths, request_id):
             if gateway_terminal_exists(paths, row.path.name):
+                if _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, conversation_store):
+                    cancelled += 1
                 continue
             path = row.path
             claimed = not path.exists()
@@ -904,8 +930,17 @@ def _stop_queued_turns(paths: GatewayPaths, scope: GatewayControlScope, thread_i
                     or (claimed and payload.get("conversation_runtime"))
                     or (not claimed and payload.get("status", "pending") != "pending")):
                 continue
+            if expected is not None:
+                from .request_worker import gateway_conversation_execution_identity
+
+                attempt = gateway_conversation_execution_identity(payload)["execution_attempt_id"]
+                if attempt and expected.execution_attempt_id != attempt:
+                    continue
+            settle_now = not claimed and (payload.get("route") or payload.get("conversation_claim")
+                                           or payload.get("lease_epoch"))
             marked, _, _ = _mark_request_stopping_locked(
-                fresh, scope, queued_paths=paths if not claimed and payload.get("route") else None,
+                fresh, scope, queued_paths=paths if settle_now else None,
+                conversation_store=conversation_store,
             )
             if not marked:
                 continue
@@ -935,7 +970,7 @@ def _execute_stop(agent, paths, scope, command):
         "include_unbound_stop_turns": current_id in thread_ids or (not current_id and not thread_ids),
         "unbound_stop_thread_id": current_id,
     })
-    queued = _stop_queued_turns(paths, scoped, thread_ids)
+    queued = _stop_queued_turns(paths, scoped, thread_ids, conversation_store=store)
     compact_stop = _stop_targeted_manual_compact(scope)
     if compact_stop is not None:
         return compact_stop
@@ -2518,14 +2553,16 @@ def _steer_active_request(
 # LLM: 租约回收把同一回合重排回 inbox 时没有活动执行者；只认同认证会话、精确回合号且带恢复标记的排队记录，
 #   沿原取消事务标记，worker 认领时按原取消路径收成 cancelled，不重跑目标；另按用户快照里的原 claim 名中断残留旧执行。
 # 函数用途: 停止一个已被重排、尚未重新认领的精确回合；不匹配时返回空交给原拒绝。
-def _stop_requeued_exact_turn(paths: GatewayPaths, scope: GatewayControlScope) -> ConversationControlResult | None:
+def _stop_requeued_exact_turn(
+    paths: GatewayPaths, scope: GatewayControlScope, *, conversation_store=None,
+) -> ConversationControlResult | None:
     expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
     turn_id = _steer_expected_turn_id(scope) or (expected.turn_id if expected is not None else "")
     if expected is None or expected.kind != "request" or not turn_id or expected.turn_id != turn_id:
         return None
     exact = fast_replace(scope, metadata={**scope.metadata, "include_unbound_stop_turns": True,
                                      "pending_stop_exact_requeue": True})
-    if not _stop_queued_turns(paths, exact, (expected.thread_id,)):
+    if not _stop_queued_turns(paths, exact, (expected.thread_id,), conversation_store=conversation_store):
         return None
     return ConversationControlResult("stop", True, "已停止当前会话正在执行的内容。", request_id=turn_id)
 
@@ -3081,7 +3118,7 @@ def _mark_request_stopping(
 def _mark_request_stopping_locked(
     active: _GatewayRequestRecord,
     scope: GatewayControlScope,
-    *, queued_paths: GatewayPaths | None = None,
+    *, queued_paths: GatewayPaths | None = None, conversation_store=None,
 ) -> tuple[bool, str, dict]:
     request_id = _record_id(active)
     updated_ref = [False]
@@ -3117,10 +3154,16 @@ def _mark_request_stopping_locked(
         if queued_paths is not None:
             from .queue_service import settle_pending_stop_locked
 
-            # 有分区路由的 worker 跳过已取消候选，直接发表原终态可避免重启留下只有取消标记的 P3。
-            committed = mark_cancel(dict(active.payload))
-            if updated_ref[0] and not settle_pending_stop_locked(queued_paths, active.path, committed):
-                return False, "排队回合的终态无法确认。", {}
+            # 已有取消标记的原排队记录可由同一 owner 补交其终态。
+            committed = dict(active.payload)
+            already_marked = committed.get("cancel_requested") is True and committed.get("turn_phase") == "closing"
+            if not already_marked:
+                committed = mark_cancel(committed)
+            if (already_marked or updated_ref[0]) and not settle_pending_stop_locked(
+                queued_paths, active.path, committed, conversation_store=conversation_store,
+            ):
+                return False, "排队回合的终态尚未提交，请重新核对原回合与所有者。", {}
+            updated_ref[0] = already_marked or updated_ref[0]
         else:
             committed = update_json_file_atomic(active.path, mark_cancel, require_existing=True)
     except FileNotFoundError:

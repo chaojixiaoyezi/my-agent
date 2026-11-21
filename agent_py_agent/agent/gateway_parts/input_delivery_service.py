@@ -43,8 +43,10 @@ from ..conversation.task_state import conversation_task_link_is_terminal
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .input_turn_retention import turn_ref_birth
 from .io import (
+    GatewayHTTPEffectReference,
     _json_file_version,
     _read_json_dict_unlocked_report,
+    bind_gateway_http_effect_reference,
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
@@ -381,8 +383,12 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, commit
         _validate_prepared_request(updated)
         if commit_receipt is None:
             write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
-            return updated
-        return commit_receipt(updated)
+            committed = updated
+        else:
+            committed = commit_receipt(updated)
+        bind_gateway_http_effect_reference(
+            GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
+        return committed
 
     return prepare_coordinator_input(paths, payload, prepare_request=prepare_request, commit=commit)
 
@@ -423,8 +429,11 @@ def read_gateway_input_receipt(
 
 # LLM: 调用方已持原T；只读原InputReceipt比较不可变完整输入和typed owner，缺回执明确沿旧无receipt合同，不补账、不重签、不从队列自洽归属授权。
 # 函数用途: 在准入前核对已有原回执与队列投影；返回是否存在回执，损坏/漂移原样拒绝。
-def require_gateway_prepared_identity(paths: GatewayPaths, payload: dict[str, Any]) -> bool:
-    receipt = read_gateway_input_receipt(paths, str(payload.get("id") or ""))
+def require_gateway_prepared_identity(
+    paths: GatewayPaths, payload: dict[str, Any], *, blocking: bool = True,
+) -> bool:
+    read_options = {} if blocking else {"blocking": False}
+    receipt = read_gateway_input_receipt(paths, str(payload.get("id") or ""), **read_options)
     if receipt is None:
         return False
     if not _prepared_input_matches(receipt, payload):

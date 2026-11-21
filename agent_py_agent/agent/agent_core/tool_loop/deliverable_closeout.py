@@ -21,7 +21,9 @@ _LEGACY_CHILD_KEYS = ("declared_output_refs", "output_files", "output_refs")
 _STATE_KEY = "deliverable_closeout_repairs"
 _REPORT_KEY = "declared_file_delivery"
 _ACCEPT_TOOL = "business_assets_versions_accept"
+# 限制一次交付收尾可要求的修复次数，避免缺失产物导致循环。
 _MAX_DELIVERABLE_REPAIR_COUNT = 2
+# 限制回执列出的缺失交付项数，保留其余项目的总数。
 _MISSING_PREVIEW_COUNT = 5
 # 多个权威声明对同一目标给出不同摘要时的标记；它不是十六进制摘要，任何文件都不会与之匹配。
 _CONFLICTING_DIGESTS = "conflicting-declared-digests"

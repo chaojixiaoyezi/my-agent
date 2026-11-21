@@ -1270,6 +1270,9 @@ def _provider_transient_requeued_payload(
                 "request_id": request_id,
                 "dead_execution_attempt_id": dead_attempt_id,
                 "requeued_at": now,
+                "first_eligible_at": _recovery_first_eligible_at(
+                    fresh, now + _provider_transient_resume_delay(resume.resume_count),
+                ),
                 "cause": "provider_transient_resume",
                 "unplanned_resume_count": _unplanned_resume_count(fresh),
                 "provider_resume_count": max(0, int(resume.resume_count)),
@@ -1320,12 +1323,24 @@ def _active_turn_recovery_marker(
         "request_id": request_id,
         "dead_execution_attempt_id": dead_attempt_id,
         "requeued_at": context.now,
+        "first_eligible_at": _recovery_first_eligible_at(
+            fresh, context.now + 10 if context.startup and not context.planned_restart else context.now,
+        ),
         "cause": _requeue_cause(context),
         "unplanned_resume_count": (
             _unplanned_resume_count(fresh) + (1 if _counts_as_unplanned_resume(context) else 0)
         ),
         "provider_resume_count": provider_resume_count(fresh),
     }
+
+
+def _recovery_first_eligible_at(payload: dict, next_eligible_at: float) -> float:
+    marker = payload.get("active_turn_recovery")
+    if isinstance(marker, dict) and marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA and marker.get("request_id") == payload.get("id"):
+        previous = marker.get("first_eligible_at")
+        if type(previous) in (int, float) and math.isfinite(previous) and 0 < previous <= next_eligible_at:
+            return float(previous)
+    return next_eligible_at
 
 
 # LLM: 只有“启动恢复、且不是安全重启接班”的续跑计入续跑上限，和 _requeue_cause 的 gateway_restart 是同一个判断。
@@ -1655,9 +1670,11 @@ def repair_gateway_terminal_request(
 
 # LLM: Release only the host-bound request's running recovery claim, using the already scoped
 # store and atomic task selector. No model calls, path guessing, or replacement-attempt recovery.
+#   L01：claim 结束成功后同步解除内存会话钉住（只解除同一原请求的钉住）；回队路径传 release_pin=False，
+#   原请求回到 inbox 仍保留排位（L04 重排保 pin），由终态或扫描对账解除。
 # 函数用途: 结束原请求遗留的执行权；旧清理不能释放其他请求、线程或普通后台的租约。
 def _finish_gateway_conversation_claim(
-    payload: dict, request_id: str, conversation_store: object | None,
+    payload: dict, request_id: str, conversation_store: object | None, *, release_pin: bool = True,
 ) -> None:
     binding = payload.get("conversation_claim")
     if binding is None:
@@ -1673,8 +1690,15 @@ def _finish_gateway_conversation_claim(
         raise DataCorruptionError("Gateway 执行车道引用与原请求不一致")
     if conversation_store is None:
         raise RuntimeError("Gateway 执行车道收尾缺少原用户会话存储")
+    from .request_worker import (
+        gateway_conversation_execution_identity,
+        release_gateway_conversation_pin,
+    )
+
+    identity = gateway_conversation_execution_identity(payload)
     conversation_store.claims.finish({
         "thread_id": binding["thread_id"],
+        "expected_gateway_execution_identity": identity,
         "expected_task_id": binding["task_id"],
         "recover_same_task_only": True,
         "status": {"failed": "failed", "cancelled": "cancelled", "interrupted": "cancelled"}.get(
@@ -1682,6 +1706,8 @@ def _finish_gateway_conversation_claim(
         ),
         "runtime_facts": {"execution_source": "gateway", "request_id": request_id},
     })
+    if release_pin:
+        release_gateway_conversation_pin(payload, request_id)
 
 
 # LLM: 插话持久操作经 guidance 领域组件； Sole terminal transition seals the response before exact claim/guidance cleanup. Failed
@@ -2073,7 +2099,7 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, te
 
 # LLM: 仅当前原执行者明确返回可重排后调用；原T/P5与精确lease CAS保护原processing→pending，非终态不释放P3或改request ID。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
-def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None):
+def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False):
     from .queue_service import GatewayClaim
     from .request_binding import GatewayActiveTurnTransition
 
@@ -2086,13 +2112,14 @@ def requeue_current_processing_request(paths, claim, transition, *, not_before_a
             or not isinstance(deferred_reason, str) or len(deferred_reason) > 128):
         raise DataCorruptionError("current processing requeue identity is invalid")
     return transition("requeue", lambda: _requeue_current_processing_locked(paths, claim, not_before_at,
-        preserve_priority=preserve_priority, deferred_reason=deferred_reason, conversation_store=conversation_store))
+        preserve_priority=preserve_priority, deferred_reason=deferred_reason, conversation_store=conversation_store,
+        preserve_pin_identity=preserve_pin_identity))
 
 
 
 # LLM: 原T已持有，transition已实读P5；再次核完整lease且不覆盖任何pending/terminal，异常不自动重放或制造释放回执。
 # 函数用途: 在精确执行代次仍一致时更新原运输状态并移动回pending。
-def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None):
+def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False):
     report = read_json_file_report(claim.path, context="gateway.recovery.current_requeue.read")
     fresh = report.payload
     if (report.load_error is not None or fresh.get("id") != claim.request_id
@@ -2105,7 +2132,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         raise DataCorruptionError("current processing requeue target already exists")
     if conversation_store is not None:
         # ask 的 pinned lane 原由终态收尾；准备回队先按原thread/task绑定释放，不能只删引用让下一片等待TTL。
-        _finish_gateway_conversation_claim(fresh, claim.request_id, conversation_store)
+        _finish_gateway_conversation_claim(fresh, claim.request_id, conversation_store, release_pin=False)
     requeued = dict(fresh, status="pending", not_before_at=not_before_at)
     if not preserve_priority:
         requeued.update(priority="background", requeued_at=time.time())
@@ -2113,11 +2140,26 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         requeued["deferred_at"] = time.time()
     if deferred_reason:
         requeued["deferred_reason"] = deferred_reason
+    if preserve_pin_identity:
+        # 未开工的让槽只保留准入代次，不授予已接收用户输入的恢复语义。
+        requeued["pending_admission_attempt"] = {
+            "request_id": claim.request_id, "execution_attempt_id": claim.execution_attempt_id,
+            "lease_epoch": claim.lease_epoch,
+        }
+    else:
+        requeued.pop("pending_admission_attempt", None)
     for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at",
                 "lease_process_identity", "runtime_authority", "turn_phase", "conversation_claim"):
         requeued.pop(key, None)
     write_json_file_atomic(claim.path, requeued)
     claim.path.replace(target)
+    from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
+
+    # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
+    if preserve_pin_identity:
+        pin_gateway_conversation(requeued, claim.request_id)
+    elif conversation_store is not None:
+        release_gateway_conversation_pin(fresh, claim.request_id)
     return True
 
 

@@ -7,11 +7,13 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.fast_dataclass import fast_frozen
 from ..concurrency.interrupt import is_interrupted
+from ..concurrency.lock_order import LockLevel
 from ..conversation.authority import (
     CONVERSATION_AUDIT_PREPARE_ATTR,
     CONVERSATION_WORK_KIND_ATTR,
@@ -21,6 +23,7 @@ from ..conversation.control_commands import (
     conversation_task_attributes,
 )
 from ..conversation.run_claim import (
+    ConversationLaneDeferred,
     ConversationRunLaneRequest,
     claim_heartbeat_interval_seconds,
     conversation_run_lane,
@@ -29,6 +32,8 @@ from ..runtime_errors import DataCorruptionError
 from .io import (
     gateway_turn_transition,
     read_json_file_report,
+    try_gateway_turn_transition,
+    try_locked_file_transition,
     update_json_file_atomic,
 )
 from .multiprocess_coordinator_execution import current_coordinator_execution
@@ -53,6 +58,8 @@ MODEL_OBSERVATION_KEY = "model_selection_observation"
 CAPABILITY_OBSERVATION_KEY = "capability_presentation_observation"
 # 一条请求最多保留 8 条能力观测记录：正常每轮一次，防异常循环撑爆。
 _CAPABILITY_OBSERVATION_LIMIT_COUNT = 8
+# 前台请求等会话执行车道的最长秒数（L01）：到期归还准入名额、请求回队，不持名额无限等 claim。
+GATEWAY_CLAIM_WAIT_SECONDS = 30.0
 
 
 # LLM: 只更新同 request/transport attempt/epoch 的顶层遥测，不写签名 metadata、状态或租约；T→JSON 顺序保持。
@@ -440,9 +447,9 @@ class GatewayActiveTurnTransition:
                 with _runtime_commit_scope(self._worker_execution.gate, OwnerIdentity.local_main()) as rejection:
                     if rejection is not None:
                         raise WorkerDispatchError(rejection["reason"], "coordinator")
-                    yield
+                    yield payload
             else:
-                yield
+                yield payload
 
 
 # LLM: 观察标记属于原请求事实，仅准确 attempt/车道下可写；它不是模型选择、恢复权限或执行快照。
@@ -641,11 +648,18 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
         context.request_path, request_id, context.request,
         str(context.request.get("execution_attempt_id") or "").strip() or request_id,
     ).bind_conversation_claim(thread_id)
+    from .request_worker import gateway_conversation_execution_identity
+
+    execution_identity = gateway_conversation_execution_identity(context.request)
     store = agent.conversation_store
     config = getattr(agent, "config", None)
     ttl_seconds = max(1, int(getattr(config, "background_claim_ttl_seconds", 90) or 90))
     # 续约间隔只按 TTL 推导（约 1/3），不再读单独的心跳配置。
     interval_seconds = claim_heartbeat_interval_seconds(ttl_seconds=ttl_seconds)
+    transition = GatewayActiveTurnTransition(
+        context.request_path, request_id,
+        str(context.request.get("execution_attempt_id") or "").strip() or request_id,
+    )
     return conversation_run_lane(
         ConversationRunLaneRequest(
             store=store,
@@ -660,13 +674,132 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
             interrupt_check=is_interrupted,
             runtime_facts={"execution_source": "gateway", "request_id": request_id},
             recover_same_task_only=True,
-            acquire_transition=GatewayActiveTurnTransition(
-                context.request_path, request_id,
-                str(context.request.get("execution_attempt_id") or "").strip() or request_id,
-            ),
+            acquire_transition=partial(_pinned_lane_acquire, transition, thread_id, execution_identity),
             carries_user_input=True,
+            wait_seconds=GATEWAY_CLAIM_WAIT_SECONDS,
+            on_refused=partial(_gateway_lane_refused, context, thread_id),
+            gateway_execution_identity=execution_identity,
         )
     )
+
+
+# LLM: 领取仍在原请求 T 内经 GatewayActiveTurnTransition 核对精确代次；成功后才把会话钉给本请求（内存提示，
+#   权威仍是 claim 文件），后继在本请求终态前只能留在 inbox，不占准入名额。
+# 函数用途: 领取会话车道并在成功后登记会话钉住。
+def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, phase: str, operation):
+    from .request_worker import gateway_conversation_execution_identity, pin_gateway_conversation
+
+    with transition.scope(phase) as fresh:
+        if gateway_conversation_execution_identity(fresh) != expected_identity:
+            raise InterruptedError("Gateway 执行车道的请求代次已变化。")
+        claim = operation()
+        if claim is not None:
+            pin_gateway_conversation(fresh, transition.request_id, thread_id=thread_id)
+        return claim
+
+# LLM: L01 被拒处理只认结构化持有者摘要（store_claims._refusal_summary）：
+#   - 普通后台或本请求自己的旧 claim：返回 False，沿有截止的原等待；
+#   - 另一条 Gateway 钉住请求仍在 inbox/processing、T 锁忙、状态不明或其车道仍存活：钉住原请求并让出（不占名额回队）；
+#   - 原请求已在本队列终态（settled）或三处都不存在（missing），且持有者车道已不存活：在原请求 T 内按精确 claim_id
+#     结束这份孤儿钉住（迟到的原执行续约/收尾因 claim_id/task 不符成为空操作），返回 True 让调用方立即重试领取。
+# 函数用途: 处理前台车道领取被另一条 Gateway 钉住挡住的情形，只在有证据时关闭孤儿钉住。
+def _gateway_lane_refused(context: request_context.GatewayAskRunContext, thread_id: str, holder: dict) -> bool:
+    from .request_worker import (
+        gateway_conversation_execution_identity,
+        release_gateway_conversation_pin,
+        request_conversation_key,
+    )
+
+    holder_task = str(holder.get("task_id") or "")
+    holder_id = holder_task[len("gateway:"):] if holder_task.startswith("gateway:") else ""
+    if (holder.get("status") != "running" or holder.get("recover_same_task_only") is not True
+            or not holder_id or holder_id == context.request_id or Path(holder_id).name != holder_id):
+        return False
+    paths = gateway_paths_from_root(context.request_path.parent.parent.parent)
+    holder_identity = holder.get("gateway_execution_identity")
+    expected_pin = ({"expected_attempt_id": holder_identity["execution_attempt_id"],
+                     "expected_lease_epoch": holder_identity["lease_epoch"]}
+                    if isinstance(holder_identity, dict)
+                    and isinstance(holder_identity.get("execution_attempt_id"), str)
+                    and type(holder_identity.get("lease_epoch")) is int else None)
+    try:
+        with try_gateway_turn_transition(paths, holder_id) as acquired:
+            state = _gateway_pin_holder_state(paths, holder_id) if acquired else "unknown"
+            if state in {"settled", "missing"} and holder.get("holder_live") is not True:
+                closed = context.agent.conversation_store.claims.finish({
+                    "thread_id": thread_id,
+                    "claim_id": str(holder.get("claim_id") or ""),
+                    "expected_task_id": holder_task,
+                    "expected_gateway_execution_identity": holder_identity,
+                    "recover_same_task_only": True,
+                    "status": "failed",
+                    "error": {"type": "GatewayConversationPinOrphaned",
+                              "message": f"original gateway request {state}: {holder_id}"},
+                    "runtime_facts": {"execution_source": "gateway", "request_id": holder_id,
+                                      "pin_closed_by": context.request_id, "pin_close_reason": state},
+                }) is not None
+                if closed:
+                    if expected_pin is not None:
+                        # 只借当前线程的调度键，释放身份来自持有者原 claim。
+                        release_gateway_conversation_pin(context.request, holder_id, **expected_pin)
+                    return True
+            elif state == "active":
+                for folder in (paths.processing, paths.inbox):
+                    report = read_json_file_report(folder / f"{holder_id}.json", blocking=False)
+                    fresh = report.payload
+                    if (report.load_error is None and fresh.get("id") == holder_id
+                            and request_conversation_key(fresh) == request_conversation_key(context.request)
+                            and (expected_pin is None
+                                 or gateway_conversation_execution_identity(fresh) == holder_identity)):
+                        _project_current_holder_pin(context.agent.conversation_store, thread_id, holder, fresh)
+                        raise ConversationLaneDeferred("conversation_pinned", holder_task_id=holder_task)
+    except (OSError, DataCorruptionError):
+        # 证据或收尾写不确定，由原请求继续对账。
+        pass
+    if expected_pin is not None:
+        # T 忙时只借当前线程的调度键，持有者身份须在原 claim 锁内再次核对。
+        _project_current_holder_pin(context.agent.conversation_store, thread_id, holder, context.request)
+    raise ConversationLaneDeferred("conversation_pinned", holder_task_id=holder_task)
+
+
+def _project_current_holder_pin(store, thread_id, holder, payload):
+    from .request_worker import pin_gateway_conversation
+
+    identity = holder.get("gateway_execution_identity")
+    if identity is not None and (
+        not isinstance(identity, dict) or not isinstance(identity.get("execution_attempt_id"), str)
+        or type(identity.get("lease_epoch")) is not int
+    ):
+        return
+    options = ({"execution_attempt_id": identity["execution_attempt_id"], "lease_epoch": identity["lease_epoch"]}
+               if identity is not None else {})
+    claim_path = store.storage.background_claim_path(thread_id)
+    try:
+        with try_locked_file_transition(claim_path, category=LockLevel.TASK_STORE) as acquired:
+            if not acquired:
+                return
+            claim = store.claims.load(thread_id)
+            if (claim.get("status") != "running" or claim.get("claim_id") != holder.get("claim_id")
+                    or claim.get("gateway_execution_identity") != identity):
+                return
+            pin_gateway_conversation(
+                payload, holder["task_id"][len("gateway:"):], thread_id=thread_id, replace=False, **options,
+            )
+    except (OSError, KeyError, DataCorruptionError):
+        # 关闭、清理或读取异常均保留原调度决定，不重新发布未经核验的 pin。
+        return
+
+
+# LLM: 调用方持原请求 T；只 stat/读终态存在性，不读正文。终态判定异常（如终态未知）按 unknown 保守保留。
+# 函数用途: 判断钉住持有的原 Gateway 请求是仍在队列（active）、已终态（settled）还是完全不存在（missing）。
+def _gateway_pin_holder_state(paths, holder_id: str) -> str:
+    name = f"{holder_id}.json"
+    try:
+        if (paths.inbox / name).exists() or (paths.processing / name).exists():
+            return "active"
+        return "settled" if gateway_terminal_exists(paths, name) else "missing"
+    except (OSError, ValueError, DataCorruptionError):
+        return "unknown"
 
 
 # LLM: 只在仍存在且 request_id 一致的队列文件上原子更新 conversation_runtime，不覆盖租约或终态字段。

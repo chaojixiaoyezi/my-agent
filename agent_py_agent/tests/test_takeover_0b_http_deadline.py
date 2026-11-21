@@ -1,0 +1,348 @@
+"""L07 使用真实 Gateway handler、TCP 请求与原文件锁验证回执。"""
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection
+
+import pytest
+
+from agent_py_agent.agent.auth.manager import AuthManager
+from agent_py_agent.agent.auth.middleware import AuthMiddleware
+from agent_py_agent.agent.concurrency.lock_order import LockLevel
+from agent_py_agent.agent.conversation.control_commands import ConversationControlResult
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts import (
+    business_ui_http,
+    control_operation_service,
+    http_lanes,
+    http_service,
+)
+from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
+from agent_py_agent.agent.gateway_parts.business_stream_pool import BusinessStreamPool
+from agent_py_agent.agent.gateway_parts.control_operation_service import (
+    gateway_control_operation_path,
+)
+from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+    gateway_input_receipt_path,
+    reconcile_gateway_input_request,
+)
+from agent_py_agent.agent.gateway_parts.input_identity import http_input_identity
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_turn_transition,
+    locked_file_transition,
+    write_json_file_atomic,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_worker import ensure_gateway_folders
+from agent_py_agent.agent.settings import AgentConfig
+
+
+@pytest.fixture(params=[0, 2], ids=["shared-pool", "separate-lanes"])
+def server(tmp_path, monkeypatch, request):
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(http_lanes, "HTTP_STATUS_LANE_DEADLINE_SECONDS", 0.15)
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    service = http_service.GatewayHTTPServer(0, paths)
+    # 控制状态读取只需存在本机宿主，争用发生在读取回执时。
+    service.agent = object()
+    service.auth_middleware = AuthMiddleware(AuthManager(admin_user_id="admin", auth_enabled=True), auth_token="wire-test")
+    monkeypatch.setattr(http_service, "_server_instance", service)
+    listener = GatewayBoundedHTTPServer(
+        ("127.0.0.1", 0), http_service.GatewayHTTPHandler, control_lane_workers=request.param,
+    )
+    thread = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        bound = (listener.server_address, paths)
+        assert _request(bound, "GET", "/status")[0] == 200
+        yield bound
+    finally:
+        listener.shutdown()
+        listener.server_close()
+        service.stop()
+        thread.join(2)
+        assert not thread.is_alive()
+
+
+@contextmanager
+def _hold_lock(lock):
+    ready, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            ready.set()
+            release.wait(4)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(2)
+        yield
+    finally:
+        release.set()
+        thread.join(2)
+        assert not thread.is_alive()
+
+
+def _request(server, method, path, body=None, *, user=None):
+    headers = {"X-Gateway-Token": "wire-test"}
+    if user is not None:
+        headers.update({"X-Channel": "feishu", "X-User-Id": user})
+    client = HTTPConnection(*server[0], timeout=6)
+    started = time.monotonic()
+    try:
+        client.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+        response = client.getresponse()
+        return response.status, response.headers, response.read(), time.monotonic() - started
+    finally:
+        client.close()
+
+
+def _assert_prestart(response, *, head=False):
+    status, headers, raw, elapsed = response
+    assert status == 503
+    assert headers["Retry-After"] == "1"
+    assert elapsed < 1.2
+    if head:
+        assert not raw
+        assert int(headers["Content-Length"]) > 0
+    else:
+        body = json.loads(raw)
+        assert body["error_code"] == "GATEWAY_LOCK_BUSY"
+        assert body["effect_outcome"] == "not_started"
+        assert body["retryable"] is True
+
+
+@pytest.mark.parametrize("route", ["ask-legacy", "ask", "ask-nested", "result", "input-status", "control-status"])
+def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
+    _, paths = server
+    if route == "ask-legacy":
+        request_id = "legacy-wire"
+        monkeypatch.setattr(http_service, "_generate_request_id", lambda: request_id)
+        http_service._server_instance.agent = None
+        lock = locked_file_transition(paths.inbox / f"{request_id}.json")
+        method, path, body = "POST", "/ask", {"goal": "check legacy transport"}
+    elif route.startswith("ask"):
+        request_id, _ = http_input_identity(user_id="admin", channel="chat", conversation_id="default", message_id="wire")
+        receipt_path = gateway_input_receipt_path(paths, request_id)
+        if route == "ask-nested":
+            write_json_file_atomic(receipt_path, {"id": request_id})
+            lock = locked_file_transition(receipt_path)
+        else:
+            lock = gateway_turn_transition(paths, request_id)
+        method, path = "POST", "/ask"
+        body = {"goal": "check transport", "metadata": {"message_id": "wire"}}
+    else:
+        request_id = "gwctl-msg-" + "a" * 32 if route == "control-status" else "wire-held"
+        record = {
+            "result": lambda: paths.terminal / f"{request_id}.json",
+            "input-status": lambda: gateway_input_receipt_path(paths, request_id),
+            "control-status": lambda: gateway_control_operation_path(paths, request_id),
+        }[route]()
+        write_json_file_atomic(record, {"id": request_id})
+        lock = locked_file_transition(record)
+        method, path, body = "GET", f"/{route}/{request_id}", None
+    with _hold_lock(lock):
+        _assert_prestart(_request(server, method, path, body))
+    if route in {"ask", "ask-legacy"}:
+        assert not list(paths.inbox.glob("*.json"))
+        assert not gateway_input_receipt_path(paths, request_id).exists()
+
+
+def test_nested_prestart_budget_and_head_envelope(server, monkeypatch):
+    _, paths = server
+
+    def probe(handler, service):
+        with (locked_file_transition(paths.root / "outer", category=LockLevel.CG),
+              gateway_turn_transition(paths, "held")):
+            pytest.fail("截止后不应取得仍被占用的内层锁")
+
+    monkeypatch.setattr(business_ui_http, "handle_business_ui", probe)
+    with _hold_lock(gateway_turn_transition(paths, "held")):
+        _assert_prestart(_request(server, "HEAD", "/client/business/ui"), head=True)
+
+
+def test_started_input_replies_before_unlock_and_original_recovery_materializes_once(server):
+    _, paths = server
+    http_service._server_instance.agent = None
+    request_id, _ = http_input_identity(
+        user_id="owner-a", channel="feishu", conversation_id="default", message_id="cleanup",
+    )
+    queue_path = paths.inbox / f"{request_id}.json"
+    receipt_path = gateway_input_receipt_path(paths, request_id)
+    projection = RecoveryPendingIndex(paths.root)
+    write_json_file_atomic(paths.inbox / "other-owner.json", {"id": "other-owner", "user_id": "owner-b"})
+    ask = {"goal": "materialize once", "delivery_intent": "queue", "metadata": {"message_id": "cleanup"}}
+    with _hold_lock(locked_file_transition(queue_path)):
+        status, headers, data, elapsed = _request(server, "POST", "/ask", ask, user="owner-a")
+        assert elapsed < 1.2
+        assert status == 503 and headers.get("Retry-After") is None
+        body = json.loads(data)
+        assert body["effect_outcome"] == "unknown" and body["retryable"] is False
+        assert body["request_id"] == request_id
+        assert body["status_path"] == f"/input-status/{request_id}"
+        assert body["reconciliation_owner"] == "gateway_input_reconcile"
+        assert not queue_path.exists()
+        assert json.loads(receipt_path.read_text())["state"] == "pending"
+        assert [key for key, _ in projection.page("receipt")] == [request_id]
+        status, _, data, _ = _request(server, "GET", body["status_path"], user="owner-a")
+        assert status == 200 and json.loads(data)["input_state"] == "pending"
+        assert _request(server, "GET", "/result/other-owner", user="owner-b")[0] == 202
+        assert _request(server, "GET", "/status")[0] == 200
+    store = ConversationStore(paths.root / "conversation")
+    assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
+    version = (queue_path.stat().st_ino, queue_path.stat().st_mtime_ns, queue_path.read_bytes())
+    assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
+    assert (queue_path.stat().st_ino, queue_path.stat().st_mtime_ns, queue_path.read_bytes()) == version
+    assert [item.stem for item in paths.inbox.glob(f"{request_id}*.json")] == [request_id]
+
+
+
+def test_started_control_replies_before_unlock_and_status_closes_without_reexecution(server, tmp_path, monkeypatch):
+    _, paths = server
+    http_service._server_instance.agent = SimpleAgent(AgentConfig(model_backend="echo"), tmp_path / "control-agent")
+    effects = []
+    effect_path = paths.root / "control-effect.json"
+
+    def apply_once(_agent, _paths, command, _scope):
+        effects.append(command.kind)
+        write_json_file_atomic(effect_path, {"kind": command.kind, "effects": len(effects)})
+        with gateway_turn_transition(paths, "control-cleanup"):
+            return ConversationControlResult(command.kind, True, "已处理")
+
+    monkeypatch.setattr(control_operation_service, "execute_gateway_conversation_control", apply_once)
+    control = {"command": "/verbose on", "metadata": {"message_id": "control-cleanup"}}
+    with _hold_lock(gateway_turn_transition(paths, "control-cleanup")):
+        status, headers, data, elapsed = _request(server, "POST", "/control", control)
+        assert elapsed < 1.2 and status == 503 and headers.get("Retry-After") is None
+        body = json.loads(data)
+        assert body["effect_outcome"] == "unknown" and body["retryable"] is False
+        assert body["status_path"] == f"/control-status/{body['operation_id']}"
+        assert body["reconciliation_owner"] == "gateway_control_status_reconcile"
+        assert effects == ["verbose"]
+        durable = gateway_control_operation_path(paths, body["operation_id"])
+        assert json.loads(durable.read_text())["state"] == "executing"
+        assert _request(server, "GET", "/status")[0] == 200
+    status, _, data, _ = _request(server, "GET", body["status_path"])
+    assert status == 200 and json.loads(data)["control_state"] == "terminal_unknown"
+    version = (durable.stat().st_ino, durable.stat().st_mtime_ns, durable.read_bytes())
+    assert _request(server, "GET", body["status_path"])[0] == 200
+    assert (durable.stat().st_ino, durable.stat().st_mtime_ns, durable.read_bytes()) == version
+    assert _request(server, "POST", "/control", control)[0] in {200, 202}
+    assert effects == ["verbose"] and json.loads(effect_path.read_text())["effects"] == 1
+
+
+def _read_sse_frame(response):
+    frame = []
+    while line := response.readline():
+        if line == b"\n":
+            return b"".join(frame)
+        frame.append(line)
+    return b"".join(frame)
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["inline", "detached"])
+def test_committed_sse_retries_terminal_lock_without_second_headers(server, detached):
+    _, paths = server
+    service = http_service._server_instance
+    service.agent = None
+    if detached:
+        service.business_stream_pool = BusinessStreamPool(max_streams=2, per_owner_max=1, write_timeout_seconds=2)
+        service.business_stream_pool.start()
+    request_id = "held-stream"
+    write_json_file_atomic(paths.inbox / f"{request_id}.json", {"id": request_id})
+    terminal = paths.terminal / f"{request_id}.json"
+    write_json_file_atomic(terminal, {
+        "id": request_id, "schema_version": "gateway_terminal_request.v1",
+        "terminal_response": {"id": request_id, "ok": True},
+    })
+    client = HTTPConnection(*server[0], timeout=2)
+    try:
+        with _hold_lock(locked_file_transition(terminal)):
+            client.request("GET", f"/client/requests/{request_id}/events", headers={"X-Gateway-Token": "wire-test"})
+            response = client.getresponse()
+            assert response.status == 200
+            assert b"event: heartbeat" in _read_sse_frame(response)
+            assert b"event: heartbeat" in _read_sse_frame(response)
+            assert _request(server, "GET", "/status")[0] == 200
+        while frame := _read_sse_frame(response):
+            if b"event: terminal" in frame:
+                break
+        assert b"event: terminal" in frame and b"HTTP/" not in frame
+    finally:
+        client.close()
+
+
+
+def test_handler_still_unwinds_held_lock_after_sending_response(server, monkeypatch):
+    _, paths = server
+    left_handler = threading.Event()
+
+    def probe(handler, service):
+        handler._send_json(200, {"ok": True})
+        try:
+            with gateway_turn_transition(paths, "after-headers"):
+                pytest.fail("仍被占用的锁不应在原响应截止后授予")
+        finally:
+            left_handler.set()
+
+    monkeypatch.setattr(business_ui_http, "handle_business_ui", probe)
+    with _hold_lock(gateway_turn_transition(paths, "after-headers")):
+        status, _, data, _ = _request(server, "GET", "/client/business/ui")
+        assert status == 200 and json.loads(data)["ok"] is True
+        assert left_handler.wait(1.2)
+        assert _request(server, "GET", "/status")[0] == 200
+
+
+def test_contended_owner_does_not_block_unrelated_owner_or_status(server, monkeypatch):
+    _, paths = server
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.65)
+    request_id, _ = http_input_identity(
+        user_id="owner-a", channel="feishu", conversation_id="default", message_id="held-by-a",
+    )
+    write_json_file_atomic(paths.inbox / "request-b.json", {"id": "request-b", "user_id": "owner-b"})
+    receipt_path = gateway_input_receipt_path(paths, request_id)
+    waiting = threading.Event()
+    original = http_service.handle_ask
+
+    def observe(handler, service, id_factory):
+        waiting.set()
+        return original(handler, service, id_factory)
+
+    monkeypatch.setattr(http_service, "handle_ask", observe)
+    body = {"goal": "check concurrent owner isolation", "metadata": {"message_id": "held-by-a"}}
+    with ThreadPoolExecutor(1) as pool, _hold_lock(gateway_turn_transition(paths, request_id)):
+        ask = pool.submit(_request, server, "POST", "/ask", body, user="owner-a")
+        assert waiting.wait(1)
+        status, _, response, _ = _request(server, "GET", "/result/request-b", user="owner-b")
+        assert status == 202 and json.loads(response)["request_id"] == "request-b"
+        assert _request(server, "GET", "/status")[0] == 200
+        assert not ask.done()
+        _assert_prestart(ask.result(timeout=2))
+    assert not receipt_path.exists()
+    assert _request(server, "GET", "/result/request-b", user="owner-a")[0] == 403
+
+
+
+def test_first_input_shares_deadline_with_projection_lock(server):
+    _, paths = server
+    # 无模型宿主的普通本地队列仍走同一 input receipt / canonical projection writer。
+    http_service._server_instance.agent = None
+    projection = RecoveryPendingIndex(paths.root)
+    payload = {"goal": "check projection lock", "metadata": {"message_id": "projection"}}
+    request_id, _ = http_input_identity(
+        user_id="admin", channel="chat", conversation_id="default", message_id="projection",
+    )
+    with _hold_lock(locked_file_transition(projection.path)):
+        _assert_prestart(_request(server, "POST", "/ask", payload))
+        assert not gateway_input_receipt_path(paths, request_id).exists()
+        assert not (paths.inbox / f"{request_id}.json").exists()
+    assert projection.page("receipt") == ()
+    status, _, body, _ = _request(server, "POST", "/ask", payload)
+    assert status == 202 and json.loads(body)["request_id"] == request_id
+    assert [key for key, _ in projection.page("receipt")] == [request_id]

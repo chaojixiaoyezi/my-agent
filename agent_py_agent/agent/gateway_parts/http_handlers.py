@@ -10,7 +10,6 @@
 # 模块用途: 接收Gateway HTTP输入；原控制来源不变，通知快照独立报告绑定可信度与机器原因，不按文案裁决安全。
 from __future__ import annotations
 
-from ..common.json_io import write_private_json_file_atomic_no_newline
 from ..contracts.model_call_ledger import model_call_inflight_snapshot
 
 """Endpoint handlers used by the gateway HTTP server.
@@ -111,7 +110,16 @@ from .input_delivery_service import (
     reconcile_gateway_input_request,
 )
 from .input_identity import http_input_identity
-from .io import gateway_request_counts, read_json_file_report, write_json_file_atomic
+from .io import (
+    GatewayHTTPEffectReference,
+    GatewayLockDeadlineExpired,
+    bind_gateway_http_effect_reference,
+    gateway_http_effect_reference,
+    gateway_request_counts,
+    gateway_request_effect_started,
+    read_json_file_report,
+    write_json_file_atomic,
+)
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
 from .multiprocess_global_write import GlobalWriteError
 from .owner_retention import gateway_terminal_exists
@@ -240,6 +248,44 @@ def _usage_accounting_diagnostics() -> dict[str, Any]:
 #   不投影 owner、请求身份或正文；模型仅公开配置可用布尔值，默认模型名称只给可信来源。
 #   派发卡死使用与心跳相同的纯投影及本次pending计数，不领取诊断episode、不触发采集或写盘。
 # 函数用途: 汇总公开 Gateway 状态、在途模型调用数、本机凭据状态和本次启动以来的无凭据回环计数，不含请求编号或身份。
+# L07 开工前锁忙 503 建议客户端等待的秒数（Retry-After）。
+GATEWAY_LOCK_BUSY_RETRY_AFTER_SECONDS = 1
+
+
+def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = None) -> None:
+    started = gateway_request_effect_started() or (error is not None and error.effect_outcome != "not_started")
+    outcome = "unknown" if started else "not_started"
+    details = {}
+    reference = gateway_http_effect_reference() if started else None
+    if reference is not None:
+        identifier_key, status_route = {
+            "control": ("operation_id", "/control-status/"),
+            "input": ("request_id", "/input-status/"),
+            "request": ("request_id", "/result/"),
+        }[reference.kind]
+        details.update({identifier_key: reference.identifier, "status_path": status_route + reference.identifier})
+        if reference.reconciliation_owner:
+            details["reconciliation_owner"] = reference.reconciliation_owner
+    if started:
+        message = ("Gateway 写入结果待确认，请通过 status_path 查询原回执。"
+                   if reference is not None else "Gateway 已进入写入，结果待确认。请核对原操作状态后再处理。")
+    else:
+        message = "Gateway 记录正忙，本次未执行，请稍后用同一请求重试。"
+    body = json.dumps({"ok": False, "error_code": GatewayLockDeadlineExpired.error_code,
+                       "effect_outcome": outcome, "retryable": not started, "message": message, **details},
+                      ensure_ascii=False).encode("utf-8")
+    handler.close_connection = True
+    handler.send_response(503)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    if not started:
+        handler.send_header("Retry-After", str(GATEWAY_LOCK_BUSY_RETRY_AFTER_SECONDS))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    if getattr(handler, "command", None) != "HEAD":
+        handler.wfile.write(body)
+
+
 def handle_status(handler, server) -> None:
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
@@ -1043,6 +1089,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         )
         return
     request_id = request_id_factory()
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id))
     try:
         from .control_plane import prepare_coordinator_input
 
@@ -1054,7 +1101,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         # LLM: 原随机ID入口仍用同一私有writer；C身份/偏好准备与写入须在原lease末门内，不能保存callback延寿。
         # 函数用途: 原子写入已冻结输入，保持旧JSON格式与队列路径，不产生另一份receipt。
         def commit(prepared):
-            write_private_json_file_atomic_no_newline(pending_path, prepared, sort_keys=False)
+            write_json_file_atomic(pending_path, prepared, sort_keys=False)
+            bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
             return prepared
 
         request_data = prepare_coordinator_input(
@@ -1071,6 +1119,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
             from .wait_acceptance import confirm_wait_acceptance
 
             confirm_wait_acceptance(server.paths, request_id, wait)
+    except GatewayLockDeadlineExpired:
+        raise
     except (DataCorruptionError, ValueError, OSError) as exc:
         handler._send_json(500, {"error": f"failed to write request: {exc}"})
         return
@@ -1096,6 +1146,7 @@ def _handle_idempotent_ordinary_ask(
     client_input_digest: str,
     allow_active_turn: bool,
 ) -> None:
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference("input", request_id))
     routed_body = dict(body)
     metadata = routed_body.get("metadata")
     metadata = dict(metadata) if isinstance(metadata, dict) else {}
@@ -1168,6 +1219,8 @@ def _handle_idempotent_ordinary_ask(
                             receipt,
                             owner_agent.conversation_store,
                         )
+                    except GatewayLockDeadlineExpired:
+                        raise
                     except Exception:
                         binding_unreadable = True
                     if guidance_binding is not None:
@@ -1210,6 +1263,8 @@ def _handle_idempotent_ordinary_ask(
             },
         )
         return
+    except GatewayLockDeadlineExpired:
+        raise
     except OSError as exc:
         handler._send_json(500, {"error": f"failed to persist input disposition: {exc}"})
         return
@@ -1219,6 +1274,8 @@ def _handle_idempotent_ordinary_ask(
 
         try:
             receipt = confirm_wait_acceptance(server.paths, request_id, wait, receipt=receipt)
+        except GatewayLockDeadlineExpired:
+            raise
         except (OSError, DataCorruptionError) as exc:
             handler._send_json(503, {"error": "input acceptance durability is unconfirmed",
                                     "error_code": type(exc).__name__, "request_id": request_id, "terminal": False})
@@ -1237,6 +1294,8 @@ def _handle_idempotent_ordinary_ask(
                 target_terminal=(receipt.state == "terminal_unknown"),
             )
             receipt = read_gateway_input_receipt(server.paths, request_id) or receipt
+        except GatewayLockDeadlineExpired:
+            raise
         except Exception:
             pass
     if created and receipt.state == 'queued' and not wait:
@@ -1320,6 +1379,8 @@ def _handle_session_lifecycle_signal(
             ),
             event=event,
         )
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception as exc:  # noqa: BLE001 - request failure must not enqueue a fake lifecycle event.
         handler._send_json(
             503,
@@ -1381,6 +1442,9 @@ def handle_client_turn_stop(handler, server) -> None:
         return
     try:
         result = execute_client_turn_stop((handler, server), handler._read_json())
+    except GatewayLockDeadlineExpired as error:
+        send_gateway_lock_busy(handler, error)
+        return
     except GatewayControlOperationIdentityRequired as error:
         handler._send_json(400, {"error": str(error), "error_code": "CONTROL_OPERATION_ID_REQUIRED"})
         return
@@ -1494,6 +1558,8 @@ def _handle_cold_owner_management_control(handler, server, body):
     except DataCorruptionError as error:
         handler._send_json(503, {'error': str(error), 'error_code': 'CONTROL_OPERATION_RECEIPT_CORRUPT'})
         return
+    except GatewayLockDeadlineExpired:
+        raise
     except (ValueError, OSError):
         handler._send_json(503, {'ok': False, 'error_code': 'COORDINATOR_BUSINESS_NOT_READY'})
         return
@@ -1527,6 +1593,8 @@ def _handle_coordinator_control_operation(handler, server, body):
     except DataCorruptionError as error:
         handler._send_json(503, {'error': str(error), 'error_code': 'CONTROL_OPERATION_RECEIPT_CORRUPT'})
         return
+    except GatewayLockDeadlineExpired:
+        raise
     except OSError as error:
         handler._send_json(503, {'error': 'failed to persist control operation', 'error_code': type(error).__name__})
         return
@@ -1613,6 +1681,9 @@ def _handle_persistent_control_operation(
             },
         )
         return
+    except GatewayLockDeadlineExpired as error:
+        send_gateway_lock_busy(handler, error)
+        return
     except OSError as exc:
         handler._send_json(
             503,
@@ -1672,6 +1743,7 @@ def handle_control_status(handler, server) -> None:
     if not _can_read_control_operation(handler, receipt):
         handler._send_json(403, {"error": "forbidden"})
         return
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference("control", receipt.operation_id))
     private_approval = (receipt.input_digest_version == 5
                         and getattr(receipt, 'private_approval', None) is not None)
     if coordinator and (not private_approval or server.agent is None):
@@ -1694,6 +1766,9 @@ def handle_control_status(handler, server) -> None:
             server.paths,
             operation_id,
         ) or receipt
+    except GatewayLockDeadlineExpired as error:
+        send_gateway_lock_busy(handler, error)
+        return
     except (DataCorruptionError, OSError, ValueError) as exc:
         handler._send_json(
             503,
@@ -2013,6 +2088,8 @@ def _agent_control_context(
     )
     try:
         owner_agent = resolve_gateway_scope_agent(server.agent, scope)
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception as exc:
         raise AgentControlError(
             503,
@@ -2392,6 +2469,8 @@ def handle_client_memory(handler, server) -> None:
 
             try:
                 result = execute_coordinator_client_memory(handler, server, body)
+            except GatewayLockDeadlineExpired:
+                raise
             except Exception as exc:  # noqa: BLE001 已完整退出原source后才沿原HTTP安全错误投影
                 result = GatewayClientMemoryResult(operation, False, error_code=type(exc).__name__)
         else:
@@ -2452,6 +2531,8 @@ def _read_coordinator_client_memory(server, scope, *, operation, limit, include_
             raise ValueError("http_original_control_required")
         require_http_transport(runtime, control=control, paths=paths)
         return result
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception as exc:  # noqa: BLE001 不输出记忆、路径或异常正文，Count0原错误策略不变
         return GatewayClientMemoryResult(normalized, False, error_code=type(exc).__name__)
 
@@ -2568,6 +2649,8 @@ def _read_coordinator_client_history(server, scope, *, max_turns, before):
             raise ValueError("http_original_control_required")
         require_http_transport(runtime, control=control, paths=paths)
         return result
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception as exc:  # noqa: BLE001 历史读取只公开固定错误类别，不泄露路径或异常原文
         return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
 

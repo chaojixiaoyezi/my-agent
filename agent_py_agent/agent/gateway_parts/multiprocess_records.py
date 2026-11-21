@@ -364,6 +364,25 @@ def _canonical_terminal(reservation: dict, terminal: object) -> None:
     _route(route, reservation["owner_sha"])
     if route["binding"] != reservation["route"]["binding"]:
         raise MultiprocessRecordError("terminal_request_binding_conflict", "terminal.route.binding")
+    if route != reservation["route"]:
+        raise MultiprocessRecordError("terminal_route_conflict", "terminal.route")
+
+
+def same_transport_claim(left: dict, right: dict) -> bool:
+    """比较原队列记录的运输身份，布尔值及浮点值不能冒充租约代次。"""
+    fields = ("id", "execution_attempt_id", "lease_epoch", "lease_owner", "route")
+    return all(type(left.get(field)) is type(right.get(field)) and left.get(field) == right.get(field)
+               for field in fields)
+
+
+def require_terminal_claim_match(hot: dict, terminal: dict) -> None:
+    """归档与热记录同存时，旧 attempt 或 epoch 的终态不得释放当前会话。"""
+    if (hot.get("execution_attempt_id") is None and terminal.get("execution_attempt_id") is None
+            and "lease_owner" not in hot and terminal.get("lease_owner") == ""):
+        # 规范终态构造器为未认领的请求补空 lease_owner；其它运输字段仍逐项核对。
+        hot = {**hot, "lease_owner": ""}
+    if not same_transport_claim(hot, terminal):
+        raise MultiprocessRecordError("terminal_claim_conflict", "terminal")
 
 
 # LLM: v1/v2 状态和证明能力分别校验；显式角色不扩大覆盖，stopped 仍不是 P2 接手许可。

@@ -212,13 +212,15 @@ def read_gateway_terminal_envelope_report(
     request_id: str | None = None,
     context: str = "gateway.terminal.read",
     include_sealed: bool = False,
+    blocking: bool = True,
 ) -> GatewayJsonReadReport:
     path = Path(terminal_path)
     loose = path.exists()
     # 默认原件缺失即“无终态”，轮询热路径不打开封存索引；历史读口显式include_sealed才经同一读口回读封存段。
     if not loose and not include_sealed:
         return GatewayJsonReadReport({})
-    report = read_json_file_report(path, context=context)
+    read_options = {} if blocking else {"blocking": False}
+    report = read_json_file_report(path, context=context, **read_options)
     if report.load_error is None and not report.payload and not loose:
         return GatewayJsonReadReport({})
     expected_id = str(request_id or path.stem).strip()

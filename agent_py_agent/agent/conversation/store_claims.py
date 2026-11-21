@@ -225,6 +225,17 @@ def _is_current_process_identity(identity: object) -> bool:
     )
 
 
+# LLM: 本进程每个持有车道的执行体在整个持有期都登记 conversation_claim_interrupt_name(claim_id)；
+#   未登记即该 claim 的车道已退出。缺 claim_id 按“仍在登记”保守处理。
+# 函数用途: 判断本进程持有的 claim 是否仍有车道执行体在场。
+def _current_process_lane_registered(data: dict[str, Any]) -> bool:
+    from ..concurrency.interrupt import is_interruptible_registered
+    from .run_claim import conversation_claim_interrupt_name
+
+    claim_id = str(data.get("claim_id") or "").strip()
+    return not claim_id or is_interruptible_registered(conversation_claim_interrupt_name(claim_id))
+
+
 # LLM: Serialize each claim in the owner store; death/TTL cannot transfer recoverable foreground
 # ownership to another task. Terminal cleanup is exact-task CAS, not a directory or quality lock.
 # 类用途: 管理前后台共用执行租约，确保重启恢复和请求结束都能正确交接。
@@ -303,8 +314,31 @@ class ClaimStore:
             )
         return not self._runtime_authority_settled(data.get("runtime_authority"))
 
+    # LLM: L01 拒绝回执只描述“谁挡住了本次领取”，在 claim 锁外按领取时的快照计算，不授予任何执行权；
+    #   holder_live 沿 acquire 的同一存活判定（本进程看车道中断名是否仍登记，跨进程看进程与 TTL/RuntimeDB 收尾）。
+    # 函数用途: 为调用方的拒绝观察者生成持有者摘要（任务、claim_id、钉住标记、是否仍有存活执行体）。
+    def _refusal_summary(self, data: dict[str, Any], current: float) -> dict[str, Any]:
+        owner_live = _safe_process_identity_is_live(data.get("owner_process"))
+        if float_value(data.get("expires_at")) <= current:
+            holder_live = self._expired_running_claim_holder_live(data, owner_live)
+        elif _is_current_process_identity(data.get("owner_process")):
+            holder_live = _current_process_lane_registered(data)
+        else:
+            holder_live = owner_live is not False
+        return {
+            "gateway_execution_identity": data.get("gateway_execution_identity"),
+            "claim_id": str(data.get("claim_id") or ""),
+            "task_id": str(data.get("task_id") or ""),
+            "status": str(data.get("status") or ""),
+            "recover_same_task_only": data.get("recover_same_task_only") is True,
+            "expires_at": float_value(data.get("expires_at")),
+            "holder_live": bool(holder_live),
+        }
+
     # LLM: Atomically acquire a claim; only the original host-bound task can resume a pinned claim.
     #   替换前在同一claim锁内把旧终态claim仍被原取消需要的证明存回原SessionTask（claim→task锁序）；失败则不替换。
+    #   L01：同一钉住任务若旧持有者就是本进程且其车道已退出（中断名未登记），无需等 TTL 即可原地接续（same_task_released）；
+    #   request["refusal_observer"] 若给出，被拒时在锁外收到持有者摘要（见 _refusal_summary），只作调度提示。
     # 函数用途: 领取执行权；普通后台维持租约接管，尚未收尾的前台请求不因超时被另一执行者抢走。
     def acquire(self, request: dict) -> dict[str, Any] | None:
         from .session_tasks import SessionTaskStore
@@ -330,12 +364,17 @@ class ClaimStore:
                 recover_same_task_only=recover_same_task_only,
             )
         )
+        gateway_identity = request.get("gateway_execution_identity")
+        if gateway_identity is not None:
+            claim["gateway_execution_identity"] = dict(gateway_identity)
         claimed = False
+        refused_by: dict[str, Any] | None = None
+        refusal_observer = request.get("refusal_observer")
 
         # LLM: Called under the claim JSON lock; affinity is checked before TTL/dead-owner takeover.
         # 函数用途: 原子核对旧租约归属，再按真实租约和宿主状态决定是否替换。
         def updater(data: dict[str, Any]) -> dict[str, Any]:
-            nonlocal claimed
+            nonlocal claimed, refused_by
             if data.get('status') == 'running':
                 running_claim_expiry(data)
             if (
@@ -343,6 +382,7 @@ class ClaimStore:
                 and data.get("recover_same_task_only") is True
                 and (not recover_same_task_only or data.get("task_id") != task_id)
             ):
+                refused_by = data
                 return data
             active = (
                 str(data.get("status") or "") == "running"
@@ -360,14 +400,23 @@ class ClaimStore:
                 and not active
                 and self._expired_running_claim_holder_live(data, owner_live)
             )
-            if (active and not owner_stale) or expired_live_holder:
+            # 只到这里的钉住记录必属同一任务；本进程旧车道已退出时原地接续，不让原请求等自己的 TTL。
+            same_task_released = (
+                active and not owner_stale and data.get("recover_same_task_only") is True
+                and _is_current_process_identity(data.get("owner_process"))
+                and not _current_process_lane_registered(data)
+            )
+            if ((active and not owner_stale) or expired_live_holder) and not same_task_released:
                 claimed = False
+                refused_by = data
                 return data
             # 只交实际旧记录；检查点读写/身份失败上抛，旧终态claim原样保留供下次健康领取重试。
             SessionTaskStore(self.storage).preserve_terminal_cancellation_claim(data)
             claimed = True
             acquisition_reason = (
-                "owner_process_stale" if owner_stale else _claim_acquisition_reason(data, current)
+                "owner_process_stale" if owner_stale
+                else "same_task_released" if same_task_released
+                else _claim_acquisition_reason(data, current)
             )
             return {
                 **claim,
@@ -379,6 +428,8 @@ class ClaimStore:
             self.storage.background_claim_path(claim_scope_id),
             updater,
         )
+        if not claimed and refused_by is not None and callable(refusal_observer):
+            refusal_observer(self._refusal_summary(refused_by, current))
         return updated if claimed else None
 
     # LLM: 保留显式 load_error 包装，调用方不能把不可读 claim 当成已释放。
@@ -474,6 +525,7 @@ class ClaimStore:
         claim_id = str(request.get("claim_id") or "")
         expected_task_id = str(request.get("expected_task_id") or "").strip()
         finish_recovery_task = request.get("recover_same_task_only") is True
+        expected_gateway_identity = request.get("expected_gateway_execution_identity")
         if not claim_id and not (expected_task_id and finish_recovery_task):
             return None
         # 收尾（释放租约/记失败事实）只作用于 claim 文件，不依赖线程仍可读。这条在 `background_claim.run_with_heartbeat`
@@ -518,6 +570,10 @@ class ClaimStore:
             if finish_recovery_task and (
                 data.get("recover_same_task_only") is not True or data.get("status") != "running"
             ):
+                return data
+            # 旧记录由持有原请求 T 的调用方核验，新记录再核对 claim 自身代次。
+            if (expected_gateway_identity is not None and "gateway_execution_identity" in data
+                    and data["gateway_execution_identity"] != expected_gateway_identity):
                 return data
             finished = True
             payload = {

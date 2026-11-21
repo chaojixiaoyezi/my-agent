@@ -7,7 +7,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
-from .io import gateway_request_fingerprint, gateway_turn_transition, read_json_file_report
+from .io import (
+    GatewayLockDeadlineExpired,
+    gateway_request_fingerprint,
+    gateway_turn_transition,
+    read_json_file_report,
+)
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
 from .response_renderer import read_gateway_terminal_envelope_report
@@ -15,10 +20,10 @@ from .response_renderer import read_gateway_terminal_envelope_report
 
 # LLM: 只读且只处理从未执行的输入；目标必须同冻结owner和原会话，旧恢复责任交回原链，不借任意合法终态过期。
 # 函数用途: 根据结构化目标终态生成过期响应；普通消息及未结束的目标返回None。
-def queued_steer_expiry_response(paths: GatewayPaths, request: dict) -> dict | None:
+def queued_steer_expiry_response(paths: GatewayPaths, request: dict, *, blocking: bool = True) -> dict | None:
     if _has_execution_responsibility(request):
         return None
-    committed = _committed_expiry(paths, request)
+    committed = _committed_expiry(paths, request, blocking=blocking)
     if committed is not None:
         return committed["terminal_response"]
     metadata = request.get("metadata")
@@ -29,7 +34,11 @@ def queued_steer_expiry_response(paths: GatewayPaths, request: dict) -> dict | N
             or any(char in target for char in ("/", "\\", "\x00"))):
         raise DataCorruptionError("invalid_expected_turn_id")
     target = target.strip()
-    report = read_gateway_terminal_envelope_report(paths.terminal / f"{target}.json", request_id=target, include_sealed=True)
+    report = read_gateway_terminal_envelope_report(
+        paths.terminal / f"{target}.json", request_id=target, include_sealed=True, blocking=blocking,
+    )
+    if report.lock_busy:
+        raise GatewayLockDeadlineExpired("插话目标终态正在更新，本次未处理；稍后重试原插话。")
     if report.load_error is not None:
         raise DataCorruptionError("target_terminal_unreadable")
     if not report.payload:
@@ -47,7 +56,7 @@ def queued_steer_expiry_response(paths: GatewayPaths, request: dict) -> dict | N
             "error_code": "EXPIRED_TARGET_TURN", "expected_turn_id": target, "ended_at": time.time()}
 
 
-# LLM: 供Count0在原准入锁内只读复核，结束目标先于容量拒绝；读取不确定保留pending，不伪造过期。
+# LLM: 供Count0在准入互斥之外只读预检（L02），占到会话名额后再复核一次；结束目标先于容量拒绝；读取不确定（含锁忙）保留pending，不伪造过期。
 # 函数用途: 返回可供原准入报告消费的结构化预检结果。
 def queued_steer_pre_acquire(paths: GatewayPaths, request: dict) -> str:
     try:
@@ -59,10 +68,15 @@ def queued_steer_pre_acquire(paths: GatewayPaths, request: dict) -> str:
 # LLM: 调用方持当前pending的T（MP另持原runtime commit门）；精确重读，不搬到processing、不造attempt或手拼canonical格式。
 # 复用recovery的payload/commit叶，canonical先写成功再移除pending；提交失败保留原pending以便下次重试。
 # 函数用途: 直接封存一条尚未执行的过期插话，返回唯一终态响应；扫描事实变更时不写。
-def expire_queued_steer_locked(paths: GatewayPaths, path: Path, expected: dict, *, retain_inbox: bool = False) -> dict | None:
+def expire_queued_steer_locked(
+    paths: GatewayPaths, path: Path, expected: dict, *, retain_inbox: bool = False, blocking: bool = True,
+) -> dict | None:
     if path.parent != paths.inbox or str(expected.get("id") or "") != path.stem:
         raise DataCorruptionError("queued_steer_identity_conflict")
-    report = read_json_file_report(path)
+    read_options = {} if blocking else {"blocking": False}
+    report = read_json_file_report(path, **read_options)
+    if report.lock_busy:
+        raise GatewayLockDeadlineExpired("插话队列记录正在更新，本次未处理；稍后重试原插话。")
     if report.load_error is not None:
         raise DataCorruptionError("queued_steer_unreadable")
     current = report.payload
@@ -71,13 +85,15 @@ def expire_queued_steer_locked(paths: GatewayPaths, path: Path, expected: dict, 
     _require_never_started(current)
     from .input_delivery_service import require_gateway_prepared_identity
 
-    require_gateway_prepared_identity(paths, current)
-    response = queued_steer_expiry_response(paths, current)
+    require_gateway_prepared_identity(paths, current, **read_options)
+    response = queued_steer_expiry_response(paths, current, **read_options)
     if response is None:
         return None
     from .recovery import _commit_gateway_terminal_request, _terminal_gateway_request_payload
 
-    terminal = read_gateway_terminal_envelope_report(paths.terminal / path.name, request_id=path.stem)
+    terminal = read_gateway_terminal_envelope_report(paths.terminal / path.name, request_id=path.stem, **read_options)
+    if terminal.lock_busy:
+        raise GatewayLockDeadlineExpired("插话终态正在更新，本次未处理；稍后再查同一请求。")
     if terminal.load_error is not None:
         raise DataCorruptionError("queued_steer_terminal_conflict")
     if terminal.payload:
@@ -157,9 +173,13 @@ def _queued_receipt_target_ended(paths, receipt, canonical):
 
 # LLM: 指纹不含顶层宿主owner/owner_id/route，须额外精确核对；canonical补交不依赖旧目标重查。
 # 函数用途: 识别当前pending是否已经以过期原因封存。
-def _committed_expiry(paths, request):
+def _committed_expiry(paths, request, *, blocking: bool = True):
     request_id = str(request.get("id") or "")
-    report = read_gateway_terminal_envelope_report(paths.terminal / (request_id + ".json"), request_id=request_id)
+    report = read_gateway_terminal_envelope_report(
+        paths.terminal / (request_id + ".json"), request_id=request_id, blocking=blocking,
+    )
+    if report.lock_busy:
+        raise GatewayLockDeadlineExpired("插话终态正在更新，本次未处理；稍后再查同一请求。")
     if report.load_error is not None:
         raise DataCorruptionError("queued_steer_terminal_unreadable")
     if not report.payload:

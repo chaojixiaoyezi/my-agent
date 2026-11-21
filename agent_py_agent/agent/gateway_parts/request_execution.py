@@ -1877,6 +1877,7 @@ def _handle_gateway_request(
     uncertain = False
     history_preparation_pending = False
     from ..conversation.agent_tool_approval import approval_retirement_request_observation
+    from ..conversation.run_claim import ConversationLaneDeferred
     from .io import gateway_request_fingerprint
     from .request_errors import GatewayHistoryPreparationPending
 
@@ -1889,7 +1890,8 @@ def _handle_gateway_request(
                 _execute_gateway_request_body({**context, "agent": agent}, chunk_writer)
         except Exception as exc:
             failure = exc
-            if type(exc) is GatewayHistoryPreparationPending and exc.progressed:
+            # 取得车道前的让出（L01）与有进展的历史准备同属“业务未开始”：不记失败、不收口插话，交 worker 原代次回队。
+            if (type(exc) is GatewayHistoryPreparationPending and exc.progressed) or type(exc) is ConversationLaneDeferred:
                 history_preparation_pending = True
                 raise
             with _measure_gateway_stage(stage_timings, "execution_error_ms"):
