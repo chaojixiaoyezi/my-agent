@@ -1470,6 +1470,8 @@ def _stop_bound_background_turn(
         "目标回合已结束或切换，未停止其他回合。",
         request_id=expected_turn_id,
         delivery_status="rejected",
+        error_code="EXECUTION_TARGET_CHANGED",
+        details={"effect_outcome": "not_started"},
     )
 
 
