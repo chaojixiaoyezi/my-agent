@@ -15,6 +15,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -30,6 +32,7 @@ from ..capability.agents_source_processes import (
     source_process_boundary,
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested, raise_if_cancelled
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from .models import (
     BaseTool,
@@ -46,6 +49,7 @@ from .models import (
     ToolRuntimePolicy,
     TrustedParameterBinding,
 )
+from .process_pipe_pump import watch_native_reads
 from .process_registry import (
     ProcessTerminationReceipt,
     terminate_process_tree,
@@ -140,7 +144,8 @@ class PtySession:
     closed: bool = False
     termination: ProcessTerminationReceipt | None = None
     source_configurations: tuple = ()
-    retirement_thread: threading.Thread | None = field(default=None, repr=False)
+    retirement_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    retirement_future: Future | None = field(default=None, repr=False)
     # macOS 上父进程保留的一份 slave FD（-1 表示未保留），与 master 一起在尾部排空后关闭。
     tail_hold_fd: int = -1
     idle_timeout_seconds: float | None = None
@@ -548,7 +553,14 @@ class PtySessionRegistry:
         if cancelled or cancellation_requested():
             self.close(session_id)
             raise ToolCancelled("PTY 启动已被取消")
-        threading.Thread(target=self._drain, args=(session,), daemon=True).start()
+        try:
+            self._drain(session)
+        except BaseException:
+            try:
+                self.close(session_id)
+            except Exception:
+                logging.getLogger(__name__).exception("PTY_READER_START_CLEANUP_FAILED")
+            raise
         _ensure_sweeper_started(self)
         return session
 
@@ -1383,19 +1395,16 @@ def _session_lock(lock, deadline=None):
         lock.release()
 
 
-# LLM: 每个session最多一条在途清退线程；写超时不删除句柄、不伪造退出，原线程继续负责释放。
-# 函数用途: 对失效PTY请求原资源退出，只在剩余输入预算内等待。
+# 写入遇到失效来源时，与自然退出观察共享同一个清退工位和原回执。
 def _retire_stale_for_write(registry, session, deadline):
-    with _session_lock(registry._lock, deadline):
-        worker = session.retirement_thread
-        if worker is None or not worker.is_alive():
-            worker = threading.Thread(target=_close_known_session, args=(session,),
-                                      name=f"retire-{session.session_id}", daemon=True)
-            session.retirement_thread = worker
-            worker.start()
-    while worker.is_alive():
-        _check_write_deadline(deadline, 0)
-        worker.join(timeout=min(.02, max(0.0, deadline - time.monotonic())))
+    with _session_lock(session.retirement_lock, deadline):
+        future = session.retirement_future
+        if future is None or future.done():
+            future = _submit_pty_retirement(registry, session)
+    try:
+        future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except FutureTimeout as exc:
+        raise PtyWriteError("TOOL_TIMEOUT", 0) from exc
     _check_write_deadline(deadline, 0)
 
 
@@ -1532,48 +1541,69 @@ def _hold_slave_for_tail(slave_fd: int) -> int:
     return -1
 
 
-# LLM: 每个可读块和无数据分支均检查父终态；读取append串行，清退不持read锁，避免与显式close倒锁。
-# 函数用途: 持续排空并及时清退自然退出的终端，清退时保存最后输出。
-def _drain_session_io(registry, session):
-    while not session.closed:
-        try:
-            chunk = _read_and_append_session(session)
-        except OSError:
-            break
-        if isinstance(session.process, PtyOwnedProcess) and session.process.poll() is not None:
-            _close_known_session(session)
-        if chunk == b"":
-            break
-    _close_session_fd(session)
-    if isinstance(session.process, PtyOwnedProcess):
-        session.process.wait()
+# 进程退出观察不能等待进程组清退或持久回执；后两者留给独立有界工位。
+_PTY_RETIRE_EXECUTOR = DurableDaemonThreadPoolExecutor(max_workers=4, thread_name_prefix="pty-retire")
+
+
+def _retire_observed_session(registry, session):
+    try:
         _close_known_session(session)
-    # 排空线程不持注册表/关闭/进程锁；已退役的被选会话先交原证明，确认前裁剪会跳过它。
-    _checkpoint_cleanup_proofs(registry, (session.session_id,))
-    with registry._lock:
-        _prune_finished_sessions(registry)
+        _checkpoint_cleanup_proofs(registry, (session.session_id,))
+        with registry._lock:
+            _prune_finished_sessions(registry)
+    except Exception:
+        logging.getLogger(__name__).exception("PTY_OBSERVED_RETIREMENT_FAILED")
 
 
-# LLM: 一个读者取得的字节必须在下一个读者前append；不持close锁，避免反向等待。
-# 函数用途: 将终端读取和输出缓冲追加作为一个有序操作。
-def _read_and_append_session(session):
-    with session.read_lock:
-        try:
-            chunk = _poll_session_chunk(session)
-        except BlockingIOError:
-            return None
-        if chunk:
-            session.append(chunk)
-        return chunk
+def _submit_pty_retirement(registry, session):
+    session.retirement_future = _PTY_RETIRE_EXECUTOR.submit(_retire_observed_session, registry, session)
+    return session.retirement_future
 
 
-# LLM: 等就绪不持写锁；实际read借用同一FD生命周期，允许与输入并行但不能读复用FD。
-# 函数用途: 单次有界读取，None表示暂时无输出，空字节表示终态。
-def _poll_session_chunk(session):
-    if not select.select([session.master_fd], [], [], 0.1)[0]:
-        return None
+def _drain_session_io(registry, session):
+    # 注册使用原 master 的副本，避免外部 close 后 selector 误读已经复用的文件号。
     with _borrow_session_fd(session, draining=True):
-        return b"" if session.closed else os.read(session.master_fd, 4096)
+        fd = os.dup(session.master_fd)
+
+    def read_ready():
+        if not session.read_lock.acquire(blocking=False):
+            return True
+        try:
+            if session.closed:
+                return False
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if chunk:
+                session.append(chunk)
+            return bool(chunk)
+        finally:
+            session.read_lock.release()
+
+    def observe():
+        if session.closed:
+            return True
+        if session.process.poll() is not None and session.retirement_lock.acquire(blocking=False):
+            try:
+                if session.retirement_future is None:
+                    _submit_pty_retirement(registry, session)
+            finally:
+                session.retirement_lock.release()
+        return False
+
+    def finish(error):
+        os.close(fd)
+        if error is not None:
+            logging.getLogger(__name__).warning("PTY_SHARED_READ_FAILED error=%s", type(error).__name__)
+
+    try:
+        watch_native_reads({fd: read_ready}, finish, observe=observe)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 # LLM: 借用入口锁等待遵守原write期限；最终计数释放必须完成，不能因超时丢失尚在使用的FD责任。

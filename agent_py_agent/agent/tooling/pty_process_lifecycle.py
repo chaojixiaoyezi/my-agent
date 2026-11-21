@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 
 from .process_registry import ProcessTerminationReceipt, capture_process_birth_token
 
@@ -139,9 +140,8 @@ def darwin_zombie_wait_status(pid: int) -> int | None:
 # 函数用途: 读取单个进程的内核 kinfo_proc 原始字节，不起子进程、不改变进程状态。
 def _darwin_kinfo_proc(pid: int) -> bytes:
     import ctypes
-    import ctypes.util
 
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc = _darwin_libc()
     mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))  # CTL_KERN, KERN_PROC, KERN_PROC_PID
     size = ctypes.c_size_t(0)
     if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
@@ -150,3 +150,10 @@ def _darwin_kinfo_proc(pid: int) -> bytes:
     if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0:
         raise OSError(ctypes.get_errno(), "sysctl kern.proc.pid failed")
     return buffer.raw[:size.value]
+
+
+@lru_cache(maxsize=1)
+def _darwin_libc():
+    import ctypes
+
+    return ctypes.CDLL(None, use_errno=True)
