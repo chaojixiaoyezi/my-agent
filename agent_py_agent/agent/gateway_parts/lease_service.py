@@ -155,7 +155,8 @@ def refresh_processing_lease_report(
     if not request_path.is_file():
         return LeaseRefreshReport(False)
     paths = gateway_paths_from_root(_gateway_root_for_processing_path(request_path))
-    with try_gateway_turn_transition(paths, request_id) as acquired:
+    # 请求领取是 active T 锁的创建者。续租只能借用这个 inode，迟到 worker 不得重新创建。
+    with try_gateway_turn_transition(paths, request_id, create=False) as acquired:
         if not acquired:
             return LeaseRefreshReport(False, busy=True)
         if not request_path.is_file():
