@@ -246,6 +246,8 @@ def project_gateway_terminal_display(payload: dict) -> dict:
     phase = response.get("status_phase")
     message = response.get("status_message")
     if not isinstance(phase, str) or phase not in _TERMINAL_PHASE_MESSAGES:
+        if phase is not None:
+            message = ""
         status = response.get("status")
         if status in ("cancelled", "stopped", "interrupted"):
             phase = "interrupted"
@@ -255,7 +257,6 @@ def project_gateway_terminal_display(payload: dict) -> dict:
             phase = "completed"
         else:
             phase = ""
-        message = ""
     if phase:
         projected["status_phase"] = phase
         projected["status_message"] = message if isinstance(message, str) and message else _TERMINAL_PHASE_MESSAGES[phase]
