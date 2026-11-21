@@ -630,13 +630,16 @@ def _progress_viewer_keeps_frozen_host_paths(paths, request_id: str, user_id: st
 
     if str(channel or "").strip().lower() not in PROACTIVE_PUSH_CHANNELS:
         return False
-    for folder in (paths.processing, paths.inbox, paths.done, paths.failed, paths.terminal):
+    for folder in (paths.processing, paths.inbox, paths.terminal, paths.done, paths.failed):
         request_path = folder / f"{request_id}.json"
-        if not request_path.exists():
+        report = read_json_snapshot(request_path, context="gateway.http_progress_display.read")
+        if report.load_error is not None:
+            return False
+        payload = report.payload
+        if not payload:
             continue
-        payload, load_error = _read_payload_report(request_path, context="gateway.http_progress_display.read")
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        return (load_error is None and gateway_request_preserves_host_paths(payload)
+        return (gateway_request_preserves_host_paths(payload)
                 and str(metadata.get("channel") or "").strip().lower() == str(channel or "").strip().lower()
                 and str(payload.get("user_id") or "").strip() == str(user_id or "").strip())
     return False
