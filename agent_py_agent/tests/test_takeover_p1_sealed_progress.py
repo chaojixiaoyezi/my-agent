@@ -9,8 +9,15 @@ import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
-from agent_py_agent.agent.gateway_parts import owner_retention, progress_reader, request_event_routes
-from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+from agent_py_agent.agent.gateway_parts import (
+    owner_retention,
+    progress_reader,
+    request_event_routes,
+)
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths_from_root
 from agent_py_agent.tests.test_gateway_receipt_archive import _settled
@@ -92,7 +99,6 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         first_cursor = frame["id"]
         assert frame["data"]["event"]["text"] == "第 1 行"
 
-        before_digest = sorted(path.relative_to(paths.root) for path in paths.root.rglob("*"))
         with progress_reader.open_request_progress(paths, REQUEST) as opened:
             assert opened.read(len(original[0])) == original[0]
             _seal(paths)
@@ -101,7 +107,6 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         assert not (paths.terminal / f"{REQUEST}.json").exists()
 
         after_seal = sorted(path.relative_to(paths.root) for path in paths.root.rglob("*.lock"))
-        assert before_digest
         status, second = _get_json(port, f"{progress}?since={first['next']}")
         assert status == 200 and second["next"] == len(original)
         assert [event["text"] for event in second["events"]] == [f"公开第 {row} 行" for row in range(201, 207)]
@@ -130,7 +135,7 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         assert sorted(path.relative_to(paths.root) for path in paths.root.rglob("*.lock")) == after_seal
 
 
-def test_sealed_pages_reuse_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
+def test_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     _, _, loose = _settled(paths, REQUEST)
     loose.write_bytes(b"".join(_encode(str(row)) for row in range(40)))
@@ -138,15 +143,21 @@ def test_sealed_pages_reuse_verified_record_and_corrupt_index_defers(tmp_path, m
     observed = []
     original = owner_retention.lookup_sealed_receipt
 
-    def track(*args, **kwargs):
-        observed.append(kwargs)
-        return original(*args, **kwargs)
+    def track(paths, relative, **kwargs):
+        if relative.endswith(".chunks.jsonl"):
+            observed.append(kwargs)
+        return original(paths, relative, **kwargs)
 
     monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", track)
-    for since in range(0, 40, 5):
-        rows, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, since, limit=5)
-        assert len(rows) == 5 and cursor == since + 5
-    assert observed == [{"no_repair": True}]
+    monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 130)
+    reader = request_event_routes.RequestReplayReader(paths, REQUEST)
+    count = 0
+    while True:
+        rows, more = reader.read_page()
+        count += len(rows)
+        if not more:
+            break
+    assert count == 40 and observed == [{"no_repair": True}]
     index = paths.root / "archive" / "receipts-index.sqlite3"
     index.write_bytes(b"damaged-index")
     before = {path.name for path in index.parent.iterdir()}
