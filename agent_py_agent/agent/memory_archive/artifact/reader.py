@@ -245,10 +245,12 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
             # 已在发现之后证明主源无候选。保留完整允许路径，只略过再次打开主索引。
             lookup_paths = tuple(path for path in paths if path != primary)
         open_errors: list[str] = []
-        try:
-            record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths, open_errors=open_errors)
-        except TypeError:
-            record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths)
+        record = None
+        if lookup_paths:
+            try:
+                record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths, open_errors=open_errors)
+            except TypeError:
+                record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths)
         absent_binding = primary_binding if record is None and lookup_paths == () and paths == (primary,) else None
         read_error = ""
         if record is None and absent_binding is None:
