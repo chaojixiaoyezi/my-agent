@@ -196,6 +196,9 @@ class GatewayRequestContinuations:
     """只登记活跃请求。共享观察线程等待模型，业务片仍由原 Gateway 执行池推进。"""
 
     def __init__(self, executor, *, max_running=None, max_owner_running=None, ready_executor=None) -> None:
+        for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running)):
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f"{name} 必须是正整数或 None")
         self._executor = executor
         self._ready_executor = ready_executor if ready_executor is not None else executor
         self._max_running = max_running
@@ -203,7 +206,7 @@ class GatewayRequestContinuations:
         self._body_running = 0
         self._probe_running = False
         self._owner_running: dict[str, int] = {}
-        self._body_by_owner: dict[str, OrderedDict] = {}
+        self._body_by_owner: dict[str, OrderedDict[_RequestContinuation, None]] = {}
         self._eligible: OrderedDict[str, None] = OrderedDict()
         self._gate = Condition()
         self._active: set[_RequestContinuation] = set()
@@ -294,20 +297,24 @@ class GatewayRequestContinuations:
         try:
             self._launch(continuation, lane)
         except BaseException as error:
-            with self._gate:
-                self._release(continuation)
-                continuation.submit_failures += 1
-                self._clear_timer(continuation)
-                exhausted = continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
-                if not exhausted:
-                    deadline = time.monotonic() + _READ_RETRY_SECONDS * continuation.submit_failures
-                    continuation.submit_retry_at = deadline
-                    self._arm_timer(continuation, deadline)
-            if exhausted:
-                # 不恢复或提前关闭可能仍持有物理请求的原生成器。停机/进程退出沿原接管证据处理。
-                continuation.interrupt.cancel()
-                _logger.error("gateway model continuation resume not submitted: request=%s error=%s",
-                              continuation.claim.request_id, type(error).__name__)
+            self._defer_failed_slice(continuation, error)
+
+    def _defer_failed_slice(self, continuation, error) -> None:
+        with self._gate:
+            self._release(continuation)
+            continuation.submit_failures += 1
+            self._clear_timer(continuation)
+            exhausted = continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
+            if not exhausted:
+                deadline = time.monotonic() + _READ_RETRY_SECONDS * continuation.submit_failures
+                continuation.submit_retry_at = deadline
+                self._arm_timer(continuation, deadline)
+            self._gate.notify()
+        if exhausted:
+            # 保留可能仍持有物理调用的生成器，由原停机与进程退出证据接管。
+            continuation.interrupt.cancel()
+            _logger.error("gateway model continuation could not advance: request=%s error=%s",
+                          continuation.claim.request_id, type(error).__name__)
 
     def _advance(self, continuation, lane) -> None:
         previous = continuation.parked
@@ -325,7 +332,10 @@ class GatewayRequestContinuations:
             self._finish(continuation, value=stop.value)
             return
         except BaseException as error:
-            self._finish(continuation, error=error)
+            if continuation.parked is not None and not continuation.parked.exited():
+                self._defer_failed_slice(continuation, error)
+            else:
+                self._finish(continuation, error=error)
             return
         parked = continuation.parked
         if parked is not previous:
