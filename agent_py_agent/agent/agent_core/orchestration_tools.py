@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -406,7 +406,10 @@ def execute_create_subagents_service(
     materialization_started = False
     reservation = None
     try:
-        with _pinned_creation_generation(agent) as generation:
+        with ExitStack() as pins:
+            generation = pins.enter_context(_pinned_creation_generation(agent))
+            root_hint = _bound_publication_root(agent)
+            root_generation = pins.enter_context(_pinned_creation_generation(agent, root_id=root_hint)) if root_hint else None
             prepared = _prepare_create_subagents(agent, params)
             if isinstance(prepared, ToolHandlerOutcome):
                 return prepared
@@ -423,7 +426,7 @@ def execute_create_subagents_service(
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()
-                if _prepared_is_stale(agent, generation, decision):
+                if _prepared_is_stale(agent, root_generation if root else generation, decision, root_id=root):
                     current = _prepare_create_subagents(agent, params)
                     if isinstance(current, ToolHandlerOutcome):
                         return current
@@ -523,7 +526,7 @@ _NO_CREATION_GUARD = object()
 # LLM: 有创建锁时钉住其工作区代次条目直到锁内 CAS 结束（A18 活动引用不被淘汰）；无创建锁给哨兵，拿不到工作区给 None。
 # 函数用途: 记下并钉住锁外准备所依据的子代理创建事务代次。
 @contextmanager
-def _pinned_creation_generation(agent: object):
+def _pinned_creation_generation(agent: object, *, root_id: str = ""):
     manager = getattr(agent, "subagents", None)
     if not callable(getattr(manager, "creation_guard", None)):
         yield _NO_CREATION_GUARD
@@ -534,13 +537,13 @@ def _pinned_creation_generation(agent: object):
         return
     from ..subagents.coordination import pinned_creation_generation
 
-    with pinned_creation_generation(workspace) as generation:
+    with pinned_creation_generation(workspace, root_id=root_id) as generation:
         yield generation
 
 
 # LLM: 有创建锁时取其工作区的事务代次；拿不到工作区返回 None，提交时一律在锁内重新准备。
 # 函数用途: 读取锁外准备所依据的子代理创建事务代次，供锁内版本 CAS 比对。
-def _creation_generation(agent: object):
+def _creation_generation(agent: object, *, root_id: str = ""):
     manager = getattr(agent, "subagents", None)
     if not callable(getattr(manager, "creation_guard", None)):
         return _NO_CREATION_GUARD
@@ -549,16 +552,16 @@ def _creation_generation(agent: object):
         return None
     from ..subagents.coordination import creation_generation
 
-    return creation_generation(workspace)
+    return creation_generation(workspace, root_id=root_id)
 
 
 # LLM: 有创建锁：锁内代次与准备前一致才沿用锁外准备（版本 CAS），拿不到代次一律重新准备。
 #   无创建锁（无互斥可核）：保持原两段语义，只有锁外做过模型建议时才在提交前重新准备。
 # 函数用途: 判断锁外准备在提交时是否必须在锁内重新准备。
-def _prepared_is_stale(agent: object, generation, decision) -> bool:
+def _prepared_is_stale(agent: object, generation, decision, *, root_id: str = "") -> bool:
     if generation is _NO_CREATION_GUARD:
         return decision is not None
-    return generation is None or _creation_generation(agent) != generation
+    return generation is None or _creation_generation(agent, root_id=root_id) != generation
 
 
 # LLM: One owner-local file guard serializes only create preflight/materialization;
@@ -729,13 +732,22 @@ def _decision_children(agent: SimpleAgent, prepared: PreparedSubagentCreation) -
 
 
 
-def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
+def _bound_publication_root(agent) -> str:
     run = getattr(agent, "_current_run_params", None)
     attributes = getattr(run, "task_attributes", None) or {}
     root = attributes.get("conversation_task_id") if isinstance(attributes, dict) else None
     if not isinstance(root, str) or not root or not callable(getattr(agent.subagents, "root_creation_guard", None)):
         return ""
-    if not prepared.task_params or any(params.root_id != root for params in prepared.task_params):
+    return root
+
+
+def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
+    root = _bound_publication_root(agent)
+    if not prepared.task_params or any(
+        params.root_id != root or params.parent_id not in {"", root}
+        or (params.attributes or {}).get("replacement_for_run_ids")
+        for params in prepared.task_params
+    ):
         return ""
     return root
 

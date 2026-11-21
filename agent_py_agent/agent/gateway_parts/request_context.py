@@ -446,7 +446,7 @@ def _verified_history_progress(store, thread_id, *, revision=None):
         manifest, hot = revision
         index_ready = (
             (not manifest and not hot)
-            or (hot is not None and coverage is not None and coverage[2] == json.dumps(hot[2:]))
+            or (hot is not None and coverage is not None and coverage[2] == json.dumps(hot[2:5]))
         )
     except (OSError, sqlite3.Error, DataCorruptionError):
         return None, "history_state_unreadable"
@@ -499,33 +499,36 @@ def _schedule_history_repair(store, thread_id):
         return False
     key = (str(root), str(thread_id))
     with _HISTORY_REPAIR_LOCK:
-        if key in _HISTORY_REPAIR_QUEUE or key in _HISTORY_REPAIR_RUNNING:
+        if key in _HISTORY_REPAIR_QUEUE:
             return True
         if len(_HISTORY_REPAIR_QUEUE) >= _HISTORY_REPAIR_LIMIT:
             return False
-        _HISTORY_REPAIR_QUEUE[key] = store
+        _HISTORY_REPAIR_QUEUE[key] = (store, 0, 0.0)
         return True
 
 
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     """只从独立维护车道消费有界通知，每个根每拍至多执行一片。"""
+    now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
         jobs = []
         roots = {key[0] for key in _HISTORY_REPAIR_RUNNING}
-        for key, store in _HISTORY_REPAIR_QUEUE.items():
+        for key, (store, failures, not_before) in _HISTORY_REPAIR_QUEUE.items():
             if len(jobs) >= max(0, limit):
                 break
-            if key[0] not in roots:
-                jobs.append((key, store))
+            if key[0] not in roots and not_before <= now:
+                jobs.append((key, store, failures))
                 roots.add(key[0])
-        for key, _ in jobs:
+        for key, _, _ in jobs:
             del _HISTORY_REPAIR_QUEUE[key]
             _HISTORY_REPAIR_RUNNING.add(key)
-    for key, store in jobs:
+    for key, store, failures in jobs:
         retry = False
+        busy = False
         try:
             progress = _catch_up_history_index(store, key[1])
-            retry = progress.get("repair_error_code") in {"BlockingIOError", "TimeoutError", "OperationalError"}
+            busy = progress.get("repair_error_code") in {"BlockingIOError", "TimeoutError", "OperationalError"}
+            retry = busy
             if progress.get("legacy_complete") and progress.get("legacy_source_stamp") is not None:
                 with _HISTORY_REPAIR_LOCK:
                     _HISTORY_LEGACY_VERIFIED[key[0]] = progress["legacy_source_stamp"]
@@ -537,14 +540,17 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
 
                 retry = GatewayHistoryPreparationPending({}, key[1], progress).progressed
         except (BlockingIOError, TimeoutError, sqlite3.OperationalError):
-            retry = True
+            retry = busy = True
         except Exception:
             logger.warning("GATEWAY_HISTORY_BACKGROUND_REPAIR_FAILED thread=%s", key[1], exc_info=True)
         finally:
             with _HISTORY_REPAIR_LOCK:
                 _HISTORY_REPAIR_RUNNING.discard(key)
-                if retry and len(_HISTORY_REPAIR_QUEUE) < _HISTORY_REPAIR_LIMIT:
-                    _HISTORY_REPAIR_QUEUE[key] = store
+                failed_attempts = failures + 1 if busy else 0
+                if (retry and failed_attempts <= 6 and key not in _HISTORY_REPAIR_QUEUE
+                        and len(_HISTORY_REPAIR_QUEUE) < _HISTORY_REPAIR_LIMIT):
+                    not_before = time.monotonic() + 0.05 * (2 ** failed_attempts) if busy else 0.0
+                    _HISTORY_REPAIR_QUEUE[key] = (store, failed_attempts, not_before)
                 _HISTORY_REPAIR_IDLE.notify_all()
     return len(jobs)
 
@@ -553,6 +559,19 @@ def _catch_up_history_index(store, thread_id):
     progress: dict[str, object] = {}
     ledger = GatewayHistoryLedger(store)
     deadline = time.monotonic() + _HISTORY_REPAIR_SLICE_SECONDS
+    try:
+        present = ledger.path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if present.st_size:
+            try:
+                _ledger_read_state(ledger.path, thread_id)
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc):
+                    # 完整待补交表不可从原文反推。缺表须保留现场，不能建空表冒充没有欠账。
+                    return {"repair_error": True, "repair_error_code": "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING"}
+                raise
     with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
         request_history._repair_gateway_conversation_messages(
             store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,

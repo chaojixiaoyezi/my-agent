@@ -192,3 +192,30 @@ def test_read_missing_busy_pending_distinct_and_resume(tmp_path, monkeypatch):
     resumed = restarted.resume_job(job["job_id"], expected_version=paused["version"])
     assert resumed["status"] == "active"
     assert restarted.due_index.next_due_at(repo.due_owner) == resumed["next_run_at"]
+
+
+def test_first_renewal_rolls_back_clock_bootstrap_when_quota_denies(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_quota import (
+        OwnerQuotaAdmission,
+        OwnerQuotaUnavailable,
+    )
+
+    repo = _repository(tmp_path)
+    now = 1_700_000_000.0
+    run = _claim(repo, _job(repo), now, 30)
+    repo._claim_clock.path.unlink()
+    prior = repo.store_path.read_bytes()
+    due = repo.due_index.next_due_at(repo.due_owner)
+
+    def deny_clock(_self, changes, **kwargs):
+        assert [change.path for change in changes] == [repo._claim_clock.path]
+        raise OwnerQuotaUnavailable("synthetic clock quota unavailable")
+
+    monkeypatch.setattr(OwnerQuotaAdmission, "check", deny_clock)
+    with pytest.raises(OwnerQuotaUnavailable):
+        _renew(repo, run, now=now + 1, lease_seconds=60)
+    with closing(repo._claim_clock.connect()) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert repo.store_path.read_bytes() == prior
+    assert repo.due_index.next_due_at(repo.due_owner) == due
+    assert repo.get_active_run(run["run_id"])["claim_expires_at"] == now + 30

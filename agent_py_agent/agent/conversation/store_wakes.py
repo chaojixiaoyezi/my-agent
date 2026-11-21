@@ -17,6 +17,7 @@ from typing import Any
 from ..common.json_io import append_private_jsonl_records
 from ..gateway_parts.io import (
     read_json_file,
+    read_json_snapshot,
     update_json_file_atomic,
     write_json_file_atomic,
 )
@@ -232,6 +233,57 @@ def _read_wake_signal_entry(
 
 # LLM: 显式复用 storage 与线程/观察回调；发布、去重、冻结及确认顺序必须联测。
 # 类用途: 保存唤醒和处理回执，准确原任务的认证义务与投递冻结同沿此账，不新建通知队列。
+class WakePlanningCursor:
+    """按原待处理目录续读；每页只打开已枚举的 canonical 信号。"""
+
+    def __init__(self, store):
+        self.store = store
+        self._kinds = iter(("urgent", "normal"))
+        self._kind = next(self._kinds)
+        self._position: dict = {}
+        self._remaining: list[str] = []
+        self.done = False
+
+    def close(self) -> None:
+        self._remaining.clear()
+        self.done = True
+
+    def page(self, *, limit: int, deadline: float) -> list[WakeSignal]:
+        from ..user_space.directory_paging import directory_page
+
+        if type(limit) is not int or not 1 <= limit <= 16:
+            raise ValueError("wake planning requires a page size in [1, 16]")
+        signals = []
+        root = self.store.storage.root
+        for _ in range(2):
+            if self.done or time.monotonic() >= deadline:
+                break
+            parts = (*self.store.storage.wake_queue_dir.relative_to(root).parts, self._kind)
+            if not self._remaining:
+                names, self._position, self._complete_kind = directory_page(
+                    root, parts, self._position, 16, require_dir_fd=False,
+                )
+                self._remaining = [name for name in reversed(names) if name.endswith(".json")]
+            while self._remaining and len(signals) < limit and time.monotonic() < deadline:
+                name = self._remaining.pop()
+                path = root.joinpath(*parts, name)
+                report = read_json_snapshot(path, context="conversation.wake_signal.plan", trusted_root=root)
+                if report.load_error or not report.payload:
+                    continue
+                signal, _error = _wake_signal_from_payload(path, report.payload)
+                if signal is not None and signal.status == "pending" and signal.wake_signal_id == name[:-5]:
+                    signals.append(signal)
+            if self._remaining or not self._complete_kind:
+                break
+            self._kind = next(self._kinds, None)
+            self._position = {}
+            self.done = self._kind is None
+            if len(signals) >= limit:
+                break
+        return signals
+
+
+
 class WakeStore:
     # LLM: 原回调/发布顺序及attempts保持；对象memo有界且只读，不授予唤醒或消费权限。
     # 函数用途: 连接原唤醒队列、回调和尝试账，初始化热拍对象记忆。
@@ -389,6 +441,9 @@ class WakeStore:
     def pending(self, *, limit: int = 100, include_normal: bool = True) -> list[WakeSignal]:
         signals, _load_errors = self.pending_report(limit=limit, include_normal=include_normal)
         return signals
+
+    def planning_pending_cursor(self) -> WakePlanningCursor:
+        return WakePlanningCursor(self)
 
     # LLM: 精确 ID 查询不能受分页 limit 截断，也不能命中已处理记录。
     # 函数用途: 查找一条尚待消费的唤醒。

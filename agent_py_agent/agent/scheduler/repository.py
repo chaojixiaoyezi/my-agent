@@ -27,7 +27,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -37,6 +37,7 @@ from typing import Any
 
 from ..common import cache_capacity
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
     locked_json_path,
@@ -55,6 +56,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaChange,
     OwnerQuotaEnforcer,
     OwnerQuotaExceeded,
+    OwnerQuotaUnavailable,
 )
 from .delivery_policy import normalize_delivery
 from .due_index import SchedulerClaimClock, SchedulerDueIndex, SchedulerDueIndexError
@@ -1433,8 +1435,7 @@ class _SchedulerStoreSupport:
                 raw = self._load_store_unlocked(recover=False, include_clock=False)
                 if not self._can_renew_claim(raw, run_id, claim_id):
                     return False
-            with closing(clock.connect(write=True)) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with clock.write_scope() as conn:
                 rebuilding = clock.current_source(conn) != source
                 if rebuilding:
                     if raw is None:
@@ -1446,7 +1447,7 @@ class _SchedulerStoreSupport:
                 if not clock.renew(conn, run_id, claim_id, expiry, current):
                     return False
                 next_due = clock.earliest(conn)
-                size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+                size = clock.logical_bytes(conn)
                 if size > old_size:
                     admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
                 if self.due_index is not None and (rebuilding or next_due < previous_due):
@@ -1485,12 +1486,11 @@ class _SchedulerStoreSupport:
         old_size = clock.path.stat().st_size if clock.exists() else 0
         if admission is None and not old_size:
             return  # 批量恢复不会隐式新建时钟账本，旧 claim 由下一写入拍播种。
-        with closing(clock.connect(write=True)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with clock.write_scope() as conn:
             if clock.current_source(conn) != source:
                 clock.sync(conn, source, store, now=time.time())
                 if admission is not None:
-                    size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+                    size = clock.logical_bytes(conn)
                     if size > old_size:
                         admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
             conn.commit()
@@ -1715,7 +1715,7 @@ class _SchedulerStoreSupport:
         self._invalidate_store_payload()
         try:
             self._refresh_claim_clock(store, admission=admission)
-        except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded):
+        except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled):
             # 主账已提交。下次续租发现旧代次，会按当前身份修复时间索引。
             _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED", exc_info=True)
         if source_changed:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import stat
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -564,15 +565,16 @@ def prepare_gateway_history_index(agent, request, conversation):
     """罕见命名任务写入前的隔离预检；普通ask不调用此额外事务。"""
     from .request_errors import GatewayHistoryPreparationPending
 
-    ledger = GatewayHistoryLedger(agent.conversation_store)
-    progress = {}
+    store = agent.conversation_store
+    ledger = GatewayHistoryLedger(store)
     with ledger.connection() as conn:
-        ready = ledger.catch_up(conn, conversation.thread_id, progress=progress)
-    if not ready:
-        pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
-        if pending.progressed:
-            raise pending
-        raise HistoryIndexPending('GATEWAY_HISTORY_INDEX_STALLED: no proven progress; no task registration')
+        if ledger.append_index_ready(conn, conversation.thread_id):
+            return
+    if request_context._schedule_history_repair(store, conversation.thread_id):
+        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+            "preflight_reason": "background_repair_pending",
+        })
+    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: no task registration")
 
 
 # LLM: 助手正文、工具事实与来源metadata分别持久；公开正文不被投影改写，宿主学习来源不采信模型summary。
@@ -969,9 +971,11 @@ def _repair_gateway_conversation_messages(
 
 def _legacy_source_stamp(directory):
     try:
-        info = directory.stat()
+        info = directory.lstat()
     except FileNotFoundError:
         return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_DIR_UNSAFE: expected original directory")
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
 
 

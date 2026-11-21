@@ -11,6 +11,7 @@ import hashlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 from ..conversation.host_notices import host_notice, queue_host_notice
 from ..conversation.store_guidance_recovery import (
@@ -81,7 +82,9 @@ def steer_replay_input(receipt: object) -> SteerReplayInput | None:
 #   （be 2026-10-03 复审在"enqueue 成功、mark_closeout_replay 还没落盘就重启重跑"的窗口上实测到）。
 #   原请求回执已终结时保留结算事实，重复收口不重新入队或发重发提示。
 # 函数用途: 把一条可重放的插话排成“备用下一轮”，返回内容现在是否已经在队列里。
-def queue_steer_replay(paths: object, prepared_request: dict, replay: SteerReplayInput, queue: SteerReplayQueue) -> bool:
+def queue_steer_replay(
+    paths: object, prepared_request: dict, replay: SteerReplayInput, queue: SteerReplayQueue,
+) -> Literal["queued", "settled", "unavailable"]:
     request_id, digest = replay.identity()
     with queue.transition(paths, request_id):
         receipt, _created = queue.prepare(
@@ -93,9 +96,9 @@ def queue_steer_replay(paths: object, prepared_request: dict, replay: SteerRepla
             prepared_request=dict(prepared_request),
         )
         if receipt.state in {"consumed", "terminal_unknown"} and prepared_request.get("host_request_owner.v1"):
-            return True
+            return "settled"
         queued_receipt, _created_now = queue.enqueue(paths, receipt)
-    return str(getattr(queued_receipt, "state", "") or "") == "queued"
+    return "queued" if getattr(queued_receipt, "state", "") == "queued" else "unavailable"
 
 
 # LLM: 重放不了（回执里没有够用的结构化输入，或排队本身失败）时，内容已经没有任何去向，唯一负责的做法是叫用户重发。

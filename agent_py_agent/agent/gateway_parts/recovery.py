@@ -2359,7 +2359,10 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
     if history_retry_limit:
         if type(history_count) is not int or history_count < 0:
             raise DataCorruptionError("invalid history_preparation_retry_count")
-        if history_count >= history_retry_limit:
+        history_first = fresh.get("history_preparation_first_deferred_at", time.time())
+        if type(history_first) not in (int, float) or not math.isfinite(history_first) or history_first <= 0:
+            raise DataCorruptionError("invalid history_preparation_first_deferred_at")
+        if history_count >= history_retry_limit or not_before_at >= history_first + 30.0:
             return False
     if conversation_store is not None:
         # ask 的 pinned lane 原由终态收尾；准备回队先按原thread/task绑定释放，不能只删引用让下一片等待TTL。
@@ -2367,6 +2370,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
     requeued = dict(fresh, status="pending", not_before_at=not_before_at)
     if history_retry_limit:
         requeued["history_preparation_retry_count"] = history_count + 1
+        requeued["history_preparation_first_deferred_at"] = history_first
     if not preserve_priority:
         requeued.update(priority="background", requeued_at=time.time())
     else:

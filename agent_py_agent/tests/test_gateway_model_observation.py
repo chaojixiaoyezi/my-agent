@@ -560,12 +560,13 @@ def test_history_repair_failure_never_starts_decision_or_main(tmp_path, monkeypa
     backend = install_backend(monkeypatch, fixture)
     main = capture_main(monkeypatch)
 
-    def fail(*args, **kwargs):
-        raise OSError("history unavailable")
+    from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
+    from agent_py_agent.tests.test_opus60_p2_control_and_compact import _queue_repair
 
-    monkeypatch.setattr(request_context.request_history, "repair_gateway_conversation_messages", fail)
-    with pytest.raises(OSError, match="history unavailable"):
+    _queue_repair(fixture, "ledger_row")
+    with pytest.raises(GatewayHistoryPreparationPending) as pending:
         request_execution._run_gateway_ask(fixture.context)
+    assert pending.value.retryable and not pending.value.progressed
     assert not backend.calls and not main
     events, errors = fixture.agent.conversation_store.model_usage.events_report(fixture.thread_id)
     assert not errors and not events

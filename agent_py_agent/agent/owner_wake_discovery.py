@@ -168,13 +168,24 @@ class _ActivityDiscovery:
         self.next_sweep_at = 0.0
         self.on_sweep_complete = on_sweep_complete
         self._sweep_failed = False
+        self._page_lock = threading.Lock()
+        self._closed = threading.Event()
 
     def close(self):
+        self._closed.set()
         with _ACTIVITY_BINDING_LOCK:
             if _ACTIVITY_BINDINGS.get(self.key) is self:
                 del _ACTIVITY_BINDINGS[self.key]
 
     def page(self, owners_dir, *, limit, after_cursor):
+        # 原 orphan 与后台 wake 车道可能同时取页。串行保护同代 sweep 提示；
+        # 关闭只撤销登记并置位，不等待慢盘或锁中的读取。
+        with self._page_lock:
+            if self._closed.is_set():
+                return OwnerWakeDiscoveryPage((), after_cursor, 0)
+            return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
+
+    def _page(self, owners_dir, *, limit, after_cursor):
         from .owner_activity_index import next_hint_revision, owner_key
         from .user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
@@ -206,6 +217,8 @@ class _ActivityDiscovery:
                 self.next_sweep_at = time.monotonic() + self.sweep_seconds
         hard, soft = [], []
         for key, target in targets.items():
+            if self._closed.is_set():
+                return OwnerWakeDiscoveryPage((), after_cursor, scanned)
             revision = next_hint_revision()
             kind = "none"
             try:
@@ -219,6 +232,8 @@ class _ActivityDiscovery:
                         continue
                     if not isinstance(value, dict):
                         raise ValueError("owner fact store must be an object")
+                if self._closed.is_set():
+                    return OwnerWakeDiscoveryPage((), after_cursor, scanned)
                 if self.note_owner is not None:
                     self.note_owner(key, target.home_dir)
                 self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
@@ -232,7 +247,7 @@ class _ActivityDiscovery:
                 hard.append(target.identity)
             elif kind == "soft":
                 soft.append(target.identity)
-        if completed_sweep and self.on_sweep_complete is not None:
+        if completed_sweep and not self._closed.is_set() and self.on_sweep_complete is not None:
             try:
                 self.on_sweep_complete(not self._sweep_failed)
             except Exception:

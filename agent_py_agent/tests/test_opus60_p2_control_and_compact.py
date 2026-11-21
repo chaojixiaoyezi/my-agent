@@ -278,8 +278,6 @@ def test_compaction_provider_call_runs_under_the_request_deadline(tmp_path) -> N
 
 # 用例等待后台执行者或请求返回的上限（秒）；正常路径毫秒级完成，只为失败时不挂死测试进程。
 _WAIT_SECONDS = 20.0
-# 后台执行者线程名，与 request_context._schedule_history_repair 起的线程同名。
-_WORKER = "gateway-history-repair"
 
 
 # LLM: 与生产同一入口加载上下文；只读请求字段来自 fixture，不另造宿主。
@@ -450,7 +448,8 @@ def test_background_repair_is_single_flight_per_thread(_history, monkeypatch) ->
     finally:
         release.set()
         worker.join(_WAIT_SECONDS)
-    assert calls.count(_history.thread_id) == 1
+    assert request_context.maintain_gateway_history_repairs() == 1
+    assert calls.count(_history.thread_id) == 2
 
 
 def test_background_repair_yields_between_progressing_slices(_history, monkeypatch) -> None:

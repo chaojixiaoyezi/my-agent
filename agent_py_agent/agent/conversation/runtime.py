@@ -4219,6 +4219,7 @@ def _ready_background_thread_ids(
     *,
     current: float,
     limit: int = 0,
+    deadline: float | None = None,
 ) -> tuple[str, ...]:
     ready: list[str] = []
     seen: set[str] = set()
@@ -4239,7 +4240,17 @@ def _ready_background_thread_ids(
         seen.add(normalized)
         ready.append(normalized)
 
-    for signal in scheduler.store.wakes.pending(limit=0):
+    if deadline is None:
+        signals = scheduler.store.wakes.pending(limit=0)
+    elif time.monotonic() < deadline:
+        wake_cursor = getattr(scheduler, "_gateway_ready_wake_cursor", None)
+        if wake_cursor is None or wake_cursor.done:
+            wake_cursor = scheduler.store.wakes.planning_pending_cursor()
+            scheduler._gateway_ready_wake_cursor = wake_cursor
+        signals = wake_cursor.page(limit=max(1, min(limit, 16)), deadline=deadline)
+    else:
+        return ()
+    for signal in signals:
         if limit > 0 and len(ready) >= limit:
             break
         normalized = str(signal.thread_id or "").strip()
@@ -4252,7 +4263,24 @@ def _ready_background_thread_ids(
             return tuple(ready)
     if limit > 0 and len(ready) >= limit:
         return tuple(ready)
-    for observation in scheduler.store.observations.unhandled_requiring_main(limit=0):
+    if deadline is None:
+        observations = scheduler.store.observations.unhandled_requiring_main(limit=0)
+    elif time.monotonic() < deadline:
+        from .observation_index import ObservationIndexIncomplete
+
+        try:
+            observations, cursor = scheduler.store.observations.planning_pending_page(
+                limit=max(1, min(limit, 16)), after=getattr(scheduler, "_gateway_ready_observation_cursor", None),
+            )
+        except ObservationIndexIncomplete:
+            scheduler._gateway_ready_observations_incomplete = True
+            observations = ()
+        else:
+            scheduler._gateway_ready_observations_incomplete = cursor is not None
+            scheduler._gateway_ready_observation_cursor = cursor
+    else:
+        return tuple(ready)
+    for observation in observations:
         if limit > 0 and len(ready) >= limit:
             break
         normalized = str(observation.thread_id or "").strip()
@@ -4263,8 +4291,13 @@ def _ready_background_thread_ids(
         append(normalized, observation.root_task_id)
     if limit > 0 and len(ready) >= limit:
         return tuple(ready)
-    enabled, _load_errors = scheduler.store.progress.list_report(enabled_only=True)
-    due = [policy for policy in enabled if policy.next_due_at <= current]
+    if deadline is not None and time.monotonic() >= deadline:
+        return tuple(ready)
+    if deadline is None:
+        enabled, _load_errors = scheduler.store.progress.list_report(enabled_only=True)
+        due = [policy for policy in enabled if policy.next_due_at <= current]
+    else:
+        due = _gateway_due_progress_page(scheduler, current=current, deadline=deadline)
     runnable, _suppressed = _runnable_due_policies(
         scheduler.store,
         due,
@@ -4275,6 +4308,30 @@ def _ready_background_thread_ids(
         append(policy.thread_id, policy.task_id)
     return tuple(ready)
 
+
+
+def _gateway_due_progress_page(scheduler, *, current, deadline):
+    from ..user_space.directory_paging import directory_page
+
+    progress = scheduler.store.progress
+    root = progress.storage.root
+    parts = progress.storage.policies_dir.relative_to(root).parts
+    pending = getattr(scheduler, "_gateway_ready_progress_names", None)
+    if not pending:
+        names, position, complete = directory_page(
+            root, parts, getattr(scheduler, "_gateway_ready_progress_position", {}),
+            16, require_dir_fd=False,
+        )
+        scheduler._gateway_ready_progress_position = {} if complete else position
+        pending = [name for name in reversed(names) if name.endswith(".json")]
+        scheduler._gateway_ready_progress_names = pending
+    due = []
+    while pending and time.monotonic() < deadline:
+        policy_id = pending.pop()[:-5]
+        policy = progress.load(policy_id)
+        if policy is not None and policy.policy_id == policy_id and policy.enabled and policy.next_due_at <= current:
+            due.append(policy)
+    return due
 
 
 # LLM: 规划线程用（只读）：进程内重试节流、持久毒丸退避（与跳过阶段 wake_attempt_deferred 同一个"下次最早可试时间"）、
@@ -4315,18 +4372,42 @@ class _BackgroundSchedulerThreadLaneMixin:
         *,
         now: float | None = None,
         include_orphan_supervision: bool = True,
+        deadline: float | None = None,
     ) -> None:
         from .process_events import reconcile_process_completions
 
         current = now if now is not None else __import__("time").time()
-        reconcile_process_completions(self.runtime.agent)
-        self._process_collaboration_cases(now=current)
+        operations = [
+            lambda: reconcile_process_completions(self.runtime.agent),
+            lambda: self._process_collaboration_cases(now=current),
+        ]
         if include_orphan_supervision:
-            self._maybe_gc_ledger(now=current)
-            _maybe_supervise_orphans(self, current)
-        self._enqueue_scheduler_runs(now=current)
-        self._reclaim_orphaned_attempts(now=current)
-        self._enqueue_unfinished_task_resume_wakes(now=current)
+            operations.extend((lambda: self._maybe_gc_ledger(now=current), lambda: _maybe_supervise_orphans(self, current)))
+        operations.extend((
+            lambda: self._enqueue_scheduler_runs(now=current),
+            lambda: self._reclaim_orphaned_attempts(now=current),
+            lambda: self._enqueue_unfinished_task_resume_wakes(now=current),
+            self._repair_completed_task_learning_wakes,
+        ))
+        if deadline is None:
+            for operation in operations:
+                operation()
+            return
+        # 原准备步骤保持顺序。预算穿越发生在单个存储操作内部时，
+        # 记住后继步骤，下一拍继续，避免慢步骤反复占用整个 owner 窗口。
+        position = getattr(self, "_gateway_prepare_position", 0)
+        if position == len(operations):
+            self._gateway_prepare_position = 0
+            return  # 至少留一拍给同 owner 的 ready 读取。
+        while position < len(operations) and time.monotonic() < deadline:
+            operation = operations[position]
+            position += 1
+            self._gateway_prepare_position = position
+            operation()
+        if position == len(operations) and time.monotonic() < deadline:
+            self._gateway_prepare_position = 0
+
+    def _repair_completed_task_learning_wakes(self):
         from .session_tasks import repair_pending_completed_task_learning_wakes
 
         try:
@@ -4342,9 +4423,27 @@ class _BackgroundSchedulerThreadLaneMixin:
         *,
         now: float | None = None,
         limit: int = 0,
+        deadline: float | None = None,
     ) -> tuple[str, ...]:
         current = now if now is not None else __import__("time").time()
-        return _ready_background_thread_ids(self, current=current, limit=max(0, int(limit)))
+        return _ready_background_thread_ids(self, current=current, limit=max(0, int(limit)), deadline=deadline)
+
+    def gateway_ready_planning_incomplete(self) -> bool:
+        cursor = getattr(self, "_gateway_ready_wake_cursor", None)
+        return ((cursor is not None and not cursor.done)
+                or getattr(self, "_gateway_ready_observations_incomplete", False)
+                or bool(getattr(self, "_gateway_ready_progress_names", ()))
+                or bool(getattr(self, "_gateway_ready_progress_position", None)))
+
+    def close_gateway_ready_planning(self) -> None:
+        cursor = getattr(self, "_gateway_ready_wake_cursor", None)
+        if cursor is not None:
+            cursor.close()
+            self._gateway_ready_wake_cursor = None
+        self._gateway_ready_observation_cursor = None
+        self._gateway_ready_observations_incomplete = False
+        self._gateway_ready_progress_names = []
+        self._gateway_ready_progress_position = {}
 
     # LLM: One worker may consume only one durable thread; its existing run claim
     # serializes foreground, wake, policy, and scheduled continuations for that thread.
