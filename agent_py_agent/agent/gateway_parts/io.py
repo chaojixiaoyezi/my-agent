@@ -762,6 +762,7 @@ def _release_transition_file_handle(file_handle, os_lock_acquired: bool) -> None
 
 _DRAINED_LOCK_LIFECYCLES = {}
 _TURN_LOCK = ContextVar("gateway_turn_lock", default=None)
+_TERMINAL_REPLAY_HELD = ContextVar("gateway_terminal_replay_held", default=())
 _TURN_BIRTH_GATES = tuple(threading.Lock() for _ in range(256))
 
 
@@ -944,6 +945,35 @@ def _retired_replay_transition_path(transition):
 
 
 @contextmanager
+def _terminal_replay_transition(path: Path, request_id: str, *, blocking: bool):
+    from ..concurrency.lock_order import LockLevel
+
+    held = _TERMINAL_REPLAY_HELD.get()
+    identity = (path, request_id)
+    if identity in held:
+        yield False
+        return
+    with ExitStack() as stack:
+        if any(stripe == path for stripe, _request in held):
+            # 同线程的不同退役请求命中同一条带时，共用已经持有的原 inode。
+            acquired = True
+        elif blocking and _GATEWAY_LOCK_DEPTH.get() == 0:
+            stack.enter_context(locked_file_transition(path, category=LockLevel.T))
+            acquired = True
+        else:
+            # 条带碰撞可能改变两请求的锁序；嵌套时不可等待其它条带。
+            acquired = stack.enter_context(try_locked_file_transition(path, category=LockLevel.T))
+        if not acquired:
+            yield False
+            return
+        token = _TERMINAL_REPLAY_HELD.set((*held, identity))
+        try:
+            yield True
+        finally:
+            _TERMINAL_REPLAY_HELD.reset(token)
+
+
+@contextmanager
 def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: bool = True):
     from ..concurrency.lock_order import LockLevel
 
@@ -954,8 +984,10 @@ def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: b
             try:
                 stack.enter_context(locked_file_transition(transition, blocking=blocking, category=LockLevel.T))
             except _RetiredTurnSidecar:
-                stack.enter_context(locked_file_transition(
-                    _retired_replay_transition_path(transition), blocking=blocking, category=LockLevel.T))
+                acquired = stack.enter_context(_terminal_replay_transition(
+                    _retired_replay_transition_path(transition), str(request_id).strip(), blocking=blocking))
+                if not acquired:
+                    raise BlockingIOError("gateway_terminal_replay_busy") from None
             yield
     finally:
         if token is not None:
@@ -974,8 +1006,8 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
             try:
                 acquired = stack.enter_context(try_locked_file_transition(transition, category=LockLevel.T, create=create))
             except _RetiredTurnSidecar:
-                acquired = stack.enter_context(try_locked_file_transition(
-                    _retired_replay_transition_path(transition), category=LockLevel.T)) if create else False
+                acquired = stack.enter_context(_terminal_replay_transition(
+                    _retired_replay_transition_path(transition), str(request_id).strip(), blocking=False)) if create else False
             yield acquired
     finally:
         if token is not None:
