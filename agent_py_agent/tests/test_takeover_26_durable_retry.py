@@ -28,6 +28,12 @@ from agent_py_agent.tests.test_opus60_0b_admission import (
 )
 
 
+def _immediate_result(result):
+    # 两个执行入口共享生成器协议，注入的终态无需等待模型。
+    yield from ()
+    return result
+
+
 def test_real_executor_returns_slot_and_preserves_original_pin(admission, clock, gateway, monkeypatch, tmp_path):
     paths = gateway.paths
     gateway.agent.config.provider_transient_turn_resume_max_count = 2
@@ -50,7 +56,10 @@ def test_real_executor_returns_slot_and_preserves_original_pin(admission, clock,
             error.provider_retry_deadline_at = deadline
             raise error
 
-    monkeypatch.setattr(request_execution, "_run_gateway_ask", run)
+    def run_steps(context, *, park=True):
+        return (yield from _immediate_result(run(context)))
+
+    monkeypatch.setattr(request_execution, "_run_gateway_ask_steps", run_steps)
     dispatcher = gateway_loops._RequestDispatcher(
         GatewayRunContext(gateway.agent, paths, tmp_path / "synthetic.yaml"), paths,
     )
@@ -233,7 +242,12 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
             execution_agent=closeout_agent, expected_execution_attempt_id=claim.execution_attempt_id,
             expected_lease_epoch=claim.lease_epoch)
 
-    monkeypatch.setattr(gateway_loops, "_process_claimed_gateway_request_path", finish_observed_result)
+    def finish_steps(agent, gateway_paths, path, worker, *, claim, park=True):
+        return (yield from _immediate_result(
+            finish_observed_result(agent, gateway_paths, path, worker, claim=claim),
+        ))
+
+    monkeypatch.setattr(rw, "_process_claimed_gateway_request_path_steps", finish_steps)
     holder = Thread(target=hold_original)
     try:
         _enqueue(paths, _ask("A", time.time()))
