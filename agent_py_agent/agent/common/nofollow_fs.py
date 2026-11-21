@@ -109,11 +109,23 @@ def read_text_beneath(
 
 # LLM: 严格只读打开复用原逐段目录和普通单链接文件校验；调用方拥有返回 fd，权限仍由原业务合同检查。
 # 函数用途: 安全打开需要 seek/fstat/分页读取的普通文件，平台能力不足不降级跟随路径。
-def open_readonly_file_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> int:
+def open_readonly_file_beneath(
+    root: str | Path, relative_parts: tuple[str, ...], *,
+    directory_observations: list[tuple[int, int]] | None = None,
+) -> int:
     _validate_relative_parts(relative_parts)
-    parent_fd = open_directory_beneath(root, relative_parts[:-1], require_dir_fd=True)
+    collected: list[tuple[int, int]] = []
+    options = {} if directory_observations is None else {"observations": collected}
+    parent_fd = open_directory_beneath(root, relative_parts[:-1], require_dir_fd=True, **options)
     try:
-        return _openat_file(parent_fd, relative_parts[-1], os.O_RDONLY, 0o600)
+        descriptor = _openat_file(parent_fd, relative_parts[-1], os.O_RDONLY, 0o600)
+        try:
+            if directory_observations is not None:
+                directory_observations.extend(collected)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
     finally:
         os.close(parent_fd)
 
@@ -855,21 +867,36 @@ def open_directory_beneath(
     create: bool = False,
     mode: int = 0o700,
     require_dir_fd: bool = False,
+    observations: list[tuple[int, int]] | None = None,
+    expected_identities: tuple[tuple[int, int], ...] | None = None,
 ) -> int:
     _validate_relative_parts(relative_parts, allow_empty=True)
-    if require_dir_fd and (not _supports_dir_fd() or not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_DIRECTORY", 0)):
+    verify_identities = observations is not None or expected_identities is not None
+    if expected_identities is not None and create:
+        raise ValueError("managed directory verification cannot create directories")
+    if expected_identities is not None and len(expected_identities) != len(relative_parts) + 1:
+        raise ValueError("managed directory identity count does not match path")
+    if (require_dir_fd or verify_identities) and (not _supports_dir_fd() or not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_DIRECTORY", 0)):
         raise NoFollowPathError("strict no-follow opening is unavailable")
-    descriptor = _open_verified_root(Path(root).expanduser())
+    checked: list[tuple[int, int]] = []
+    options = {"observations": checked} if verify_identities else {}
+    descriptor = _open_verified_root(Path(root).expanduser(), **options)
     try:
-        for part in relative_parts:
+        if expected_identities is not None and checked[0] != expected_identities[0]:
+            raise NoFollowPathError("managed root identity changed")
+        for depth, part in enumerate(relative_parts, start=1):
             if create:
                 try:
                     os.mkdir(part, mode=mode, dir_fd=descriptor)
                 except FileExistsError:
                     pass
-            child = _openat_directory(descriptor, part)
+            child = _openat_directory(descriptor, part, **options)
             os.close(descriptor)
             descriptor = child
+            if expected_identities is not None and checked[depth] != expected_identities[depth]:
+                raise NoFollowPathError("managed parent directory identity changed")
+        if observations is not None:
+            observations.extend(checked)
         return descriptor
     except BaseException:
         os.close(descriptor)
@@ -889,30 +916,42 @@ def _validate_relative_parts(parts: tuple[str, ...], *, allow_empty: bool = Fals
 # LLM: Root identity is checked across lstat/open so replacing the trusted root during entry
 # cannot redirect the descriptor.
 # 函数用途: 安全打开受信根目录并验证打开前后仍是同一目录。
-def _open_verified_root(root: Path) -> int:
+def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | None = None) -> int:
     root = Path(os.path.abspath(os.path.normpath(str(root.expanduser()))))
     before = root.lstat()
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
         raise NoFollowPathError("managed root is not a regular directory")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(root, flags)
-    if not _same_identity(before, os.fstat(descriptor)):
+    try:
+        opened = os.fstat(descriptor)
+        if not _same_identity(before, opened):
+            raise NoFollowPathError("managed root changed during open")
+        if observations is not None:
+            observations.append((opened.st_dev, opened.st_ino))
+    except BaseException:
         os.close(descriptor)
-        raise NoFollowPathError("managed root changed during open")
+        raise
     return descriptor
 
 
 # LLM: Intermediate directories can never be symlinks, even if their target would remain under root.
 # 函数用途: 在已验证父目录中打开一个普通子目录。
-def _openat_directory(parent_fd: int, name: str) -> int:
+def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int, int]] | None = None) -> int:
     before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
         raise NoFollowPathError("managed path contains a non-directory or symlink component")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(name, flags, dir_fd=parent_fd)
-    if not _same_identity(before, os.fstat(descriptor)):
+    try:
+        opened = os.fstat(descriptor)
+        if not _same_identity(before, opened):
+            raise NoFollowPathError("managed directory changed during open")
+        if observations is not None:
+            observations.append((opened.st_dev, opened.st_ino))
+    except BaseException:
         os.close(descriptor)
-        raise NoFollowPathError("managed directory changed during open")
+        raise
     return descriptor
 
 

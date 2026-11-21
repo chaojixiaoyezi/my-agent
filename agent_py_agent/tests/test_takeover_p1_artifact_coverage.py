@@ -5,6 +5,8 @@ import json
 import os
 import time
 
+import pytest
+
 from agent_py_agent.agent.memory_archive import compact_tool_output_refs as compact
 from agent_py_agent.agent.memory_archive import tool_output_externalizer as writer
 from agent_py_agent.agent.memory_archive.artifact import reader
@@ -133,9 +135,9 @@ def test_hot_primary_hit_and_proven_miss_authenticate_index_once(tmp_path, monke
     opened = []
     original = reader._ArtifactIndexSource.open
 
-    def observed(self, mode):
+    def observed(self, mode, **options):
         opened.append(self.path)
-        return original(self, mode)
+        return original(self, mode, **options)
 
     monkeypatch.setattr(reader._ArtifactIndexSource, "open", observed)
     assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
@@ -167,10 +169,79 @@ def test_cold_scoped_hit_reuses_verified_original_bytes(tmp_path, monkeypatch):
     seen = []
     original = reader._ArtifactIndexSource.open
 
-    def opened(self, mode):
+    def opened(self, mode, **options):
         seen.append(self.path)
-        return original(self, mode)
+        return original(self, mode, **options)
 
     monkeypatch.setattr(reader._ArtifactIndexSource, "open", opened)
     assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
     assert seen == [source]
+
+
+
+def _requested(root, ref):
+    return reader.ReadToolOutputArtifactRequest(root, ref, run_id="current-run", scope_mode="current_run")
+
+
+@pytest.mark.parametrize("replacement", ["root", "parent", "index", "missing"])
+def test_prepared_artifact_rechecks_current_directories_and_index(tmp_path, monkeypatch, replacement):
+    root = tmp_path / "active"
+    indexes, source = _fixture(root, monkeypatch)
+    result = _write(root, "first")
+    request = _requested(root, result["scoped_call_id"])
+    _ready(indexes, root, source, _read(root, request.artifact_ref))
+    prepared = reader.prepare_tool_output_artifact_read(request)
+    assert prepared.primary_binding is not None
+
+    if replacement == "root":
+        root.rename(tmp_path / "old_root")
+        root.mkdir()
+    elif replacement == "parent":
+        # 即便恢复相同索引 inode，工具输出目录换代也要重新验证。
+        old = source.parent.with_name("old_tool_outputs")
+        source.parent.rename(old)
+        source.parent.mkdir()
+        (old / source.name).rename(source)
+    elif replacement == "index":
+        temporary = source.with_suffix(".next")
+        temporary.write_text("{}\n", encoding="utf-8")
+        temporary.replace(source)
+    else:
+        source.unlink()
+
+    actual = reader.read_tool_output_artifact(request, prepared=prepared)
+    assert not actual["ok"]
+    expected = "artifact_missing" if replacement == "parent" else "artifact_not_registered"
+    assert actual["error_code"] == expected
+
+
+def test_prepared_absence_reopens_changed_primary_generation(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
+    request = _requested(tmp_path, "current-run:new")
+    prepared = reader.prepare_tool_output_artifact_read(request)
+    assert prepared.primary_binding is not None
+    assert prepared.record is None
+    _write(tmp_path, "new")
+    assert reader.read_tool_output_artifact(request, prepared=prepared)["content"] == "body-new"
+
+
+def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    request = _requested(tmp_path, first["scoped_call_id"])
+    _ready(indexes, tmp_path, source, _read(tmp_path, request.artifact_ref))
+    prepared = reader.prepare_tool_output_artifact_read(request)
+    assert prepared.primary_binding is not None
+    original = reader._openat_file
+    parked_directory = source.parent.with_name("parked_tool_outputs")
+
+    def move_parent(parent_fd, name, flags, mode):
+        source.parent.rename(parked_directory)
+        return original(parent_fd, name, flags, mode)
+
+    monkeypatch.setattr(reader, "_openat_file", move_parent)
+    result = reader.read_tool_output_artifact(request, prepared=prepared)
+    assert result["error_code"] == "artifact_not_registered"
+    assert not result["reads_artifact_body"]
