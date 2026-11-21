@@ -374,6 +374,10 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
             if isinstance(evidence.get(key), dict):
                 response[key] = evidence[key]
     response.update(gateway_model_response_error_projection(result))
+    from .response_renderer import is_silent_user_stop
+
+    if is_silent_user_stop(result):
+        _apply_cancelled_gateway_response(response, delivery=public_delivery)
 
 
 # LLM: 续跑回合（gateway_request_is_active_turn_recovery，只认 recovery 写下的结构化标记）在最终结果 channel_delivery.host_notices
@@ -2384,7 +2388,7 @@ def _gateway_client_supports_rich_transcript(request: object) -> bool:
 
 # LLM: 停止只中断当前请求，持久任务仍可恢复；保留已提交工具历史，并沿原交付协议抑制正文。
 # 函数用途: 将当前响应设为已中断，向客户端报告用户停止的实际状态。
-def _apply_cancelled_gateway_response(response: dict) -> None:
+def _apply_cancelled_gateway_response(response: dict, *, delivery: dict | None = None) -> None:
     response.update(
         {
             "ok": True,
@@ -2392,7 +2396,8 @@ def _apply_cancelled_gateway_response(response: dict) -> None:
             "response": "",
             "error_code": "INTERRUPTED",
             "error": "",
-            "channel_delivery": request_history.silent_user_stop_delivery(),
+            "channel_delivery": (request_history.silent_user_stop_delivery() if delivery is None
+                                 else {**delivery, "content": ""}),
         }
     )
 
