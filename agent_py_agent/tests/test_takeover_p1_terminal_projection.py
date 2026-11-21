@@ -211,3 +211,58 @@ def test_writer_and_maintenance_rebuild_display_without_rewriting_the_58_canonic
         assert canonical.read_bytes() == frozen
         assert recovery._terminal_projection_marker_matches(paths, canonical)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=8) == (0, [])
+
+
+def test_real_gateway_client_reads_all_terminal_phases_and_waiting_separately(tmp_path):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    identity = {"user_id": "replay-user", "channel": "feishu"}
+    rows = []
+    for sample in _ROWS:
+        original = _legacy_row(sample)
+        original["user_id"] = identity["user_id"]
+        original["metadata"] = identity
+        request_id = original["id"]
+        original["request_fingerprint"] = gateway_request_fingerprint(original, request_id)
+        write_json_file_atomic(paths.terminal / (request_id + ".json"), original)
+        write_json_file_atomic(paths.responses / (request_id + ".json"), original["terminal_response"])
+        rows.append(original)
+    write_json_file_atomic(paths.inbox / "replay-w50.json", {
+        "id": "replay-w50", "status": "pending", "status_phase": "waiting",
+        "user_id": identity["user_id"], "metadata": identity,
+    })
+
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
+    server.start()
+    try:
+        assert server.server is not None
+        port = server.server.server_address[1]
+        client = NetworkGatewayObserver(SimpleNamespace(
+            config=agent.config,
+            gateway_request_identity=lambda: identity,
+            gateway_network_headers=lambda: GatewayClientCredentials(agent.home_paths.root).headers(),
+        ), f"http://127.0.0.1:{port}")
+        for original in rows:
+            status, result = client.request_json("GET", f"/result/{original['id']}")
+            response = original["terminal_response"]
+            assert status == 200, result
+            assert result["status"] == response["status"]
+            assert result["status_phase"] == response["status_phase"]
+            assert result["status_message"] == response["status_message"]
+        status, waiting = client.request_json("GET", "/result/replay-w50")
+        assert status == 202 and waiting["status_phase"] == "waiting"
+    finally:
+        server.stop()
