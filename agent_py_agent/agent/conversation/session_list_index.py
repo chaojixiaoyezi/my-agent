@@ -24,7 +24,12 @@ from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..io.sqlite_probe import _opened_sqlite_header
-from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    scoped_connection,
+    scoped_guarded_connection,
+)
+from ..runtime_db.recovery_guard import guarded_runtime_connect
 from ..user_space.directory_paging import directory_page
 from .observation_index import _close_failed_factory
 
@@ -96,10 +101,14 @@ class SessionListIndex:
             if info.st_nlink != 1:
                 raise ValueError("list projection hardlink rejected")
             if projection_page:
+                # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
                 connect = partial(self._open_projection, timeout=0, projection_page=True)
+                guarded = partial(guarded_runtime_connect, self.path, connect)
+                scope = scoped_guarded_connection(self.path, False, guarded)
             else:
                 connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
-            with scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof) as conn:
+                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof)
+            with scope as conn:
                 try:
                     yield conn
                     conn.commit()
