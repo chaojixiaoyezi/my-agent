@@ -94,7 +94,7 @@ class _LoopbackProvider:
                 owner_a = payload["model"] == _OWNER_A_MODEL and not probe.allow_followup.is_set()
                 tool_case = owner_a and probe.tool_round
                 returned_tool = tool_case and any(msg.get("role") == "tool" for msg in payload["messages"])
-                held = owner_a and (not tool_case or returned_tool)
+                held = not probe_request and owner_a and (not tool_case or returned_tool)
                 if not probe_request and not probe.hold_response(held, payload):
                     self.send_error(503)
                     return
