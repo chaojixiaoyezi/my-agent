@@ -17,6 +17,10 @@ from agent_py_agent.agent.gateway_parts.io import (
     try_gateway_turn_transition,
     write_json_file_atomic,
 )
+from agent_py_agent.agent.gateway_parts.owner_retention import (
+    _publish_receipt_segment,
+    retire_archived_gateway_turn_locks_slice,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
@@ -104,3 +108,34 @@ def test_retired_turn_never_recreates_per_request_inode_and_keeps_refs(tmp_path)
                 assert not sidecar.exists()
         assert len(list((paths.root / "terminal_replays").glob("*.lock"))) == 1
     assert not gateway_lock_writers_drained(paths)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="原生归档发布和目录锁清退需要 POSIX")
+def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    paths.root.joinpath("archive").mkdir()
+    requests = ("aged-a", "aged-b", "young-c")
+    with gateway_turn_transition(paths, requests[0]), gateway_turn_transition(paths, requests[2]):
+        pass
+    _publish_receipt_segment(paths, [
+        (request_id, [(f"requests/terminal/{request_id}.json", json.dumps({
+            "id": request_id, "schema_version": "gateway_terminal_request.v1", "status": "done",
+            "turn_phase": "closed", "completed_at": 99 if request_id.startswith("young-") else 1,
+        }).encode())])
+        for request_id in requests
+    ])
+    cursor = ""
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        for _ in requests:
+            report = retire_archived_gateway_turn_locks_slice(
+                paths, before=50, max_entries=1, max_ms=1000, resume_after=cursor,
+            )
+            assert not report["errors"] and report["scanned_entries"] == 1
+            cursor = report["resume_after"]
+        assert report["complete"] and not cursor
+        assert not _turn_lock(paths, "aged-a").exists()
+        assert not _turn_lock(paths, "aged-b").exists()
+        assert _turn_lock(paths, "young-c").is_file()

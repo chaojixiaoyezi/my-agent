@@ -287,20 +287,24 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
     from contextlib import ExitStack
 
     from ..io.readonly_sqlite import readonly_sqlite_connection
-    with ExitStack() as reads:
-        existing = reads.enter_context(readonly_sqlite_connection(
-            paths.root / 'archive' / 'receipts-index.sqlite3', blocking=False,
-            require_private_directory=False)) if no_repair else None
-        connection = _receipt_index(paths, no_repair=no_repair, connection=existing)
-        try:
-            row = connection.execute('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,)).fetchone()
-        finally:
-            if existing is None:
-                connection.close()
+    try:
+        with ExitStack() as reads:
+            existing = reads.enter_context(readonly_sqlite_connection(
+                paths.root / 'archive' / 'receipts-index.sqlite3', blocking=False,
+                require_private_directory=False)) if no_repair else None
+            connection = _receipt_index(paths, no_repair=no_repair, connection=existing)
+            try:
+                row = connection.execute('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,)).fetchone()
+            finally:
+                if existing is None:
+                    connection.close()
+    except sqlite3.DatabaseError as exc:
+        raise DataCorruptionError('gateway_archive_index_query_unavailable') from exc
     if row is None:
         return None
     segment, offset, length, digest = row
-    if (Path(segment).name != segment or not segment.startswith('receipts-seg-')
+    if (not isinstance(segment, str) or not isinstance(digest, str)
+            or Path(segment).name != segment or not segment.startswith('receipts-seg-')
             or type(offset) is not int or offset < 0 or type(length) is not int
             or not 0 < length <= 2 * _RECEIPT_MAX_FILE_BYTES):
         raise DataCorruptionError('gateway_archive_index_invalid')
@@ -324,10 +328,12 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
                 != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
             raise DataCorruptionError('gateway_archive_segment_changed_during_read')
         record = json.loads(encoded)
+        if not isinstance(record, dict) or not isinstance(record.get('body'), str):
+            raise DataCorruptionError('gateway_archive_record_shape_invalid')
         require_schema_generation(record)
         body = base64.b64decode(record['body'], validate=True)
-        if (record['path'] != relative or record['digest'] != digest
-                or hashlib.sha256(body).hexdigest() != digest):
+        if (len(body) > _RECEIPT_MAX_FILE_BYTES or record.get('path') != relative
+                or record.get('digest') != digest or hashlib.sha256(body).hexdigest() != digest):
             raise DataCorruptionError('gateway_archive_record_hash_mismatch')
         return body
     finally:
@@ -360,6 +366,60 @@ def gateway_terminal_exists(paths, name: str) -> bool:
     if (paths.terminal / name).is_file():
         return True
     return sealed_receipt_exists(paths, str((paths.terminal / name).relative_to(paths.root)))
+
+
+def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_ms, resume_after=''):
+    """只从现有归档主键续读，按确切原终态持有原 inode 后逐个清退。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .io import (
+        gateway_lock_writers_drained,
+        retire_gateway_turn_transition,
+        try_gateway_turn_transition,
+    )
+
+    result = {'scanned_entries': 0, 'retired_locks': 0, 'complete': False, 'resume_after': resume_after, 'errors': []}
+    archive = paths.root / 'archive'
+    if not gateway_lock_writers_drained(paths) or not (archive / 'receipts-manifest.json').exists():
+        return {**result, 'complete': True, 'resume_after': ''}
+    if max_entries <= 0 or max_ms <= 0:
+        return result
+    deadline = time.monotonic() + max_ms / 1000
+    prefix = paths.terminal.relative_to(paths.root).as_posix() + '/'
+    upper = prefix[:-1] + '0'
+    start = resume_after if resume_after.startswith(prefix) else prefix
+    try:
+        with readonly_sqlite_connection(archive / 'receipts-index.sqlite3', blocking=False, deadline=deadline,
+                                        require_private_directory=False) as connection:
+            entries = connection.execute(
+                'SELECT path FROM receipts WHERE path > ? AND path < ? ORDER BY path LIMIT ?',
+                (start, upper, max_entries + 1),
+            ).fetchall()
+        for (relative,) in entries[:max_entries]:
+            if time.monotonic() >= deadline:
+                return result
+            result['scanned_entries'] += 1
+            result['resume_after'] = relative
+            filename = relative[len(prefix):]
+            if not filename.endswith('.json') or Path(filename).name != filename:
+                continue
+            request_id = filename.removesuffix('.json')
+            with try_gateway_turn_transition(paths, request_id, create=False) as acquired:
+                if not acquired:
+                    continue
+                raw = lookup_sealed_receipt(paths, relative, no_repair=True)
+                if raw is None:
+                    continue
+                row = json.loads(raw)
+                completed = row.get('completed_at') if isinstance(row, dict) else None
+                if type(completed) not in (int, float) or not math.isfinite(completed) or completed >= before:
+                    continue
+                if retire_gateway_turn_transition(paths, request_id):
+                    result['retired_locks'] += 1
+        if len(entries) <= max_entries:
+            result.update(complete=True, resume_after='')
+    except (OSError, ValueError, sqlite3.DatabaseError, DataCorruptionError) as exc:
+        result['errors'].append({'error_type': type(exc).__name__, 'reason': 'archived_turn_lock_proof_unavailable'})
+    return result
 
 
 # 仅供发布前按单条记录隔离超大源文件，不得用于掩盖段发表、索引或系统调用错误。
