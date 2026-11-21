@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -75,8 +76,34 @@ def _event_frames(response):
         frame[kind] = json.loads(value) if kind == "data" else value
 
 
+def _settled_replay(paths):
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        _terminal_gateway_request_payload,
+        mark_gateway_terminal_projection_complete,
+    )
+    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
+
+    response = {"id": REQUEST, "ok": True, "status": "done", "ended_at": 1, "output": "answer"}
+    submitted = {"id": REQUEST, "user_id": "alice", "prompt": "hello",
+                 **GatewayAskExecutionOptions(sealed_chunk_replay=True).to_payload()}
+    terminal = _terminal_gateway_request_payload(REQUEST, submitted, response)
+    write_json_file_atomic(paths.terminal / f"{REQUEST}.json", terminal)
+    write_json_file_atomic(paths.done / f"{REQUEST}.json", terminal)
+    write_json_file_atomic(paths.responses / f"{REQUEST}.json", response)
+    mark_gateway_terminal_projection_complete(paths, REQUEST, response)
+    return paths.done / f"{REQUEST}.chunks.jsonl"
+
+
 def _seal(paths):
-    result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
     assert result["errors"] == [] and result["sealed_requests"] == 1, result
 
 
@@ -84,10 +111,12 @@ def _encode(text, *, kind="assistant_commentary"):
     return json.dumps({"kind": kind, "text": text}, ensure_ascii=False).encode() + b"\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 @pytest.mark.parametrize("legacy", [False, True], ids=["done", "legacy-response"])
 def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    _, _, loose = _settled(paths, REQUEST)
+    loose = _settled_replay(paths)
+    loose.touch()
     if legacy:
         loose = loose.replace(paths.responses / loose.name)
     original = [_encode("第 1 行"), _encode("不应公开", kind="thinking"), _encode("第 3 行")]
@@ -156,9 +185,10 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         assert sorted(path.relative_to(paths.root) for path in paths.root.rglob("*.lock")) == after_seal
 
 
+@pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 def test_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    _, _, loose = _settled(paths, REQUEST)
+    loose = _settled_replay(paths)
     loose.write_bytes(b"".join(_encode(str(row)) for row in range(40)))
     _seal(paths)
     observed = []
@@ -220,12 +250,13 @@ def test_oversize_archive_source_stays_loose_and_read_is_bounded(tmp_path, monke
     assert len(first) == cursor == 5 and sum(reads) == len(row) * 5
 
 
+@pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 def test_plugin_host_progress_resumes_signed_position_after_seal(tmp_path):
     from agent_py_agent.agent.plugin_host import streams
     from agent_py_agent.agent.plugin_host.errors import HostAPIError
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    _, _, loose = _settled(paths, REQUEST)
+    loose = _settled_replay(paths)
     content = "封存后继续读" * 2000
     loose.write_bytes(_encode(content) + _encode("下一行"))
     facts = {"request_id": REQUEST, "terminal": {"status": "succeeded"}}
