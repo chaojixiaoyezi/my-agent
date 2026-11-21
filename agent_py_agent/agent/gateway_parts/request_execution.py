@@ -25,6 +25,7 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
+from ..agent_core.continuation import finish_immediate_steps
 from ..agent_core.runtime_mixin import RunParams
 from ..backends.errors import ProviderTransientError
 from ..backends.provider_backoff import current_provider_circuit_deadline, provider_retry_scope
@@ -447,6 +448,10 @@ def _start_gateway_request_lease(
 # LLM: 原模型仍在排队前冻结；只捕获此次已有 owner 设置读取，退出清理。观察不能移动冻结点或改有效模型。
 # 函数用途: 执行 Gateway 对话并固定本会话模型，关闭观察不增加配置读盘或改变出站输入。
 def _run_gateway_ask(context: request_context.GatewayAskRunContext):
+    return finish_immediate_steps(_run_gateway_ask_steps(context, park=False))
+
+
+def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, park=True):
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from ..settings.model_profiles import capture_selected_model_read
     from ..settings.model_scope import selected_model_scope
@@ -460,7 +465,10 @@ def _run_gateway_ask(context: request_context.GatewayAskRunContext):
             ))
             _require_gateway_conversation_ready(context.request, preflight)
             with capture_selected_model_read() as captured, selected_model_scope(context.agent, thread_id=preflight.thread_id):
-                return _run_gateway_ask_with_model(context, captured=captured[0] if captured else None)
+                model = captured[0] if captured else None
+                if park:
+                    return (yield from _run_gateway_ask_with_model_steps(context, captured=model))
+                return _run_gateway_ask_with_model(context, captured=model)
         except RuntimeDatabaseDeferred as exc:
             reason = str(getattr(exc, "reason", "") or "")
             if reason in {"recovery_pending", "generation_busy"} and attempt < len(backoffs):
@@ -473,6 +481,10 @@ def _run_gateway_ask(context: request_context.GatewayAskRunContext):
 # 没有会话来源（未绑定 thread 的请求）时不安装恢复宿主，与 overflow 入口的同一判定保持一致。
 # 函数用途: 在真实会话车道获取前后记时，取得执行权后冻结来源，在原安全点压缩和选模。
 def _run_gateway_ask_with_model(context: request_context.GatewayAskRunContext, *, captured=None):
+    return finish_immediate_steps(_run_gateway_ask_with_model_steps(context, captured=captured, park=False))
+
+
+def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunContext, *, captured=None, park=True):
     from ..gateway_model_observation import GatewayModelObservation
 
     request = context.request
@@ -518,6 +530,8 @@ def _run_gateway_ask_with_model(context: request_context.GatewayAskRunContext, *
                 _configure_gateway_main_activity(context, conversation)
                 if conversation.compact_generation > preflight.compact_generation:
                     _publish_gateway_compact_boundary(context.on_chunk, conversation.compact_generation)
+                if park:
+                    return (yield from _execute_gateway_conversation_turn_steps(context, prompt, conversation, observer=observer))
                 return _execute_gateway_conversation_turn(context, prompt, conversation, observer=observer)
             except BaseException:
                 observer.settle_preparation_failure()
@@ -564,6 +578,15 @@ def _execute_gateway_conversation_turn(
     prompt: str,
     conversation: request_context.GatewayConversationContext,
     *, observer=None,
+):
+    return finish_immediate_steps(_execute_gateway_conversation_turn_steps(context, prompt, conversation, observer=observer, park=False))
+
+
+def _execute_gateway_conversation_turn_steps(
+    context: request_context.GatewayAskRunContext,
+    prompt: str,
+    conversation: request_context.GatewayConversationContext,
+    *, observer=None, park=True,
 ):
     request = context.request
     _set_gateway_identifier_redactions(
@@ -618,7 +641,12 @@ def _execute_gateway_conversation_turn(
     with timing_scope as stage_timing:
         if stage_timing is not None:
             observer.model_request_stage_timing = stage_timing
-        result, conversation = _run_gateway_turn_with_conversation_compact(context, prompt, conversation, observer=observer)
+        if park:
+            result, conversation = yield from _run_gateway_turn_with_conversation_compact_steps(
+                context, prompt, conversation, observer=observer,
+            )
+        else:
+            result, conversation = _run_gateway_turn_with_conversation_compact(context, prompt, conversation, observer=observer)
     # 能力包宿主核验结论（核验账本的结构化事实）同一批发布、同一批随最终回复提交。
     promoted = queue_pack_verification_notice(context, conversation, result)
     promoted += _turn_tool_notices(context, conversation, notices + promoted)
@@ -827,7 +855,21 @@ def _run_gateway_turn_with_conversation_compact(
     conversation: request_context.GatewayConversationContext,
     *, observer=None,
 ) -> tuple[object, request_context.GatewayConversationContext]:
+    return finish_immediate_steps(_run_gateway_turn_with_conversation_compact_steps(context, prompt, conversation, observer=observer, park=False))
+
+
+def _run_gateway_turn_with_conversation_compact_steps(
+    context: request_context.GatewayAskRunContext,
+    prompt: str,
+    conversation: request_context.GatewayConversationContext,
+    *, observer=None, park=True,
+):
     """Compact the authoritative thread inline and retry the same user turn."""
+    def run_model_turn(run_params):
+        if park:
+            return (yield from context.agent.run_steps(prompt, params=run_params))
+        return context.agent.run(prompt, params=run_params)
+
     request = context.request
     current = conversation
     carried_archive_tool_calls = _gateway_recovered_active_turn_tool_calls(context)
@@ -892,7 +934,7 @@ def _run_gateway_turn_with_conversation_compact(
             stage_timing.bind(context.agent, run_params.stages, request_id=run_params.request_id)
         try:
             with bot_execution_scope(context.agent, bot_guard):
-                result = context.agent.run(prompt, params=run_params)
+                result = yield from run_model_turn(run_params)
         except ConversationCompactCircuitOpenError as circuit_err:
             trigger = str(getattr(run_params, "compact_trigger_source", "") or "")
             if trigger in ("", COMPACT_TRIGGER_PREFLIGHT):
@@ -902,7 +944,7 @@ def _run_gateway_turn_with_conversation_compact(
                     observer.compact_recovery = None
                 run_params.native_compact_carry = None
                 with bot_execution_scope(context.agent, bot_guard):
-                    result = context.agent.run(prompt, params=run_params)
+                    result = yield from run_model_turn(run_params)
             else:
                 raise
         if observer is not None and observer.compact_recovery is not None and observer.compact_recovery.committed:
@@ -1601,6 +1643,10 @@ def _provider_retry_scope_for(agent, request: dict, *, request_eligible=None):
 # LLM: ask沿原会话链；内部background只消费已由原P3/P5认领的canonical来源，不从prompt分流或新增客户端kind，未知仍沿原异常出口。
 # 函数用途: 将原认领请求交给会话或后台真实消费者，用结构化运行结果更新运输响应。
 def _execute_gateway_request_body(context: dict, on_chunk) -> None:
+    return finish_immediate_steps(_execute_gateway_request_body_steps(context, on_chunk, park=False))
+
+
+def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
     response = context["response"]
     kind = str(response.get("kind") or "").strip()
     if kind == "background":
@@ -1876,6 +1922,17 @@ def _handle_gateway_request(
     refresh_lease: bool = False,
     worker_id: str = "",
 ) -> dict:
+    return finish_immediate_steps(_handle_gateway_request_steps(agent, request_path, refresh_lease=refresh_lease, worker_id=worker_id, park=False))
+
+
+def _handle_gateway_request_steps(
+    agent: SimpleAgent,
+    request_path: Path,
+    *,
+    refresh_lease: bool = False,
+    worker_id: str = "",
+    park=True,
+):
     started_mono = time.monotonic()
     context = _prepare_gateway_request_context(agent, request_path)
     request_timeline.stamp(context.get("request_id") or "", "admitted", context.get("started_at"))
@@ -1935,7 +1992,10 @@ def _handle_gateway_request(
                 _publish_gateway_turn_resumed(chunk_writer, context["request"], context["request_id"])
                 execution_context = {**context, "agent": agent}
                 try:
-                    _execute_gateway_request_body(execution_context, chunk_writer)
+                    if park:
+                        yield from _execute_gateway_request_body_steps(execution_context, chunk_writer)
+                    else:
+                        _execute_gateway_request_body(execution_context, chunk_writer)
                 finally:
                     context["provider_closeout_deadline_mono"] = execution_context.get("provider_closeout_deadline_mono")
                     context["provider_replay_allowed"] = execution_context.get("provider_replay_allowed", True)

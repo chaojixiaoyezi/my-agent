@@ -34,6 +34,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..agent_core.continuation import finish_immediate_steps
 from ..common import cache_capacity, hot_json
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..concurrency.interrupt import register_interruptible
@@ -85,7 +86,7 @@ from .request_errors import (
     gateway_request_processing_state_error_response,
     gateway_unhandled_worker_error_response,
 )
-from .request_execution import _handle_gateway_request
+from .request_execution import _handle_gateway_request, _handle_gateway_request_steps
 from .request_owner_binding import REQUEST_OWNER_KEY
 from .response_renderer import read_gateway_terminal_response_file
 
@@ -1636,6 +1637,18 @@ def _process_claimed_gateway_request_path(
     *,
     claim: GatewayClaim | None = None,
 ) -> bool:
+    return finish_immediate_steps(_process_claimed_gateway_request_path_steps(agent, paths, processing_path, worker_id, claim=claim, park=False))
+
+
+def _process_claimed_gateway_request_path_steps(
+    agent: SimpleAgent,
+    paths: GatewayPaths,
+    processing_path: Path,
+    worker_id: str,
+    *,
+    claim: GatewayClaim | None = None,
+    park=True,
+):
     scheduler = gateway_conversation_scheduler(paths, agent)
     request_report = read_json_file_report(processing_path, context="gateway.worker.request.read")
     if request_report.load_error is not None:
@@ -1765,9 +1778,10 @@ def _process_claimed_gateway_request_path(
             captured_epoch,
         )
         with (request_epoch_scope(*epoch_binding) if epoch_binding is not None else nullcontext()):
-            return _execute_claimed_gateway_request(
-                context, paths, timing, (expected_attempt_id, expected_lease_epoch),
-            )
+            expected = (expected_attempt_id, expected_lease_epoch)
+            if park:
+                return (yield from _execute_claimed_gateway_request_steps(context, paths, timing, expected))
+            return _execute_claimed_gateway_request(context, paths, timing, expected)
 
 
 def _requeue_history_preparation(context, paths, pending):
@@ -1858,6 +1872,10 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
 # LLM: Caller holds the atomic owner lease through business and canonical settlement; post-business capacity errors must never trigger requeue/replay.
 # 函数用途: 在已固定的owner租用内执行和收尾，保留审批债务、未知结果与SQLite作用域的原边界。
 def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple) -> bool:
+    return finish_immediate_steps(_execute_claimed_gateway_request_steps(context, paths, timing, expected, park=False))
+
+
+def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
     from ..conversation.run_claim import ConversationLaneDeferred
     from .request_binding import record_gateway_request_stage
     from .request_errors import GatewayHistoryPreparationPending
@@ -1877,12 +1895,15 @@ def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, pat
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
           request_transaction_ports_scope(request_agent),
-          sqlite_connection_scope(True),
+          (nullcontext() if park else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
         try:
             try:
-                response = _process_claimed_gateway_request(context)
+                if park:
+                    response = yield from _process_claimed_gateway_request_steps(context)
+                else:
+                    response = _process_claimed_gateway_request(context)
             except (GatewayHistoryPreparationPending, ConversationLaneDeferred) as pending:
                 if retirement_observation.pending_error is not None:
                     _raise_with_pending_approval_retirement(pending, retirement_observation)
@@ -1992,20 +2013,28 @@ def _reject_worker_route(check: _WorkerRouteCheck) -> bool:
 
 
 def _process_claimed_gateway_request(context: _ClaimedGatewayRequestContext) -> dict:
+    return finish_immediate_steps(_process_claimed_gateway_request_steps(context, park=False))
+
+
+def _process_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, *, park=True):
     from ..runtime_errors import runtime_error_report
     from .logging import _report_gateway_side_effect_error
+
+    def run_handler():
+        if park:
+            return (yield from _handle_gateway_request_steps(
+                context.agent, context.processing_path, refresh_lease=True, worker_id=context.worker_id,
+            ))
+        return _handle_gateway_request(
+            context.agent, context.processing_path, refresh_lease=True, worker_id=context.worker_id,
+        )
 
     if (
         str(context.request_payload.get("status") or "") == "processing"
         and str(context.request_payload.get("execution_attempt_id") or "").strip()
         and _request_lease_epoch(context.request_payload) > 0
     ):
-        return _handle_gateway_request(
-            context.agent,
-            context.processing_path,
-            refresh_lease=True,
-            worker_id=context.worker_id,
-        )
+        return (yield from run_handler())
 
     def mark_processing(current: dict) -> dict:
         payload = current or dict(context.request_payload)
@@ -2027,12 +2056,7 @@ def _process_claimed_gateway_request(context: _ClaimedGatewayRequestContext) -> 
             runtime_error_report(exc, context="gateway.worker.processing_state.write"),
             request_id=context.request_id,
         )
-    return _handle_gateway_request(
-        context.agent,
-        context.processing_path,
-        refresh_lease=True,
-        worker_id=context.worker_id,
-    )
+    return (yield from run_handler())
 
 
 def _mark_request_processing(request_payload: dict, worker_id: str) -> None:
