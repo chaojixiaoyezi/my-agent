@@ -487,3 +487,34 @@ def test_rejected_gateway_model_executor_leaves_no_active_continuation(tmp_path)
         controller.submit(claim, steps)
     assert controller.drain().result(2) is None
     assert not states and not path.exists() and controller._observer is None
+
+
+def test_gateway_body_uses_parked_model_recovery_scope_without_running_it_synchronously(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_execution
+
+    original = {"id": "test-request"}
+    body = {
+        "response": {"kind": "ask"}, "agent": SimpleNamespace(config=AgentConfig()), "request": original,
+        "request_path": tmp_path / "processing.json", "response_path": tmp_path / "response.json",
+        "request_id": original["id"],
+    }
+    parked = object()
+    recorded = []
+
+    def run_steps(context):
+        assert context.request is original
+        response = yield parked
+        return response
+
+    def sync_run(_context):
+        pytest.fail("Parked Gateway body ran the synchronous model adapter")
+
+    monkeypatch.setattr(request_execution, "_run_gateway_ask_steps", run_steps)
+    monkeypatch.setattr(request_execution, "_run_gateway_ask", sync_run)
+    monkeypatch.setattr(request_execution, "_update_response_from_result",
+                        lambda response, result, source: recorded.append((response, result, source)))
+    steps = request_execution._execute_gateway_request_body_steps(body, None)
+    assert next(steps) is parked and not recorded
+    with pytest.raises(StopIteration):
+        steps.send("worker result")
+    assert recorded == [(body["response"], "worker result", original)]
