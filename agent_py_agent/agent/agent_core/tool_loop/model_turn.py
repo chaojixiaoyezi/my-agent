@@ -10,9 +10,11 @@ from inspect import Parameter, signature
 from ...backends import ModelResponse
 from ...common.fast_dataclass import fast_frozen
 from ...settings.runtime_guard_config import RuntimeGuardPolicy
+from ..continuation import finish_immediate_steps
 from ..provider_transient_auto_resume import (
     ProviderTransientRetryCallbacks,
     run_with_provider_transient_auto_resume,
+    run_with_provider_transient_auto_resume_steps,
 )
 
 
@@ -85,15 +87,35 @@ def sample_and_accept_model_response(
     on_chunk: Callable[[str], object] | None = None,
     policy: RuntimeGuardPolicy | None = None,
 ) -> ModelTurnRequest:
-    turn = run_with_provider_transient_auto_resume(
-        request_response,
-        on_chunk=on_chunk,
-        policy=policy,
-        callbacks=ProviderTransientRetryCallbacks(
-            retry_guard=retry_allowed,
-            should_retry_result=_stream_incomplete_retryable,
-        ),
+    return finish_immediate_steps(sample_and_accept_model_response_steps(
+        request_response, retry_allowed=retry_allowed, account_response=account_response,
+        restore_rejected_input=restore_rejected_input, acknowledge_input=acknowledge_input,
+        on_chunk=on_chunk, policy=policy, park=False,
+    ))
+
+
+def sample_and_accept_model_response_steps(
+    request_response: Callable[[], ModelTurnRequest],
+    *,
+    retry_allowed: Callable[[], bool],
+    account_response: Callable[[object, ModelResponse], object],
+    restore_rejected_input: Callable[[object], object],
+    acknowledge_input: Callable[[object], object],
+    on_chunk: Callable[[str], object] | None = None,
+    policy: RuntimeGuardPolicy | None = None,
+    park: bool = True,
+):
+    callbacks = ProviderTransientRetryCallbacks(
+        retry_guard=retry_allowed, should_retry_result=_stream_incomplete_retryable,
     )
+    if park:
+        turn = yield from run_with_provider_transient_auto_resume_steps(
+            request_response, on_chunk=on_chunk, policy=policy, callbacks=callbacks,
+        )
+    else:
+        turn = run_with_provider_transient_auto_resume(
+            request_response, on_chunk=on_chunk, policy=policy, callbacks=callbacks,
+        )
     account_response(turn.params, turn.response)
     if str(getattr(turn.response, "runtime_status", "") or "") == "context_overflow":
         if str(getattr(turn.response, "runtime_source", "") or "") == "provider_error":
@@ -113,8 +135,24 @@ def request_model_response(
     recover_context: Callable[[str], bool],
     read_overflow_retry_limit: Callable[[], int],
 ) -> tuple[str, ModelResponse]:
+    return finish_immediate_steps(request_model_response_steps(
+        build_prompt=build_prompt, generate_response=generate_response,
+        restore_rejected_input=restore_rejected_input, recover_context=recover_context,
+        read_overflow_retry_limit=read_overflow_retry_limit, park=False,
+    ))
+
+
+def request_model_response_steps(
+    *,
+    build_prompt: Callable[[], str],
+    generate_response: Callable[[str], ModelResponse],
+    restore_rejected_input: Callable[[], object],
+    recover_context: Callable[[str], bool],
+    read_overflow_retry_limit: Callable[[], int],
+    park: bool = True,
+):
     prompt = build_prompt()
-    response = generate_response(prompt)
+    response = (yield from generate_response(prompt)) if park else generate_response(prompt)
     retry_max = read_overflow_retry_limit()
     retries = 0
     while (
@@ -127,5 +165,5 @@ def request_model_response(
             break
         retries += 1
         prompt = build_prompt()
-        response = generate_response(prompt)
+        response = (yield from generate_response(prompt)) if park else generate_response(prompt)
     return prompt, response
