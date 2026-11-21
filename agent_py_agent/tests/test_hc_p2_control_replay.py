@@ -74,3 +74,106 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         ledger = client.paths.root / "input_receipts" / f"{replay_id}.json"
         _until(lambda: ledger.exists() and json.loads(ledger.read_bytes())["state"] == "consumed",
                "原重放入口回执")
+
+
+def _run_replay_gateway(path, base, ready, shutdown, *, crash_after_queue):
+    import os
+
+    import pytest
+
+    from agent_py_agent.agent.gateway_parts import input_delivery_service
+    from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
+        _agent,
+        _limit_physical_pool,
+        _serve_gateway,
+    )
+
+    os.environ["HOME"] = os.environ["MY_AGENT_HOME"] = str(path / "home")
+    agent = _agent(path, base, setup_profiles=crash_after_queue, lease_timeout=5)
+    with pytest.MonkeyPatch.context() as patch:
+        _limit_physical_pool(patch)
+        if crash_after_queue:
+            queue = input_delivery_service.queue_steer_replay
+
+            def die_at_durable_queue(*args, **kwargs):
+                persisted = queue(*args, **kwargs)
+                if persisted:
+                    os._exit(73)
+                return persisted
+
+            patch.setattr(input_delivery_service, "queue_steer_replay", die_at_durable_queue)
+        with _serve_gateway(agent, path) as client:
+            ready.send((client.port, client.token, client.paths))
+            shutdown.wait(360)
+
+
+def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_path):
+    import multiprocessing
+    from contextlib import contextmanager
+
+    from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
+        _PROCESS_READY_SECONDS,
+        _GatewayWire,
+        _prepare_real_owner_context,
+        _provider,
+    )
+
+    ctx = multiprocessing.get_context("spawn")
+
+    @contextmanager
+    def launch(base, *, crash):
+        started = monotonic()
+        reader, writer = ctx.Pipe(duplex=False)
+        shutdown = ctx.Event()
+        host = ctx.Process(target=_run_replay_gateway, args=(tmp_path, base, writer, shutdown),
+                           kwargs={"crash_after_queue": crash})
+        host.start()
+        writer.close()
+        try:
+            assert reader.poll(_PROCESS_READY_SECONDS), host.exitcode
+            client = _GatewayWire(*reader.recv())
+            print(json.dumps({"stage": "gateway_listening", "seconds": monotonic() - started, "restart": not crash}))
+            yield client, host
+        finally:
+            reader.close()
+            shutdown.set()
+            host.join(timeout=12)
+            if host.is_alive():
+                host.kill()
+                host.join(timeout=5)
+            assert not host.is_alive()
+
+    owner, message = "wire-a", "p2-replay-crash-edge"
+    with _provider(tmp_path) as (base, backend):
+        with launch(base, crash=True) as (client, host):
+            _prepare_real_owner_context(client, backend)
+            original = client.ask(owner, _HELD, timeout=18)
+            assert backend.entered.wait(_START_SECONDS)
+            processing = client.processing(original)
+            thread = processing["conversation_claim"]["thread_id"]
+            steer = _control(client, owner, f"/btw {message}", "p2-crash-steer", expected_turn_id=original)
+            replay_id = "steer-replay-" + hashlib.sha256(
+                f"steer_closeout_replay|{thread}|{steer['guidance_dedupe_key']}".encode(),
+            ).hexdigest()[:24]
+            _control(client, owner, "/stop", "p2-crash-stop", expected_turn_id=original)
+            backend.allow_followup.set()
+            backend.release_endpoint("p2-crash-stop-accepted")
+            host.join(timeout=_START_SECONDS)
+            assert host.exitcode == 73
+            ingress = client.paths.root / "input_receipts" / f"{replay_id}.json"
+            saved = json.loads(ingress.read_bytes())
+            assert saved["state"] == "queued"
+            assert saved["prepared_request"]["metadata"]["steer_closeout_source"] == {
+                "request_id": original, "execution_attempt_id": processing["execution_attempt_id"],
+                "lease_epoch": processing["lease_epoch"],
+            }
+
+        with launch(base, crash=False) as (client, _host):
+            result = client.wait_result(owner, replay_id, seconds=_START_SECONDS)
+            assert result["ok"] and result["kind"] == "steer_closeout_replay", result
+            assert client.wait_result(owner, replay_id) == result
+            _until(lambda: json.loads(ingress.read_bytes())["state"] == "consumed", "重放消费回执")
+            assert not client.processing(replay_id)
+            with backend.lock:
+                matching = [payload for _, payload in backend.prompts if message in json.dumps(payload)]
+            assert len(matching) == 1
