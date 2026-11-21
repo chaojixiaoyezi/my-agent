@@ -99,7 +99,7 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
                       "cold owner task projection")
             assert locked.session_tasks.list_page(projection_only=True)["coverage"] == "initializing"
             assert cold.session_tasks.list_page(projection_only=True)["items"] == [expected]
-            assert background_agent_index(cold).path.is_file()
+            _wait_for(background_agent_index(cold).path.is_file, "cold owner roster projection")
             _wait_for(lambda: (paths.root / "read_views").is_dir(), "status export")
         _wait_for(lambda: locked.session_tasks.list_page(projection_only=True)["coverage"] == "complete",
                   "released owner task projection")
@@ -113,7 +113,7 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
         (paths.inbox / "external-writer.json").write_text("{}", encoding="utf-8")
 
         def exported_with_request():
-            for view in (paths.root / "read_views").glob("*.json"):
+            for view in (paths.root / "read_views" / "status_request_counts").glob("*.json"):
                 if json.loads(view.read_text(encoding="utf-8"))["data"].get("pending") == 1:
                     return True
             return False
