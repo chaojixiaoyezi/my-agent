@@ -331,7 +331,9 @@ def test_status_endpoint_reports_gateway_isolation(tmp_path, monkeypatch):
             sent["code"] = code
             sent["body"] = body
 
-    server = type("S", (), {"paths": type("P", (), {"state": tmp_path / "state.json"})()})()
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    server = type("S", (), {"paths": gateway_paths_from_root(tmp_path)})()
     monkeypatch.setattr(hh, "gateway_request_counts", lambda *a, **k: {})
     monkeypatch.setattr(hh, "_usage_accounting_diagnostics", lambda: {})
     monkeypatch.setattr(hh, "adapter_process_facts", lambda *a, **k: {})
@@ -341,10 +343,15 @@ def test_status_endpoint_reports_gateway_isolation(tmp_path, monkeypatch):
     for ports, system, expected in [((), "Linux", "not_applicable"),
                                     ((8420,), "Darwin", "applied"),
                                     ((8420,), "Linux", "unavailable:LANDLOCK_NET_UNSUPPORTED")]:
-        monkeypatch.setattr(sb, "gateway_bound_ports", lambda p=ports: p)
         monkeypatch.setattr(sb, "platform", type("Pl", (), {"system": staticmethod(lambda s=system: s)}))
-        hh.handle_status(_Handler(), server)
-        assert sent["body"]["gateway_isolation"] == expected
+        for port in ports:
+            register_gateway_bound_port(port)
+        try:
+            hh.handle_status(_Handler(), server)
+            assert sent["body"]["gateway_isolation"] == expected
+        finally:
+            for port in ports:
+                unregister_gateway_bound_port(port)
 
 
 # ----------------------------------------------- 启动顺序：登记早于线程

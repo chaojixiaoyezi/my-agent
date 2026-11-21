@@ -286,8 +286,11 @@ def test_status_counts_served_from_view_without_scanning_on_request_thread(tmp_p
     handle_status(handler, server)
     assert sent[-1][1]["requests"]["pending"] == 1 and sent[-1][1]["read_views"]["requests"]["state"] == "ready"
     (paths.inbox / "b.json").write_text("{}")
-    handle_status(handler, server)
-    assert sent[-1][1]["requests"]["pending"] == 2, "目录 stamp 变化后同一读应看到新计数"
+    def applied():
+        handle_status(handler, server)
+        return sent[-1][1]["requests"].get("pending") == 2 and sent[-1][1]["read_views"]["requests"]["state"] == "ready"
+
+    assert _wait_until(applied), "后台应发布新计数"
     scans = []
     real_scandir = os.scandir
     monkeypatch.setattr(os, "scandir", lambda path=".": (scans.append((threading.get_ident(), str(path))), real_scandir(path))[1])
@@ -508,7 +511,7 @@ def test_scopes_are_bounded_lru_and_evicted_scope_rebuilds(monkeypatch):
 def test_read_view_constants_follow_unit_suffix_rule():
     for name in dir(read_views):
         if name.startswith("READ_VIEW_"):
-            assert name.endswith(("_SECONDS", "_FILES", "_ENTRIES")), name
+            assert name.endswith(("_SECONDS", "_FILES", "_ENTRIES", "_BYTES")), name
     assert isinstance(Path, type)
 
 
@@ -543,3 +546,18 @@ def test_business_cold_restart_rebuilds_without_owner_files_and_owner_deleted_is
     assert _wait_until(lambda: view.read(scope, lambda: (gone(), "complete"))[1].get("error") == "FileNotFoundError")
     with pytest.raises(FileNotFoundError):
         business_api._business_view_call(services, service, "background_agents.list", params, actor, gone)
+
+
+def test_snapshot_data_cannot_be_mutated_by_reader(monkeypatch):
+    monkeypatch.setattr(read_views, "READ_VIEW_OWNER_MAX_BYTES", 64)
+    monkeypatch.setattr(read_views, "READ_VIEW_MAX_BYTES", 128)
+    view = ReadView("bounded", refresh_interval_seconds=60.0)
+    published, metadata = view.read("owner-a", lambda: ({"items": [{"id": "a"}]}, "complete"), owner="a")
+    assert metadata["state"] == "ready"
+    published.data["items"][0]["id"] = "tampered"
+    assert published.data["items"][0]["id"] == "a"
+
+    missing, metadata = view.read("too-large", lambda: ({"body": "x" * 128}, "complete"), owner="a")
+    assert missing is None
+    assert metadata["state"] == "unavailable"
+    assert metadata["error"] == "READ_VIEW_BYTE_LIMIT"

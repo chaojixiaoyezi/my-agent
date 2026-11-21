@@ -95,7 +95,7 @@ from .control_service import (
     resolve_loaded_gateway_scope_agent,
     steer_active_conversation_if_running,
 )
-from .daemon_control import get_running_pid, write_targeted_gateway_stop_request
+from .daemon_control import get_running_pid, stop_request_targets_process, write_targeted_gateway_stop_request
 from .event_points import prompt_queued
 from .execution_target import execution_target_payload
 from .http_lanes import lane_queue_ms
@@ -245,21 +245,17 @@ def _usage_accounting_diagnostics() -> dict[str, Any]:
     }
 
 
-_STATUS_COUNT_VIEWS: dict[str, ReadView] = {}
-_STATUS_COUNT_VIEWS_LOCK = threading.Lock()
-# /status 请求计数快照的最长复用秒数（目录 stamp 变化会更早触发刷新）。
 _STATUS_COUNTS_REFRESH_SECONDS = 2.0
+_STATUS_COUNT_VIEWS_LOCK = threading.Lock()
 
 
-# 函数用途: 取（或建）某个 Gateway 根的 /status 请求计数视图，导出到 <root>/read_views。
-def _status_counts_view(paths) -> ReadView:
-    key = str(paths.root)
+def _status_counts_view(server) -> ReadView:
     with _STATUS_COUNT_VIEWS_LOCK:
-        view = _STATUS_COUNT_VIEWS.get(key)
+        view = getattr(server, "status_request_counts_view", None)
         if view is None:
-            view = _STATUS_COUNT_VIEWS[key] = ReadView(
+            view = server.status_request_counts_view = ReadView(
                 "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
-                export_dir=Path(paths.root) / "read_views")
+                export_dir=server.paths.root / "read_views")
         return view
 
 
@@ -310,23 +306,29 @@ def handle_status(handler, server) -> None:
         handler._send_json(500, {"error": "server not initialized"})
         return
     state, state_load_error = _read_state_report(server.paths.state)
-    # 1.1：请求计数走纯读快照视图，请求线程不再同步扫目录；源目录 stamp 变化时最多等 50ms 新发布。
-    #   冷启动且首个发布未及时到达时内联数一次（只 scandir 两个目录、不导出），保持 requests 字段形状不变。
-    view, scope = _status_counts_view(server.paths), str(server.paths.root)
+    paths = server.paths
+    view, scope = _status_counts_view(server), str(paths.root)
 
     def build_counts():
-        return gateway_request_counts(server.paths, include_archives=False), "complete"
+        if None in counts_stamp():
+            return {}, "unavailable"
+        return gateway_request_counts(paths, include_archives=False), "complete"
 
     def counts_stamp():
-        return directory_stamp(server.paths.inbox, server.paths.processing)
+        return directory_stamp(paths.inbox, paths.processing)
 
     counts_snapshot, counts_view = view.read(scope, build_counts, stamp=counts_stamp)
-    if counts_snapshot is None:
-        counts_snapshot = view.publish_inline(scope, build_counts, stamp=counts_stamp)
-        counts_view = counts_snapshot.meta("ready")
-    counts = dict(counts_snapshot.data)
+    counts = counts_snapshot.data if counts_snapshot is not None else {}
+    phase = state.get("status", "unknown")
+    if phase == "running":
+        # /stop 应答前已原子发表同启动代的停止请求，状态读直接验证该持久事实。
+        marker = read_json_snapshot(paths.stop_request, context="gateway.status.stop")
+        process = state.get("process_identity") or {"pid": state.get("pid")}
+        if isinstance(marker.payload.get("target_process"), dict) and stop_request_targets_process(
+                marker.payload, process, process_started_at=state.get("started_at") or 0.0):
+            phase = "stopping"
     response = {
-        "status": state.get("status", "unknown"),
+        "status": phase,
         "pid": state.get("pid"),
         "uptime": time.time() - state.get("started_at", time.time()),
         "requests": counts,
