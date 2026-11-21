@@ -248,7 +248,7 @@ def _provider(tmp_path, *, late_tool=False, tool_round=False):
         worker.join(timeout=4)
 
 
-def _agent(tmp_path, base, *, short_deadline=False, setup_profiles=True, lease_timeout=60):
+def _agent(tmp_path, base, *, wall_deadline=False, short_deadline=False, setup_profiles=True, lease_timeout=60):
     home = tmp_path / "home"
     config = AgentConfig(
         model_backend="echo", model_name="wire-bootstrap", my_agent_home=str(home),
@@ -257,6 +257,7 @@ def _agent(tmp_path, base, *, short_deadline=False, setup_profiles=True, lease_t
         gateway_processing_timeout_seconds=lease_timeout, request_timeout=2 if short_deadline else 30, prompt_files=[],
         dynamic_timeout_min=2 if short_deadline else 30, dynamic_timeout_max=3 if short_deadline else 120,
         enable_plugins=False, enable_subagents=False, enable_self_learning=False,
+        stream_enabled=not wall_deadline, **({"provider_transient_turn_resume_max_count": 0} if wall_deadline else {}),
     )
     agent = SimpleAgent(config, tmp_path / "workspace")
     for user in (("wire-a", "wire-b") if setup_profiles else ()):
@@ -338,14 +339,15 @@ def _prepare_real_owner_context(client, fake):
 
 
 @contextmanager
-def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pause_unwind=False, tool_round=False):
+def _gateway(tmp_path, monkeypatch, *, late_tool=False, wall_deadline=False, short_deadline=False,
+             pause_unwind=False, tool_round=False):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
     _limit_physical_pool(monkeypatch)
     with _provider(tmp_path, late_tool=late_tool, tool_round=tool_round) as (base, fake):
         if pause_unwind:
             _pause_native_unwind(monkeypatch, fake)
-        agent = _agent(tmp_path, base, short_deadline=short_deadline)
+        agent = _agent(tmp_path, base, wall_deadline=wall_deadline, short_deadline=short_deadline)
         with _serve_gateway(agent, tmp_path) as client:
             try:
                 _prepare_real_owner_context(client, fake)
@@ -458,18 +460,32 @@ def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
 
 
 def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, monkeypatch):
-    with _gateway(tmp_path, monkeypatch, late_tool=True, short_deadline=True) as (client, fake):
+    # 非流式 OpenAI HTTP 由模型宿主管墙钟。暂停真实 transport 返回后的清退，
+    # 以观察超时公布、真实退出和规范终态的先后关系。
+    with _gateway(tmp_path, monkeypatch, late_tool=True, wall_deadline=True,
+                  short_deadline=True, pause_unwind=True) as (client, fake):
         turn = client.ask("wire-a", _HELD)
         assert fake.entered.wait(_START_SECONDS)
-        assert _fingerprint(client.processing(turn))[0] == turn
-        result = client.wait_result("wire-a", turn)
-        assert result.get("ok") is False and result["error_code"] == "PROVIDER_TIMEOUT", result
-        assert not fake.finished.is_set()
-        fake.release_endpoint("provider_timeout_terminal_verified")
-        assert fake.finished.wait(_WAIT_SECONDS)
+        original = _fingerprint(client.processing(turn))
+        closeout = client.wait_model_closeout("wire-a", turn)
+        assert closeout["status_phase"] == "closing", closeout
+        marker = closeout["model_wait_closeout"]
+        assert marker["phase"] == "timeout" and marker["error_code"] == "PROVIDER_TIMEOUT", marker
+        assert _fingerprint(client.processing(turn)) == original
+        assert not fake.finished.is_set() and not fake.release.is_set()
         assert client.wait_result("wire-b", client.ask("wire-b", _FREE))["ok"]
-        assert client.wait_result("wire-a", turn).get("ok") is False
+        fake.release_endpoint("provider_wall_deadline_verified")
+        assert fake.finished.wait(_WAIT_SECONDS)
+        assert fake.unwind_entered.wait(_WAIT_SECONDS)
+        assert client.request("wire-a", "GET", f"/result/{turn}")[0] == 202
+        fake.release_unwind.set()
+        result = client.wait_result("wire-a", turn)
+        assert result["status"] == "failed" and result["error_code"] == "PROVIDER_TIMEOUT", result
+        assert result["interruption_reason"] == "provider_wall_deadline", result
+        assert _LATE not in str(result)
         assert not list(tmp_path.rglob(_EFFECT))
+        with fake.lock:
+            assert sum(held for held, _ in fake.prompts) == 1
 
 
 def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):
