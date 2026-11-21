@@ -340,3 +340,58 @@ def test_tool_ninth_renewal_cannot_consume_gateway_reserve_of_another_provider(t
             handle.join(_WAIT)
     assert not tool_called.is_set()
     assert all(not handle.is_alive() for _, handle in handles)
+
+
+def test_count0_dispatch_defers_only_new_top_level_work_under_real_overflow(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    pool = WorkItemPool("b13-admission-overflow", max_threads=1)
+    monkeypatch.setattr(request_worker, "TOOL_WAIT_POOL", pool)
+    monkeypatch.setattr(request_worker, "MODEL_CALL_POOL", WorkItemPool("b13-model", max_threads=1))
+    admission = request_worker.GatewayAdmission()
+    monkeypatch.setattr(request_worker, "admission", admission)
+    paths = gateway_paths_from_root(tmp_path)
+    paths.inbox.mkdir(parents=True)
+    new = paths.inbox / "new.json"
+    old = paths.inbox / "old.json"
+    new.write_text(json.dumps(dict(id="new", kind="ask", goal="new", user_id="new-user", status="queued")))
+    old.write_text(json.dumps(dict(id="old", kind="ask", goal="recover", user_id="old-user",
+                                  status="queued", requeued_at=1)))
+    limits = request_worker.AdmissionLimits(user_inflight=2, global_inflight=2)
+    scan_gate = request_worker.GatewayInboxScanGate()
+    assert admission.try_acquire("existing-owner", 2, 2)
+    submitted = []
+    regular, overflow, release = Event(), Event(), Event()
+    threads = []
+
+    def work(entered):
+        threads.append(current_thread())
+        entered.set()
+        assert release.wait(_WAIT)
+
+    def submit(claim, user, conversation):
+        submitted.append(claim.request_id)
+        admission.release(user, conversation_key=conversation)
+
+    first = pool.submit(lambda: work(regular), context=copy_context())
+    try:
+        assert regular.wait(_WAIT)
+        second = pool.submit(lambda: work(overflow), context=copy_context())
+        assert overflow.wait(_WAIT)
+        assert pool.overflow_active() == 1
+        assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 1
+        assert submitted == ["old"]
+        pending = json.loads(new.read_text())
+        assert pending["admission_wait_reason"] == "executor_overflow"
+        assert pending["status"] == "queued" and not pending.get("execution_attempt_id")
+        assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 0
+        assert scan_gate._scan_required
+    finally:
+        release.set()
+    assert first.join(_WAIT) and second.join(_WAIT)
+    threads[-1].join(_WAIT)
+    assert pool.overflow_active() == 0
+    assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 1
+    assert submitted == ["old", "new"]
+    assert admission.snapshot()["total"] == 1
