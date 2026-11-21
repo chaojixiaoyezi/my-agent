@@ -35,6 +35,7 @@ from ..common.request_execution_ports import (
 from ..conversation.guidance_pending_index import GuidanceIndexIncomplete
 from ..conversation.observation_index import ObservationIndexIncomplete
 from ..conversation.store_guidance_recovery import (
+    CLOSEOUT_REPLAY_PENDING,
     CLOSEOUT_REPLAY_QUEUED,
     CLOSEOUT_REPLAY_UNAVAILABLE,
     TurnEndSettlement,
@@ -634,6 +635,57 @@ def _replay_request_payload(receipt: object, request_id: str, digest: str) -> di
     if owner is not None:
         payload[REQUEST_OWNER_KEY] = asdict(owner)
     return payload
+
+
+def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: object) -> dict:
+    """校验原回执后，只为执行投影补齐原会话，不改请求或其签名。"""
+    from .request_owner_binding import frozen_request_owner
+
+    request_id = str(request.get("id") or "")
+    receipt = read_gateway_input_receipt(paths, request_id)
+    if (receipt is None or receipt.state not in {"pending", "queued"}
+            or not _prepared_input_matches(receipt, request)):
+        raise _steer_replay_invalid("入口回执不存在、已终结或与原请求摘要不匹配")
+    owner = frozen_request_owner(request)
+    guidance = store.guidance.receipt(receipt.guidance_dedupe_key) if store is not None else None
+    replay = steer_replay_input(guidance)
+    if owner is None or replay is None or not all((replay.channel, replay.conversation_id,
+                                                   replay.user_id, replay.client_message_id)):
+        raise _steer_replay_invalid("缺少原 owner、会话或消息绑定")
+    key, digest = replay.identity()
+    if (key != request_id or digest != receipt.client_input_digest
+            or guidance.status != "rejected"
+            or guidance.migration.get("closeout_replay") not in {CLOSEOUT_REPLAY_PENDING, CLOSEOUT_REPLAY_QUEUED}
+            or not _prepared_input_matches(receipt, _replay_request_payload(guidance, key, digest))):
+        raise _steer_replay_invalid("原插话状态、宿主归属或回执绑定不匹配")
+    source = guidance.entry.metadata.get("steer_closeout_source")
+    if source is not None:
+        keys = {"request_id", "execution_attempt_id", "lease_epoch"}
+        if (not isinstance(source, dict) or set(source) != keys
+                or not isinstance(source["execution_attempt_id"], str) or not source["execution_attempt_id"]
+                or type(source["lease_epoch"]) is not int or source["lease_epoch"] <= 0
+                or source["request_id"] != guidance.entry.metadata.get("expected_turn_id")):
+            raise _steer_replay_invalid("原请求、执行代次或租约字段不一致")
+    thread, error = store.threads.load_report(replay.thread_id)
+    if error is not None or thread is None:
+        raise _steer_replay_invalid("原会话已无法读取")
+    return {
+        **request,
+        "metadata": {**request["metadata"], "message_id": replay.client_message_id},
+        "conversation": {
+            "thread_id": replay.thread_id,
+            "channel": replay.channel,
+            "channel_conversation_id": replay.conversation_id,
+            "channel_user_id": replay.user_id,
+            "canonical_user_id": replay.user_id,
+        },
+    }
+
+
+def _steer_replay_invalid(reason: str) -> DataCorruptionError:
+    error = DataCorruptionError(f"原插话收口重放未执行，{reason}。请核对原消息生命周期再决定是否重发。")
+    error.error_code = "STEER_REPLAY_PROVENANCE_INVALID"
+    return error
 
 
 # LLM: 提示要有地方送：优先用会话身份里可重放的 thread_id；重放不了的回执常常连着 thread_id 也没有，
