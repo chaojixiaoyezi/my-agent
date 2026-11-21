@@ -495,6 +495,13 @@ class BackgroundAgentService:
         quota = self._read_quota_projection() if projection_only else self.quota_summary(actor=actor)
         return {"items": items, "next_cursor": page["next_cursor"], "coverage": coverage, "quota": quota}
 
+    def current_roster_identity(self, agent_id, actor):
+        """读取已知规范身份，用于快照逐行权限复核及发起人的写后点读。"""
+        thread = self.store.threads.load(agent_id)
+        if thread is None or thread.owner_id != actor.owner_id or background_identity(thread) is None:
+            return None
+        return {**_agent_view(thread), "work_state": "unknown"}
+
     # LLM: 业务详情入口先核目标Owner与空间，再读有界待办页和准确执行关联；执行观察异常仅降级为None，不创建任务或改写身份。
     # 函数用途: 查询一个后台助手的身份、待办及可核实的当前执行。
     def get(self, agent_id, *, actor, projection_only=False):
