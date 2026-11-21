@@ -673,27 +673,23 @@ class _GatewayViewMaintenance:
     def _refresh_store(self, store, owner, stop_event):
         import sqlite3
 
-        from ..agent.conversation.background_agents import background_agent_index
-        from ..agent.memory_store.retention_scan_budget import RetentionScanBudget
+        from ..agent.gateway_parts.owner_conversation_store import refresh_owner_conversation_views
 
-        def refresh_roster(*, budget):
-            return background_agent_index(store).refresh_page(budget=budget)
-
-        for refresh in (store.session_tasks.refresh_list_index, refresh_roster):
-            if stop_event.is_set():
-                return
+        def run_slice(operation):
             try:
                 _commit_gateway_background(
-                    self.control, lambda: refresh(budget=RetentionScanBudget.default(self.config)),
-                    owner=owner, watermark="gateway_owner_read_view",
+                    self.control, operation, owner=owner, watermark="gateway_owner_read_view",
                 )
             except (BackgroundCommitRefused, BlockingIOError):
-                continue
+                return
             except sqlite3.OperationalError as exc:
                 if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
             except Exception as exc:
                 _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
+
+        refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
+                                         stop_requested=stop_event.is_set)
 
 
 # 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
