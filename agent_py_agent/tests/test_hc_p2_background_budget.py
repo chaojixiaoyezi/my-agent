@@ -88,6 +88,15 @@ def test_observation_ready_page_ties_use_exact_id_and_bounded_payload_reads(tmp_
         for i in range(11)
     ]
     index = store.observations._index
+    # 冷索引的恢复工作有自己的页预算；先让它完成，再衡量候选正文的读取量。
+    for _ in range(30):
+        try:
+            index.planning_pending_page(1)
+        except ObservationIndexIncomplete:
+            continue
+        break
+    else:
+        raise AssertionError("observation index did not establish coverage")
     visited = []
     cursor = None
     for _ in range(30):
