@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from ...agent.gateway_parts.io import STREAM_CHUNK_READ_MAX_BYTES, read_complete_utf8_rows
-from ...agent.gateway_parts.paths import gateway_chunk_path, gateway_chunk_path_candidates
+from ...agent.gateway_parts.io import STREAM_CHUNK_READ_MAX_BYTES
+from ...agent.gateway_parts.paths import gateway_chunk_path
+from ...agent.gateway_parts.progress_reader import read_request_progress_bytes
 from ...agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from ...agent.gateway_parts.response_renderer import (
     GatewayResponsePollState,
@@ -263,16 +264,20 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
             context="gateway.chat.terminal.read",
         )
         if response:
-            chunks_printed, visible_chunks, chunk_offset = _poll_chunk_file(
-                ChunkFilePollRequest(
-                    request.chunk_path,
-                    request.on_chunk,
-                    chunks_printed,
-                    visible_chunks,
-                    chunk_offset,
-                    request.on_event,
+            while True:
+                previous_offset = chunk_offset
+                chunks_printed, visible_chunks, chunk_offset = _poll_chunk_file(
+                    ChunkFilePollRequest(
+                        request.chunk_path,
+                        request.on_chunk,
+                        chunks_printed,
+                        visible_chunks,
+                        chunk_offset,
+                        request.on_event,
+                    )
                 )
-            )
+                if chunk_offset <= previous_offset or time.monotonic() >= deadline:
+                    break
             break
         now = time.monotonic()
         chunk_active = chunk_offset != previous_offset
@@ -338,17 +343,14 @@ def _poll_chunk_file(request: ChunkFilePollRequest) -> tuple[int, int, int]:
     chunks_printed = request.chunks_printed
     visible_chunks = request.visible_chunks
     chunk_offset = request.chunk_offset
-    readable_chunk_path = _readable_chunk_path(request.chunk_path)
-    if readable_chunk_path is None:
-        return chunks_printed, visible_chunks, chunk_offset
     try:
-        rows, next_offset, decode_error = read_complete_utf8_rows(
-            readable_chunk_path,
+        rows, next_offset, decode_error = read_request_progress_bytes(
+            request.chunk_path,
             chunk_offset,
             max_bytes=STREAM_CHUNK_READ_MAX_BYTES,
         )
     except OSError as exc:
-        print(f"gateway chat chunk load_error path={readable_chunk_path} message={exc}", file=sys.stderr)
+        print(f"gateway chat chunk load_error category={type(exc).__name__}", file=sys.stderr)
         return chunks_printed, visible_chunks, chunk_offset
     if decode_error:
         print("gateway chat chunk load_error category=utf8_decode", file=sys.stderr)
@@ -358,13 +360,6 @@ def _poll_chunk_file(request: ChunkFilePollRequest) -> tuple[int, int, int]:
         chunks_printed += consumed
         visible_chunks += visible
     return chunks_printed, visible_chunks, chunk_offset
-
-
-def _readable_chunk_path(chunk_path: Path) -> Path | None:
-    for candidate in gateway_chunk_path_candidates(chunk_path):
-        if candidate.exists():
-            return candidate
-    return None
 
 
 # LLM: 未提交candidate kind在任何callback前退休并正常推进游标；其它typed consumer异常仍沿原legacy投影，未知kind语义不变。

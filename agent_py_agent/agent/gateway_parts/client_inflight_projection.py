@@ -7,12 +7,14 @@ import os
 import stat
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
 from .control_service import _live_window_requests, _matching_requests, _scope_request_payload
 from .paths import gateway_chunk_path
+from .progress_reader import _request_progress_source
 from .request_worker import _resolve_request_owner_from_config
 
 
@@ -92,7 +94,8 @@ def client_inflight_projection(
                                 or payload.get("cancel_requested") is True)
                     cursor = (_stream_cursor(gateway_chunk_path(paths, request_id),
                                              max_scan_bytes=max_chunk_scan_bytes,
-                                             max_cached_streams=max_cached_streams) if active else 0)
+                                             max_cached_streams=max_cached_streams,
+                                             paths=paths, request_id=request_id) if active else 0)
                     result.update(
                         active_request_id=request_id,
                         in_flight_status="stopping" if stopping else ("processing" if active else "pending"),
@@ -191,15 +194,25 @@ def _open_chunk_file(path: Path):
         raise
 
 
-def _stream_cursor(path: Path, *, max_scan_bytes: int, max_cached_streams: int) -> int:
+@contextmanager
+def _cursor_source(path, paths, request_id):
+    if paths is not None:
+        with _request_progress_source(paths, request_id) as source:
+            yield source
+    else:
+        with _open_chunk_file(path) as handle:
+            yield handle, os.fstat(handle.fileno())
+
+
+def _stream_cursor(path: Path, *, max_scan_bytes: int, max_cached_streams: int,
+                   paths=None, request_id: str = "") -> int:
     """最多扫描预算字节，只计完整 LF；不足时给已确认前缀，宁可重放不跳过。"""
     if max_scan_bytes <= 0 or max_cached_streams <= 0:
         return 0
     key = str(path)
     try:
-        with _CURSOR_LOCK, _open_chunk_file(path) as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
+        with _cursor_source(path, paths, request_id) as (handle, info), _CURSOR_LOCK:
+            if handle is None:
                 return 0
             identity = (info.st_dev, info.st_ino)
             version = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
