@@ -599,7 +599,7 @@ class _GatewayViewMaintenance:
         self.control = getattr(context, "background_shutdown", None)
         self.ready = getattr(context, "cold_start_ready_event", None)
         self.coordinated = getattr(context, "control_plane", None) is not None
-        self._next_tick = 0.0
+        self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
         self._turn = 0
         self._active = deque()
         self._discovered = deque()
@@ -611,7 +611,7 @@ class _GatewayViewMaintenance:
         now = time.monotonic()
         if now < self._next_tick:
             return
-        self._next_tick = now + random.uniform(0.5, 0.75)
+        self._next_tick = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
         from ..agent.gateway_parts.read_views import maintain_gateway_read_views
 
         try:

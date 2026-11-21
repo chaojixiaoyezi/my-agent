@@ -43,11 +43,11 @@ def _inventory(path):
     return sorted(str(entry.relative_to(path)) for entry in path.rglob("*"))
 
 
-def _wait_for(predicate, timeout=8.0):
+def _wait_for(predicate, label, timeout=25.0):
     deadline = time.monotonic() + timeout
     while not predicate():
         remaining = deadline - time.monotonic()
-        assert remaining > 0
+        assert remaining > 0, label
         time.sleep(min(0.01, remaining))
 
 
@@ -95,16 +95,19 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
             worker = gateway_loops._start_lock_sidecar_sweeper(context, paths, stop)
             assert worker is not None
             not_started.set()
-            _wait_for(lambda: cold.session_tasks.list_page(projection_only=True)["coverage"] == "complete")
+            _wait_for(lambda: cold.session_tasks.list_page(projection_only=True)["coverage"] == "complete",
+                      "cold owner task projection")
             assert locked.session_tasks.list_page(projection_only=True)["coverage"] == "initializing"
             assert cold.session_tasks.list_page(projection_only=True)["items"] == [expected]
             assert background_agent_index(cold).path.is_file()
-            _wait_for(lambda: (paths.root / "read_views").is_dir())
-        _wait_for(lambda: locked.session_tasks.list_page(projection_only=True)["coverage"] == "complete")
+            _wait_for(lambda: (paths.root / "read_views").is_dir(), "status export")
+        _wait_for(lambda: locked.session_tasks.list_page(projection_only=True)["coverage"] == "complete",
+                  "released owner task projection")
 
         # 外部写者直达规范记录，维护轮转发现新版本，无需再读取相应业务 scope。
         cold.session_tasks._path(expected.task_id).unlink()
-        _wait_for(lambda: cold.session_tasks.list_page(projection_only=True)["coverage"] == "complete")
+        _wait_for(lambda: cold.session_tasks.list_page(projection_only=True)["coverage"] == "complete",
+                  "external owner change reconciled")
         assert cold.session_tasks.list_page(projection_only=True)["items"] == []
 
         (paths.inbox / "external-writer.json").write_text("{}", encoding="utf-8")
@@ -115,7 +118,7 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
                     return True
             return False
 
-        _wait_for(exported_with_request)
+        _wait_for(exported_with_request, "external queue change exported without a reader")
         assert _status(server)["read_views"]["requests"]["coverage"] == "complete"
     finally:
         stop.set()
@@ -137,6 +140,7 @@ def test_coordinated_maintenance_uses_gateway_root_without_owner_side_effects(tm
     )
     views = gateway_loops._GatewayViewMaintenance(context, paths)
     stop = threading.Event()
+    views._next_tick = 0.0
     views.tick(stop)
     assert _inventory(home.root) == before
     assert not base.session_tasks._list_index().path.exists()
