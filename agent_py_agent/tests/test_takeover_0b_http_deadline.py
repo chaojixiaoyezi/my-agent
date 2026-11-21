@@ -33,6 +33,7 @@ from agent_py_agent.agent.gateway_parts.input_identity import http_input_identit
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_turn_transition,
     locked_file_transition,
+    try_locked_file_transition,
     write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -70,13 +71,13 @@ def server(tmp_path, monkeypatch, request):
 
 
 @contextmanager
-def _hold_lock(lock):
+def _hold_lock(lock, *, max_hold_seconds=4):
     ready, release = threading.Event(), threading.Event()
 
     def hold():
         with lock:
             ready.set()
-            release.wait(4)
+            release.wait(max_hold_seconds)
 
     thread = threading.Thread(target=hold, daemon=True)
     thread.start()
@@ -288,9 +289,9 @@ def test_committed_sse_observes_terminal_publication_without_second_headers(serv
     }
     if published:
         write_json_file_atomic(terminal, receipt)
-    client = HTTPConnection(*server[0], timeout=2)
+    client = HTTPConnection(*server[0], timeout=10)
     try:
-        with _hold_lock(locked_file_transition(terminal)):
+        with _hold_lock(locked_file_transition(terminal), max_hold_seconds=25):
             client.request("GET", f"/client/requests/{request_id}/events", headers={"X-Gateway-Token": "wire-test"})
             response = client.getresponse()
             assert response.status == 200
@@ -301,8 +302,12 @@ def test_committed_sse_observes_terminal_publication_without_second_headers(serv
             if published:
                 frame = _read_sse_frame(response)
                 assert b"event: terminal" in frame and b"HTTP/" not in frame
+                with try_locked_file_transition(terminal, create=False) as acquired:
+                    assert not acquired, "读取终态时原写者必须仍持该 inode"
                 assert not response.read()
                 return
+            with try_locked_file_transition(terminal, create=False) as acquired:
+                assert not acquired, "等待公布时原写者必须仍持该 inode"
         write_json_file_atomic(terminal, receipt)
         while frame := _read_sse_frame(response):
             assert b"HTTP/" not in frame
