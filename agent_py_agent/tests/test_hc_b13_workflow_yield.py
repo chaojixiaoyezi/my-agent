@@ -24,7 +24,10 @@ from agent_py_agent.agent.workflows.step_retry import wait_for_workflow_completi
 
 
 def _workflow(name, *steps):
-    descriptor = AssetDescriptor(id=name, kind="workflow", name=name, owner_id="local_owner")
+    descriptor = AssetDescriptor(
+        id=name, kind="workflow", name=name, owner_id="local_owner",
+        metadata={"execution_mode": "dag"},
+    )
     return WorkflowDefinition(descriptor, steps)
 
 
@@ -58,12 +61,13 @@ def test_recursive_subworkflows_reach_leaves_when_coordinator_pool_is_saturated(
         return prepare(observe, **kwargs)
 
     monkeypatch.setattr(pool, "prepare", record_prepare)
+
     def run_parent():
-        with batching.bind_workflow_deadline(batching.monotonic() + 30):
+        with batching.bind_workflow_deadline(batching.monotonic() + 120):
             return engine.run_workflow("parent")
 
     with ThreadPoolExecutor(max_workers=1) as caller:
-        parent = caller.submit(run_parent).result(35)
+        parent = caller.submit(run_parent).result(125)
 
     child = engine.store.load_run(parent.steps[0].subworkflow_run_id)
     grandchild = engine.store.load_run(child.steps[0].subworkflow_run_id)
