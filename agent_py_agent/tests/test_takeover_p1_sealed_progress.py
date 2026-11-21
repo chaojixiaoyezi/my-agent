@@ -35,7 +35,9 @@ REQUEST = "sealed-request"
 @contextmanager
 def _running_http(paths):
     auth = AuthMiddleware(AuthManager(admin_user_id="admin"), auth_token=TOKEN)
-    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(auth_middleware=auth))
+    home = paths.root.parent / "host-home"
+    agent = SimpleNamespace(home_paths=SimpleNamespace(root=home, owner_home_dir=home / "owners" / "local" / "main"))
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent, auth_middleware=auth))
     server.start()
     try:
         yield server.server.server_address[1]
