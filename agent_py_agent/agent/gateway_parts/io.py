@@ -967,7 +967,8 @@ _LOCK_IDENTITY_RETRY_COUNT = 5
 def _locked_file_path(path: Path, level=None):
     from ..concurrency.lock_order import category_for_path, lock_wait_start, record_lock_timing
 
-    level = level or category_for_path(path)
+    if level is None:
+        level = category_for_path(path, None)
     started = lock_wait_start("file")
     acquired = None
     handle = None
