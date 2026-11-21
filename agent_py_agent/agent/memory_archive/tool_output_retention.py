@@ -20,6 +20,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.tool_output_paths import tool_output_root
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
+from .artifact.offset_index import ARTIFACT_OFFSET_APPEND_WITNESS_FILE
 
 # Owner根工具输出正文默认保留天数。
 OWNER_TOOL_OUTPUT_RETENTION_DAYS = 30
@@ -542,7 +543,7 @@ def maintain_owner_tool_outputs_lane(request) -> dict:
             break
         receipt['items'] += visited
         previous, position = position, resume
-        if name is None or not name.endswith('.json'):
+        if name is None or name == ARTIFACT_OFFSET_APPEND_WITNESS_FILE or not name.endswith('.json'):
             continue
         checkpoints[name] = previous
         try:

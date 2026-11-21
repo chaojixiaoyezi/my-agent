@@ -5,6 +5,7 @@ import json
 import os
 import time
 
+from agent_py_agent.agent.memory_archive import compact_tool_output_refs as compact
 from agent_py_agent.agent.memory_archive import tool_output_externalizer as writer
 from agent_py_agent.agent.memory_archive.artifact import reader
 from agent_py_agent.agent.memory_archive.artifact.offset_index import (
@@ -14,7 +15,10 @@ from agent_py_agent.agent.memory_archive.artifact.offset_index import (
 
 
 def _fixture(tmp_path, monkeypatch):
-    indexes = ArtifactOffsetIndexes(reader._INDEX_LITERAL_FIELDS, tolerant_json)
+    indexes = ArtifactOffsetIndexes(
+        reader._INDEX_LITERAL_FIELDS, tolerant_json,
+        scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
+    )
     monkeypatch.setattr(reader, "_ARTIFACT_OFFSETS", indexes)
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 100)
     monkeypatch.setattr(writer, "ARTIFACT_OFFSET_MIN_BYTES", 100)
@@ -93,3 +97,30 @@ def test_digest_mismatch_rewinds_authenticated_fd_before_legacy_decode(tmp_path,
     table = indexes._tables[(str(tmp_path), str(source))]
     table.digests[0] ^= 0xFF
     assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
+
+
+
+def test_recovery_and_compact_read_verified_active_ref_window(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    before = _write(tmp_path, "before")
+    bound = source.stat()
+    active = _write(tmp_path, "active")
+    _ready(indexes, tmp_path, source, _read(tmp_path, active["scoped_call_id"]))
+
+    def reject_full_read(*_args, **_kwargs):
+        raise AssertionError("the warm, verified generation must supply compact references")
+
+    monkeypatch.setattr(compact, "iter_prescreened_tool_index_lines", reject_full_read)
+    mark = [bound.st_dev, bound.st_ino, bound.st_size]
+    refs = compact.tool_source_refs(
+        tmp_path, {"conversation_request_id": "original-request"},
+        index_paths=(source,), marks={str(source): mark},
+    )
+    assert [item["call_id"] for item in refs["tool_outputs"]] == ["active"]
+    records = compact.carried_tool_call_records_for_requests(
+        [compact.CarriedIndexSource(tmp_path, "owner")], ["original-request"],
+    )
+    assert [record["call_id"] for record in records.records] == ["before", "active"]
+    assert not records.unreadable_sources
+    assert _read(tmp_path, before["scoped_call_id"])["ok"]
+    assert _read(tmp_path, active["scoped_call_id"])["ok"]
