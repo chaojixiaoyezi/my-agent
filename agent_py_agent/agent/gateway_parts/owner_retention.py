@@ -278,8 +278,12 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
     if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
         raise ValueError('invalid_gateway_receipt_path')
     manifest = paths.root / 'archive' / 'receipts-manifest.json'
-    if not manifest.exists():
+    try:
+        manifest_info = manifest.lstat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_nlink != 1:
+        raise DataCorruptionError('gateway_archive_manifest_not_single_link_regular')
     from contextlib import ExitStack
 
     from ..io.readonly_sqlite import readonly_sqlite_connection
@@ -303,9 +307,10 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
     directory = open_directory_beneath(paths.root, ('archive',), require_dir_fd=True)
     descriptor = -1
     try:
-        descriptor = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise DataCorruptionError('gateway_archive_segment_not_regular')
+        descriptor = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise DataCorruptionError('gateway_archive_segment_not_single_link_regular')
         os.lseek(descriptor, offset, os.SEEK_SET)
         encoded = bytearray()
         while len(encoded) < length:
@@ -313,6 +318,11 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
             if not block:
                 break
             encoded.extend(block)
+        after = os.fstat(descriptor)
+        if (len(encoded) != length or after.st_nlink != 1
+                or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
+            raise DataCorruptionError('gateway_archive_segment_changed_during_read')
         record = json.loads(encoded)
         require_schema_generation(record)
         body = base64.b64decode(record['body'], validate=True)
@@ -364,13 +374,13 @@ class _ReceiptSourceDeferred(Exception):
 # LLM: 原terminal schema、指纹、投影stamp与settlement事实共同准入；未知/在途/年轻对象一律保留。
 # 函数用途: 在原请求T内捕获一组可封存文件的准确前像。
 def _receipt_bundle(paths, canonical, before):
-    from .io import read_json_file_report, validated_gateway_request_fingerprint
+    from .io import read_json_snapshot, validated_gateway_request_fingerprint
     from .recovery import _terminal_projection_marker_matches, _terminal_projection_marker_path
 
     key = canonical.stem
     if (paths.inbox / canonical.name).exists() or (paths.processing / canonical.name).exists():
         return None
-    report = read_json_file_report(canonical)
+    report = read_json_snapshot(canonical)
     row = report.payload
     ended = row.get('completed_at')
     if (report.load_error or row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
