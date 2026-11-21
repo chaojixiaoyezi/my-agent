@@ -1,0 +1,144 @@
+import sqlite3
+import time
+from threading import Event, Thread
+
+from agent_py_agent.agent.conversation import ConversationStore, session_list_index
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+
+def budget(entries=128):
+    return RetentionScanBudget(entries, 8 * 1024 * 1024, time.monotonic() + 10)
+
+
+def inventory(directory):
+    return {str(path.relative_to(directory)): path.stat().st_mtime_ns for path in directory.rglob("*")}
+
+
+def task(store, n, target="target"):
+    return store.create(SessionTaskDraft("origin", target, str(n)), now=n)
+
+
+def test_cold_and_published_reads_have_no_fs_writes(tmp_path):
+    directory = tmp_path / "store"
+    store = ConversationStore(directory).session_tasks
+    before = inventory(tmp_path)
+    assert store.list_page(projection_only=True)["coverage"] == "initializing"
+    assert inventory(tmp_path) == before
+
+    original = task(store, 10)
+    index = store._list_index()
+    # 旧 WAL 库即使 mode=ro 也会建旁车。读方在第一条 SQL 前识别并等待写方显式迁移。
+    before = inventory(tmp_path)
+    assert store.list_first_pages(["target"], projection_only=True)["target"]["coverage"] == "initializing"
+    assert inventory(tmp_path) == before
+    assert store.refresh_list_index(budget=budget())["coverage"] == "complete"
+
+    before = inventory(tmp_path)
+    page = store.list_first_pages(["target", "other"], projection_only=True)
+    assert page["target"]["items"] == [original]
+    assert page["other"]["items"] == []
+    assert inventory(tmp_path) == before
+    assert not index.path.with_name(index.path.name + "-shm").exists()
+
+
+def test_backfill_makes_progress_with_known_writes_and_fresh_wrappers(tmp_path):
+    directory = tmp_path / "store"
+    store = ConversationStore(directory).session_tasks
+    expected = {task(store, n).task_id for n in range(8)}
+    index = store._list_index()
+    index.path.unlink()
+    state = []
+    for n in range(8, 28):
+        store = ConversationStore(directory).session_tasks
+        expected.add(task(store, n).task_id)
+        result = store.refresh_list_index(budget=budget(2))
+        state.append(result["generation"])
+        if result["coverage"] == "complete":
+            break
+    assert len(state) > 2 and len(set(state)) == 1
+    assert result["coverage"] == "complete"
+    page = store.list_page(limit=50, projection_only=True)
+    assert {item.task_id for item in page["items"]} == expected
+
+
+def test_forward_pages_exclude_new_births_across_reopen_and_expire(tmp_path, monkeypatch):
+    directory = tmp_path / "store"
+    store = ConversationStore(directory).session_tasks
+    original = [task(store, n) for n in (10, 20, 30, 40, 50, 60)]
+    store.refresh_list_index(budget=budget())
+    first = store.list_page(limit=2, target_thread_id="target", projection_only=True)
+    assert [item.created_at for item in first["items"]] == [60, 50]
+    store = ConversationStore(directory).session_tasks
+    task(store, 35)
+    store.bind_execution(original[2].task_id, task_run_id="run", target_thread_id="target")
+    second = store.list_page(limit=2, target_thread_id="target", projection_only=True, cursor=first["next_cursor"])
+    assert [item.created_at for item in second["items"]] == [40, 30]
+    third = store.list_page(limit=2, target_thread_id="target", projection_only=True, cursor=second["next_cursor"])
+    assert [item.created_at for item in third["items"]] == [20, 10]
+    assert third["next_cursor"] is None
+    assert first["generation"] == third["generation"]
+    assert third["publication_position"] > first["publication_position"]
+    assert store.list_page(limit=2, target_thread_id="other", projection_only=True,
+                           cursor=first["next_cursor"])["coverage"] == "expired"
+    now = time.time()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(session_list_index.time, "time", lambda: now + 121)
+        assert store.list_page(limit=2, target_thread_id="target", projection_only=True,
+                               cursor=first["next_cursor"])["coverage"] == "expired"
+
+
+def test_untracked_delete_stale_then_publishes_tombstone(tmp_path):
+    directory = tmp_path / "store"
+    store = ConversationStore(directory).session_tasks
+    keep, removed = task(store, 1), task(store, 2)
+    store.refresh_list_index(budget=budget())
+    original = store.list_page(projection_only=True)
+    store._path(removed.task_id).unlink()
+    stale = store.list_page(projection_only=True)
+    assert stale["coverage"] in ("stale", "partial")
+    assert [item.task_id for item in stale["items"]] == [keep.task_id]
+    assert store.refresh_list_index(budget=budget())["coverage"] == "complete"
+    read = store.list_page(projection_only=True)
+    assert read["publication_position"] > original["publication_position"]
+    assert [item.task_id for item in read["items"]] == [keep.task_id]
+    conn = sqlite3.connect(store._list_index().path)
+    try:
+        assert conn.execute("SELECT deleted FROM task_list_publications WHERE path=?",
+                            (store._path(removed.task_id).name,)).fetchone() == (1,)
+        assert conn.execute("SELECT 1 FROM task_changes WHERE path=?",
+                            (store._path(removed.task_id).name,)).fetchone() is None
+    finally:
+        conn.close()
+
+
+def test_projection_read_does_not_wait_on_publication_mutex(tmp_path):
+    store = ConversationStore(tmp_path / "store").session_tasks
+    assert task(store, 1)
+    store.refresh_list_index(budget=budget())
+    index = store._list_index()
+    entered, release, read = Event(), Event(), Event()
+    pages = []
+
+    def hold():
+        with session_list_index.locked_json_path(index.path):
+            entered.set()
+            assert release.wait(10)
+
+    def fetch():
+        pages.append(store.list_page(projection_only=True))
+        read.set()
+
+    writer = Thread(target=hold)
+    writer.start()
+    reader = Thread(target=fetch)
+    try:
+        assert entered.wait(5)
+        reader.start()
+        assert read.wait(2)
+        assert pages[0]["coverage"] == "complete"
+    finally:
+        release.set()
+        writer.join(5)
+        if reader.ident is not None:
+            reader.join(5)
