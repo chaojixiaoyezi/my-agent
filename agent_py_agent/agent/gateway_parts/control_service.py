@@ -3530,6 +3530,7 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     from ..user_space.approval_mode import read_permission_state
     from ..user_space.home_layout import home_paths
     from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
+    from .execution_target import _background_target
     from .multiprocess_control_target import authenticated_control_store
     from .status_projection import (
         context_usage_from_thread,
@@ -3560,8 +3561,11 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
             claim, claim_error = store.claims.load_report(thread.thread_id)
             if claim_error is not None:
                 store_complete = False
-            elif not active and _claim_is_current(claim, thread.thread_id):
-                task_status["state"] = "running"
+            elif not active and _claim_is_current(claim, thread.thread_id) and claim.get("reason") != "gateway_foreground_turn":
+                if _background_target(store, claim, thread.thread_id) is not None:
+                    task_status["state"] = "running"
+                elif thread.active_task_ids:
+                    store_complete = False
             elif not active and thread.active_task_ids:
                 # 尚有规范任务索引，不能猜测它们已完成或全部在运行。
                 store_complete = False
