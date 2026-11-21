@@ -765,9 +765,18 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
     lifecycle.require_held()
     if lifecycle.path != root / "coordinator.lock":
         raise ValueError("gateway_lock_retirement_scope_mismatch")
-    report = read_json_snapshot(paths.state)
-    state = report.payload
-    fact = state.get("standalone_stop")
+    from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
+
+    def read_state():
+        return read_bytes_beneath(root, (paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES)
+
+    try:
+        raw = read_state()
+        state = json.loads(raw) if raw is not None else {}
+    except (OSError, ValueError):
+        yield False
+        return
+    fact = state.get("standalone_stop") if isinstance(state, dict) else None
     if not isinstance(fact, dict):
         yield False
         return
@@ -785,8 +794,12 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         and fact.get("blockers") == []
         and isinstance(cleanup, dict) and cleanup.get("drain_complete") is True
         and cleanup.get("alive_threads") == []
+        and type(cleanup.get("surviving_background_sessions")) is int
+        and cleanup["surviving_background_sessions"] == 0
         and isinstance(sources, dict) and type(sources.get("open_model_calls")) is int
-        and sources.get("open_model_calls") == 0 and bool(sources.get("digest"))
+        and sources.get("open_model_calls") == 0
+        and isinstance(sources.get("digest"), str) and len(sources["digest"]) == 64
+        and all(digit in "0123456789abcdef" for digit in sources["digest"])
         and isinstance(identity, dict) and identity == state.get("process_identity")
         and type(identity.get("pid")) is int and identity["pid"] == state.get("pid")
         and identity["pid"] != os.getpid() and process_identity_is_live(identity) is False
@@ -795,6 +808,13 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         yield False
         return
     lifecycle.require_held()
+    try:
+        unchanged = read_state() == raw
+    except (OSError, ValueError):
+        unchanged = False
+    if not unchanged:
+        yield False
+        return
     _DRAINED_LOCK_LIFECYCLES[root] = lifecycle
     try:
         yield True
@@ -842,7 +862,10 @@ def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool
     turn = _TURN_LOCK.get()
     if turn is None or turn[:2] != [paths, request_id] or not gateway_lock_writers_drained(paths):
         return False
-    row = _committed_turn(paths, request_id)
+    try:
+        row = _committed_turn(paths, request_id)
+    except BlockingIOError:
+        return False
     if not row or not gateway_terminal_references_drained(paths, request_id, row):
         return False
     turn[3] = True

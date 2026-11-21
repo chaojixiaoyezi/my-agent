@@ -118,7 +118,7 @@ def _assert_prestart(response, *, head=False):
         assert body["retryable"] is True
 
 
-@pytest.mark.parametrize("route", ["ask-legacy", "ask", "ask-nested", "result", "input-status", "control-status"])
+@pytest.mark.parametrize("route", ["ask-legacy", "ask", "ask-nested", "input-status", "control-status"])
 def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
     _, paths = server
     if route == "ask-legacy":
@@ -140,7 +140,6 @@ def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
     else:
         request_id = "gwctl-msg-" + "a" * 32 if route == "control-status" else "wire-held"
         record = {
-            "result": lambda: paths.terminal / f"{request_id}.json",
             "input-status": lambda: gateway_input_receipt_path(paths, request_id),
             "control-status": lambda: gateway_control_operation_path(paths, request_id),
         }[route]()
@@ -152,6 +151,31 @@ def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
     if route in {"ask", "ask-legacy"}:
         assert not list(paths.inbox.glob("*.json"))
         assert not gateway_input_receipt_path(paths, request_id).exists()
+
+
+
+def test_result_pending_then_invalid_committed_terminal_without_waiting_for_sidecar(server):
+    _, paths = server
+    request_id = "wire-result-publication"
+    write_json_file_atomic(paths.inbox / f"{request_id}.json", {"id": request_id})
+    terminal = paths.terminal / f"{request_id}.json"
+    response_path = paths.responses / terminal.name
+    request = f"/result/{request_id}"
+    with _hold_lock(locked_file_transition(terminal)):
+        status, _, raw, _ = _request(server, "GET", request)
+        assert status == 202
+        assert json.loads(raw)["status"] == "queued"
+        assert not terminal.exists() and not response_path.exists()
+
+    write_json_file_atomic(terminal, {"id": request_id})
+    original = terminal.read_bytes()
+    with _hold_lock(locked_file_transition(terminal)):
+        status, _, raw, _ = _request(server, "GET", request)
+        body = json.loads(raw)
+        assert status == 500 and body["request_id"] == request_id
+        assert body["result_load_error"]["category"] == "data_corruption"
+        assert body["result_load_error"]["context"] == "gateway.http_terminal_archive.read"
+        assert terminal.read_bytes() == original and not response_path.exists()
 
 
 def test_nested_prestart_budget_and_head_envelope(server, monkeypatch):
