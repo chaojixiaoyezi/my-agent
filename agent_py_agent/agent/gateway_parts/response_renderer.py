@@ -25,6 +25,7 @@ from .io import (
     GatewayJsonReadReport,
     gateway_response_path,
     read_json_file_report,
+    read_json_snapshot,
     validated_gateway_request_fingerprint,
 )
 from .paths import GatewayPaths
@@ -172,7 +173,7 @@ def read_gateway_response_file(
     request_id: str | None = None,
     context: str = "gateway.response.read",
 ) -> dict[str, Any]:
-    report = read_json_file_report(response_path, context=context)
+    report = read_json_snapshot(response_path, context=context)
     if report.load_error is not None:
         return gateway_response_load_error_response(response_path, report.load_error, request_id=request_id)
     return report.payload
@@ -219,8 +220,7 @@ def read_gateway_terminal_envelope_report(
     # 默认原件缺失即“无终态”，轮询热路径不打开封存索引；历史读口显式include_sealed才经同一读口回读封存段。
     if not loose and not include_sealed:
         return GatewayJsonReadReport({})
-    read_options = {} if blocking else {"blocking": False}
-    report = read_json_file_report(path, context=context, **read_options)
+    report = read_json_snapshot(path, context=context)
     if report.load_error is None and not report.payload and not loose:
         return GatewayJsonReadReport({})
     expected_id = str(request_id or path.stem).strip()

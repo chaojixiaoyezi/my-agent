@@ -1,0 +1,342 @@
+# LLM: Gateway 纯读视图（D2 选项 A：进程内不可变快照 + 每 scope 一份原子替换的 JSON 导出）。
+#   - 每个 (视图, scope) 一份快照；由视图自己的刷新线程单飞重建，构建完成后一次引用赋值发布，读者只拿引用。
+#   - 新鲜度：写序号（进程内写者经 note_write 推进）、源 stamp（只 stat 不开文件，覆盖进程外写者）与刷新间隔三者任一过期
+#     即踢刷新线程；读者最多等 READ_VIEW_FRESH_WAIT_SECONDS 拿新发布，等不到返回旧快照（state=stale），从不等到重建结束。
+#   - 读己之写（D10-B 只用于 create→list、stop→status）：note_write 记下写者自己的序号，同一写者随后的读最多等
+#     READ_VIEW_WRITE_WAIT_SECONDS；其他读者不受影响，刷新线程卡死时也只有写者自己的那一次读会等满上限。
+#   - 冷启动：先用上次导出的文件播种（state=stale，立即踢重建）；没有导出就最多等首个发布 READ_VIEW_FIRST_WAIT_SECONDS，
+#     仍无则返回 (None, state=initializing)，由调用方决定内联构建或显式不可用。
+#   - 每份快照带 generation / applied_seq / published_at / coverage / state；授权与撤权由调用方在每次读取时核验，视图只存数据。
+#   60-TUI 实测：/status 与名册读取在请求线程里同步扫目录、取独占锁，121/128 个 HTTP 工人被拖住。
+# 模块用途: 给 Gateway 的高频只读路由提供不阻塞、读路径不写盘（导出由刷新线程完成）的快照读取。
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# 首次读取（无快照也无导出）时最多等待首个发布的秒数，超过即返回 initializing。
+READ_VIEW_FIRST_WAIT_SECONDS = 0.5
+# 快照过期时读者最多等新发布的秒数；刷新线程被卡住时读者在这个上限后返回旧快照（state=stale）。
+READ_VIEW_FRESH_WAIT_SECONDS = 0.05
+# 写者自己随后的读最多等其写入被发布的秒数（读己之写）；超过仍返回旧快照。
+READ_VIEW_WRITE_WAIT_SECONDS = 1.0
+# 每个视图导出目录最多保留的 scope 文件数，超过按最旧修改时间删除。
+READ_VIEW_EXPORT_MAX_FILES = 256
+# 每个视图最多记住的写者序号条数（读己之写），超过按最久未写淘汰。
+READ_VIEW_WRITER_MAX_ENTRIES = 4096
+# 刷新线程空闲时的唤醒周期秒数；只影响空转检查，不影响读取。
+READ_VIEW_IDLE_WAKE_SECONDS = 30.0
+# 每个视图最多保留的 scope 快照条数（按单条记录取值的读取每条一个 scope）；超过按最久未读淘汰，
+#   构建中或排队中的不淘汰；被淘汰的 scope 下次读取按冷 scope 重新开始。
+READ_VIEW_SCOPE_MAX_ENTRIES = 1024
+_LOGGER = logging.getLogger(__name__)
+_NEVER = float("-inf")
+
+
+# 类用途: 一次发布的不可变快照；data 由构建函数产出，发布后不得再修改（调用方返回前自行复制）。
+@dataclass(frozen=True)
+class ViewSnapshot:
+    data: Any
+    generation: int
+    applied_seq: int
+    published_at: float
+    built_monotonic: float
+    coverage: str = "complete"
+    stamp: object = None
+
+    # 函数用途: 生成视图元数据。
+    def meta(self, state: str) -> dict[str, object]:
+        return {"generation": self.generation, "applied_seq": self.applied_seq,
+                "published_at": round(self.published_at, 3), "coverage": self.coverage, "state": state}
+
+
+@dataclass
+class _Scope:
+    key: str
+    build: Callable[[], tuple[Any, str]]
+    stamp: Callable[[], object] | None = None
+    snapshot: ViewSnapshot | None = None
+    write_seq: int = 0
+    building: bool = False
+    queued: bool = False
+    last_error: str = ""
+    attempts: int = 0
+    seeded: bool = False
+
+
+# LLM: 一个 ReadView 管一类读取的多个 scope；刷新在单个守护线程里串行执行，同一 scope 同时最多一个后台构建。
+#   build 返回 (data, coverage)；后台构建抛异常时保留旧快照并记 last_error（读元数据带 error，调用方可改为内联构建以暴露真实错误）。
+# 类用途: 管理某一类只读数据的快照发布、刷新调度、读己之写与导出。
+class ReadView:
+    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None) -> None:
+        self.name = name
+        self.refresh_interval_seconds = float(refresh_interval_seconds)
+        self.export_dir = Path(export_dir) / name if export_dir is not None else None
+        self._lock = threading.Lock()
+        self._published = threading.Condition(self._lock)
+        self._scopes: OrderedDict[str, _Scope] = OrderedDict()
+        self._queue: list[_Scope] = []
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._generation = 0
+        self._seq = 0
+        self._writers: OrderedDict[str, int] = OrderedDict()
+
+    # LLM: 读者入口：只拿当前快照引用；过期就踢刷新线程并在很短上限内等新发布。reader 是读者身份（例如来源会话），
+    #   仅用于读己之写；None 表示不需要读己之写。
+    # 函数用途: 返回 (快照或 None, 视图元数据)。
+    def read(self, scope: str, build: Callable[[], tuple[Any, str]], *, stamp: Callable[[], object] | None = None,
+             reader: str | None = None) -> tuple[ViewSnapshot | None, dict[str, object]]:
+        entry = self._scope(scope, build, stamp)
+        snapshot = entry.snapshot
+        if snapshot is None:
+            snapshot = self._kick_and_wait(entry, lambda current: current is not None, READ_VIEW_FIRST_WAIT_SECONDS)
+            if snapshot is None:
+                state = "unavailable" if entry.last_error else "initializing"
+                meta = {"generation": 0, "applied_seq": 0, "published_at": 0.0, "coverage": "unknown", "state": state}
+                if entry.last_error:
+                    meta["error"] = entry.last_error
+                return None, meta
+        required = self._writer_seq(reader)
+        if snapshot.applied_seq < required:
+            snapshot = self._kick_and_wait(entry, lambda current: current.applied_seq >= required,
+                                           READ_VIEW_WRITE_WAIT_SECONDS)
+        elif self._stale(entry, snapshot):
+            seen = snapshot
+            snapshot = self._kick_and_wait(entry, lambda current: current is not seen, READ_VIEW_FRESH_WAIT_SECONDS)
+        meta = snapshot.meta("stale" if self._stale(entry, snapshot) or snapshot.applied_seq < required else "ready")
+        if entry.last_error:
+            meta["error"] = entry.last_error
+        return snapshot, meta
+
+    # LLM: 冷 scope 或后台构建失败时由调用方在请求线程内构建一次；构建异常原样抛给调用方（例如权限错误），不吞掉。
+    #   内联构建不导出（读路由不写盘），导出留给下一次后台刷新。
+    # 函数用途: 在调用线程同步构建并发布快照。
+    def publish_inline(self, scope: str, build: Callable[[], tuple[Any, str]], *,
+                       stamp: Callable[[], object] | None = None) -> ViewSnapshot:
+        entry = self._scope(scope, build, stamp)
+        return self._build_and_publish(entry, raise_errors=True, export=False)
+
+    # LLM: 写者完成一次变更后调用；prefix 匹配的所有 scope 推进写序号（下一次读即重建）。writer 为写者身份时，
+    #   记下本次序号，同一写者随后的读会等到包含本次写入的发布（上限 READ_VIEW_WRITE_WAIT_SECONDS）。
+    # 函数用途: 宣告 prefix 下的数据已变化。
+    def note_write(self, prefix: str, *, writer: str | None = None) -> None:
+        with self._lock:
+            self._seq += 1
+            for key, entry in self._scopes.items():
+                if key.startswith(prefix):
+                    entry.write_seq = self._seq
+            if writer:
+                self._writers[writer] = self._seq
+                self._writers.move_to_end(writer)
+                while len(self._writers) > READ_VIEW_WRITER_MAX_ENTRIES:
+                    self._writers.popitem(last=False)
+
+    # 函数用途: 读者需要看到的最小写序号（读己之写）；未知读者为 0。
+    def _writer_seq(self, reader: str | None) -> int:
+        if not reader:
+            return 0
+        with self._lock:
+            return self._writers.get(reader, 0)
+
+    # 函数用途: 判断快照相对写序号、源 stamp 与刷新间隔是否已过期。
+    def _stale(self, entry: _Scope, snapshot: ViewSnapshot) -> bool:
+        if snapshot.applied_seq < entry.write_seq:
+            return True
+        if time.monotonic() - snapshot.built_monotonic >= self.refresh_interval_seconds:
+            return True
+        return entry.stamp is not None and _safe_stamp(entry.stamp) != snapshot.stamp
+
+    # 函数用途: 踢刷新线程并在上限内等待满足 done 的发布（或一次失败的构建），返回当时的快照。
+    def _kick_and_wait(self, entry: _Scope, done: Callable[[ViewSnapshot], bool], timeout: float):
+        attempts = entry.attempts
+        self._kick(entry)
+        deadline = time.monotonic() + timeout
+        with self._published:
+            while not (entry.snapshot is not None and done(entry.snapshot)) and entry.attempts == attempts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._published.wait(remaining)
+            return entry.snapshot
+
+    # 函数用途: 取得或登记一个 scope；构建与 stamp 函数总以最新一次读取提供的为准；首次登记时尝试用导出播种。
+    def _scope(self, scope: str, build: Callable[[], tuple[Any, str]], stamp=None) -> _Scope:
+        with self._lock:
+            entry = self._scopes.get(scope)
+            if entry is None:
+                entry = self._scopes[scope] = _Scope(scope, build, stamp)
+                self._evict_locked()
+            else:
+                entry.build, entry.stamp = build, stamp
+                self._scopes.move_to_end(scope)
+            seed = not entry.seeded and entry.snapshot is None
+            entry.seeded = True
+        if seed:
+            self._seed_from_export(entry)
+        return entry
+
+    # LLM: 只淘汰空闲 scope；刷新队列持有 scope 对象本身，被淘汰的 scope 若仍有读者在等也照常构建并通知。
+    # 函数用途: 在持视图锁时把 scope 数压回上限，按最久未读先淘汰。
+    def _evict_locked(self) -> None:
+        excess = len(self._scopes) - READ_VIEW_SCOPE_MAX_ENTRIES
+        if excess <= 0:
+            return
+        for key in [key for key, entry in self._scopes.items() if not (entry.building or entry.queued)][:excess]:
+            del self._scopes[key]
+
+    # 函数用途: 把 scope 排进刷新队列（已在构建或已排队则忽略），必要时启动刷新线程。
+    def _kick(self, entry: _Scope) -> None:
+        with self._lock:
+            if entry.building or entry.queued:
+                return
+            entry.queued = True
+            self._queue.append(entry)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name=f"read-view-{self.name}", daemon=True)
+                self._thread.start()
+        self._wake.set()
+
+    # LLM: 构建期间又有写入时（写序号前进）自动再排一次，保证读己之写最终收敛，不依赖下一次读取。
+    # 函数用途: 刷新线程主循环：逐个 scope 单飞重建并发布。
+    def _run(self) -> None:
+        while True:
+            self._wake.wait(READ_VIEW_IDLE_WAKE_SECONDS)
+            self._wake.clear()
+            while True:
+                with self._lock:
+                    if not self._queue:
+                        break
+                    entry = self._queue.pop(0)
+                    entry.queued = False
+                    entry.building = True
+                snapshot = None
+                try:
+                    snapshot = self._build_and_publish(entry, raise_errors=False, export=True)
+                finally:
+                    with self._lock:
+                        entry.building = False
+                        again = snapshot is not None and entry.write_seq > snapshot.applied_seq and not entry.queued
+                        if again:
+                            entry.queued = True
+                            self._queue.append(entry)
+
+    # LLM: 构建在锁外执行；applied_seq、stamp 与时间都取构建开始前的值，构建期间的写会让新快照立即被视为 stale。
+    #   发布只是一处引用赋值，且只接受比当前快照更晚开始的构建（后台与内联构建交错时不回退）。
+    # 函数用途: 构建并发布一个 scope 的快照，返回发布后的当前快照；后台失败返回 None。
+    def _build_and_publish(self, entry: _Scope, *, raise_errors: bool, export: bool) -> ViewSnapshot | None:
+        with self._lock:
+            seq = self._seq
+            build, stamp_fn = entry.build, entry.stamp
+        started = time.monotonic()
+        stamp = _safe_stamp(stamp_fn) if stamp_fn is not None else None
+        try:
+            data, coverage = build()
+        except Exception as exc:
+            with self._published:
+                entry.last_error = type(exc).__name__
+                entry.attempts += 1
+                self._published.notify_all()
+            if raise_errors:
+                raise
+            _LOGGER.warning("READ_VIEW_BUILD_FAILED view=%s error=%s", self.name, type(exc).__name__)
+            return None
+        with self._published:
+            current = entry.snapshot
+            if current is None or started >= current.built_monotonic:
+                self._generation += 1
+                current = entry.snapshot = ViewSnapshot(
+                    data=data, generation=self._generation, applied_seq=seq, published_at=time.time(),
+                    built_monotonic=started, coverage=str(coverage or "complete"), stamp=stamp)
+                publish = True
+            else:
+                publish = False
+            entry.last_error = ""
+            entry.attempts += 1
+            self._published.notify_all()
+        if publish and export:
+            self._export(entry.key, current)
+        return current
+
+    # 函数用途: 计算某 scope 的导出文件路径。
+    def _export_path(self, scope: str) -> Path | None:
+        if self.export_dir is None:
+            return None
+        return self.export_dir / (hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24] + ".json")
+
+    # LLM: 导出只在后台刷新线程里做，绝不在请求线程里做；目录文件数有上限。失败只记日志，不影响内存快照。
+    # 函数用途: 把一份快照原子替换写到导出目录。
+    def _export(self, scope: str, snapshot: ViewSnapshot) -> None:
+        path = self._export_path(scope)
+        if path is None:
+            return
+        from .io import write_json_file_atomic
+
+        try:
+            payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
+            json.dumps(payload)  # 不可序列化的数据不导出
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_file_atomic(path, payload)
+            with os.scandir(path.parent) as entries:
+                others = sorted((item for item in entries
+                                 if item.name.endswith(".json") and item.name != path.name and item.is_file()),
+                                key=lambda item: (item.stat().st_mtime_ns, item.name))
+            # 刚写的这份永远保留，其余按最旧删到总数不超上限。
+            for stale in others[:max(0, len(others) - (READ_VIEW_EXPORT_MAX_FILES - 1))]:
+                os.unlink(stale.path)
+        except (OSError, TypeError, ValueError) as exc:
+            _LOGGER.debug("read view export failed view=%s error=%s", self.name, type(exc).__name__)
+
+    # LLM: 重启后的冷 scope 先用上次导出（无锁二进制读）播种，标为立即过期并踢重建；导出缺失、损坏或 scope 不符一律忽略。
+    # 函数用途: 尝试用导出文件给冷 scope 播种一份旧快照。
+    def _seed_from_export(self, entry: _Scope) -> None:
+        path = self._export_path(entry.key)
+        if path is None:
+            return
+        try:
+            payload = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("view") != self.name or payload.get("scope") != entry.key:
+            return
+        if "data" not in payload:
+            return
+        with self._published:
+            if entry.snapshot is not None:
+                return
+            entry.snapshot = ViewSnapshot(
+                data=payload["data"], generation=0, applied_seq=0,
+                published_at=float(payload.get("published_at") or 0.0), built_monotonic=_NEVER,
+                coverage=str(payload.get("coverage") or "complete"), stamp=None)
+            self._published.notify_all()
+
+
+# 函数用途: 计算源 stamp；stamp 函数自身失败时返回一个永不相等的哨兵，让快照按过期处理。
+def _safe_stamp(stamp: Callable[[], object]) -> object:
+    try:
+        return stamp()
+    except Exception:
+        return object()
+
+
+# LLM: 只 stat 目录本身（条目增删与原子替换都会改目录 mtime/size），不列目录、不打开文件、不取锁。
+# 函数用途: 计算一组目录的廉价源 stamp。
+def directory_stamp(*folders) -> tuple:
+    stamps = []
+    for folder in folders:
+        try:
+            info = os.stat(folder)
+        except (OSError, TypeError, ValueError):
+            stamps.append(None)
+            continue
+        stamps.append((info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(stamps)

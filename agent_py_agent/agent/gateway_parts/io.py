@@ -219,7 +219,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         else:
             with _locked_json_path(path, blocking=blocking):
                 check_io_deadline(deadline)
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(path.read_bytes())
     except (BlockingIOError, InterruptedError) as exc:
         if isinstance(exc, GatewayLockDeadlineExpired):
             request = _gateway_request_deadline()
@@ -242,6 +242,33 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
             context,
         ),
     )
+
+
+# LLM: 展示/刷新专用无锁读：一次二进制读完再解析，不取锁、不建 .lock 旁车、热文件缺失时归档只读查询（no_repair），
+#   不回填、不重建。只用于写者一律原子替换的记录（读到旧版或新版，不会半截）；解析失败带 load_error 返回，
+#   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
+# 函数用途: 无副作用地读取一份 Gateway JSON 记录快照。
+def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot") -> GatewayJsonReadReport:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        try:
+            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+        except (OSError, ValueError, DataCorruptionError) as exc:
+            # 归档索引缺失/损坏/不兼容：只读报告为 load_error，修复留给封存维护，绝不在读路径重建。
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        if raw is None:
+            return GatewayJsonReadReport({})
+    except OSError as exc:
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+    if isinstance(payload, dict):
+        return GatewayJsonReadReport(payload)
+    return GatewayJsonReadReport({}, _gateway_json_load_error(
+        path, ValueError(f"gateway JSON root is {type(payload).__name__}, expected object"), context))
 
 
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
@@ -690,19 +717,69 @@ def _release_transition_file_handle(file_handle, os_lock_acquired: bool) -> None
         file_handle.close()
 
 
+_TURN_TRANSITION_LOCAL = threading.local()
+
+
 # LLM: Gateway 同一请求的入队、执行、终态转换及活动回合入口共用此锁；摘要隔离不可信 ID，修改须联查回合转换调用方。
+#   1.4：终态提交在持锁期间调用 retire_gateway_turn_transition 标记退役；最外层退出时、仍持 flock 的最后一步删掉锁文件。
+#   身份协议保证互斥不变：等在旧 inode 上的持锁者拿到后核对路径失败即重开；新来者建新 inode 时本临界区已结束。
 # 函数用途: 取得并持有某个 Gateway 回合唯一的跨进程状态转换锁。
 @contextmanager
 def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: bool = True):
     from ..concurrency.lock_order import LockLevel
 
+    transition_path = _turn_transition_path(paths, request_id)
+    with locked_file_transition(transition_path, blocking=blocking, category=LockLevel.T):
+        held = _held_turn_transitions()
+        key = str(transition_path)
+        outermost = key not in held
+        if outermost:
+            held[key] = False
+        try:
+            yield
+        finally:
+            if outermost and held.pop(key, False):
+                _unlink_held_lock_file(transition_path.with_name(transition_path.name + ".lock"))
+
+
+# 函数用途: 计算某回合的转换锁路径（摘要隔离不可信请求号）。
+def _turn_transition_path(paths: GatewayPaths, request_id: str) -> Path:
     turn_id = str(request_id or "").strip()
     if not turn_id:
         raise ValueError("gateway turn transition requires request_id")
     digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
-    transition_path = paths.root / "turn_transitions" / f"{digest}.transition"
-    with locked_file_transition(transition_path, blocking=blocking, category=LockLevel.T):
-        yield
+    return paths.root / "turn_transitions" / f"{digest}.transition"
+
+
+# 函数用途: 当前线程持有的回合转换锁表（路径 -> 是否已标记退役）。
+def _held_turn_transitions() -> dict[str, bool]:
+    held = getattr(_TURN_TRANSITION_LOCAL, "held", None)
+    if held is None:
+        held = _TURN_TRANSITION_LOCAL.held = {}
+    return held
+
+
+# LLM: 只有本线程经 gateway_turn_transition 持有该回合锁时才标记；未持有（例如调用方只持 try 锁或根本没持锁）
+#   直接忽略，锁文件留给周期清理巡。返回是否已标记。
+# 函数用途: 终态提交后标记本回合转换锁在释放前删除。
+def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
+    try:
+        key = str(_turn_transition_path(paths, request_id))
+    except ValueError:
+        return False
+    held = _held_turn_transitions()
+    if key not in held:
+        return False
+    held[key] = True
+    return True
+
+
+# 函数用途: 在仍持 flock 时删除锁文件；Windows 打开中的文件删不掉或已不存在都只放弃。
+def _unlink_held_lock_file(lock_path: Path) -> None:
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        return
 
 
 # LLM: Gateway 非阻塞探测必须与阻塞转换共用同一摘要 T 锁路径；取锁失败只能保留或重放事实，不授予状态变更权。
@@ -717,7 +794,16 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str):
     digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
     transition_path = paths.root / "turn_transitions" / f"{digest}.transition"
     with try_locked_file_transition(transition_path, category=LockLevel.T) as acquired:
-        yield acquired
+        held = _held_turn_transitions()
+        key = str(transition_path)
+        outermost = acquired and key not in held
+        if outermost:
+            held[key] = False
+        try:
+            yield acquired
+        finally:
+            if outermost and held.pop(key, False):
+                _unlink_held_lock_file(transition_path.with_name(transition_path.name + ".lock"))
 
 
 # LLM: 锁文件可能被孤儿清理器删除或替换（gateway 请求锁 sidecar）：拿到 flock 后核对 fd 与锁路径的
@@ -775,7 +861,8 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     descriptor = _open_private_lock_descriptor(lock_path)
-    return os.fdopen(descriptor, "a+", encoding="utf-8")
+    # 3.14t：锁句柄只用于 fileno/flock/close，用无缓冲二进制句柄，不建 TextIOWrapper、不查编解码器。
+    return os.fdopen(descriptor, "ab+", buffering=0)
 
 
 # LLM: 调用方给的是完整锁路径；这里把绝对路径拆成“已存在的最近祖先 + 其余缺失段”（与其余锁调用点共用
@@ -923,11 +1010,12 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
 
 # LLM: owner固定目录FD内只开现存单链接普通锁；fdopen接管失败关闭raw FD，try-flock后重核inode/年龄/数据缺失，unlink仍dirfd。
 # 函数用途: 安全回收一个owner孤儿伴生锁，祖先路径被换成外部链接也不会改扫外部目录。
-def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float) -> bool:
+def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
+                            min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS) -> bool:
     try:
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or current - info.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS
+                or current - info.st_mtime < min_age_seconds
                 or _lock_data_exists_at(directory_fd, name)):
             return False
         descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory_fd)
@@ -947,7 +1035,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float) -> 
             identity = (info.st_dev, info.st_ino)
             if ((opened.st_dev, opened.st_ino) != identity or (latest.st_dev, latest.st_ino) != identity
                     or opened.st_nlink != 1 or not stat.S_ISREG(latest.st_mode)
-                    or current - opened.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS
+                    or current - opened.st_mtime < min_age_seconds
                     or _lock_data_exists_at(directory_fd, name)):
                 return False
             os.unlink(name, dir_fd=directory_fd)
@@ -992,7 +1080,7 @@ def _cleanup_one_orphan_lock(lock_path: Path, *, current: float) -> bool:
 #   Windows 上打开着的文件删不掉：unlink 失败就放弃本次删除（宁可留孤儿，不回退成先 close 再删）。
 # 函数用途: 非阻塞试锁并在持锁状态下复核身份与孤儿条件后删掉孤儿锁文件，真的删掉返回 True。
 def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -> bool:
-    handle = os.fdopen(_open_private_lock_descriptor(lock_path), "a+", encoding="utf-8")
+    handle = os.fdopen(_open_private_lock_descriptor(lock_path), "ab+", buffering=0)
     try:
         if not _try_flock_exclusive(handle) or not _lock_handle_matches_path(handle, lock_path):
             return False

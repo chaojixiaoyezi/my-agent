@@ -29,6 +29,7 @@ from ..plugin_host.business_action_specs import (
 )
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import thaw, validate_object
+from ..tooling.input_schema import clone_json_value
 from ..tooling.models import (
     ApprovalPolicy,
     BaseTool,
@@ -40,6 +41,7 @@ from ..tooling.models import (
     SandboxPolicy,
     ToolRuntimePolicy,
 )
+from .read_views import ReadView, directory_stamp
 
 _ISSUED = WeakSet()
 
@@ -310,7 +312,12 @@ class _BackgroundPort:
                     # 仅在明确只读的身份/目标预检边界将拒绝归为未执行。
                     service._thread(params['agent_id'], actor)
                 call_entered = True
-                result = self._call(service, action, params, actor, expected_revision, idempotency_key)
+                try:
+                    result = _business_view_call(self.services, service, action, params, actor,
+                        lambda: self._call(service, action, params, actor, expected_revision, idempotency_key))
+                finally:
+                    if business_action_specs()[action].metadata['effect'] != 'read':
+                        _note_business_write(service, actor)
                 if action == 'background_agents.list':
                     result = {**result, 'items': [row for row in result['items']
                         if _record_visible(context, action, {'agent_id': row['agent_id']})]}
@@ -1421,6 +1428,74 @@ _LIST_ADMISSION = _ListMethodAdmission(_LIST_METHODS)
 
 # LLM: 满额只回固定 503 + Retry-After，不进领域、不读账本；effect 恒为 not_started，客户端可安全重试。
 # 函数用途: 名册方法并发满额时立即拒绝本次请求。
+# 名册读视图快照的最长复用秒数；线程/任务/认领/引导目录 stamp 变化会更早触发刷新。
+_BUSINESS_VIEW_REFRESH_SECONDS = 2.0
+# 只有名册首页（TUI 高频轮询）走快照；单个后台助手详情 get 仍逐次精确投影：调度态（queued→stalled/no_work 等）
+#   常由调度拍等进程外写入推进，详情读者期待立即可见，快照的最终一致在这里不划算。
+_BUSINESS_VIEW_ACTIONS = frozenset({'background_agents.list'})
+_BUSINESS_VIEWS = {}
+_BUSINESS_VIEWS_LOCK = Lock()
+
+
+# 函数用途: 取（或建）某个 Owner Store 的名册读视图，导出到该 Owner 会话库下的 read_views。
+def _business_view(store):
+    key = str(store.storage.root)
+    with _BUSINESS_VIEWS_LOCK:
+        view = _BUSINESS_VIEWS.get(key)
+        if view is None:
+            # 名册视图只在内存、不导出：存储根在 owner 目录内，导出文件会被 owner 配额计费且由刷新线程在准入外写入；
+            #   冷启动首读按原路径内联构建一次。
+            view = _BUSINESS_VIEWS[key] = ReadView('business_roster',
+                                                   refresh_interval_seconds=_BUSINESS_VIEW_REFRESH_SECONDS)
+        return view
+
+
+# 函数用途: 名册 scope 前缀（同一 Owner Store），写者按前缀让全部名册快照过期。
+def _business_view_prefix(store, owner_id):
+    return '\x1f'.join((str(store.storage.root), str(owner_id), ''))
+
+
+# LLM: 1.1：名册首页走纯读快照（详情 get 不走，见 _BUSINESS_VIEW_ACTIONS）。调用前 execute 已按本次请求核过发行授权、Actor 与目标；返回后仍逐行按本次授权过滤，
+#   列表另按本次 Actor 逐个复核行内空间（撤权每次读取生效）。快照只存构建结果，返回前深拷贝。带游标的翻页、冷启动无快照、
+#   或后台构建刚失败时改为内联构建（原样抛出真实错误）。读者身份是来源会话，用于读己之写。
+# 函数用途: 经读视图执行名册只读动作，其余动作直接执行。
+def _business_view_call(services, service, action, params, actor, call):
+    if action not in _BUSINESS_VIEW_ACTIONS or params.get('cursor'):
+        return call()
+    store = service.store
+    view = _business_view(store)
+    scope = _business_view_prefix(store, services.owner_id) + action + '\x1f' + json.dumps(params, sort_keys=True, default=str)
+    storage = store.storage
+
+    def build():
+        result = call()
+        return result, str(result.get('coverage') or 'complete') if isinstance(result, dict) else 'complete'
+
+    def stamp():
+        # 唤醒出队/结案/隔离只改 wake_queue 与隔离目录：纳入 stamp，调度态（queued→stalled 等）下一次读即可见。
+        return directory_stamp(storage.threads_dir, storage.session_tasks_dir, storage.background_claims_dir,
+                               storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir)
+
+    snapshot, meta = view.read(scope, build, stamp=stamp, reader=str(getattr(actor, 'source_thread_id', '') or '') or None)
+    if snapshot is None or meta.get('error'):
+        snapshot = view.publish_inline(scope, build, stamp=stamp)
+    result = clone_json_value(snapshot.data)
+    if action == 'background_agents.list' and isinstance(result, dict):
+        for space_id in sorted({row.get('space_id') for row in result.get('items') or () if row.get('space_id')}):
+            service._space(space_id, actor)
+    return result
+
+
+# 函数用途: 业务变更后让同一 Owner 的名册快照过期，并记下写者以便其随后的读看到本次写入。
+def _note_business_write(service, actor):
+    try:
+        store = service.store
+        _business_view(store).note_write(_business_view_prefix(store, getattr(actor, 'owner_id', '')),
+                                         writer=str(getattr(actor, 'source_thread_id', '') or '') or None)
+    except (AttributeError, TypeError):
+        return
+
+
 def _send_list_method_busy(handler):
     body = json.dumps(_response('invalid-request', error={'code': 'GATEWAY_LIST_BUSY', 'message': 'GATEWAY_LIST_BUSY',
         'retryable': True, 'details': []}, effect='not_started'), ensure_ascii=False).encode('utf-8')

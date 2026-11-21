@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import traceback
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ _LOCAL = threading.local()
 _STATS_LOCK = threading.Lock()
 _STRICT = False
 _COUNTS = {"acquisitions": 0, "tries": 0, "uncategorised": 0, "violations": 0, "handler_overruns": 0}
+_THREAD_COUNTER_NAMES = ("acquisitions", "tries", "uncategorised")
+_THREAD_COUNTERS: list = []
 _LAST: dict = {}
 _PATH_CATEGORY: ContextVar[tuple | None] = ContextVar("lockdep_path_category", default=None)
 
@@ -83,6 +86,8 @@ def reset_for_tests() -> None:
     with _STATS_LOCK:
         for name in _COUNTS:
             _COUNTS[name] = 0
+        for _ref, counters in _THREAD_COUNTERS:
+            counters[:] = [0, 0, 0]
         _LAST = {}
 
 
@@ -134,10 +139,13 @@ def note_acquired(level, lock_id: int, *, try_acquire: bool) -> None:
             if asyncio.current_task() is not None:
                 entry.yield_check = loop.call_soon(entry.yielded.__setitem__, 0, True)
     entries.append(entry)
-    with _STATS_LOCK:
-        _COUNTS["acquisitions"] += 1
-        _COUNTS["tries"] += int(try_acquire)
-        _COUNTS["uncategorised"] += int(level is None)
+    # 3.14t：每次取锁都抢全局统计锁会形成护送；改为线程自有计数，快照时再汇总。
+    counters = getattr(_LOCAL, "counters", None)
+    if counters is None:
+        counters = _register_thread_counters()
+    counters[0] += 1
+    counters[1] += int(try_acquire)
+    counters[2] += int(level is None)
 
 
 def note_released(lock_id: int) -> None:
@@ -152,9 +160,38 @@ def note_released(lock_id: int) -> None:
             return
 
 
+# LLM: 每线程一份 [acquisitions, tries, uncategorised]，只由本线程递增；登记表持线程弱引用，
+#   线程退出后其计数在下次登记或快照时并入 _COUNTS，登记表不随线程流失无界增长。
+# 函数用途: 为当前线程登记并返回其取锁计数器。
+def _register_thread_counters() -> list[int]:
+    counters = _LOCAL.counters = [0, 0, 0]
+    with _STATS_LOCK:
+        _fold_dead_thread_counters_locked()
+        _THREAD_COUNTERS.append((weakref.ref(threading.current_thread()), counters))
+    return counters
+
+
+# 函数用途: 在统计锁内把已退出线程的计数并入总数并移出登记表。
+def _fold_dead_thread_counters_locked() -> None:
+    alive = []
+    for ref, counters in _THREAD_COUNTERS:
+        thread = ref()
+        if thread is not None and thread.is_alive():
+            alive.append((ref, counters))
+            continue
+        for name, value in zip(_THREAD_COUNTER_NAMES, counters, strict=True):
+            _COUNTS[name] += value
+    _THREAD_COUNTERS[:] = alive
+
+
 def lockdep_snapshot() -> dict:
     with _STATS_LOCK:
-        return {**_COUNTS, "last_violations": dict(_LAST)}
+        _fold_dead_thread_counters_locked()
+        totals = dict(_COUNTS)
+        for _ref, counters in _THREAD_COUNTERS:
+            for name, value in zip(_THREAD_COUNTER_NAMES, counters, strict=True):
+                totals[name] += value
+        return {**totals, "last_violations": dict(_LAST)}
 
 
 @contextmanager

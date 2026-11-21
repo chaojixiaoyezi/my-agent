@@ -427,7 +427,7 @@ def _publish_receipt_segment(paths, bundles):
 
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
-# 函数用途: 安全移除已确认落入段的松散文件，并沿原试锁规则清理已老化孤儿锁。
+# 函数用途: 安全移除已确认落入段的松散文件，并沿原试锁规则立刻清理其旁车锁。
 def _remove_sealed_bundle(paths, bundle):
     from .io import _cleanup_orphan_lock_at
 
@@ -441,7 +441,8 @@ def _remove_sealed_bundle(paths, bundle):
         directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         try:
             os.unlink(parts[-1], dir_fd=directory)
-            _cleanup_orphan_lock_at(directory, parts[-1] + '.lock', current=time.time())
+            # 1.4：原件已封存删除，其旁车锁按孤儿协议（试锁+身份+数据缺失）立刻回收，不再等 24h 宽限。
+            _cleanup_orphan_lock_at(directory, parts[-1] + '.lock', current=time.time(), min_age_seconds=0)
         finally:
             os.close(directory)
     return True

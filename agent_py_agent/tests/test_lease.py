@@ -256,11 +256,13 @@ def test_start_heartbeat_thread_returns_event_and_thread(mock_agent, request_pat
     )
 
     assert isinstance(stop_event, threading.Event)
-    assert isinstance(thread, threading.Thread)
-    assert thread.daemon is True
+    # 1.6：心跳挂在共享租约调度上，句柄保留 Thread 的 join/is_alive/daemon/name 用法，不再每请求起线程。
+    assert thread.daemon is True and thread.is_alive()
+    assert not any(item.name.startswith("gateway-lease-") for item in threading.enumerate())
 
     stop_event.set()
     thread.join(timeout=2)
+    assert not thread.is_alive()
 
 
 def test_start_heartbeat_thread_name(mock_agent, request_path):

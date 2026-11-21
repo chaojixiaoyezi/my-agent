@@ -37,6 +37,7 @@ from .io import (
     gateway_turn_transition,
     read_json_file_report,
     release_moved_lock_sidecar,
+    retire_gateway_turn_transition,
     validated_gateway_request_fingerprint,
     write_json_file_atomic,
 )
@@ -1723,6 +1724,8 @@ def _commit_gateway_terminal_request(
             raise RuntimeError(f"conflicting gateway terminal projection: {request_id}")
     else:
         write_json_file_atomic(projection, terminal_payload)
+    # 1.4：唯一终态已提交；调用方持有本回合转换锁时，退出前删掉其锁文件（未持有则留给周期清理巡）。
+    retire_gateway_turn_transition(paths, request_id)
     return canonical
 
 

@@ -86,8 +86,9 @@ def _stored_method_descriptors(owner_home, workspace_root=None) -> list[dict]:
     from ..assets.workspace_assets import WorkspaceAssetOverlay
 
     overlay = WorkspaceAssetOverlay(workspace_root or None, owner_home=owner_home)
+    # 1.5：读写者提交时发布的脱敏目录（已去掉代码、入口、步骤与正文），组提示不取资产锁。
     return [{key: value for key, value in row.items() if key not in {"code", "entrypoint_path", "steps", "body_markdown"}}
-            for kind in ("script", "workflow") for row in overlay.list_assets(kind)]
+            for kind in ("script", "workflow") for row in overlay.catalog_assets(kind)]
 
 
 # LLM: 技能只从 enabled_entries 的冻结字段投影，不用路径重建目录或重新读取 sidecar；准确来源覆盖附加元数据。

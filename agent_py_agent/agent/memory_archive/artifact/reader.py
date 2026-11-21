@@ -32,6 +32,7 @@ from ...common.tool_output_paths import (
 )
 from ..tool_output_externalizer import _BLOB_BLOCK_SIZE
 from ..tool_output_retention import retired_tool_output
+from .offset_index import ArtifactOffsetIndexes, tolerant_json
 from .read_modes import (
     ArtifactContentReadRequest,
     ArtifactContentReadResult,
@@ -86,6 +87,7 @@ _INLINE_ARTIFACT_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
 _BLOB_INDEX_CACHE = _VerifiedArtifactCache(8 * 1024 * 1024)
 _ARTIFACT_INDEX_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
 _INDEX_LITERAL_FIELDS = ("path", "sha256", "scoped_call_id", "call_id", "artifact_id", "file_path", "archive_path", "source_ref", "uri")
+_ARTIFACT_OFFSETS = ArtifactOffsetIndexes(_INDEX_LITERAL_FIELDS, tolerant_json)
 # 外置blob流式解码字符偏移检查点的间隔字符数
 _BLOB_CHECKPOINT_CHARS = 4096
 
@@ -1001,6 +1003,11 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None):
         before = _blob_stat_signature(os.fstat(handle.fileno()))
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
+        if oversized and literal_ref is not None:
+            # 1.7：超驻留上限的大索引先查已验证的字节偏移表；未就绪/失效返回 None，沿下方原整读路径。
+            fast = _ARTIFACT_OFFSETS.lookup(key[:2], handle, literal_ref, lambda: source.open("rb"))
+            if fast is not None:
+                return fast
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None
         if literal_only:

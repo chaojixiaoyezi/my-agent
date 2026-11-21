@@ -39,7 +39,7 @@ from .daemon_control import (
     get_running_pid_report,
     read_pid_record_report,
 )
-from .io import gateway_request_counts, read_json_file_report
+from .io import gateway_request_counts, read_json_file_report, read_json_snapshot
 from .paths import GatewayPaths, gateway_chunk_path
 from .process_control import is_pid_alive
 
@@ -197,8 +197,8 @@ def gateway_runtime_snapshot(
     if include_queue_entries and (queue_scope not in ("owner", "all_owners") or type(queue_limit) is not int or not 1 <= queue_limit <= 100):
         raise ValueError("queue_scope requires owner/all_owners; queue_limit requires integer 1..100")
     running = gateway_running_report(paths)
-    state_report = read_json_file_report(paths.state, context="gateway.runtime_snapshot.state.read")
-    heartbeat_report = read_json_file_report(
+    state_report = read_json_snapshot(paths.state, context="gateway.runtime_snapshot.state.read")
+    heartbeat_report = read_json_snapshot(
         paths.heartbeat,
         context="gateway.runtime_snapshot.heartbeat.read",
     )
@@ -803,7 +803,7 @@ def _gateway_record_facts(
         (_GATEWAY_SOURCE_STATE, paths.state, "gateway.readiness.state.read"),
         (_GATEWAY_SOURCE_HEARTBEAT, paths.heartbeat, "gateway.readiness.heartbeat.read"),
     ):
-        report = read_json_file_report(path, context=context)
+        report = read_json_snapshot(path, context=context)
         if report.load_error:
             facts.load_errors[source] = report.load_error
         payload = report.payload
@@ -1064,8 +1064,8 @@ def gateway_running_report(paths: GatewayPaths) -> GatewayRunningReport:
 
 def render_gateway_status(agent: SimpleAgent, paths: GatewayPaths) -> list[str]:
     running_report = gateway_running_report(paths)
-    state_report = read_json_file_report(paths.state, context="gateway.status.state.read")
-    heartbeat_report = read_json_file_report(paths.heartbeat, context="gateway.status.heartbeat.read")
+    state_report = read_json_snapshot(paths.state, context="gateway.status.state.read")
+    heartbeat_report = read_json_snapshot(paths.heartbeat, context="gateway.status.heartbeat.read")
     heartbeat = heartbeat_report.payload
     heartbeat_at = float(heartbeat.get("updated_at", 0) or 0)
     heartbeat_facts = GatewayHeartbeatFacts(heartbeat_at, time.time() - heartbeat_at if heartbeat_at else 0)
@@ -1154,7 +1154,7 @@ def _processing_request_facts(paths: GatewayPaths, now: float) -> tuple[list[dic
     load_errors: list[dict] = []
     request_paths = sorted(paths.processing.glob("*.json"))
     for request_path in request_paths[:5]:
-        report = read_json_file_report(request_path, context="gateway.status.processing.read")
+        report = read_json_snapshot(request_path, context="gateway.status.processing.read")
         if report.load_error:
             load_errors.append(report.load_error)
             continue

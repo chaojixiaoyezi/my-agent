@@ -16,7 +16,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import partial
 
-from ..concurrency import daemon_executor
+from ..concurrency import daemon_executor, lease_scheduler
 from ..concurrency.interrupt import interrupt_by_name, register_interruptible
 from ..runtime_errors import runtime_error_report
 
@@ -117,8 +117,9 @@ def detached_task_claim_scope_id(thread_id: str, task_id: str) -> str:
 
 
 # 每回合一条续约线程在 3.14t 下随创建次数涨 RSS：到期调度共用一条常驻线程，阻塞的续约写交给守护池，调度线程只投递。
-_CLAIM_TICKS = daemon_executor.SharedDeferredCalls("conversation-claim-heartbeat")
-_CLAIM_RENEWS = daemon_executor.DurableDaemonThreadPoolExecutor(thread_name_prefix="conversation-claim-renew")
+# 1.6：与 Gateway 请求租约合并到进程唯一的租约调度（同一到期堆线程 + 同一有界续约池）。
+_CLAIM_TICKS = lease_scheduler.LEASE_TICKS
+_CLAIM_RENEWS = lease_scheduler.LEASE_RENEWS
 
 
 # 类用途: 保留原 start/stop/join/is_alive 用法；同一心跳的续约在 _gate 内串行，stop 拿到 _gate 后不会再续约。

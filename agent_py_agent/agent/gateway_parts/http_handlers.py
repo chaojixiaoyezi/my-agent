@@ -117,7 +117,7 @@ from .io import (
     gateway_http_effect_reference,
     gateway_request_counts,
     gateway_request_effect_started,
-    read_json_file_report,
+    read_json_snapshot,
     write_json_file_atomic,
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
@@ -125,6 +125,7 @@ from .multiprocess_global_write import GlobalWriteError
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_chunk_path_candidates
 from .progress_reader import read_progress_lines
+from .read_views import ReadView, directory_stamp
 from .request_client import GatewayAskExecutionOptions
 from .response_renderer import read_gateway_terminal_envelope_report
 
@@ -244,6 +245,24 @@ def _usage_accounting_diagnostics() -> dict[str, Any]:
     }
 
 
+_STATUS_COUNT_VIEWS: dict[str, ReadView] = {}
+_STATUS_COUNT_VIEWS_LOCK = threading.Lock()
+# /status 请求计数快照的最长复用秒数（目录 stamp 变化会更早触发刷新）。
+_STATUS_COUNTS_REFRESH_SECONDS = 2.0
+
+
+# 函数用途: 取（或建）某个 Gateway 根的 /status 请求计数视图，导出到 <root>/read_views。
+def _status_counts_view(paths) -> ReadView:
+    key = str(paths.root)
+    with _STATUS_COUNT_VIEWS_LOCK:
+        view = _STATUS_COUNT_VIEWS.get(key)
+        if view is None:
+            view = _STATUS_COUNT_VIEWS[key] = ReadView(
+                "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
+                export_dir=Path(paths.root) / "read_views")
+        return view
+
+
 # LLM: status 公开，只投影宿主白名单字段：本进程模型调用账本的在途数字、G4/G5 隔离事实、凭据状态码、无凭据回环计数的模板/count/last_at；
 #   不投影 owner、请求身份或正文；模型仅公开配置可用布尔值，默认模型名称只给可信来源。
 #   派发卡死使用与心跳相同的纯投影及本次pending计数，不领取诊断episode、不触发采集或写盘。
@@ -291,12 +310,27 @@ def handle_status(handler, server) -> None:
         handler._send_json(500, {"error": "server not initialized"})
         return
     state, state_load_error = _read_state_report(server.paths.state)
-    counts = gateway_request_counts(server.paths, include_archives=False)
+    # 1.1：请求计数走纯读快照视图，请求线程不再同步扫目录；源目录 stamp 变化时最多等 50ms 新发布。
+    #   冷启动且首个发布未及时到达时内联数一次（只 scandir 两个目录、不导出），保持 requests 字段形状不变。
+    view, scope = _status_counts_view(server.paths), str(server.paths.root)
+
+    def build_counts():
+        return gateway_request_counts(server.paths, include_archives=False), "complete"
+
+    def counts_stamp():
+        return directory_stamp(server.paths.inbox, server.paths.processing)
+
+    counts_snapshot, counts_view = view.read(scope, build_counts, stamp=counts_stamp)
+    if counts_snapshot is None:
+        counts_snapshot = view.publish_inline(scope, build_counts, stamp=counts_stamp)
+        counts_view = counts_snapshot.meta("ready")
+    counts = dict(counts_snapshot.data)
     response = {
         "status": state.get("status", "unknown"),
         "pid": state.get("pid"),
         "uptime": time.time() - state.get("started_at", time.time()),
         "requests": counts,
+        "read_views": {"requests": counts_view},
         "runtime_prefix": str(state.get("runtime_prefix") or ""),
         "build_identity": get_build_identity(),
     }
@@ -353,7 +387,7 @@ def _read_state_report(state_path) -> tuple[dict, dict[str, Any] | None]:
     if not state_path.exists():
         return {}, None
     try:
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        payload = json.loads(state_path.read_bytes())
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         return {}, _state_load_error(state_path, exc)
     if isinstance(payload, dict):
@@ -929,7 +963,7 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
     if found_request:
         return _FinishedRequestAccess.ALLOWED
     # 热队列与原件都没有时才查封存终态（原件已封存删除的老请求）；在途请求不打开封存索引。
-    sealed = read_json_file_report(paths.terminal / f"{access.request_id}.json",
+    sealed = read_json_snapshot(paths.terminal / f"{access.request_id}.json",
                                    context="gateway.http_result_request.sealed_read")
     if sealed.load_error is None and not sealed.payload:
         return _FinishedRequestAccess.NOT_FOUND

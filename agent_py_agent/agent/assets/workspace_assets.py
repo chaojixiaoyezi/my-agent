@@ -2,6 +2,7 @@
 # 模块用途: 合并项目、Owner和内置资产/规则，提供带CAS与持久化回滚的两阶段批量保存和晋升。
 import base64
 import json
+import logging
 import os
 import re
 import stat
@@ -46,9 +47,18 @@ from . import (
     skill_asset_id,
     workspace_asset_home,
 )
-from .descriptor import ASSET_KINDS, AssetDescriptor
+from .descriptor import ASSET_KINDS, AssetDescriptor, clean_json
 
 _BATCH_FILE = '.asset-batch.json'
+_LOGGER = logging.getLogger(__name__)
+# 1.5 已发布资产目录（D2 内存快照）：写者在根锁内提交时发布进本进程快照表，组提示按无锁集合指纹核对后直接采用。
+#   不落盘：owner 根内的派生文件会被配额计费且写在准入之外，破坏配额基线与前台扫描口径。
+_CATALOG_KINDS = ('script', 'workflow')
+_CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
+# (根绝对路径, kind) -> (集合指纹, 脱敏行元组)；写者提交或读者持根共享锁实读后发布，按列表缓存同一上限 LRU 封顶。
+_CATALOG_SNAPSHOTS: OrderedDict = OrderedDict()
+# 保护快照表的复合读写（插入、提到队尾与淘汰）。
+_CATALOG_LOCK = threading.Lock()
 _BATCH_LIMIT = MAX_ASSET_BYTES * 16
 _DESCRIPTOR_FIELDS = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
 # 脚本/工作流列表缓存的最长复用秒数：绕过根锁的手工改文件最多迟这么久可见，代次变化则立即失效。
@@ -174,6 +184,90 @@ def _store_view(root, kind):
     view.owner_home, view.collection, view.filename = root, kind + 's', kind + '.json'
     view._read_only, view.is_admin, view._global_roots, view.workspace_root = True, False, (), None
     return view
+
+
+# LLM: 脚本/工作流复用原Store严格解码及集合锁（只读视图只开已有锁、拒绝未提交批量）。
+# 函数用途: 从一个根读出脚本或工作流的原始记录行。
+def _store_records(root, kind, *, requested=None, excluded=()):
+    view = _store_view(root, kind)
+    with view._locked():
+        values = ({requested: view._get(requested)} if requested is not None else view._local_records(excluded))
+        return [value if kind == 'script' else value.descriptor.to_dict() | {
+            'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
+            for value in values.values() if value is not None]
+
+
+# 函数用途: 把一行资产记录脱敏为目录行：去掉代码、入口、步骤与正文，其余字段走统一脱敏口。
+def _catalog_row(row):
+    return clean_json({key: value for key, value in row.items() if key not in _CATALOG_HIDDEN_FIELDS})
+
+
+# LLM: 指纹只 stat 集合目录及其直接条目（记录目录内原子替换会改条目目录 mtime），不打开记录、不取锁；
+#   集合目录缺失记为 ['missing']，类型异常返回 None（视为无效）。
+# 函数用途: 计算某根一类资产集合的无锁指纹。
+def _collection_fingerprint(root, kind):
+    folder = Path(root) / (kind + 's')
+    try:
+        info = os.stat(folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return ['missing']
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    with os.scandir(folder) as entries:
+        items = sorted((entry.name, entry.stat(follow_symlinks=False)) for entry in entries)
+    return [[info.st_ino, info.st_mtime_ns], *([name, item.st_ino, item.st_mtime_ns, item.st_size] for name, item in items)]
+
+
+# 函数用途: 取本进程快照表中某根一类资产的 (集合指纹, 脱敏行元组)，缺失返回 None。
+def _catalog_entry(root, kind):
+    with _CATALOG_LOCK:
+        return _CATALOG_SNAPSHOTS.get((str(Path(root).absolute()), kind))
+
+
+# LLM: 调用方须持该根锁（写者 EX 或读者 SH）且在读记录之前取指纹：之后绕过写口的改动只会让指纹过期、读者失配重读。
+# 函数用途: 把一份在根锁内取得的目录快照记入本进程快照表（LRU 封顶）。
+def _remember_catalog(root, kind, fingerprint, rows):
+    key = (str(Path(root).absolute()), kind)
+    with _CATALOG_LOCK:
+        _CATALOG_SNAPSHOTS[key] = (fingerprint, rows)
+        _CATALOG_SNAPSHOTS.move_to_end(key)
+        while len(_CATALOG_SNAPSHOTS) > _LIST_CACHE_MAX_ENTRIES:
+            _CATALOG_SNAPSHOTS.popitem(last=False)
+
+
+# LLM: 有未提交批量时一律不用快照（原路径对此明确失败，不能被旧快照掩盖）；快照缺失或集合指纹不符返回 None。
+# 函数用途: 返回某根仍有效的已发布目录行，无效返回 None。
+def _valid_catalog_rows(root, kind):
+    entry = _catalog_entry(root, kind)
+    if entry is None:
+        return None
+    try:
+        if os.path.lexists(Path(root) / _BATCH_FILE) or entry[0] != _collection_fingerprint(root, kind):
+            return None
+    except OSError:
+        return None
+    return entry[1]
+
+
+# LLM: 只在写者仍持该根 EX 锁、且业务体正常结束时调用；集合指纹与快照一致就不重读（调度每拍取根锁不改脚本）。
+#   有未提交批量时不发布；任何失败只记日志，旧快照因指纹不符自然失效，读者退回原锁读。
+# 函数用途: 在资产写提交时把该根脚本/工作流的脱敏目录发布进本进程快照表。
+def publish_asset_catalog(root):
+    root = Path(root)
+    if os.path.lexists(root / _BATCH_FILE):
+        return
+    for kind in _CATALOG_KINDS:
+        try:
+            fingerprint = _collection_fingerprint(root, kind)
+            entry = _catalog_entry(root, kind)
+            if fingerprint is None or entry is not None and entry[0] == fingerprint:
+                continue
+            rows = () if fingerprint == ['missing'] else tuple(_catalog_row(row) for row in _store_records(root, kind))
+            _remember_catalog(root, kind, fingerprint, rows)
+        except (OSError, ValueError, TypeError) as exc:
+            _LOGGER.debug('asset catalog publish failed kind=%s error=%s', kind, type(exc).__name__)
 
 
 # LLM: 来源事实由遍历根决定，覆盖任何正文伪造的作用域；scope_layer全局与source_scope内置分别展示。
@@ -324,13 +418,32 @@ class WorkspaceAssetOverlay:
     # 函数用途: 从一个准确来源枚举资产，不返回被遮蔽的ID。
     def _records(self, root, layer, kind, *, requested=None, excluded=()):
         if kind in {'script', 'workflow'}:
-            view = _store_view(root, kind)
-            with view._locked():
-                values = ({requested: view._get(requested)} if requested is not None else view._local_records(excluded))
-                return [value if kind == 'script' else value.descriptor.to_dict() | {
-                    'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-                    for value in values.values() if value is not None]
+            return _store_records(root, kind, requested=requested, excluded=excluded)
         return _other_records(root, layer, kind, requested, excluded)
+
+    # LLM: 1.5：组提示只读写者提交时发布的脱敏目录；每根目录须与该根集合的无锁指纹一致才采用，否则只对该根沿原
+    #   根共享锁实读并同样脱敏，无遮蔽排除时顺带在锁内重新发布（冷进程、别的进程写入后各只实读一次）。
+    #   授权仍由调用方按当前身份与配置判定，目录只是元数据来源；撤权在下一次提交即生效。返回行均为独立副本。
+    # 函数用途: 列出脚本或工作流的脱敏描述符（无代码、入口、步骤与正文），供组提示与推荐使用。
+    def catalog_assets(self, asset_kind):
+        if asset_kind not in _CATALOG_KINDS:
+            raise ValueError('未知资产kind')
+        found = {}
+        for root, layer in self._layers():
+            rows = _valid_catalog_rows(root, asset_kind)
+            if rows is None:
+                excluded = {identifier for key_kind, identifier in found if key_kind == asset_kind}
+                with _read_lock(root, ('.asset-batch.lock',)):
+                    self._check_batch(root)
+                    fingerprint = None if excluded else _collection_fingerprint(root, asset_kind)
+                    rows = tuple(_catalog_row(row)
+                                 for row in self._records(root, layer, asset_kind, excluded=excluded))
+                    if fingerprint is not None:
+                        _remember_catalog(root, asset_kind, fingerprint, rows)
+            for row in rows:
+                if (asset_kind, row['id']) not in found:
+                    found[(asset_kind, row['id'])] = _project(clone_json_value(row), layer, self.workspace_root)
+        return [found[key] for key in sorted(found)]
 
     # LLM: 规则合并按低到高顺序保留全部正文，项目根AGENTS及.agent/AGENTS均参与；正文不是文件权限。
     # 函数用途: 返回规则来源、有界正文与路径，供会话人格快照入口显式使用。

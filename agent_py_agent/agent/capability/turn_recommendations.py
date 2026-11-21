@@ -391,7 +391,7 @@ def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve
     rows = []
     try:
         for name in names:
-            rows.extend(overlay.list_assets('script' if name == 'scripts' else 'workflow'))
+            rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
         monitors = list_monitor_descriptors(home)
     except (OSError, ValueError, TypeError):
         return [], [], home

@@ -1,0 +1,545 @@
+"""60-TUI 1.1/1.2/1.3/1.8 回归：纯读快照视图、读纯度拦截器、无锁展示读、3.14t 热路径。
+
+现场：/status 与名册读取在请求线程里同步扫目录、取独占锁并建 .lock 旁车，121/128 个 HTTP 工人被拖住；
+刷新被卡住时读者必须拿到旧快照（state=stale）而不是排队。
+"""
+
+from __future__ import annotations
+
+import builtins
+import io
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.concurrency import lock_order
+from agent_py_agent.agent.gateway_parts import business_api, read_views, status_rendering
+from agent_py_agent.agent.gateway_parts import io as gateway_io
+from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
+from agent_py_agent.tests.test_gateway_admission_wait import _paths
+
+fcntl = pytest.importorskip("fcntl")
+
+
+# 类用途: 读纯度拦截器——只记录调用线程上的写打开、改名/删除/建目录、独占 flock 与 SQLite 打开。
+class PurityRecorder:
+    _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+    def __init__(self, monkeypatch):
+        self.events: list[tuple[str, str]] = []
+        self.thread = threading.get_ident()
+        self._active = False
+        real_os_open, real_io_open, real_flock = os.open, io.open, fcntl.flock
+
+        def os_open(path, flags, *args, **kwargs):
+            if flags & self._WRITE_FLAGS:
+                self._note("open-write", path)
+            return real_os_open(path, flags, *args, **kwargs)
+
+        def io_open(file, mode="r", *args, **kwargs):
+            if isinstance(mode, str) and any(flag in mode for flag in "wax+"):
+                self._note("open-write", file)
+            return real_io_open(file, mode, *args, **kwargs)
+
+        def flock(fd, operation):
+            if operation & fcntl.LOCK_EX:
+                self._note("flock-ex", fd)
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(os, "open", os_open)
+        monkeypatch.setattr(io, "open", io_open)
+        monkeypatch.setattr(builtins, "open", io_open)
+        monkeypatch.setattr(fcntl, "flock", flock)
+        for name in ("replace", "rename", "unlink", "mkdir", "rmdir"):
+            monkeypatch.setattr(os, name, self._wrap(name, getattr(os, name)))
+        real_connect = sqlite3.connect
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: (self._note("sqlite-connect", a[0] if a else ""),
+                                                                 real_connect(*a, **k))[1])
+
+    def _wrap(self, name, real):
+        def wrapper(*args, **kwargs):
+            self._note(name, args[0] if args else "")
+            return real(*args, **kwargs)
+        return wrapper
+
+    def _note(self, kind, target):
+        if self._active and threading.get_ident() == self.thread:
+            self.events.append((kind, str(target)))
+
+    def __enter__(self):
+        self.events.clear()
+        self._active = True
+        return self
+
+    def __exit__(self, *exc):
+        self._active = False
+
+
+@pytest.fixture
+def purity(monkeypatch):
+    return PurityRecorder(monkeypatch)
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+# ---------------------------------------------------------------------------- ReadView 核心
+
+
+def test_ready_then_stale_while_refresher_is_blocked(tmp_path):
+    view = ReadView("t", refresh_interval_seconds=60.0)
+    marker = tmp_path / "src"
+    marker.mkdir()
+    state = {"value": 1}
+    gate = threading.Event()
+    gate.set()
+
+    def build():
+        gate.wait(10)
+        return dict(state), "complete"
+
+    snap, meta = view.read("s", build, stamp=lambda: directory_stamp(marker))
+    assert snap.data == {"value": 1} and meta["state"] == "ready" and meta["generation"] >= 1
+    gate.clear()  # 刷新线程从此卡死
+    state["value"] = 2
+    (marker / "new").write_text("x")
+    started = time.monotonic()
+    snap, meta = view.read("s", build, stamp=lambda: directory_stamp(marker))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.25, f"刷新卡死时读者等了 {elapsed:.3f}s"
+    assert snap.data == {"value": 1} and meta["state"] == "stale"
+    gate.set()
+    assert _wait_until(lambda: view.read("s", build, stamp=lambda: directory_stamp(marker))[0].data == {"value": 2})
+
+
+def test_blocked_refresher_latency_p99(tmp_path):
+    view = ReadView("p99", refresh_interval_seconds=0.0)  # 每次读都过期
+    gate = threading.Event()
+    gate.set()
+    view.read("s", lambda: (gate.wait(30) and {"n": 1}, "complete"))
+    gate.clear()
+    samples = []
+    for _ in range(200):
+        started = time.monotonic()
+        snap, meta = view.read("s", lambda: (gate.wait(30) and {"n": 1}, "complete"))
+        samples.append(time.monotonic() - started)
+        assert snap.data == {"n": 1} and meta["state"] == "stale"
+    gate.set()
+    samples.sort()
+    assert samples[int(len(samples) * 0.99) - 1] <= 0.1, samples[-5:]
+
+
+def test_read_your_writes_only_for_the_writer(tmp_path):
+    view = ReadView("ryw", refresh_interval_seconds=60.0)
+    state = {"rows": ["a"]}
+    gate = threading.Event()
+    gate.set()
+
+    def build():
+        gate.wait(10)
+        return list(state["rows"]), "complete"
+
+    view.read("p\x1fs", build)
+    state["rows"] = ["a", "b"]
+    view.note_write("p\x1f", writer="tui-1")
+    snap, meta = view.read("p\x1fs", build, reader="tui-1")
+    assert snap.data == ["a", "b"] and meta["state"] == "ready" and meta["applied_seq"] >= 1
+    # 刷新卡死时，非写者读者不等；写者自己的那次读最多等 READ_VIEW_WRITE_WAIT_SECONDS 后返回旧快照。
+    gate.clear()
+    state["rows"] = ["a", "b", "c"]
+    view.note_write("p\x1f", writer="tui-1")
+    started = time.monotonic()
+    snap, meta = view.read("p\x1fs", build, reader="tui-2")
+    assert time.monotonic() - started < 0.25 and snap.data == ["a", "b"] and meta["state"] == "stale"
+    started = time.monotonic()
+    snap, meta = view.read("p\x1fs", build, reader="tui-1")
+    waited = time.monotonic() - started
+    assert read_views.READ_VIEW_WRITE_WAIT_SECONDS - 0.1 <= waited < read_views.READ_VIEW_WRITE_WAIT_SECONDS + 1.0
+    assert snap.data == ["a", "b"] and meta["state"] == "stale"
+    gate.set()
+
+
+def test_write_during_build_requeues_until_converged():
+    view = ReadView("conv", refresh_interval_seconds=60.0)
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+
+    def build():
+        calls.append(1)
+        if len(calls) == 2:
+            entered.set()
+            release.wait(10)
+        return len(calls), "complete"
+
+    view.read("s", build)
+    view.note_write("s")
+    worker = threading.Thread(target=view.read, args=("s", build))
+    worker.start()
+    assert entered.wait(5)
+    view.note_write("s")  # 构建进行中又来一次写
+    release.set()
+    worker.join(5)
+    assert _wait_until(lambda: view._scopes["s"].snapshot.applied_seq >= view._scopes["s"].write_seq)
+    assert len(calls) >= 3
+
+
+def test_older_build_never_replaces_newer_snapshot():
+    view = ReadView("order", refresh_interval_seconds=60.0)
+    entry = view._scope("s", lambda: ("new", "complete"))
+    slow_started, release = threading.Event(), threading.Event()
+
+    def slow():
+        slow_started.set()
+        release.wait(10)
+        return "old", "complete"
+
+    entry.build = slow
+    worker = threading.Thread(target=view._build_and_publish, args=(entry,), kwargs={"raise_errors": False, "export": False})
+    worker.start()
+    assert slow_started.wait(5)
+    assert view.publish_inline("s", lambda: ("new", "complete")).data == "new"
+    release.set()
+    worker.join(5)
+    assert entry.snapshot.data == "new"
+
+
+def test_build_failure_keeps_snapshot_and_reports_error():
+    view = ReadView("fail", refresh_interval_seconds=0.0)
+    view.read("s", lambda: ({"ok": 1}, "complete"))
+
+    def broken():
+        raise sqlite3.OperationalError("database is locked")
+
+    assert _wait_until(lambda: view.read("s", broken)[1].get("error") == "OperationalError")
+    snap, meta = view.read("s", broken)
+    assert snap.data == {"ok": 1} and meta["error"] == "OperationalError"
+    cold = ReadView("fail-cold", refresh_interval_seconds=60.0)
+    snap, meta = cold.read("s", broken)
+    assert snap is None and meta["state"] == "unavailable" and meta["error"] == "OperationalError"
+    with pytest.raises(sqlite3.OperationalError):
+        cold.publish_inline("s", broken)
+
+
+def test_export_is_atomic_bounded_and_seeds_a_cold_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_views, "READ_VIEW_EXPORT_MAX_FILES", 2)
+    view = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
+    for index in range(4):
+        view.read(f"scope-{index}", lambda index=index: ({"i": index}, "partial"))
+    export_dir = tmp_path / "exp"
+    last = view._export_path("scope-3")
+    assert _wait_until(lambda: last.is_file() and len(list(export_dir.glob("*.json"))) == 2)
+    assert not list(export_dir.glob("*.tmp*"))
+    payload = json.loads(last.read_bytes())
+    assert payload["view"] == "exp" and payload["coverage"] == "partial" and "generation" in payload
+    # 重启：新实例、刷新卡死，读者立刻拿到导出播种的旧快照。
+    restarted = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
+    blocked = threading.Event()
+    started = time.monotonic()
+    snap, meta = restarted.read("scope-3", lambda: (blocked.wait(10), "complete"))
+    assert time.monotonic() - started < 0.25
+    assert snap.data == {"i": 3} and meta["state"] == "stale" and meta["coverage"] == "partial"
+    blocked.set()
+
+
+def test_corrupt_or_foreign_export_is_ignored(tmp_path):
+    view = ReadView("bad", refresh_interval_seconds=60.0, export_dir=tmp_path)
+    path = view._export_path("s")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{not json")
+    gate = threading.Event()
+    snap, meta = view.read("s", lambda: (gate.wait(10), "complete"))
+    assert snap is None and meta["state"] == "initializing"
+    gate.set()
+    other = ReadView("bad", refresh_interval_seconds=60.0, export_dir=tmp_path)
+    path.write_text(json.dumps({"view": "bad", "scope": "other", "data": 1}))
+    gate2 = threading.Event()
+    assert other.read("s", lambda: (gate2.wait(10), "complete"))[0] is None
+    gate2.set()
+
+
+# ---------------------------------------------------------------------------- /status 与读纯度
+
+
+def test_status_counts_served_from_view_without_scanning_on_request_thread(tmp_path, monkeypatch, purity):
+    paths = _paths(tmp_path)
+    for folder in (paths.inbox, paths.processing):
+        folder.mkdir(parents=True)
+    paths.state.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started_at": time.time()}))
+    (paths.inbox / "a.json").write_text("{}")
+    sent = []
+    handler = SimpleNamespace(_send_json=lambda status, body: sent.append((status, body)))
+    server = SimpleNamespace(paths=paths)
+    handle_status(handler, server)
+    assert sent[-1][1]["requests"]["pending"] == 1 and sent[-1][1]["read_views"]["requests"]["state"] == "ready"
+    (paths.inbox / "b.json").write_text("{}")
+    handle_status(handler, server)
+    assert sent[-1][1]["requests"]["pending"] == 2, "目录 stamp 变化后同一读应看到新计数"
+    scans = []
+    real_scandir = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path=".": (scans.append((threading.get_ident(), str(path))), real_scandir(path))[1])
+    with purity:
+        handle_status(handler, server)
+    assert sent[-1][1]["requests"]["pending"] == 2
+    assert not [scan for scan in scans if scan[0] == threading.get_ident() and "requests" in scan[1]]
+    assert purity.events == [], purity.events
+
+
+class _FakeStorage:
+    def __init__(self, root):
+        self.root = root
+        self.threads_dir = root / "threads"
+        self.session_tasks_dir = root / "session_tasks"
+        self.background_claims_dir = root / "background_claims"
+        self.guidance_dir = root / "guidance"
+        self.wake_queue_dir = root / "wake_queue"
+        self.wake_quarantine_dir = self.wake_queue_dir / "quarantine"
+        for folder in (self.threads_dir, self.session_tasks_dir, self.background_claims_dir, self.guidance_dir,
+                       self.wake_quarantine_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+
+
+class _FakeService:
+    def __init__(self, root):
+        self.store = SimpleNamespace(storage=_FakeStorage(root))
+        self.revoked: set[str] = set()
+
+    def _space(self, space_id, actor):
+        if space_id in self.revoked:
+            raise PermissionError("BUSINESS_ACCESS_DENIED")
+        return {"space_id": space_id}
+
+
+def _roster(tmp_path):
+    service = _FakeService(tmp_path / "store")
+    services = SimpleNamespace(owner_id="owner-1")
+    actor = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-1")
+    rows = [{"agent_id": "a1", "space_id": "sp-1"}, {"agent_id": "a2", "space_id": None}]
+    calls = []
+
+    def call():
+        calls.append(1)
+        return {"items": [dict(row) for row in rows], "next_cursor": None, "coverage": "complete", "quota": {}}
+    return service, services, actor, rows, calls, call
+
+
+def test_business_list_view_is_pure_revalidates_access_and_copies(tmp_path, purity):
+    business_api._BUSINESS_VIEWS.clear()
+    service, services, actor, rows, calls, call = _roster(tmp_path)
+    params = {"limit": 50}
+    first = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert [row["agent_id"] for row in first["items"]] == ["a1", "a2"] and calls == [1]
+    first["items"].clear()  # 调用方改返回值不能污染快照
+    with purity:
+        again = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert [row["agent_id"] for row in again["items"]] == ["a1", "a2"] and calls == [1]
+    assert purity.events == [], purity.events
+    service.revoked.add("sp-1")
+    with purity, pytest.raises(PermissionError):
+        business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert purity.events == []
+    # 带游标翻页不走快照
+    business_api._business_view_call(services, service, "background_agents.list", {"cursor": "c1"}, actor, call)
+    assert calls == [1, 1]
+    assert not (service.store.storage.root / "read_views").exists(), "名册视图不往 owner 目录导出（配额计费）"
+
+
+def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_path):
+    business_api._BUSINESS_VIEWS.clear()
+    service, services, actor, rows, calls, call = _roster(tmp_path)
+    params = {"limit": 50}
+    business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    rows.append({"agent_id": "a3", "space_id": None})
+    business_api._note_business_write(service, actor)
+    fresh = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert [row["agent_id"] for row in fresh["items"]] == ["a1", "a2", "a3"]
+    gate = threading.Event()
+
+    def blocked_call():
+        gate.wait(10)
+        return call()
+
+    rows.append({"agent_id": "a4", "space_id": None})
+    (service.store.storage.threads_dir / "a4.json").write_text("{}")
+    other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
+    started = time.monotonic()
+    stale = business_api._business_view_call(services, service, "background_agents.list", params, other, blocked_call)
+    assert time.monotonic() - started < 0.25
+    assert [row["agent_id"] for row in stale["items"]] == ["a1", "a2", "a3"]
+    gate.set()
+
+
+def test_business_view_build_error_surfaces_real_error(tmp_path):
+    business_api._BUSINESS_VIEWS.clear()
+    service, services, actor, rows, calls, call = _roster(tmp_path)
+
+    def denied():
+        raise PermissionError("OWNER_MISMATCH")
+
+    with pytest.raises(PermissionError):
+        business_api._business_view_call(services, service, "background_agents.get", {"agent_id": "a1"}, actor, denied)
+
+
+# ---------------------------------------------------------------------------- 1.3 无锁展示读
+
+
+def test_snapshot_reads_10k_records_create_no_lock_files(tmp_path):
+    folder = tmp_path / "records"
+    folder.mkdir()
+    for index in range(10_000):
+        (folder / f"r{index}.json").write_bytes(json.dumps({"id": index}).encode())
+    for index in range(10_000):
+        report = gateway_io.read_json_snapshot(folder / f"r{index}.json")
+        assert report.load_error is None and report.payload == {"id": index}
+    assert not [name for name in os.listdir(folder) if not name.endswith(".json")]
+
+
+def test_snapshot_read_errors_and_missing_use_no_repair(tmp_path, monkeypatch):
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"{oops")
+    assert gateway_io.read_json_snapshot(bad).load_error is not None
+    bad.write_bytes(b"[1]")
+    assert gateway_io.read_json_snapshot(bad).load_error is not None
+    seen = []
+    monkeypatch.setattr(gateway_io, "lookup_gateway_receipt_bytes", lambda path, **kw: seen.append(kw) or None)
+    report = gateway_io.read_json_snapshot(tmp_path / "missing.json")
+    assert report.payload == {} and report.load_error is None and seen == [{"no_repair": True}]
+    assert sorted(os.listdir(tmp_path)) == ["bad.json"]
+
+
+def test_snapshot_read_with_corrupt_archive_index_reports_error_without_repair(tmp_path):
+    root = tmp_path / "gateway"
+    (root / "responses").mkdir(parents=True)
+    archive = root / "archive"
+    archive.mkdir()
+    (archive / "receipts-manifest.json").write_text("{}", encoding="utf-8")
+    (archive / "receipts-index.sqlite3").write_bytes(b"not a sqlite database" * 64)
+    before = sorted((path.name, path.read_bytes()) for path in archive.iterdir())
+    report = gateway_io.read_json_snapshot(root / "responses" / "gone.json")
+    assert report.payload == {} and report.load_error is not None, "损坏归档索引不能洗成不存在，也不能抛出"
+    assert sorted((path.name, path.read_bytes()) for path in archive.iterdir()) == before, "读路径不隔离、不重建"
+
+
+def test_status_display_reads_create_no_sidecars(tmp_path, purity):
+    paths = _paths(tmp_path)
+    for index in range(3):
+        gateway_io.write_json_file_atomic(paths.processing / f"r{index}.json", {"id": f"r{index}", "status": "running"})
+    for lock in paths.processing.glob("*.lock"):
+        lock.unlink()
+    with purity:
+        active, errors, _count = status_rendering._processing_request_facts(paths, time.time())
+    assert not errors and len(active) == 3
+    assert purity.events == [] and not list(paths.processing.glob("*.lock"))
+
+
+# ---------------------------------------------------------------------------- 1.8 3.14t 热路径
+
+
+def test_binary_text_encoding_matches_text_mode(tmp_path):
+    content = "a\nb\udcff\n"
+    assert json_io._encode_text(content, newline="", errors="surrogateescape") == content.encode("utf-8", "surrogateescape")
+    assert json_io._encode_text("x\ny", newline="\r\n") == b"x\r\ny"
+    assert json_io._encode_text("x\ny") == ("x\ny".replace("\n", os.linesep)).encode()
+    target = tmp_path / "t.txt"
+    json_io.write_private_text_file_atomic_unlocked(target, "q\udcfe\n", preserve_bytes=True)
+    assert target.read_bytes() == "q\udcfe\n".encode("utf-8", "surrogateescape")
+
+
+def test_lock_open_handles_are_binary(tmp_path):
+    handle = gateway_io._open_lock_handle(tmp_path / "x.json")
+    try:
+        assert "b" in handle.mode and not isinstance(handle, io.TextIOWrapper)
+    finally:
+        handle.close()
+
+
+def test_per_thread_lock_counters_fold_into_snapshot():
+    lock_order.reset_for_tests()
+    base = lock_order.lockdep_snapshot()["acquisitions"]
+
+    def work():
+        for _ in range(100):
+            lock_order.note_acquired(None, id(work), try_acquire=True)
+            lock_order.note_released(id(work))
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    snap = lock_order.lockdep_snapshot()
+    assert snap["acquisitions"] - base == 800 and snap["tries"] >= 800 and snap["uncategorised"] >= 800
+    assert all(ref() is None or ref().is_alive() for ref, _ in lock_order._THREAD_COUNTERS)
+    lock_order.reset_for_tests()
+    assert lock_order.lockdep_snapshot()["acquisitions"] == 0
+
+
+def test_scopes_are_bounded_lru_and_evicted_scope_rebuilds(monkeypatch):
+    monkeypatch.setattr(read_views, "READ_VIEW_SCOPE_MAX_ENTRIES", 3)
+    view = ReadView("bounded", refresh_interval_seconds=60)
+    builds = []
+
+    def builder(key):
+        return lambda: (builds.append(key) or {"key": key}, "complete")
+
+    for key in ("a", "b", "c"):
+        view.publish_inline(key, builder(key))
+    assert view.read("a", builder("a"))[0].data == {"key": "a"}  # a 变成最近读
+    view.publish_inline("d", builder("d"))
+    assert list(view._scopes) == ["c", "a", "d"], "超上限淘汰最久未读的 b"
+    snapshot = view.publish_inline("b", builder("b"))  # 被淘汰的 scope 按冷 scope 重建
+    assert snapshot.data == {"key": "b"} and builds.count("b") == 2
+    assert list(view._scopes) == ["a", "d", "b"]
+
+
+def test_read_view_constants_follow_unit_suffix_rule():
+    for name in dir(read_views):
+        if name.startswith("READ_VIEW_"):
+            assert name.endswith(("_SECONDS", "_FILES", "_ENTRIES")), name
+    assert isinstance(Path, type)
+
+
+def test_business_cold_restart_rebuilds_without_owner_files_and_owner_deleted_is_explicit(tmp_path, purity):
+    business_api._BUSINESS_VIEWS.clear()
+    service, services, actor, rows, calls, call = _roster(tmp_path)
+    params = {"limit": 50}
+    business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    view = business_api._business_view(service.store)
+    scope = next(iter(view._scopes))
+    assert view._export_path(scope) is None, "名册视图不导出：存储根在 owner 目录内，导出会被配额计费且写在准入外"
+    # 重启：视图表清空，冷读者按原路径重建一次，拿到的是当前名册；请求线程零写零独占锁。
+    business_api._BUSINESS_VIEWS.clear()
+    rows.append({"agent_id": "a3", "space_id": None})
+    with purity:
+        cold = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert [row["agent_id"] for row in cold["items"]] == ["a1", "a2", "a3"]
+    assert purity.events == [], purity.events
+    assert sorted(child.name for child in service.store.storage.root.iterdir()) == [
+        "background_claims", "guidance", "session_tasks", "threads", "wake_queue"]
+    restarted = business_api._business_view(service.store)
+    assert _wait_until(lambda: all(entry.snapshot is not None and not entry.building and not entry.queued
+                                   for entry in restarted._scopes.values()))
+    # Owner 目录被删：构建失败后读者得到真实错误（显式不可用），不是旧名册。
+    import shutil
+    shutil.rmtree(service.store.storage.root)
+
+    def gone():
+        raise FileNotFoundError("owner store deleted")
+
+    view = business_api._business_view(service.store)
+    assert _wait_until(lambda: view.read(scope, lambda: (gone(), "complete"))[1].get("error") == "FileNotFoundError")
+    with pytest.raises(FileNotFoundError):
+        business_api._business_view_call(services, service, "background_agents.list", params, actor, gone)

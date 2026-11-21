@@ -80,6 +80,16 @@ _JSON_FILE_LOCKS_GUARD = threading.Lock()
 
 # LLM: deadline仅是原调用方传入的单调时钟资源上界，不授予路径/owner/执行权；过期不启动下一IO，原source在门外处理未结。
 # 函数用途: 在固定读写步骤及最后提交前核本次预算，不等待、不吞异常或改持久状态。
+# LLM: 与文本模式写入逐字节等价：newline=None 按平台把 "\n" 换成 os.linesep，"" 与 "\n" 原样，其它值同文本模式替换；
+#   errors 与原 open(errors=...) 同义。3.14t 上二进制写不再为每次写入创建 TextIOWrapper/查编解码器。
+# 函数用途: 按文本模式的换行与错误处理规则把字符串编码成 UTF-8 字节。
+def _encode_text(content: str, *, newline: str | None = None, errors: str = "strict") -> bytes:
+    target = os.linesep if newline is None else newline
+    if target not in ("", "\n"):
+        content = content.replace("\n", target)
+    return content.encode("utf-8", errors)
+
+
 def check_io_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise BlockingIOError("local IO resource budget expired")
@@ -123,7 +133,8 @@ def read_json_object_report(
     """Read a JSON object and preserve a model-visible error for malformed files."""
 
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        # 3.14t：二进制一次读完再解析，不为每次读取新建 TextIOWrapper（_PyCodec_Lookup 驻留互斥锁热点）。
+        payload = json.loads(path.read_bytes())
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:
@@ -307,8 +318,8 @@ def append_jsonl_records(path: Path, records: list[dict[str, object]], *, sort_k
         json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records
     )
     with locked_json_path(path):
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(blob)
+        with path.open("ab") as handle:
+            handle.write(_encode_text(blob))
 
 
 def append_jsonl_capped(path: Path, record: dict[str, object], *, max_records: int) -> None:
@@ -360,10 +371,11 @@ def write_private_text_file_atomic_unlocked(
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        options = {"errors": "surrogateescape", "newline": ""} if preserve_bytes else {}
-        with os.fdopen(fd, "w", encoding="utf-8", **options) as handle:
+        data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes
+                else _encode_text(content))
+        with os.fdopen(fd, "wb") as handle:
             os.chmod(tmp, 0o600)
-            handle.write(content)
+            handle.write(data)
             handle.flush()
             if durable:
                 os.fsync(handle.fileno())
@@ -524,10 +536,11 @@ def write_private_json_file_atomic_no_newline_unlocked(
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             os.chmod(tmp, 0o600)
             check_io_deadline(deadline)
-            handle.write(content if deadline is not None else serialize_private_json_no_newline(payload, sort_keys=sort_keys))
+            handle.write(_encode_text(content if deadline is not None
+                                      else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
         if replace_once:
@@ -581,9 +594,9 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
     _ensure_private_file(path)
     _tighten_private_file(path)
     check_io_deadline(deadline)
-    with path.open("a", encoding="utf-8", newline=newline) as handle:
+    with path.open("ab") as handle:
         check_io_deadline(deadline)
-        handle.write(content)
+        handle.write(_encode_text(content, newline=newline))
 
 
 # LLM: 仅将原JSONL编码交给已有锁内append叶，调用方已准备父目录/原锁；不改sort_keys、尾换行或原异常。
@@ -735,8 +748,7 @@ def locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callabl
 @contextmanager
 def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None, category=None,
                       deadline_s: float | None = None, on_file_busy: Callable | None = None):
-    from ..concurrency.lock_order import category_for_path, ordered_lock
-
+    category_for_path, ordered_lock = _lock_order_entry_points()
     handle = path_thread_lock(path)  # 保持包装强引用直到临界区结束。
     level = category_for_path(path, category)
     thread_lock = (ordered_lock(level, handle.lock, blocking=blocking) if deadline_s is None
@@ -753,6 +765,20 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
             options["deadline_s"] = deadline_s
         with _locked_file_path(path, blocking=blocking, **options):
             yield
+
+
+_LOCK_ORDER_ENTRY_POINTS: tuple = ()
+
+
+# LLM: lock_order 与本模块互不导入；首次调用后缓存函数对象，热路径不再每次执行函数级 import（3.14t 导入锁争用点）。
+# 函数用途: 取 lock_order 的 category_for_path 与 ordered_lock。
+def _lock_order_entry_points():
+    global _LOCK_ORDER_ENTRY_POINTS
+    if not _LOCK_ORDER_ENTRY_POINTS:
+        from ..concurrency.lock_order import category_for_path, ordered_lock
+
+        _LOCK_ORDER_ENTRY_POINTS = (category_for_path, ordered_lock)
+    return _LOCK_ORDER_ENTRY_POINTS
 
 
 @contextmanager

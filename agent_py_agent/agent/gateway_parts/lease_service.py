@@ -14,10 +14,13 @@ including heartbeat threads and lease state updates.
 import sys
 import threading
 import time
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..concurrency.daemon_executor import DeferredCall
+from ..concurrency.lease_scheduler import LEASE_RENEWS, LEASE_TICKS
 from ..runtime_errors import runtime_error_report
 from ..settings.defaults import default_config_float
 from .audit_service import audit_heartbeat_abandoned
@@ -268,6 +271,10 @@ def _config_float(agent: SimpleAgent, key: str) -> float:
     return default_config_float(key)
 
 
+# LLM: 1.6：不再每请求起一条 gateway-lease-* 线程；心跳挂在进程唯一的租约到期堆上，每拍把续租投到共享有界续约池。
+#   返回的句柄保留原 (stop_event, thread) 用法：is_alive/join/name；stop_event 置位后 join 立即撤掉待触发的一拍，
+#   只等正在执行的那次续租写完（有界），停止后绝不再续租。
+# 函数用途: 为一个在途请求登记周期续租。
 def start_lease_heartbeat(
     agent: SimpleAgent,
     request_path: Path,
@@ -276,7 +283,7 @@ def start_lease_heartbeat(
     worker_id: str = "",
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
-) -> tuple[threading.Event, threading.Thread]:
+) -> tuple[threading.Event, _LeaseHeartbeat]:
     stop_event = threading.Event()
     interval = _lease_interval(agent)
     attempt_id = str(execution_attempt_id or "").strip()
@@ -284,41 +291,104 @@ def start_lease_heartbeat(
     with _active_heartbeat_lock:
         _active_heartbeat_request_ids.add(request_id)
         _active_heartbeat_attempts.add((request_id, attempt_id, epoch))
-    thread = threading.Thread(
-        target=_heartbeat_loop,
-        args=(
-            _HeartbeatLoopContext(
-                agent,
-                request_path,
-                request_id,
-                worker_id,
-                attempt_id,
-                epoch,
-                stop_event,
-                interval,
-            ),
-        ),
-        name=f"gateway-lease-{request_id}",
-        daemon=True,
-    )
-    thread.start()
-    return stop_event, thread
+    heartbeat = _LeaseHeartbeat(_HeartbeatLoopContext(
+        agent, request_path, request_id, worker_id, attempt_id, epoch, stop_event, interval))
+    heartbeat.start()
+    return stop_event, heartbeat
+
+
+# 类用途: 一个请求租约心跳在共享调度上的句柄；同一心跳的续租串行，停止后不再续租。
+class _LeaseHeartbeat:
+    daemon = True
+
+    def __init__(self, context: _HeartbeatLoopContext) -> None:
+        self.context = context
+        self.name = f"gateway-lease-{context.request_id}"
+        self._gate = threading.Lock()
+        self._done = threading.Event()
+        self._pending: DeferredCall | None = None
+        self._running = False
+        self._failures = 0
+
+    # 函数用途: 登记下一拍（停止后直接收尾）。
+    def start(self) -> None:
+        with self._gate:
+            if self.context.stop_event.is_set():
+                self._finish_locked()
+                return
+            pending = DeferredCall(self._submit)
+            self._pending = pending
+        LEASE_TICKS.start(pending, self.context.interval)
+
+    # 函数用途: 到期时把续租投到共享续约池（到期堆线程不做 I/O）。
+    def _submit(self) -> None:
+        try:
+            LEASE_RENEWS.submit(copy_context().run, self._tick)
+        except RuntimeError:
+            self._finish()
+
+    # 函数用途: 在续约池里执行一拍续租，并按原失败阈值决定继续或停止。
+    def _tick(self) -> None:
+        with self._gate:
+            self._pending = None
+            if self.context.stop_event.is_set() or self._done.is_set():
+                self._finish_locked()
+                return
+            self._running = True
+        keep = False
+        try:
+            ok, self._failures = _refresh_or_count_failure(
+                self.context.request_path, self.context.request_id, self.context.worker_id,
+                self.context.execution_attempt_id, self.context.lease_epoch, self._failures)
+            keep = ok or not _should_stop_heartbeat(
+                self.context.agent, self.context.request_path, self.context.request_id, self._failures)
+        finally:
+            with self._gate:
+                self._running = False
+                if not keep:
+                    self._finish_locked()
+        if keep:
+            self.start()
+
+    # 函数用途: 加锁收尾。
+    def _finish(self) -> None:
+        with self._gate:
+            self._finish_locked()
+
+    # 函数用途: 撤掉待触发的一拍，标记结束并注销活动登记（幂等）。
+    def _finish_locked(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+        if not self._done.is_set():
+            self._done.set()
+            _unregister_heartbeat(self.context)
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+    # 函数用途: 等心跳结束；stop_event 已置位且没有正在执行的续租时立即收尾。
+    def join(self, timeout: float | None = None) -> None:
+        if self.context.stop_event.is_set():
+            with self._gate:
+                if not self._running:
+                    self._finish_locked()
+        self._done.wait(timeout)
+
+
+# 函数用途: 心跳结束时注销该请求尝试的活动登记。
+def _unregister_heartbeat(context: _HeartbeatLoopContext) -> None:
+    with _active_heartbeat_lock:
+        _active_heartbeat_attempts.discard((context.request_id, context.execution_attempt_id, context.lease_epoch))
+        if not any(item[0] == context.request_id for item in _active_heartbeat_attempts):
+            _active_heartbeat_request_ids.discard(context.request_id)
 
 
 def _heartbeat_loop(context: _HeartbeatLoopContext) -> None:
     try:
         _run_heartbeat_loop_body(context)
     finally:
-        with _active_heartbeat_lock:
-            _active_heartbeat_attempts.discard(
-                (
-                    context.request_id,
-                    context.execution_attempt_id,
-                    context.lease_epoch,
-                )
-            )
-            if not any(item[0] == context.request_id for item in _active_heartbeat_attempts):
-                _active_heartbeat_request_ids.discard(context.request_id)
+        _unregister_heartbeat(context)
 
 
 def _run_heartbeat_loop_body(context: _HeartbeatLoopContext) -> None:

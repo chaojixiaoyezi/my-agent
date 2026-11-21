@@ -247,6 +247,16 @@ def asset_generation_marker(root):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+# 函数用途: 写提交时发布脱敏资产目录；失败只吞掉，不影响已完成的写入。
+def _publish_asset_catalog(home):
+    from .workspace_assets import publish_asset_catalog
+
+    try:
+        publish_asset_catalog(home)
+    except Exception:  # noqa: BLE001 目录只是读优化，指纹不符时读者自动退回原锁读
+        return
+
+
 # LLM: 只在仍持根锁、且本次提交成功并确有改动时调用：为改动的集合（None 为整根）各取下一个序号，再刷新根锁文件时间戳；
 #   平台不支持不跟随链接的 utime 时只靠进程内代次与缓存 TTL。
 # 函数用途: 宣告本根（或其中若干集合）已有真实写入，使所有进程的列表缓存失效。
@@ -385,6 +395,8 @@ def asset_root_lock(home, *, deadline_s=None, track_changes=False):
                     changes[key] = outer_marks | marks
                 if committed and (marks or not track_changes):
                     _bump_asset_generation(home, marks if track_changes and None not in marks else None)
+                    # 1.5：只在确有改动的成功提交后、仍持根 EX 锁时发布脱敏目录；本线程已登记持有本根，嵌套只读不再穿写者闸门。
+                    _publish_asset_catalog(home)
             finally:
                 _ASSET_LOCK_CONTEXT.roots = previous
 
