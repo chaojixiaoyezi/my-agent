@@ -106,7 +106,7 @@ def _run_replay_gateway(path, base, ready, shutdown, *, crash_after_queue):
             patch.setattr(input_delivery_service, "queue_steer_replay", die_at_durable_queue)
         with _serve_gateway(agent, path) as client:
             ready.send((client.port, client.token, client.paths))
-            shutdown.wait(360)
+            shutdown.poll(360)
 
 
 def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_path):
@@ -126,11 +126,12 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
     def launch(base, *, crash):
         started = monotonic()
         reader, writer = ctx.Pipe(duplex=False)
-        shutdown = ctx.Event()
-        host = ctx.Process(target=_run_replay_gateway, args=(tmp_path, base, writer, shutdown),
+        stopping, shutdown = ctx.Pipe(duplex=False)
+        host = ctx.Process(target=_run_replay_gateway, args=(tmp_path, base, writer, stopping),
                            kwargs={"crash_after_queue": crash})
         host.start()
         writer.close()
+        stopping.close()
         try:
             assert reader.poll(_PROCESS_READY_SECONDS), host.exitcode
             client = _GatewayWire(*reader.recv())
@@ -138,7 +139,7 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
             yield client, host
         finally:
             reader.close()
-            shutdown.set()
+            shutdown.close()
             host.join(timeout=12)
             if host.is_alive():
                 host.kill()
