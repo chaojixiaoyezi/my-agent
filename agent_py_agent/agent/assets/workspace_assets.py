@@ -501,6 +501,8 @@ class WorkspaceAssetOverlay:
             entry = _catalog_entry(root, asset_kind)
             if not _catalog_is_current(root, entry, stamp):
                 _request_catalog_refresh(root, asset_kind)
+                if entry is not None:
+                    raise AssetCatalogStale()
                 raise AssetCatalogInitializing()
             for row in entry[1][:_CATALOG_PAGE_ROWS]:
                 if row['id'] not in found:
@@ -530,8 +532,16 @@ class _SnapshotMiss(LookupError):
 
 
 class AssetCatalogInitializing(LookupError):
+    code = 'ASSET_CATALOG_INITIALIZING'
+    reason = '当前提交的资产目录尚未建立'
+
     def __init__(self):
-        super().__init__('ASSET_CATALOG_INITIALIZING: 当前快照尚未构建，读取没有写入；请从相应资产工具显式查询目录')
+        super().__init__(f'{self.code}: {self.reason}，读取没有写入；可重试或使用相应资产工具显式查询')
+
+
+class AssetCatalogStale(AssetCatalogInitializing):
+    code = 'ASSET_CATALOG_STALE'
+    reason = '旧资产目录未通过当前来源或提交代核验'
 
 
 class AssetCatalogPending(ValueError):

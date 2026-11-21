@@ -131,7 +131,7 @@ def test_out_of_band_change_refreshes_in_background(tmp_path):
     home = _home(tmp_path)
     (home / "scripts" / "stray").mkdir()
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    with pytest.raises(wa.AssetCatalogInitializing):
+    with pytest.raises(wa.AssetCatalogStale, match="ASSET_CATALOG_STALE"):
         overlay.catalog_assets("script")
     assert [row["id"] for row in _await_catalog(overlay)] == ["collect"]
 
