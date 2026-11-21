@@ -328,19 +328,21 @@ class _FakeService:
 
 def _roster(tmp_path):
     service = _FakeService(tmp_path / "store")
-    services = SimpleNamespace(owner_id="owner-1")
+    view = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
+    services = SimpleNamespace(owner_id="owner-1", host=SimpleNamespace(business_read_view=view))
+    service.services = services
     actor = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-1")
     rows = [{"agent_id": "a1", "space_id": "sp-1"}, {"agent_id": "a2", "space_id": None}]
     calls = []
 
-    def call():
+    def call(params, projection_only):
+        assert projection_only
         calls.append(1)
         return {"items": [dict(row) for row in rows], "next_cursor": None, "coverage": "complete", "quota": {}}
     return service, services, actor, rows, calls, call
 
 
 def test_business_list_view_is_pure_revalidates_access_and_copies(tmp_path, purity):
-    business_api._BUSINESS_VIEWS.clear()
     service, services, actor, rows, calls, call = _roster(tmp_path)
     params = {"limit": 50}
     first = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
@@ -354,30 +356,31 @@ def test_business_list_view_is_pure_revalidates_access_and_copies(tmp_path, puri
     with purity, pytest.raises(PermissionError):
         business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
     assert purity.events == []
-    # 带游标翻页不走快照
-    business_api._business_view_call(services, service, "background_agents.list", {"cursor": "c1"}, actor, call)
-    assert calls == [1, 1]
+    # 外来游标不能越过发生范围/查询/快照世代核验。
+    with pytest.raises(business_api.BusinessError, match="CURSOR_EXPIRED"):
+        business_api._business_view_call(services, service, "background_agents.list", {"cursor": "c1"}, actor, call)
+    assert calls == [1]
     assert not (service.store.storage.root / "read_views").exists(), "名册视图不往 owner 目录导出（配额计费）"
 
 
 def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_path):
-    business_api._BUSINESS_VIEWS.clear()
     service, services, actor, rows, calls, call = _roster(tmp_path)
     params = {"limit": 50}
     business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
     rows.append({"agent_id": "a3", "space_id": None})
-    business_api._note_business_write(service, actor)
+    business_api._note_business_write(service, actor, action='background_agents.create')
     fresh = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
     assert [row["agent_id"] for row in fresh["items"]] == ["a1", "a2", "a3"]
     gate = threading.Event()
 
-    def blocked_call():
+    def blocked_call(params, projection_only):
         gate.wait(10)
-        return call()
+        return call(params, projection_only)
 
+    other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
+    business_api._business_view_call(services, service, "background_agents.list", params, other, call)
     rows.append({"agent_id": "a4", "space_id": None})
     (service.store.storage.threads_dir / "a4.json").write_text("{}")
-    other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
     started = time.monotonic()
     stale = business_api._business_view_call(services, service, "background_agents.list", params, other, blocked_call)
     assert time.monotonic() - started < 0.25
@@ -386,13 +389,12 @@ def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_pat
 
 
 def test_business_view_build_error_surfaces_real_error(tmp_path):
-    business_api._BUSINESS_VIEWS.clear()
     service, services, actor, rows, calls, call = _roster(tmp_path)
 
-    def denied():
+    def denied(params, projection_only):
         raise PermissionError("OWNER_MISMATCH")
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(business_api.BusinessError, match="READ_VIEW_UNAVAILABLE"):
         business_api._business_view_call(services, service, "background_agents.get", {"agent_id": "a1"}, actor, denied)
 
 
@@ -515,37 +517,38 @@ def test_read_view_constants_follow_unit_suffix_rule():
     assert isinstance(Path, type)
 
 
-def test_business_cold_restart_rebuilds_without_owner_files_and_owner_deleted_is_explicit(tmp_path, purity):
-    business_api._BUSINESS_VIEWS.clear()
+def test_business_cold_restart_keeps_export_stale_and_owner_deleted_is_explicit(tmp_path, purity):
+    import shutil
+
     service, services, actor, rows, calls, call = _roster(tmp_path)
     params = {"limit": 50}
     business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    view = business_api._business_view(service.store)
+    view = services.host.business_read_view
     scope = next(iter(view._scopes))
-    assert view._export_path(scope) is None, "名册视图不导出：存储根在 owner 目录内，导出会被配额计费且写在准入外"
-    # 重启：视图表清空，冷读者按原路径重建一次，拿到的是当前名册；请求线程零写零独占锁。
-    business_api._BUSINESS_VIEWS.clear()
+    exported = view._export_path(scope)
+    assert _wait_until(exported.exists)
+
+    restarted = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
+    services.host.business_read_view = restarted
     rows.append({"agent_id": "a3", "space_id": None})
-    with purity:
-        cold = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
-    assert [row["agent_id"] for row in cold["items"]] == ["a1", "a2", "a3"]
-    assert purity.events == [], purity.events
-    assert sorted(child.name for child in service.store.storage.root.iterdir()) == [
-        "background_claims", "guidance", "session_tasks", "threads", "wake_queue"]
-    restarted = business_api._business_view(service.store)
-    assert _wait_until(lambda: all(entry.snapshot is not None and not entry.building and not entry.queued
-                                   for entry in restarted._scopes.values()))
-    # Owner 目录被删：构建失败后读者得到真实错误（显式不可用），不是旧名册。
-    import shutil
-    shutil.rmtree(service.store.storage.root)
+    gate = threading.Event()
 
-    def gone():
-        raise FileNotFoundError("owner store deleted")
+    def blocked(params, projection_only):
+        gate.wait(5)
+        return call(params, projection_only)
 
-    view = business_api._business_view(service.store)
-    assert _wait_until(lambda: view.read(scope, lambda: (gone(), "complete"))[1].get("error") == "FileNotFoundError")
-    with pytest.raises(FileNotFoundError):
-        business_api._business_view_call(services, service, "background_agents.list", params, actor, gone)
+    try:
+        with purity:
+            cold = business_api._business_view_call(services, service, "background_agents.list", params, actor, blocked)
+        assert [row["agent_id"] for row in cold["items"]] == ["a1", "a2"]
+        assert cold["read_view"]["state"] == "stale"
+        assert purity.events == []
+        assert not (service.store.storage.root / "read_views").exists()
+        shutil.rmtree(service.store.storage.root)
+        with pytest.raises(business_api.BusinessError, match="RESOURCE_NOT_FOUND"):
+            business_api._business_view_call(services, service, "background_agents.list", params, actor, blocked)
+    finally:
+        gate.set()
 
 
 def test_snapshot_data_cannot_be_mutated_by_reader(monkeypatch):

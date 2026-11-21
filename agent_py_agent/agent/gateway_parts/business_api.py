@@ -1,9 +1,13 @@
 """统一业务边界。只适配原领域，不持有第二份任务、批准、执行或幂等账。"""
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -29,7 +33,6 @@ from ..plugin_host.business_action_specs import (
 )
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import thaw, validate_object
-from ..tooling.input_schema import clone_json_value
 from ..tooling.models import (
     ApprovalPolicy,
     BaseTool,
@@ -310,14 +313,14 @@ class _BackgroundPort:
                 service._actor(actor)
                 if 'agent_id' in params:
                     # 仅在明确只读的身份/目标预检边界将拒绝归为未执行。
-                    service._thread(params['agent_id'], actor)
+                    projected = action == 'background_agents.get' and getattr(self.services.host, 'business_read_view', None) is not None
+                    service._thread(params['agent_id'], actor, **({'projection_only': True} if projected else {}))
                 call_entered = True
-                try:
-                    result = _business_view_call(self.services, service, action, params, actor,
-                        lambda: self._call(service, action, params, actor, expected_revision, idempotency_key))
-                finally:
-                    if business_action_specs()[action].metadata['effect'] != 'read':
-                        _note_business_write(service, actor)
+                result = _business_view_call(self.services, service, action, params, actor,
+                    lambda source_params, projected: self._call(service, action, source_params, actor,
+                        expected_revision, idempotency_key, projected=projected))
+                if business_action_specs()[action].metadata['effect'] != 'read':
+                    _note_business_write(service, actor, action=action)
                 if action == 'background_agents.list':
                     result = {**result, 'items': [row for row in result['items']
                         if _record_visible(context, action, {'agent_id': row['agent_id']})]}
@@ -363,7 +366,7 @@ class _BackgroundPort:
             raise HostAPIError('HOST_NOT_READY', 503)
         return host
 
-    def _call(self, service, action, params, actor, revision, key):
+    def _call(self, service, action, params, actor, revision, key, *, projected=False):
         options = {'actor': actor, 'idempotency_key': key}
         if action == 'controllers.get':
             return service.get_controller(actor=actor)
@@ -374,9 +377,9 @@ class _BackgroundPort:
         if action in methods:
             return methods[action](params, **options)
         if action == 'background_agents.list':
-            return service.list(params, actor=actor)
+            return service.list(params, actor=actor, **({'projection_only': True} if projected else {}))
         if action == 'background_agents.get':
-            return service.get(params['agent_id'], actor=actor)
+            return service.get(params['agent_id'], actor=actor, **({'projection_only': True} if projected else {}))
         if action == 'background_agents.update':
             return service.update(params['agent_id'], {name: value for name, value in params.items() if name != 'agent_id'},
                 expected_revision=revision, **options)
@@ -1134,6 +1137,7 @@ def native_business_context(handler, server):
             if bool(getattr(base.config, 'business_spaces_enabled', False)) else None))
     # 路径句柄仅供可信只读适配器关联原生push；不接受JSON路径，也不因此授予其它owner权限。
     host.business_v13_gateway_paths = server.paths
+    host.business_read_view = _native_business_read_view(server)
     from .request_event_hub import hub_for_paths
     hub = hub_for_paths(server.paths)
     if hub is not None:
@@ -1430,70 +1434,107 @@ _LIST_ADMISSION = _ListMethodAdmission(_LIST_METHODS)
 # 函数用途: 名册方法并发满额时立即拒绝本次请求。
 # 名册读视图快照的最长复用秒数；线程/任务/认领/引导目录 stamp 变化会更早触发刷新。
 _BUSINESS_VIEW_REFRESH_SECONDS = 2.0
-# 只有名册首页（TUI 高频轮询）走快照；单个后台助手详情 get 仍逐次精确投影：调度态（queued→stalled/no_work 等）
-#   常由调度拍等进程外写入推进，详情读者期待立即可见，快照的最终一致在这里不划算。
-_BUSINESS_VIEW_ACTIONS = frozenset({'background_agents.list'})
-_BUSINESS_VIEWS = {}
-_BUSINESS_VIEWS_LOCK = Lock()
+_BUSINESS_VIEW_ACTIONS = frozenset({'background_agents.list', 'background_agents.get'})
+_BUSINESS_VIEW_INIT = Lock()
+_BUSINESS_CURSOR_KEY = secrets.token_bytes(32)
 
 
-# 函数用途: 取（或建）某个 Owner Store 的名册读视图，导出到该 Owner 会话库下的 read_views。
-def _business_view(store):
-    key = str(store.storage.root)
-    with _BUSINESS_VIEWS_LOCK:
-        view = _BUSINESS_VIEWS.get(key)
+def _native_business_read_view(server):
+    with _BUSINESS_VIEW_INIT:
+        view = getattr(server, 'business_read_view', None)
         if view is None:
-            # 名册视图只在内存、不导出：存储根在 owner 目录内，导出文件会被 owner 配额计费且由刷新线程在准入外写入；
-            #   冷启动首读按原路径内联构建一次。
-            view = _BUSINESS_VIEWS[key] = ReadView('business_roster',
-                                                   refresh_interval_seconds=_BUSINESS_VIEW_REFRESH_SECONDS)
+            view = server.business_read_view = ReadView('business_roster',
+                refresh_interval_seconds=_BUSINESS_VIEW_REFRESH_SECONDS,
+                export_dir=Path(server.paths.root) / 'read_views')
         return view
 
 
-# 函数用途: 名册 scope 前缀（同一 Owner Store），写者按前缀让全部名册快照过期。
 def _business_view_prefix(store, owner_id):
     return '\x1f'.join((str(store.storage.root), str(owner_id), ''))
 
 
-# LLM: 1.1：名册首页走纯读快照（详情 get 不走，见 _BUSINESS_VIEW_ACTIONS）。调用前 execute 已按本次请求核过发行授权、Actor 与目标；返回后仍逐行按本次授权过滤，
-#   列表另按本次 Actor 逐个复核行内空间（撤权每次读取生效）。快照只存构建结果，返回前深拷贝。带游标的翻页、冷启动无快照、
-#   或后台构建刚失败时改为内联构建（原样抛出真实错误）。读者身份是来源会话，用于读己之写。
-# 函数用途: 经读视图执行名册只读动作，其余动作直接执行。
+def _encode_view_cursor(scope, generation, source_cursor):
+    payload = json.dumps([scope, generation, source_cursor], separators=(',', ':')).encode()
+    # scope 只作为签名输入，不把本地路径或原身份放进公开游标。
+    opaque = json.dumps([generation, source_cursor], separators=(',', ':')).encode()
+    tag = hmac.digest(_BUSINESS_CURSOR_KEY, payload, hashlib.sha256)
+    return base64.urlsafe_b64encode(tag + opaque).decode()
+
+
+def _decode_view_cursor(token, scope, generation):
+    try:
+        encoded = base64.urlsafe_b64decode(token)
+        given_generation, source_cursor = json.loads(encoded[32:])
+        payload = json.dumps([scope, given_generation, source_cursor], separators=(',', ':')).encode()
+        expected = hmac.digest(_BUSINESS_CURSOR_KEY, payload, hashlib.sha256)
+        if hmac.compare_digest(encoded[:32], expected) and given_generation == generation and isinstance(source_cursor, str):
+            return source_cursor
+    except (ValueError, TypeError):
+        pass
+    raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_scope_or_generation_changed'})
+
+
 def _business_view_call(services, service, action, params, actor, call):
-    if action not in _BUSINESS_VIEW_ACTIONS or params.get('cursor'):
-        return call()
-    store = service.store
-    view = _business_view(store)
-    scope = _business_view_prefix(store, services.owner_id) + action + '\x1f' + json.dumps(params, sort_keys=True, default=str)
-    storage = store.storage
+    view = getattr(getattr(services, 'host', None), 'business_read_view', None)
+    if action not in _BUSINESS_VIEW_ACTIONS or view is None:
+        return call(params, False)
+    owner = services.owner_id
+    storage = service.store.storage
+    if not storage.root.is_dir():
+        raise BusinessError('RESOURCE_NOT_FOUND', details={
+            'reason': 'read_view_owner_store_missing', 'next_action': '检查当前会话所属用户目录'})
+    source = str(actor.source_thread_id)
+    prefix = _business_view_prefix(service.store, owner)
+    query = {key: value for key, value in params.items() if key != 'cursor'}
+    scope = '\x1f'.join((prefix, action, source, json.dumps(query, sort_keys=True)))
+    first_scope = scope
+    source_params = params
+    if cursor := params.get('cursor'):
+        generation = view.generation(first_scope)
+        source_cursor = _decode_view_cursor(cursor, first_scope, generation)
+        source_params = {**params, 'cursor': source_cursor}
+        scope += '\x1f' + cursor
 
     def build():
-        result = call()
-        return result, str(result.get('coverage') or 'complete') if isinstance(result, dict) else 'complete'
+        result = call(source_params, True)
+        coverage = result.get('coverage') or (result.get('scheduling') or {}).get('coverage') or 'unknown'
+        return result, str(coverage)
 
     def stamp():
-        # 唤醒出队/结案/隔离只改 wake_queue 与隔离目录：纳入 stamp，调度态（queued→stalled 等）下一次读即可见。
         return directory_stamp(storage.threads_dir, storage.session_tasks_dir, storage.background_claims_dir,
                                storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir)
 
-    snapshot, meta = view.read(scope, build, stamp=stamp, reader=str(getattr(actor, 'source_thread_id', '') or '') or None)
-    if snapshot is None or meta.get('error'):
-        snapshot = view.publish_inline(scope, build, stamp=stamp)
-    result = clone_json_value(snapshot.data)
-    if action == 'background_agents.list' and isinstance(result, dict):
-        for space_id in sorted({row.get('space_id') for row in result.get('items') or () if row.get('space_id')}):
+    if action == 'background_agents.list' and params.get('space_id'):
+        service._space(params['space_id'], actor)
+    snapshot, meta = view.read(scope, build, stamp=stamp, owner=owner,
+                                       reader=source if action == 'background_agents.list' and not params.get('cursor') else None)
+    if snapshot is None:
+        if action == 'background_agents.get':
+            raise BusinessError('READ_VIEW_' + str(meta['state']).upper(), details={**meta,
+                'next_action': '稍候重新查询当前目标，直到视图发布或返回可核错误'})
+        return {'items': [], 'next_cursor': None, 'coverage': 'unknown', 'read_view': meta}
+    if params.get('cursor') and view.generation(first_scope) != generation:
+        raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_generation_changed_during_read'})
+    result = snapshot.data
+    if action == 'background_agents.list':
+        for space_id in sorted({row.get('space_id') for row in result['items'] if row.get('space_id')}):
             service._space(space_id, actor)
-    return result
+        if result.get('next_cursor'):
+            generation = view.generation(first_scope) if params.get('cursor') else snapshot.generation
+            result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
+    if result.get('coverage') not in {'complete', 'partial', 'expired', 'unknown'} and 'coverage' in result:
+        result['coverage'] = 'unknown'
+    return {**result, 'read_view': meta}
 
 
-# 函数用途: 业务变更后让同一 Owner 的名册快照过期，并记下写者以便其随后的读看到本次写入。
-def _note_business_write(service, actor):
-    try:
-        store = service.store
-        _business_view(store).note_write(_business_view_prefix(store, getattr(actor, 'owner_id', '')),
-                                         writer=str(getattr(actor, 'source_thread_id', '') or '') or None)
-    except (AttributeError, TypeError):
+def _note_business_write(service, actor, *, action=''):
+    store = getattr(service, 'store', None)
+    view = getattr(getattr(service.services, 'host', None), 'business_read_view', None)
+    if store is None or view is None:
         return
+    owner = str(getattr(actor, 'owner_id', '') or '')
+    writer = str(getattr(actor, 'source_thread_id', '') or '') if action == 'background_agents.create' else ''
+    view.note_write(_business_view_prefix(store, owner), writer=writer or None, owner=owner)
 
 
 def _send_list_method_busy(handler):
