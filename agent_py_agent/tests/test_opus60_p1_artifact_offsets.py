@@ -18,11 +18,6 @@ from agent_py_agent.agent.memory_archive.artifact import reader
 FIELDS = reader._INDEX_LITERAL_FIELDS
 
 
-@pytest.fixture(autouse=True)
-def _small_segments(monkeypatch):
-    monkeypatch.setattr(oi, "ARTIFACT_OFFSET_SEGMENT_BYTES", 256)
-
-
 def _rows(start, count):
     return [{"scoped_call_id": f"t:call-{index}", "call_id": f"call-{index}", "path": f"/blobs/{index}.json",
              "sha256": f"{index:064x}", "note": "x" * (index % 7)} for index in range(start, start + count)]
@@ -59,11 +54,13 @@ def test_build_lookup_append_and_negative(tmp_path):
     assert [row["call_id"] for row in rows] == ["call-5"] and list(literals) == ["t:call-5"]
     assert _lookup(indexes, key, path, "missing-ref") == ((), {})
     _write(path, _rows(200, 50), mode="ab")
-    rows, _ = _lookup(indexes, key, path, "call-230")
-    assert [row["scoped_call_id"] for row in rows] == ["t:call-230"], "追加只从尾部增量"
+    assert _lookup(indexes, key, path, "call-230") is None
+    rows, _ = _ready(indexes, key, path, "call-230")
+    assert [row["scoped_call_id"] for row in rows] == ["t:call-230"]
     with open(path, "ab") as handle:
         handle.write(b'{"call_id": "half')  # 写到一半的末行不计入
-    assert _lookup(indexes, key, path, "half") == ((), {})
+    assert _lookup(indexes, key, path, "half") is None
+    assert _ready(indexes, key, path, "half") == ((), {})
 
 
 @pytest.mark.parametrize("change", ["replace", "truncate", "same_size_rewrite", "tamper_keep_mtime"])
@@ -97,7 +94,7 @@ def test_replace_truncate_rewrite_and_tamper_force_rebuild(tmp_path, change):
     assert [row["call_id"] for row in rows] == expected
 
 
-def test_rolling_segment_verification_catches_stealthy_tamper_for_negative_lookups(tmp_path):
+def test_changed_generation_revokes_negative_hits_immediately(tmp_path):
     path = tmp_path / "index.jsonl"
     _write(path, _rows(0, 120))
     indexes = oi.ArtifactOffsetIndexes(FIELDS, oi.tolerant_json)
@@ -106,9 +103,7 @@ def test_rolling_segment_verification_catches_stealthy_tamper_for_negative_looku
     info = path.stat()
     path.write_bytes(path.read_bytes().replace(b'"call-90"', b'"call-Z9"', 1))
     os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-    segments = path.stat().st_size // oi.ARTIFACT_OFFSET_SEGMENT_BYTES
-    outcomes = [_lookup(indexes, key, path, "absent-ref") for _ in range(segments + 1)]
-    assert None in outcomes, "轮转核验在一轮封存段内必须发现篡改"
+    assert _lookup(indexes, key, path, "absent-ref") is None
     rows, _ = _ready(indexes, key, path, "call-Z9")
     assert [row["scoped_call_id"] for row in rows] == ["t:call-90"]
 
@@ -137,6 +132,7 @@ def test_reader_fast_path_matches_legacy_for_oversized_index(tmp_path, monkeypat
     path = tmp_path / "index.jsonl"
     _write(path, _rows(0, 400) + [{"call_id": "call-9", "path": "/blobs/dup.json"}])
     monkeypatch.setattr(reader._ARTIFACT_INDEX_CACHE, "max_bytes", 1024)
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 1024)
     monkeypatch.setattr(reader, "_ARTIFACT_OFFSETS", oi.ArtifactOffsetIndexes(FIELDS, oi.tolerant_json))
     legacy = reader._parsed_artifact_index(path, literal_ref="call-9")  # 首次：后台构建中，走原路径
     deadline = time.monotonic() + 10

@@ -20,6 +20,7 @@ tool-context reducer, compact and recovery.
 
 import hashlib
 import json
+import logging
 import os
 import uuid
 from dataclasses import dataclass
@@ -27,9 +28,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import append_private_text, locked_json_path, write_private_text_file_atomic
+from ..common.json_io import (
+    append_private_text_unlocked,
+    locked_json_path,
+    write_private_text_file_atomic,
+    write_private_text_file_atomic_unlocked,
+)
 from ..common.log_redaction import redact_sensitive_value
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, open_readonly_file_beneath
 from ..common.path_segments import safe_path_segment
 from ..common.tool_output_paths import tool_output_root
 from ..settings.defaults import default_agent_config
@@ -39,10 +45,19 @@ from ..tooling.output_projection import (
     tool_output_projection_policy,
 )
 from ..tooling.runtime_facts import project_host_shutdown_facts, project_process_runtime_facts
+from .artifact.offset_index import (
+    ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
+    ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT,
+    ARTIFACT_OFFSET_MIN_BYTES,
+    index_generation,
+    read_append_witness,
+)
 from .schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 TOOL_OUTPUT_RECORD_SCHEMA = RuntimeMemorySchemaOptions("tool_output_archive_record")
 TOOL_OUTPUT_ARTIFACT_SCHEMA = RuntimeMemorySchemaOptions("tool_output_artifact")
@@ -343,7 +358,7 @@ def _append_index(path: Path, payload: dict[str, Any]) -> None:
         "created_at": payload["created_at"],
     }
     index_path = path.parent / "index.jsonl"
-    append_private_text(index_path, json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    _append_index_with_witness(index_path, record)
 
 
 # LLM: Small outputs retain exact attempt/turn and dual parameters in the original append-only
@@ -386,7 +401,47 @@ def _append_tool_call_index(request: ExternalizeToolOutputRequest, record: dict[
         "created_at": created_at,
     }
     index_path = tool_output_root(request.root) / "index.jsonl"
-    append_private_text(index_path, json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    _append_index_with_witness(index_path, payload)
+
+
+def _append_index_with_witness(path: Path, record: dict[str, Any]) -> None:
+    """在已有索引锁中写原 JSONL，再为大文件发布可失效的追加见证。"""
+    content = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    ensure_private_dir(path.parent)
+    with locked_json_path(path):
+        try:
+            before = index_generation(path.stat(follow_symlinks=False))
+        except FileNotFoundError:
+            before = None
+        append_private_text_unlocked(path, content)
+        if before is not None and before[2] >= ARTIFACT_OFFSET_MIN_BYTES:
+            _publish_append_witness(path, before, content)
+
+
+def _publish_append_witness(path: Path, before: tuple, content: str) -> None:
+    witness = path.with_name(ARTIFACT_OFFSET_APPEND_WITNESS_FILE)
+    try:
+        after = index_generation(path.stat(follow_symlinks=False))
+        suffix = content.replace("\n", os.linesep).encode("utf-8")
+        if before[:2] != after[:2] or after[2] - before[2] != len(suffix):
+            return
+        try:
+            descriptor = open_readonly_file_beneath(path.parent, (witness.name,))
+        except FileNotFoundError:
+            links = []
+        else:
+            with os.fdopen(descriptor, "rb") as handle:
+                links = read_append_witness(handle)
+        if links and links[-1][1] != before:
+            links = []
+        links.append((before, after, hashlib.sha256(suffix).hexdigest()))
+        write_private_text_file_atomic_unlocked(
+            witness, json.dumps(links[-ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT:], separators=(",", ":")),
+            ensure_parent_private=False, durable=False,
+        )
+    except OSError as exc:
+        # 正文和原索引已经写成，失去可选见证只会触发完整复核。
+        _LOGGER.debug("artifact append witness unavailable: %s", type(exc).__name__)
 
 
 # LLM: New complete identities distinguish equal bodies from different attempts/turns at the
