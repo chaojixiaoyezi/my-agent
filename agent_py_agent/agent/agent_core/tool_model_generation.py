@@ -206,6 +206,16 @@ class _CallLiveness:
         self._lock = Lock()
         self.abandoned = False
         self._display_waiter = None
+        self._stop_fence = None
+
+    def set_stop_fence(self, wake: Event, deadline: float | None) -> None:
+        self._stop_fence = (wake, deadline)
+
+    def accepting(self) -> bool:
+        fence = self._stop_fence
+        return not self.abandoned and (
+            fence is None or (not fence[0].is_set() and (fence[1] is None or time.monotonic() < fence[1]))
+        )
 
     # LLM: 标记在原锁内提交，只发无等待 stop；原 guard 随即取消 provider，外层 finally 才有界 close。
     # 函数用途: 立即停止新展示，不用展示回调阻塞底层连接取消。
@@ -220,7 +230,7 @@ class _CallLiveness:
     # 函数用途: 在实际 generate 边界登记并启动同一调用的等待观察。
     def bind_display_waiter(self, waiter: object) -> None:
         with self._lock:
-            if not self.abandoned:
+            if self.accepting():
                 self._display_waiter = waiter
                 waiter.start()
 
@@ -235,7 +245,7 @@ class _CallLiveness:
     # 函数用途: 在同一把锁内复核仍是当前调用后执行发出前登记；已放弃则不执行并返回 False。
     def run_if_current(self, operation) -> bool:
         with self._lock:
-            if self.abandoned:
+            if not self.accepting():
                 return False
             operation()
             return True
@@ -1435,17 +1445,29 @@ class _GenerationInterruptWake(Event):
         super().__init__()
         self._results = results
         self._send_lock = Lock()
+        self._notify = None
 
     # LLM: 任意重复取消只入队一次，队列无界保证晚结果不会因哨兵占槽卡住。
     # 函数用途: 先通知结果等待者，不等待底层连接关闭。
     def set(self) -> None:
         with self._send_lock:
+            if self.is_set():
+                return
+            super().set()
+            self._results.put_nowait(_INTERRUPT_WAKE_SENTINEL)
+            notify = self._notify
+        if notify is not None:
+            notify()
+
+    def notify_when_cancelled(self, callback) -> None:
+        with self._send_lock:
             if not self.is_set():
-                super().set()
-                self._results.put_nowait(_INTERRUPT_WAKE_SENTINEL)
+                self._notify = callback
+                return
+        callback()
 
 
-@dataclass(frozen=True)
+@dataclass
 class _ParkedModelCall:
     request: ModelGenerateParams
     state: _ModelGenerationState
@@ -1453,10 +1475,28 @@ class _ParkedModelCall:
     worker: WorkItemHandle
     timeout: float
     wake: _GenerationInterruptWake
-    deadline: float | None
+    start_worker: object
+    has_deadline: bool
+    fence_output: bool
+    deadline: float | None = None
+    started: bool = False
 
-    def ready(self) -> bool:
-        return self.wake.is_set() or not self.results.empty() or self._deadline_expired()
+    @property
+    def model_call_id(self) -> str:
+        return self.state.call_id
+
+    def start(self) -> None:
+        if not self.started:
+            self.started = True
+            self.deadline = time.monotonic() + self.timeout if self.has_deadline else None
+            set_fence = getattr(self.state.liveness, "set_stop_fence", None)
+            if self.fence_output and callable(set_fence):
+                set_fence(self.wake, self.deadline)
+            self.start_worker()
+
+    def notify_when_ready(self, callback) -> None:
+        self.wake.notify_when_cancelled(callback)
+        self.worker.add_settled_callback(callback)
 
     def _deadline_expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -1507,6 +1547,7 @@ def drive_model_steps(steps):
             except StopIteration as stop:
                 return stop.value
             try:
+                parked.start()
                 response = _wait_for_generation_result(
                     parked.request, parked.state, parked.results, parked.worker, parked.timeout,
                     interrupt_registered=True,
@@ -1593,12 +1634,20 @@ def _generate_through_wall_guard_steps(
     wake = _GenerationInterruptWake(results)
     try:
         with register_interrupt_wakeup(wake), register_interrupt_callback(_interrupt_worker):
-            if is_interrupted():
-                _interrupt_worker()
-            start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
-            deadline = time.monotonic() + timeout if timeout > 0 and not _transport_owns_stream_idle_timeout(agent) else None
+            def start_worker():
+                if is_interrupted():
+                    _interrupt_worker()
+                start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
+
+            parked = _ParkedModelCall(
+                request, state, results, worker, timeout, wake, start_worker,
+                has_deadline=timeout > 0 and not _transport_owns_stream_idle_timeout(agent),
+                fence_output=force_park,
+            )
             try:
-                result = yield _ParkedModelCall(request, state, results, worker, timeout, wake, deadline)
+                if not force_park:
+                    parked.start()
+                result = yield parked
                 if result.exc is not None:
                     raise result.exc
                 return result.response
@@ -2050,6 +2099,18 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     liveness = getattr(state, 'liveness', None)
     if waiter is not None and liveness is not None:
         liveness.bind_display_waiter(waiter)
+    if isinstance(liveness, _CallLiveness) and liveness._stop_fence is not None:
+        def fenced(callback):
+            def emit(*args, **kwargs):
+                if liveness.accepting():
+                    return callback(*args, **kwargs)
+                return None
+            return emit
+
+        for key in ("on_chunk", "on_thinking_delta", "on_tool_input_progress"):
+            callback = kwargs.get(key)
+            if callback is not None:
+                kwargs[key] = fenced(callback)
     try:
         result = backend.generate(prompt, **kwargs)
     except ProviderTimeoutError as exc:
@@ -2062,7 +2123,8 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             waiter.close()
     if workflow_provider_remaining(getattr(state, "params", None)) == 0:
         raise ProviderTimeoutError("The read-only workflow deadline expired during model execution.", stage="wall_clock")
-    remember_model_call(getattr(state, "params", None), result, kwargs)
+    if not isinstance(liveness, _CallLiveness) or liveness.accepting():
+        remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
 
 

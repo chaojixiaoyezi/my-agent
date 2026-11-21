@@ -400,15 +400,17 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
         return "late result"
 
     monkeypatch.setattr(generation, "_generate_backend_response", backend)
-    path = tmp_path / "request.json"
+    path = tmp_path / "gateway/requests/processing/request.json"
+    path.parent.mkdir(parents=True)
     path.write_text(json.dumps({
-        "id": "request", "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "worker",
+        "id": "request", "request_id": "request", "status": "processing",
+        "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "worker",
     }))
     claim = GatewayClaim(path, "request", "attempt", 7, "worker")
 
     def gateway_steps():
         with register_interruptible("original-request-name"):
-            return (yield from generation._generate_through_wall_guard_steps(_guard_request(), state))
+            return (yield from generation._generate_through_wall_guard_steps(_guard_request(), state, force_park=True))
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         continuations = GatewayRequestContinuations(executor)
@@ -417,9 +419,10 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
             assert entered.wait(5)
             parent_reused = executor.submit(lambda: current_thread().ident).result(5)
             assert physical_calls == [physical_calls[0]] and physical_calls[0] != parent_reused
-            assert assert_claim_retained(ledger, future)
+            assert not future.done() and _retentions(ledger, "guard-call")
             assert interrupt_by_name("original-request-name")
-            assert abandoned.wait(5) and assert_claim_retained(ledger, future)
+            assert abandoned.wait(5)
+            assert not future.done() and _retentions(ledger, "guard-call")
         finally:
             release.set()
         with pytest.raises(InterruptedError):
@@ -427,6 +430,3 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
         assert continuations.drain().result(5) is None
     assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1
 
-
-def assert_claim_retained(ledger, future):
-    return not future.done() and _retentions(ledger, "guard-call")
