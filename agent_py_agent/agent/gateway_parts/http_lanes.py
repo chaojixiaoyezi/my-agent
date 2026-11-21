@@ -535,12 +535,14 @@ class HTTPLaneRouter:
         token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
         # 从实际入队点算一次单调截止，交给共用 HTTP 分发器沿用。
         budget = HTTP_STATUS_LANE_DEADLINE_SECONDS if ticket.lane == 'status' else HTTP_REQUEST_DEADLINE_SECONDS
+        handed_off = False
         try:
             with gateway_request_deadline_scope(budget, http=True, enqueued_at=ticket.enqueued_at):
-                self.server._finish_http_request(ticket.request, ticket.client_address)
+                handed_off = self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
             lane_queue_ms.reset(token)
-            ticket.close_once(self.server)
+            if not handed_off:
+                ticket.close_once(self.server)
 
     def _ticket_finished(self, ticket, slots, shard, key, future):
         try:
@@ -567,3 +569,168 @@ class HTTPLaneRouter:
                 thread.join()
         for executor in self._lane_executors.values():
             executor.shutdown(wait=False, cancel_futures=True)
+
+
+class _DeferredHTTPResponses:
+    """暂存已完成解析的连接。只在线程池中恢复原始路由；等待期间不持有请求槽位。"""
+
+    def __init__(self, server):
+        self.server = server
+        self.capacity = server.max_outstanding_requests
+        self.owner_capacity = max(1, self.capacity * 3 // 4)
+        self.resume_capacity = max(1, server.max_request_workers // 4)
+        self._lock = threading.Lock()
+        self._startup_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._closing = False
+        self._thread = None
+        self._owners = {}
+        self._total = 0
+        self._waiting = {}
+        self._running = 0
+
+    def _ensure_thread(self):
+        if self._thread is not None:
+            return
+        # 原出生门可能等待，绝不在持有票据锁时进入。
+        with self._startup_lock:
+            if self._thread is not None:
+                return
+            with self.server._lane_birth():
+                thread = threading.Thread(target=self._run, name='gateway-http-parked', daemon=True)
+                runtime = self.server._request_drain_runtime
+                group = runtime.retain_thread('control', 'http/parked', thread) if runtime is not None else None
+                try:
+                    thread.start()
+                except BaseException as error:
+                    if group is not None:
+                        group.retain_fault(error)
+                    raise
+                self._thread = thread
+
+    def reserve(self, response):
+        if self.server._closing.is_set():
+            return False
+        self._ensure_thread()
+        with self._lock:
+            count = self._owners.get(response.owner_id, 0)
+            if self._closing or count >= self.owner_capacity or self._total >= self.capacity:
+                return False
+            self._owners[response.owner_id] = count + 1
+            self._total += 1
+            return True
+
+    def _release_locked(self, owner_id):
+        self._total -= 1
+        remaining = self._owners[owner_id] - 1
+        if remaining:
+            self._owners[owner_id] = remaining
+        else:
+            del self._owners[owner_id]
+
+    def handoff(self, response, *, valid):
+        with self._lock:
+            if self._closing or not valid:
+                self._release_locked(response.owner_id)
+                return False
+            self._waiting[response.connection] = response
+        self._wake.set()
+        return True
+
+    def _probe(self, waiting, now, ready):
+        # 每个活动源每拍只核一次。连接各自比较初读前的证据，避免把旧订阅的变化抹掉。
+        stamps = {}
+        for response in waiting:
+            if response.ready:
+                continue
+            try:
+                disconnected = response.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except OSError:
+                disconnected = True
+            if disconnected:
+                if self._take(response, running=False):
+                    response.prefix.clear()
+                    self.server.shutdown_request(response.connection)
+                continue
+            if response.deadline > now:
+                watch = response.watch
+                key = (response.owner_id, response.scope_key[0], watch.source_key)
+                if key not in stamps:
+                    stamps[key] = watch.read_stamp()
+                if not watch.changed(stamps[key]):
+                    continue
+            response.ready = True
+            ready.setdefault(response.owner_id, deque()).append(response)
+
+    def _run(self):
+        ready = {}
+        poll_at = 0.0
+        while not self.server._closing.is_set():
+            self._wake.clear()
+            now = time.monotonic()
+            if now >= poll_at:
+                with self._lock:
+                    waiting = tuple(self._waiting.values())
+                self._probe(waiting, now, ready)
+                # 完成 Future 只促进已就绪队列，不会为每个响应重新扫描全部停泊连接。
+                poll_at = min((item.deadline for item in waiting if not item.ready), default=now + 0.125)
+                poll_at = min(poll_at, now + 0.125) if waiting else 0.0
+                del waiting
+            self._dispatch_ready(ready, now)
+            if self.server._closing.is_set():
+                return
+            self._wake.wait(max(0, poll_at - time.monotonic()) if poll_at else None)
+
+    def _dispatch_ready(self, ready, now):
+        while ready:
+            owner = next(iter(ready))
+            queue = ready[owner]
+            response = queue[0]
+            expired = response.deadline + self.server.request_queue_timeout <= now
+            if not self._take(response, running=not expired):
+                break
+            queue.popleft()
+            del ready[owner]
+            if queue:
+                ready[owner] = queue
+            # 截止后不给请求池积累债务。只有已选中的连接能写回或关闭。
+            if expired:
+                response.prefix.clear()
+                self.server._reject_without_wait(response.connection)
+            else:
+                self.server._resume_deferred_http(response)
+
+    def _take(self, response, *, running):
+        with self._lock:
+            if self._closing or response.connection not in self._waiting:
+                return False
+            if running and self._running >= self.resume_capacity:
+                return False
+            del self._waiting[response.connection]
+            if running:
+                self._running += 1
+            else:
+                self._release_locked(response.owner_id)
+            return True
+
+    def finished(self, response):
+        with self._lock:
+            self._running -= 1
+            self._release_locked(response.owner_id)
+        self._wake.set()
+
+    def close(self):
+        with self._lock:
+            self._closing = True
+            waiting = tuple(self._waiting.values())
+            self._waiting.clear()
+            for response in waiting:
+                self._release_locked(response.owner_id)
+        self._wake.set()
+        for response in waiting:
+            response.prefix.clear()
+            self.server.shutdown_request(response.connection)
+
+    def counts(self):
+        with self._lock:
+            return len(self._waiting), self._running

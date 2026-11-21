@@ -1293,6 +1293,27 @@ def append_background_transcript_event(
         return next_seq
 
 
+
+def peek_background_transcript_stamp(agent, thread_id):
+    """只观察指定线程的进程水位，不初始化缓存、不读正文，也不等待发布者。"""
+    lock = getattr(agent, _TRANSCRIPT_LOCK_ATTR, None)
+    try:
+        if lock is None:
+            return ("", 0, 0)
+        if not lock.acquire(blocking=False):
+            return None
+        try:
+            rows = getattr(agent, _TRANSCRIPT_STATE_ATTR, None)
+            row = rows.get(thread_id) if isinstance(rows, _TranscriptRows) else None
+            return (getattr(agent, _TRANSCRIPT_STREAM_ATTR, ""),
+                row.next_seq if row is not None else 0,
+                row.truncated_through_seq if row is not None else 0)
+        finally:
+            lock.release()
+    except AttributeError:
+        return None
+
+
 # LLM: Readback pairs a process-owned stream identity with its cursor; an unknown stream
 # starts at retained new events without changing canonical history or runtime state. A truncated
 # flag is diagnostic for slow clients; terminal events carry full content so the

@@ -22,6 +22,8 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -30,14 +32,36 @@ from ..common import hot_json
 from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..settings.config import AgentConfig
-from .http_body_readiness import HTTP_READY_PREFIX_BYTES
-from .http_lanes import HTTP_STOP_LANE_ROUTES, HTTPLaneRouter, http_enqueued_at, lane_queue_ms
+from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
+from .http_lanes import (
+    HTTP_STOP_LANE_ROUTES,
+    HTTPLaneRouter,
+    _DeferredHTTPResponses,
+    http_enqueued_at,
+    lane_queue_ms,
+)
 from .multiprocess_http_transport import (
     HTTPBirthGateBusy,
     http_request_work_scope,
     original_http_birth,
     require_http_worker_source,
 )
+
+
+@dataclass(repr=False)
+class _DeferredHTTPResponse:
+    connection: socket.socket
+    client_address: tuple[str, int]
+    prefix: bytearray
+    owner_id: str
+    scope_key: tuple
+    watch: object
+    deadline: float
+    ready: bool = False
+
+
+# 只在原处理器运行期间接受连接移交，退出后不传播请求 Context。
+_deferred_handoff: ContextVar[list | None] = ContextVar('gateway_http_deferred_handoff', default=None)
 
 
 # 503 的正文不含任何用户身份，所有满载连接复用同一份有限报文。
@@ -142,6 +166,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._request_worker_failure = request_worker_failure
             self._request_drain_runtime = self._request_drain_runtime_origin = drain_runtime
             self._closing = threading.Event()
+            self._deferred = _DeferredHTTPResponses(self)
             super().__init__(
                 server_address,
                 request_handler_class,
@@ -167,7 +192,10 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         lanes = self._lanes
         control_pool = lanes._control_executor if lanes is not None else None
         control_workers = control_pool._max_workers if control_pool is not None else 0
+        parked, resuming = self._deferred.counts()
         return {
+            "parked_http_responses": parked,
+            "resuming_http_responses": resuming,
             "max_request_workers": self._request_executor._max_workers,
             "configured_max_request_workers": self.configured_max_request_workers,
             "max_outstanding_requests": self.max_outstanding_requests,
@@ -256,24 +284,120 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             return
         token = lane_queue_ms.set(int((start - enqueued_at) * 1000))
         enqueue_token = http_enqueued_at.set(enqueued_at)
+        handed_off = False
         try:
-            self._finish_http_request(request, client_address)
+            handed_off = self._finish_http_request(request, client_address)
         finally:
             http_enqueued_at.reset(enqueue_token)
             lane_queue_ms.reset(token)
-            self.shutdown_request(request)
+            if not handed_off:
+                self.shutdown_request(request)
 
-    def _finish_http_request(self, request, client_address):
+    def _finish_http_request(self, request, client_address) -> bool:
+        handoff = [request, None]
+        token = _deferred_handoff.set(handoff)
+        success = False
+        handed_off = False
         try:
             if self._request_drain_runtime is None and self._request_drain_runtime_origin is None:
                 self.finish_request(request, client_address)
             else:
                 with http_request_work_scope(self, request):
                     self.finish_request(request, client_address)
+            success = True
         except (TimeoutError, ConnectionError):
             pass
         except Exception:
             self.handle_error(request, client_address)
+        finally:
+            _deferred_handoff.reset(token)
+            if handoff[1] is not None:
+                handed_off = self._deferred.handoff(handoff[1], valid=success)
+        return handed_off
+
+    def defer_http_response(self, handler, body, *, owner_id, scope_key, watch, seconds):
+        """在原已认证 handler 完成后移交连接。恢复时原路由重新认证，票据不持有 handler。"""
+        handoff = _deferred_handoff.get()
+        if handoff is None or handoff[0] is not handler.connection or handoff[1] is not None:
+            return False
+        # 回放已解析的一条有界请求。保留原始身份头的顺序及重复字段，沿原认证规则重新判定。
+        if (int(handler.headers.get('Content-Length', '0')) > HTTP_READY_PREFIX_BYTES
+                or handler.headers.get('Transfer-Encoding') is not None):
+            return False
+        payload = hot_json.dumps(body, ensure_ascii=False).encode('utf-8')
+        lines = [handler.raw_requestline.rstrip(b'\r\n')]
+        retained = len(lines[0]) + len(payload)
+        for name, value in handler.headers.raw_items():
+            if name.casefold() in {'content-length', 'connection', 'expect'}:
+                continue
+            if '\r' in value or '\n' in value:
+                return False
+            line = f'{name}: {value}'.encode('iso-8859-1')
+            retained += len(line) + 2
+            if retained > HTTP_READY_PREFIX_BYTES:
+                return False
+            lines.append(line)
+        lines.extend((f'Content-Length: {len(payload)}'.encode('ascii'), b'Connection: close', b'', payload))
+        prefix = bytearray(b'\r\n'.join(lines))
+        if len(prefix) > HTTP_READY_PREFIX_BYTES:
+            return False
+        response = _DeferredHTTPResponse(handler.connection, handler.client_address, prefix,
+            owner_id, scope_key, watch, time.monotonic() + seconds)
+        try:
+            reserved = self._deferred.reserve(response)
+        except (HTTPBirthGateBusy, RuntimeError, OSError) as error:
+            handler._send_json(503, {"ok": False, "error_code": "GATEWAY_HTTP_PARK_UNAVAILABLE",
+                "message": f"HTTP 等候调度器无法启动（{type(error).__name__}），请用 wait=0 重读。",
+                "effect": "not_started"})
+            return True
+        if not reserved:
+            handler._send_json(503, {"ok": False, "error_code": "GATEWAY_HTTP_PARK_LIMIT",
+                "message": "HTTP 等候连接容量已满，请稍后重连，或用 wait=0 读取当前页。",
+                "effect": "not_started"})
+            return True
+        handler.close_connection = True
+        handoff[1] = response
+        return True
+
+    def _resume_deferred_http(self, response):
+        if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
+            response.prefix.clear()
+            self._reject_without_wait(response.connection)
+            self._deferred.finished(response)
+            return
+        try:
+            with self._lane_birth():
+                future = self._request_executor.submit(self._run_deferred_http, response)
+        except (HTTPBirthGateBusy, RuntimeError, OSError):
+            self._request_slots.release()
+            response.prefix.clear()
+            self._reject_without_wait(response.connection)
+            self._deferred.finished(response)
+            return
+        future.add_done_callback(lambda completed: self._deferred_http_done(response))
+
+    def _run_deferred_http(self, response):
+        if self._closing.is_set():
+            return
+        if time.monotonic() >= response.deadline + self.request_queue_timeout:
+            try:
+                response.connection.settimeout(0.2)
+                response.connection.sendall(_BUSY_RESPONSE)
+            except OSError:
+                pass
+            return
+        prefix, response.prefix = response.prefix, bytearray()
+        connection = PrefetchedSocket(response.connection, prefix)
+        connection.settimeout(self.request_socket_timeout)
+        self._finish_http_request(connection, response.client_address)
+
+    def _deferred_http_done(self, response):
+        try:
+            response.prefix.clear()
+            self.shutdown_request(response.connection)
+        finally:
+            self._request_slots.release()
+            self._deferred.finished(response)
 
     # LLM: A queued request cancelled during shutdown never reaches the worker,
     # so its socket must be closed here. Slot release happens exactly once for
@@ -364,6 +488,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
     # 函数用途: 停止接收新请求，取消尚未执行的排队请求并关闭监听套接字。
     def server_close(self) -> None:
         self._closing.set()
+        self._deferred.close()
         if self._lanes is not None:
             self._lanes.close()
         with self._reject_lock:
