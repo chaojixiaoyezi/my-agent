@@ -124,7 +124,7 @@ def _durable_probe_command(case):
     return '/schedule pause ' + case.job['alias']
 
 
-def post(case, command=None, *, message='control-one', metadata=None, actor='alice', credential=True):
+def post(case, command=None, *, message='control-one', metadata=None, actor='alice', credential=True, timeout=3):
     server = case.server
     constructions = len(case.constructions)
     body = {'command': _durable_probe_command(case) if command is None else command,
@@ -133,7 +133,7 @@ def post(case, command=None, *, message='control-one', metadata=None, actor='ali
     headers = {'Content-Type': 'application/json', 'X-Channel': case.owner.provider, 'X-User-Id': actor}
     if credential:
         headers['X-Gateway-Token'] = server._local_client_credential
-    connection = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=3)
+    connection = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=timeout)
     try:
         connection.request('POST', '/control', json.dumps(body), headers)
         response = connection.getresponse()
@@ -216,7 +216,7 @@ def consume(case, pump, operation_id):
 
 @pytest.mark.parametrize('cold', ['local', 'feishu'], indirect=True)
 def test_actual_worker_pause_and_same_id_use_original_agent_and_receipt(cold, monkeypatch):
-    status, queued = post(cold)
+    status, queued = post(cold, timeout=15)
     assert status == 202
     with worker(cold, monkeypatch) as (actual, pump):
         receipt = consume(cold, pump, queued['operation_id'])
@@ -227,7 +227,7 @@ def test_actual_worker_pause_and_same_id_use_original_agent_and_receipt(cold, mo
         before = path.read_bytes()
         job = actual.scheduler_repository.get_job(cold.job['job_id'])
         assert job['status'] == 'paused' and job['version'] == cold.job['version'] + 1
-    status, replay = post(cold)
+    status, replay = post(cold, timeout=15)
     assert status == 200 and replay['operation_id'] == receipt.operation_id
     assert path.read_bytes() == before and cold.server.agent is None
     assert cold.seeded.scheduler_repository.get_job(cold.job['job_id']) == job

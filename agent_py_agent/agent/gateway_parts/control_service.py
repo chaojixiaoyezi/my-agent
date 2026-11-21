@@ -269,6 +269,10 @@ def _control_command_decision(paths, scope, kind, turn_id, *, agent=None):
     from ..conversation.conversation_actor import Steer, Stop
     from .request_worker import gateway_conversation_scheduler
 
+    if kind == "stop_committed":
+        from .conversation_status_view import note_conversation_status_stop
+
+        note_conversation_status_stop(paths, scope)
     scheduler = gateway_conversation_scheduler(paths, agent)
     if scheduler is None:
         return None
@@ -503,6 +507,10 @@ def execute_gateway_conversation_control(
 ) -> ConversationControlResult:
     keep = _control_reply_keeps_host_paths(agent, scope)
     result = _dispatch_gateway_conversation_control(agent, paths, command, scope, preserve_host_paths=keep)
+    if command.kind == "stop" and result.ok and command.operation != "interrupt":
+        from .conversation_status_view import note_conversation_status_stop
+
+        note_conversation_status_stop(paths, scope)
     if keep and result.kind not in {"admin", "approve", "deny"}:
         return fast_replace(result, host_path_display="full")
     return result

@@ -14,7 +14,7 @@ from .control_service import (
     _scope_request_payload,
     build_gateway_status_snapshot,
 )
-from .read_views import ReadView, directory_stamp, register_gateway_read_view
+from .read_views import ReadView, directory_stamp, get_gateway_read_view, register_gateway_read_view
 from .request_worker import _resolve_request_owner_from_config, private_channel_identity
 
 _VIEW_INIT_LOCK = threading.Lock()
@@ -35,6 +35,21 @@ def _view(server):
             ))
             server.conversation_status_read_view = view
         return view
+
+
+def _scope_key(scope, owner):
+    owner_key = json.dumps((owner.provider, owner.owner_kind, owner.owner_id), ensure_ascii=False)
+    return owner_key, json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
+
+
+def note_conversation_status_stop(paths, scope):
+    """原停止提交只推进已有快照的写序号，不新建视图或访问持久存储。"""
+    if scope.resolved_owner is None:
+        return
+    view = get_gateway_read_view(paths, "conversation_status")
+    if view is not None:
+        owner_key, key = _scope_key(scope, scope.resolved_owner)
+        view.note_write(key, writer=key, owner=owner_key)
 
 
 def read_snapshot_conversation_control(server, scope) -> dict:
@@ -62,17 +77,21 @@ def read_snapshot_conversation_control(server, scope) -> dict:
     )
     if error := command_access_error(COMMAND_INDEX["status"], access, ""):
         return _unavailable(error, "当前身份或入口不能使用此命令。输入 /help 查看可用命令。")
-    owner_key = json.dumps((owner.provider, owner.owner_kind, owner.owner_id), ensure_ascii=False)
-    key = json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
+    owner_key, key = _scope_key(scope, owner)
     paths = server.paths
     view_scope = GatewayControlScope(scope.user_id, scope.channel, scope.conversation_id)
-    snapshot, meta = _view(server).read(
+    view = _view(server)
+    snapshot, meta = view.read(
         key, partial(build_gateway_status_snapshot, paths, view_scope, config, home_root, owner),
-        stamp=partial(directory_stamp, paths.inbox, paths.processing), owner=owner_key,
+        stamp=partial(directory_stamp, paths.inbox, paths.processing), owner=owner_key, reader=key,
     )
     if snapshot is None:
         result = _unavailable(
             "CONVERSATION_STATUS_SNAPSHOT_PENDING", "当前会话状态尚未发布，稍后重新查询。",
+        )
+    elif snapshot.applied_seq < view.write_references(owner_key, key)[0]:
+        result = _unavailable(
+            "CONVERSATION_STATUS_WRITE_PENDING", "本会话的停止已记录，状态快照尚待刷新，请重新查询。",
         )
     else:
         result = snapshot.data
