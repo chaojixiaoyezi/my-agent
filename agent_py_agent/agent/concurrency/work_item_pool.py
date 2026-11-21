@@ -316,6 +316,11 @@ class WorkItemPool:
         self._overflow_started = 0
         self._overflow_high_water = 0
 
+    def overflow_active(self) -> int:
+        """读取本进程的一次性线程债务，供原顶层准入做背压。"""
+        with self._lock:
+            return self._overflow_active
+
     def capacity_snapshot(self) -> dict[str, int]:
         """可供准入判断的聚合容量；只观察实际运行的一次性线程。"""
         with self._lock:

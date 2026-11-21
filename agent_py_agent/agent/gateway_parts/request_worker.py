@@ -38,6 +38,7 @@ from ..common import cache_capacity, hot_json
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..concurrency.interrupt import register_interruptible
+from ..concurrency.work_item_pool import MODEL_CALL_POOL, TOOL_WAIT_POOL
 from ..conversation.control_commands import (
     conversation_request_interrupt_name,
 )
@@ -371,6 +372,7 @@ class GatewayAdmission:
         request_id: str = "",
         lease_epoch: int = 0,
         execution_attempt_id: str = "",
+        overflow_workers: int = 0,
     ) -> str:
         if pre_acquire is not None:
             rejection = pre_acquire()
@@ -391,6 +393,8 @@ class GatewayAdmission:
                 return "owner_capacity"
             if conversation_key and self._per_conversation.get(conversation_key, 0) >= 1:
                 return "conversation_busy"
+            if overflow_workers and self._total + overflow_workers >= max(1, global_limit):
+                return "executor_overflow"
             self._per_user[user_key] = self._per_user.get(user_key, 0) + 1
             if conversation_key:
                 self._per_conversation[conversation_key] = (
@@ -819,6 +823,14 @@ def _admit_and_submit(
     # L02：结束目标/封存终态等记录事实在准入互斥之外读（受候选截止约束，锁忙按 target_turn_unavailable 排队）。
     blocked_reason = queued_steer_pre_acquire(paths, request.payload)
     if not blocked_reason:
+        execution_identity = gateway_conversation_execution_identity(request.payload)
+        overflow_workers = 0
+        if (request.payload.get("kind", "ask") == "ask" and not execution_identity["execution_attempt_id"]
+                and not request.payload.get("requeued_at")
+                and str(request.payload.get("priority") or "").strip().lower() != "recovery"
+                and not _steer_targets_turn(request.payload)):
+            # 只给可延后的新请求计入本进程实占的一次性线程，原停机、续片与 MP 持久准入口保持原责任。
+            overflow_workers = sum(pool.overflow_active() for pool in (MODEL_CALL_POOL, TOOL_WAIT_POOL))
         blocked_reason = admission.try_acquire_report(
             user_key,
             limits.user_inflight,
@@ -827,7 +839,8 @@ def _admit_and_submit(
             owner_limit=limits.owner_inflight or None,
             pool_can_acquire=partial(limits.pool_can_acquire, request.payload) if limits.pool_can_acquire is not None else None,
             request_id=request.path.stem,
-            **gateway_conversation_execution_identity(request.payload),
+            overflow_workers=overflow_workers,
+            **execution_identity,
         )
         if not blocked_reason and _steer_targets_turn(request.payload):
             # 目标回合可能在锁外读之后、占到会话名额之前结束；持名额复核一次，结束则归还名额走原过期收口。
