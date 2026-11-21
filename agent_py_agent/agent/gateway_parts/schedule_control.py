@@ -8,7 +8,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
-from ..scheduler.repository import SchedulerRepositoryError
+from ..scheduler.repository import SchedulerRepositoryError, SchedulerStateError
 from ..scheduler.schedule import ScheduleValidationError, _canonical_zone_name
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import OwnerIdentity
@@ -52,6 +52,8 @@ def monitor_counts(agent, scope):
                 'queued_rules':sum(r['status'] in {'queued','claimed'} for r in runs) if runs_known else None,
                 'waiting_rules':sum(r['status']=='waiting' for r in runs) if runs_known else None,
                 'load_error_codes':sorted(set(errors + run_errors))}
+    except SchedulerStateError as exc:
+        return {'unavailable': True, 'load_error_codes': [exc.error_code]}
     except (OSError, ValueError, AttributeError, SchedulerRepositoryError):
         return {'unavailable': True}
 
