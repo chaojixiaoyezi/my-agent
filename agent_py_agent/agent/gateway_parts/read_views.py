@@ -405,12 +405,17 @@ class ReadView:
         path = self._export_path(scope, owner=snapshot.owner)
         if path is None:
             return True
-        from .io import write_json_file_atomic
+        from ..common.json_io import write_private_text_file_atomic_unlocked
 
         try:
             payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_json_file_atomic(path, payload, blocking=False)
+            content = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+            maximum = READ_VIEW_EXPORT_OWNER_MAX_BYTES if snapshot.owner else READ_VIEW_EXPORT_MAX_BYTES
+            if len(content.encode('utf-8')) > maximum:
+                return True  # 当前内存视图完整，超过持久投影预算时保留上一份更旧的种子。
+            # 维护发布由本进程 per-scope 单飞负责；跨进程读只接受原子替换的完整文件。
+            # 普通持久状态锁与本投影无关，不制造随 scope 数量增长的锁侧车。
+            write_private_text_file_atomic_unlocked(path, content, replace_once=True)
             with os.scandir(path.parent) as entries:
                 others = []
                 for item in entries:
