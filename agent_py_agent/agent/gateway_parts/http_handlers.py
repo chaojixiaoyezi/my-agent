@@ -259,7 +259,7 @@ def _status_counts_view(server) -> ReadView:
         if view is None:
             view = server.status_request_counts_view = register_gateway_read_view(server.paths, ReadView(
                 "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
-                export_dir=server.paths.root / "read_views", defer_export=True))
+                export_dir=server.paths.root / "read_views"))
         return view
 
 

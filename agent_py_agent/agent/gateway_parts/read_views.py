@@ -79,12 +79,10 @@ class _Scope:
 #   build 返回 (data, coverage)；后台构建抛异常时保留旧快照并记 last_error（读元数据带 error，调用方可改为内联构建以暴露真实错误）。
 # 类用途: 管理某一类只读数据的快照发布、刷新调度、读己之写与导出。
 class ReadView:
-    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None,
-                 defer_export: bool = False) -> None:
+    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None) -> None:
         self.name = name
         self.refresh_interval_seconds = float(refresh_interval_seconds)
         self.export_dir = Path(export_dir) / name if export_dir is not None else None
-        self._defer_export = defer_export
         self._dirty: OrderedDict[str, None] = OrderedDict()
         self._exporting: set[str] = set()
         self._maintenance: OrderedDict[str, None] = OrderedDict()
@@ -311,16 +309,11 @@ class ReadView:
                 current = entry.snapshot = ViewSnapshot(
                     encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
                     built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
-                publish = changed and current.coverage == 'complete'
-                if self._defer_export and publish:
+                if export and self.export_dir is not None and changed and current.coverage == "complete":
                     self._dirty[entry.key] = None
-            else:
-                publish = False
             entry.last_error = ""
             entry.attempts += 1
             self._published.notify_all()
-        if publish and export and not self._defer_export:
-            self._export(entry.key, current)
         return current
 
     def _reserve_snapshot_locked(self, entry: _Scope, size: int) -> bool:

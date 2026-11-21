@@ -1446,7 +1446,7 @@ def _native_business_read_view(server):
         if view is None:
             view = server.business_read_view = register_gateway_read_view(server.paths, ReadView('business_roster',
                 refresh_interval_seconds=_BUSINESS_VIEW_REFRESH_SECONDS,
-                export_dir=Path(server.paths.root) / 'read_views', defer_export=True))
+                export_dir=Path(server.paths.root) / 'read_views'))
         return view
 
 
