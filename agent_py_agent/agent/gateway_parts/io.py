@@ -162,6 +162,9 @@ def write_json_file_atomic(
             except BlockingIOError as error:
                 # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
                 raise GatewayLockDeadlineExpired() from error
+        elif armed is not None and armed.cleanup:
+            # 已经有可恢复的原终答时，只尝试本次投影登记，不在执行工位等待它。
+            record_canonical_change(path, blocking=False, deadline=deadline)
         else:
             record_canonical_change(path, blocking=blocking, deadline=deadline)
         # 写前登记成功后保留已有恢复责任，并沿原调用合同完成 canonical 写入。
@@ -220,7 +223,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     except (BlockingIOError, InterruptedError) as exc:
         if isinstance(exc, GatewayLockDeadlineExpired):
             request = _gateway_request_deadline()
-            if request is not None and request.http:
+            if request is not None and (request.http or request.cleanup):
                 raise
         # LLM: BlockingIOError/InterruptedError 都是 OSError 子类，必须在下面的 catch-all 之前单独
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
@@ -419,6 +422,7 @@ class _GatewayRequestDeadline:
     http: bool = False
     started: bool = False
     response_committed: bool = False
+    cleanup: bool = False
     effect_reference: GatewayHTTPEffectReference | None = None
 
 
@@ -434,14 +438,15 @@ def _gateway_request_deadline() -> _GatewayRequestDeadline | None:
 
 
 @contextmanager
-def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueued_at: float | None = None):
+def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueued_at: float | None = None,
+                                   cleanup: bool = False):
     """沿用已有 HTTP 截止点。新线程不会继承其它线程的等待预算。"""
     existing = _gateway_request_deadline()
     if http and existing is not None and existing.http and not existing.response_committed:
         yield existing
         return
     start = time.monotonic() if enqueued_at is None else enqueued_at
-    record = _GatewayRequestDeadline(start + max(0.0, float(seconds)), threading.get_ident(), http)
+    record = _GatewayRequestDeadline(start + max(0.0, float(seconds)), threading.get_ident(), http, cleanup=cleanup)
     token = _REQUEST_DEADLINE.set(record)
     try:
         yield record
@@ -451,14 +456,19 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
 
 def gateway_request_remaining_seconds() -> float | None:
     record = _gateway_request_deadline()
-    if record is None or (not record.http and record.started):
+    if record is None or (not (record.http or record.cleanup) and record.started):
         return None
     return max(0.0, record.deadline - time.monotonic())
 
 
+def gateway_cleanup_deadline() -> float | None:
+    record = _gateway_request_deadline()
+    return record.deadline if record is not None and record.cleanup else None
+
+
 def _armed_request_deadline() -> _GatewayRequestDeadline | None:
     record = _gateway_request_deadline()
-    if record is None or (not record.http and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
+    if record is None or (not (record.http or record.cleanup) and (record.started or _GATEWAY_LOCK_DEPTH.get() > 0)):
         return None
     return record
 

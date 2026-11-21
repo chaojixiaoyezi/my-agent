@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1607,
+  "count": 1613,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1626,6 +1626,54 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "空闲长连接最长保留秒数：取最早断开（103 秒）以下留 40 秒余量；安全兜底，不进配置。"
+    },
+    {
+      "name": "PROVIDER_BACKOFF_MAX_KEYS_COUNT",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 256,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "一个进程可同时跟踪的供应商档案数；已占用的探针不会为新档案让位。"
+    },
+    {
+      "name": "PROVIDER_HALF_OPEN_POLL_SECONDS",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已有半开探针时，其他请求最早在此秒数后复查许可。"
+    },
+    {
+      "name": "PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "支持持久重排的请求在执行槽内等待退避的秒数上限。"
+    },
+    {
+      "name": "PROVIDER_SHARED_BACKOFF_BASE_SECONDS",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一供应商档案首次瞬态失败后，以此秒数为指数退避的起点并加入抖动。"
+    },
+    {
+      "name": "PROVIDER_SHARED_BACKOFF_MAX_SECONDS",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "本地计算的退避窗口上限（秒）；服务端给出的更长重试间隔仍优先。"
+    },
+    {
+      "name": "_BACKOFF_EXPONENT_MAX_COUNT",
+      "file": "agent_py_agent/agent/backends/provider_backoff.py",
+      "value": 16,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "限制连续探测失败时退避计算使用的指数，避免持续故障生成无界大整数。"
     },
     {
       "name": "_MIN_BUDGET_TOKENS",

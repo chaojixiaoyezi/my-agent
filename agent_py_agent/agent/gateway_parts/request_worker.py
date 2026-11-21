@@ -53,6 +53,7 @@ from .io import (
     GatewayJsonReadReport,
     GatewayLockDeadlineExpired,
     append_gateway_history_once,
+    gateway_cleanup_deadline,
     gateway_request_deadline_scope,
     gateway_response_path,
     read_json_file,
@@ -2106,7 +2107,8 @@ def gateway_conversation_execution_identity(payload: dict) -> dict[str, str | in
 # LLM: 供应商故障重排的统一出口：从响应标记读次数与错误码，调 recovery 写回队列；重排失败返回 False，
 #   由调用方照常收失败终态（不让请求卡死）。身份取响应里的请求编号，与 processing 文件同源。
 # 函数用途: 把带 provider_transient_resume 标记的请求重排回队列。
-def _requeue_provider_transient_resume(paths, processing_path, response, conversation_store) -> bool:
+def _requeue_provider_transient_resume(paths, processing_path, response, conversation_store, *,
+                                       expected_execution_attempt_id, expected_lease_epoch) -> bool:
     from .recovery import ProviderTransientResume, requeue_provider_transient_processing
 
     marker = response["provider_transient_resume"]
@@ -2118,6 +2120,11 @@ def _requeue_provider_transient_resume(paths, processing_path, response, convers
             resume_count=int(marker.get("resume_count") or 0),
             error_code=str(marker.get("error_code") or ""),
             conversation_store=conversation_store,
+            not_before_at=float(marker.get("not_before_at") or 0.0),
+            first_failed_at=float(marker.get("first_failed_at") or 0.0),
+            deadline_at=float(marker.get("deadline_at") or 0.0),
+            expected_execution_attempt_id=expected_execution_attempt_id,
+            expected_lease_epoch=expected_lease_epoch,
         ),
     )
 
@@ -2144,6 +2151,8 @@ def _retry_on_creation_guard_busy(operation):
     from ..common.runtime_gate_registry import SubagentCreationGuardBusy
 
     deadline = time.monotonic() + 30.0
+    if cleanup_deadline := gateway_cleanup_deadline():
+        deadline = min(deadline, cleanup_deadline)
     delay = 0.05
     max_delay = 1.0
     while True:
@@ -2186,7 +2195,12 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
     def attempt():
         source = current_request_execution_source("release")
         # Count0没有M/L登记，T内CG会阻塞，必须在原T/读取之前取得同一owner的CG。
-        with manager.creation_guard() if source is None else nullcontext(), gateway_short_transaction("release"):
+        if source is None:
+            guard = (manager.creation_guard(blocking=False) if gateway_cleanup_deadline() is not None
+                     else manager.creation_guard())
+        else:
+            guard = nullcontext()
+        with guard, gateway_short_transaction("release"):
             with gateway_turn_transition(paths, request_id) if source is None else nullcontext():
                 report = read_json_file_report(processing_path)
                 payload = report.payload
@@ -2283,6 +2297,55 @@ def _finish_claimed_gateway_request(
     expected_execution_attempt_id: str = "",
     expected_lease_epoch: int = 0,
 ) -> None:
+    deadline = response.pop("_provider_closeout_deadline_mono", None)
+    arguments = dict(conversation_store=conversation_store, execution_agent=execution_agent,
+        expected_execution_attempt_id=expected_execution_attempt_id, expected_lease_epoch=expected_lease_epoch)
+    if deadline is None or not expected_execution_attempt_id or not expected_lease_epoch:
+        _finish_claimed_gateway_request_impl(paths, processing_path, request_id, response, **arguments)
+        return
+
+    from .logging import _report_gateway_side_effect_error
+    from .terminal_closeout_intent import (
+        clear_committed_terminal_closeout,
+        read_closeout_processing_snapshot,
+        retain_terminal_closeout,
+    )
+
+    intent = None
+    try:
+        payload = read_closeout_processing_snapshot(paths, processing_path, request_id)
+        if (payload is not None and payload.get("id") == request_id
+                and payload.get("execution_attempt_id") == expected_execution_attempt_id
+                and payload.get("lease_epoch") == expected_lease_epoch):
+            intent = retain_terminal_closeout(paths, payload, response)
+    except (OSError, ValueError, DataCorruptionError) as error:
+        _report_gateway_side_effect_error("retain_gateway_terminal_closeout", request_id, error)
+    if intent is None:
+        # Without a recorded result the original worker still owns termination.
+        _finish_claimed_gateway_request_impl(paths, processing_path, request_id, response, **arguments)
+        return
+    with gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True):
+        try:
+            _finish_claimed_gateway_request_impl(paths, processing_path, request_id, response, **arguments)
+        except Exception as error:  # noqa: BLE001 原完成事实已落盘，不能把收尾错误当作另一个业务终答
+            _report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
+    try:
+        clear_committed_terminal_closeout(paths, payload, intent)
+    except OSError as error:
+        _report_gateway_side_effect_error("release_gateway_terminal_closeout", request_id, error)
+
+
+def _finish_claimed_gateway_request_impl(
+    paths: GatewayPaths,
+    processing_path: Path,
+    request_id: str,
+    response: dict,
+    *,
+    conversation_store: object | None = None,
+    execution_agent: SimpleAgent | None = None,
+    expected_execution_attempt_id: str = "",
+    expected_lease_epoch: int = 0,
+) -> None:
     response_id = str(response.get("id") or "").strip()
     if response_id != request_id:
         raise DataCorruptionError(
@@ -2307,12 +2370,25 @@ def _finish_claimed_gateway_request(
             _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id)
             return
     if isinstance(response.get("provider_transient_resume"), dict):
-        if _requeue_provider_transient_resume(paths, processing_path, response, conversation_store):
+        if _requeue_provider_transient_resume(paths, processing_path, response, conversation_store,
+                expected_execution_attempt_id=expected_execution_attempt_id, expected_lease_epoch=expected_lease_epoch):
             # 供应商临时故障自动续跑：回合不写终态，请求重排回队列（退避与累计次数在 recovery 里写）。
             _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id)
             return
         # 重排失败退回正常归档：标记只服务重排判定，先清掉，不让它落进终态响应与 responses 投影。
         response.pop("provider_transient_resume", None)
+        current = read_json_file_report(processing_path).payload
+        if current:
+            if ((expected_execution_attempt_id and current.get("execution_attempt_id") != expected_execution_attempt_id)
+                    or (expected_lease_epoch and current.get("lease_epoch") != expected_lease_epoch)):
+                return
+            outcome = current.get("execution_outcome")
+            if isinstance(outcome, dict) and outcome.get("status") == "unknown":
+                return
+            if current.get("cancel_requested"):
+                from .request_execution import _apply_cancelled_gateway_response
+
+                _apply_cancelled_gateway_response(response)
         # 退回路径按正常结束的回合收口插话（#7：回合结束、插话还挂着会占住会话通道）；terminalize
         # 正常归档时也会收口，这里先收覆盖归档失败（读不到请求文件等）的形态。
         _settle_fallback_turn_guidance(conversation_store, request_id)

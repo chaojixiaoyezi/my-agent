@@ -12,6 +12,7 @@ from ..settings.defaults import (
 from .anthropic import AnthropicCompatibleBackend
 from .base import BackendOptions, BaseBackend, EchoBackend, UnconfiguredBackend
 from .openai_chat import OpenAICompatibleBackend
+from .provider_backoff import provider_backoff_digest, provider_backoff_route_identity
 from .reasoning_control import resolved_reasoning_control
 from .structured_output_mode import resolved_structured_output
 
@@ -101,4 +102,16 @@ def get_backend(name: str, config: Any | None = None) -> BaseBackend:
         )
     # 连接、认证和采样仍用冻结options；只有已声明的live开关按请求读取同一个config。
     backend.config = config
+    sources = getattr(config, "config_sources", None) or {}
+    source = sources.get("model_name", {})
+    profile_id = str(source.get("profile_id") or "")
+    # 继承同一部署或共享档案的 owner 共用真实线路；只有本人目录的档案带本人发行者。
+    issuer = ()
+    if source.get("source") == "owner_model_profile" and profile_id and not profile_id.startswith("shared:"):
+        issuer = (getattr(config, "my_agent_owner_provider", ""), getattr(config, "my_agent_owner_id", ""))
+    backend._provider_backoff_profile = provider_backoff_digest(
+        issuer, profile_id, source.get("catalog_generation"), source.get("shared_generation"),
+        name, common.model_name, provider_backoff_route_identity(common.api_base),
+        sorted((key.lower(), value) for key, value in common.custom_headers.items()), auth_ref or common.api_key,
+    )
     return backend

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -25,6 +26,9 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from ..agent_core.runtime_mixin import RunParams
+from ..backends.errors import ProviderTransientError
+from ..backends.provider_backoff import current_provider_circuit_deadline, provider_retry_scope
+from ..backends.request_scope import provider_request_budget
 from ..command_catalog import system_slash_command_name
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.audit_lifecycle import (
@@ -63,6 +67,7 @@ from ..conversation.turn_resume_notice import PROVIDER_RESUME_LIMIT_NOTICE, turn
 from ..gateway_compact_context import build_gateway_compact_load_request
 from ..local_storage.diagnostics import local_store_stage_timing_scope
 from ..runtime_errors import DataCorruptionError, fallback_error_code
+from ..settings.runtime_guard_config import runtime_guard_data
 from ..tooling.mcp_client import sanitize_credentials
 from ..tooling.operation_verification import public_operation_verification
 from . import (
@@ -91,7 +96,11 @@ from .paths import (
     claimed_request_chunk_path,
     gateway_paths,
 )
-from .recovery import _gateway_request_attempts, provider_resume_count
+from .recovery import (
+    _gateway_request_attempts,
+    provider_resume_count,
+    provider_retry_recovery_times,
+)
 from .request_errors import (
     PROVIDER_TRANSIENT_TURN_RESUME_CODES,
     ActiveTurnOutcomeUncertainError,
@@ -1566,6 +1575,29 @@ def _copy_final_lease_fields(response: dict, request_path: Path) -> None:
     )
 
 
+def _provider_retry_budget(agent) -> float:
+    policy = getattr(agent, "runtime_guard_policy", None)
+    return float(runtime_guard_data(policy=policy)["provider_transient_auto_resume_total_budget_seconds"])
+
+
+def _provider_retry_scope_for(agent, request: dict, *, request_eligible=None):
+    first_failed_at, deadline_at = provider_retry_recovery_times(request)
+    budget = _provider_retry_budget(agent)
+    if deadline_at is None:
+        deadline_at = first_failed_at + budget if first_failed_at and budget else 0.0
+    elif deadline_at == 0 and first_failed_at:
+        # 已有明确不限时的首个失败属于原策略，后续配置不重置这一回合。
+        budget = 0.0
+    max_count = int(getattr(getattr(agent, "config", None), "provider_transient_turn_resume_max_count", 0) or 0)
+    try:
+        count = provider_resume_count(request)
+    except DataCorruptionError:
+        count = max_count
+    return provider_retry_scope(slot_release=count < max_count, deadline_wall=deadline_at,
+        resumed=first_failed_at > 0 or count > 0, first_failed_wall=first_failed_at,
+        budget_seconds=budget, request_eligible=request_eligible)
+
+
 # LLM: ask沿原会话链；内部background只消费已由原P3/P5认领的canonical来源，不从prompt分流或新增客户端kind，未知仍沿原异常出口。
 # 函数用途: 将原认领请求交给会话或后台真实消费者，用结构化运行结果更新运输响应。
 def _execute_gateway_request_body(context: dict, on_chunk) -> None:
@@ -1581,17 +1613,31 @@ def _execute_gateway_request_body(context: dict, on_chunk) -> None:
         response["error_code"] = "UNSUPPORTED_KIND"
         raise ValueError(f"unsupported gateway request kind: {kind or 'empty'}")
     try:
-        result = _run_gateway_ask(
-            request_context.GatewayAskRunContext(
-                context["agent"],
-                context["request"],
-                context["request_path"],
-                context["response_path"],
-                context["request_id"],
-                on_chunk,
-                context.get("stage_timings"),
-            )
-        )
+        def eligible():
+            return not request_binding.gateway_cancel_requested(context["request_path"], context["request_id"])
+
+        with _provider_retry_scope_for(context["agent"], context["request"], request_eligible=eligible) as retry:
+            try:
+                remaining = retry.deadline_wall - time.time() if retry.deadline_wall else None
+                if remaining is not None and remaining <= 0:
+                    error = ProviderTransientError("供应商重试截止已到，当前回合停止续跑")
+                    error.error_code = "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
+                    raise error
+                with provider_request_budget(remaining) if remaining is not None else nullcontext():
+                    result = _run_gateway_ask(
+                        request_context.GatewayAskRunContext(
+                            context["agent"],
+                            context["request"],
+                            context["request_path"],
+                            context["response_path"],
+                            context["request_id"],
+                            on_chunk,
+                            context.get("stage_timings"),
+                        )
+                    )
+            finally:
+                context["provider_closeout_deadline_mono"] = current_provider_circuit_deadline()
+                context["provider_replay_allowed"] = getattr(retry, "replay_allowed", True)
     except ValueError as exc:
         if str(exc) == _EMPTY_PROMPT_MESSAGE:
             response["error_code"] = "EMPTY_PROMPT"
@@ -1887,7 +1933,12 @@ def _handle_gateway_request(
         try:
             with _measure_gateway_stage(stage_timings, "execution_body_ms"):
                 _publish_gateway_turn_resumed(chunk_writer, context["request"], context["request_id"])
-                _execute_gateway_request_body({**context, "agent": agent}, chunk_writer)
+                execution_context = {**context, "agent": agent}
+                try:
+                    _execute_gateway_request_body(execution_context, chunk_writer)
+                finally:
+                    context["provider_closeout_deadline_mono"] = execution_context.get("provider_closeout_deadline_mono")
+                    context["provider_replay_allowed"] = execution_context.get("provider_replay_allowed", True)
         except Exception as exc:
             failure = exc
             # 取得车道前的让出（L01）与有进展的历史准备同属“业务未开始”：不记失败、不收口插话，交 worker 原代次回队。
@@ -1933,6 +1984,8 @@ def _handle_gateway_request(
     _finalize_gateway_response(context, response)
     _complete_gateway_request_audit(agent, context, request_path, response)
     turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
+    if deadline := context.get("provider_closeout_deadline_mono"):
+        response["_provider_closeout_deadline_mono"] = deadline
     return response
 
 
@@ -2041,7 +2094,7 @@ def _is_compact_transient_failure(exc: BaseException | None) -> bool:
 def _provider_transient_turn_resume_marker(
     agent, context, response: dict, chunk_writer, *, failure: Exception | None = None
 ) -> dict | None:
-    if response.get("ok") is not False:
+    if response.get("ok") is not False or context.get("provider_replay_allowed") is False:
         return None
     if request_binding.gateway_cancel_requested(context["request_path"], context["request_id"]):
         return None
@@ -2075,12 +2128,44 @@ def _provider_transient_turn_resume_marker(
         # 用满：不再续跑，但要让用户知道可以发“继续”手动接着做（TUI/IM 从 user_error/error 读同一句）。
         response.update({"user_error": PROVIDER_RESUME_LIMIT_NOTICE, "error": PROVIDER_RESUME_LIMIT_NOTICE})
         return None
-    return {
+    marker = {
         "schema_version": "gateway_provider_transient_resume.v1",
         "error_code": error_code or "TRANSIENT_ERROR",
         "resume_count": count + 1,
         "tool_rounds": tool_rounds,
     }
+    from ..backends.provider_backoff import provider_retry_plan
+
+    first_failed_at, deadline_at = provider_retry_recovery_times(context["request"])
+    plan = provider_retry_plan(failure)
+    if plan is not None and getattr(plan, "eligible", True) is False:
+        return None
+    now = time.time()
+    if not first_failed_at:
+        first_failed_at = plan.first_failed_at if plan is not None else now
+    if deadline_at is None:
+        budget = _provider_retry_budget(agent)
+        deadline_at = (plan.deadline_at if plan is not None and plan.deadline_at
+                       else first_failed_at + budget if first_failed_at and budget else 0.0)
+    not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
+    if deadline_at and max(now, not_before) >= deadline_at:
+        return None
+    marker.update(first_failed_at=first_failed_at, deadline_at=deadline_at)
+    if not_before:
+        marker["not_before_at"] = not_before
+    return marker
+
+
+# 函数用途: 沿异常因果链取回合级重试登记的最早持久重排时刻（墙钟），没有返回 0。
+def _provider_retry_not_before(failure: Exception | None) -> float:
+    current, seen = failure, set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        value = getattr(current, "provider_retry_not_before_at", None)
+        if type(value) in (int, float) and math.isfinite(value) and value > 0:
+            return float(value)
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return 0.0
 
 
 # LLM: 插话持久操作经 guidance 领域组件； 回合结束时未消费的 steer/guidance 必须收口（reject），否则残留消息占住

@@ -1,0 +1,172 @@
+"""保存 worker 已得到的原终答，供原 processing 恢复器在原 T 内核实并结清。"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import secrets
+import sys
+from functools import lru_cache
+
+from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
+from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
+from ..runtime_errors import DataCorruptionError
+from .io import validated_gateway_request_fingerprint
+from .multiprocess_executor_ledger import _durable_namespace
+from .multiprocess_generation_metadata import _publish_generation_path, _write_complete_generation
+
+_SCHEMA = "gateway_terminal_closeout_intent.v1"
+
+
+def _digest(value) -> str:
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _path(paths, request_id, attempt_id):
+    key = _digest((request_id, attempt_id))
+    return paths.root / "terminal_closeout_intents" / key[:2] / f"{key}.json"
+
+
+def _identity(payload):
+    return (payload.get("id"), payload.get("execution_attempt_id"), payload.get("lease_epoch"),
+            payload.get("lease_owner"))
+
+
+def read_closeout_processing_snapshot(paths, path, request_id):
+    if path != paths.processing / f"{request_id}.json":
+        raise DataCorruptionError("terminal closeout snapshot does not match the processing path")
+    return _read_snapshot(paths, path)
+
+
+def _read_snapshot(paths, path):
+    raw = read_bytes_beneath(
+        paths.root, path.relative_to(paths.root).parts, snapshot_retries=0 if os.name == "nt" else 2,
+    )
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise DataCorruptionError("terminal closeout snapshot must be a JSON object")
+    return value
+
+
+def _publish_once(paths, path, record):
+    if os.name == "nt":
+        # Windows 的 rename 自带目标已存在拒绝语义。
+        temporary = path.with_name(f".{path.name}.tmp-{secrets.token_hex(16)}")
+        try:
+            write_private_json_file_atomic_unlocked(temporary, record)
+            try:
+                os.rename(temporary, path)
+            except FileExistsError:
+                _require_same_record(paths, path, record)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return
+    parts = path.relative_to(paths.root).parts
+    _durable_namespace(paths.root, parts[:-1])
+    directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
+    temporary = f".{path.name}.tmp-{secrets.token_hex(16)}"
+    try:
+        content = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
+        descriptor = _openat_file(directory, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            _write_complete_generation(descriptor, content)
+        finally:
+            os.close(descriptor)
+        try:
+            _publish_exclusive(directory, temporary, path.name)
+        except FileExistsError:
+            _require_same_record(paths, path, record)
+        os.fsync(directory)
+    finally:
+        try:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(directory)
+
+
+@lru_cache(maxsize=1)
+def _linux_rename_noreplace():
+    import ctypes
+
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "terminal closeout requires atomic no-replace publication")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    return rename
+
+
+def _publish_exclusive(directory, temporary, destination):
+    if not sys.platform.startswith("linux"):
+        _publish_generation_path(directory, temporary, destination)
+        return
+    import ctypes
+
+    # Linux RENAME_NOREPLACE，避免 link 发布期间产生 strict snapshot 会拒绝的双链接窗口。
+    if _linux_rename_noreplace()(directory, os.fsencode(temporary), directory, os.fsencode(destination), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
+
+
+def _require_same_record(paths, path, record):
+    if _digest(_read_snapshot(paths, path)) != _digest(record):
+        raise DataCorruptionError("existing terminal closeout intent conflicts with the original result") from None
+
+
+def retain_terminal_closeout(paths, request, response):
+    request_id, attempt_id, epoch, owner = _identity(request)
+    if (not request_id or not attempt_id or type(epoch) is not int or epoch <= 0
+            or not owner or response.get("id") != request_id or request.get("status") != "processing"):
+        raise DataCorruptionError("terminal closeout intent requires an exact processing lease")
+    path = _path(paths, request_id, attempt_id)
+    record = {"schema_version": _SCHEMA, "request_id": request_id, "execution_attempt_id": attempt_id,
+              "lease_epoch": epoch, "lease_owner": owner,
+              "request_fingerprint": validated_gateway_request_fingerprint(request, request_id),
+              "response": response, "response_sha256": _digest(response)}
+    _publish_once(paths, path, record)
+    return path
+
+
+def read_terminal_closeout(paths, request):
+    request_id, attempt_id, epoch, owner = _identity(request)
+    if not request_id or not attempt_id or type(epoch) is not int or epoch <= 0 or not owner:
+        return None
+    path = _path(paths, request_id, attempt_id)
+    if not path.exists():
+        return None
+    record = _read_snapshot(paths, path)
+    if record is None:
+        return None
+    if (record.get("schema_version") != _SCHEMA
+            or (record.get("request_id"), record.get("execution_attempt_id"), record.get("lease_epoch"),
+                record.get("lease_owner")) != (request_id, attempt_id, epoch, owner)
+            or record.get("request_fingerprint") != validated_gateway_request_fingerprint(request, request_id)
+            or not isinstance(record.get("response"), dict) or record["response"].get("id") != request_id
+            or record.get("response_sha256") != _digest(record["response"])):
+        raise DataCorruptionError("terminal closeout intent does not match the exact processing lease or response")
+    return path, dict(record["response"])
+
+
+def clear_committed_terminal_closeout(paths, request, intent_path):
+    request_id, attempt_id, epoch, owner = _identity(request)
+    terminal = read_json_object_report(paths.terminal / f"{request_id}.json", context="gateway.terminal_closeout.committed")
+    if (terminal.load_error is None and terminal.payload.get("schema_version") == "gateway_terminal_request.v1"
+            and _identity(terminal.payload) == (request_id, attempt_id, epoch, owner)):
+        intent_path.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def reap_terminal_closeout(paths, request):
+    request_id, attempt_id, epoch, owner = _identity(request)
+    if request_id and attempt_id and epoch and owner:
+        intent_path = _path(paths, request_id, attempt_id)
+        if intent_path.is_file():
+            clear_committed_terminal_closeout(paths, request, intent_path)

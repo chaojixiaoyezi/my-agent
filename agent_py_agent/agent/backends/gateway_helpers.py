@@ -18,7 +18,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..common import hot_json
@@ -48,6 +48,16 @@ from .keepalive_transport import (
     keepalive_target,
     pooled_urlopen,
     release_pooled_response,
+)
+from .provider_backoff import (
+    check_current_provider_retry_start,
+    current_provider_circuit_deadline,
+    finish_provider_transport_failure,
+    mark_provider_transport_started,
+    note_provider_endpoint,
+    note_provider_transport_failure_time,
+    provider_attempt_controls_transport_retries,
+    provider_transport_scope,
 )
 from .provider_send_gate import provider_send_attempt
 from .request_scope import acquire_provider_request, release_provider_response
@@ -182,6 +192,7 @@ class GatewayRequest:
     provider_max_concurrent_requests: int = 0
     # Optional host-owned Responses routing observer; None preserves every other protocol's HTTP behavior and bytes.
     response_headers_observer: Any | None = field(default=None, repr=False, compare=False)
+    backoff_profile: str = field(default="", repr=False, compare=False)
 
     # LLM: 新限制在信封创建时校验，不修改共享 backend 或普通请求默认值；校验失败不产生网络副作用。
     # 许可请求另须零重试、禁止重定向且有绝对期限，由同一校验入口拒绝。
@@ -329,10 +340,13 @@ def _retry_unlabeled_rejection(operation):
 
 # LLM: 严格请求从发送前到 JSON 解析后共享绝对 deadline；普通请求保留原两层重试，显式重试只在 open 单层计数。
 # 函数用途: 发送并完整解析非流式 JSON，超限/到期拒绝半份或迟到结果，关闭响应后沿原错误类型返回。
-def post_json(
-    request: GatewayRequest,
-) -> dict[str, Any]:
+def post_json(request: GatewayRequest) -> dict[str, Any]:
     """POST JSON and normalize provider/network failures into typed exceptions."""
+    with provider_transport_scope():
+        return _post_json(request)
+
+
+def _post_json(request: GatewayRequest) -> dict[str, Any]:
     _require_api_key(request.api_key)
     remaining_deadline_seconds(request.deadline)
 
@@ -341,9 +355,10 @@ def post_json(
     # 函数用途: 完成一次有界 HTTP 正文读取，所有出口释放当前响应。
     def _once() -> bytes:
         with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
+            effective = _with_circuit_deadline(request)
             with _provider_interrupt_callback(response_guard.abort):
-                with _request_deadline_scope(request, response_guard):
-                    return finish_body_read(resp, read_response_body(resp, request))
+                with _request_deadline_scope(effective, response_guard):
+                    return finish_body_read(resp, read_response_body(resp, effective))
 
     try:
         raw = _retry_unlabeled_rejection(_once) if request.max_retries is None else _once()
@@ -406,6 +421,11 @@ def post_stream_iter(
 # 函数用途: 统一 SSE 异常；把 HTTP 半途断流归到网络恢复，用户停止不进入重连。
 def _post_stream_lines(request: GatewayRequest) -> Iterator[str]:
     """Shared streaming implementation used by list and iterator callers."""
+    with provider_transport_scope():
+        yield from _post_stream_lines_bound(request)
+
+
+def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
     request.payload["stream"] = True
     _require_api_key(request.api_key)
     try:
@@ -427,6 +447,7 @@ def _post_stream_lines(request: GatewayRequest) -> Iterator[str]:
 # 函数用途: 读取模型流并及时收回超时连接；因超时关闭产生的断流仍记真实超时阶段。
 def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
     with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
+        request = _with_circuit_deadline(request)
         with _provider_interrupt_callback(response_guard.abort):
             if _provider_is_interrupted():
                 raise InterruptedError("模型接口流式请求已被用户停止")
@@ -766,16 +787,24 @@ def _physical_admission_enabled(request):
     return request.provider_max_concurrent_requests > 0 or configured()
 
 
+def _with_circuit_deadline(request: GatewayRequest) -> GatewayRequest:
+    cutoff = current_provider_circuit_deadline()
+    if cutoff is None or (request.deadline is not None and request.deadline <= cutoff):
+        return request
+    return replace(request, deadline=cutoff)
+
+
 # LLM: 显式 max_retries 是整次 HTTP 调用的唯一重试计数；None 维持普通请求既有策略，期限耗尽前不再发请求。
 # 函数用途: 每次重试先取得物理名额再执行有限次 HTTP open；零重试仍在每次物理发送前生效。
 def _open_gateway_request(request: GatewayRequest):
     schedule = request.retry_backoff_seconds or _RETRYABLE_HTTP_DELAYS_SECONDS
     last_attempt = len(schedule) if request.max_retries is None else request.max_retries
     for attempt in range(last_attempt + 1):
-        remaining_deadline_seconds(request.deadline)
-        response = (_gateway_admitted_attempt(request, attempt, last_attempt)
-                    if _physical_admission_enabled(request)
-                    else _gateway_request_attempt(request, attempt, last_attempt))
+        current = _with_circuit_deadline(request)
+        remaining_deadline_seconds(current.deadline)
+        response = (_gateway_admitted_attempt(current, attempt, last_attempt)
+                    if _physical_admission_enabled(current)
+                    else _gateway_request_attempt(current, attempt, last_attempt))
         if response is not None:
             return response
     raise RuntimeError("unreachable gateway retry state")
@@ -802,8 +831,11 @@ def _gateway_admitted_attempt(request: GatewayRequest, attempt: int, last_attemp
 # Responses可选响应头观察者只接收宿主响应头；失败不改变请求或重试，默认None保持其它协议不变。
 # 函数用途: 在准入完成后发送一次连接及响应头请求，登记真实失败或有限退避，不重放半截正文。
 def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt: int, *, provider_lease=None):
+    request = _with_circuit_deadline(request)
     req = _urllib_request(request)
     remaining_deadline_seconds(request.deadline)
+    note_provider_endpoint(request.url, profile=request.backoff_profile,
+                           credential="" if request.backoff_profile else request.api_key, reserve_only=True)
     if request.send_permit is not None:
         # 许可拒绝抛 ProviderSendRefused（不属于下面的网络异常族）；观察者抛错也无法越过这一步。
         request.send_permit.admit(provider_send_attempt(req, request.payload, attempt))
@@ -824,6 +856,8 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
         )
     _admit_provider_attempt(base_event)
     timing = _attempt_timing(base_event, req)
+    check_current_provider_retry_start()
+    mark_provider_transport_started()
     _emit_provider_attempt({**base_event, "status": "started"}, timing)
     try:
         response = (_gateway_urlopen(req, request, provider_lease=provider_lease)
@@ -831,7 +865,16 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
-        retry_scheduled = _request_http_retry(exc, request, attempt, last_attempt)
+        controlled = provider_attempt_controls_transport_retries()
+        if exc.code == 429:
+            note_provider_transport_failure_time()
+        elif exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500:
+            note_provider_transport_failure_time()
+            after = _retry_after_header_seconds(exc)
+            finish_provider_transport_failure(minimum_delay=min(after or 0.0, _MAX_RETRY_AFTER_SECONDS))
+        retry_scheduled = _request_http_retry(exc, _with_circuit_deadline(request), attempt, last_attempt)
+        if controlled and (exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500):
+            retry_scheduled = False
         retry_wait_seconds = _retry_delay_seconds(exc, attempt, request=request) if retry_scheduled else 0.0
         _emit_provider_attempt(
             {
@@ -853,6 +896,10 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
     except _NETWORK_IO_ERRORS as exc:
         retry_scheduled = _should_retry_network_error(exc, attempt, last_attempt)
         stale = getattr(exc, "stale_reused_connection", False) is True
+        if not stale and _is_transient_network_error(exc):
+            finish_provider_transport_failure()
+            if provider_attempt_controls_transport_retries():
+                retry_scheduled = False
         retry_wait_seconds = (0.0 if stale else _network_retry_delay_seconds(attempt, request=request)) if retry_scheduled else 0.0
         _emit_provider_attempt(
             {
@@ -903,9 +950,9 @@ def _attempt_timing(base_event: dict[str, object], req: urllib.request.Request) 
 # LLM: 重试退避不得绕过请求绝对期限；仍复用原可中断等待，不新增定时任务或给下一次重置预算。
 # 函数用途: 最多等待剩余预算，退避期间到期就结束整次请求。
 def _request_retry_wait(request: GatewayRequest, seconds: float) -> None:
-    remaining = remaining_deadline_seconds(request.deadline)
+    remaining = remaining_deadline_seconds(_with_circuit_deadline(request).deadline)
     _provider_retry_wait(min(seconds, remaining) if remaining is not None else seconds)
-    remaining_deadline_seconds(request.deadline)
+    remaining_deadline_seconds(_with_circuit_deadline(request).deadline)
 
 
 # LLM: 零重试错误立即结束；只跳过开启限流时已在名额内消费的缓存，默认关仍走原严格正文清理合同。

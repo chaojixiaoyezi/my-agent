@@ -109,8 +109,8 @@ class SubAgentManager(SubagentKernelMixin):
 
     # LLM: 创建、换轮、插话预留和取消共用原 owner 文件锁；同线程嵌套复用，禁止锁内等待模型、启动探测或进程退出。
     # 函数用途: 返回子代理短事务边界，避免旧停止覆盖新执行轮或漏掉正在落盘的孩子。
-    def creation_guard(self):
-        return subagent_creation_guard(self.workspace)
+    def creation_guard(self, *, blocking: bool = True):
+        return subagent_creation_guard(self.workspace, blocking=blocking)
 
     def log_local_record(
         self,

@@ -20,6 +20,7 @@ processing liveness 直接读取 lease_service，不再经过 runtime 聚合层�
 import json
 import math
 import time
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -282,12 +283,63 @@ def _recover_one_processing_request(
         or payload.get("schema_version") == "gateway_terminal_request.v1"
         or payload.get("capability_closeout") is not None
     ):
-        return recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
+        action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
+        if action == "archived":
+            from .terminal_closeout_intent import reap_terminal_closeout
+
+            reap_terminal_closeout(paths, payload)
+        return action
+    if payload.get("status") == "processing":
+        from .terminal_closeout_intent import read_terminal_closeout
+
+        if read_terminal_closeout(paths, payload) is not None:
+            return recover_stale_processing(paths, request_path, payload, context, _recover_terminal_closeout)
     if not _processing_request_stale(payload, request_path, context):
         return ""
     if payload.get("status") == "pending":
         return recover_stale_processing(paths, request_path, payload, context, _finish_interrupted_queue_move)
     return recover_stale_processing(paths, request_path, payload, context, _settle_stale_processing)
+
+
+# 恢复只消费已发生效果的准确原回执，锁内重新核当前执行代次、内容指纹和答复摘要。
+def _recover_terminal_closeout(paths, path, payload, context):
+    from .multiprocess_processing_recovery import processing_metadata_scope
+    from .request_worker import _finish_claimed_gateway_request_impl
+    from .terminal_closeout_intent import clear_committed_terminal_closeout, read_terminal_closeout
+
+    with processing_metadata_scope(paths, path.stem):
+        report = read_json_file_report(path, context="gateway.recovery.terminal_closeout.claim")
+        current = report.payload
+        if (report.load_error is not None or current.get("status") != "processing"
+                or current.get("id") != path.stem
+                or current.get("execution_attempt_id") != payload.get("execution_attempt_id")
+                or current.get("lease_epoch") != payload.get("lease_epoch")):
+            return ""
+        intent = read_terminal_closeout(paths, current)
+        if intent is None:
+            return ""
+        outcome = current.get("execution_outcome")
+        if isinstance(outcome, dict) and outcome.get("status") == "unknown":
+            return ""
+        intent_path, response = intent
+        if current.get("cancel_requested"):
+            from .request_execution import _apply_cancelled_gateway_response
+
+            _apply_cancelled_gateway_response(response)
+
+    from ..common.request_execution_ports import current_request_execution_source
+    from .request_worker import _resolve_request_agent
+
+    with ExitStack() as stack:
+        agent = context.agent
+        if agent is not None and current_request_execution_source("release") is None:
+            agent = _resolve_request_agent(agent, current, stack)
+        _finish_claimed_gateway_request_impl(paths, path, path.stem, response,
+            execution_agent=agent, conversation_store=(getattr(agent, 'conversation_store', None)
+                or _recovery_conversation_store(context.agent, current)),
+            expected_execution_attempt_id=current["execution_attempt_id"],
+            expected_lease_epoch=current["lease_epoch"])
+    return "archived" if clear_committed_terminal_closeout(paths, current, intent_path) else ""
 
 
 # LLM: 只完成已落盘pending的运输，不重算恢复预算、不变执行/owner身份；原MP来源仍由外层核准，T内全文CAS且不覆盖inbox/terminal。
@@ -1201,6 +1253,12 @@ class ProviderTransientResume:
     resume_count: int
     error_code: str
     conversation_store: object | None = None
+    # 2.6：回合为共享退避让出执行槽时登记的最早重排时刻（墙钟）；0 表示只按续跑阶梯退避。
+    not_before_at: float = 0.0
+    first_failed_at: float = 0.0
+    deadline_at: float = 0.0
+    expected_execution_attempt_id: str = ""
+    expected_lease_epoch: int = 0
 
 
 # LLM: 供应商临时故障的回合级重排：请求保留同一身份写回 inbox（status=pending、priority=recovery、
@@ -1214,7 +1272,16 @@ def requeue_provider_transient_processing(
     request_id: str,
     resume: ProviderTransientResume,
 ) -> bool:
+    from .multiprocess_execution import current_worker_execution
+    from .request_binding import GatewayActiveTurnTransition
+
     try:
+        # 多进程沿当前 worker/coordinator 的原 P5 发布门，P3 保持占用。
+        if current_worker_execution() is not None:
+            transition = GatewayActiveTurnTransition(processing_path, request_id, resume.expected_execution_attempt_id)
+            return transition("requeue", lambda: _provider_transient_requeue_locked(
+                paths, processing_path, request_id, resume,
+            ))
         with gateway_turn_transition(paths, request_id):
             return _provider_transient_requeue_locked(paths, processing_path, request_id, resume)
     except OSError as exc:
@@ -1237,14 +1304,58 @@ def _provider_transient_requeue_locked(
     if report.load_error is not None or not isinstance(report.payload, dict):
         return False
     fresh = report.payload
+    if (processing_path != paths.processing / f"{request_id}.json"
+            or not _provider_retry_owns_processing(fresh, request_id, resume)
+            or fresh.get("cancel_requested")
+            or fresh.get("turn_phase", "open") != "open"):
+        return False
+    target = paths.inbox / processing_path.name
+    if target.exists() or gateway_terminal_exists(paths, processing_path.name):
+        return False
     dead_attempt_id = str(fresh.get("execution_attempt_id") or "").strip()
-    _release_dead_attempt_guidance(
-        resume.conversation_store, request_id, dead_attempt_id=dead_attempt_id
-    )
     requeued = _provider_transient_requeued_payload(fresh, request_id, dead_attempt_id, resume)
+    deadline_at = requeued["active_turn_recovery"]["provider_retry_deadline_at"]
+    if deadline_at and requeued["not_before_at"] >= deadline_at:
+        return False
+    _release_dead_attempt_guidance(resume.conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     write_json_file_atomic(processing_path, requeued)
-    processing_path.replace(paths.inbox / processing_path.name)
+    processing_path.replace(target)
+    if isinstance(fresh.get("conversation_claim"), dict):
+        from .request_worker import pin_gateway_conversation
+
+        pin_gateway_conversation(requeued, request_id, thread_id=str(fresh["conversation_claim"].get("thread_id") or ""))
     return True
+
+
+def _provider_retry_owns_processing(payload: dict, request_id: str, resume: ProviderTransientResume) -> bool:
+    outcome = payload.get("execution_outcome")
+    return (
+        payload.get("id") == request_id
+        and payload.get("status") == "processing"
+        and (not resume.expected_execution_attempt_id
+             or payload.get("execution_attempt_id") == resume.expected_execution_attempt_id)
+        and (not resume.expected_lease_epoch or payload.get("lease_epoch") == resume.expected_lease_epoch)
+        and (not isinstance(outcome, dict) or outcome.get("status") != "unknown")
+    )
+
+
+# LLM: 跨多次供应商故障重排保留最早一次的时刻，作为回合级重试的统一请求期限起点；坏值按本次时刻重新起算。
+# 函数用途: 取本请求首次因供应商故障重排的时刻（墙钟）。
+def provider_retry_recovery_times(payload: dict) -> tuple[float, float | None]:
+    marker = payload.get("active_turn_recovery")
+    if (not isinstance(marker, dict) or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or marker.get("request_id") != payload.get("id")):
+        return 0.0, None
+    first_failed = _valid_provider_retry_time(marker.get("provider_first_failed_at"))
+    deadline = marker.get("provider_retry_deadline_at")
+    if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline < 0:
+        return first_failed, None
+    # 尚未发送的排队请求可只有 due；第一次真实失败才开始计时。
+    return first_failed, float(deadline) if first_failed or deadline else None
+
+
+def _valid_provider_retry_time(value) -> float:
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
 
 # LLM: 重排请求的字段构造保持纯函数：status/priority/退避/恢复标记与正MP运输来源一次写全，lease 字段全部清掉；
@@ -1257,13 +1368,20 @@ def _provider_transient_requeued_payload(
     resume: ProviderTransientResume,
 ) -> dict:
     now = time.time()
+    first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
+    if not first_failed_at:
+        first_failed_at = min(now, _valid_provider_retry_time(resume.first_failed_at))
+    if deadline_at is None:
+        deadline_at = _valid_provider_retry_time(resume.deadline_at)
+    due = max(now + _provider_transient_resume_delay(resume.resume_count),
+              _valid_provider_retry_time(resume.not_before_at))
     requeued = dict(fresh)
     requeued.update(
         {
             "status": "pending",
             "priority": "recovery",
             "requeued_at": now,
-            "not_before_at": now + _provider_transient_resume_delay(resume.resume_count),
+            "not_before_at": due,
             "last_error": f"provider transient failure: {resume.error_code}",
             "active_turn_recovery": {
                 "schema_version": _ACTIVE_TURN_RECOVERY_SCHEMA,
@@ -1271,11 +1389,17 @@ def _provider_transient_requeued_payload(
                 "dead_execution_attempt_id": dead_attempt_id,
                 "requeued_at": now,
                 "first_eligible_at": _recovery_first_eligible_at(
-                    fresh, now + _provider_transient_resume_delay(resume.resume_count),
+                    fresh, due,
                 ),
                 "cause": "provider_transient_resume",
                 "unplanned_resume_count": _unplanned_resume_count(fresh),
                 "provider_resume_count": max(0, int(resume.resume_count)),
+                "provider_first_failed_at": first_failed_at,
+                "provider_retry_deadline_at": deadline_at,
+                "provider_pin_execution": {
+                    "execution_attempt_id": dead_attempt_id,
+                    "lease_epoch": _gateway_lease_epoch(fresh),
+                },
             },
         }
     )
@@ -1318,7 +1442,7 @@ def _active_turn_recovery_marker(
     fresh: dict,
     context: _RecoveryContext,
 ) -> dict:
-    return {
+    marker = {
         "schema_version": _ACTIVE_TURN_RECOVERY_SCHEMA,
         "request_id": request_id,
         "dead_execution_attempt_id": dead_attempt_id,
@@ -1332,6 +1456,15 @@ def _active_turn_recovery_marker(
         ),
         "provider_resume_count": provider_resume_count(fresh),
     }
+
+    first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
+    if first_failed_at:
+        marker["provider_first_failed_at"] = first_failed_at
+    if deadline_at is not None:
+        marker["provider_retry_deadline_at"] = deadline_at
+    if pin_identity := _provider_recovery_pin_execution(fresh):
+        marker["provider_pin_execution"] = pin_identity
+    return marker
 
 
 def _recovery_first_eligible_at(payload: dict, next_eligible_at: float) -> float:
@@ -1556,6 +1689,12 @@ def _commit_gateway_terminal_request(
             path.unlink()
             release_moved_lock_sidecar(path)
 
+    from .terminal_closeout_intent import reap_terminal_closeout
+
+    try:
+        reap_terminal_closeout(paths, terminal_payload)
+    except OSError as error:
+        _report_gateway_side_effect_error("release_gateway_terminal_closeout", request_id, error)
     other_folder = paths.failed if target_dir == paths.done else paths.done
     other_projection = other_folder / f"{request_id}.json"
     if other_projection.exists():
@@ -1696,7 +1835,7 @@ def _finish_gateway_conversation_claim(
     )
 
     identity = gateway_conversation_execution_identity(payload)
-    conversation_store.claims.finish({
+    finish_request = {
         "thread_id": binding["thread_id"],
         "expected_gateway_execution_identity": identity,
         "expected_task_id": binding["task_id"],
@@ -1705,9 +1844,33 @@ def _finish_gateway_conversation_claim(
             payload.get("status"), "finished",
         ),
         "runtime_facts": {"execution_source": "gateway", "request_id": request_id},
-    })
+    }
+    finished = conversation_store.claims.finish(finish_request)
     if release_pin:
         release_gateway_conversation_pin(payload, request_id)
+        # 截止或取消可能在新执行取得会话车道之前结束。终态只可结清请求仍引用的旧代次。
+        previous = _provider_recovery_pin_execution(payload)
+        if previous and previous != identity:
+            if finished is None:
+                conversation_store.claims.finish({**finish_request, "expected_gateway_execution_identity": previous})
+            release_gateway_conversation_pin(payload, request_id,
+                expected_attempt_id=previous["execution_attempt_id"], expected_lease_epoch=previous["lease_epoch"])
+
+
+def _provider_recovery_pin_execution(payload: dict) -> dict | None:
+    marker = payload.get("active_turn_recovery")
+    if (not isinstance(marker, dict) or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or marker.get("request_id") != payload.get("id")):
+        return None
+    identity = marker.get("provider_pin_execution")
+    if not isinstance(identity, dict):
+        return None
+    attempt = identity.get("execution_attempt_id")
+    epoch = identity.get("lease_epoch")
+    if (not isinstance(attempt, str) or not attempt or type(epoch) is not int
+            or not 0 < epoch <= _gateway_lease_epoch(payload)):
+        return None
+    return {"execution_attempt_id": attempt, "lease_epoch": epoch}
 
 
 # LLM: 插话持久操作经 guidance 领域组件； Sole terminal transition seals the response before exact claim/guidance cleanup. Failed
@@ -2179,7 +2342,9 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
     )
     requeued = dict(fresh)
     if context.startup and not context.planned_restart:
-        requeued["not_before_at"] = context.now + 10
+        due = max(context.now + 10, _valid_provider_retry_time(fresh.get("not_before_at")))
+        _, deadline_at = provider_retry_recovery_times(fresh)
+        requeued["not_before_at"] = min(due, deadline_at) if deadline_at else due
     requeued.update(
         {
             "status": "pending",

@@ -82,7 +82,8 @@ class _OAuthMixin:
             timeout=stream_call_timeout(self.request_timeout, deadline),
             connect_timeout=self.connect_timeout, first_event_timeout=options.first_event_timeout_seconds,
             deadline=deadline, allow_redirects=False,
-            provider_max_concurrent_requests=self.provider_max_concurrent_requests)
+            provider_max_concurrent_requests=self.provider_max_concurrent_requests,
+            backoff_profile=self.provider_backoff_profile())
         if isinstance(self, OpenAIResponsesBackend) and self.auth_ref["mode"] != "chatgpt":
             return self._prepare_http_responses_request(request)
         return request

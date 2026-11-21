@@ -73,7 +73,10 @@ def _profile_backend(agent: object, config: object):
         "temperature", "top_p", "stream_enabled", "anthropic_prompt_cache_enabled", "request_timeout",
         "model_reasoning_control", "model_reasoning_levels", "model_structured_output", "model_reasoning_update_items",
     )]
-    key = hashlib.sha256(json.dumps(values).encode()).hexdigest()
+    sources = getattr(config, "config_sources", None) or {}
+    values.extend((getattr(config, "my_agent_owner_provider", ""), getattr(config, "my_agent_owner_id", ""),
+                   sources.get("model_name", {})))
+    key = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     with _CACHE_LOCK:
         cache = getattr(agent, "_model_profile_backends", None)
         if cache is None:

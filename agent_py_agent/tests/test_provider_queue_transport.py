@@ -399,6 +399,46 @@ def test_queue_timeout_never_starts_a_physical_attempt_or_transport_timing(monke
         held.release()
 
 
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+def test_queue_notice_survives_one_wake_crossing_notice_and_deadline(monkeypatch, transport):
+    from agent_py_agent.agent.backends import responses_websocket as ws
+
+    req = request(max_retries=0)
+    held = scope.acquire_provider_request(req)
+    tickets = scope._QueueTicket
+    clock = [100.0]
+    waits, sends, events, timings = [], [], [], []
+
+    class LateWake(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            assert scope.provider_endpoint_counts(req) == (1, 1)
+            clock[0] += 0.025
+            return False
+
+    monkeypatch.setattr(scope, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(scope, "_QueueTicket", lambda owner: tickets(owner, wake=LateWake()))
+    monkeypatch.setattr(scope, "PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(scope, "PROVIDER_QUEUE_NOTICE_SECONDS", 0.005)
+    monkeypatch.setattr(http, "_attempt_timing", lambda *args: timings.append(args))
+    opener(monkeypatch, lambda *args, **kwargs: sends.append("http"))
+    monkeypatch.setattr(ws, "_connect", lambda *args: sends.append("websocket"))
+    try:
+        with http.provider_attempt_observer(events.append, transport_timing=True):
+            with pytest.raises(ProviderQueueTimeoutError):
+                if transport == "http":
+                    http.post_json(req)
+                else:
+                    list(ws.iter_responses_websocket(req))
+        assert waits == [pytest.approx(0.005)]
+        assert not sends and not timings
+        assert scope.provider_endpoint_counts(req) == (1, 0)
+        assert all(event["status"] == "queued" for event in events)
+        assert [event["provider_queue"]["phase"] for event in events] == ["waiting", "cancelled"]
+    finally:
+        held.release()
+
+
 def test_queue_admission_precedes_attempt_timing_and_started_event(monkeypatch):
     req = request(max_retries=0)
     held = scope.acquire_provider_request(req)

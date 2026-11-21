@@ -1117,6 +1117,15 @@ class HttpBackend(BaseBackend):
     #   deadline 字段——传输层已有该字段的完整机制（发送前、读正文、流式都共享同一条时限），
     #   不必另造一套。None 表示不设总期限，主模型与旧调用方语义完全不变。
     # 函数用途: 组装统一 HTTP 请求，将后台预算与物理并发限制传到底层；普通流式空闲/取消语义不变。
+    def provider_backoff_profile(self) -> str:
+        from .provider_backoff import provider_backoff_digest, provider_backoff_route_identity
+
+        return getattr(self, "_provider_backoff_profile", "") or provider_backoff_digest(
+            type(self).__qualname__, self.model_name, provider_backoff_route_identity(self.api_base),
+            _route_header_fingerprint(self),
+            _credential_fingerprint(self),
+        )
+
     def _gateway_request(
         self,
         call: StreamCall | str,
@@ -1148,6 +1157,7 @@ class HttpBackend(BaseBackend):
             deadline=deadline,
             connection_pool=pool,
             provider_max_concurrent_requests=getattr(self, "provider_max_concurrent_requests", 0),
+            backoff_profile=self.provider_backoff_profile(),
         )
 
     # LLM: 供应商上下文窗口只从模型 metadata API 的结构化字段读取；失败或字段缺失返回 0，

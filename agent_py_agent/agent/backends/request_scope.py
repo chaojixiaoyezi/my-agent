@@ -47,6 +47,7 @@ class _QueueTicket:
     wake: threading.Event = field(default_factory=threading.Event)
     granted: bool = False
     released: bool = False
+    queued_at: float | None = None
 
 
 # LLM: 状态只在 request_scope._LOCK 下改变；额度冲突取较小值直到端点排空，避免跨 owner 配置抬高上限。
@@ -174,6 +175,8 @@ def _enqueue_ticket(key, ticket: _QueueTicket, limit: int) -> None:
         _INFLIGHT[key] = state
         state.owners.setdefault(ticket.owner, deque()).append(ticket)
         _grant_waiters(state)
+        if not ticket.granted:
+            ticket.queued_at = time.monotonic()
 
 
 # LLM: 调用方必须持唯一锁；同 owner 内 pop 左端，上一 owner 仍有积压时优先让另一 owner 接棒。
@@ -256,9 +259,13 @@ def _wait_for_ticket(ticket: _QueueTicket, notify, deadline: float) -> None:
 # LLM: 停止和授予均直接置位 Event；只在一次提示或绝对期限到达时额外唤醒，不作高频轮询。
 # 函数用途: 以事件等待已登记票据并只发布一次排队提示，退出不丢失解除状态。
 def _poll_ticket(ticket: _QueueTicket, notify, deadline: float) -> None:
-    started = time.monotonic()
+    started = ticket.queued_at
     announced = False
     phase = "cancelled"
+    if started is None:
+        # 已立即授予的票据仍核对停止和期限，无等待事件。
+        _ticket_ready(ticket, deadline)
+        return
     try:
         while not _ticket_ready(ticket, deadline):
             elapsed = time.monotonic() - started
@@ -267,8 +274,10 @@ def _poll_ticket(ticket: _QueueTicket, notify, deadline: float) -> None:
             ticket.wake.wait(max(0.001, min(deadline, next_notice) - time.monotonic()))
         phase = "admitted"
     finally:
-        if announced:
-            _queue_notice(notify, phase, time.monotonic() - started)
+        elapsed = time.monotonic() - started
+        # 一次晚到唤醒可同时越过提示和期限。补齐本次实际等待的展示，再发终结状态。
+        if _announce_wait(notify, elapsed, announced):
+            _queue_notice(notify, phase, elapsed)
 
 
 # LLM: 排队展示不是资源裁决；只能在锁外调用，一张票据只公开一次 waiting。

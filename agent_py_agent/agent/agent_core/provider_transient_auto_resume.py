@@ -14,6 +14,16 @@ from ..backends import (
     is_provider_transient_error,
 )
 from ..backends.errors import ProviderConfigurationError
+from ..backends.provider_backoff import (
+    PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS,
+    PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED,
+    ProviderRetryBlocked,
+    ProviderRetryBudgetExpired,
+    check_provider_retry_start,
+    current_provider_retry_scope,
+    provider_attempt_scope,
+    provider_gateway_retry_active,
+)
 from ..concurrency.interrupt import is_interrupted, wait_interruptibly
 from ..concurrency.retry import apply_retry_jitter
 from ..settings.runtime_guard_config import RuntimeGuardPolicy, runtime_guard_data
@@ -23,9 +33,6 @@ _T = TypeVar("_T")
 DEFAULT_PROVIDER_TRANSIENT_RETRY_DELAYS_SECONDS = RuntimeGuardPolicy().provider_transient_auto_resume_delays_seconds
 # 一整个模型调用的自动重试总时长上限；0 表示不限（只受上面的次数阶梯约束）。
 DEFAULT_PROVIDER_TRANSIENT_TOTAL_BUDGET_SECONDS = float(RuntimeGuardPolicy().provider_transient_auto_resume_total_budget_seconds)
-# 到总时长上限时的结构化错误码；上层按码识别，不读报错文字。
-PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED = "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
-
 
 @dataclass(frozen=True)
 class _RetryNotice:
@@ -75,64 +82,85 @@ def run_with_provider_transient_auto_resume(
     callbacks: ProviderTransientRetryCallbacks | None = None,
 ) -> _T:
     resolved = callbacks or ProviderTransientRetryCallbacks()
-    retry_guard = resolved.retry_guard
-    should_retry_result = resolved.should_retry_result
     delays = provider_transient_retry_delays(policy)
-    # 预算从第一次尝试开始计时：尝试耗时、退避等待和它的抖动都算在里面。
     budget = provider_transient_total_budget_seconds(policy)
-    started_at = time.monotonic()
-    last_exc: Exception | None = None
-    for attempt, delay in enumerate(delays, start=1):
+    scope = current_provider_retry_scope()
+    started = time.monotonic()
+    index = 0
+    last_failure: Exception | None = None
+    incomplete_result: tuple[_T] | None = None
+    use_local_budget = not provider_gateway_retry_active()
+    wait_started: float | None = None
+    # 闸门拒绝未开工，不能耗去逻辑重试次数。没有总预算时也按原阶梯运作，不让单调用无限等。
+    unlimited_gate_cutoff = started + max(PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS, sum(delays))
+    while True:
         _raise_if_interrupted()
-        try:
-            result = operation()
-        except InterruptedError:
-            raise  # 用户/任务中断绝不重试: 中断标记必须被消费, 不能进入退避重连
-        except Exception as exc:
-            _raise_unless_provider_transient(exc)
-            last_exc = exc
-            if callable(retry_guard) and not retry_guard():
+        check_provider_retry_start(scope)
+        error = None
+        result = None
+        with provider_attempt_scope(scope) as physical:
+            try:
+                result = operation()
+            except (InterruptedError, ProviderRetryBudgetExpired):
                 raise
-            # 配置阶梯+随机抖动(批3):多实例同撞限流时错峰重试,防共振雪崩。
-            wait = apply_retry_jitter(delay)
-            # 再等这一次就会超预算时不再重试：先发收口提示（与重试进度同一 on_chunk 通道），
-            # 给原异常补结构化事实后原样重新抛出——不换类型，上层收尾与跑满阶梯完全同口径。
-            if _budget_exhausted(budget, started_at, wait):
-                _emit_retry_notice(on_chunk, _RetryNotice(attempt, len(delays), wait, exc, final=True))
-                _mark_budget_exceeded(exc, budget)
-                raise
-            _wait_before_retry(on_chunk, _RetryNotice(attempt, len(delays), wait, exc))
-            _raise_if_interrupted()
-            continue
-        # 响应级重试：operation 正常返回但结果被调用方判为可原样重发（零工具执行、无对外
-        # 文本，如模型流未完整结束）。等待/显示/预算与异常重试完全同一口径；与异常路径的
-        # 唯一差异是耗尽时返回结果本身（不抛异常），保持上层既有失败语义。
-        if not (callable(should_retry_result) and should_retry_result(result)):
-            return result
-        if callable(retry_guard) and not retry_guard():
-            return result
-        wait = apply_retry_jitter(delay)
-        incomplete = ProviderStreamIncompleteError("model stream ended before completion")
-        if _budget_exhausted(budget, started_at, wait):
-            _emit_retry_notice(on_chunk, _RetryNotice(attempt, len(delays), wait, incomplete, final=True))
-            return result
-        _wait_before_retry(on_chunk, _RetryNotice(attempt, len(delays), wait, incomplete))
-        _raise_if_interrupted()
-    _raise_if_interrupted()
-    if callable(retry_guard) and not retry_guard():
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("provider retry blocked by durable request state")
-    return operation()
+            except Exception as exc:
+                _raise_unless_provider_transient(exc)
+                error = exc
+                shared = exc.wait if isinstance(exc, ProviderRetryBlocked) else physical.finish("failed")
+            else:
+                if not (callable(resolved.should_retry_result) and resolved.should_retry_result(result)):
+                    physical.finish("success")
+                    return result
+                shared = physical.finish("failed")
 
-
-# LLM: 只有带上限（>0）才判断；判断用“已用 + 下一次等待”，即再试一次必定越界就停。
-#   不预判下一次尝试本身的耗时（无法预知），到那时由下一个循环的等待判断收口。
-# 函数用途: 判断再一次退避重试是否会超过总时长上限。
-def _budget_exhausted(budget: float, started_at: float, wait: float) -> bool:
-    if budget <= 0:
-        return False
-    return (time.monotonic() - started_at) + wait > budget
+        blocked = isinstance(error, ProviderRetryBlocked)
+        if not blocked:
+            last_failure = error
+            incomplete_result = (result,) if error is None else None
+        notice_error = error or ProviderStreamIncompleteError("model stream ended before completion")
+        wait = max(apply_retry_jitter(delays[index]) if index < len(delays) and not blocked else 0.0, shared)
+        notice = _RetryNotice(max(1, index + 1), len(delays), wait, notice_error)
+        if callable(resolved.retry_guard) and not resolved.retry_guard():
+            scope.replay_allowed = False
+            if error is not None:
+                final = last_failure or error
+                scope.annotate(final)
+                final.provider_retry_eligible = False
+                raise final
+            return result
+        remaining = scope.remaining()
+        # 显式 Gateway 期限从真实失败起算；没有该作用域的原调用仍保留原总预算口径。
+        local_expired = use_local_budget and budget > 0 and time.monotonic() - started + wait >= budget
+        expired = local_expired or (remaining is not None and wait >= remaining)
+        if expired:
+            _emit_retry_notice(on_chunk, _RetryNotice(notice.attempt, notice.total, wait, notice_error, final=True))
+            if incomplete_result is not None:
+                return incomplete_result[0]
+            final = last_failure or error
+            if final is not None:
+                scope.annotate(final)
+                _mark_budget_exceeded(final, scope.budget_seconds or budget)
+                raise final
+            return result
+        if wait_started is None:
+            wait_started = time.monotonic()
+        if error is not None and scope.slot_release and (
+            time.monotonic() - wait_started + wait > PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS
+        ):
+            final = last_failure or error
+            scope.annotate(final, wait=wait)
+            raise final
+        if (not blocked and index >= len(delays)) or (
+            blocked and remaining is None and time.monotonic() + wait >= unlimited_gate_cutoff
+        ):
+            if error is not None:
+                final = last_failure or error
+                scope.annotate(final)
+                raise final
+            return result
+        if not blocked:
+            index += 1
+        _wait_before_retry(on_chunk, notice)
 
 
 # LLM: 到总时长上限不换异常类型：给触发本次判断的异常就地补两个结构化事实

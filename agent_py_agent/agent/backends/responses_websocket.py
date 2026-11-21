@@ -46,10 +46,20 @@ from .gateway_helpers import (
     _should_retry_network_error,
     _stream_first_event_timeout,
     _stream_timeout_error,
+    _with_circuit_deadline,
     current_observer_previous_message_count,
     gateway_request_body,
 )
 from .gateway_request_limits import remaining_deadline_seconds
+from .provider_backoff import (
+    check_current_provider_retry_start,
+    finish_provider_transport_failure,
+    mark_provider_transport_started,
+    note_provider_endpoint,
+    provider_attempt_controls_transport_retries,
+    provider_gateway_retry_active,
+    provider_transport_scope,
+)
 from .request_scope import acquire_provider_request, release_provider_response
 from .responses_ws_pool import (
     ConnectionEntry,
@@ -98,10 +108,19 @@ def websocket_url(url: str) -> str:
 # 函数用途: 按宿主会话复用连接和增量链，逐请求借还租约，脏连接即时丢弃。
 def iter_responses_websocket(request: GatewayRequest, *, provider_id: str = "", idle_ttl_seconds: float = 300,
                              max_idle: int = 32) -> Iterator[str]:
+    with provider_transport_scope():
+        yield from _iter_responses_websocket(request, provider_id=provider_id, idle_ttl_seconds=idle_ttl_seconds,
+                                             max_idle=max_idle)
+
+
+def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle_ttl_seconds: float,
+                              max_idle: int) -> Iterator[str]:
     if request.send_permit is not None:
         raise ValueError("WebSocket 传输不支持实验发送许可，未发送请求。")
     if "previous_response_id" in request.payload:
         raise ValueError("previous_response_id 只能由本次会话连接的完整历史锚点生成。")
+    check_current_provider_retry_start()
+    request = _with_circuit_deadline(request)
     remaining_deadline_seconds(request.deadline)
     key = session_pool_key(request, provider_id)
     state = _POOL.state(key, idle_ttl_seconds, max_idle)
@@ -123,6 +142,8 @@ def iter_responses_websocket(request: GatewayRequest, *, provider_id: str = "", 
             else:
                 connection = entry.connection
                 connection._provider_request_lease = acquire_provider_request(sending, _emit_provider_queue)
+                note_provider_endpoint(sending.url, profile=sending.backoff_profile,
+                                       credential="" if sending.backoff_profile else sending.api_key, reserve_only=True)
                 _reused_attempt(request)
             with _provider_interrupt_callback(connection.close_socket):
                 _send_create_message(connection, sending)
@@ -153,6 +174,8 @@ def iter_responses_websocket(request: GatewayRequest, *, provider_id: str = "", 
         except BaseException as exc:
             clean = False
             retry = reused and not visible and attempt == 0 and request.max_retries != 0 and _recoverable_reuse_error(exc)
+            if provider_gateway_retry_active() and not isinstance(exc, _PreviousResponseRejected):
+                retry = False  # 真实传输失败交原回合退避；结构化旧锚点拒绝仍可安全全量重投。
             if not retry or _provider_is_interrupted():
                 raise
         finally:
@@ -229,6 +252,7 @@ def _sticky_request(request: GatewayRequest, state: SessionState | None) -> Gate
 def _reused_attempt(request: GatewayRequest) -> None:
     event = _attempt_event(request, 1)
     _admit_provider_attempt(event)
+    check_current_provider_retry_start()
     _emit_provider_attempt({**event, "status": "started"})
     _emit_provider_attempt({**event, "status": "response_opened", "http_status": 101})
 
@@ -298,13 +322,22 @@ def _open_connection(request: GatewayRequest):
         connection = None
         lease = acquire_provider_request(request, _emit_provider_queue)
         try:
+            note_provider_endpoint(request.url, profile=request.backoff_profile,
+                                   credential="" if request.backoff_profile else request.api_key, reserve_only=True)
             event = _attempt_event(request, attempt + 1)
             _admit_provider_attempt(event)
+            check_current_provider_retry_start()
+            if provider_gateway_retry_active():
+                # Gateway 共享窗口也包含认证握手失败；旧独立 WS 合同仍由采样尝试计数。
+                mark_provider_transport_started()
             _emit_provider_attempt({**event, "status": "started"})
             try:
                 connection = _connect_admitted(request, lease)
             except Exception as exc:  # noqa: BLE001 仅握手/网络异常进入既有分类与退避
                 retry = _handshake_retry(exc, request, attempt, last_attempt)
+                if retry and provider_attempt_controls_transport_retries():
+                    retry = False
+                    finish_provider_transport_failure()
                 _emit_provider_attempt({**event, "status": "failed", "error_type": type(exc).__name__,
                                         "http_status": _status_code(exc), "retry_scheduled": retry})
                 if not retry:
@@ -366,6 +399,7 @@ def _connect(request: GatewayRequest):
 def _send_create_message(connection, request: GatewayRequest) -> None:
     from websockets.exceptions import ConnectionClosed
 
+    check_current_provider_retry_start()
     # LLM: WebSocket 首包不经 HTTP（直接 socket.send），编码仍复用唯一编码器 gateway_request_body：
     #   历史结构化对象的键序同样受磁盘重排影响，与 HTTP 路径共用「同一语义 → 同一字节」口径。
     #   编码器用 json.dumps 默认转义（含中文时输出 \uXXXX，JSON 解析语义等价）；旧实现
@@ -378,6 +412,8 @@ def _send_create_message(connection, request: GatewayRequest) -> None:
     started = time.monotonic()
     timer.start()
     try:
+        check_current_provider_retry_start()
+        mark_provider_transport_started()
         connection.send(message)
     except ConnectionClosed as exc:
         _raise_if_stopped(exc)
