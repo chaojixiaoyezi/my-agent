@@ -414,6 +414,7 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
     prefix = paths.terminal.relative_to(paths.root).as_posix() + '/'
     upper = prefix[:-1] + '0'
     start = resume_after if resume_after.startswith(prefix) else prefix
+    loaded_locator = False
     try:
         with readonly_sqlite_connection(archive / 'receipts-index.sqlite3', blocking=False, deadline=deadline,
                                         require_private_directory=False) as connection:
@@ -421,6 +422,7 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
                 'SELECT path FROM receipts WHERE path > ? AND path < ? ORDER BY path LIMIT ?',
                 (start, upper, max_entries + 1),
             ).fetchall()
+        loaded_locator = True
         for (relative,) in entries[:max_entries]:
             if time.monotonic() >= deadline:
                 return result
@@ -452,6 +454,7 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
             result.update(complete=True, resume_after='')
     except (OSError, ValueError, sqlite3.DatabaseError, DataCorruptionError) as exc:
         result['errors'].append({'error_type': type(exc).__name__, 'reason': 'archived_turn_lock_proof_unavailable'})
+        result['locator_unavailable'] = not loaded_locator
     return result
 
 

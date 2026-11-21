@@ -251,3 +251,43 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path):
         assert _get_json(port, '/result/request-a', user='bob')[0] == 403
         assert _get_json(port, '/result/unknown-request', user='admin')[0] == 404
         assert _tree(paths.root) == after
+
+
+def test_owner_maintenance_resumes_after_locator_loss_in_lock_retirement(tmp_path):
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
+    from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
+    _settled(paths)
+    assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
+    index = paths.root / 'archive' / 'receipts-index.sqlite3'
+    rows, cold = _rows(index), _cold_bytes(paths)
+    _write_stop_fact(paths, identity=_old_birth(True)[1])
+
+    def tick(now):
+        assert run_owner_retention_if_due(home, now=now, include_global_indexes=False,
+                                          quota_max_ms=1000, quota_max_entries=4096).ran
+        state = read_json_snapshot(home.owner_data_dir / 'maintenance.json').payload
+        return state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        for offset in range(len(LANE_BINDINGS)):
+            if tick(2_000_000 + offset).get('runtime_directory') == 'archived_turn_locks':
+                break
+        else:
+            pytest.fail('维护未推进到真实归档锁退休车道')
+        _damage(index)
+        position = tick(2_000_001 + offset)
+        assert position.get('runtime_directory') is None and not position['complete']
+        assert not index.exists()
+        position = tick(2_000_002 + offset)
+        assert position.get('runtime_directory') == 'archived_turn_locks'
+        assert _rows(index) == rows and _cold_bytes(paths) == cold

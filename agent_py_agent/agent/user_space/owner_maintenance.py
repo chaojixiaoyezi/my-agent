@@ -1445,6 +1445,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 resume_after=cursor.get('archive_turn_lock_after', ''))
             position = {**cursor, 'archive_turn_lock_after': report['resume_after'],
                         'archive_turn_lock_errors': report['errors']}
+            if report.get('locator_unavailable'):
+                # 定位器丢失可发生在锁清理游标跨拍时。下一轮先恢复 locator，随后沿原游标继续。
+                position.update(runtime_directory=None, complete=False)
             complete = report['complete'] and not report['errors']
             if complete and any(_real_owner_directory(home, paths.root / name)
                                 for name in ('input_receipts', 'client_outbox')):
@@ -1492,6 +1495,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                     'deferred_requests': list(deferred_by_id.values()),
                     'resume_after': report['resume_after'],
                     'reader_cutover_required': False, 'archived_requests': report['archived_requests']}
+        if cursor.get('archive_turn_lock_after'):
+            position['archive_turn_lock_after'] = cursor['archive_turn_lock_after']
         runtime_pending = any(_real_owner_directory(home, paths.root / name)
                               for name in ('input_receipts', 'client_outbox'))
         complete = report['complete'] and not report['errors']
