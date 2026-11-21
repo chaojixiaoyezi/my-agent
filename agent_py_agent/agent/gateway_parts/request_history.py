@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import stat
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
