@@ -63,6 +63,11 @@ class TuiBackgroundAgents:
         self.rows = tuple(dict(row) for row in data['items'][:50]
                           if isinstance(row, dict) and isinstance(row.get('agent_id'), str) and row['agent_id'])
         self.coverage = data.get('coverage', 'unknown')
+        state = (data.get('read_view') or {}).get('state')
+        if state in {'initializing', 'unavailable', 'stale'}:
+            self.coverage = 'partial' if self.rows else 'unknown'
+            self.count = self.running_count = None
+            return
         complete = (self.coverage == 'complete' and not data.get('next_cursor') and len(self.rows) <= 50
                     and len(self.rows) == len(data['items']) and len({row['agent_id'] for row in self.rows}) == len(self.rows))
         if 'quota' in data:
@@ -148,14 +153,24 @@ class TuiBackgroundAgents:
                 self.count = self.running_count = None
                 self.coverage = 'unknown'
                 return
+            error = response.get('error') or {}
+            if cursor and isinstance(error, dict) and error.get('code') == 'CURSOR_EXPIRED':
+                self._pages[key] = {**previous, 'coverage': 'partial', 'next_cursor': None}
+                return
             data = response.get('data') if response.get('ok') is True else None
             if not isinstance(data, dict) or not isinstance(data.get('items'), list):
                 self._pages[key] = {'items': (), 'coverage': 'unknown', 'next_cursor': None}
                 return
+            state = (data.get('read_view') or {}).get('state')
+            if cursor and state == 'initializing':
+                self._pages[key] = {**previous, 'coverage': 'partial'}
+                return
             identifier = 'space_id' if action == 'spaces.list' else 'agent_id'
             items = {row[identifier]: dict(row) for row in previous.get('items', ())}
             coverage = data.get('coverage', 'unknown')
-            if coverage not in ('complete', 'partial', 'unknown') or len(data['items']) > 50:
+            if state in {'initializing', 'unavailable'}:
+                coverage = 'unknown'
+            elif state == 'stale' or coverage not in ('complete', 'partial', 'unknown') or len(data['items']) > 50:
                 coverage = 'partial'
             for row in data['items'][:50]:
                 if not isinstance(row, dict) or not isinstance(row.get(identifier), str) or not row[identifier]:

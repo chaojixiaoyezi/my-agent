@@ -15,10 +15,11 @@ import json
 import logging
 import math
 import os
+import random
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -587,10 +588,121 @@ class _LockSidecarSweeper:
             logging.getLogger(__name__).info("GATEWAY_LOCK_SIDECAR_CURSOR_CLOSE_SKIPPED error=%s", type(exc).__name__)
 
 
-# 函数用途: 清扫线程主体：按统一退避节奏跑分片，退出时关闭迭代器并落盘游标。
-def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecarSweeper) -> None:
+class _GatewayViewMaintenance:
+    """在既有后台车道按基础、活跃与磁盘 owner 轮转，只推进一组有界投影片。"""
+
+    def __init__(self, context, paths):
+        self.paths = paths
+        self.agent = getattr(context, "agent", None)
+        self.home = getattr(self.agent, "home_paths", None)
+        self.config = getattr(self.agent, "config", None)
+        self.control = getattr(context, "background_shutdown", None)
+        self.ready = getattr(context, "cold_start_ready_event", None)
+        self.coordinated = getattr(context, "control_plane", None) is not None
+        self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
+        self._turn = 0
+        self._active = deque()
+        self._discovered = deque()
+        self._cursor = None
+
+    def tick(self, stop_event):
+        if stop_event.is_set() or (not self.coordinated and self.ready is not None and not self.ready.is_set()):
+            return
+        now = time.monotonic()
+        if now < self._next_tick:
+            return
+        self._next_tick = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+        from ..agent.gateway_parts.read_views import maintain_gateway_read_views
+
+        try:
+            _commit_gateway_background(
+                self.control, lambda: maintain_gateway_read_views(self.paths),
+                owner="local/main", watermark="gateway_read_views",
+            )
+        except BackgroundCommitRefused:
+            return
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_read_views.refresh", "gateway", exc)
+        if self.home is None or self.coordinated or stop_event.is_set():
+            return
+        try:
+            self._tick_owner(stop_event)
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_read_views.tick", "owner", exc)
+
+    def _tick_owner(self, stop_event):
+        turn = self._turn
+        self._turn = (turn + 1) % 3
+        if turn == 0:
+            store = getattr(self.agent, "conversation_store", None)
+            if store is not None:
+                self._refresh_store(store, self.home.owner_id, stop_event)
+            return
+        if turn == 1:
+            if not self._active:
+                self._active.extend(shared_active_owner_registry(self.agent).snapshot())
+            identity = self._active.popleft() if self._active else None
+        else:
+            if not self._discovered:
+                page = discover_owner_home_page(
+                    self.home.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT, after_cursor=self._cursor,
+                )
+                self._cursor = page.next_cursor
+                self._discovered.extend(target.identity for target in page.targets)
+            identity = self._discovered.popleft() if self._discovered else None
+        if identity is not None:
+            self._refresh_owner(identity, stop_event)
+
+    def _refresh_owner(self, identity, stop_event):
+        from ..agent.gateway_parts.owner_conversation_store import (
+            owner_conversation_store_from_config,
+        )
+        from ..agent.gateway_parts.request_entry_admission import require_request_execution
+
+        try:
+            owner = resolve_owner_home_location(self.home.root, identity)
+            require_request_execution(home=owner)
+            # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
+            store = owner_conversation_store_from_config(None, owner)
+            root = store.storage.root
+            if root.is_dir() and root.resolve() == root and root.is_relative_to(owner.owner_home_dir):
+                self._refresh_store(store, identity.owner_id, stop_event)
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
+
+    def _refresh_store(self, store, owner, stop_event):
+        import sqlite3
+
+        from ..agent.gateway_parts.owner_conversation_store import refresh_owner_conversation_views
+
+        def run_slice(operation):
+            try:
+                _commit_gateway_background(
+                    self.control, operation, owner=owner, watermark="gateway_owner_read_view",
+                )
+            except (BackgroundCommitRefused, BlockingIOError):
+                return
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
+            except Exception as exc:
+                _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
+
+        refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
+                                         stop_requested=stop_event.is_set)
+
+
+# 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
+def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecarSweeper,
+                             views: _GatewayViewMaintenance | None) -> None:
+    def tick():
+        if views is not None:
+            views.tick(stop_event)
+        if not stop_event.is_set():
+            sweeper.tick()
+
     try:
-        _run_loop_with_backoff(stop_event, sweeper.tick, _LOCK_SIDECAR_CLEANUP_SITE)
+        _run_loop_with_backoff(stop_event, tick, _LOCK_SIDECAR_CLEANUP_SITE)
     finally:
         sweeper.close()
 
@@ -603,10 +715,12 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
     except Exception as exc:
         _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
         return None
+    # 协调模式只在原 coordinator 后台循环刷新同一 Gateway 根。
+    views = _GatewayViewMaintenance(context, paths) if getattr(context, "control_plane", None) is None else None
     thread = threading.Thread(
         target=_run_lock_sidecar_sweeper,
         name="gateway-lock-sidecar-sweep",
-        args=(stop_event, sweeper),
+        args=(stop_event, sweeper, views),
         daemon=True,
     )
     thread.start()
@@ -1510,10 +1624,12 @@ def _run_coordinator_background_sources(context, stop_event):
 
     _require_coordinator_loop_source(context)
     sources = CoordinatorBackgroundRequests(context.control_plane, drain_runtime=context.drain_runtime)
+    views = _GatewayViewMaintenance(context, context.paths)
     backoff = LoopErrorBackoff()
     site = _LoopSite("background-main", "gateway_background_main.sources", "background-main", _background_main_poll_interval())
     while not stop_event.is_set():
         wait_seconds = _supervisor_tick_survives(sources, backoff, site)
+        views.tick(stop_event)
         if wait_seconds > 0:
             stop_event.wait(wait_seconds)
 

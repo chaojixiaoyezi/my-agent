@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ..common import nofollow_fs
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
@@ -251,16 +252,25 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
 #   不回填、不重建。只用于写者一律原子替换的记录（读到旧版或新版，不会半截）；解析失败带 load_error 返回，
 #   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
 # 函数用途: 无副作用地读取一份 Gateway JSON 记录快照。
-def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot") -> GatewayJsonReadReport:
+def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None) -> GatewayJsonReadReport:
     path = Path(os.path.abspath(path))
+    root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
     try:
-        raw = read_bytes_beneath(Path(path.anchor), path.parts[1:])
-        if raw is None:
-            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
-    except (OSError, ValueError, DataCorruptionError) as exc:
+        retries = 2 if nofollow_fs._supports_dir_fd() else 0
+        raw = read_bytes_beneath(root, path.relative_to(root).parts, snapshot_retries=retries)
+    except FileNotFoundError:
+        raw = None
+    except (OSError, ValueError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
     if raw is None:
-        return GatewayJsonReadReport({})
+        try:
+            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+        except BlockingIOError as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
+        except (OSError, ValueError, DataCorruptionError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        if raw is None:
+            return GatewayJsonReadReport({})
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
@@ -720,7 +730,10 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         try:
             try:
                 if tracked:
-                    note_released(id(handle.lock))
+                    try:
+                        _unlink_retired_turn_sidecar(path, file_handle)
+                    finally:
+                        note_released(id(handle.lock))
             finally:
                 _release_transition_file_handle(file_handle, os_lock_acquired)
         finally:
@@ -741,13 +754,114 @@ def _release_transition_file_handle(file_handle, os_lock_acquired: bool) -> None
         file_handle.close()
 
 
-# 混版进程通过同一个旧命名空间取锁。没有旧写者排空证明时保留原 inode。
-@contextmanager
-def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: bool = True):
-    from ..concurrency.lock_order import LockLevel
+_DRAINED_LOCK_LIFECYCLES = {}
+_TURN_LOCK = ContextVar("gateway_turn_lock", default=None)
+_TURN_BIRTH_GATES = tuple(threading.Lock() for _ in range(256))
 
-    with locked_file_transition(_turn_transition_path(paths, request_id), blocking=blocking, category=LockLevel.T):
-        yield
+
+class _RetiredTurnSidecar(RuntimeError):
+    pass
+
+
+@contextmanager
+def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
+    """复用原启动锁和上代完整停机事实，限定进程内清退权限的存活窗口。"""
+    from .daemon_metadata import process_identity_is_live
+    from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
+    from .standalone_lifecycle import StandaloneLifecycle
+    from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
+
+    root = Path(os.path.abspath(paths.root))
+    if type(lifecycle) is not StandaloneLifecycle:
+        raise ValueError("gateway_lock_retirement_requires_original_standalone_lifecycle")
+    lifecycle.require_held()
+    if lifecycle.path != root / "coordinator.lock":
+        raise ValueError("gateway_lock_retirement_scope_mismatch")
+    def read_state():
+        return nofollow_fs.read_bytes_snapshot_beneath(
+            root, (paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES, require_dir_fd=True)
+
+    try:
+        original = read_state()
+        state = json.loads(original.content) if original is not None else {}
+    except (OSError, ValueError):
+        yield False
+        return
+    fact = state.get("standalone_stop") if isinstance(state, dict) else None
+    if not isinstance(fact, dict):
+        yield False
+        return
+    identity = fact.get("process_identity")
+    cleanup, sources = fact.get("cleanup"), fact.get("sources")
+    proved = (
+        fact.get("schema_version") == STANDALONE_STOP_SCHEMA
+        and fact.get("root") == str(paths.root)
+        and fact.get("started_at") == state.get("started_at")
+        and fact.get("status") == state.get("status") == "stopped"
+        and type(state.get("worker_count")) is int and state["worker_count"] == 0
+        and type(state.get("exit_code")) is int and state["exit_code"] == 0
+        and fact.get("termination_kind") == state.get("termination_kind")
+        and fact.get("termination_kind") in NORMAL_STOP_KINDS
+        and fact.get("blockers") == []
+        and isinstance(cleanup, dict) and cleanup.get("drain_complete") is True
+        and cleanup.get("alive_threads") == []
+        and type(cleanup.get("surviving_background_sessions")) is int
+        and cleanup["surviving_background_sessions"] == 0
+        and isinstance(sources, dict) and type(sources.get("open_model_calls")) is int
+        and sources.get("open_model_calls") == 0
+        and isinstance(sources.get("digest"), str) and len(sources["digest"]) == 64
+        and all(digit in "0123456789abcdef" for digit in sources["digest"])
+        and isinstance(identity, dict) and identity == state.get("process_identity")
+        and type(identity.get("pid")) is int and identity["pid"] == state.get("pid")
+        and identity["pid"] != os.getpid() and process_identity_is_live(identity) is False
+    )
+    if not proved:
+        yield False
+        return
+    lifecycle.require_held()
+    try:
+        current = read_state()
+        unchanged = (
+            current is not None and original is not None
+            and current.content == original.content
+            and current.parents == original.parents
+            and os.path.samestat(current.stat, original.stat)
+            and current.stat.st_ctime_ns == original.stat.st_ctime_ns
+        )
+    except (OSError, ValueError):
+        unchanged = False
+    if not unchanged:
+        yield False
+        return
+    _DRAINED_LOCK_LIFECYCLES[root] = lifecycle
+    try:
+        yield True
+    finally:
+        _DRAINED_LOCK_LIFECYCLES.pop(root, None)
+
+
+def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
+    lifecycle = _DRAINED_LOCK_LIFECYCLES.get(Path(os.path.abspath(paths.root)))
+    if lifecycle is None:
+        return False
+    try:
+        lifecycle.require_held()
+    except (RuntimeError, OSError):
+        return False
+    return True
+
+
+def _committed_turn(paths, request_id):
+    if Path(request_id).name != request_id or "/" in request_id or "\\" in request_id:
+        return None
+    report = read_json_snapshot(paths.terminal / f"{request_id}.json", trusted_root=paths.root)
+    if report.load_error:
+        raise BlockingIOError("gateway_turn_terminal_coverage_unavailable")
+    row = report.payload
+    if (row.get("id") == request_id and row.get("schema_version") == "gateway_terminal_request.v1"
+            and row.get("turn_phase") == "closed"):
+        return row
+    return None
 
 
 def _turn_transition_path(paths: GatewayPaths, request_id: str) -> Path:
@@ -758,13 +872,108 @@ def _turn_transition_path(paths: GatewayPaths, request_id: str) -> Path:
     return paths.root / "turn_transitions" / f"{digest}.transition"
 
 
+def _turn_birth_gate(transition):
+    return _TURN_BIRTH_GATES[int(transition.name[:2], 16)]
+
+
+def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
+    turn = _TURN_LOCK.get()
+    if turn is None or turn[:2] != [paths, request_id] or not gateway_lock_writers_drained(paths):
+        return False
+    try:
+        row = _committed_turn(paths, request_id)
+    except BlockingIOError:
+        return False
+    if not row or not gateway_terminal_references_drained(paths, request_id, row):
+        return False
+    turn[3] = True
+    return True
+
+
+def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, row: dict) -> bool:
+    """终态、原输入引用及尚待处理责任分别核证；错误和未知均保留。"""
+    if not gateway_lock_writers_drained(paths):
+        return False
+    if (row.get("status") not in {"cancelled", "completed", "done", "failed"}
+            or any(row.get(key) for key in ("execution_unknown", "replay_pending", "outbox_pending",
+                                           "delivery_pending", "unconsumed"))
+            or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
+        return False
+    digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+    try:
+        descriptor = open_directory_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        with os.scandir(descriptor) as refs:
+            return next(refs, None) is None
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _unlink_retired_turn_sidecar(path, handle) -> None:
+    turn = _TURN_LOCK.get()
+    if turn is None or turn[2] != path or not turn[3] or not gateway_lock_writers_drained(turn[0]):
+        return
+    try:
+        with _turn_birth_gate(path):
+            directory = open_directory_beneath(turn[0].root, ("turn_transitions",), require_dir_fd=True)
+            try:
+                lock_path = path.with_name(path.name + ".lock")
+                if _descriptor_matches_lock_path(handle.fileno(), lock_path, directory_fd=directory):
+                    os.unlink(lock_path.name, dir_fd=directory)
+            finally:
+                os.close(directory)
+    except OSError:
+        return  # 保留原 sidecar，后续同一终态维护片重验。
+
+
+def _retired_replay_transition_path(transition):
+    # 封存后仅允许幂等重读/补交，固定条带不再为迟到回合创建每请求锁。
+    return transition.parent.parent / "terminal_replays" / f"{transition.name[:2]}.transition"
+
+
 @contextmanager
-def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create: bool = True):
-    """迟到续租和维护只借现存 inode，由调用方在锁内复核原租约世代。"""
+def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: bool = True):
     from ..concurrency.lock_order import LockLevel
 
-    with try_locked_file_transition(_turn_transition_path(paths, request_id), category=LockLevel.T, create=create) as acquired:
-        yield acquired
+    transition = _turn_transition_path(paths, request_id)
+    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False]) if gateway_lock_writers_drained(paths) else None
+    try:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(locked_file_transition(transition, blocking=blocking, category=LockLevel.T))
+            except _RetiredTurnSidecar:
+                stack.enter_context(locked_file_transition(
+                    _retired_replay_transition_path(transition), blocking=blocking, category=LockLevel.T))
+            yield
+    finally:
+        if token is not None:
+            _TURN_LOCK.reset(token)
+
+
+@contextmanager
+def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create: bool = True):
+    """续租和维护可只借现存 inode，由调用方复核原租约世代。"""
+    from ..concurrency.lock_order import LockLevel
+
+    transition = _turn_transition_path(paths, request_id)
+    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False]) if gateway_lock_writers_drained(paths) else None
+    try:
+        with ExitStack() as stack:
+            try:
+                acquired = stack.enter_context(try_locked_file_transition(transition, category=LockLevel.T, create=create))
+            except _RetiredTurnSidecar:
+                acquired = stack.enter_context(try_locked_file_transition(
+                    _retired_replay_transition_path(transition), category=LockLevel.T)) if create else False
+            yield acquired
+    finally:
+        if token is not None:
+            _TURN_LOCK.reset(token)
 
 
 _LOCK_IDENTITY_RETRY_COUNT = 5
@@ -776,7 +985,8 @@ _LOCK_IDENTITY_RETRY_COUNT = 5
 def _locked_file_path(path: Path, level=None):
     from ..concurrency.lock_order import category_for_path, lock_wait_start, record_lock_timing
 
-    level = level or category_for_path(path)
+    if level is None:
+        level = category_for_path(path, None)
     started = lock_wait_start("file")
     acquired = None
     handle = None
@@ -786,7 +996,11 @@ def _locked_file_path(path: Path, level=None):
         yield
     finally:
         try:
-            _release_transition_file_handle(handle, handle is not None)
+            if handle is not None:
+                try:
+                    _unlink_retired_turn_sidecar(path, handle)
+                finally:
+                    _release_transition_file_handle(handle, True)
         finally:
             record_lock_timing(level, "file", started, acquired)
 
@@ -822,14 +1036,27 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 # 函数用途: 打开一个私有锁文件句柄，顺带把已存在的宽权限锁收紧到 0600。
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
-    descriptor = _open_private_lock_descriptor(lock_path)
+    turn = _TURN_LOCK.get()
+    if turn is not None and turn[2] == path:
+        try:
+            return _open_existing_lock_handle(lock_path)
+        except FileNotFoundError:
+            with _turn_birth_gate(path):
+                if not gateway_lock_writers_drained(turn[0]):
+                    raise BlockingIOError("gateway_turn_lock_retirement_authority_changed") from None
+                try:
+                    return _open_existing_lock_handle(lock_path)
+                except FileNotFoundError:
+                    if _committed_turn(turn[0], turn[1]) is not None:
+                        raise _RetiredTurnSidecar(str(path)) from None
+                    descriptor = _open_private_lock_descriptor(lock_path)
+    else:
+        descriptor = _open_private_lock_descriptor(lock_path)
     # 3.14t：锁句柄只用于 fileno/flock/close，用无缓冲二进制句柄，不建 TextIOWrapper、不查编解码器。
     return os.fdopen(descriptor, "ab+", buffering=0)
 
 
 def _open_existing_lock_handle(lock_path: Path):
-    from ..common import nofollow_fs
-
     path = Path(os.path.abspath(lock_path))
     root, parts = Path(path.anchor), path.parts[1:]
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1175,7 +1402,8 @@ def gateway_response_path(paths: GatewayPaths, request_id: str) -> Path:
 
 
 # LLM: 这些目录的 JSON 读/写都走 _locked_file_path（<name>.lock sidecar），文件归档/删除后 sidecar 会累积；
-#   锁清理巡只扫这一份清单（队列四个目录、终态副本、响应、turn_transitions、input_receipts、client_outbox、control_operations），
+#   锁清理巡只扫这一份清单（队列四个目录、终态副本、响应、input_receipts、client_outbox、control_operations），
+#   turn_transitions 的租约要以原终态及旧代排空事实清退，不能靠摘要文件名推断为孤儿。
 #   各目录仅非递归扫描，不包含 input_receipts/by_turn/*；
 #   新增别的锁目录要同步加进来。清理只删孤儿（见 cleanup_orphan_lock_files），活锁与在用文件不动。
 # 函数用途: 列出会积累锁 sidecar 的 Gateway 目录，供周期清理。
@@ -1187,7 +1415,6 @@ def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
         paths.failed,
         paths.terminal,
         paths.responses,
-        paths.root / "turn_transitions",
         paths.root / "input_receipts",
         paths.root / "client_outbox",
         paths.root / "control_operations",

@@ -436,7 +436,6 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         handler,
         server,
         access,
-        repair_response_projection=True,
     ):
         return
     if _send_pending_state(handler, server.paths.processing, "processing", access, server=server):
@@ -449,7 +448,6 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         handler,
         server,
         access,
-        repair_response_projection=True,
         include_sealed=True,
     ):
         return
@@ -490,15 +488,12 @@ def handle_input_status(handler, server) -> None:
     handler._send_json(202 if wait else 200, {**gateway_input_status_payload(receipt), **wait})
 
 
-# LLM: Terminal archives contain the canonical full response. This lazy repair makes /result survive
-# a crash after archive commit but before the response projection, without rerunning the agent.
-# 函数用途: 从完成或失败归档恢复最终答复，并补写缺失的 response 文件。
+# 规范归档已包含完整答复，显示端直接读取，响应投影由独立维修循环维护。
 def _send_archived_terminal_result(
     handler,
     server,
     access: _ResultAccessContext,
     *,
-    repair_response_projection: bool = False,
     include_sealed: bool = False,
 ) -> bool:
     paths = server.paths
@@ -521,7 +516,9 @@ def _send_archived_terminal_result(
         status = 500 if _all_user_access(access) else 403
         body = {"error": "terminal result unavailable", "request_id": access.request_id}
         if _all_user_access(access):
-            body["result_load_error"] = terminal_report.load_error
+            body.update(error_code="GATEWAY_TERMINAL_RECORD_UNAVAILABLE", effect_outcome="none",
+                        next_action="核对原终态归档和 result_load_error 后重试读取；不要重发原任务。",
+                        result_load_error=terminal_report.load_error)
         handler._send_json(status, _denial_body(handler, body))
         return True
     if not _can_read_payload(payload, access.user_id, access.permission):
@@ -534,14 +531,6 @@ def _send_archived_terminal_result(
             {"error": "terminal response is missing", "request_id": access.request_id},
         )
         return True
-    response_path = paths.responses / f"{access.request_id}.json"
-    try:
-        if loose and (repair_response_projection or not response_path.exists()):
-            write_json_file_atomic(response_path, terminal_response)
-    except OSError:
-        # The canonical archive is already durable; serving it remains safe
-        # even if this best-effort projection cannot be repaired now.
-        pass
     handler._send_json(200, _archived_result_body(server, access, terminal_response))
     return True
 
@@ -641,13 +630,16 @@ def _progress_viewer_keeps_frozen_host_paths(paths, request_id: str, user_id: st
 
     if str(channel or "").strip().lower() not in PROACTIVE_PUSH_CHANNELS:
         return False
-    for folder in (paths.processing, paths.inbox, paths.done, paths.failed, paths.terminal):
+    for folder in (paths.processing, paths.inbox, paths.terminal, paths.done, paths.failed):
         request_path = folder / f"{request_id}.json"
-        if not request_path.exists():
+        report = read_json_snapshot(request_path, context="gateway.http_progress_display.read")
+        if report.load_error is not None:
+            return False
+        payload = report.payload
+        if not payload:
             continue
-        payload, load_error = _read_payload_report(request_path, context="gateway.http_progress_display.read")
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        return (load_error is None and gateway_request_preserves_host_paths(payload)
+        return (gateway_request_preserves_host_paths(payload)
                 and str(metadata.get("channel") or "").strip().lower() == str(channel or "").strip().lower()
                 and str(payload.get("user_id") or "").strip() == str(user_id or "").strip())
     return False
@@ -843,8 +835,11 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
     request_path = folder / f"{access.request_id}.json"
     if not request_path.exists():
         return False
-    payload, request_load_error = _read_payload_report(request_path, context="gateway.http_pending.read")
-    if request_load_error and not _all_user_access(access):
+    observed = read_json_snapshot(request_path, context="gateway.http_pending.read")
+    payload, request_load_error = observed.payload, observed.load_error
+    if not payload and request_load_error is None and not request_path.exists():
+        return False  # 处理期间队列原子移出，应继续检查规范终态。
+    if not payload and not _all_user_access(access):
         # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
         # load report 中的服务器路径。管理员仍保留完整诊断视图。
         handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))
@@ -1947,7 +1942,7 @@ def handle_client_agent_view(handler, server) -> None:
     if body is None:
         return
     try:
-        owner_agent, scope = _agent_control_context(handler, server, body)
+        owner_agent, scope = _agent_control_context(handler, server, body, read_only=True)
         session_task_id = str(body.get("session_task_id") or "")
         bound_root_id = str(body.get("bound_root_id") or "")
         mode = str(body.get("mode") or "").strip().lower()
@@ -1961,6 +1956,7 @@ def handle_client_agent_view(handler, server) -> None:
                 event_after=max(0, _safe_request_int(body.get("event_after"))),
                 task_limit=_safe_request_int(body.get("task_limit")) or 8,
                 node_limit=_safe_request_int(body.get("node_limit")) or 32,
+                projection_only=True,
             )
         else:
             result = read_agent_view(
@@ -2135,6 +2131,8 @@ def _agent_control_context(
     handler,
     server,
     body: dict[str, object],
+    *,
+    read_only: bool = False,
 ) -> tuple[object, GatewayControlScope]:
     user_id, channel = _request_channel(handler)
     scope = _gateway_control_scope(
@@ -2144,7 +2142,8 @@ def _agent_control_context(
         channel=channel,
     )
     try:
-        owner_agent = resolve_gateway_scope_agent(server.agent, scope)
+        selector = resolve_loaded_gateway_scope_agent if read_only else resolve_gateway_scope_agent
+        owner_agent = selector(server.agent, scope)
     except GatewayLockDeadlineExpired:
         raise
     except Exception as exc:
@@ -2880,7 +2879,7 @@ def _http_idempotent_request_identity(
         "metadata": canonical_metadata,
         "system_task": body.get("system_task") if isinstance(body.get("system_task"), dict) else {},
         "workspace": body.get("workspace") if isinstance(body.get("workspace"), dict) else {},
-        "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(),
+        "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(include_chunk_replay=False),
     }
     # 省略/auto保原digest字节；显式queue绑定同ID语义，重放不能切换为活动插话。
     if body.get("delivery_intent", "auto") != "auto":

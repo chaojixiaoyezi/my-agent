@@ -295,27 +295,24 @@ def request_progress(paths, facts, position):
     return None, saved, not eof or offset < len(raw)
 
 
-# LLM: 只从已核请求原队列取FD，不跟链接；前缀用64KiB块校验，窗口固定1MiB，不把整个日志载入内存。
-# 函数用途: 按准确旧字节位置读取长日志窗口，并拒绝已消费前缀被改写或截断。
 def _progress_window(paths, request_id, position):
+    """按已鉴权原流的字节游标读取松散或已封存的进度。"""
+    import io
     import os
 
-    from ..common.nofollow_fs import open_readonly_file_beneath
+    from ..gateway_parts.progress_reader import open_request_progress
 
     offset = position.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise HostAPIError("CURSOR_EXPIRED", 410)
-    for folder in ("processing", "done", "failed"):
-        try:
-            descriptor = open_readonly_file_beneath(paths.root, ("requests", folder, request_id + ".chunks.jsonl"))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            raise HostAPIError("STORE_UNAVAILABLE", 503) from None
-        with os.fdopen(descriptor, "rb") as reader:
-            before = os.fstat(reader.fileno())
-            if offset > before.st_size:
+    try:
+        with open_request_progress(paths, request_id, strict=True) as reader:
+            if reader is None:
+                return None, None, True
+            size = reader.seek(0, os.SEEK_END)
+            if offset > size:
                 raise HostAPIError("CURSOR_EXPIRED", 410)
+            reader.seek(0)
             prefix, remaining = hashlib.sha256(), offset
             while remaining:
                 block = reader.read(min(65536, remaining))
@@ -325,12 +322,15 @@ def _progress_window(paths, request_id, position):
                 remaining -= len(block)
             if position.get("sha256", hashlib.sha256(b"").hexdigest()) != prefix.hexdigest():
                 raise HostAPIError("CURSOR_EXPIRED", 410)
-            raw = reader.read(min(1024 * 1024, before.st_size - offset))
-            after = os.fstat(reader.fileno())
-            if after.st_nlink != 1 or after.st_size < before.st_size:
-                raise HostAPIError("CURSOR_EXPIRED", 410)
-            return raw, prefix, offset + len(raw) == before.st_size
-    return None, None, True
+            raw = reader.read(min(1024 * 1024, size - offset))
+            if not isinstance(reader, io.BytesIO):
+                after = os.fstat(reader.fileno())
+                # 封存删名后，原 FD 仍绑定已鉴权的同一普通文件。
+                if after.st_nlink > 1 or after.st_size < size:
+                    raise HostAPIError("CURSOR_EXPIRED", 410)
+            return raw, prefix, offset + len(raw) == size
+    except OSError:
+        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
 
 
 # LLM: 任意坏JSON或深层递归都映射成安全存储错误；原始字段不能进入异常消息。

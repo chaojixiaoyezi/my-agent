@@ -24,7 +24,12 @@ from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..io.sqlite_probe import _opened_sqlite_header
-from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    scoped_connection,
+    scoped_guarded_connection,
+)
+from ..runtime_db.recovery_guard import guarded_runtime_connect
 from ..user_space.directory_paging import directory_page
 from .observation_index import _close_failed_factory
 
@@ -96,10 +101,14 @@ class SessionListIndex:
             if info.st_nlink != 1:
                 raise ValueError("list projection hardlink rejected")
             if projection_page:
+                # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
                 connect = partial(self._open_projection, timeout=0, projection_page=True)
+                guarded = partial(guarded_runtime_connect, self.path, connect)
+                scope = scoped_guarded_connection(self.path, False, guarded)
             else:
                 connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
-            with scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof) as conn:
+                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof)
+            with scope as conn:
                 try:
                     yield conn
                     conn.commit()
@@ -189,6 +198,10 @@ class SessionListIndex:
         else:
             sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
             filter_key = str(payload.get(self._filter_field()) or "")
+        if self._tracks_task_changes and self._meta(conn, "page_epoch"):
+            prior = conn.execute("SELECT sort_at,filter_key FROM entries WHERE path=?", (relative,)).fetchone()
+            if prior is not None and tuple(prior) != (sort_at, filter_key):
+                self._put_meta(conn, "page_epoch", uuid.uuid4().hex)
         conn.execute("INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
                      "sort_at=excluded.sort_at,filter_key=excluded.filter_key,stamp=excluded.stamp,"
                      "generation=excluded.generation", (relative, sort_at, filter_key, version, generation))
@@ -254,7 +267,11 @@ class SessionListIndex:
             if source_before is not None:
                 if self._meta(conn, "task_change_source") == source_before:
                     self._put_meta(conn, "task_change_source", source)
-                if self._meta(conn, "directory") == source_before:
+                # 单条原文不完整时不能把发布证明升级成已覆盖，需要原后台重建补齐。
+                healthy = conn.execute(
+                    "SELECT 1 FROM artifact_errors WHERE task_path=?", (path.name,)
+                ).fetchone() is None
+                if healthy and self._meta(conn, "directory") == source_before:
                     self._put_meta(conn, "directory", source)
 
     def task_change_page(self, epoch, after, *, limit):
@@ -622,8 +639,7 @@ class SessionListIndex:
                 if relative not in payloads:
                     try:
                         parts = Path(relative).parts
-                        if (not parts or any(part in {".", ".."} for part in parts) or path.is_absolute()
-                                and not path.is_relative_to(self.root)
+                        if (Path(relative).is_absolute() or any(part in {".", ".."} for part in parts)
                                 or len(parts) != (2 if self.kind == "session" else 1)):
                             raise ValueError("invalid list projection locator")
                         if self.kind == "session" and not stat.S_ISDIR(path.parent.lstat().st_mode):

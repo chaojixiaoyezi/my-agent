@@ -1434,8 +1434,23 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if retention.legal_hold:
             return {'cursor': {**cursor, 'complete': True, 'deferred_reason': 'legal_hold'},
                     'complete': True, 'items': 0, 'bytes': 0}
-        # 上轮三阶段已完成时，新周期必须重新核terminal，不沿用旧阶段跳过本周期候选。
+        # 上轮各阶段已完成时，新周期必须重新核terminal，不沿用旧阶段跳过本周期候选。
         phase = cursor.get('runtime_directory') if not cursor.get('complete') else None
+        if phase == 'archived_turn_locks':
+            from ..gateway_parts.owner_retention import retire_archived_gateway_turn_locks_slice
+
+            remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
+            report = retire_archived_gateway_turn_locks_slice(paths, before=now - 7 * 86400,
+                max_entries=budget['items'], max_ms=min(25, remaining_ms),
+                resume_after=cursor.get('archive_turn_lock_after', ''))
+            position = {**cursor, 'archive_turn_lock_after': report['resume_after'],
+                        'archive_turn_lock_errors': report['errors']}
+            complete = report['complete'] and not report['errors']
+            if complete and any(_real_owner_directory(home, paths.root / name)
+                                for name in ('input_receipts', 'client_outbox')):
+                position.update(runtime_directory='input_receipts', complete=False)
+                complete = False
+            return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': 0}
         if phase in {'input_receipts', 'client_outbox'}:
             from ..gateway_parts.runtime_file_retention import archive_terminal_slice
             if not _real_owner_directory(home, paths.root / phase):
@@ -1474,9 +1489,16 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                     'reader_cutover_required': False, 'archived_requests': report['archived_requests']}
         runtime_pending = any(_real_owner_directory(home, paths.root / name)
                               for name in ('input_receipts', 'client_outbox'))
-        complete = report['complete'] and not report['errors'] and not runtime_pending
-        if report['complete'] and not report['errors'] and runtime_pending:
-            position.update(runtime_directory='input_receipts', complete=False)
+        complete = report['complete'] and not report['errors']
+        if complete:
+            from ..gateway_parts.io import gateway_lock_writers_drained
+
+            if gateway_lock_writers_drained(paths) and (paths.root / 'archive' / 'receipts-manifest.json').is_file():
+                position.update(runtime_directory='archived_turn_locks', complete=False)
+                complete = False
+            elif runtime_pending:
+                position.update(runtime_directory='input_receipts', complete=False)
+                complete = False
         return {'cursor': position, 'complete': complete,
                 'items': report['scanned_entries'], 'bytes': report['bytes']}
 

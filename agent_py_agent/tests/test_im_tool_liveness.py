@@ -278,11 +278,19 @@ def test_heartbeat_recovers_transient_sink_fault_and_bounds_persistent_fault():
     assert len(calls) >= 2 and calls[1]["elapsed_seconds"] > calls[0]["elapsed_seconds"]
     assert all(row["call_id"] == "exact" for row in calls)
     failures = []
+    third_failure = threading.Event()
+    fourth_failure = threading.Event()
+
     def broken(event):
         failures.append(event)
+        if len(failures) == 3:
+            third_failure.set()
+        elif len(failures) == 4:
+            fourth_failure.set()
         raise OSError("persistent")
     beat = ActivityHeartbeat({"call_id": "exact"}, sink=broken, interval_seconds=.01)
     beat.start()
-    beat._thread.join(1)
+    assert third_failure.wait(1)
+    assert not fourth_failure.wait(.08)
     assert len(failures) == 3
-    beat.close()
+    assert beat.close()

@@ -352,7 +352,15 @@ def read_gateway_terminal_response_file_when_ready(
     try:
         stat = path.stat()
     except FileNotFoundError:
-        return {}
+        if path.parent.name != "terminal" or path.parent.parent.name != "requests":
+            return {}
+        from .paths import gateway_paths_from_root
+
+        paths = gateway_paths_from_root(path.parent.parent.parent)
+        # 在途轮询只检查热运输，冷终态沿原只读规范封存入口，避免请求删除与定位之间假空。
+        if (paths.processing / path.name).exists() or (paths.inbox / path.name).exists():
+            return {}
+        return read_gateway_terminal_response_file(path, request_id=request_id, context=context, include_sealed=True)
     except OSError:
         return read_gateway_terminal_response_file(
             path,

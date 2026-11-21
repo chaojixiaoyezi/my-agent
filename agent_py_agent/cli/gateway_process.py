@@ -1503,6 +1503,7 @@ def _cmd_gateway_run_timed(args) -> int:
                     if (type(journal) is not dict or journal.get('schema') != 'gateway_single_process_migration.v1'
                             or journal.get('state') != 'complete'):
                         raise StandaloneSourceUnproven('migration_incomplete_use_migrate_single_process')
+            from ..agent.gateway_parts.io import gateway_lock_retirement_scope
             from ..agent.gateway_parts.multiprocess_generation_retirement import (
                 retire_dead_multiprocess_generations,
             )
@@ -1513,6 +1514,8 @@ def _cmd_gateway_run_timed(args) -> int:
                 print("[gateway-run] retired multiprocess generation(s) "
                       + ", ".join(row["c_run_id"] for row in retired["generations"]), file=sys.stderr)
             require_standalone_sources(paths, lifecycle)
+            # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
+            stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
             with measure_restart_startup("db_open"):
                 _heal_runtime_db_before_agent(args)
             with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:

@@ -663,23 +663,26 @@ class _DeferredHTTPResponses:
             ready.setdefault(response.owner_id, deque()).append(response)
 
     def _run(self):
-        ready = {}
-        poll_at = 0.0
-        while not self.server._closing.is_set():
-            self._wake.clear()
-            now = time.monotonic()
-            if now >= poll_at:
-                with self._lock:
-                    waiting = tuple(self._waiting.values())
-                self._probe(waiting, now, ready)
-                # 完成 Future 只促进已就绪队列，不会为每个响应重新扫描全部停泊连接。
-                poll_at = min((item.deadline for item in waiting if not item.ready), default=now + 0.125)
-                poll_at = min(poll_at, now + 0.125) if waiting else 0.0
-                del waiting
-            self._dispatch_ready(ready, now)
-            if self.server._closing.is_set():
-                return
-            self._wake.wait(max(0, poll_at - time.monotonic()) if poll_at else None)
+        try:
+            ready = {}
+            poll_at = 0.0
+            while not self.server._closing.is_set():
+                self._wake.clear()
+                now = time.monotonic()
+                if now >= poll_at:
+                    with self._lock:
+                        waiting = tuple(self._waiting.values())
+                    self._probe(waiting, now, ready)
+                    # 完成 Future 只促进已就绪队列，不会为每个响应重新扫描全部停泊连接。
+                    poll_at = min((item.deadline for item in waiting if not item.ready), default=now + 0.125)
+                    poll_at = min(poll_at, now + 0.125) if waiting else 0.0
+                    del waiting
+                self._dispatch_ready(ready, now)
+                if self.server._closing.is_set():
+                    return
+                self._wake.wait(max(0, poll_at - time.monotonic()) if poll_at else None)
+        finally:
+            self.close()
 
     def _dispatch_ready(self, ready, now):
         while ready:

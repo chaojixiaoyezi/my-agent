@@ -32,3 +32,17 @@ def owner_conversation_store_from_config(config, scoped_home, *, initialize=Fals
 
     paths = resolve_runtime_paths_for_agent(config, scoped_home.owner_home_dir, scoped_home).paths
     return ConversationStore(paths["conversation_workspace"], initialize=initialize, model_default=model_default)
+
+
+def refresh_owner_conversation_views(store, *, config, run_slice, stop_requested) -> None:
+    """只从已解析会话库维护两个定位投影；每片独立计量，调用宿主管理提交。"""
+    from ..conversation.background_agents import background_agent_index
+    from ..memory_store.retention_scan_budget import RetentionScanBudget
+
+    def refresh_roster(*, budget):
+        return background_agent_index(store).refresh_page(budget=budget)
+
+    for refresh in (store.session_tasks.refresh_list_index, refresh_roster):
+        if stop_requested():
+            break
+        run_slice(lambda refresh=refresh: refresh(budget=RetentionScanBudget.default(config)))

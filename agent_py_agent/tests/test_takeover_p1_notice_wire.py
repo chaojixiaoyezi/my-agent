@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
+from agent_py_agent.agent.gateway_parts.idle_notice_page import capture_notice_watch
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
@@ -132,6 +133,19 @@ def test_60_parked_connections_release_four_original_workers(gateway):
     print(f'parked=60 workers={len(transport._request_executor._threads)} resume_slots_full={transport.max_outstanding_requests}')
 
 
+
+def test_empty_thread_does_not_wake_when_other_thread_creates_shared_message_directory(gateway):
+    _, agent, _ = gateway
+    thread_a = bind(agent, 'session-a')
+    thread_b = bind(agent, 'session-b')
+    store = agent.conversation_store
+    store.storage.messages_dir.rmdir()
+    a = capture_notice_watch(store, thread_a, agent)
+    append(agent, thread_b, '只创建 B 与共用父目录')
+    assert not a.changed(a.read_stamp())
+    append(agent, thread_a, 'A 的首次提交应该唤醒')
+    assert a.changed(a.read_stamp())
+
 def test_thread_cursor_gap_transcript_timeout_and_reconnect(gateway):
     server, agent, client = gateway
     thread_a = bind(agent, 'session-a')
@@ -233,6 +247,30 @@ def test_publish_between_initial_read_and_socket_handoff(gateway, monkeypatch):
         assert time.monotonic() - started < 2
         assert status == 200 and [row['message_id'] for row in result['notices']] == [message.message_id]
         eventually(lambda: transport._deferred.counts() == (0, 0))
+
+
+def test_resume_reclaims_socket_and_slot_when_original_birth_is_revoked(gateway, monkeypatch):
+    server, agent, client = gateway
+    thread = bind(agent, 'session-a')
+    page = client.request_background_notices('session-a', after=0, cursor_thread_id=thread)
+    transport = server.server
+
+    def revoked():
+        raise ValueError('http_original_runtime_required')
+
+    with ExitStack() as stack:
+        conn = begin(server, stack, 'session-a', thread, stream=page['event_stream_id'])
+        eventually(lambda: transport._deferred.counts() == (1, 0))
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, '_lane_birth', revoked)
+            append(agent, thread, '原运行时撤权后不得发布')
+            status, result = finish(conn)
+            assert status == 503 and result['error_code'] == 'GATEWAY_HTTP_BUSY'
+            assert 'notices' not in result
+            eventually(lambda: transport._deferred.counts() == (0, 0))
+            eventually(lambda: transport._request_slots._value == transport.max_outstanding_requests)
+        page = client.request_background_notices('session-a', after=0, cursor_thread_id=thread)
+        assert page['ok'] and len(page['notices']) == 1
 
 def test_tls_parked_socket_keeps_session_until_resume(gateway, tmp_path):
     openssl = shutil.which('openssl')

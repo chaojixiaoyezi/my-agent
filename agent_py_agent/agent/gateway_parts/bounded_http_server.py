@@ -345,7 +345,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             owner_id, scope_key, watch, time.monotonic() + seconds)
         try:
             reserved = self._deferred.reserve(response)
-        except (HTTPBirthGateBusy, RuntimeError, OSError) as error:
+        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError) as error:
             handler._send_json(503, {"ok": False, "error_code": "GATEWAY_HTTP_PARK_UNAVAILABLE",
                 "message": f"HTTP 等候调度器无法启动（{type(error).__name__}），请用 wait=0 重读。",
                 "effect": "not_started"})
@@ -361,20 +361,26 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
 
     def _resume_deferred_http(self, response):
         if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
-            response.prefix.clear()
-            self._reject_without_wait(response.connection)
-            self._deferred.finished(response)
+            self._reject_deferred_http(response)
             return
         try:
             with self._lane_birth():
                 future = self._request_executor.submit(self._run_deferred_http, response)
-        except (HTTPBirthGateBusy, RuntimeError, OSError):
+        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError):
             self._request_slots.release()
+            self._reject_deferred_http(response)
+            return
+        except BaseException:
+            self._deferred_http_done(response)
+            raise
+        future.add_done_callback(lambda completed: self._deferred_http_done(response))
+
+    def _reject_deferred_http(self, response):
+        try:
             response.prefix.clear()
             self._reject_without_wait(response.connection)
+        finally:
             self._deferred.finished(response)
-            return
-        future.add_done_callback(lambda completed: self._deferred_http_done(response))
 
     def _run_deferred_http(self, response):
         if self._closing.is_set():

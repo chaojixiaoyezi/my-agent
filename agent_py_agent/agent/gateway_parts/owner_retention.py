@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import gc
 import hashlib
 import json
@@ -31,12 +32,22 @@ from ..common.request_execution_ports import (
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError
+from .request_client import supports_sealed_chunk_replay
 
 # 终态回执归档单个源文件允许读取的最大字节数。
 _RECEIPT_MAX_FILE_BYTES = 1_048_576
 # 终态回执单个不可变归档段允许累积的最大字节数。
 _RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
 _RECEIPT_SCANS: OrderedDict = OrderedDict()
+
+
+class _ReceiptScan:
+    def __init__(self, entries, seeking):
+        self.entries = entries
+        self.seeking = seeking
+
+    def close(self):
+        self.entries.close()
 
 
 # 上下文由有界缓存拥有，完成、错误与逐出时关闭生成器，跨片不丢位置也不无限积累FD。
@@ -269,34 +280,46 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
     if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
         raise ValueError('invalid_gateway_receipt_path')
     manifest = paths.root / 'archive' / 'receipts-manifest.json'
-    if not manifest.exists():
+    try:
+        manifest_info = manifest.lstat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_nlink != 1:
+        raise DataCorruptionError('gateway_archive_manifest_not_single_link_regular')
     from contextlib import ExitStack
 
     from ..io.readonly_sqlite import readonly_sqlite_connection
-    with ExitStack() as reads:
-        existing = reads.enter_context(readonly_sqlite_connection(
-            paths.root / 'archive' / 'receipts-index.sqlite3', blocking=False,
-            require_private_directory=False)) if no_repair else None
-        connection = _receipt_index(paths, no_repair=no_repair, connection=existing)
-        try:
-            row = connection.execute('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,)).fetchone()
-        finally:
-            if existing is None:
-                connection.close()
+    try:
+        with ExitStack() as reads:
+            existing = reads.enter_context(readonly_sqlite_connection(
+                paths.root / 'archive' / 'receipts-index.sqlite3', blocking=False,
+                require_private_directory=False)) if no_repair else None
+            connection = _receipt_index(paths, no_repair=no_repair, connection=existing)
+            try:
+                row = connection.execute('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,)).fetchone()
+            finally:
+                if existing is None:
+                    connection.close()
+    except sqlite3.DatabaseError as exc:
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise BlockingIOError(errno.EAGAIN, 'gateway_archive_index_busy') from exc
+        raise DataCorruptionError('gateway_archive_index_query_unavailable') from exc
     if row is None:
         return None
     segment, offset, length, digest = row
-    if (Path(segment).name != segment or not segment.startswith('receipts-seg-')
+    if (not isinstance(segment, str) or not isinstance(digest, str)
+            or Path(segment).name != segment or not segment.startswith('receipts-seg-')
             or type(offset) is not int or offset < 0 or type(length) is not int
             or not 0 < length <= 2 * _RECEIPT_MAX_FILE_BYTES):
         raise DataCorruptionError('gateway_archive_index_invalid')
     directory = open_directory_beneath(paths.root, ('archive',), require_dir_fd=True)
     descriptor = -1
     try:
-        descriptor = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise DataCorruptionError('gateway_archive_segment_not_regular')
+        descriptor = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise DataCorruptionError('gateway_archive_segment_not_single_link_regular')
         os.lseek(descriptor, offset, os.SEEK_SET)
         encoded = bytearray()
         while len(encoded) < length:
@@ -304,11 +327,18 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
             if not block:
                 break
             encoded.extend(block)
+        after = os.fstat(descriptor)
+        if (len(encoded) != length or after.st_nlink != 1
+                or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
+            raise DataCorruptionError('gateway_archive_segment_changed_during_read')
         record = json.loads(encoded)
+        if not isinstance(record, dict) or not isinstance(record.get('body'), str):
+            raise DataCorruptionError('gateway_archive_record_shape_invalid')
         require_schema_generation(record)
         body = base64.b64decode(record['body'], validate=True)
-        if (record['path'] != relative or record['digest'] != digest
-                or hashlib.sha256(body).hexdigest() != digest):
+        if (len(body) > _RECEIPT_MAX_FILE_BYTES or record.get('path') != relative
+                or record.get('digest') != digest or hashlib.sha256(body).hexdigest() != digest):
             raise DataCorruptionError('gateway_archive_record_hash_mismatch')
         return body
     finally:
@@ -343,6 +373,100 @@ def gateway_terminal_exists(paths, name: str) -> bool:
     return sealed_receipt_exists(paths, str((paths.terminal / name).relative_to(paths.root)))
 
 
+def _loose_terminal_chunks(paths, request_id):
+    return (folder / f'{request_id}.chunks.jsonl' for folder in (paths.done, paths.failed, paths.responses))
+
+
+def _remove_reconciled_archived_chunks(paths, request_id, row, chunks):
+    from .io import gateway_terminal_references_drained
+
+    if not supports_sealed_chunk_replay(row) or not gateway_terminal_references_drained(paths, request_id, row):
+        return 0
+    removed = 0
+    for candidate in chunks:
+        parts = candidate.relative_to(paths.root).parts
+        loose = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
+        if loose is None or lookup_sealed_receipt(paths, '/'.join(parts), no_repair=True) != loose:
+            continue
+        directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
+        try:
+            os.unlink(parts[-1], dir_fd=directory)
+        finally:
+            os.close(directory)
+        removed += 1
+    return removed
+
+
+def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_ms, resume_after=''):
+    """只从现有归档主键续读，按确切原终态持有原 inode 后逐个清退。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .io import (
+        gateway_lock_writers_drained,
+        retire_gateway_turn_transition,
+        try_gateway_turn_transition,
+    )
+
+    result = {'scanned_entries': 0, 'retired_locks': 0, 'retired_chunks': 0, 'complete': False,
+              'resume_after': resume_after, 'errors': []}
+    archive = paths.root / 'archive'
+    if not gateway_lock_writers_drained(paths) or not (archive / 'receipts-manifest.json').exists():
+        return {**result, 'complete': True, 'resume_after': ''}
+    if max_entries <= 0 or max_ms <= 0:
+        return result
+    deadline = time.monotonic() + max_ms / 1000
+    prefix = paths.terminal.relative_to(paths.root).as_posix() + '/'
+    upper = prefix[:-1] + '0'
+    start = resume_after if resume_after.startswith(prefix) else prefix
+    try:
+        with readonly_sqlite_connection(archive / 'receipts-index.sqlite3', blocking=False, deadline=deadline,
+                                        require_private_directory=False) as connection:
+            entries = connection.execute(
+                'SELECT path FROM receipts WHERE path > ? AND path < ? ORDER BY path LIMIT ?',
+                (start, upper, max_entries + 1),
+            ).fetchall()
+        for (relative,) in entries[:max_entries]:
+            if time.monotonic() >= deadline:
+                return result
+            result['scanned_entries'] += 1
+            result['resume_after'] = relative
+            filename = relative[len(prefix):]
+            if not filename.endswith('.json') or Path(filename).name != filename:
+                continue
+            request_id = filename.removesuffix('.json')
+            with try_gateway_turn_transition(paths, request_id, create=False) as acquired:
+                if acquired:
+                    raw = lookup_sealed_receipt(paths, relative, no_repair=True)
+                    row = json.loads(raw) if raw is not None else None
+                    if _aged_archived_terminal(row, request_id, before) and retire_gateway_turn_transition(paths, request_id):
+                        result['retired_locks'] += 1
+            chunks = tuple(candidate for candidate in _loose_terminal_chunks(paths, request_id)
+                           if os.path.lexists(candidate))
+            if not chunks or time.monotonic() >= deadline:
+                continue
+            raw = lookup_sealed_receipt(paths, relative, no_repair=True)
+            row = json.loads(raw) if raw is not None else None
+            if not _aged_archived_terminal(row, request_id, before) or not supports_sealed_chunk_replay(row):
+                continue
+            # 已从归档验证终态才打开回放门；T已退役时只使用固定回放门。
+            with try_gateway_turn_transition(paths, request_id) as acquired:
+                if acquired and lookup_sealed_receipt(paths, relative, no_repair=True) == raw:
+                    result['retired_chunks'] += _remove_reconciled_archived_chunks(paths, request_id, row, chunks)
+        if len(entries) <= max_entries:
+            result.update(complete=True, resume_after='')
+    except (OSError, ValueError, sqlite3.DatabaseError, DataCorruptionError) as exc:
+        result['errors'].append({'error_type': type(exc).__name__, 'reason': 'archived_turn_lock_proof_unavailable'})
+    return result
+
+
+def _aged_archived_terminal(row, request_id, before):
+    if not isinstance(row, dict):
+        return False
+    completed = row.get('completed_at')
+    return (row.get('id') == request_id and row.get('schema_version') == 'gateway_terminal_request.v1'
+            and row.get('turn_phase') == 'closed' and type(completed) in (int, float)
+            and math.isfinite(completed) and 0 < completed < before)
+
+
 # 仅供发布前按单条记录隔离超大源文件，不得用于掩盖段发表、索引或系统调用错误。
 class _ReceiptSourceDeferred(Exception):
     def __init__(self, request_id: str, reason: str, relative: str) -> None:
@@ -355,16 +479,27 @@ class _ReceiptSourceDeferred(Exception):
 # LLM: 原terminal schema、指纹、投影stamp与settlement事实共同准入；未知/在途/年轻对象一律保留。
 # 函数用途: 在原请求T内捕获一组可封存文件的准确前像。
 def _receipt_bundle(paths, canonical, before):
-    from .io import read_json_file_report, validated_gateway_request_fingerprint
+    from .io import validated_gateway_request_fingerprint
     from .recovery import _terminal_projection_marker_matches, _terminal_projection_marker_path
 
     key = canonical.stem
     if (paths.inbox / canonical.name).exists() or (paths.processing / canonical.name).exists():
         return None
-    report = read_json_file_report(canonical)
-    row = report.payload
+    relative = canonical.relative_to(paths.root)
+    try:
+        raw = read_bytes_beneath(paths.root, relative.parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
+    except ValueError as exc:
+        raise _ReceiptSourceDeferred(key, 'source_exceeds_read_limit', str(relative)) from exc
+    if raw is None:
+        return None
+    try:
+        row = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(row, dict):
+        return None
     ended = row.get('completed_at')
-    if (report.load_error or row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
+    if (row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
             or row.get('turn_phase') != 'closed' or row.get('status') not in ('done', 'completed', 'failed', 'cancelled')
             or type(ended) not in (int, float) or not math.isfinite(ended) or ended >= before
             or any(row.get(name) for name in ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed'))
@@ -373,7 +508,7 @@ def _receipt_bundle(paths, canonical, before):
     validated_gateway_request_fingerprint(row, key)
     candidates = [canonical, paths.done / canonical.name, paths.failed / canonical.name,
                   paths.responses / canonical.name, _terminal_projection_marker_path(paths, key)]
-    candidates.extend(folder / f'{key}.chunks.jsonl' for folder in (paths.done, paths.failed, paths.responses))
+    candidates.extend(_loose_terminal_chunks(paths, key))
     bundle = []
     for path in candidates:
         relative = path.relative_to(paths.root)
@@ -428,15 +563,16 @@ def _publish_receipt_segment(paths, bundles):
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
 # 函数用途: 安全移除已确认落入段的松散文件，并将旁车留给带宽限的既有维护扫描。
-def _remove_sealed_bundle(paths, bundle):
-    if any(relative.endswith(".chunks.jsonl") for relative, _ in bundle):
-        return False  # 旧流读取方仍通过松散文件按 offset 拉取。
+def _remove_sealed_bundle(paths, bundle, *, remove_chunks=False):
     for relative, before in bundle:
         parts = Path(relative).parts
         current = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
         if current != before or lookup_sealed_receipt(paths, relative) != before:
             return False
     for relative, before in bundle:
+        # 旧 CLI/TUI 可能继续按松散路径拉取；支持封存读取的调用者也可读已核验段。
+        if not remove_chunks and relative.endswith(".chunks.jsonl"):
+            continue
         parts = Path(relative).parts
         directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         try:
@@ -454,6 +590,11 @@ def _remove_sealed_bundle(paths, bundle):
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True,
                                 resume_after: str = '') -> dict:
+    from .io import (
+        gateway_lock_writers_drained,
+        gateway_terminal_references_drained,
+        retire_gateway_turn_transition,
+    )
     from .multiprocess_processing_recovery import processing_metadata_scope
 
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
@@ -474,16 +615,20 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
         identity = str(paths.root.absolute())
         scan = _RECEIPT_SCANS.get(identity)
         if scan is None:
-            scan = _receipt_scan_entries(paths.terminal), resume_after
+            scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), resume_after)
             _RECEIPT_SCANS[identity] = scan
-        iterator, seeking = scan
+        iterator, seeking = scan.entries, scan.seeking
         _RECEIPT_SCANS.move_to_end(identity)
         while len(_RECEIPT_SCANS) > 32:
-            _key, (old, _) = _RECEIPT_SCANS.popitem(last=False)
+            _key, old = _RECEIPT_SCANS.popitem(last=False)
             old.close()
         bundles, size, examined, removed = [], 0, [], set()
         try:
-            while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
+            # 恢复锚点有独立固定预算，避免小候选窗口在缓存逐出后永远重扫同一前缀。
+            resume_entries = 0
+            seen_entries = 0
+            while (result['scanned_entries'] < max_entries and seen_entries < max_entries + 256
+                   and resume_entries < max_entries + 1024 and time.monotonic() < deadline):
                 try:
                     entry = next(iterator)
                 except StopIteration:
@@ -493,15 +638,16 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     if seeking:
                         result['resume_after'] = ''
                     break
-                result['scanned_entries'] += 1
                 if seeking:
+                    resume_entries += 1
                     if entry.name == seeking:
-                        seeking = ''
-                        _RECEIPT_SCANS[identity] = iterator, ''
+                        seeking = scan.seeking = ''
                     continue
+                seen_entries += 1
+                examined.append(entry.name)
                 if not entry.name.endswith('.json') or not entry.is_file(follow_symlinks=False):
                     continue
-                examined.append(entry.name)
+                result['scanned_entries'] += 1
                 try:
                     with processing_metadata_scope(paths, Path(entry.name).stem):
                         bundle = _receipt_bundle(paths, Path(entry.path), before)
@@ -515,15 +661,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     continue
                 if bundle is None:
                     continue
-                keep_chunks = any(relative.endswith(".chunks.jsonl") for relative, _ in bundle[1])
-                if keep_chunks and remove_loose:
-                    result['deferred_requests'].append({
-                        'request_id': bundle[0],
-                        'entry': entry.name,
-                        'path': str(Path(entry.path).relative_to(paths.root)),
-                        'reason': 'chunk_reader_drain_unconfirmed',
-                    })
-                if (not remove_loose or keep_chunks) and all(
+                if not remove_loose and all(
                     lookup_sealed_receipt(paths, relative) == raw for relative, raw in bundle[1]
                 ):
                     continue
@@ -552,9 +690,29 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                             current = _receipt_bundle(paths, paths.terminal / f'{key}.json', before)
                         except _ReceiptSourceDeferred:
                             current = None
-                        if remove_loose and current == (key, bundle) and _remove_sealed_bundle(paths, bundle):
+                        if not remove_loose or current != (key, bundle):
+                            continue
+                        terminal_relative = (paths.terminal / f'{key}.json').relative_to(paths.root).as_posix()
+                        row = json.loads(dict(bundle)[terminal_relative])
+                        has_chunks = any(relative.endswith('.chunks.jsonl') for relative, _ in bundle)
+                        chunk_deferred = None
+                        if has_chunks:
+                            if not supports_sealed_chunk_replay(row):
+                                chunk_deferred = 'chunk_reader_drain_unconfirmed'
+                            elif not gateway_lock_writers_drained(paths):
+                                chunk_deferred = 'chunk_writer_drain_unconfirmed'
+                            elif not gateway_terminal_references_drained(paths, key, row):
+                                chunk_deferred = 'chunk_reference_drain_unconfirmed'
+                        remove_chunks = has_chunks and chunk_deferred is None
+                        if _remove_sealed_bundle(paths, bundle, remove_chunks=remove_chunks):
                             result['sealed_requests'] += 1
                             removed.add(f'{key}.json')
+                            retire_gateway_turn_transition(paths, key)
+                            if chunk_deferred is not None:
+                                result['deferred_requests'].append({
+                                    'request_id': key, 'entry': f'{key}.json', 'path': terminal_relative,
+                                    'reason': chunk_deferred,
+                                })
                 result['bytes'] = size
             if not result['complete']:
                 if seeking and identity in _RECEIPT_SCANS:

@@ -4,8 +4,7 @@ The standard ``ThreadPoolExecutor`` registers non-daemon workers in CPython's
 global exit hook.  Consequently, ``shutdown(wait=False)`` still cannot let the
 interpreter exit while one worker is stuck in a provider or tool call.
 
-The shared daemon pool keeps normal
-executor behavior is preserved, but workers are daemon threads and are not
+The shared daemon pool preserves normal executor behavior, but workers are daemon threads and are not
 registered in the global join table.  It is only appropriate when the work has
 an authoritative durable lease/attempt record so a later process can recover it
 and a stale worker is fenced from committing.
@@ -18,116 +17,244 @@ import itertools
 import sys
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures.thread import _worker
+from concurrent.futures import ThreadPoolExecutor, _base
+from concurrent.futures import thread as futures_thread
 from contextvars import Context, copy_context
+from queue import Empty
 
 # 共用调度线程用导入时绑定的单调钟（同 threading.Timer）：调用方或测试替换 time.monotonic 只改它自己的计时，拨不动全进程的到期堆。
 from time import monotonic as _monotonic
 
+DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
+DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
+
+
+def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs):
+    try:
+        if worker_context is not None:
+            worker_context.initialize()
+        elif initializer is not None:
+            initializer(*initargs)
+    except BaseException:
+        _base.LOGGER.critical("Exception in initializer:", exc_info=True)
+        executor = executor_ref()
+        if executor is not None:
+            executor._initializer_failed()
+        return
+
+    # HTTP 与工作项池根据可撤销队列自己的等待者计数扩容。
+    queue_tracks_waiters = callable(getattr(queue, "needs_worker", None))
+    try:
+        while True:
+            try:
+                item = queue.get_nowait()
+            except Empty:
+                executor = executor_ref()
+                if executor is None:
+                    return
+                if not queue_tracks_waiters:
+                    with executor._shutdown_lock:
+                        executor._waiting_workers += 1
+                del executor
+                try:
+                    item = queue.get(block=True, timeout=DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS)
+                except Empty:
+                    executor = executor_ref()
+                    if executor is None:
+                        return
+                    # submit 先在同一把锁内入队再扩容。到期时重新取一次，
+                    # 让已经入队的任务有 worker，或先注销自己再放行 submit。
+                    with executor._shutdown_lock:
+                        if not queue_tracks_waiters:
+                            executor._waiting_workers -= 1
+                        try:
+                            item = queue.get_nowait()
+                        except Empty:
+                            # shutdown(wait=True) 随后会遍历线程集合。关停后只走
+                            # 标准哨兵退场路径，保持该集合稳定，供调用者 join。
+                            if not executor._shutdown:
+                                executor._threads.discard(threading.current_thread())
+                                return
+                            continue
+                    del executor
+                else:
+                    executor = executor_ref()
+                    if executor is not None and not queue_tracks_waiters:
+                        with executor._shutdown_lock:
+                            executor._waiting_workers -= 1
+                            # 队列取项与空闲计数不共锁。若 submit 在两者之间看到
+                            # 过时的空闲数，接手工作的线程补一次扩容判定。
+                            if not executor._shutdown and not futures_thread._shutdown:
+                                try:
+                                    executor._adjust_thread_count()
+                                except (OSError, RuntimeError):
+                                    _base.LOGGER.warning("Unable to expand durable executor", exc_info=True)
+                    del executor
+
+            if item is not None:
+                if worker_context is None:
+                    item.run()
+                else:
+                    item.run(worker_context)
+                del item
+                continue
+
+            executor = executor_ref()
+            if futures_thread._shutdown or executor is None or executor._shutdown:
+                if executor is not None:
+                    executor._shutdown = True
+                queue.put(None)
+                return
+            del executor
+    except BaseException:
+        _base.LOGGER.critical("Exception in worker", exc_info=True)
+    finally:
+        if worker_context is not None:
+            worker_context.finalize()
+
 
 class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """Run durable, lease-fenced work without letting a wedged turn block exit."""
+    """让已排空的线程退休，且进程退出时不等待卡住的持久租约工作。"""
 
-    # LLM: This mirrors CPython's worker creation except that recovery-safe
-    # jobs use daemon workers and skip the interpreter-wide join registry.
-    # 函数用途: 沿用 CPython 的线程池创建逻辑，只把可由持久租约恢复的任务放到
-    # daemon 线程，并且不登记到解释器退出时的全局等待表，防止卡死调用拖住服务重启。
+    def __init__(self, max_workers=None, thread_name_prefix="", initializer=None, initargs=()):
+        super().__init__(max_workers, thread_name_prefix, initializer, initargs)
+        self._next_worker = itertools.count()
+        self._waiting_workers = 0
+
     def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
+        if len(self._threads) >= self._max_workers:
             return
-        # CPython 3.13+ 的 _worker 只在取空队列时归还空闲令牌，被抢走工作的已唤醒 worker 无令牌地重新挂起，令牌少计
-        # 真实空闲数，池子随时间涨到 max_workers；队列能给出准确空闲容量时，只有排队项多于空闲容量才扩容。
-        needs_worker = getattr(self._work_queue, "needs_worker", None)
-        if callable(needs_worker) and not needs_worker():
+        queue = self._work_queue
+        needs_worker = getattr(queue, "needs_worker", None)
+        if callable(needs_worker):
+            if not needs_worker():
+                return
+        elif queue.qsize() <= self._waiting_workers:
             return
 
-        def weakref_callback(_, queue=self._work_queue) -> None:
-            queue.put(None)
+        def weakref_callback(_, work_queue=queue) -> None:
+            work_queue.put(None)
 
-        thread_count = len(self._threads)
-        if thread_count >= self._max_workers:
-            return
-        # LLM: CPython 3.14 replaced the initializer/initargs worker contract
-        # with a prepared worker context. Feature-detect the executor surface
-        # so the durable daemon pool keeps the stdlib lifecycle on both sides
-        # of that boundary without registering workers in _threads_queues.
-        # 中文说明：Python 3.14 改了线程池私有 worker 参数；按标准库实例能力选择
-        # 对应参数，而不是写死版本号，兼容 3.11–3.14 且仍避免退出时等待卡死线程。
-        create_worker_context = getattr(self, "_create_worker_context", None)
-        if callable(create_worker_context):
-            worker_args = (
-                weakref.ref(self, weakref_callback),
-                create_worker_context(),
-                self._work_queue,
-            )
-        else:
-            worker_args = (
-                weakref.ref(self, weakref_callback),
-                self._work_queue,
-                self._initializer,
-                self._initargs,
-            )
-        # 3.14t 默认继承触发扩容的请求上下文；显式空上下文避免跨 owner 复用和保留引用。
-        # 3.12 没有 context 参数，继续沿用原来的空出生上下文。
-        thread_kwargs = {}
-        if hasattr(sys.flags, "thread_inherit_context"):
-            thread_kwargs["context"] = Context()
+        # 3.14 的 WorkItem.run 使用 WorkerContext，旧版使用独立 initializer。
+        create_context = getattr(self, "_create_worker_context", None)
+        context = create_context() if create_context is not None else None
+        initializer = self._initializer if context is None else None
+        initargs = self._initargs if context is None else ()
+        kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
         thread = threading.Thread(
-            name=f"{self._thread_name_prefix or self}_{thread_count}",
-            target=_worker,
-            args=worker_args,
+            name=f"{self._thread_name_prefix or self}_{next(self._next_worker)}",
+            target=_daemon_worker,
+            args=(weakref.ref(self, weakref_callback), queue, context, initializer, initargs),
             daemon=True,
-            **thread_kwargs,
+            **kwargs,
         )
         thread.start()
         self._threads.add(thread)
 
 
-# LLM: 短延时回调统一挂在一条常驻守护线程上，避免每次新建 threading.Timer 的线程和分配器开销；线程退出本身不证明归还 RSS。
-#   回调须短小、不阻塞；在创建句柄时的 context 里执行
-#   （同 3.14t Timer 的继承语义）；cancel 只丢引用，已经开始执行的回调不撤回（同 Timer）。
-# 类用途: 一次延时回调的句柄，用法同 threading.Timer：先建句柄、再登记、可取消。
 class DeferredCall:
-    __slots__ = ("fn", "context")
+    """可取消的短延时回调。调度器领取后取消不再撤回本次执行。"""
+
+    __slots__ = ("fn", "context", "_lock", "_schedulers")
 
     def __init__(self, fn) -> None:
         self.fn, self.context = fn, copy_context()
+        self._lock = threading.Lock()
+        self._schedulers = weakref.WeakSet()
 
     def cancel(self) -> None:
-        self.fn = self.context = None
+        with self._lock:
+            self.fn = self.context = None
+            schedulers = tuple(self._schedulers)
+            self._schedulers.clear()
+        for scheduler in schedulers:
+            scheduler._cancel(self)
 
 
-# 类用途: 进程级共享延时调用器：一条懒启动、空 context 出生的守护线程按到期顺序执行 DeferredCall，单个回调异常不终止线程。
 class SharedDeferredCalls:
+    """以一条懒启动的守护线程运行短回调，允许相邻刷新窗口复用线程。"""
+
     def __init__(self, name: str) -> None:
-        self._name, self._cv, self._heap, self._seq, self._thread = name, threading.Condition(), [], itertools.count(), None
+        self._name = name
+        self._cv = threading.Condition()
+        self._heap = []
+        self._seq = itertools.count()
+        self._thread = None
+        self._pending = {}
+        self._cancelled = 0
 
     def start(self, call: DeferredCall, delay: float) -> None:
-        with self._cv:
-            heapq.heappush(self._heap, (_monotonic() + max(0.0, float(delay)), next(self._seq), call))
+        deadline = _monotonic() + max(0.0, float(delay))
+        with self._cv, call._lock:
+            if call.fn is None:
+                return
+            call._schedulers.add(self)
+            self._pending[call] = self._pending.get(call, 0) + 1
+            heapq.heappush(self._heap, (deadline, next(self._seq), call))
             if self._thread is None or not self._thread.is_alive():
                 kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
                 self._thread = threading.Thread(target=self._run, name=self._name, daemon=True, **kwargs)
                 self._thread.start()
             self._cv.notify()
 
+    def _cancel(self, call: DeferredCall) -> None:
+        with self._cv:
+            self._cancelled += self._pending.pop(call, 0)
+            # 保留活跃项的原顺序，且取消项不会随长延时的堆无界积攒。
+            if self._cancelled and 2 * self._cancelled >= len(self._heap):
+                self._heap[:] = [item for item in self._heap if item[2] in self._pending]
+                heapq.heapify(self._heap)
+                self._cancelled = 0
+            self._cv.notify()
+
+    def _next_call(self):
+        idle_deadline = None
+        with self._cv:
+            while True:
+                if not self._heap:
+                    # 流式尾块的相邻窗口通常在一秒内接续，避免每个窗口新起线程。
+                    now = _monotonic()
+                    if idle_deadline is None:
+                        idle_deadline = now + DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS
+                    if idle_deadline <= now:
+                        # start 与退场共用条件锁，随后补入的任务一定能唤起工作线程。
+                        self._thread = None
+                        return None
+                    self._cv.wait(idle_deadline - now)
+                    continue
+                deadline, _, call = self._heap[0]
+                count = self._pending.get(call)
+                if count is None:
+                    heapq.heappop(self._heap)
+                    self._cancelled -= 1
+                    continue
+                idle_deadline = None
+                remaining = deadline - _monotonic()
+                if remaining > 0:
+                    self._cv.wait(remaining)
+                    continue
+                heapq.heappop(self._heap)
+                with call._lock:
+                    if count == 1:
+                        del self._pending[call]
+                        call._schedulers.discard(self)
+                    else:
+                        self._pending[call] = count - 1
+                    return call.fn, call.context
+
     def _run(self) -> None:
         while True:
-            with self._cv:
-                while not self._heap or self._heap[0][0] > _monotonic():
-                    self._cv.wait(self._heap[0][0] - _monotonic() if self._heap else None)
-                call = heapq.heappop(self._heap)[2]
-            fn, context = call.fn, call.context
+            pair = self._next_call()
+            if pair is None:
+                return
+            fn, context = pair
             try:
                 if fn is not None and context is not None:
                     context.run(fn)
             except Exception:
                 sys.excepthook(*sys.exc_info())
             finally:
-                # 常驻线程下一轮可能永久空闲，不能把上轮闭包及 owner context 留在栈上。
-                # 只释放调度器的局部引用；调用方保留的句柄仍可按原语义再次登记。
-                del fn, context, call
+                del fn, context, pair
 
 
 __all__ = ["DeferredCall", "DurableDaemonThreadPoolExecutor", "SharedDeferredCalls"]

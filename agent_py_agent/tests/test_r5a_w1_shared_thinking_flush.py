@@ -103,39 +103,21 @@ def test_shared_deferred_calls_order_cancel_errors_and_context():
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_idle_deferred_worker_releases_completed_callback_and_context(monkeypatch, fails):
-    """已完成回调的闭包和 owner context 不得被常驻线程留到下一次调度。"""
+    """退休调度线程须释放本轮闭包及 owner context，下一项义务须启动新线程。"""
     from agent_py_agent.agent.concurrency import daemon_executor as module
 
-    class StopWorker(BaseException):
-        pass
-
-    idle, stop, ran, raised = (threading.Event() for _ in range(4))
-
-    class ObservedCondition(threading.Condition):
-        def wait(self, timeout=None):
-            if stop.is_set():
-                raise StopWorker
-            idle.set()
-            return super().wait(timeout)
-
-    class TestScheduler(module.SharedDeferredCalls):
-        def _run(self):
-            try:
-                super()._run()
-            except StopWorker:
-                return
+    entered, release, raised = (threading.Event() for _ in range(3))
+    workers = []
 
     class Payload:
         def __init__(self, role):
             self.role = role
 
-    # 只替换此模块的异常报告引用，不污染其它线程使用的全局 sys。
     monkeypatch.setattr(module, "sys", SimpleNamespace(
         flags=sys.flags, exc_info=sys.exc_info,
         excepthook=lambda *_: raised.set(),
     ))
-    scheduler = TestScheduler("completed-callback-release")
-    scheduler._cv = ObservedCondition()
+    scheduler = module.SharedDeferredCalls("completed-callback-release")
     marker = contextvars.ContextVar("completed_callback_owner")
 
     def enqueue():
@@ -145,7 +127,9 @@ def test_idle_deferred_worker_releases_completed_callback_and_context(monkeypatc
         def callback():
             assert captured.role == "closure"
             assert marker.get().role == "context"
-            ran.set()
+            workers.append(threading.current_thread())
+            entered.set()
+            assert release.wait(TAIL_WAIT_SECONDS)
             if fails:
                 raise ValueError("expected callback failure")
 
@@ -159,17 +143,19 @@ def test_idle_deferred_worker_releases_completed_callback_and_context(monkeypatc
 
     refs = enqueue()
     try:
-        assert ran.wait(TAIL_WAIT_SECONDS)
-        assert idle.wait(TAIL_WAIT_SECONDS)
-        if fails:
-            assert raised.is_set()
-        # free-threaded 构建可能延迟引用计数合并；这里只验证存活引用，不以 RSS 代替对象事实。
-        gc.collect()
-        assert all(ref() is None for ref in refs)
-        assert scheduler._thread.is_alive()
+        assert entered.wait(TAIL_WAIT_SECONDS)
     finally:
-        with scheduler._cv:
-            stop.set()
-            scheduler._cv.notify()
-        scheduler._thread.join(TAIL_WAIT_SECONDS)
-        assert not scheduler._thread.is_alive()
+        release.set()
+    first = workers[0]
+    first.join(TAIL_WAIT_SECONDS)
+    assert not first.is_alive()
+    assert raised.is_set() is fails
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+    done = threading.Event()
+    scheduler.start(module.DeferredCall(lambda: (workers.append(threading.current_thread()), done.set())), 0)
+    assert done.wait(TAIL_WAIT_SECONDS)
+    again = workers[1]
+    again.join(TAIL_WAIT_SECONDS)
+    assert again is not first and not again.is_alive()

@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from ...artifacts.registry_projection_cache import _retained_tree_bytes
-from ...common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ...common.nofollow_fs import (
+    _supports_dir_fd,
+    open_directory_beneath,
+    open_readonly_file_beneath,
+)
 from ...common.tool_index_stream import (
     _verified_mark_offset,
     iter_decoded_tool_index_objects,
@@ -1019,6 +1023,8 @@ def _verified_scope_index_rows(
     workspace: Path, path: Path, literal: str, mark: list[int] | None = None,
 ) -> tuple[dict[str, Any], ...] | None:
     """复用原索引代次验证，仅给结构化 scope 查询提供候选。"""
+    if not _supports_dir_fd():
+        return None
     anchor = workspace.expanduser().resolve(strict=False)
     try:
         relative = path.relative_to(anchor).parts

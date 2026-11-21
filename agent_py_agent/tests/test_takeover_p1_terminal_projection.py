@@ -275,3 +275,58 @@ def test_real_gateway_client_reads_all_terminal_phases_and_waiting_separately(tm
         assert status == 202 and waiting["status_phase"] == "waiting"
     finally:
         server.stop()
+
+
+def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.gateway_parts import owner_retention
+    from agent_py_agent.cli import gateway_client as ask_client
+    from agent_py_agent.cli.chat_parts import gateway_client as chat_client
+    from agent_py_agent.tests.test_scale_s7_gateway_sealer_anchor_and_optin import _seal, _settled
+
+    paths = gateway_paths_from_root(tmp_path)
+    request_id = "sealed-cli-request"
+    _, expected = _settled(paths, request_id)
+    _seal(paths)
+    terminal = paths.terminal / f"{request_id}.json"
+    chunks = paths.processing / f"{request_id}.chunks.jsonl"
+    assert not terminal.exists() and not (paths.responses / terminal.name).exists()
+
+    lookup = owner_retention.lookup_sealed_receipt
+    observations = []
+
+    def observe(root, relative, *, no_repair=False):
+        observations.append((relative, no_repair))
+        return lookup(root, relative, no_repair=no_repair)
+
+    monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", observe)
+    ask_result = ask_client._wait_for_gateway_response(ask_client.GatewayPollRequest(
+        chunks, terminal, time.time() + 0.3, ask_client.ThinkingSpinner(), False,
+    ))
+    chat_result = chat_client.poll_gateway_chunks(chat_client.GatewayChunkPollRequest(
+        chunks, terminal, time.time() + 0.3, lambda _text: None, [0],
+    ))
+    assert ask_result.payload == chat_result == expected
+    assert observations == [(f"requests/terminal/{terminal.name}", True)] * 2
+    assert not terminal.exists() and not (paths.responses / terminal.name).exists()
+
+
+@pytest.mark.parametrize("folder", ["processing", "inbox"])
+def test_hot_file_cli_poll_skips_cold_terminal_lookup(tmp_path, monkeypatch, folder):
+    from agent_py_agent.agent.gateway_parts import owner_retention, response_renderer
+
+    paths = gateway_paths_from_root(tmp_path)
+    request_id = "still-working"
+    terminal = paths.terminal / f"{request_id}.json"
+    hot = getattr(paths, folder) / terminal.name
+    hot.parent.mkdir(parents=True, exist_ok=True)
+    hot.write_text('{"id":"still-working","status_phase":"waiting"}', encoding="utf-8")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("热记录仍在途时不应查封存终态")
+
+    monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", unexpected)
+    assert response_renderer.read_gateway_terminal_response_file_when_ready(
+        terminal, state=response_renderer.GatewayResponsePollState(), request_id=request_id,
+    ) == {}
