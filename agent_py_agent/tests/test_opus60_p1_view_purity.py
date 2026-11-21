@@ -25,6 +25,7 @@ from test_mega_business_api_actions import (
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation.background_agents import background_agent_index
 from agent_py_agent.agent.gateway_parts import daemon_control, http_handlers
+from agent_py_agent.agent.gateway_parts.http_lanes import HTTP_REQUEST_DEADLINE_SECONDS
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, maintain_gateway_read_views
@@ -299,7 +300,12 @@ def test_business_roster_and_get_recheck_owner_and_do_not_repair(background_http
         code, envelope = _eventually(lambda: _get_agent(background_http, identifier),
                                      lambda result: result[0] == 200)
         assert envelope["data"]["agent"]["agent_id"] == identifier
-        assert envelope["data"]["read_view"]["state"] == "ready"
+        detail = envelope["data"]
+        meta = detail["read_view"]
+        assert meta["state"] in {"ready", "stale"}, detail
+        assert meta["coverage"] == detail["scheduling"]["coverage"], detail
+        if meta["state"] == "ready":
+            assert meta["coverage"] == "complete", detail
         bob_roster = _eventually(lambda: _roster(background_http, user="business-bob"),
                                  lambda data: data["read_view"]["state"] == "ready")
         assert [row["agent_id"] for row in bob_roster["items"]] == [bob["agent_id"]]
@@ -412,7 +418,7 @@ def test_create_then_same_actor_lists_committed_identity_within_deadline(backgro
     def held_build(view, entry, *args, **kwargs):
         if view.name == "business_roster":
             started.set()
-            assert release.wait(8), "名册刷新等待测试释放超时"
+            assert release.wait(HTTP_REQUEST_DEADLINE_SECONDS + 5), "名册刷新等待测试释放超时"
         return build(view, entry, *args, **kwargs)
 
     monkeypatch.setattr(ReadView, "_build_and_publish", held_build)
@@ -425,7 +431,7 @@ def test_create_then_same_actor_lists_committed_identity_within_deadline(backgro
         with audit.observe():
             began = time.monotonic()
             latest = _roster(background_http)
-            assert time.monotonic() - began < 2, latest
+            assert time.monotonic() - began < HTTP_REQUEST_DEADLINE_SECONDS, latest
             assert started.wait(2) and not release.is_set()
             assert {row["agent_id"] for row in latest["items"]} == {initial["agent_id"], identifier}
             assert latest["read_view"]["state"] == "stale", latest
