@@ -518,3 +518,50 @@ def test_gateway_body_uses_parked_model_recovery_scope_without_running_it_synchr
     with pytest.raises(StopIteration):
         steps.send("worker result")
     assert recorded == [(body["response"], "worker result", original)]
+
+
+@pytest.mark.parametrize("reason,control_owns_cancel", [("request_cancelled", True), ("gateway_shutdown", False)])
+def test_model_closeout_preserves_original_interruption_reason(tmp_path, reason, control_owns_cancel):
+    from agent_py_agent.agent.gateway_parts import request_execution
+
+    original = {"id": "model-request", "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "writer"}
+    marker = {
+        "schema_version": "gateway_model_wait_closeout.v1", "request_id": original["id"],
+        "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "writer",
+        "model_call_id": "model-call", "phase": "stop", "reason": reason,
+    }
+    path = tmp_path / "retained-processing.json"
+    path.write_text(json.dumps({**original, "model_wait_closeout": marker, "cancel_requested": control_owns_cancel}))
+    context = {"request_id": original["id"], "request": original, "request_path": path}
+    response = {}
+
+    assert request_execution._observe_gateway_execution_failure(
+        SimpleNamespace(), context, response, InterruptedError("physical model exited"),
+    ) is False
+    assert response["status"] == "interrupted" and response["error_code"] == "INTERRUPTED"
+    assert response["interruption_reason"] == reason and response["ok"] is control_owns_cancel
+    assert ("channel_delivery" in response) is control_owns_cancel
+
+    later = {**context, "request": {**original, "execution_attempt_id": "different"}}
+    assert request_execution._apply_model_wait_interruption(later, {}) is False
+
+
+def test_model_wall_deadline_closeout_keeps_timeout_separate(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_execution
+
+    request = {"id": "model-request", "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "writer"}
+    marker = {
+        "schema_version": "gateway_model_wait_closeout.v1", "request_id": request["id"],
+        "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "writer",
+        "model_call_id": "model-call", "phase": "timeout", "reason": "provider_wall_deadline",
+    }
+    path = tmp_path / "retained-processing.json"
+    path.write_text(json.dumps({**request, "model_wait_closeout": marker}))
+    context = {"request_id": request["id"], "request": request, "request_path": path}
+    response = {}
+    monkeypatch.setattr(request_execution, "_gateway_user_error", lambda *_: "timeout projection")
+
+    error = generation.ProviderTimeoutError("physical model exited", stage="wall_clock")
+    assert request_execution._observe_gateway_execution_failure(SimpleNamespace(), context, response, error) is False
+    assert response["status"] == "failed" and response["error_code"] == "PROVIDER_TIMEOUT"
+    assert response["interruption_reason"] == "provider_wall_deadline"

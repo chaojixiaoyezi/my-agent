@@ -50,11 +50,16 @@ def read_model_wait_closeout(row: dict) -> dict | None:
             or any(type(record.get(k)) is not type(row.get(k)) or record.get(k) != row.get(k)
                    for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
         return None
+    reason = record.get("reason")
+    if reason is not None and reason not in {
+        "prepared": (), "stop": ("request_cancelled", "gateway_shutdown"), "timeout": ("provider_wall_deadline",),
+    }[record["phase"]]:
+        return None
     return record
 
 
-def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str) -> str:
-    record = {"schema_version": _MODEL_WAIT_CLOSEOUT_SCHEMA, "request_id": claim.request_id,
+def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, shutdown: bool = False) -> str:
+    marker = {"schema_version": _MODEL_WAIT_CLOSEOUT_SCHEMA, "request_id": claim.request_id,
               "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
               "lease_owner": claim.lease_owner, "model_call_id": model_call_id, "phase": phase}
     result = "stale"
@@ -64,14 +69,20 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str) -> s
         if not _claim_matches(claim, row):
             return row
         result = "recorded"
+        record = dict(marker)
+        if phase == "stop":
+            record["reason"] = "gateway_shutdown" if shutdown and not row.get("cancel_requested") else "request_cancelled"
+        elif phase == "timeout":
+            record["reason"] = "provider_wall_deadline"
         if row.get(_MODEL_WAIT_CLOSEOUT_KEY) == record:
             return row
         if phase == "prepared" and row.get("cancel_requested") is True:
             result = "stale"
             return row
         if phase == "stop":
-            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
-                    "status_message": "模型调用已停止接收结果，正在等待底层退出。"}
+            message = ("Gateway 正在关闭，模型调用已停止接收结果，正在等待底层退出。"
+                       if record["reason"] == "gateway_shutdown" else "模型调用已停止接收结果，正在等待底层退出。")
+            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing", "status_message": message}
         if phase == "timeout":
             return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
                     "status_message": "模型接口请求超时，正在等待底层调用退出。"}
@@ -102,6 +113,7 @@ class _RequestContinuation:
     parked: object = None
     outcome: object = None
     recorded_failure: bool = False
+    shutdown_requested: bool = False
     retry_at: float = 0.0
     timer: int | None = None
     running: bool = True
@@ -111,7 +123,7 @@ class _RequestContinuation:
     submit_retry_at: float = 0.0
 
     def _record(self, phase: str) -> bool:
-        status = _record_model_wait(self.claim, self.parked.model_call_id, phase)
+        status = _record_model_wait(self.claim, self.parked.model_call_id, phase, shutdown=self.shutdown_requested)
         if status == "retry":
             self.retry_at = time.monotonic() + _READ_RETRY_SECONDS
             return False
@@ -216,6 +228,8 @@ class GatewayRequestContinuations:
         with self._gate:
             self._draining = True
             continuations = tuple(self._active)
+            for continuation in continuations:
+                continuation.shutdown_requested = True
             empty = not continuations
             self._gate.notify()
         for continuation in continuations:
