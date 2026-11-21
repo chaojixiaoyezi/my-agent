@@ -868,6 +868,7 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
                     "phase": phase,
                     "error_code": "INTERRUPTED" if phase == "stop" else "PROVIDER_TIMEOUT",
                     "physical_pending": True,
+                    **({"reason": model_wait["reason"]} if "reason" in model_wait else {}),
                 }
     if request_load_error:
         response["request_load_error"] = request_load_error
@@ -929,6 +930,9 @@ _PUBLIC_RESULT_FIELDS = (
 def _public_result(result: dict) -> dict[str, object]:
     # 操作核验只转发已清洗的公开投影，不在 HTTP 层重建 call、路径或副作用引用。
     public = {key: result[key] for key in _PUBLIC_RESULT_FIELDS if key in result}
+    reason = result.get("interruption_reason")
+    if isinstance(reason, str) and reason in {"request_cancelled", "gateway_shutdown", "provider_wall_deadline"}:
+        public["interruption_reason"] = reason
     delivery = result.get("channel_delivery")
     if isinstance(delivery, dict):
         public["channel_delivery"] = {
