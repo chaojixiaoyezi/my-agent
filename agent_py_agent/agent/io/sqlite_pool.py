@@ -7,7 +7,8 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -22,12 +23,15 @@ SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
 SQLITE_FDS_PER_CONNECTION_COUNT = 4
 # 为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。
 SQLITE_FD_RESERVE_COUNT = 64
+SQLITE_CONNECTIONS_PER_PROCESS_COUNT = 128
+SQLITE_CONNECTIONS_PER_DB_COUNT = 24
+SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT = 8
+SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
+FD_SAMPLE_INTERVAL_SECONDS = 0.25
 
 # 4.1：当前执行段的容量类别；renewal/control 可动用保留的 FD 余量，ordinary 不能。
 _CAPACITY_CLASS: ContextVar[str] = ContextVar("sqlite_capacity_class", default="ordinary")
 _CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
-# 上次完整清点时的 [打开 FD 数, 受管连接数]；两次清点之间按新增连接估算，只在接近上限时才再清点。
-_FD_SAMPLE = [0, 0]
 # 外部连接池（如 PG 引擎）登记的只读计数回调：名字 -> 返回计数字典的函数。
 _CONNECTION_POOL_PROBES: dict[str, Callable[[], dict]] = {}
 
@@ -53,6 +57,7 @@ class _Entry:
     leased: bool = True
     closed: bool = False
     idle_since: float = 0.0
+    capacity: _ConnectionTicket | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -89,6 +94,8 @@ class _Registry:
                 entry.generation = -1
                 entry.closed = False
             raise
+        if entry.capacity is not None:
+            entry.capacity.release()
         with self.lock:
             path = entry.state.path
             group = self.entries[path]
@@ -133,10 +140,11 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 
 
 def _after_fork() -> None:
-    global _REGISTRY
+    global _REGISTRY, _CAPACITY
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
+    _CAPACITY = _CapacityLedger()
 
 
 if hasattr(os, "register_at_fork"):
@@ -176,6 +184,155 @@ def sqlite_capacity_class(kind: str) -> Iterator[None]:
         yield
     finally:
         _CAPACITY_CLASS.reset(token)
+
+
+def capacity_class() -> str:
+    return _CAPACITY_CLASS.get()
+
+
+class _CapacityLedger:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.by_type = Counter()
+        self.by_db = Counter()
+        self.by_source = Counter()
+        self.fd_by_lane = Counter()
+        self.pending_fd = 0
+        self.live_fd = 0
+        self.fd_sample = None
+
+    def _refusal(self, ticket, db_limit, process_limit, source_limit):
+        backend, database, lane = ticket.backend, ticket.database, ticket.lane
+        if self.by_type[backend, lane] >= process_limit or self.by_db[backend, database, lane] >= db_limit:
+            return backend + "_connection_capacity"
+        if ticket.source is not None and self.by_source[ticket.source, lane] >= source_limit:
+            return backend + "_pool_capacity"
+        if not ticket.fds:
+            return ""
+        reserved_per_lane = SQLITE_FD_RESERVE_COUNT // 2
+        if lane != "ordinary" and self.fd_by_lane[lane] + ticket.fds > reserved_per_lane:
+            return lane + "_fd_capacity"
+        soft = _fd_soft_limit()
+        if soft is None:
+            return ""
+        keep = sum(max(0, reserved_per_lane - self.fd_by_lane[reserved])
+                   for reserved in ("renewal", "control") if reserved != lane)
+        now = _now()
+        sample = self.fd_sample
+        if sample is None or now - sample[0] >= FD_SAMPLE_INTERVAL_SECONDS:
+            self._measure(now)
+            sample = self.fd_sample
+        if sample is None:
+            return ""
+        estimate = sample[1] + max(0, self.live_fd - sample[2])
+        if soft - estimate - self.pending_fd < 2 * (keep + ticket.fds):
+            self._measure(now)
+            if self.fd_sample is not None:
+                estimate = self.fd_sample[1]
+        return "fd_reserve_exhausted" if estimate + self.pending_fd + ticket.fds + keep > soft else ""
+
+    def _measure(self, now):
+        fds = _open_fds()
+        if fds is not None:
+            # 目录枚举临时 FD 计入估算，保留一个保守余量。
+            self.fd_sample = now, len(fds), self.live_fd
+
+    def reserve(self, ticket, db_limit, process_limit, source_limit):
+        with self.lock:
+            refusal = self._refusal(ticket, db_limit, process_limit, source_limit)
+            if refusal:
+                return refusal
+            self.by_type[ticket.backend, ticket.lane] += 1
+            self.by_db[ticket.backend, ticket.database, ticket.lane] += 1
+            if ticket.source is not None:
+                self.by_source[ticket.source, ticket.lane] += 1
+            self.pending_fd += ticket.fds
+            self.fd_by_lane[ticket.lane] += ticket.fds
+            ticket.state = "pending"
+        return ""
+
+    def opened(self, ticket):
+        with self.lock:
+            if ticket.state == "pending":
+                self.pending_fd -= ticket.fds
+                self.live_fd += ticket.fds
+                ticket.state = "open"
+
+    def release(self, ticket):
+        with self.lock:
+            if ticket.state not in {"pending", "open"}:
+                return
+            if ticket.state == "pending":
+                self.pending_fd -= ticket.fds
+            else:
+                self.live_fd -= ticket.fds
+            ticket.state = "released"
+            self._decrement(self.by_type, (ticket.backend, ticket.lane))
+            self._decrement(self.by_db, (ticket.backend, ticket.database, ticket.lane))
+            if ticket.source is not None:
+                self._decrement(self.by_source, (ticket.source, ticket.lane))
+            if ticket.fds:
+                self._decrement(self.fd_by_lane, ticket.lane, ticket.fds)
+
+    @staticmethod
+    def _decrement(counter, key, amount=1):
+        counter[key] -= amount
+        if not counter[key]:
+            del counter[key]
+
+    def snapshot(self):
+        with self.lock:
+            return {"pending_open_fds": self.pending_fd, "tracked_fds": self.live_fd,
+                    "fds_by_lane": {lane: self.fd_by_lane[lane] for lane in sorted(_CAPACITY_CLASSES)},
+                    "sqlite_by_lane": {lane: self.by_type["sqlite", lane] for lane in sorted(_CAPACITY_CLASSES)}}
+
+
+@dataclass
+class _ConnectionTicket:
+    ledger: _CapacityLedger
+    backend: str
+    database: Hashable
+    lane: str
+    fds: int
+    source: Hashable | None = None
+    state: str = ""
+
+    def opened(self):
+        self.ledger.opened(self)
+
+    def release(self):
+        self.ledger.release(self)
+
+
+_CAPACITY = _CapacityLedger()
+
+
+def reserve_connection(backend, database, *, db_limit, process_limit, fds, source=None, source_limit=None):
+    """在真实打开前计入待开和保留责任；调用者必须在确认物理关闭后归还。"""
+    ticket = _ConnectionTicket(_CAPACITY, backend, database, capacity_class(), fds, source)
+    refusal = _CAPACITY.reserve(ticket, db_limit, process_limit, source_limit)
+    if refusal:
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+        raise RuntimeDatabaseDeferred(refusal)
+    return ticket
+
+
+def reserve_sqlite_connection(path, *, fds=None):
+    ordinary = capacity_class() == "ordinary"
+    return reserve_connection(
+        "sqlite", _absolute(path), fds=SQLITE_FDS_PER_CONNECTION_COUNT if fds is None else fds,
+        db_limit=SQLITE_CONNECTIONS_PER_DB_COUNT if ordinary else SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT,
+        process_limit=SQLITE_CONNECTIONS_PER_PROCESS_COUNT if ordinary else SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT,
+    )
+
+
+def sqlite_cache_has_room(path, *, per_db, total):
+    if capacity_class() != "ordinary":
+        return False
+    with _CAPACITY.lock:
+        return (_CAPACITY.by_type["sqlite", "ordinary"] < total
+                and _CAPACITY.by_db["sqlite", _absolute(path), "ordinary"] < per_db)
 
 
 # LLM: 外部池（如 storage_backend 的 PG 引擎）只登记只读计数回调；回调须快且不开连接，异常只记类型名。
@@ -228,47 +385,6 @@ def held_connections_by_db() -> dict[str, dict[str, int]]:
         group = groups.setdefault(path, {"in_use": 0, "idle": 0})
         group["idle" if idle else "in_use"] += 1
     return groups
-
-
-# 函数用途: O(1) 估计本进程受管 SQLite 连接数，供 FD 余量的快速判断；fork 继承的父记录只会让估计偏高。
-def _held_connection_estimate() -> int:
-    from ..runtime_db import recovery_guard
-
-    registry = _REGISTRY
-    with registry.lock:
-        pooled = sum(len(group) for group in registry.entries.values())
-    return len(recovery_guard._HELD_CONNECTIONS) + pooled
-
-
-# 函数用途: 完整清点一次 FD 并刷新估算样本，返回软上限减去当前打开数；无法清点时视为余量充足。
-def _measured_fd_headroom(soft: int) -> int:
-    fds = _open_fds()
-    if fds is None:
-        return SQLITE_FD_RESERVE_COUNT
-    _FD_SAMPLE[:] = [len(fds), _held_connection_estimate()]
-    return soft - len(fds)
-
-
-# LLM: 只拦普通（ordinary）新开的物理连接，续租/控制段可用保留余量。平常只按上次清点样本加新增连接做 O(1) 估算，
-#   估算余量不到两倍保留时才完整清点；不足时先关闭全部闲置池连接再清点，仍不足才抛 RuntimeDatabaseDeferred
-#   （尚未开连接，可稍后重试）。在用连接与已开连接一律不动。
-# 函数用途: 新开物理 SQLite 连接前确认普通请求不会吃掉续租与控制面的保留 FD。
-def require_fd_headroom() -> None:
-    if _CAPACITY_CLASS.get() != "ordinary":
-        return
-    soft = _fd_soft_limit()
-    if soft is None:
-        return
-    held = _held_connection_estimate()
-    estimate = _FD_SAMPLE[0] + max(0, held - _FD_SAMPLE[1]) * SQLITE_FDS_PER_CONNECTION_COUNT
-    if soft - estimate > 2 * SQLITE_FD_RESERVE_COUNT or _measured_fd_headroom(soft) >= SQLITE_FD_RESERVE_COUNT:
-        return
-    retire_idle_connections(now=_now() + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
-    if _measured_fd_headroom(soft) >= SQLITE_FD_RESERVE_COUNT:
-        return
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
-
-    raise RuntimeDatabaseDeferred("fd_reserve_exhausted")
 
 
 # 函数用途: 读出 FD 指向的文件路径（macOS F_GETPATH、Linux /proc）；拿不到时返回空串。
@@ -331,7 +447,6 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
         kinds[kind] = kinds.get(kind, 0) + 1
     total = sum(kinds.values())
     soft = _fd_soft_limit()
-    _FD_SAMPLE[:] = [total, _held_connection_estimate()]
     return {"total": total, "soft_limit": soft, "headroom": None if soft is None else soft - total,
             "reserve": SQLITE_FD_RESERVE_COUNT, "by_kind": dict(sorted(kinds.items()))}
 
@@ -350,7 +465,7 @@ def connection_budget_snapshot() -> dict[str, object]:
     totals = {"in_use": sum(group["in_use"] for group in by_db.values()),
               "idle": sum(group["idle"] for group in by_db.values()), "databases": len(by_db)}
     return {"pid": os.getpid(), "sqlite": {"total": totals, "by_db": by_db}, "pools": pools,
-            "fds": _fd_breakdown({os.path.realpath(path) for path in by_db})}
+            "fds": {**_fd_breakdown({os.path.realpath(path) for path in by_db}), **_CAPACITY.snapshot()}}
 
 
 class PooledSqlite:
@@ -406,8 +521,13 @@ class PooledSqlite:
         with self._open_guard(state):
             generation = state.current_generation()
             before = self._identity()
-            require_fd_headroom()
-            conn = self._verify_open()
+            capacity = reserve_sqlite_connection(self.path)
+            try:
+                conn = self._verify_open()
+            except BaseException:
+                capacity.release()
+                raise
+            capacity.opened()
             try:
                 identity = self._identity()
                 if identity is None or (before is not None and before != identity):
@@ -420,32 +540,33 @@ class PooledSqlite:
                 with state.lock:
                     if generation != state.generation:
                         raise sqlite3.OperationalError("SQLite pool generation changed during open")
-                    entry = _Entry(state, conn, identity, generation)
+                    entry = _Entry(state, conn, identity, generation, capacity=capacity)
                     registry.add(entry)
                 return entry
             except BaseException:
                 conn.close()
+                capacity.release()
                 raise
 
     def _acquire(self, registry: _Registry, state: _PathState) -> tuple[_Entry, bool]:
         cache = registry.cache()
         key = self.path, self._cache_kind
         entry = cache.get(key)
-        cacheable = True
+        cacheable = sqlite_cache_has_room(self.path, per_db=16, total=96)
         if entry is not None:
             with entry.lock:
-                cacheable = not entry.leased
-                reusable = (cacheable and not entry.closed and entry.identity == self._identity()
+                cacheable = cacheable and not entry.leased
+                reusable = (not entry.leased and not entry.closed and entry.identity == self._identity()
                             and entry.generation == state.current_generation())
                 if reusable:
                     entry.leased = True
-                retire = cacheable and not reusable and not entry.closed
+                retire = not entry.leased and not reusable and not entry.closed
                 if retire:
                     entry.closed = True
             if reusable:
                 try:
                     if self._cached_schema_current(entry.conn):
-                        return entry, True
+                        return entry, cacheable
                 except BaseException:
                     self._release(registry, entry, keep=False)
                     raise

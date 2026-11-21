@@ -248,9 +248,16 @@ def _records():
 
 
 def guarded_runtime_connect(path, connect):
-    """给真实物理连接登记门寿命；调用方须经 close_runtime_connection 或跟踪连接的 close 归还。"""
-    guard = runtime_db_generation_guard(path)
-    guard.__enter__()
+    """在打开代次门和物理库前预约，并随原连接关闭证明归还。"""
+    from ..io.sqlite_pool import reserve_sqlite_connection
+
+    capacity = reserve_sqlite_connection(_path(path))
+    try:
+        guard = runtime_db_generation_guard(path)
+        guard.__enter__()
+    except BaseException:
+        capacity.release()
+        raise
     try:
         conn = connect()
     except BaseException as error:
@@ -259,33 +266,40 @@ def guarded_runtime_connect(path, connect):
             try:
                 sqlite3.Connection.in_transaction.__get__(unclosed)
             except sqlite3.ProgrammingError:
-                # close可能在C层成功后才抛错；只有该物理证明允许结束本次SH。
-                guard.__exit__(None, None, None)
+                pass  # close 在 C 层成功后抛错，允许结束本次 SH 和预约。
             else:
+                capacity.opened()
                 try:
-                    _register_runtime_connection(path, unclosed, guard, idle=True)
+                    _register_runtime_connection(path, unclosed, guard, capacity, idle=True)
                 except RuntimeDatabaseDeferred as conflict:
-                    error.sqlite_guard_error = conflict  # 原物理登记仍保门；路径冲突不能覆盖初始化首因。
-        else:
+                    error.sqlite_guard_error = conflict
+                raise
+        try:
             guard.__exit__(None, None, None)
+        finally:
+            capacity.release()
         raise
-    return _register_runtime_connection(path, conn, guard)
+    capacity.opened()
+    return _register_runtime_connection(path, conn, guard, capacity)
 
 
-def _register_runtime_connection(path, conn, guard, *, idle=False):
-    """工厂成功与初始化关闭失败共用同一物理寿命登记，不把失败连接交给调用者执行。"""
+def _register_runtime_connection(path, conn, guard, capacity, *, idle=False):
+    """工厂成功与初始化关闭失败共用同一物理寿命登记。"""
     by_id, by_path = _records()
     existing = by_id.get(id(conn))
     if existing is not None:
-        guard.__exit__(None, None, None)
+        try:
+            guard.__exit__(None, None, None)
+        finally:
+            capacity.release()
         if existing["path"] != _path(path) or existing["pid"] != os.getpid():
             raise RuntimeDatabaseDeferred("connection_generation_conflict")
         return conn
     record = dict(conn=conn, path=_path(path), guard=guard, pid=os.getpid(),
-                  thread=threading.current_thread(), idle=idle, detach=None)
+                  thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity)
     by_id[id(conn)] = record
     by_path.setdefault(record["path"], {})[id(conn)] = record
-    # 线程退出不是物理关闭证明；未确认的连接与门保留到显式 close 或进程死亡。
+    # 线程退出不是物理关闭证明，未确认的连接及容量保留。
     with _HELD_LOCK:
         _HELD_CONNECTIONS[(record["pid"], id(conn))] = record
     return conn
@@ -317,7 +331,12 @@ def release_closed_runtime_connection(conn):
             by_path.pop(record["path"])
         with _HELD_LOCK:
             _HELD_CONNECTIONS.pop((record["pid"], id(conn)), None)
-        record["guard"].__exit__(None, None, None)
+        try:
+            record["guard"].__exit__(None, None, None)
+        finally:
+            capacity = record.get("capacity")
+            if capacity is not None:
+                capacity.release()
         return True
     return False
 
