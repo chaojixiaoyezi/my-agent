@@ -96,6 +96,16 @@ class BusinessCallContext:
         return True
 
 
+@dataclass(frozen=True)
+class _NativeOwnerAuthorization:
+    """原生入口的实时 owner 门。它的裁决不依赖逐行提供的记录 ID。"""
+
+    verify: object = field(repr=False)
+
+    def __call__(self, action, facts):
+        return self.verify(action, facts)
+
+
 def bind_business_context(host, *, authorize, subject_id='host', actor=None, business_context=None, actor_factory=None,
                           host_provider=None, selected_space_id=None):
     """仅可信宿主调用；JSON、复制DTO和展示allowed_actions都不能恢复此活跃身份。"""
@@ -321,7 +331,7 @@ class _BackgroundPort:
                         expected_revision, idempotency_key, projected=projected))
                 if business_action_specs()[action].metadata['effect'] != 'read':
                     _note_business_write(service, actor, action=action, result=result)
-                if action == 'background_agents.list':
+                if action == 'background_agents.list' and type(context.authorize) is not _NativeOwnerAuthorization:
                     result = {**result, 'items': [row for row in result['items']
                         if _record_visible(context, action, {'agent_id': row['agent_id']})]}
                 elif action == 'background_agents.get':
@@ -1260,8 +1270,9 @@ def native_business_context(handler, server):
 
     host.business_native_admin = native_admin
     # 提供者只绑定本次已解析的owner；调用时由端口先过同一live check再租用，不缓存宿主或授权。
-    context = bind_business_context(host, authorize=check, subject_id=user_id, actor_factory=background_actor,
-        host_provider=lambda stack: owner_complete_host(server, owner, stack))
+    # 名册每行仍校验当前规范身份/空间；此发行门只按 owner 和认证头裁决，整次调用前后核对。
+    context = bind_business_context(host, authorize=_NativeOwnerAuthorization(check), subject_id=user_id,
+        actor_factory=background_actor, host_provider=lambda stack: owner_complete_host(server, owner, stack))
     cache = getattr(server, '_business_services', None)
     if cache is None:
         cache = server._business_services = {}
