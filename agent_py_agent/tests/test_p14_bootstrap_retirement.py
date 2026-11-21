@@ -16,6 +16,7 @@ import faulthandler
 import json
 import os
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 faulthandler.dump_traceback_later(20, repeat=True)
@@ -23,7 +24,6 @@ faulthandler.dump_traceback_later(20, repeat=True)
 from agent_py_agent.agent.gateway_parts import io
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 from agent_py_agent.cli import gateway_process
-from agent_py_agent.cli.parser import build_parser
 
 config, workspace, output, mode = sys.argv[1:]
 observed = {}
@@ -58,7 +58,7 @@ def observe_service(context, **_):
     return {"summary": "isolated bootstrap proof", "stop_request": stop}
 
 gateway_process._run_gateway_service_loop = observe_service
-args = build_parser().parse_args(["--config", config, "gateway", "run", "--workspace-root", workspace])
+args = Namespace(config=Path(config), workspace_root=workspace)
 code = gateway_process.cmd_gateway_run(args)
 assert code == 0, code
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -76,7 +76,7 @@ if mode == "stay-alive":
 
 
 @pytest.fixture
-def private_gateway(tmp_path):
+def private_gateway(tmp_path, tmp_path_factory):
     home = tmp_path / "agent-home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -88,6 +88,8 @@ def private_gateway(tmp_path):
     )
     env = {**os.environ, "MY_AGENT_HOME": str(home), "PYTHONSAFEPATH": "1"}
     env.pop("MY_AGENT_DAEMON_LOG_PATH", None)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path_factory.getbasetemp() / "bootstrap-pyc")
 
     def start(name, mode="normal"):
         output = tmp_path / f"{name}.json"
