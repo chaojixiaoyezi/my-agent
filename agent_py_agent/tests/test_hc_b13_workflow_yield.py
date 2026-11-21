@@ -72,6 +72,8 @@ def test_recursive_subworkflows_reach_leaves_when_coordinator_pool_is_saturated(
     assert grandchild.parent_workflow_run_id == child.workflow_run_id
     assert len(coordinators) == 2
     assert any(name.endswith("-overflow") for name in coordinators)
+    metrics = pool.capacity_snapshot()
+    assert metrics["overflow_started"] == metrics["overflow_high_water"] == 1
     assert len(seen) == 1 and seen[0].startswith("workflow-execution")
 
 
@@ -109,6 +111,10 @@ def test_coordinator_exit_proof_cannot_precede_original_physical_cleanup(tmp_pat
     monkeypatch.setattr(pool, "prepare", capture_handle)
     future = batching.submit_workflow_step(SimpleNamespace(owner_home=tmp_path), run, call, coordinator=True)
     original_worker, = handles
+    ready = Event()
+    parked = work_item_pool.ParkedFutureGroup((future,), worker_for=lambda item: item._tool_wait_worker)
+    parked.notify_when_ready(ready.set)
+
     def observe(completed):
         settlements.append((completed.result(), original_worker.done()))
         settled.set()
@@ -118,6 +124,7 @@ def test_coordinator_exit_proof_cannot_precede_original_physical_cleanup(tmp_pat
     try:
         assert cleanup_entered.wait(10)
         assert not future.done() and not original_worker.done()
+        assert not parked.ready() and not parked.exited() and not ready.is_set()
         assert future._tool_wait_worker is original_worker
         if stop == "token":
             token.cancel("cancel original run")
@@ -133,7 +140,7 @@ def test_coordinator_exit_proof_cannot_precede_original_physical_cleanup(tmp_pat
 
     assert future.result(10) == "original child result" and original_worker.done()
     assert calls == ["original child attempt"]
-    assert settled.wait(5)
+    assert settled.wait(5) and ready.wait(5) and parked.exited()
     assert settlements == [("original child result", True)]
 
 
