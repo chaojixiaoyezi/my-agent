@@ -1207,9 +1207,9 @@ class _RequestDispatcher:
 
         gateway_worker_busy(1)
         try:
-            with self._request_execution_scope(claim, user_key, conversation_key) as agent:
+            with self._request_execution_scope(claim, user_key, conversation_key) as resolve_agent:
                 _process_claimed_gateway_request_path(
-                    agent, self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
+                    resolve_agent(), self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
                 )
         finally:
             gateway_worker_busy(-1)
@@ -1218,9 +1218,9 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.request_worker import _process_claimed_gateway_request_path_steps
 
         # 逻辑请求占位沿原 claim 跨等待保留；执行器只承接实际运行的片。
-        with self._request_execution_scope(claim, user_key, conversation_key) as agent:
+        with self._request_execution_scope(claim, user_key, conversation_key) as resolve_agent:
             return (yield from _process_claimed_gateway_request_path_steps(
-                agent, self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
+                resolve_agent(), self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
             ))
 
     @contextmanager
@@ -1228,6 +1228,12 @@ class _RequestDispatcher:
         """复用同一原请求的 owner、终结栅栏与逻辑准入释放。"""
         agent = None
         processing_path = claim.path
+
+        def resolve_agent():
+            nonlocal agent
+            agent = self._thread_agent()
+            return agent
+
         try:
             scope = nullcontext()
             if self._admission_gate is not None:
@@ -1238,8 +1244,7 @@ class _RequestDispatcher:
                 scope = coordinator_execution_scope(self._admission_gate, claim, self.bootstrap_agent)
             with scope:
                 try:
-                    agent = self._thread_agent()
-                    yield agent
+                    yield resolve_agent
                 except Exception as exc:
                     from ..agent.conversation.agent_tool_approval import (
                         find_approval_retirement_error,
