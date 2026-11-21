@@ -52,6 +52,27 @@ def _envelope_schema(action) -> dict:
     return _response_envelope_schema()
 
 
+@lru_cache(maxsize=256)
+def _confirmed_envelope_schema(action: str, state: str) -> dict | None:
+    """只有所需动作结果恰为官方封套联合的成员时，才单次校验同一分支。"""
+    try:
+        spec = business_action_spec(action)
+    except HostAPIError:
+        return None
+    field = 'accepted_result_schema' if state == 'accepted' else 'result_schema'
+    result_schema = spec.metadata.get(field)
+    if result_schema is None:
+        return None
+    envelope = _response_envelope_schema()
+    properties, definitions = envelope['properties'], envelope['$defs']
+    for branch in properties['data']['anyOf']:
+        ref = branch.get('$ref', '')
+        if ref.startswith('#/$defs/') and definitions.get(ref.removeprefix('#/$defs/')) == result_schema:
+            # 保留原联合层和同一份 defs，校验字段、深度和 UTF-8 单位与原分支一致。
+            return {**envelope, 'properties': {**properties, 'data': {'anyOf': [branch]}}}
+    return None
+
+
 def _unconfirmed(request: dict, status: int, code: str, body: object) -> dict:
     """无法确认的结果只投影为未知；保留原准备请求身份，供核对或原样重送同一对象。"""
     result = {'ok': False, 'http_status': status, 'request_id': request['request_id'],
@@ -81,11 +102,24 @@ def _contradicts(request: dict, status: int, envelope: dict) -> bool:
 
 def _receipt(request: dict, status: int, body: object) -> dict:
     """消费冻结回执封套；本地 ok 只表示得到 200/completed 或 202/accepted 且 error=null。"""
+    action, confirmed_state = request.get('action'), _CONFIRMED_STATES.get(status)
+    confirmed_schema = None
+    if (type(action) is str and confirmed_state is not None and type(body) is dict
+            and body.get('state') == confirmed_state and body.get('error') is None):
+        confirmed_schema = _confirmed_envelope_schema(action, confirmed_state)
+    envelope = None
+    if confirmed_schema is not None:
+        try:
+            envelope = validate_object(body, confirmed_schema)
+        except HostAPIError:
+            # 旧联合可能经另一分支接受，再从独立动作根验证数据。保留这一判定。
+            confirmed_schema = None
     try:
-        envelope = validate_object(body, _envelope_schema(request.get('action')))
+        if envelope is None:
+            envelope = validate_object(body, _envelope_schema(action))
     except HostAPIError:
         envelope = None
-    if envelope is None or _contradicts(request, status, envelope):
+    if envelope is None or (confirmed_schema is None and _contradicts(request, status, envelope)):
         # 既不能升级为成功，也不能断言未执行。
         return _unconfirmed(request, status, 'BUSINESS_RESPONSE_INVALID', body)
     # 回执字段（含权威 request_id/operation_id/effect_outcome/warnings）原样保留，只追加本地投影字段。

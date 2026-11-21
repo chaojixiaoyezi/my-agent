@@ -308,6 +308,62 @@ def test_invented_ok_and_contradictory_receipts_stay_unknown():
         assert result['http_status'] == status
 
 
+def test_specialized_confirmed_decoder_preserves_original_wire_validation(monkeypatch):
+    commands = module('space_commands')
+    action = 'background_agents.list'
+    items = [dto('AgentView', agent_id=f'ag_{index}', thread_id=f'ag_{index}') for index in range(50)]
+    listed = produced(action, {}, pages={action: {
+        'items': items, 'next_cursor': None, 'coverage': 'partial',
+        'read_view': dto('ReadView', generation=1, applied_seq=50, state='stale', coverage='partial'),
+    }})[1]
+    assert listed['error'] is None
+    write_action = 'background_agents.messages.send'
+    accepted = produced(write_action, {'agent_id': 'ag_1', 'text': '原请求', 'input_kind': 'message'}, status=202)[1]
+    denied = produced(action, {}, status=403)[1]
+    pending = pending_receipt({'request_id': 'req_pending'})
+    other = produced('spaces.get', {'space_id': 'sp_1'})[1]
+
+    cases = [
+        (action, 200, listed), (write_action, 202, accepted), (action, 403, denied),
+        (action, 202, pending), (action, 200, pending), (action, 200, {**pending, 'state': 'unknown'}),
+        (action, 200, {**pending, 'data': {'unknown_row': 'unknown'}}),
+        (action, 503, listed), (action, 200, denied), (action, 202, listed), (write_action, 200, accepted),
+        (action, 200, other), (action, 200, {**listed, 'owner_id': 'other-owner'}),
+        (action, 200, {**listed, 'data': {**listed['data'], 'extra': True}}),
+        (action, 200, {**listed, 'data': {**listed['data'], 'items': [{**items[0], 'owner_id': 'other-owner'}]}}),
+        (action, 200, {**listed, 'data': {**listed['data'], 'items': [{**items[0], 'agent_id': '中' * 60}]}}),
+        (write_action, 202, {**accepted, 'data': listed['data']}),
+    ]
+    for case_action, status, body in cases:
+        request = {'request_id': 'legacy-correlation', 'action': case_action}
+        try:
+            legacy_envelope = validate_object(body, commands._envelope_schema(case_action))
+        except HostAPIError:
+            legacy_envelope = None
+        if legacy_envelope is None or commands._contradicts(request, status, legacy_envelope):
+            expected = commands._unconfirmed(request, status, 'BUSINESS_RESPONSE_INVALID', body)
+        else:
+            expected = {**legacy_envelope, 'http_status': status, 'idempotency_key': None,
+                        'ok': legacy_envelope['error'] is None and legacy_envelope['state'] in {'completed', 'accepted'}}
+        assert commands._receipt(request, status, body) == expected, (case_action, status, body['state'])
+
+    api = client(lambda _path, _request, *, timeout: (200, listed))
+    prepared = api.prepare(action, {'limit': 50})
+    validations = []
+    original = commands.validate_object
+
+    def record(value, schema):
+        validations.append(schema)
+        return original(value, schema)
+
+    monkeypatch.setattr(commands, 'validate_object', record)
+    monkeypatch.setattr(type(business_action_spec(action)), 'validate_result',
+                        lambda *args, **kw: pytest.fail('confirmed data was validated again'))
+    assert api.send(prepared)['ok'] is True
+    assert len(validations) == 1
+    assert len(validations[0]['properties']['data']['anyOf']) == 1
+
+
 # LLM: 只渲染内存快照；快捷键在前，正总量团队及驻留徽标在末尾，未知运行数保持未知。
 # 函数用途: 检查干净底栏的控制提示、后台 Agent 和驻留进程排列。
 def test_footer_orders_team_and_watch_after_existing_controls():

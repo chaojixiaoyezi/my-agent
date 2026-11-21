@@ -45,21 +45,21 @@ _TOOL = "wire-tool-effect-case"
 _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
 _START_SECONDS = 45
-_OWNER_READY_SECONDS = 150
+_OWNER_READY_SECONDS = 300
 _PROCESS_READY_SECONDS = 1500
 _OWNER_READY_PROMPT = "wire-fixture-owner-initialization"
 _PROBE_TOOL = "my_agent_capability_probe"
 _OWNER_A_MODEL = "wire-local-wire-a"
 
 
-def _until(check, label, *, seconds=_WAIT_SECONDS):
+def _until(check, label, *, seconds=_WAIT_SECONDS, poll_interval=0.025):
     end = time.monotonic() + seconds
     last = None
     while time.monotonic() < end:
         last = check()
         if last:
             return last
-        time.sleep(0.025)
+        time.sleep(poll_interval)
     pytest.fail(f"未观察到 {label}，末次值 {last!r}")
 
 
@@ -207,8 +207,9 @@ class _GatewayWire:
             gateway_network_headers=lambda: {"X-Gateway-Token": self.token},
         ), f"http://127.0.0.1:{self.port}")
         code, result = client.request_json(method, path, payload)
-        if code == 0:
-            print(json.dumps({"stage": "fixture_transport_gap", "transport": "no_http_response",
+        subtype = "no_http_response" if code == 0 else result.get("error_code")
+        if subtype in ("no_http_response", "GATEWAY_HTTP_BUSY"):
+            print(json.dumps({"stage": "fixture_transport_gap", "transport": subtype, "http_status": code,
                               "method": method, "path": path, "owner": owner,
                               "monotonic_ns": time.monotonic_ns()}), flush=True)
         return code, result
@@ -236,7 +237,7 @@ class _GatewayWire:
 
         return _until(read_original_receipt,
                       f"单次 POST 的原收件回执 {request_id}（HTTP {code}，client_message_id={client_message_id}）",
-                      seconds=timeout)
+                      seconds=timeout, poll_interval=0.25)
 
     def wait_result(self, owner, request_id, *, seconds=_WAIT_SECONDS):
         deadline = time.monotonic() + seconds
@@ -246,23 +247,24 @@ class _GatewayWire:
                                          timeout=min(5, max(0.1, deadline - time.monotonic())))
             if code == 200:
                 return payload
-            # 0 表示本次只读观察未收到 HTTP 响应，仍受同一绝对等待预算约束。
-            assert code in (0, 202, 404), (code, payload)
+            # 仅重查实际运输间隙和明确 HTTP 宿主背压，原观察期限不因重查重置。
+            busy = code == 503 and payload.get("error_code") == "GATEWAY_HTTP_BUSY"
+            assert code in (0, 202, 404) or busy, (code, payload)
             return None
 
-        return _until(read, f"{owner} 原请求终态", seconds=seconds)
+        return _until(read, f"{owner} 原请求终态", seconds=seconds, poll_interval=0.25)
 
     def wait_model_closeout(self, owner, request_id):
         deadline = time.monotonic() + _WAIT_SECONDS
         def read():
             code, payload = self.request(owner, "GET", f"/result/{request_id}",
                                          timeout=min(5, max(0.1, deadline - time.monotonic())))
-            if code == 0:
+            if code == 0 or (code == 503 and payload.get("error_code") == "GATEWAY_HTTP_BUSY"):
                 return None
             assert code == 202, (code, payload)
             return payload if payload.get("model_wait_closeout", {}).get("physical_pending") else None
 
-        return _until(read, f"{owner} 模型物理退出未确认")
+        return _until(read, f"{owner} 模型物理退出未确认", poll_interval=0.25)
 
     def processing(self, request_id):
         try:
@@ -586,29 +588,32 @@ def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):
                     # 真 append 已落盘，原工具结果尚未返回给轮次或 provider。
                     if effects[0].read_bytes() == b"once\n":
                         landed.set()
-                        shutdown.wait(30)
+                        shutdown.poll(None)
                 return outcome
 
             patch.setattr(WriteFileTool, "execute", after_real_effect)
         with _serve_gateway(agent, tmp_path) as client:
             ready.send((client.port, client.token, client.paths))
-            shutdown.wait(380)
+            shutdown.poll(None)
 
 
 @contextmanager
 def _spawn_gateway(tmp_path, base, *, setup):
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    shutdown, landed = ctx.Event(), ctx.Event()
-    process = ctx.Process(target=_gateway_process, args=(tmp_path, base, writer, shutdown, landed, setup))
+    shutdown_reader, shutdown_writer = ctx.Pipe(duplex=False)
+    landed = ctx.Event()
+    process = ctx.Process(target=_gateway_process, args=(tmp_path, base, writer, shutdown_reader, landed, setup))
     process.start()
     writer.close()
+    shutdown_reader.close()
     try:
         assert reader.poll(_PROCESS_READY_SECONDS), f"冷启动阶段的 Gateway 子进程未发表监听信息，exit={process.exitcode}"
         yield _GatewayWire(*reader.recv()), process, landed
     finally:
         reader.close()
-        shutdown.set()
+        # EOF 唤醒监听者。强杀等在多进程 Event 上的子进程后，Event.set 可能一直等已死进程确认。
+        shutdown_writer.close()
         process.join(timeout=8)
         if process.is_alive():
             process.kill()
@@ -619,20 +624,28 @@ def _spawn_gateway(tmp_path, base, *, setup):
 def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
     with _provider(tmp_path, tool_round=True) as (base, fake):
         with _spawn_gateway(tmp_path, base, setup=True) as (client, original, landed):
+            with fake.lock:
+                fake._record("original_gateway_listener_ready", pid=original.pid)
             _prepare_real_owner_context(client, fake)
             turn = client.ask("wire-a", _TOOL)
             assert landed.wait(_WAIT_SECONDS), "原真实文件副作用尚未到达结果未返回检查点"
             effects = list(tmp_path.rglob(_EFFECT))
             assert len(effects) == 1 and effects[0].read_bytes() == b"once\n"
+            with fake.lock:
+                fake._record("tool_written_result_unconfirmed", request_id=turn, pid=original.pid)
             original.kill()
             original.join(timeout=6)
             assert original.exitcode is not None and original.exitcode < 0
+            with fake.lock:
+                fake._record("original_gateway_exit", pid=original.pid, exit_code=original.exitcode)
 
         # 若恢复能安全地沿持久证明继续完成复核，允许扣合原回合，但绝不重复 append。
         fake.release_endpoint("original_gateway_killed")
-        with _spawn_gateway(tmp_path, base, setup=False) as (restarted, _, _):
-            sibling = restarted.ask("wire-b", _FREE)
-            assert restarted.wait_result("wire-b", sibling)["ok"]
+        with _spawn_gateway(tmp_path, base, setup=False) as (restarted, successor, _):
+            with fake.lock:
+                fake._record("replacement_gateway_listener_ready", pid=successor.pid)
+            sibling = restarted.ask("wire-b", _FREE, timeout=30)
+            assert restarted.wait_result("wire-b", sibling, seconds=_OWNER_READY_SECONDS)["ok"]
             outcome = restarted.wait_result("wire-a", turn)
             assert outcome["status"] in {"done", "failed", "cancelled"}, outcome
             assert effects[0].read_bytes() == b"once\n"

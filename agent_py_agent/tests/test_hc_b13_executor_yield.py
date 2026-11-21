@@ -355,9 +355,12 @@ def test_count0_dispatch_defers_only_new_top_level_work_under_real_overflow(tmp_
     paths.inbox.mkdir(parents=True)
     new = paths.inbox / "new.json"
     old = paths.inbox / "old.json"
+    epoch_only = paths.inbox / "epoch-only.json"
     new.write_text(json.dumps(dict(id="new", kind="ask", goal="new", user_id="new-user", status="queued")))
     old.write_text(json.dumps(dict(id="old", kind="ask", goal="recover", user_id="old-user",
                                   status="queued", requeued_at=1)))
+    epoch_only.write_text(json.dumps(dict(id="epoch-only", kind="ask", goal="readmit", user_id="epoch-user",
+                                         status="pending", lease_epoch=7)))
     limits = request_worker.AdmissionLimits(user_inflight=2, global_inflight=2)
     scan_gate = request_worker.GatewayInboxScanGate()
     assert admission.try_acquire("existing-owner", 2, 2)
@@ -368,7 +371,7 @@ def test_count0_dispatch_defers_only_new_top_level_work_under_real_overflow(tmp_
     def work(entered):
         threads.append(current_thread())
         entered.set()
-        assert release.wait(_WAIT)
+        release.wait()  # 主测试的 finally 负责唯一释放；避免宿主调度延迟自行归还工位。
 
     def submit(claim, user, conversation):
         submitted.append(claim.request_id)
@@ -380,8 +383,8 @@ def test_count0_dispatch_defers_only_new_top_level_work_under_real_overflow(tmp_
         second = pool.submit(lambda: work(overflow), context=copy_context())
         assert overflow.wait(_WAIT)
         assert pool.overflow_active() == 1
-        assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 1
-        assert submitted == ["old"]
+        assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 2
+        assert set(submitted) == {"old", "epoch-only"}
         pending = json.loads(new.read_text())
         assert pending["admission_wait_reason"] == "executor_overflow"
         assert pending["status"] == "queued" and not pending.get("execution_attempt_id")
@@ -393,5 +396,5 @@ def test_count0_dispatch_defers_only_new_top_level_work_under_real_overflow(tmp_
     threads[-1].join(_WAIT)
     assert pool.overflow_active() == 0
     assert request_worker.dispatch_pending_requests(paths, limits, submit, scan_gate=scan_gate) == 1
-    assert submitted == ["old", "new"]
+    assert len(submitted) == 3 and submitted[-1] == "new"
     assert admission.snapshot()["total"] == 1

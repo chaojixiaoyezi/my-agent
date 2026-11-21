@@ -1,0 +1,172 @@
+"""生产请求循环、模型等待与独立控制的源接线回归。"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.client import HTTPConnection
+from pathlib import Path
+from types import SimpleNamespace
+
+from agent_py_agent.agent.backends import ModelResponse
+from agent_py_agent.agent.backends.base import EchoBackend
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts import control_service, request_worker
+from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
+from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
+from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.request_continuation import read_model_wait_closeout
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.cli import gateway_loops
+from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
+from agent_py_agent.cli.models import GatewayRunContext
+from agent_py_agent.tests.test_gateway_prepared_route_immutability import context as context
+
+
+def wait_for(probe, label, *, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = probe()
+        if result:
+            return result
+        time.sleep(0.01)
+    raise AssertionError(label)
+
+
+def post(server, headers, route, body):
+    connection = HTTPConnection("127.0.0.1", server.server.server_address[1], timeout=30)
+    try:
+        connection.request("POST", route, json.dumps(body), {**headers, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def physical_empty(executor):
+    with executor._shutdown_lock:
+        return not executor._threads
+
+
+def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    configuration = AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False,
+                                gateway_http_max_request_workers=128, gateway_http_control_lane_workers=2,
+                                request_timeout=120, prompt_files=[])
+    agent = SimpleAgent(configuration, tmp_path / "ws")
+    profile_id = "60664404-af4b-42c6-823a-6d746796912a"
+    execute_model_profile_operation(agent, "add", {"profile_id": profile_id, "profile": {
+        "model_backend": "echo", "model_name": "isolated-echo", "transport": "offline", "capability": "agentic",
+    }})
+    execute_model_profile_operation(agent, "set_default", {"profile_id": profile_id})
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    run_context = GatewayRunContext(agent, paths, tmp_path / "config.yaml")
+    entered, release, stop = (threading.Event() for _ in range(3))
+    model_threads, controls, dispatchers = [], [], []
+
+    def held_backend(*_args, **_kwargs):
+        model_threads.append(threading.current_thread())
+        entered.set()
+        release.wait()
+        return ModelResponse(text="held provider returned", backend="echo")
+
+    make_dispatcher = gateway_loops._RequestDispatcher.__init__
+
+    def record_dispatcher(dispatcher, *args, **kwargs):
+        make_dispatcher(dispatcher, *args, **kwargs)
+        dispatchers.append(dispatcher)
+
+    execute_stop = control_service.execute_client_turn_stop
+
+    def observe_stop(*args, **kwargs):
+        controls.append(threading.current_thread())
+        return execute_stop(*args, **kwargs)
+
+    monkeypatch.setattr(EchoBackend, "generate", held_backend)
+    monkeypatch.setattr(gateway_loops._RequestDispatcher, "__init__", record_dispatcher)
+    monkeypatch.setattr(control_service, "execute_client_turn_stop", observe_stop)
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(
+        agent=agent, auth_middleware=_build_gateway_auth_middleware(configuration),
+    ))
+    loop = threading.Thread(target=gateway_loops._gateway_request_loop,
+                            args=(run_context, paths, stop), name="production-slope-dispatch", daemon=True)
+    server.start()
+    loop.start()
+    try:
+        headers = {**GatewayClientCredentials(agent.home_paths.root).headers(),
+                   "X-Channel": "chat", "X-User-Id": "local-agent"}
+        status, accepted = post(server, headers, "/ask", {
+            "prompt": "hold one offline provider operation", "conversation_id": "slope-turn",
+            "delivery_intent": "queue",
+        })
+        assert status < 300 and accepted.get("request_id"), accepted
+        rid = accepted["request_id"]
+        path = paths.processing / f"{rid}.json"
+        if not entered.wait(30):
+            observed = {p.name: p.read_text() for d in (paths.inbox, paths.processing, paths.responses)
+                        for p in (d / path.name,) if p.is_file()}
+            raise AssertionError(("provider_not_entered", accepted, observed, loop.is_alive()))
+        dispatcher, = dispatchers
+        assert dispatcher._continuations is not None
+        assert dispatcher._continuations._ready_executor is dispatcher._ready_executor
+        assert dispatcher._ready_executor._max_workers == 1
+        wait_for(lambda: physical_empty(dispatcher._executor), "parked provider retained its parent worker")
+        assert len(model_threads) == 1 and model_threads[0].is_alive()
+        marker = read_model_wait_closeout(json.loads(path.read_text()))
+        assert marker and marker["phase"] == "prepared"
+        assert server.server.effective_capacity()["max_request_workers"] == 128
+
+        status, receipt = post(server, headers, "/client/turn-stop", {
+            "conversation_id": "slope-turn", "message_id": "slope-stop", "expected_turn_id": rid,
+        })
+        assert status in (200, 202) and receipt.get("receipt_id"), (status, receipt)
+        assert len(controls) == 1 and controls[0].name.startswith("gateway-http-stop")
+        assert controls[0] is not model_threads[0]
+
+        def stopped_while_physical_work_is_held():
+            record = read_model_wait_closeout(json.loads(path.read_text()))
+            return record and record["phase"] == "stop"
+
+        wait_for(stopped_while_physical_work_is_held, "protected stop readiness did not record the original attempt")
+        assert not gateway_terminal_exists(paths, path.name)
+        assert model_threads[0].is_alive() and not release.is_set()
+        release.set()
+        wait_for(lambda: gateway_terminal_exists(paths, path.name), "released provider did not reach terminal")
+        assert len(model_threads) == 1
+    finally:
+        release.set()
+        stop.set()
+        loop.join(30)
+        server.stop()
+    assert not loop.is_alive()
+
+
+def test_positive_count_keeps_original_p6_request_pool(context):
+    runtime = GatewayDrainRuntime(context)
+    agent = SimpleNamespace(config=context.config, home_paths=home_paths(context.home_root))
+    original = GatewayRunContext(agent, context.paths, Path("fixture.yaml"),
+                                 coordinator_worker_count=context.worker_count,
+                                 control_plane=context, drain_runtime=runtime)
+    dispatcher = gateway_loops._RequestDispatcher(original, context.paths)
+    try:
+        assert dispatcher._continuations is None and dispatcher._ready_executor is None
+        assert dispatcher._executor._max_workers == dispatcher.limits.global_inflight
+        assert dispatcher._drain_group is runtime._resources["gateway/request-pool"]
+        assert dispatcher._drain_group.owner is dispatcher._executor
+        assert dispatcher._admission_gate._runtime_takeover is context.controller()
+        assert runtime._admission_origins[0][0] is dispatcher._admission_gate
+    finally:
+        dispatcher.shutdown()

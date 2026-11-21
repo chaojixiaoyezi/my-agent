@@ -161,6 +161,11 @@ def test_hot_primary_hit_and_proven_miss_authenticate_index_once(tmp_path, monke
     assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
     assert opened == [source]
     opened.clear()
+
+    def unexpected_full_lookup(*args, **kwargs):
+        pytest.fail("all discovered sources have already been checked")
+
+    monkeypatch.setattr(reader, "_find_index_record", unexpected_full_lookup)
     assert _read(tmp_path, "current-run:absent")["error_code"] == "artifact_not_registered"
     assert opened == [source]
 

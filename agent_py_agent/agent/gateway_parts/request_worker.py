@@ -826,7 +826,7 @@ def _admit_and_submit(
         execution_identity = gateway_conversation_execution_identity(request.payload)
         overflow_workers = 0
         if (request.payload.get("kind", "ask") == "ask" and not execution_identity["execution_attempt_id"]
-                and not request.payload.get("requeued_at")
+                and execution_identity["lease_epoch"] == 0 and not request.payload.get("requeued_at")
                 and str(request.payload.get("priority") or "").strip().lower() != "recovery"
                 and not _steer_targets_turn(request.payload)):
             # 只给可延后的新请求计入本进程实占的一次性线程，原停机、续片与 MP 持久准入口保持原责任。

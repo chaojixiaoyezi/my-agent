@@ -297,8 +297,8 @@ def test_native_client_receives_each_saturation_reason(tmp_path, monkeypatch, ad
     )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
-    from agent_py_agent.cli.space_commands import business_client_for_agent
+    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent, post_gateway_json
+    from agent_py_agent.cli.space_commands import BusinessClient
 
     home = tmp_path / 'agent-home'
     monkeypatch.setenv('MY_AGENT_HOME', str(home))
@@ -313,7 +313,11 @@ def test_native_client_receives_each_saturation_reason(tmp_path, monkeypatch, ad
     try:
         thin = GatewayChatClientAgent(SimpleNamespace(), SimpleNamespace(gateway_port=server.server.server_address[1]),
                                       tmp_path, [tmp_path], SimpleNamespace(root=agent.home_paths.root))
-        client = business_client_for_agent(thin, conversation_id='admission-wire')
+        def transport(route, request, *, timeout):
+            # 这条只验网络封套和拒绝原因，独立性能验收继续使用生产客户端默认等待。
+            return post_gateway_json(thin, route, request, timeout=max(timeout, 120), conversation_id='admission-wire')
+
+        client = BusinessClient(transport)
         space = client.call('spaces.create', {'name': 'Admission fixture'})
         assert space['ok'], space
         added = client.call('background_agents.create', {'name': 'Admission reader', 'space_id': space['data']['space_id']})
