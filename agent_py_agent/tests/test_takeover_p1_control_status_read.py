@@ -205,3 +205,117 @@ def test_live_stop_invalidates_own_status_without_waiting_for_blocked_refresh(tm
     finally:
         release.set()
         server.stop()
+
+
+@pytest.mark.parametrize("cold", [("feishu", True)], indirect=True)
+def test_cold_coordinator_refreshes_old_snapshot_after_external_worker_stop(cold, monkeypatch):  # noqa: F811
+    import subprocess
+    import sys
+    from threading import Event
+
+    from agent_py_agent.agent.gateway_parts import conversation_status_view as status_view
+    from agent_py_agent.agent.gateway_parts.execution_target import read_gateway_execution_target
+
+    case = cold
+    scope = {"conversation_id": "control-session"}
+    blocked, release = Event(), Event()
+    build = status_view.build_gateway_status_snapshot
+
+    def freeze(*args):
+        if blocked.is_set():
+            assert release.wait(90)
+        return build(*args)
+
+    monkeypatch.setattr(status_view, "build_gateway_status_snapshot", freeze)
+
+    def query():
+        code, payload = _wire(case, "POST", "/control", {**scope, "command": "/status"})
+        assert code == 200 and payload["kind"] == "status", payload
+        return payload
+
+    def wait_for_status():
+        deadline = time.monotonic() + 5
+        while True:
+            payload = query()
+            if payload["ok"]:
+                return payload
+            assert time.monotonic() < deadline, payload
+            time.sleep(0.02)
+
+    try:
+        before = wait_for_status()
+        assert before["task_status"]["state"] == "running"
+        blocked.set()
+        paths = case.server.paths
+        target = read_gateway_execution_target(paths, case.seeded.conversation_store, case.thread.thread_id)
+        assert target is not None and target.task_id == case.task.task_id
+        code, submitted = _wire(case, "POST", "/control", {
+            **scope, "command": "/stop", "metadata": {
+                "message_id": "worker-stop-other-process",
+                "expected_turn_id": target.turn_id, "expected_execution": target.to_dict(),
+            },
+        })
+        assert code == 202 and submitted["control_state"] == "prepared", submitted
+        operation_id = submitted["operation_id"]
+        prepared = query()
+        assert prepared["read_view"]["applied_seq"] == before["read_view"]["applied_seq"]
+        args = [str(paths.root), str(case.agent.home_paths.root), str(case.agent.root),
+                str(case.seeded.conversation_store.storage.root), case.controller.c_run_id,
+                str(case.server.server.server_address[1]), operation_id]
+        child = subprocess.run(
+            [sys.executable, "-c", _EXTERNAL_STOP_WORKER, *args],
+            capture_output=True, text=True, timeout=90, check=False,
+        )
+        assert child.returncode == 0, child.stderr
+        result = json.loads(child.stdout.splitlines()[-1])
+        assert result["worker_pid"] != result["parent_pid"] and result["task_status"] == "interrupted"
+        receipt_path = operations.gateway_control_operation_path(paths, operation_id)
+        durable = receipt_path.read_bytes()
+        code, completed = _wire(case, "GET", f"/control-status/{operation_id}")
+        assert code == 200 and completed["control_state"] == "completed" and completed["ok"]
+        stale = query()
+        assert not stale["ok"] and stale["error_code"] == "CONVERSATION_STATUS_WRITE_PENDING"
+        # 复读已完成回执不得重新写文件或推进同一停止的序号。
+        assert _wire(case, "GET", f"/control-status/{operation_id}") == (code, completed)
+        assert receipt_path.read_bytes() == durable
+        release.set()
+        after = wait_for_status()
+        assert after["task_status"]["state"] in {"idle", "stopping"}
+        assert after["read_view"]["applied_seq"] == before["read_view"]["applied_seq"] + 1
+    finally:
+        release.set()
+
+
+_EXTERNAL_STOP_WORKER = r"""
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+from pytest import MonkeyPatch
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.test_coordinator_control_forward import consume, worker
+
+gateway, home, workspace, store, generation, port, operation = sys.argv[1:]
+case = NS(
+    server=NS(paths=gateway_paths_from_root(Path(gateway)),
+              server=NS(server_address=("127.0.0.1", int(port)))),
+    agent=NS(home_paths=NS(root=Path(home)), root=Path(workspace)),
+    seeded=NS(conversation_store=NS(storage=NS(root=Path(store)))),
+    controller=NS(c_run_id=generation),
+    owner=OwnerIdentity.provider_user("feishu", "alice"),
+    worker_config=AgentConfig(my_agent_home=home, model_backend="echo",
+                              gateway_per_user_owner_scoping=True,
+                              enable_plugins=False, enable_subagents=True),
+    task=None,
+)
+with MonkeyPatch.context() as patch:
+    with worker(case, patch) as (actual, pump):
+        receipt = consume(case, pump, operation)
+        assert receipt.state == "completed" and receipt.result["ok"], receipt.to_dict()
+        task = actual.conversation_store.tasks.load(receipt.dispatch["execution"]["task_id"])
+        print(json.dumps({"worker_pid": os.getpid(), "parent_pid": os.getppid(), "task_status": task.status}))
+"""

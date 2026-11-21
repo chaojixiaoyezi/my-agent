@@ -42,14 +42,30 @@ def _scope_key(scope, owner):
     return owner_key, json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
 
 
-def note_conversation_status_stop(paths, scope):
+def note_conversation_status_stop(paths, scope, *, reference: str = "") -> None:
     """原停止提交只推进已有快照的写序号，不新建视图或访问持久存储。"""
     if scope.resolved_owner is None:
         return
     view = get_gateway_read_view(paths, "conversation_status")
     if view is not None:
         owner_key, key = _scope_key(scope, scope.resolved_owner)
-        view.note_write(key, writer=key, owner=owner_key)
+        if not reference:
+            view.note_write(key, writer=key, owner=owner_key)
+            return
+        # 同一回执可能由 POST 重放和 GET 并发观察。共享 Gate 使查重与记忆发表相邻。
+        with _VIEW_INIT_LOCK:
+            if reference not in view.write_references(owner_key, key)[1]:
+                view.note_write(key, writer=key, owner=owner_key, reference=reference)
+
+
+def note_completed_conversation_status_stop(paths, receipt) -> None:
+    """已鉴权的原控制回执将 Worker 的终态发布折入当前 Gateway 视图。"""
+    if (receipt.command_kind != "stop" or receipt.state != "completed" or receipt.result.get("ok") is not True
+            or receipt.result.get("delivery_status") in ("unknown", "rejected")):
+        return
+    from .control_operation_service import _receipt_scope
+
+    note_conversation_status_stop(paths, _receipt_scope(receipt), reference=receipt.operation_id)
 
 
 def read_snapshot_conversation_control(server, scope) -> dict:

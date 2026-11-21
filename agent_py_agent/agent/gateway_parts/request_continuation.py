@@ -328,12 +328,11 @@ class GatewayRequestContinuations:
                     continuation.context.run(continuation.advance)
                 finally:
                     gateway_worker_busy(-1)
-        except StopIteration as stop:
-            self._finish(continuation, value=stop.value)
-            return
         except BaseException as error:
-            if continuation.parked is not None and not continuation.parked.exited():
+            if lane == "probe" or (continuation.parked is not None and not continuation.parked.exited()):
                 self._defer_failed_slice(continuation, error)
+            elif isinstance(error, StopIteration):
+                self._finish(continuation, value=error.value)
             else:
                 self._finish(continuation, error=error)
             return

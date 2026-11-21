@@ -31,6 +31,7 @@ from typing import Any
 from ..common import hot_json
 from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
+from ..concurrency.lifo_work_queue import CancellableWorkQueue
 from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
 from .http_lanes import (
@@ -46,6 +47,9 @@ from .multiprocess_http_transport import (
     original_http_birth,
     require_http_worker_source,
 )
+
+# 普通池处理短请求。原队列空闲时优先淘汰冷线程，常规连续轮询仍复用最近的热线程。
+_ORDINARY_HTTP_WORKER_IDLE_SECONDS = 2.0
 
 
 @dataclass(repr=False)
@@ -160,6 +164,8 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                 max_workers=workers,
                 thread_name_prefix="gateway-http",
                 initializer=request_worker_initializer,
+                # 正 count 的原 DrainResource 仍保留每次出生身份，沿原退役期限。
+                idle_timeout_seconds=_ORDINARY_HTTP_WORKER_IDLE_SECONDS if drain_runtime is None else None,
             )
             if drain_runtime is not None:
                 self._request_executor_origin = self._request_executor
@@ -187,6 +193,9 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             except BaseException:
                 self.server_close()
                 raise
+        elif drain_runtime is None:
+            # 无选择器时沿用相同的最近空闲优先队列，避免小流量轮流把大池全部保温。
+            self._request_executor._work_queue = CancellableWorkQueue()
 
     def effective_capacity(self) -> dict:
         lanes = self._lanes
