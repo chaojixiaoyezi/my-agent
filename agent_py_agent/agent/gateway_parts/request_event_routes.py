@@ -27,7 +27,7 @@ from .io import (
     GatewayLockDeadlineExpired,
     gateway_request_deadline_scope,
 )
-from .paths import gateway_chunk_path, gateway_chunk_path_candidates
+from .progress_reader import ProgressArchiveUnavailable, open_request_progress
 from .request_event_hub import hub_for_paths
 
 
@@ -73,16 +73,15 @@ class RequestReplayReader:
                 value = DurableCursor.parse(cursor)
                 if (value.request_id, value.attempt_id) != (request_id, self.attempt_id):
                     raise ValueError("cursor_identity")
-                path = self._path()
                 if value.offset is None:
                     self._skip = value.line
                 else:
                     if value.offset == 0 and value.line != 0:
                         raise ValueError("cursor_boundary")
-                    if path is None and value.offset:
-                        raise ValueError("cursor_missing")
-                    if path is not None:
-                        with path.open("rb") as handle:
+                    with open_request_progress(self.paths, self.request_id) as handle:
+                        if handle is None and value.offset:
+                            raise ValueError("cursor_missing")
+                        if handle is not None:
                             handle.seek(0, 2)
                             if value.offset > handle.tell():
                                 raise ValueError("cursor_past_end")
@@ -91,24 +90,23 @@ class RequestReplayReader:
                                 if handle.read(1) != b"\n":
                                     raise ValueError("cursor_mid_line")
                     self.line, self.offset = value.line, value.offset
+            except ProgressArchiveUnavailable:
+                raise
             except (OSError, ValueError, TypeError, OverflowError):
                 self.reset_required = True
 
     # LLM: Only trusted durable request records select the execution attempt; missing records have a stable pending identity.
     # 函数用途: 从原队列或终态记录读取尝试号，不从通知序号猜测。
     def _attempt(self):
-        from .io import read_json_file_report
+        from .io import read_json_snapshot
         with gateway_request_deadline_scope(http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True):
-            for folder in (self.paths.processing, self.paths.done, self.paths.failed, self.paths.inbox, self.paths.terminal):
-                record = read_json_file_report(folder / f"{self.request_id}.json", context="gateway.events.attempt").payload
-                if record:
-                    return str(record.get("execution_attempt_id") or "pending")
+            for folder in (self.paths.processing, self.paths.inbox, self.paths.terminal, self.paths.done, self.paths.failed):
+                report = read_json_snapshot(folder / f"{self.request_id}.json", context="gateway.events.attempt")
+                if report.load_error:
+                    raise ProgressArchiveUnavailable("progress_attempt_unavailable")
+                if report.payload:
+                    return str(report.payload.get("execution_attempt_id") or "pending")
         return "pending"
-
-    # LLM: Archived chunk candidates follow the original queue root, never an owner-selected path.
-    # 函数用途: 在原processing/done/failed位置定位同一请求的事件文件。
-    def _path(self):
-        return next((p for p in gateway_chunk_path_candidates(gateway_chunk_path(self.paths, self.request_id)) if p.is_file()), None)
 
     # LLM: A per-row cursor describes that row, not the end of the already-read page.
     # 函数用途: 为刚消费的完整原始行生成可恢复游标。
@@ -120,13 +118,16 @@ class RequestReplayReader:
     def read_page(self):
         from .progress_reader import _MAX_LINE_BYTES, _oversize_marker
         attempt = self._attempt()
-        path = self._path()
-        if attempt != self.attempt_id or (path is not None and path.stat().st_size < self.offset):
-            self.attempt_id, self.line, self.offset, self._skip, self._oversize = attempt, 0, 0, 0, 0
-            self.reset_required = True
-        if path is None:
-            return (), False
-        with path.open("rb") as handle:
+        with open_request_progress(self.paths, self.request_id) as handle:
+            size = None
+            if handle is not None:
+                handle.seek(0, 2)
+                size = handle.tell()
+            if attempt != self.attempt_id or (size is not None and size < self.offset + self._oversize):
+                self.attempt_id, self.line, self.offset, self._skip, self._oversize = attempt, 0, 0, 0, 0
+                self.reset_required = True
+            if handle is None:
+                return (), False
             handle.seek(self.offset + self._oversize)
             page = handle.read(STREAM_CHUNK_READ_MAX_BYTES)
         boundary = page.rfind(b"\n")
@@ -244,7 +245,7 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                     _require_access(handler, server, request_id)
                     yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()
                     return
-            except GatewayLockDeadlineExpired:
+            except (GatewayLockDeadlineExpired, ProgressArchiveUnavailable):
                 # 本次游标或终态未读全，等下一次提示或心跳再试。
                 pass
             if signal is not None:
@@ -334,6 +335,9 @@ def handle_request_events(handler, server):
                 handler.wfile.flush()
     except GatewayLockDeadlineExpired:
         raise
+    except ProgressArchiveUnavailable:
+        if not headers_sent:
+            handler._send_json(503, {"error": {"code": "GATEWAY_PROGRESS_SOURCE_UNAVAILABLE"}})
     except (NativeStreamStopped, OSError, ValueError, RuntimeError, TypeError):
         if not headers_sent:
             handler._send_json(503, {"error": {"code": "HOST_NOT_READY"}})

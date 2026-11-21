@@ -22,7 +22,6 @@ from typing import Any, Protocol
 from ..agent.gateway_parts import (
     GatewayAskParams,
     gateway_chunk_path,
-    gateway_chunk_path_candidates,
     gateway_paths,
     gateway_running,
     log_gateway_payload,
@@ -31,7 +30,8 @@ from ..agent.gateway_parts import (
     wait_for_gateway_response,
     wait_for_gateway_running,
 )
-from ..agent.gateway_parts.io import STREAM_CHUNK_READ_MAX_BYTES, read_complete_utf8_rows
+from ..agent.gateway_parts.io import STREAM_CHUNK_READ_MAX_BYTES
+from ..agent.gateway_parts.progress_reader import read_request_progress_bytes
 from ..agent.gateway_parts.response_renderer import (
     GatewayResponsePollState,
     project_gateway_stream_chunk,
@@ -153,13 +153,10 @@ def _stream_chunk_lines(
     spinner,
     state: GatewayStreamState | None = None,
 ) -> int:
-    readable_chunk_path = _readable_chunk_path(chunk_path)
-    if readable_chunk_path is None:
-        return state.chunks_printed if state else 0
     try:
-        data = _read_stream_chunk_data(readable_chunk_path, state)
+        data = _read_stream_chunk_data(chunk_path, state)
     except OSError as exc:
-        print(f"gateway stream chunk load_error path={readable_chunk_path} message={exc}", file=sys.stderr)
+        print(f"gateway stream chunk load_error category={type(exc).__name__}", file=sys.stderr)
         return state.chunks_printed if state else 0
     chunks_printed = state.chunks_printed if state else 0
     lines = data.splitlines() if state is not None else data.splitlines()[chunks_printed:]
@@ -178,7 +175,7 @@ def _stream_chunk_lines(
 # 函数用途: 读取流式 chunk 文件新增的完整行并推进游标，坏编码只报类别不中断。
 def _read_stream_chunk_data(readable_chunk_path: Path, state: GatewayStreamState | None) -> str:
     offset = state.chunk_offset if state is not None else 0
-    rows, next_offset, decode_error = read_complete_utf8_rows(
+    rows, next_offset, decode_error = read_request_progress_bytes(
         readable_chunk_path,
         offset,
         max_bytes=STREAM_CHUNK_READ_MAX_BYTES,
@@ -188,13 +185,6 @@ def _read_stream_chunk_data(readable_chunk_path: Path, state: GatewayStreamState
     if state is not None:
         state.chunk_offset = next_offset
     return "\n".join(rows)
-
-
-def _readable_chunk_path(chunk_path: Path) -> Path | None:
-    for candidate in gateway_chunk_path_candidates(chunk_path):
-        if candidate.exists():
-            return candidate
-    return None
 
 
 def _write_stream_chunk_line(line: str, chunks_printed: int, spinner) -> tuple[int, bool]:
@@ -247,7 +237,11 @@ def _wait_for_gateway_response(request: GatewayPollRequest) -> GatewayPollResult
             context="gateway.cli.terminal.read",
         )
         if response:
-            _flush_stream_chunks(request, stream_state)
+            while True:
+                previous = stream_state.chunk_offset
+                _flush_stream_chunks(request, stream_state)
+                if stream_state.chunk_offset <= previous or time.time() >= request.deadline:
+                    break
             break
         time.sleep(0.1)
 
