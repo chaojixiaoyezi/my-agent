@@ -256,8 +256,14 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
     path = Path(os.path.abspath(path))
     root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
     try:
-        retries = 2 if nofollow_fs._supports_dir_fd() else 0
-        raw = read_bytes_beneath(root, path.relative_to(root).parts, snapshot_retries=retries)
+        parts = path.relative_to(root).parts
+        try:
+            raw = read_bytes_beneath(root, parts)
+        except nofollow_fs.NoFollowPathError as exc:
+            # 普通读取只打开一次目录链；仅对安全叶的原子替换交错使用原严格重验。
+            if not exc.transient_open_race or not nofollow_fs._supports_dir_fd():
+                raise
+            raw = read_bytes_beneath(root, parts, snapshot_retries=2)
     except FileNotFoundError:
         raw = None
     except (OSError, ValueError) as exc:
