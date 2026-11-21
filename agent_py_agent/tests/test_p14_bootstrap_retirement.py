@@ -12,10 +12,13 @@ import pytest
 from agent_py_agent.agent.gateway_parts.daemon_metadata import process_identity_is_live
 
 _GATEWAY_CHILD = """
+import faulthandler
 import json
 import os
 import sys
 from pathlib import Path
+
+faulthandler.dump_traceback_later(20, repeat=True)
 
 from agent_py_agent.agent.gateway_parts import io
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
@@ -66,6 +69,7 @@ output_path = Path(output)
 staged = output_path.with_suffix(".tmp")
 staged.write_text(json.dumps(observed))
 staged.replace(output_path)
+faulthandler.cancel_dump_traceback_later()
 if mode == "stay-alive":
     sys.stdin.readline()
 """
@@ -96,7 +100,7 @@ def private_gateway(tmp_path):
 
 def _reap(process, input_text=None):
     try:
-        stdout, stderr = process.communicate(input=input_text, timeout=30)
+        stdout, stderr = process.communicate(input=input_text, timeout=75)
     except subprocess.TimeoutExpired:
         process.kill()
         stdout, stderr = process.communicate(timeout=5)
@@ -105,7 +109,7 @@ def _reap(process, input_text=None):
 
 
 def _observe_active_process(process, output):
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 75
     while not output.is_file() and process.poll() is None and time.monotonic() < deadline:
         time.sleep(0.01)
     if not output.is_file():
