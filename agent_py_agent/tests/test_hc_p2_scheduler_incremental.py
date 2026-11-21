@@ -207,13 +207,20 @@ def test_first_renewal_rolls_back_clock_bootstrap_when_quota_denies(tmp_path, mo
     prior = repo.store_path.read_bytes()
     due = repo.due_index.next_due_at(repo.due_owner)
 
+    attempts = []
+
     def deny_clock(_self, changes, **kwargs):
-        assert [change.path for change in changes] == [repo._claim_clock.path]
-        raise OwnerQuotaUnavailable("synthetic clock quota unavailable")
+        change, = changes
+        assert change.path == repo._claim_clock.path
+        attempts.append(change.final_size)
+        if len(attempts) > 1:
+            raise OwnerQuotaUnavailable("synthetic clock quota unavailable")
 
     monkeypatch.setattr(OwnerQuotaAdmission, "check", deny_clock)
     with pytest.raises(OwnerQuotaUnavailable):
         _renew(repo, run, now=now + 1, lease_seconds=60)
+    assert attempts[0] == repo._claim_clock.BOOTSTRAP_BYTES < attempts[1]
+    assert repo._claim_clock.path.stat().st_size == attempts[0]
     with closing(repo._claim_clock.connect()) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
     assert repo.store_path.read_bytes() == prior
