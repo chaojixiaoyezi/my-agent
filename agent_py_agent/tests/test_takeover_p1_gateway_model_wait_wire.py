@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import re
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -283,10 +284,15 @@ def _serve_gateway(agent, tmp_path):
     try:
         yield _GatewayWire(server.server.server_address[1], token, paths)
     finally:
+        original_error = sys.exception()
         stop.set()
         server.stop()
         loop.join(timeout=12)
-        assert not loop.is_alive(), "Gateway 派发线程未在隔离测试清退"
+        if loop.is_alive():
+            explanation = "Gateway 派发线程未在隔离测试清退"
+            if original_error is None:
+                pytest.fail(explanation)
+            original_error.add_note(explanation)
 
 
 def _pause_native_unwind(monkeypatch, fake):
@@ -336,7 +342,7 @@ def test_gateway_parked_model_returns_physical_slot_and_preserves_claim(tmp_path
         assert client.request("wire-a", "GET", f"/result/{first}")[0] == 202
 
         other = client.ask("wire-b", _FREE)
-        assert fake.other_entered.wait(_WAIT_SECONDS), "A 的等待占住了唯一 gw-exec 槽"
+        assert fake.other_entered.wait(_WAIT_SECONDS), f"B 未在窗口内到达模型端点，当前认领 {client.processing(other)!r}"
         assert not fake.finished.is_set() and not fake.release.is_set()
         other_result = client.wait_result("wire-b", other)
         assert other_result["ok"] and _REPLY in other_result["response"], other_result
@@ -391,11 +397,12 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
         assert client.request("wire-a", "GET", f"/result/{turn}")[0] == 202
         fake.release_unwind.set()
         result = client.wait_result("wire-a", turn)
-        assert result.get("ok") is False and result["error_code"] in {"CANCELLED", "INTERRUPTED"}, result
+        assert result["status"] == "interrupted" and result["error_code"] == "INTERRUPTED", result
         fake.allow_followup.set()
         assert client.wait_result("wire-a", client.ask("wire-a", _FREE))["ok"]
         late_result = client.wait_result("wire-a", turn)
-        assert late_result.get("ok") is False and _LATE not in str(late_result), late_result
+        assert late_result["status"] == "interrupted" and late_result["error_code"] == "INTERRUPTED", late_result
+        assert _LATE not in str(late_result), late_result
         assert not list(tmp_path.rglob(_EFFECT)), "停止后迟到的工具实际写入了文件"
         with fake.lock:
             assert sum(held for held, _ in fake.prompts) == 1
