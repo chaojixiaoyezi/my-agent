@@ -32,7 +32,7 @@ from ....io.sqlite_connection import TrackedSQLiteConnection
 from ....io.sqlite_pool import PooledSqlite
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
-from ...coordination import note_creation_commit
+from ...coordination import creation_guard_held, note_creation_commit
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     SUBAGENT_ENDED_STATUSES,
@@ -91,7 +91,13 @@ class _RunIndexPool(PooledSqlite):
         identity = super()._fingerprint(root, db)
         files = _sqlite_file_infos(self.path, main=db)
         if self.read_only:
-            # immutable 冷读不会刷新页缓存，必须在租期两端核对完整文件指纹。
+            journal = Path(f"{self.path}-journal")
+            wal, shm = Path(f"{self.path}-wal"), Path(f"{self.path}-shm")
+            if journal in files or (wal in files) != (shm in files):
+                return None
+            # 活 WAL 的 SQL 事务固定已提交快照，追加帧不是换库。immutable 冷读则核完整文件版本。
+            if wal in files:
+                return (*identity, tuple((path, info.st_dev, info.st_ino) for path, info in files.items()))
             return (*identity, tuple((path, _read_signature(path, info)) for path, info in files.items()))
         return identity
 
@@ -117,6 +123,7 @@ class SubagentRunIndex:
         self.path = self.workspace / ".run-index.sqlite3"
         self.read_only = read_only
         self._pool = _RunIndexPool(self)
+        self._reader = self if read_only else SubagentRunIndex(self.workspace, read_only=True)
         if not read_only:
             with self.connect():
                 pass
@@ -187,7 +194,7 @@ class SubagentRunIndex:
 
     def skill_reference_generation(self) -> list[int]:
         """Read the committed reference generation only when canonical coverage is complete."""
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             row = db.execute("SELECT value FROM meta WHERE key='skill_reference_revision'").fetchone()
@@ -224,7 +231,7 @@ class SubagentRunIndex:
 
     def current_membership_revision(self):
         """短事务读取当前选择集合的持久代次；未知迁移/pending绝不返回默认零。"""
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             return self._membership_revision(db)
@@ -264,10 +271,29 @@ class SubagentRunIndex:
             if write:
                 raise PermissionError("read-only subagent run index")
             return self._connect_existing()
-        if write:
-            # A18：持创建锁事务里的任何索引写都算真实提交，退出锁时才推进创建代次；锁外写者不推进。
+        return self._write_transaction() if write else self._pool.checkout()
+
+    @contextmanager
+    def _write_transaction(self):
+        with self._pool.checkout(write=True) as db:
+            db.run_creation_basis_changed = False
+            yield db
+            changed = db.run_creation_basis_changed
+        if changed:
             note_creation_commit(self.workspace)
-        return self._pool.checkout(write=write)
+
+    @contextmanager
+    def committed(self):
+        """读取现有提交；投影异常沿原 recoverable 状态报告，禁止安装和创建锁。"""
+        try:
+            with self._reader._connect_existing() as db:
+                yield db
+        except (OSError, sqlite3.Error) as exc:
+            kind = getattr(exc, "sqlite_errorname", type(exc).__name__)
+            raise SubagentRunIndexUnavailable(
+                f"subagent run index committed read unavailable: {kind}; "
+                "effect_outcome=not_started; next_action=retry after run index maintenance"
+            ) from exc
 
     def _connect_existing(self):
         return self._pool.checkout()
@@ -290,7 +316,7 @@ class SubagentRunIndex:
             uri = self.path.absolute().as_uri() + ("?mode=ro" if self.read_only else "?mode=rw")
             if self.read_only:
                 wal, shm = Path(f"{self.path}-wal"), Path(f"{self.path}-shm")
-                if (wal in files) != (shm in files):
+                if Path(f"{self.path}-journal") in files or (wal in files) != (shm in files):
                     raise SubagentRunIndexUnavailable("subagent run index WAL coverage unavailable")
                 if len(files) == 1:
                     uri += "&immutable=1"
@@ -302,6 +328,10 @@ class SubagentRunIndex:
                 if self.read_only:
                     db.execute("PRAGMA query_only=ON").close()
                 else:
+                    # 原生 SQLite 能力允许最后一个写者关闭时保留已建 WAL/SHM；后续读者无需重建边车。
+                    persist_sidecars = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+                    if persist_sidecars is not None and hasattr(db, "setconfig"):
+                        db.setconfig(persist_sidecars, True)
                     # 2.1：写者改用 WAL，读者不再被提交中的写事务挡住；持久设置，并发连接占用时留待下次打开再试。
                     try:
                         db.execute("PRAGMA journal_mode=WAL").close()
@@ -328,6 +358,7 @@ class SubagentRunIndex:
                 raise ValueError("pending canonical path unavailable")
             published = canonical.exists() or (self.workspace / run_id / "task.json").exists()
         with self.connect(write=True) as db:
+            prior = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if recovery is not None:
                 # 旧 committed 或没有恢复凭据的未知 pending 都不可因文件缺失而删除占位。
                 published = published or bool(db.execute(
@@ -339,6 +370,8 @@ class SubagentRunIndex:
                            (run_id, _identity_key(recovery), int(published)))
             db.execute("INSERT INTO runs(run_id,active,audit_epoch,updated,pending) VALUES (?,1,NULL,0,1) "
                        "ON CONFLICT(run_id) DO UPDATE SET pending=1", (run_id,))
+            if prior != (1,):
+                db.run_creation_basis_changed = True
 
     # LLM: 调用方持有原 canonical guard；可复用迁移批次连接，但不接受模型提供的投影。
     # 函数用途: 规范状态发表后原子更新计数、谱系、系统展示编号及三种精确复用身份。
@@ -348,6 +381,8 @@ class SubagentRunIndex:
                 self.upsert(task, connection=db)
             return
         run_id = validate_opaque_id(task.id, kind="run_id")
+        watch_commit = creation_guard_held(self.workspace) and not connection.run_creation_basis_changed
+        before = self._creation_basis(connection, run_id) if watch_commit else None
         attrs = task.attributes if isinstance(task.attributes, dict) else {}
         try:
             epoch = max(0, int(attrs.get("audit_run_epoch") or 0))
@@ -414,6 +449,22 @@ class SubagentRunIndex:
                                         text_value(task.role), roots, _display_identity(task.agent_name),
                                         run_id, task.updated_at or task.created_at or 0))
         connection.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
+        if before is not None and before != self._creation_basis(connection, run_id):
+            connection.run_creation_basis_changed = True
+
+    @staticmethod
+    def _creation_basis(db, run_id):
+        # 只点查影响容量、父系/护栏、编号或复用选择的标量；纯 updated 时间更新不增加容量。
+        return (
+            db.execute("SELECT active,audit_epoch,pending FROM runs WHERE run_id=?", (run_id,)).fetchone(),
+            db.execute("SELECT parent_id,cover_open FROM run_lookup WHERE run_id=?", (run_id,)).fetchone(),
+            db.execute("SELECT parent_id,depth,ordinal FROM system_names WHERE run_id=?", (run_id,)).fetchone(),
+            tuple(db.execute("SELECT kind,identity,parent_id,root_id,role,write_roots,display_identity,updated "
+                             "FROM reusable WHERE kind IN ('work','repair','idempotency') AND run_id=? ORDER BY kind",
+                             (run_id,))),
+            tuple(db.execute("SELECT kind,scope_id FROM membership WHERE run_id=? AND kind IN ('lineage','request') "
+                             "ORDER BY kind,scope_id", (run_id,))),
+        )
 
     # LLM: 生产 prepare/init 接线负责调度维护；当前读只核覆盖，不同步库存或列表回退。
     # 函数用途: 阻止部分迁移或中断提交被当作健康容量。
@@ -441,7 +492,7 @@ class SubagentRunIndex:
 
     def readiness(self) -> dict[str, object]:
         """热准入只核固定元数据和 pending 存在性，不统计历史 backfill 库存。"""
-        with self.connect() as db:
+        with self.committed() as db:
             complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
             pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
             return {"complete": complete == (1,), "pending": bool(pending)}
@@ -449,7 +500,7 @@ class SubagentRunIndex:
     # LLM: 同一连接读取覆盖状态，不为观察触发迁移；pending 只提供数量不打印任务正文。
     # 函数用途: 返回显式迁移覆盖及未结提交事实。
     def coverage(self) -> dict[str, object]:
-        with self.connect() as db:
+        with self.committed() as db:
             meta = dict(db.execute("SELECT key,value FROM meta"))
             pending = db.execute("SELECT count(*) FROM runs WHERE pending=1").fetchone()[0]
             remaining = db.execute("SELECT count(*) FROM inventory WHERE done=0").fetchone()[0]
@@ -475,7 +526,7 @@ class SubagentRunIndex:
     #   未结提交不再整库拒绝：新建占位已按 active=1 计入总数，归属未知的新 run 另计入本树，容量只会高估。
     # 函数用途: 在一个读事务中返回 owner 与当前请求树的活跃数量。
     def active_counts(self, scope_ids=(), request_key="", epoch=None) -> tuple[int, int]:
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_coverage(db)
             total = db.execute("SELECT count(*) FROM runs WHERE active=1").fetchone()[0]
@@ -499,7 +550,7 @@ class SubagentRunIndex:
     # LLM: 历史仅选精确 id；调用方仍逐 id 读 canonical 并应用原末次身份校验。
     # 函数用途: 返回指定请求或根任务的候选 id，不枚举其它树的历史。
     def request_ids(self, scope_ids, request_key, epoch) -> list[str]:
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_scope_complete(db, scope_ids, request_key)
             sql, params = self._selection(scope_ids, request_key, epoch)
@@ -509,7 +560,7 @@ class SubagentRunIndex:
     #   未结 id 由调用方按 pending 报告，不当作缺失或已发表，也不在读路径上等恢复。
     # 函数用途: 返回指定请求或根任务的已提交候选 id 及未结 id。
     def request_ids_with_pending(self, scope_ids, request_key, epoch) -> tuple[list[str], list[str]]:
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_coverage(db)
             sql, params = self._selection(scope_ids, request_key, epoch, columns="r.run_id,r.pending")
@@ -525,7 +576,7 @@ class SubagentRunIndex:
         """只分页读取活跃集与结构化未结交付，终态历史不进入恢复热路。"""
         if type(limit) is not int or limit <= 0:
             raise ValueError("recovery page limit must be positive")
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             # 进行中的提交只跳过本轮，提交完成后下一轮恢复扫描再取；覆盖不完整仍拒绝。
             self._require_coverage(db)
@@ -544,7 +595,7 @@ class SubagentRunIndex:
         """状态/未结请求取并集，再按显式线程取交集；空选择绝不扩大为全历史。"""
         sql, values = self._candidate_selection(statuses, thread_id, include_unbound_thread,
                                                 include_open_capabilities, after, limit)
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             rows = [row[0] for row in db.execute(sql, values)]
@@ -557,7 +608,7 @@ class SubagentRunIndex:
         sql, values = self._candidate_selection(statuses, thread_id, include_unbound_thread,
                                                 include_open_capabilities, after, limit,
                                                 include_unscoped_pending=tolerate_pending)
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             if tolerate_pending:
                 self._require_coverage(db)
@@ -617,7 +668,7 @@ class SubagentRunIndex:
     # LLM: 编号来自展示前缀而非 task.depth，含所有状态；按十进制长度排序避免 SQLite 整数溢出。
     # 函数用途: 查询同一父级指定展示深度的历史最大系统编号加一。
     def next_system_index(self, parent_id: str, depth: int) -> int:
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             row = db.execute("SELECT ordinal FROM system_names WHERE parent_id=? AND depth=? "
@@ -628,22 +679,34 @@ class SubagentRunIndex:
     # pending 在 canonical 写前已耐久预留 ID；精确存在性必须保留它，不能因其它 run 正在提交而失败。
     # 只免去状态投影的 pending 门，未完成历史覆盖仍拒绝，且不为 miss 扫描文件或恢复写入。
     # 函数用途: 返回给定候选中已登记或预留的精确 run_id 集合，不代表 canonical 已发表或可执行。
-    def known_ids(self, candidate_ids) -> set[str]:
+    @staticmethod
+    def _known_ids(db, candidate_ids):
         candidates = list(dict.fromkeys(text_value(item) for item in candidate_ids if text_value(item)))
-        with self.connect() as db:
+        known = set()
+        for start in range(0, len(candidates), 256):
+            batch = candidates[start:start + 256]
+            slots = ",".join("?" for _ in batch)
+            known.update(row[0] for row in db.execute(f"SELECT run_id FROM runs WHERE run_id IN ({slots})", batch))
+        return known
+
+    def known_ids(self, candidate_ids) -> set[str]:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_coverage(db)
-            known = set()
-            for start in range(0, len(candidates), 256):
-                batch = candidates[start:start + 256]
-                slots = ",".join("?" for _ in batch)
-                known.update(row[0] for row in db.execute(f"SELECT run_id FROM runs WHERE run_id IN ({slots})", batch))
-            return known
+            return self._known_ids(db, candidate_ids)
+
+    def owner_capacity_snapshot(self, candidate_ids) -> tuple[int, set[str]]:
+        """只在同一个项目的单一已提交事务中读取容量、已见身份和覆盖证据。"""
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            active = db.execute("SELECT count(*) FROM runs WHERE active=1").fetchone()[0]
+            return active, self._known_ids(db, candidate_ids)
 
     # LLM: covers 的 closed 唯一集合是 DONE 与 handled terminal；FAILED/BLOCKED 等仍占原 Todo，不能套容量 ended。
     # 函数用途: 按原列表顺序挑出同一父级仍未收口的直属孩子供 canonical 复核。
     def active_child_ids(self, parent_id: str) -> list[str]:
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             return [row[0] for row in db.execute(
@@ -668,7 +731,7 @@ class SubagentRunIndex:
             sql += " AND display_identity=?"
             values.append(_display_identity(params.agent_name))
         sql += " ORDER BY updated ASC,run_id DESC LIMIT 65"
-        with self.connect() as db:
+        with self.committed() as db:
             db.execute("BEGIN")
             self._require_complete(db)
             candidates = [row[0] for row in db.execute(sql, values)]
@@ -756,7 +819,10 @@ class SubagentRunIndex:
                 offset = (first_pending - 1 if first_pending is not None
                           else db.execute("SELECT coalesce(max(seq),0) FROM inventory").fetchone()[0])
                 db.execute("UPDATE meta SET value=? WHERE key='offset'", (offset,))
-                db.execute("UPDATE meta SET value=? WHERE key='complete'", (int(first_pending is None),))
+                changed = db.execute("UPDATE meta SET value=? WHERE key='complete' AND value!=?",
+                                     (int(first_pending is None), int(first_pending is None))).rowcount
+                if changed:
+                    db.run_creation_basis_changed = True
             return {**self.coverage(), "loaded": loaded, "errors": errors}
 
     # LLM: 只在原canonical guard内加载指定库存行；根及run目录重检，不因缺目录FD跳过身份或类型核验。
@@ -784,7 +850,7 @@ class SubagentRunIndex:
     # LLM: 恢复库存只按 pending 索引定位，大小恒有界；JSON 中只有宿主先写的定位字段，不是权威业务状态。
     # 函数用途: 读取一批精确 pending 记录供服务在 canonical guard 内修复。
     def pending_rows(self, *, batch_size=64):
-        with self.connect() as db:
+        with self.committed() as db:
             return list(db.execute("SELECT r.run_id,p.recovery,p.was_published FROM runs r "
                                    "LEFT JOIN pending_commits p ON p.run_id=r.run_id WHERE r.pending=1 "
                                    "ORDER BY r.run_id LIMIT ?", (min(256, max(1, int(batch_size))),)))
@@ -792,7 +858,7 @@ class SubagentRunIndex:
     # LLM: 批次选择后可能已有规范写者完成；canonical 锁内按同一 ID 再核当前 pending，不重放旧快照。
     # 函数用途: 精确读取一个仍未结的提交定位记录。
     def pending_record(self, run_id):
-        with self.connect() as db:
+        with self.committed() as db:
             return db.execute("SELECT r.run_id,p.recovery,p.was_published FROM runs r "
                               "LEFT JOIN pending_commits p ON p.run_id=r.run_id "
                               "WHERE r.pending=1 AND r.run_id=?", (run_id,)).fetchone()
@@ -807,7 +873,8 @@ class SubagentRunIndex:
             if changed:
                 self._ensure_membership_revision(db)
                 db.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
-            db.execute("DELETE FROM runs WHERE run_id=? AND pending=1", (run_id,))
+            if db.execute("DELETE FROM runs WHERE run_id=? AND pending=1", (run_id,)).rowcount:
+                db.run_creation_basis_changed = True
             db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
 
 
@@ -856,7 +923,8 @@ def _reparse_point(info) -> bool:
 
 def _private_sqlite_file(info) -> bool:
     return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not _reparse_point(info)
-            and (os.name == "nt" or not hasattr(os, "fchmod") or not stat.S_IMODE(info.st_mode) & 0o077))
+            and (os.name == "nt" or not hasattr(os, "fchmod") or
+                 (info.st_uid == os.geteuid() and not stat.S_IMODE(info.st_mode) & 0o077)))
 
 
 def _tighten_sqlite_file(path: Path) -> None:

@@ -97,6 +97,10 @@ from .model_normalizers import (
 from .projections import sync_derived_projections
 from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable, current_run_matches
 
+# 仅保活正在维护的工作区。不同服务包装同一工作区时仍只运行一位维护者。
+_RUN_INDEX_MAINTENANCE_LOCK = threading.Lock()
+_RUN_INDEX_MAINTENANCE_ACTIVE = {}
+
 _HIGH_RISK_FAILURE_TYPES = {"tool_output_context_overflow", "context_overflow", "blackbox_output_overflow"}
 
 
@@ -231,7 +235,8 @@ def _list_runs_for_root_report(
         report["run_ids"] = list(pending_ids)
         report["pending"] = True
         load_errors.append(report)
-    return SubAgentListRunsReport(runs=canonical, load_errors=load_errors)
+    return SubAgentListRunsReport(runs=canonical, load_errors=load_errors, pending_ids=list(pending_ids),
+                                  coverage="partial" if load_errors else "complete", complete=not load_errors)
 
 
 # LLM: canonical文件仍是权威；完整列表保深副本，轻摘要先严格校验标量，私有引用仅供只读筛选，原指纹/负缓存/粗mtime门保持。
@@ -265,7 +270,6 @@ class SubAgentPersistenceService:
         self._run_cache_canonical: dict[str, tuple[Path, tuple]] = {}
         self._missing_canonical_cache: dict[str, tuple[tuple[int, int, int, int, int], Path]] = {}
         self._run_cache_lock = threading.RLock()
-        self._run_index_maintenance_lock = threading.Lock()
         self._run_index_maintenance_thread: threading.Thread | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
         if not self.read_only:
@@ -314,7 +318,7 @@ class SubAgentPersistenceService:
         if state["pending"] and creation_guard_held(self.workspace):
             return self.prepare_run_index(tolerate_pending=True)
         if not state["complete"] or state["pending"]:
-            self._start_run_index_maintenance()
+            self._start_run_index_maintenance(state=state)
         return state
 
     def _run_index_identity(self):
@@ -339,19 +343,36 @@ class SubAgentPersistenceService:
 
     # LLM: 单服务至多一个后台维护线程；构造时与 prepare 的重复调度幂等，持久错误停止本轮而非无界重试。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
-    def _start_run_index_maintenance(self):
+    def _start_run_index_maintenance(self, *, state=None):
         if self.read_only:
             return
-        state = self.run_index.readiness()
+        if state is None:
+            state = self.run_index.readiness()
         if state["complete"] and not state["pending"]:
             return
-        with self._run_index_maintenance_lock:
-            worker = self._run_index_maintenance_thread
-            if worker is not None and worker.is_alive():
+        key = self.workspace.absolute()
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            worker = _RUN_INDEX_MAINTENANCE_ACTIVE.get(key)
+            if worker is not None:
+                self._run_index_maintenance_thread = worker
                 return
-            worker = threading.Thread(target=self._maintain_run_index, name="subagent-run-index", daemon=True)
-            self._run_index_maintenance_thread = worker
-            worker.start()
+
+            def execute():
+                try:
+                    self._maintain_run_index()
+                finally:
+                    with _RUN_INDEX_MAINTENANCE_LOCK:
+                        if _RUN_INDEX_MAINTENANCE_ACTIVE.get(key) is threading.current_thread():
+                            del _RUN_INDEX_MAINTENANCE_ACTIVE[key]
+
+            worker = threading.Thread(target=execute, name="subagent-run-index", daemon=True)
+            _RUN_INDEX_MAINTENANCE_ACTIVE[key] = self._run_index_maintenance_thread = worker
+            try:
+                worker.start()
+            except BaseException:
+                del _RUN_INDEX_MAINTENANCE_ACTIVE[key]
+                self._run_index_maintenance_thread = None
+                raise
 
     # LLM: 首批建立耐久库存后，后续轮数按真实 remaining/pending 计算固定上界；坏记录不自动清除。
     # 函数用途: 在后台逐批收敛存量覆盖，留下可复核的末次结构化维护结果。
@@ -501,7 +522,7 @@ class SubAgentPersistenceService:
         """索引仅选当前身份；逐ID重读规范状态，覆盖未知保持结构化错误。"""
         try:
             identity = self._run_index_identity()
-            self.prepare_run_index()
+            self.prepare_run_index_for_read()
             if root_id:
                 run_ids = self.run_index.request_ids((root_id,), "", None)
             else:
@@ -527,10 +548,7 @@ class SubAgentPersistenceService:
                          include_open_capabilities=include_open_capabilities)
         try:
             identity = self._run_index_identity()
-            if tolerate_pending:
-                self.prepare_run_index_for_read()
-            else:
-                self.prepare_run_index()
+            self.prepare_run_index_for_read()
             run_ids, pending_ids, after = [], [], ""
             generation, complete = "unknown", False
             while True:

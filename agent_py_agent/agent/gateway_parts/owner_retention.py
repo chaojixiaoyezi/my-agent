@@ -13,7 +13,6 @@ import sqlite3
 import stat
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -40,11 +39,6 @@ _RECEIPT_MAX_FILE_BYTES = 1_048_576
 # 终态回执单个不可变归档段允许累积的最大字节数。
 _RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
 _RECEIPT_SCANS: OrderedDict = OrderedDict()
-# 读路径请求的后台索引重建失败（非选举落败）后，同一 Gateway 根在这么多秒内不再为读者重复调度重建。
-_RECEIPT_INDEX_REPAIR_RETRY_SECONDS = 30.0
-# Gateway 根 -> [后台重建线程, 最近一次失败的单调时刻]；根只有一两个，不需淘汰。
-_RECEIPT_INDEX_REPAIRS: dict[str, list] = {}
-_RECEIPT_INDEX_REPAIRS_LOCK = threading.Lock()
 
 
 class _ReceiptScan:
@@ -222,19 +216,20 @@ def _quarantine_receipt_index(paths, index, expected_identity):
 
 # LLM: 正常读不取维护锁；缺库/缺schema时非阻塞竞选，锁内重核，写者必须已持同一维护锁。
 # 函数用途: 打开同一Gateway归档索引，必要时从已提交段一次性恢复定位投影。
-def _receipt_index(paths, *, writable=False, no_repair=False, connection=None):
+def _receipt_index(paths, *, writable=False):
+    if not writable:
+        raise ValueError("gateway receipt index maintenance requires write authority")
+    connection = None
     index = paths.root / 'archive' / 'receipts-index.sqlite3'
     if index.is_symlink() or index.parent.is_symlink():
         raise DataCorruptionError('gateway_archive_index_symlink')
-    if no_repair and not index.exists():
-        raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_UNAVAILABLE: missing index; effect_outcome=not_started; next_action=run authorized archive maintenance')
     if index.exists():
         from ..io.sqlite_probe import require_plain_sqlite_files
         require_plain_sqlite_files(index, beneath=paths.root)
         info = index.lstat()
         identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
         try:
-            connection = connection or sqlite3.connect(index.absolute().as_uri() + ('?mode=rw' if writable else '?mode=ro'),
+            connection = sqlite3.connect(index.absolute().as_uri() + '?mode=rw',
                                          uri=True, timeout=0.05)
             columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
         except sqlite3.DatabaseError as error:
@@ -243,8 +238,6 @@ def _receipt_index(paths, *, writable=False, no_repair=False, connection=None):
             code = getattr(error, 'sqlite_errorcode', None)
             if type(code) is not int or code & 0xFF not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
                 raise
-            if no_repair or not writable:
-                raise DataCorruptionError(f'GATEWAY_ARCHIVE_INDEX_CORRUPT: sqlite_code={code}; effect_outcome=not_started; next_action=run authorized archive maintenance') from error
             if not (index.parent / 'receipts-manifest.json').exists():
                 raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_REBUILD_SOURCE_UNAVAILABLE: committed manifest missing; effect_outcome=not_started; next_action=preserve index and inspect canonical archive') from error
             # 先完整核验并构建规范分段投影，再隔离坏库并发表；重建失败不动原坏证据。
@@ -257,31 +250,26 @@ def _receipt_index(paths, *, writable=False, no_repair=False, connection=None):
         if {'path', 'segment', 'offset', 'length', 'digest'} <= columns:
             return connection
         connection.close()
-        if no_repair:
-            raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_UNAVAILABLE: incompatible schema; effect_outcome=not_started; next_action=run authorized archive maintenance')
     if (index.parent / 'receipts-manifest.json').exists():
-        if writable:
-            _rebuild_receipt_index(paths, index)
-        else:
-            with locked_json_path(index.parent / 'receipts-maintenance', blocking=False):
-                _receipt_index(paths, writable=True).close()
-        return sqlite3.connect(index.absolute().as_uri() + ('?mode=rw' if writable else '?mode=ro'),
-                               uri=True, timeout=0.05)
+        _rebuild_receipt_index(paths, index)
+        return sqlite3.connect(index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
     if not index.exists():
-        if not writable:
-            raise DataCorruptionError('gateway_archive_index_missing')
         descriptor = os.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(descriptor)
-    connection = sqlite3.connect(str(index) if writable else index.absolute().as_uri() + '?mode=ro',
-                                 uri=not writable, timeout=0.05)
-    if writable:
-        connection.execute('CREATE TABLE IF NOT EXISTS receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
+    connection = sqlite3.connect(str(index), timeout=0.05)
+    connection.execute('CREATE TABLE IF NOT EXISTS receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
     return connection
 
 
-# LLM: 查段前校验规范相对路径和有界长度，FD逐层nofollow；记录path及正文hash必须与索引一致。
-# 函数用途: 从已提交分段中准确读取原文件字节，不全段扫描或创建热文件。
-def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> bytes | None:
+class GatewayArchiveCoveragePending(BlockingIOError):
+    def __init__(self, reason: str):
+        super().__init__(errno.EAGAIN, f'GATEWAY_ARCHIVE_INDEX_PENDING: {reason}; '
+                         'effect_outcome=not_started; next_action=retry after archive maintenance')
+
+
+def _sealed_receipt_row(paths, relative: str):
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+
     parts = Path(relative).parts
     if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
         raise ValueError('invalid_gateway_receipt_path')
@@ -292,25 +280,42 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
         return None
     if not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_nlink != 1:
         raise DataCorruptionError('gateway_archive_manifest_not_single_link_regular')
-    from contextlib import ExitStack
-
-    from ..io.readonly_sqlite import readonly_sqlite_connection
+    index = manifest.with_name('receipts-index.sqlite3')
+    # 规范投影使用 rollback journal。对异常 WAL 家族不打开 SQLite，避免只读连接创建共享内存旁车。
+    for suffix in ('-wal', '-shm'):
+        try:
+            index.with_name(index.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_CORRUPT: unexpected WAL sidecars; '
+                                  'effect_outcome=not_started; next_action=inspect archive index in maintenance')
     try:
-        with ExitStack() as reads:
-            existing = reads.enter_context(readonly_sqlite_connection(
-                paths.root / 'archive' / 'receipts-index.sqlite3', blocking=False,
-                require_private_directory=False)) if no_repair else None
-            connection = _receipt_index(paths, no_repair=no_repair, connection=existing)
+        with readonly_sqlite_connection(index, blocking=False, require_private_directory=False) as connection:
             try:
-                row = connection.execute('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,)).fetchone()
-            finally:
-                if existing is None:
-                    connection.close()
+                return connection.execute(
+                    'SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_ERROR:
+                    columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
+                    if not {'path', 'segment', 'offset', 'length', 'digest'} <= columns:
+                        raise GatewayArchiveCoveragePending('incompatible locator schema') from exc
+                raise
+    except ProjectionReadUnavailableError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise GatewayArchiveCoveragePending('committed manifest has no locator') from exc
+        raise
     except sqlite3.DatabaseError as exc:
         code = getattr(exc, 'sqlite_errorcode', None)
         if type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise BlockingIOError(errno.EAGAIN, 'gateway_archive_index_busy') from exc
-        raise DataCorruptionError('gateway_archive_index_query_unavailable') from exc
+        raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_CORRUPT: invalid locator; '
+                                  'effect_outcome=not_started; next_action=inspect archive index in maintenance') from exc
+
+
+def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True) -> bytes | None:
+    """从已提交封存段读取原回执，不初始化或修复定位器。"""
+    row = _sealed_receipt_row(paths, relative)
     if row is None:
         return None
     segment, offset, length, digest = row
@@ -353,78 +358,9 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
         os.close(directory)
 
 
-# LLM: 只读判定：已提交 manifest 存在、而索引缺失或表结构不兼容（空库、无表、缺列）才算可由重建恢复；
-#   打不开或页损坏属于损坏，只由授权封存维护隔离后重建，读者不得请求。
-# 函数用途: 判断收据索引是否处于可由后台重建恢复的缺失/不兼容状态。
-def _receipt_index_rebuildable(paths) -> bool:
-    index = paths.root / 'archive' / 'receipts-index.sqlite3'
-    if not (index.parent / 'receipts-manifest.json').exists() or index.is_symlink():
-        return False
-    if not index.exists():
-        return True
-    try:
-        connection = sqlite3.connect(index.absolute().as_uri() + '?mode=ro', uri=True, timeout=0.05)
-        try:
-            columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
-        finally:
-            connection.close()
-    except sqlite3.DatabaseError:
-        return False
-    return not {'path', 'segment', 'offset', 'length', 'digest'} <= columns
-
-
-# LLM: 2.4 读路径不修索引：只把重建交给单飞后台线程，与封存维护共用 receipts-maintenance 选举锁（忙即让给持锁者）。
-#   返回 True 表示重建已在进行或刚调度（读者按“重建中”可重试）；近期重建失败或不属可重建状态返回 False，读者保留原错误。
-# 函数用途: 为读路径请求一次异步收据索引重建。
-def request_receipt_index_repair(paths) -> bool:
-    if not _receipt_index_rebuildable(paths):
-        return False
-    key = str(paths.root.absolute())
-    with _RECEIPT_INDEX_REPAIRS_LOCK:
-        state = _RECEIPT_INDEX_REPAIRS.setdefault(key, [None, None])
-        worker, failed_at = state
-        if worker is not None and worker.is_alive():
-            return True
-        if failed_at is not None and time.monotonic() - failed_at < _RECEIPT_INDEX_REPAIR_RETRY_SECONDS:
-            return False
-        worker = threading.Thread(target=_repair_receipt_index, args=(paths, state),
-                                  name='gateway-receipt-index-repair', daemon=True)
-        state[0] = worker
-        worker.start()
-    return True
-
-
-# 函数用途: 后台线程体：持维护选举锁重建索引；落败让给持锁者，其它失败记时以免读者轮询时反复重建。
-def _repair_receipt_index(paths, state):
-    failed = None
-    try:
-        with locked_json_path(paths.root / 'archive' / 'receipts-maintenance', blocking=False):
-            _receipt_index(paths, writable=True).close()
-    except BlockingIOError:
-        pass
-    except Exception:  # noqa: BLE001 重建失败只延后重试，原坏证据由 _rebuild_receipt_index 自己保留
-        failed = time.monotonic()
-    with _RECEIPT_INDEX_REPAIRS_LOCK:
-        state[1] = failed
-
-
-# LLM: 只核规范路径在已提交封存索引中是否存在，不读段正文；索引损坏原样失败关闭，不能当作不存在。
-# 函数用途: 以同一归档定位器和一次主键查询判断封存回执是否存在。
 def sealed_receipt_exists(paths, relative: str) -> bool:
-    parts = Path(relative).parts
-    if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
-        raise ValueError('invalid_gateway_receipt_path')
-    if not (paths.root / 'archive' / 'receipts-manifest.json').exists():
-        return False
-    try:
-        connection = _receipt_index(paths)
-        try:
-            return connection.execute('SELECT 1 FROM receipts WHERE path=?', (relative,)).fetchone() is not None
-        finally:
-            connection.close()
-    except sqlite3.DatabaseError as exc:
-        # SQLite 打开或查询损坏库也必须沿数据损坏通道上报，不能让调用方误判为未终态。
-        raise DataCorruptionError('gateway_archive_index_invalid') from exc
+    """只核对现有定位器的主键，缺覆盖按原只读诊断上报。"""
+    return _sealed_receipt_row(paths, relative) is not None
 
 
 # 函数用途: 原件优先判断终态存在；原件缺失时才查同一 Gateway 的封存索引。
@@ -649,7 +585,7 @@ def _remove_sealed_bundle(paths, bundle, *, remove_chunks=False):
 #   已提交manifest的定位器先在同一维护锁下恢复；无新候选也能自愈，缺分段继续失败关闭。
 # 函数用途: 在总候选/时间/字节预算内封存一片原终态回执。
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
-                                max_bytes: int = 4 * 1_048_576, remove_loose: bool = True,
+                                max_bytes: int = 4 * 1_048_576, remove_loose: bool = True, rebuild_only: bool = False,
                                 resume_after: str = '') -> dict:
     from .io import (
         gateway_lock_writers_drained,
@@ -668,10 +604,10 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
         return {**result, 'complete': True}
     deadline = time.monotonic() + max_ms / 1000
     anchor = paths.root / 'archive' / 'receipts-maintenance'
-    with locked_json_path(anchor):
+    with locked_json_path(anchor, blocking=False):
         if (anchor.parent / 'receipts-manifest.json').exists():
             _receipt_index(paths, writable=True).close()
-        if not paths.terminal.is_dir():
+        if rebuild_only or not paths.terminal.is_dir():
             return {**result, 'complete': True}
         identity = str(paths.root.absolute())
         scan = _RECEIPT_SCANS.get(identity)

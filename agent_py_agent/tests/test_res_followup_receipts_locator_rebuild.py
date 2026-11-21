@@ -4,14 +4,17 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-import time
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
-from agent_py_agent.agent.gateway_parts.io import read_json_file_report, write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import (
+    read_json_file_report,
+    read_json_snapshot,
+    write_json_file_atomic,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery import (
     _terminal_gateway_request_payload,
@@ -35,14 +38,10 @@ def _damage(index, damage='missing'):
             connection.execute('CREATE TABLE unrelated(value TEXT)')
 
 
-# 60-TUI 2.4：读路径只请求后台重建并返回可重试的忙；轮询到重建落定为止。
-def _read_until_settled(path, timeout=10.0):
-    deadline = time.monotonic() + timeout
-    while True:
-        report = read_json_file_report(path)
-        if not report.lock_busy or time.monotonic() >= deadline:
-            return report
-        time.sleep(0.02)
+def _tree(root):
+    return {path.relative_to(root): (path.stat().st_mode, path.stat().st_mtime_ns,
+                                   None if path.is_dir() else path.read_bytes())
+            for path in root.rglob('*')}
 
 
 def _cold_bytes(paths):
@@ -77,9 +76,10 @@ def sealed(tmp_path):
 
 
 @pytest.mark.parametrize('damage', ['missing', 'empty', 'no_schema'])
-def test_reader_rebuilds_exact_locator_once_and_preserves_cold_bytes(sealed, damage, monkeypatch):
+def test_reads_do_not_elect_a_rebuilder_and_maintenance_restores_exact_locator(sealed, damage, monkeypatch):
     paths, index, originals, rows, cold = sealed
     _damage(index, damage)
+    before = _tree(paths.root)
     rebuilders = []
     real_rebuild = archive._rebuild_receipt_index
 
@@ -88,13 +88,22 @@ def test_reader_rebuilds_exact_locator_once_and_preserves_cold_bytes(sealed, dam
         return real_rebuild(*args, **kwargs)
 
     monkeypatch.setattr(archive, '_rebuild_receipt_index', recording_rebuild)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, 'start', lambda *_: pytest.fail('读口启动维护线程'))
+        for reader in (read_json_file_report, read_json_snapshot):
+            first = reader(paths.responses / 'inflight.json')
+            assert not first.payload and first.lock_busy and first.load_error is not None
+            assert first.load_error['error_type'] == 'GatewayArchiveCoveragePending'
+        with pytest.raises(archive.GatewayArchiveCoveragePending):
+            archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json')
+        with pytest.raises(archive.GatewayArchiveCoveragePending):
+            archive.gateway_terminal_exists(paths, 'first.json')
+    assert not rebuilders and _tree(paths.root) == before
 
-    # 2.4：读口不再自己重建，先得到可重试的忙；后台单飞重建落定后在途 response 正常返回“尚无答复”。
-    first = read_json_file_report(paths.responses / 'inflight.json')
-    assert first.payload == {} and first.lock_busy and first.load_error is not None
-    pending = _read_until_settled(paths.responses / 'inflight.json')
+    report = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+    assert not report['errors'] and rebuilders == [threading.current_thread()]
+    pending = read_json_file_report(paths.responses / 'inflight.json')
     assert pending.payload == {} and pending.load_error is None and not pending.lock_busy
-    assert rebuilders and threading.main_thread() not in rebuilders, '索引重建不能发生在读线程上'
     rebuilt = index.stat()
     assert _rows(index) == rows
     assert rebuilt.st_mode & 0o777 == 0o600
@@ -119,16 +128,17 @@ def test_maintenance_rebuilds_even_without_new_terminal_candidates(sealed, damag
     assert _rows(index) == rows and _cold_bytes(paths) == cold
 
 
-def test_reader_losing_rebuild_election_reports_retryable_lock_busy(sealed):
+def test_busy_maintenance_tick_leaves_the_next_tick_resumable(sealed):
     paths, index, _originals, rows, _cold = sealed
     _damage(index)
     with locked_json_path(paths.root / 'archive' / 'receipts-maintenance'):
         report = read_json_file_report(paths.responses / 'inflight.json')
         assert report.lock_busy and report.load_error is not None and report.payload == {}
         with pytest.raises(BlockingIOError):
-            archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json')
+            archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
         assert not index.exists()
-    settled = _read_until_settled(paths.responses / 'inflight.json')
+    archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+    settled = read_json_file_report(paths.responses / 'inflight.json')
     assert not settled.lock_busy and settled.load_error is None
     assert _rows(index) == rows
 
@@ -141,10 +151,11 @@ def test_missing_manifest_segment_fails_closed_without_publishing(sealed, sequen
     (index.parent / f'receipts-seg-{sequence:012d}.jsonl').unlink()
     cold = _cold_bytes(paths)
 
-    with pytest.raises(DataCorruptionError):
-        if reader:
+    if reader:
+        with pytest.raises(archive.GatewayArchiveCoveragePending):
             archive.lookup_sealed_receipt(paths, 'requests/terminal/never-existed.json')
-        else:
+    else:
+        with pytest.raises(DataCorruptionError):
             archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
 
     assert not index.exists() and _cold_bytes(paths) == cold
@@ -155,6 +166,7 @@ def test_rebuild_does_not_scan_uncommitted_orphan_segment(sealed):
     paths, index, _originals, rows, _cold = sealed
     _damage(index)
     (index.parent / 'receipts-seg-999999999999.jsonl').write_bytes(b'not committed JSON\n')
+    archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
     assert archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json') is not None
     assert _rows(index) == rows
 
@@ -176,10 +188,11 @@ def test_rebuild_publishes_only_complete_database_and_cleans_failed_stage(sealed
     with monkeypatch.context() as patch:
         patch.setattr(archive.os, 'replace', fail_publication)
         with pytest.raises(OSError, match='injected locator publication failure'):
-            archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json')
+            archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
     assert len(publications) == 1 and not index.exists()
     assert not list(index.parent.glob('.receipts-index.sqlite3.rebuild-*'))
     assert _cold_bytes(paths) == cold
+    archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
     for relative, expected in originals.items():
         assert archive.lookup_sealed_receipt(paths, relative) == expected
 
@@ -191,3 +204,50 @@ def test_healthy_locator_reads_without_electing_a_rebuilder(sealed):
         for relative, expected in originals.items():
             assert archive.lookup_sealed_receipt(paths, relative) == expected
     assert index.stat() == before and _cold_bytes(paths) == cold
+
+
+def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path):
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
+    from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+    from agent_py_agent.tests.test_takeover_p1_sealed_progress import _get_json, _running_http
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
+    _settled(paths)
+    assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
+    index = paths.root / 'archive' / 'receipts-index.sqlite3'
+    cold = _cold_bytes(paths)
+    for path in paths.terminal.iterdir():
+        assert path.name.endswith('.lock')
+        path.unlink()
+    paths.terminal.rmdir()
+    _damage(index)
+
+    with _running_http(paths) as port:
+        before = _tree(paths.root)
+        for _ in range(2):
+            status, pending = _get_json(port, '/result/request-a', user='admin')
+            assert status == 503 and pending['status'] == 'initializing'
+            assert pending['error_code'] == 'GATEWAY_ARCHIVE_INDEX_PENDING'
+            assert pending['effect_outcome'] == 'not_started' and pending['next_action']
+            for key in ('request-a', 'unknown-request'):
+                status, denied = _get_json(port, f'/result/{key}', user='bob')
+                assert status == 403 and 'result_load_error' not in denied
+        assert before == _tree(paths.root)
+
+        for tick in range(len(LANE_BINDINGS)):
+            assert run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False,
+                                              quota_max_ms=1000, quota_max_entries=4096).ran
+            if index.is_file():
+                break
+        assert index.is_file() and not paths.terminal.exists()
+        assert _cold_bytes(paths) == cold
+        after = _tree(paths.root)
+        status, terminal = _get_json(port, '/result/request-a', user='alice')
+        assert status == 200 and terminal['output'] == 'answer'
+        assert _get_json(port, '/result/request-a', user='bob')[0] == 403
+        assert _get_json(port, '/result/unknown-request', user='admin')[0] == 404
+        assert _tree(paths.root) == after

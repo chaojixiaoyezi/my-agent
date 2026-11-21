@@ -230,6 +230,11 @@ def test_locator_without_index_row_counts_as_published_evidence(tmp_path):
     locator.write_text("{}", encoding="utf-8")
     decision = oc.reserve_owner_batch(b, count=1, run_ids=["run-b1"], caps=caps, now=reservation.expires_at + 1)
     assert decision.admitted and decision.reclaimed == 1, "定位文件已出现的 run 视为已发表，不释放"
+    assert decision.owner_active == decision.reserved == 1
+    assert not oc.owner_reservation_held(reservation)
+    locator.unlink()
+    later = oc.reserve_owner_batch(b, count=4, run_ids=[], caps=caps, now=reservation.expires_at + 2)
+    assert not later.admitted and later.owner_active == 2
 
 
 def test_slow_creator_whose_reservation_was_reclaimed_never_publishes(tmp_path, monkeypatch):
