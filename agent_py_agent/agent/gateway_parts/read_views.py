@@ -20,6 +20,7 @@ READ_VIEW_FIRST_WAIT_SECONDS = 0.05
 READ_VIEW_WRITE_WAIT_SECONDS = 1.0
 # 每个视图导出目录最多保留的 scope 文件数，超过按最旧修改时间删除。
 READ_VIEW_EXPORT_MAX_FILES = 256
+READ_VIEW_EXPORT_MAX_BYTES = 32 * 1024 * 1024
 # 每个视图最多记住的写者序号条数（读己之写），超过按最久未写淘汰。
 READ_VIEW_WRITER_MAX_ENTRIES = 4096
 # 刷新线程空闲时的唤醒周期秒数；只影响空转检查，不影响读取。
@@ -81,6 +82,7 @@ class ReadView:
         self.export_dir = Path(export_dir) / name if export_dir is not None else None
         self._defer_export = defer_export
         self._dirty: OrderedDict[str, None] = OrderedDict()
+        self._exporting: set[str] = set()
         self._maintenance: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
@@ -363,13 +365,25 @@ class ReadView:
             for _ in range(min(limit, len(self._dirty))):
                 key, _ = self._dirty.popitem(last=False)
                 snapshot = self._scopes[key].snapshot
-                if snapshot is not None and snapshot.coverage == "complete":
+                if key in self._exporting:
+                    self._dirty[key] = None
+                elif snapshot is not None and snapshot.coverage == "complete":
                     exports.append((key, snapshot))
+                    self._exporting.add(key)
         for entry in due:
             if entry.snapshot is None or self._stale(entry, entry.snapshot):
                 self._kick(entry)
         for key, snapshot in exports:
-            self._export(key, snapshot)
+            completed = False
+            try:
+                completed = self._export(key, snapshot)
+            finally:
+                with self._lock:
+                    self._exporting.discard(key)
+                    current = self._scopes.get(key)
+                    if not completed and current is not None and current.snapshot is not None:
+                        if current.snapshot.coverage == "complete":
+                            self._dirty[key] = None
 
     # 函数用途: 计算某 scope 的导出文件路径。
     def _export_path(self, scope: str) -> Path | None:
@@ -379,26 +393,33 @@ class ReadView:
 
     # LLM: 导出只在后台刷新线程里做，绝不在请求线程里做；目录文件数有上限。失败只记日志，不影响内存快照。
     # 函数用途: 把一份快照原子替换写到导出目录。
-    def _export(self, scope: str, snapshot: ViewSnapshot) -> None:
+    def _export(self, scope: str, snapshot: ViewSnapshot) -> bool:
         path = self._export_path(scope)
         if path is None:
-            return
+            return True
         from .io import write_json_file_atomic
 
         try:
             payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
-            json.dumps(payload)  # 不可序列化的数据不导出
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_json_file_atomic(path, payload)
+            write_json_file_atomic(path, payload, blocking=False)
             with os.scandir(path.parent) as entries:
-                others = sorted((item for item in entries
-                                 if item.name.endswith(".json") and item.name != path.name and item.is_file()),
-                                key=lambda item: (item.stat().st_mtime_ns, item.name))
-            # 刚写的这份永远保留，其余按最旧删到总数不超上限。
-            for stale in others[:max(0, len(others) - (READ_VIEW_EXPORT_MAX_FILES - 1))]:
-                os.unlink(stale.path)
+                others = []
+                for item in entries:
+                    if item.name.endswith(".json") and item.name != path.name and item.is_file(follow_symlinks=False):
+                        info = item.stat(follow_symlinks=False)
+                        others.append((info.st_mtime_ns, item.name, item.path, info.st_size))
+            remaining_files, remaining_bytes = len(others) + 1, sum(item[-1] for item in others) + path.stat().st_size
+            for _, _, archived, size in sorted(others):
+                if remaining_files <= READ_VIEW_EXPORT_MAX_FILES and remaining_bytes <= READ_VIEW_EXPORT_MAX_BYTES:
+                    break
+                os.unlink(archived)
+                remaining_files -= 1
+                remaining_bytes -= size
+            return True
         except (OSError, TypeError, ValueError) as exc:
             _LOGGER.debug("read view export failed view=%s error=%s", self.name, type(exc).__name__)
+            return False
 
     # LLM: 重启后的冷 scope 先用上次导出（无锁二进制读）播种，标为立即过期并踢重建；导出缺失、损坏或 scope 不符一律忽略。
     # 函数用途: 尝试用导出文件给冷 scope 播种一份旧快照。
