@@ -313,7 +313,12 @@ def test_native_client_receives_each_saturation_reason(tmp_path, monkeypatch, ad
     try:
         thin = GatewayChatClientAgent(SimpleNamespace(), SimpleNamespace(gateway_port=server.server.server_address[1]),
                                       tmp_path, [tmp_path], SimpleNamespace(root=agent.home_paths.root))
-        client = business_client_for_agent(thin)
+        client = business_client_for_agent(thin, conversation_id='admission-wire')
+        space = client.call('spaces.create', {'name': 'Admission fixture'})
+        assert space['ok'], space
+        added = client.call('background_agents.create', {'name': 'Admission reader', 'space_id': space['data']['space_id']})
+        assert added['ok'], added
+        assert server.server.max_request_workers == 6
         action, own = 'background_agents.list', agent.home_paths.owner_id
         cases = [
             ('method_capacity', [(action, 'fixture-only-a'), (action, 'fixture-only-b')] * 2),
@@ -328,7 +333,7 @@ def test_native_client_receives_each_saturation_reason(tmp_path, monkeypatch, ad
                     held.append(seat)
                 prepared = client.prepare(action, {'limit': 1})
                 receipt = client.send(prepared)
-                assert receipt['http_status'] == 503 and receipt['effect_outcome'] == 'not_started'
+                assert receipt['http_status'] == 503 and receipt['effect_outcome'] == 'not_started', (reason, receipt)
                 assert receipt['request_id'] == prepared.payload()['request_id']
                 assert receipt['error']['code'] == 'GATEWAY_LIST_BUSY'
                 details = {item['key']: item['value'] for item in receipt['error']['details']}

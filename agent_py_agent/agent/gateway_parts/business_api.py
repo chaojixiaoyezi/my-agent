@@ -1685,7 +1685,8 @@ def handle_client_business(handler, server):
         if type(action) is str and action in _LIST_METHODS:
             # 公平键取认证后解析出的 owner；工人数取本服务器通用池，用于控制预留。
             owner = str(getattr(context, 'owner_id', '') or '')
-            workers = getattr(server, 'max_request_workers', None)
+            # Handler.server 是实际监听池，server 参数是 Gateway 运行时外壳。
+            workers = getattr(getattr(handler, 'server', server), 'max_request_workers', None)
             decision = _LIST_ADMISSION.admit(action, owner, workers if type(workers) is int else None)
             if decision is not None:
                 request = validate_object(request, resolve_business_action_spec(action).native_request_schema)
