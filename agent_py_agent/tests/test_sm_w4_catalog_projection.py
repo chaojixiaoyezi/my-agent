@@ -641,7 +641,7 @@ def test_binding_privacy_absent_ids_historical_restricted_exempt_and_turn_omissi
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     ScriptStore(hp.owner_home_dir).save_script(AssetDescriptor('s1', 'script', 'entry'), 'pass')
-    monkeypatch.setattr(monitor_adapter, "list_monitor_descriptors", lambda *args: [])
+    monkeypatch.setattr(monitor_adapter, "list_monitor_badges", lambda *args: [])
     runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
     runtime_snap = runtime_agent.tools.runtime_snapshot()
     fake_agent = SimpleNamespace(

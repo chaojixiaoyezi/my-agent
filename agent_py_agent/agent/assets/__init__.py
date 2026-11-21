@@ -17,7 +17,12 @@ from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 
-from ..common.json_io import _flock_shared_descriptor, _funlock_descriptor, locked_json_path
+from ..common.json_io import (
+    _flock_descriptor,
+    _flock_shared_descriptor,
+    _funlock_descriptor,
+    locked_json_path,
+)
 from ..common.nofollow_fs import (
     _portable_directory,
     _supports_dir_fd,
@@ -175,7 +180,7 @@ _ASSET_READ_GATES_LOCK = threading.Lock()
 
 try:
     import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows 无 fcntl，有界读锁退回原阻塞取锁
+except ImportError:  # pragma: no cover - Windows 沿原首字节锁协议
     _fcntl = None
 
 
@@ -197,17 +202,20 @@ def bounded_asset_locks(deadline_s):
         _ASSET_LOCK_DEADLINE.reset(token)
 
 
-# LLM: 无截止点或无 fcntl 时与原 _flock_shared_descriptor 完全一致；有截止点时 LOCK_NB 退避重试，超时抛 AssetLockBusy。
+# 有截止点时沿原平台锁协议非阻塞尝试，根、闸门与集合共享同一预算。
 # 函数用途: 按当前调用链预算取共享 flock。
 def flock_shared_bounded(descriptor):
     deadline_s = _ASSET_LOCK_DEADLINE.get()
-    if deadline_s is None or _fcntl is None:
+    if deadline_s is None:
         _flock_shared_descriptor(descriptor)
         return
     delay = 0.001
     while True:
         try:
-            _fcntl.flock(descriptor, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
+            if _fcntl is None:
+                _flock_descriptor(descriptor, blocking=False)
+            else:
+                _fcntl.flock(descriptor, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
             return
         except BlockingIOError:
             remaining = deadline_s - time.monotonic()
@@ -513,7 +521,7 @@ class _AssetStore:
                 self._check_readonly_lock(None)
             return
         try:
-            _flock_shared_descriptor(descriptor)
+            flock_shared_bounded(descriptor)
             try:
                 self._check_readonly_lock(descriptor)
                 yield

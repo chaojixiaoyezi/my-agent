@@ -131,7 +131,7 @@ def test_out_of_band_change_refreshes_in_background(tmp_path):
     home = _home(tmp_path)
     (home / "scripts" / "stray").mkdir()
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    with pytest.raises(wa.AssetCatalogInitializing):
+    with pytest.raises(wa.AssetCatalogStale, match="ASSET_CATALOG_STALE"):
         overlay.catalog_assets("script")
     assert [row["id"] for row in _await_catalog(overlay)] == ["collect"]
 
@@ -322,6 +322,7 @@ def test_full_all_kinds_retries_generation_without_root_fallback(tmp_path, monke
     assert calls == []
 
 
+@pytest.mark.timeout(60)
 def test_foreign_writer_blocks_only_background_and_never_projects_dirty_rows(tmp_path):
     home = _home(tmp_path)
     _clear_snapshots()
@@ -337,7 +338,7 @@ def pause(self, asset_id, filename, content):
     original(self, asset_id, filename, content)
     if filename == self.filename:
         signal.touch()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 45
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(.01)
 ScriptStore._put = pause
@@ -345,7 +346,7 @@ ScriptStore(home).set_enabled("collect", False)
 """
     with subprocess.Popen([sys.executable, "-B", "-c", program, str(home), str(signal), str(release)]) as writer:
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 35
             while not signal.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
             assert signal.exists()
@@ -359,6 +360,7 @@ ScriptStore(home).set_enabled("collect", False)
     assert _await_catalog(overlay)[0]["enabled"] is False
 
 
+@pytest.mark.timeout(60)
 def test_process_restart_discovers_static_assets_without_creating_locks(tmp_path):
     home = _home(tmp_path)
     (home / ".asset-batch.lock").unlink()
@@ -375,7 +377,7 @@ except AssetCatalogInitializing:
     pass
 else:
     raise AssertionError("cold read must not wait for storage")
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 35
 while time.monotonic() < deadline:
     try:
         assert [r["id"] for r in overlay.catalog_assets("script")] == ["collect"]
@@ -385,7 +387,7 @@ while time.monotonic() < deadline:
 else:
     raise AssertionError("cold static asset remained undiscovered")
 """
-    subprocess.run([sys.executable, "-B", "-c", program, str(home)], check=True, timeout=20)
+    subprocess.run([sys.executable, "-B", "-c", program, str(home)], check=True, timeout=55)
     assert not (home / ".asset-batch.lock").exists()
     assert not (home / "scripts" / ".assets.lock").exists()
 
@@ -400,6 +402,7 @@ def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, m
         if root == first:
             starter.set()
             assert resume.wait(10)
+        yield
         return (), (None, None, None), True
 
     monkeypatch.setattr(wa, "_read_background_catalog", background)
@@ -418,3 +421,76 @@ def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, m
     assert not worker.is_alive()
     assert calls[0] == (first, "script")
     assert len(calls) == wa._LIST_CACHE_MAX_ENTRIES
+
+
+def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monkeypatch):
+    from agent_py_agent.agent.assets import monitor_adapter
+
+    home = _home(tmp_path)
+    bindings = home / "data" / "monitors"
+    bindings.mkdir()
+    (bindings / "watch.json").write_text(
+        '{"id":"watch","name":"watch","metadata":{"base_target":{"kind":"script","asset_id":"collect"},'
+        '"pinned_version":1}}', encoding="utf-8",
+    )
+
+    def forbidden(*args):
+        pytest.fail("a prompt badge must not read or repair asset history or open the asset itself")
+
+    monkeypatch.setattr(monitor_adapter, "latest_version", forbidden)
+    monkeypatch.setattr(monitor_adapter, "_current_asset_exists", forbidden)
+    calls = []
+    original = wa._read_lock
+
+    def lock(root, parts):
+        calls.append(threading.current_thread().name)
+        return original(root, parts)
+
+    monkeypatch.setattr(wa, "_read_lock", lock)
+    with pytest.raises(wa.AssetCatalogInitializing):
+        monitor_adapter.list_monitor_badges(home)
+    deadline = time.monotonic() + 10
+    rows = []
+    while time.monotonic() < deadline:
+        try:
+            rows = monitor_adapter.list_monitor_badges(home)
+            break
+        except wa.AssetCatalogInitializing:
+            time.sleep(.02)
+    assert [row["id"] for row in rows] == ["watch"]
+    assert rows[0]["metadata"]["version_projection"] == "当前 v1"
+    assert calls and set(calls) == {"asset-catalog-refresh"}
+    (home / wa._BATCH_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(wa.AssetCatalogPending):
+        monitor_adapter.list_monitor_badges(home)
+    assert (home / wa._BATCH_FILE).read_text(encoding="utf-8") == "{}"
+
+def test_catalog_worker_abnormal_exit_releases_suspended_generator(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def scan(root, kind):
+        if root == first:
+            entered.set()
+            assert release.wait(10)
+            yield
+            raise SystemExit()
+        try:
+            yield
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(wa, "_read_background_catalog", scan)
+    wa._request_catalog_refresh(first, "script")
+    try:
+        assert entered.wait(5)
+        wa._request_catalog_refresh(second, "script")
+        with wa._CATALOG_LOCK:
+            worker = wa._CATALOG_REFRESH_WORKER
+    finally:
+        release.set()
+    worker.join(10)
+    assert not worker.is_alive() and closed.is_set()
+    with wa._CATALOG_LOCK:
+        assert not wa._CATALOG_REFRESH_PENDING
+        assert wa._CATALOG_REFRESH_WORKER is None

@@ -14,7 +14,7 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
 from heapq import nsmallest
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
@@ -60,6 +60,7 @@ _CATALOG_KINDS = ('script', 'workflow')
 _CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
 _CATALOG_PAGE_ROWS = 256
 _ASSET_LIST_CHUNK_ROWS = 32
+_CATALOG_SCAN_SLICE_ENTRIES = 256
 _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
 # 手工更改叶文件可能不刷新集合目录，完整验证须定期重做。
 _CATALOG_REVALIDATE_SECONDS = 5.0
@@ -257,20 +258,60 @@ def _assert_no_pending_batch(root, *, dir_fd=None):
     raise AssetCatalogPending()
 
 
+def _monitor_catalog_stamp(root):
+    root_stamp = _directory_stamp(root, ())
+    if root_stamp is None:
+        return None, None, None
+    _assert_no_pending_batch(root)
+    directories = _directory_stamp(root, ('data', 'monitors'))
+    files = []
+    for parts in (('data', 'scheduler', 'store.json'), ('data', 'business_v13', 'monitor_rules.json')):
+        try:
+            directory = _verify_directory_beneath(root, parts[:-1])
+            info = (directory / parts[-1]).lstat()
+        except FileNotFoundError:
+            files.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NoFollowPathError('监控目录来源不是单链接普通文件')
+        files.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
+    signature = (directories, *files) if directories is not None or any(files) else None
+    return root_stamp[:2], signature, asset_generation_marker(root)
+
+
 def _catalog_entry(root, kind):
     with _CATALOG_LOCK:
         return _CATALOG_SNAPSHOTS.get((root, kind))
 
 
-def _catalog_is_current(root, entry, stamp):
+def _catalog_is_current(root, entry, stamp, *, kind):
     if entry is None or time.monotonic() - entry[2] >= _CATALOG_REVALIDATE_SECONDS:
         return False
     saved = entry[0]
     if saved == stamp:
         return True
+    if kind == 'monitor':
+        return False  # 监控 badge 也依赖独立的调度器定义和绑定签名。
     # 写者仍在根锁内时允许同一实际目录的旧已提交视图，避免所有读者挤入冷构建。
     return (saved[0] == stamp[0] and saved[1] is not None and stamp[1] is not None
             and saved[1][:2] == stamp[1][:2] and asset_writer_holds_generation(root, saved[2]))
+
+
+def _committed_catalog_rows(root, kind, stamp):
+    if stamp[1] is None:
+        return ()
+    entry = _catalog_entry(root, kind)
+    if _catalog_is_current(root, entry, stamp, kind=kind):
+        return entry[1]
+    _request_catalog_refresh(root, kind)
+    if entry is not None:
+        raise AssetCatalogStale()
+    raise AssetCatalogInitializing()
+
+
+def committed_monitor_badges(root):
+    rows = _committed_catalog_rows(root, 'monitor', _monitor_catalog_stamp(root))
+    return [_catalog_row(row) for row in rows[:_CATALOG_PAGE_ROWS]]
 
 
 def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
@@ -443,14 +484,14 @@ class WorkspaceAssetOverlay:
         if stamp[1] is None:
             return ()
         entry = _catalog_entry(root, kind)
-        if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
+        if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp, kind=kind):
             return entry[1]
         with _list_build_lock((root, kind)):
             stamp = _catalog_stamp(root, kind)
             if stamp[1] is None:
                 return ()
             entry = _catalog_entry(root, kind)
-            if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
+            if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp, kind=kind):
                 return entry[1]
             rows, observed = _load_complete_catalog(root, kind, excluded)
             if not excluded and _catalog_stamp(root, kind) == observed:
@@ -494,14 +535,8 @@ class WorkspaceAssetOverlay:
             raise ValueError('未知资产kind')
         found = {}
         for root, layer in self._layers():
-            stamp = _catalog_stamp(root, asset_kind)
-            if stamp[1] is None:
-                continue
-            entry = _catalog_entry(root, asset_kind)
-            if not _catalog_is_current(root, entry, stamp):
-                _request_catalog_refresh(root, asset_kind)
-                raise AssetCatalogInitializing()
-            for row in entry[1][:_CATALOG_PAGE_ROWS]:
+            rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
+            for row in rows[:_CATALOG_PAGE_ROWS]:
                 if row['id'] not in found:
                     found[row['id']] = row, layer
             if len(found) > _CATALOG_PAGE_ROWS:
@@ -529,8 +564,16 @@ class _SnapshotMiss(LookupError):
 
 
 class AssetCatalogInitializing(LookupError):
+    code = 'ASSET_CATALOG_INITIALIZING'
+    reason = '当前提交的资产目录尚未建立'
+
     def __init__(self):
-        super().__init__('ASSET_CATALOG_INITIALIZING: 当前快照尚未构建，读取没有写入；请从相应资产工具显式查询目录')
+        super().__init__(f'{self.code}: {self.reason}，读取没有写入；可重试或使用相应资产工具显式查询')
+
+
+class AssetCatalogStale(AssetCatalogInitializing):
+    code = 'ASSET_CATALOG_STALE'
+    reason = '旧资产目录未通过当前来源或提交代核验'
 
 
 class AssetCatalogPending(ValueError):
@@ -547,17 +590,43 @@ def _request_catalog_refresh(root, kind):
     global _CATALOG_REFRESH_WORKER
 
     key = root, kind
+    worker = None
     with _CATALOG_LOCK:
         if key in _CATALOG_REFRESH_PENDING or len(_CATALOG_REFRESH_PENDING) >= _LIST_CACHE_MAX_ENTRIES:
             return
         _CATALOG_REFRESH_PENDING[key] = None
         if _CATALOG_REFRESH_WORKER is None:
-            _CATALOG_REFRESH_WORKER = threading.Thread(
+            worker = _CATALOG_REFRESH_WORKER = threading.Thread(
                 target=_refresh_catalogs, name='asset-catalog-refresh', daemon=True)
-            _CATALOG_REFRESH_WORKER.start()
+    if worker is not None:
+        # Thread.start 会等待线程完成启动，不能占住热目录共用的内存锁。
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            with _CATALOG_LOCK:
+                _CATALOG_REFRESH_PENDING.clear()
+                _CATALOG_REFRESH_WORKER = None
+            _LOGGER.warning('ASSET_CATALOG_REFRESH_START_FAILED kind=%s reason=%s', kind, type(exc).__name__)
 
 
 def _refresh_catalogs():
+    global _CATALOG_REFRESH_WORKER
+
+    try:
+        _drain_catalog_refreshes()
+    finally:
+        suspended = ()
+        with _CATALOG_LOCK:
+            # 正常退场已原子交还 worker 引用。意外退出只回收属于当前线程的工作。
+            if _CATALOG_REFRESH_WORKER is threading.current_thread():
+                suspended = tuple(work for work in _CATALOG_REFRESH_PENDING.values() if work is not None)
+                _CATALOG_REFRESH_PENDING.clear()
+                _CATALOG_REFRESH_WORKER = None
+        for work in suspended:
+            work.close()
+
+
+def _drain_catalog_refreshes():
     global _CATALOG_REFRESH_WORKER
 
     while True:
@@ -565,16 +634,29 @@ def _refresh_catalogs():
             if not _CATALOG_REFRESH_PENDING:
                 _CATALOG_REFRESH_WORKER = None
                 return
-            root, kind = next(iter(_CATALOG_REFRESH_PENDING))
+            key, work = next(iter(_CATALOG_REFRESH_PENDING.items()))
+        root, kind = key
+        if work is None:
+            work = _read_background_catalog(root, kind)
         try:
-            rows, observed, complete = _read_background_catalog(root, kind)
-            if _catalog_stamp(root, kind) == observed:
-                _remember_catalog(root, kind, observed, rows, complete=complete)
+            next(work)
+        except StopIteration as done:
+            rows, observed, complete = done.value
+            try:
+                current = _monitor_catalog_stamp(root) if kind == 'monitor' else _catalog_stamp(root, kind)
+                if current == observed:
+                    _remember_catalog(root, kind, observed, rows, complete=complete)
+            except (OSError, ValueError) as exc:
+                _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
         except (OSError, ValueError, TypeError, AssetCatalogInitializing, _SnapshotMiss) as exc:
             _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
-        finally:
+        else:
             with _CATALOG_LOCK:
-                _CATALOG_REFRESH_PENDING.pop((root, kind), None)
+                _CATALOG_REFRESH_PENDING[key] = work
+                _CATALOG_REFRESH_PENDING.move_to_end(key)
+            continue
+        with _CATALOG_LOCK:
+            del _CATALOG_REFRESH_PENDING[key]
 
 
 def _capture_store_texts(view, names, *, read):
@@ -582,7 +664,26 @@ def _capture_store_texts(view, names, *, read):
             for name in names for filename in (TRANSACTION_FILE, view.filename)}
 
 
+def _read_background_monitors(root):
+    from .monitor_adapter import _monitor_badge, _monitor_inventory
+
+    with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+        observed = _monitor_catalog_stamp(root)
+        jobs, identifiers = _monitor_inventory(root)
+    rows = []
+    for start in range(0, min(len(identifiers), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
+        page = identifiers[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
+        with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+            if _monitor_catalog_stamp(root) != observed:
+                raise AssetCatalogChanged()
+            rows.extend(_monitor_badge(root, identifier, jobs.get(identifier)) for identifier in page)
+        yield
+    return tuple(rows), observed, len(identifiers) <= _CATALOG_PAGE_ROWS
+
+
 def _read_background_catalog(root, kind):
+    if kind == 'monitor':
+        return (yield from _read_background_monitors(root))
     view = _store_view(root, kind)
     remaining = _CATALOG_COLD_MAX_BYTES
 
@@ -601,9 +702,12 @@ def _read_background_catalog(root, kind):
     if observed[1] is None:
         return (), observed, True
     # 扫 ID 从不持根锁。只保留最先一页和是否存在后续页，内容分小批按原锁验证。
+    names = []
     with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
-        names = nsmallest(_CATALOG_PAGE_ROWS + 1, (
-            safe_asset_id(entry.name) for entry in entries if not entry.name.startswith('.')))
+        while page := list(islice(entries, _CATALOG_SCAN_SLICE_ENTRIES)):
+            names = nsmallest(_CATALOG_PAGE_ROWS + 1, chain(names, (
+                safe_asset_id(entry.name) for entry in page if not entry.name.startswith('.'))))
+            yield
     rows = []
     for start in range(0, min(len(names), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
         page = names[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
@@ -613,6 +717,7 @@ def _read_background_catalog(root, kind):
             with view._locked():
                 texts = _capture_store_texts(view, page, read=read)
         rows.extend(_decode_store_texts(root, kind, page, texts))
+        yield
     return tuple(rows), observed, len(names) <= _CATALOG_PAGE_ROWS
 
 

@@ -155,7 +155,8 @@ def _snapshot_for(agent):
 # 函数用途: 向目录、候选和 L1 共用同一描述符清单，缺直接快照时沿原Router回退，隐藏项留给纯树裁剪。
 def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors=True,
                                  runtime_snapshot=None, allowed_tools=None) -> list[dict]:
-    from ..assets.monitor_adapter import list_monitor_descriptors
+    from ..assets.monitor_adapter import list_monitor_badges
+    from ..assets.workspace_assets import AssetCatalogInitializing
     from .turn_recommendations import current_asset_tools, current_asset_workspace
 
     snapshot = skill_snapshot
@@ -178,8 +179,8 @@ def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors
     if include_monitors:
         # 监控只是展示徽标；坏投影不能丢掉可用的方法或阻断模型回合。
         try:
-            rows.extend({**row, "source_scope": "owner"} for row in list_monitor_descriptors(owner_home))
-        except (OSError, ValueError, TypeError):
+            rows.extend({**row, "source_scope": "owner"} for row in list_monitor_badges(owner_home))
+        except (OSError, ValueError, TypeError, AssetCatalogInitializing):
             pass
     return rows
 

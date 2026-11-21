@@ -230,7 +230,7 @@ def test_loader_rejects_fixed_inventory_before_io(tmp_path, monkeypatch, scope, 
         raise AssertionError("monitor inventory forbidden")
 
     monkeypatch.setattr(workspace_assets, "_store_view", forbidden_store)
-    monkeypatch.setattr(monitor_adapter, "list_monitor_descriptors", forbidden_monitors)
+    monkeypatch.setattr(monitor_adapter, "list_monitor_badges", forbidden_monitors)
     descriptors = candidates.method_descriptors_for_agent(agent)
     assert not any(row["kind"] in {"script", "workflow", "monitor"} for row in descriptors)
     assert candidates.asset_cards_for_agent(agent) == []
@@ -263,7 +263,7 @@ def test_monitors_are_badges_not_method_parents(tmp_path, monkeypatch, refs):
         return [{"kind": "monitor", "id": "watch", "name": "watch", "summary": "inventory watch",
                  "refs": refs, "metadata": {"alias": "watch"}}]
 
-    monkeypatch.setattr(monitor_adapter, "list_monitor_descriptors", monitors)
+    monkeypatch.setattr(monitor_adapter, "list_monitor_badges", monitors)
     descriptors = candidates.method_descriptors_for_agent(agent)
     assert next(row for row in descriptors if row["kind"] == "monitor")["refs"] == refs
     assert calls == [agent.home_paths.owner_home_dir]
