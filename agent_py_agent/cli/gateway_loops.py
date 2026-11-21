@@ -655,7 +655,21 @@ class _GatewayViewMaintenance:
             return
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.refresh", "gateway", exc)
-        if self.home is None or self.coordinated or stop_event.is_set():
+        if stop_event.is_set():
+            return
+        try:
+            from ..agent.gateway_parts.request_context import maintain_gateway_history_repairs
+
+            _commit_gateway_background(
+                self.control,
+                lambda: maintain_gateway_history_repairs(limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT),
+                owner="local/main", watermark="gateway_history_repairs",
+            )
+        except BackgroundCommitRefused:
+            return
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_history_repairs.tick", "gateway", exc)
+        if self.home is None or self.coordinated:
             return
         try:
             self._tick_owner(stop_event)
