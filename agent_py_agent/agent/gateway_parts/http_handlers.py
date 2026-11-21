@@ -436,7 +436,6 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         handler,
         server,
         access,
-        repair_response_projection=True,
     ):
         return
     if _send_pending_state(handler, server.paths.processing, "processing", access, server=server):
@@ -449,7 +448,6 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         handler,
         server,
         access,
-        repair_response_projection=True,
         include_sealed=True,
     ):
         return
@@ -490,15 +488,12 @@ def handle_input_status(handler, server) -> None:
     handler._send_json(202 if wait else 200, {**gateway_input_status_payload(receipt), **wait})
 
 
-# LLM: Terminal archives contain the canonical full response. This lazy repair makes /result survive
-# a crash after archive commit but before the response projection, without rerunning the agent.
-# 函数用途: 从完成或失败归档恢复最终答复，并补写缺失的 response 文件。
+# 规范归档已包含完整答复，显示端直接读取，响应投影由独立维修循环维护。
 def _send_archived_terminal_result(
     handler,
     server,
     access: _ResultAccessContext,
     *,
-    repair_response_projection: bool = False,
     include_sealed: bool = False,
 ) -> bool:
     paths = server.paths
@@ -521,7 +516,9 @@ def _send_archived_terminal_result(
         status = 500 if _all_user_access(access) else 403
         body = {"error": "terminal result unavailable", "request_id": access.request_id}
         if _all_user_access(access):
-            body["result_load_error"] = terminal_report.load_error
+            body.update(error_code="GATEWAY_TERMINAL_RECORD_UNAVAILABLE", effect_outcome="none",
+                        next_action="核对原终态归档和 result_load_error 后重试读取；不要重发原任务。",
+                        result_load_error=terminal_report.load_error)
         handler._send_json(status, _denial_body(handler, body))
         return True
     if not _can_read_payload(payload, access.user_id, access.permission):
@@ -534,14 +531,6 @@ def _send_archived_terminal_result(
             {"error": "terminal response is missing", "request_id": access.request_id},
         )
         return True
-    response_path = paths.responses / f"{access.request_id}.json"
-    try:
-        if loose and (repair_response_projection or not response_path.exists()):
-            write_json_file_atomic(response_path, terminal_response)
-    except OSError:
-        # The canonical archive is already durable; serving it remains safe
-        # even if this best-effort projection cannot be repaired now.
-        pass
     handler._send_json(200, _archived_result_body(server, access, terminal_response))
     return True
 
@@ -843,8 +832,11 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
     request_path = folder / f"{access.request_id}.json"
     if not request_path.exists():
         return False
-    payload, request_load_error = _read_payload_report(request_path, context="gateway.http_pending.read")
-    if request_load_error and not _all_user_access(access):
+    observed = read_json_snapshot(request_path, context="gateway.http_pending.read")
+    payload, request_load_error = observed.payload, observed.load_error
+    if not payload and request_load_error is None and not request_path.exists():
+        return False  # 处理期间队列原子移出，应继续检查规范终态。
+    if not payload and not _all_user_access(access):
         # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
         # load report 中的服务器路径。管理员仍保留完整诊断视图。
         handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))

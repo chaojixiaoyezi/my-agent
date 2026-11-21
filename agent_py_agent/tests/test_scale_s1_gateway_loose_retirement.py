@@ -99,18 +99,30 @@ def test_envelope_reader_falls_back_to_sealed_copy(tmp_path):
     assert missing.payload == {} and missing.load_error is None
 
 
-@pytest.mark.parametrize('repair', [False, True])
-def test_result_serves_sealed_request_without_recreating_loose_files(tmp_path, repair):
+def test_result_serves_sealed_request_without_recreating_loose_files(tmp_path):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     _, response, _ = _settled(paths)
     _seal(paths)
     replies = []
     handler = SimpleNamespace(_send_json=lambda code, body: replies.append((code, body)))
     assert _send_archived_terminal_result(handler, SimpleNamespace(paths=paths),
-        _ResultAccessContext('request-a', 'alice', None), repair_response_projection=repair, include_sealed=True)
+        _ResultAccessContext('request-a', 'alice', None), include_sealed=True)
     assert replies == [(200, response)]
     assert not (paths.responses / 'request-a.json').exists()
     assert not (paths.terminal / 'request-a.json').exists()
+
+
+def test_result_serves_loose_canonical_without_repairing_missing_projection(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _, response, _ = _settled(paths)
+    response_path = paths.responses / 'request-a.json'
+    response_path.unlink()
+    replies = []
+    handler = SimpleNamespace(_send_json=lambda code, body: replies.append((code, body)))
+    assert _send_archived_terminal_result(handler, SimpleNamespace(paths=paths),
+        _ResultAccessContext('request-a', 'alice', None))
+    assert replies == [(200, response)]
+    assert not response_path.exists()
 
 
 @pytest.mark.parametrize('request_id,user,expected', [
