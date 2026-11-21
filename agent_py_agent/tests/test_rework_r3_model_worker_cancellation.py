@@ -544,6 +544,8 @@ def test_model_closeout_preserves_original_interruption_reason(tmp_path, reason,
 
     later = {**context, "request": {**original, "execution_attempt_id": "different"}}
     assert request_execution._apply_model_wait_interruption(later, {}) is False
+    path.write_text(json.dumps({**original, "model_wait_closeout": {**marker, "phase": ["stop"]}}))
+    assert request_execution._apply_model_wait_interruption(context, {}) is False
 
 
 def test_model_wall_deadline_closeout_keeps_timeout_separate(tmp_path, monkeypatch):

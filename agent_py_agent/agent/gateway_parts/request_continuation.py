@@ -45,8 +45,11 @@ def read_model_wait_closeout(row: dict) -> dict | None:
     record = row.get(_MODEL_WAIT_CLOSEOUT_KEY)
     if (not isinstance(record, dict) or record.get("schema_version") != _MODEL_WAIT_CLOSEOUT_SCHEMA
             or not isinstance(record.get("model_call_id"), str) or not record["model_call_id"]
-            or record.get("phase") not in {"prepared", "stop", "timeout"}
-            or not isinstance(record.get("request_id"), str) or row.get("id") != record["request_id"]
+            or record.get("phase") not in ("prepared", "stop", "timeout")
+            or not isinstance(record.get("request_id"), str) or not record["request_id"] or row.get("id") != record["request_id"]
+            or not isinstance(record.get("execution_attempt_id"), str) or not record["execution_attempt_id"]
+            or not isinstance(record.get("lease_owner"), str) or not record["lease_owner"]
+            or type(record.get("lease_epoch")) is not int or record["lease_epoch"] <= 0
             or any(type(record.get(k)) is not type(row.get(k)) or record.get(k) != row.get(k)
                    for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
         return None
@@ -71,7 +74,7 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         result = "recorded"
         record = dict(marker)
         if phase == "stop":
-            record["reason"] = "gateway_shutdown" if shutdown and not row.get("cancel_requested") else "request_cancelled"
+            record["reason"] = "gateway_shutdown" if shutdown and row.get("cancel_requested") is not True else "request_cancelled"
         elif phase == "timeout":
             record["reason"] = "provider_wall_deadline"
         if row.get(_MODEL_WAIT_CLOSEOUT_KEY) == record:
