@@ -47,6 +47,8 @@ _QUOTA_CATCH_UP_MAX_MS = 100
 _OWNER_LANE_SLICE_MS = 25
 # 配额高水位时维护提前到期的最短间隔秒数。
 _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS = 300
+# 一次整份拒绝写入摘要日志的原因条数上限；只截断日志，不影响维护状态里的完整 load_errors。
+_REFUSAL_REASONS_MAX_COUNT = 8
 
 
 # LLM: 只登记本owner使用<数据扩展名>.lock协议的私有目录；不递归、不包含local_users/operations或逻辑锁目录。
@@ -111,7 +113,8 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
 
 # LLM: status 保持旧口径；apply_outcome（applied / refused / legal_hold）、isolated_error_count 与 failed_action_count
 #   供 Gateway 摘要区分「整次被拒」「执行期动作失败」和「执行了、只是隔离了 N 条」。没跑（not_due）时新字段为空值，
-#   to_dict 也不输出它们。
+#   to_dict 也不输出它们。epoch/carried/reasons/target 只供摘要按 epoch 计数和记录拒绝原因，不写盘、不进 to_dict：
+#   carried=True 表示 apply_outcome 与 reasons 沿用上一 epoch（续扫片），不是本轮新判定。
 # 类用途: 一次维护调用的结果：跑没跑、旧状态、执行结果、被隔离的错误条数与执行期失败的动作数。
 @dataclass(frozen=True)
 class OwnerMaintenanceResult:
@@ -121,6 +124,10 @@ class OwnerMaintenanceResult:
     apply_outcome: str = ""
     isolated_error_count: int = 0
     failed_action_count: int = 0
+    epoch: int = 0
+    carried: bool = False
+    reasons: tuple[str, ...] = ()
+    target: str = ""
 
     # LLM: 旧键原样输出；新键只在真正跑过时附加，not_due 的输出与旧版逐字相同。
     # 函数用途: 转成可打印或测试比对的字典。
@@ -570,7 +577,24 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, fields["status"], retention, apply_outcome=fields["apply_outcome"],
-        isolated_error_count=fields["isolated_error_count"], failed_action_count=fields["failed_action_count"])
+        isolated_error_count=fields["isolated_error_count"], failed_action_count=fields["failed_action_count"],
+        epoch=expected[1] + 1, reasons=_refusal_reasons(fields["apply_outcome"], retention.load_errors),
+        target=str(state_path.parent.parent))
+
+
+# LLM: 只取结构化 error_code 与 path（兼容对象与 maintenance.json 回读的 dict），不含正文；非 refused 返回空。
+# 函数用途: 把整份拒绝的加载错误压成有界的「错误码@路径」列表，供 Gateway 按 epoch 记录拒绝原因。
+def _refusal_reasons(apply_outcome: str, errors) -> tuple[str, ...]:
+    if apply_outcome != "refused":
+        return ()
+    reasons = []
+    for error in tuple(errors or ())[:_REFUSAL_REASONS_MAX_COUNT]:
+        if isinstance(error, dict):
+            code, path = error.get("error_code"), error.get("path")
+        else:
+            code, path = getattr(error, "error_code", None), getattr(error, "path", None)
+        reasons.append(f"{code or 'unknown'}@{path or ''}")
+    return tuple(reasons) or ("unspecified@",)
 
 
 # LLM: 维护状态里描述「这轮结果」的字段只在这里算：旧口径 status / last_success_at 含义不变；新增的 apply_outcome /
@@ -1207,11 +1231,16 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             payload['runtime_cleanup'] = runtime_cleanup
         write_json_file_atomic_unlocked(state_path, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
+        # 续扫片不重判保留：结果与原因沿用上一 epoch，标 carried 供摘要单独计数，不当成本轮新拒绝。
+        outcome = str(previous.get('apply_outcome') or '')
         return OwnerMaintenanceResult(
             True, str(previous.get('status') or 'success'), None,
-            apply_outcome=str(previous.get('apply_outcome') or ''),
+            apply_outcome=outcome,
             isolated_error_count=int(previous.get('isolated_error_count') or 0),
-            failed_action_count=int(previous.get('failed_action_count') or 0))
+            failed_action_count=int(previous.get('failed_action_count') or 0),
+            epoch=expected[1] + 1, carried=True,
+            reasons=_refusal_reasons(outcome, previous.get('load_errors')),
+            target=str(state_path.parent.parent))
 
     return commit_transition(finish) if coordinator else finish()
 

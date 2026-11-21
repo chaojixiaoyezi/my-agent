@@ -85,6 +85,53 @@ class CachedFetch:
     response: RawResponseParts
 
 
+# 4.3 接口：参数校验失败时按字段回给模型的期望格式；只用于回执提示，不参与校验规则本身。
+WEB_FETCH_FIELD_EXPECTATIONS = {
+    "url": "完整的 http/https 地址字符串（单页）；批量读取请改用 urls",
+    "urls": "非空的 http/https 地址字符串数组，每次最多 16 个（等同 mode=extract）",
+    "mode": "auto、markdown、text、html、json、raw、extract 之一（format 为同义字段）",
+    "method": "HTTP 方法名字符串，如 GET、POST",
+    "headers": "请求头对象，或能解析成 JSON 对象的字符串",
+    "body": "UTF-8 文本字符串",
+    "credential_ref": "request_credentials 返回的引用，只用于单个 url 请求，不能与 urls 或同名认证头同用",
+}
+
+
+# LLM: 只给参数校验的 ValueError 记下出错字段，校验规则与原文案不变；仍是 ValueError，原有 except 分支照常接住。
+# 类用途: 让 web_fetch 参数错误能指出具体字段和期望格式。
+class WebFetchFieldError(ValueError):
+    # 函数用途: 保存出错字段名与原校验文案。
+    def __init__(self, field: str, message: str):
+        super().__init__(message)
+        self.field = field
+
+
+# LLM: 已带字段的错误原样上抛，避免外层字段覆盖内层；其它异常类型不包装。
+# 函数用途: 执行单个字段的校验，失败时把 ValueError 标上该字段。
+def _checked_field(field: str, check: Callable[[], Any]) -> Any:
+    try:
+        return check()
+    except WebFetchFieldError:
+        raise
+    except ValueError as exc:
+        raise WebFetchFieldError(field, str(exc)) from exc
+
+
+# LLM: 请求尚未发出，effect_outcome 固定 not_started；带字段时回执给出字段名、期望格式和结构化 invalid_argument，
+#   不带字段的旧错误保持原文案，error_code 一律 TOOL_INVALID_ARGUMENTS。
+# 函数用途: 把 web_fetch 参数校验失败转换成指明字段的工具回执。
+def web_fetch_invalid_argument(exc: ValueError) -> ToolHandlerOutcome:
+    field = str(getattr(exc, "field", "") or "")
+    if not field:
+        return ToolHandlerOutcome("web_fetch", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
+            effect_outcome="not_started")
+    expected = WEB_FETCH_FIELD_EXPECTATIONS.get(field, "")
+    message = (f"web_fetch 参数 {field} 无效：{exc}。期望：{expected}。"
+               f"请求尚未发出（effect_outcome=not_started）；请只修正 {field} 后再调用，不要原样重试。")
+    return ToolHandlerOutcome("web_fetch", False, message, error_code="TOOL_INVALID_ARGUMENTS",
+        effect_outcome="not_started", result_envelope={"invalid_argument": {"field": field, "expected": expected}})
+
+
 # LLM: 每跳审计后 pin 同一地址；共享缓存必须隔离授权且命中时仍重检端点。
 # 类用途: 统一抓取网页/API，保存响应但不缓存网络权限。
 class WebFetchTool(BaseTool):
@@ -175,12 +222,11 @@ class WebFetchTool(BaseTool):
             mode = str(params.get("mode", params.get("format", "auto")) or "auto").strip().lower()
             if mode == "extract" or params.get("urls") is not None:
                 if params.get("credential_ref"):
-                    raise ValueError("凭据引用仅用于单接口请求")
+                    raise WebFetchFieldError("credential_ref", "凭据引用仅用于单接口请求")
                 return _execute_extract(self, params, max_chars)
             request = self._request_parts(params, mode, max_chars)
         except ValueError as exc:
-            return ToolHandlerOutcome("web_fetch", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
-                effect_outcome="not_started")
+            return web_fetch_invalid_argument(exc)
         # 网络安全门已下沉到 _resolve_pin(逐跳:初始 URL + 每个重定向都校验+pin)。不再单独 pre-check——
         # 否则一次 execute 内 pre-check 与 resolve_pin 二次解析,对 DNS 翻转的判定会不一致。
         return _execute_single_request(self, request, max_chars, credential_use=credential_use)
@@ -388,32 +434,33 @@ class WebFetchTool(BaseTool):
     # 函数用途: 校验 HTTP 参数并在内存中注入授权凭据，不把明文写进工具参数或回执。
     def _request_parts(self, params: dict[str, Any], mode: str, max_chars: int) -> _WebFetchRequest:
         body = params.get("body")
-        body_text = None if body is None else scalar_text(
+        body_text = None if body is None else _checked_field("body", lambda: scalar_text(
             body,
             name="body",
             max_chars=MAX_BODY_CHARS,
             allow_empty=True,
-        )
-        url = self.normalize_url(params.get("url"))
-        headers = {} if params.get("headers") is None else normalize_headers(params.get("headers"))
+        ))
+        url = _checked_field("url", lambda: self.normalize_url(params.get("url")))
+        headers = {} if params.get("headers") is None else _checked_field(
+            "headers", lambda: normalize_headers(params.get("headers")))
         secrets = ()
         reference = str(params.get("credential_ref") or "")
         if reference and not getattr(self, "credential_authenticator", None):
             resolver = getattr(self, "credential_resolver", None)
             if resolver is None:
-                raise ValueError("凭据注入不可用")
+                raise WebFetchFieldError("credential_ref", "凭据注入不可用")
             private_headers, secrets = resolver(reference, url)
             if {key.lower() for key in private_headers} & {key.lower() for key in headers}:
-                raise ValueError("不能同时指定同名认证头和凭据引用")
+                raise WebFetchFieldError("credential_ref", "不能同时指定同名认证头和凭据引用")
             headers.update(private_headers)
         return _WebFetchRequest(
             url=url,
-            method=normalize_method(params.get("method", "GET")),
+            method=_checked_field("method", lambda: normalize_method(params.get("method", "GET"))),
             headers=headers,
             secrets_to_redact=secrets,
             credential_ref=reference,
             body_text=body_text,
-            fmt=normalize_fetch_format(mode),
+            fmt=_checked_field("mode", lambda: normalize_fetch_format(mode)),
             max_chars=max_chars,
             refresh=bool(params.get("refresh", False)),
         )
@@ -586,9 +633,10 @@ def _execute_extract(
     params: dict[str, Any],
     max_chars: int,
 ) -> ToolHandlerOutcome:
-    urls = normalize_url_list(params.get("urls", params.get("url")), tool.normalize_url)
+    field = "urls" if params.get("urls") is not None else "url"
+    urls = _checked_field(field, lambda: normalize_url_list(params.get("urls", params.get("url")), tool.normalize_url))
     if len(urls) > 16:
-        raise ValueError("批量抓取每次最多 16 个 URL，请分批读取")
+        raise WebFetchFieldError("urls", "批量抓取每次最多 16 个 URL，请分批读取")
     parts = tool._request_parts({**params, "url": urls[0]}, "auto", max_chars)
     pages: list[dict[str, Any]] = []
     failures: list[dict[str, str | None]] = []

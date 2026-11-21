@@ -1,4 +1,4 @@
-"""按线程复用已核验的 SQLite 连接，由进程级登记表回收闲置连接。"""
+"""按线程复用已核验的 SQLite 连接，由进程级登记表回收闲置连接，并为续租与控制面保留 FD 余量。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -17,6 +18,18 @@ from .sqlite_connection import TrackedSQLiteConnection
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
 SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
+# 一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。
+SQLITE_FDS_PER_CONNECTION_COUNT = 4
+# 为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。
+SQLITE_FD_RESERVE_COUNT = 64
+
+# 4.1：当前执行段的容量类别；renewal/control 可动用保留的 FD 余量，ordinary 不能。
+_CAPACITY_CLASS: ContextVar[str] = ContextVar("sqlite_capacity_class", default="ordinary")
+_CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
+# 上次完整清点时的 [打开 FD 数, 受管连接数]；两次清点之间按新增连接估算，只在接近上限时才再清点。
+_FD_SAMPLE = [0, 0]
+# 外部连接池（如 PG 引擎）登记的只读计数回调：名字 -> 返回计数字典的函数。
+_CONNECTION_POOL_PROBES: dict[str, Callable[[], dict]] = {}
 
 
 @dataclass(eq=False)
@@ -152,6 +165,194 @@ def retire_idle_connections(*, now: float | None = None) -> int:
     return _REGISTRY.retire_idle(_now() if now is None else now)
 
 
+# LLM: 只在本执行段内生效、退出即还原；类别不授予任何数据库权限，只决定能否动用保留的 FD 余量。
+# 函数用途: 标记续租（renewal）或控制面（control）执行段，普通连接被延后时它们仍能新开连接。
+@contextmanager
+def sqlite_capacity_class(kind: str) -> Iterator[None]:
+    if kind not in _CAPACITY_CLASSES:
+        raise ValueError(f"unknown sqlite capacity class: {kind}")
+    token = _CAPACITY_CLASS.set(kind)
+    try:
+        yield
+    finally:
+        _CAPACITY_CLASS.reset(token)
+
+
+# LLM: 外部池（如 storage_backend 的 PG 引擎）只登记只读计数回调；回调须快且不开连接，异常只记类型名。
+# 函数用途: 登记或替换一个外部连接池的计数回调，供进程连接预算清点按库汇报。
+def register_connection_pool_probe(name: str, probe: Callable[[], dict]) -> None:
+    _CONNECTION_POOL_PROBES[str(name)] = probe
+
+
+# 函数用途: 撤销外部连接池的计数回调（池关闭时调用）。
+def unregister_connection_pool_probe(name: str) -> None:
+    _CONNECTION_POOL_PROBES.pop(str(name), None)
+
+
+# 函数用途: 返回进程 FD 软上限；无上限或平台不支持时返回 None。
+def _fd_soft_limit() -> int | None:
+    try:
+        import resource
+    except ImportError:
+        return None
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    return None if soft == resource.RLIM_INFINITY or soft <= 0 else int(soft)
+
+
+# 函数用途: 返回本进程打开的 FD 编号；平台没有 /dev/fd 时返回 None（列目录自身的临时 FD 由调用方 fstat 时剔除）。
+def _open_fds() -> list[int] | None:
+    try:
+        return [int(name) for name in os.listdir("/dev/fd") if name.isdigit()]
+    except OSError:
+        return None
+
+
+# LLM: 受管连接 = 代次门登记的运行库连接（只算本 PID；fork 继承的父进程记录不算）加本池登记的连接，按连接对象去重。
+# 函数用途: 返回本进程按库分组的受管 SQLite 连接计数 {路径: {"in_use": n, "idle": n}}。
+def held_connections_by_db() -> dict[str, dict[str, int]]:
+    from ..runtime_db import recovery_guard
+
+    pid = os.getpid()
+    with recovery_guard._HELD_LOCK:
+        guarded = [(record["conn"], str(record["path"]), bool(record["idle"]))
+                   for (owner, _), record in recovery_guard._HELD_CONNECTIONS.items() if owner == pid]
+    registry = _REGISTRY
+    with registry.lock:
+        pooled = [(entry.conn, str(path), not entry.leased) for path, group in registry.entries.items() for entry in group]
+    seen: set[int] = set()
+    groups: dict[str, dict[str, int]] = {}
+    for conn, path, idle in (*guarded, *pooled):
+        if id(conn) in seen:
+            continue
+        seen.add(id(conn))
+        group = groups.setdefault(path, {"in_use": 0, "idle": 0})
+        group["idle" if idle else "in_use"] += 1
+    return groups
+
+
+# 函数用途: O(1) 估计本进程受管 SQLite 连接数，供 FD 余量的快速判断；fork 继承的父记录只会让估计偏高。
+def _held_connection_estimate() -> int:
+    from ..runtime_db import recovery_guard
+
+    registry = _REGISTRY
+    with registry.lock:
+        pooled = sum(len(group) for group in registry.entries.values())
+    return len(recovery_guard._HELD_CONNECTIONS) + pooled
+
+
+# 函数用途: 完整清点一次 FD 并刷新估算样本，返回软上限减去当前打开数；无法清点时视为余量充足。
+def _measured_fd_headroom(soft: int) -> int:
+    fds = _open_fds()
+    if fds is None:
+        return SQLITE_FD_RESERVE_COUNT
+    _FD_SAMPLE[:] = [len(fds), _held_connection_estimate()]
+    return soft - len(fds)
+
+
+# LLM: 只拦普通（ordinary）新开的物理连接，续租/控制段可用保留余量。平常只按上次清点样本加新增连接做 O(1) 估算，
+#   估算余量不到两倍保留时才完整清点；不足时先关闭全部闲置池连接再清点，仍不足才抛 RuntimeDatabaseDeferred
+#   （尚未开连接，可稍后重试）。在用连接与已开连接一律不动。
+# 函数用途: 新开物理 SQLite 连接前确认普通请求不会吃掉续租与控制面的保留 FD。
+def require_fd_headroom() -> None:
+    if _CAPACITY_CLASS.get() != "ordinary":
+        return
+    soft = _fd_soft_limit()
+    if soft is None:
+        return
+    held = _held_connection_estimate()
+    estimate = _FD_SAMPLE[0] + max(0, held - _FD_SAMPLE[1]) * SQLITE_FDS_PER_CONNECTION_COUNT
+    if soft - estimate > 2 * SQLITE_FD_RESERVE_COUNT or _measured_fd_headroom(soft) >= SQLITE_FD_RESERVE_COUNT:
+        return
+    retire_idle_connections(now=_now() + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+    if _measured_fd_headroom(soft) >= SQLITE_FD_RESERVE_COUNT:
+        return
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    raise RuntimeDatabaseDeferred("fd_reserve_exhausted")
+
+
+# 函数用途: 读出 FD 指向的文件路径（macOS F_GETPATH、Linux /proc）；拿不到时返回空串。
+def _fd_path(fd: int) -> str:
+    try:
+        import fcntl
+
+        if hasattr(fcntl, "F_GETPATH"):
+            return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0].decode("utf-8", "replace")
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except (ImportError, OSError):
+        return ""
+
+
+# LLM: 只在 dup 副本上读对端再关副本，不改原 socket；对端是 5432 端口或 PG 的 .s.PGSQL. 套接字文件即记为 PG 连接（启发式）。
+# 函数用途: 把一个 socket FD 归为 pg_socket 或普通 socket。
+def _socket_kind(fd: int) -> str:
+    import socket
+
+    try:
+        sock = socket.socket(fileno=os.dup(fd))
+    except OSError:
+        return "socket"
+    try:
+        peer = sock.getpeername()
+    except OSError:
+        peer = None
+    finally:
+        sock.close()
+    if isinstance(peer, tuple) and len(peer) >= 2 and peer[1] == 5432:
+        return "pg_socket"
+    text = peer.decode("utf-8", "replace") if isinstance(peer, bytes) else peer
+    return "pg_socket" if isinstance(text, str) and ".s.PGSQL." in text else "socket"
+
+
+# LLM: 诊断只读：逐个 fstat 本进程 FD 归类；常规文件按路径识别 SQLite 库/-wal/-shm/代次锁，管道与 socket 单列。
+#   每 FD 约十余微秒，只供低频清点和探针，不进热路径。
+# 函数用途: 返回本进程 FD 总数、软上限、余量、保留数与按类型计数。
+def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
+    fds = _open_fds()
+    if fds is None:
+        return {"total": None}
+    kinds: dict[str, int] = {}
+    for fd in fds:
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError:
+            continue
+        if stat.S_ISFIFO(mode):
+            kind = "pipe"
+        elif stat.S_ISSOCK(mode):
+            kind = _socket_kind(fd)
+        elif stat.S_ISREG(mode):
+            path = _fd_path(fd)
+            kind = ("sqlite_wal" if path.endswith("-wal") else "sqlite_shm" if path.endswith("-shm")
+                    else "sqlite_guard" if path.endswith(".generation.lock") else "sqlite_db" if path in db_paths
+                    else "file")
+        else:
+            kind = "other"
+        kinds[kind] = kinds.get(kind, 0) + 1
+    total = sum(kinds.values())
+    soft = _fd_soft_limit()
+    _FD_SAMPLE[:] = [total, _held_connection_estimate()]
+    return {"total": total, "soft_limit": soft, "headroom": None if soft is None else soft - total,
+            "reserve": SQLITE_FD_RESERVE_COUNT, "by_kind": dict(sorted(kinds.items()))}
+
+
+# LLM: 进程级清点：受管 SQLite 连接按库分在用/闲置，外部池（PG）按登记回调汇报，FD 按类型（含管道、socket、PG socket）计数。
+#   只读，不回收也不新开连接；成本与 FD 数成正比，调用方须限频。
+# 函数用途: 返回本进程 SQLite/PG 连接、FD 与管道的预算快照，供 Gateway 定期日志与排空探针使用。
+def connection_budget_snapshot() -> dict[str, object]:
+    by_db = held_connections_by_db()
+    pools: dict[str, dict] = {}
+    for name, probe in tuple(_CONNECTION_POOL_PROBES.items()):
+        try:
+            pools[name] = dict(probe())
+        except Exception as exc:  # noqa: BLE001 清点只读，外部回调失败只记类型
+            pools[name] = {"error": type(exc).__name__}
+    totals = {"in_use": sum(group["in_use"] for group in by_db.values()),
+              "idle": sum(group["idle"] for group in by_db.values()), "databases": len(by_db)}
+    return {"pid": os.getpid(), "sqlite": {"total": totals, "by_db": by_db}, "pools": pools,
+            "fds": _fd_breakdown({os.path.realpath(path) for path in by_db})}
+
+
 class PooledSqlite:
     """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程及时回收。"""
 
@@ -205,6 +406,7 @@ class PooledSqlite:
         with self._open_guard(state):
             generation = state.current_generation()
             before = self._identity()
+            require_fd_headroom()
             conn = self._verify_open()
             try:
                 identity = self._identity()

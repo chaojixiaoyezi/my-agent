@@ -207,9 +207,30 @@ def _workspace_scope_id(root: Path) -> str:
     return f"{safe or 'workspace'}-{digest}"
 
 
+# LLM: 4.3 接口检查点：命令默认落点的唯一判定。只在本轮有效 cwd 恰是写边界的 canonical owner 家目录、且同一写边界
+#   给出本次任务工作区（task_root，位于家目录内、不等于家目录且已存在）时返回该任务目录；typed 项目目录、子代理执行目录、
+#   无任务或任务目录缺失一律返回 None，调用方沿用原 cwd。结果必须由写边界层写成 execution_cwd，让文件工具与 shell
+#   共用同一个 cwd（提示词承诺二者同 cwd），不能只改 shell 一侧。纯路径判定：只 stat 任务目录，不创建、不读内容。
+# 函数用途: 为命令与文件工具的默认落点选出会话/任务工作区，避免默认在 owner 家目录里运行和落文件。
+def command_default_cwd(write_boundary: object, effective_cwd: object) -> Path | None:
+    boundary = write_boundary if isinstance(write_boundary, dict) else {}
+    raw = (str(boundary.get("canonical_owner_home_root") or "").strip(), str(boundary.get("task_root") or "").strip(),
+           str(effective_cwd or "").strip())
+    if not all(raw):
+        return None
+    try:
+        home, task, current = (Path(text).expanduser().resolve(strict=False) for text in raw)
+        if current != home or task == home or not task.is_relative_to(home) or not task.is_dir():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return task
+
+
 __all__ = [
     "RuntimePathResolution",
     "apply_runtime_paths_to_config",
+    "command_default_cwd",
     "resolve_runtime_paths_for_agent",
     "runtime_owner_root",
     "runtime_paths_for_agent",

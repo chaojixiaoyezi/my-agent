@@ -119,6 +119,10 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
 
 # 一个 WAL 库约三个句柄；每作用域八条仅限制闲置缓存，不是进程上限，也不限制在用的嵌套短连接。
 _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT = 8
+# 进程内全部作用域合计：单库已持有的受管连接达到此数后，该库新连接不再缓存（用完即关），不限制在用连接数。
+SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT = 16
+# 进程内受管 SQLite 连接合计达到此数后，任何库的新连接都不再缓存（用完即关）。
+SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT = 96
 
 
 # LLM: 每项只持有一条物理连接及打开时文件身份；在用时绝不能再次借出，避免内层提交外层事务。
@@ -204,7 +208,18 @@ def _retire_stale_entries(scope: _ConnectionScope) -> None:
             _discard_entry(scope, key)
 
 
-# LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满或同库正在用时退回短连接。
+# LLM: 4.1 进程级预算：按代次门登记的本进程受管连接（含其它作用域与在用短连接）计数；到单库或合计上限就不再缓存，
+#   新连接改为用完即关，闲置 FD 随租期归还。只决定缓存与否，不拒绝、不等待，也不关闭别的作用域的连接。
+# 函数用途: 判断进程是否还容得下为该库再缓存一条连接。
+def _process_cache_room(path: Path) -> bool:
+    by_db = sqlite_pool.held_connections_by_db()
+    group = by_db.get(str(path), {})
+    total = sum(item["in_use"] + item["idle"] for item in by_db.values())
+    return (group.get("in_use", 0) + group.get("idle", 0) < SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT
+            and total < SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT)
+
+
+# LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满（本作用域或进程级预算）或同库正在用时退回短连接。
 # 函数用途: 找到或建立本作用域可独占借用的缓存项。
 def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], connect: Callable[[], sqlite3.Connection]) -> _ConnectionEntry | None:
     entry = scope.entries.get(key)
@@ -217,7 +232,7 @@ def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], co
     if entry is not None:
         _discard_entry(scope, key)
     _retire_stale_entries(scope)
-    if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT:
+    if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT or not _process_cache_room(key[2]):
         return None
     before = _file_identity(key[2])
     conn = connect()
@@ -481,6 +496,13 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
     if runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")
+    factory = connect
+
+    # 4.1：每次新开物理连接前（缓存未命中、溢出或短连接）先确认普通请求不占用续租/控制的保留 FD；缓存命中不经过这里。
+    def connect() -> sqlite3.Connection:
+        sqlite_pool.require_fd_headroom()
+        return factory()
+
     try:
         scope = _SQLITE_ACTIVE_SCOPE.get()
         if scope is not None and _scope_owned(scope):

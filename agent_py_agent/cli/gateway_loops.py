@@ -405,6 +405,10 @@ _MAINTENANCE_LANE_JOIN_SECONDS = 2.0
 _LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS = 60.0
 # 清扫游标落盘的最长间隔秒数：同一目录内至多这么久写一次，换目录、整轮结束与线程退出时立即写，重启后从游标续扫。
 _LOCK_SIDECAR_CURSOR_PERSIST_SECONDS = 10.0
+# 进程连接/FD 预算清点日志的最短间隔秒数；清点逐个 fstat 全部 FD，只能低频做。
+_CONNECTION_BUDGET_LOG_INTERVAL_SECONDS = 60
+# 预算日志里按连接数列出的库条数上限，其余只计入库总数。
+_CONNECTION_BUDGET_LOG_TOP_DB_COUNT = 8
 
 
 # LLM: 单一 tick 的后台循环（维护、调度器到期、孤儿恢复）统一节奏：成功等 interval 并清零退避，出错记账、限流打印、
@@ -1251,6 +1255,26 @@ class _RequestDispatcher:
             )
         finally:
             retire_idle_connections()
+            self._log_connection_budget()
+
+    # LLM: 4.1 清点只读、限频；打印 FD 总数/余量/按类型（含管道、socket、PG socket）、SQLite 在用与闲置合计、按连接数前几的库
+    #   和外部池回调结果。清点或打印失败只交 loop_health 记账，不影响退役段结果。
+    # 函数用途: 每隔固定时间把进程连接与 FD 预算快照写进 Gateway 日志，供排空与预算核对。
+    def _log_connection_budget(self) -> None:
+        now = time.monotonic()
+        if now < self.__dict__.get("_next_connection_budget_log_at", 0.0):
+            return
+        self._next_connection_budget_log_at = now + _CONNECTION_BUDGET_LOG_INTERVAL_SECONDS
+        try:
+            from ..agent.io.sqlite_pool import connection_budget_snapshot
+
+            snapshot = connection_budget_snapshot()
+            by_db = snapshot["sqlite"]["by_db"]
+            top = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
+            snapshot["sqlite"]["by_db"] = dict(top[:_CONNECTION_BUDGET_LOG_TOP_DB_COUNT])
+            print("[gateway-connection-budget] " + hot_json.dumps(snapshot, ensure_ascii=False, sort_keys=True), flush=True)
+        except Exception as budget_exc:
+            loop_health.note_print_failure("gateway_connection_budget", budget_exc)
 
     # LLM: 已认领原claim提交失败保持原处理责任；P6保未知出生缺口，不把空_threads当不存在，Count0不增观察。
     # LLM: 保存真实submit返回的原Future与原claim；不重新提交错误或复制执行source。
@@ -3928,6 +3952,7 @@ class _GatewayOwnerMaintenanceController:
                         + hot_json.dumps(summary, ensure_ascii=False, sort_keys=True),
                         flush=True,
                     )
+                _print_maintenance_refusals(reports)
                 return summary
             finally:
                 try:
@@ -4071,21 +4096,50 @@ class _GatewayOwnerMaintenanceController:
 # LLM: 摘要只打印、不落盘，没有持久化读取方。failed 只算整次被拒（apply_outcome=refused，即 retention 用
 #   _POLICY_LEVEL_ERROR_CODES 判定的整份拒绝）和执行期动作失败；「执行了、只有路径级隔离错误」只进 isolated；
 #   持久化的 status 不受影响。从 _GatewayOwnerMaintenanceController.tick 抽出只为控制函数长度，语义不变。
+#   按 epoch 计数：续扫片（carried）只沿用上一 epoch 的结论，不再计入 failed/refused/isolated，另记 carried 与
+#   carried_refused；两键只在有续扫片时出现，无续扫时输出与旧摘要逐字相同。
 # 函数用途: 把一拍里各 owner 的维护结果汇总成扫描数、跑了几个、失败、被拒、隔离五个计数。
 def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) -> dict[str, int]:
-    return {
+    fresh = [report for report in reports if not getattr(report, "carried", False)]
+    carried = [report for report in reports if getattr(report, "carried", False)]
+    summary = {
         "scanned": scanned,
         "ran": sum(report.ran for report in reports),
         "failed": sum(
             report.apply_outcome == "refused" or report.failed_action_count > 0
-            for report in reports
+            for report in fresh
         ),
-        "refused": sum(report.apply_outcome == "refused" for report in reports),
+        "refused": sum(report.apply_outcome == "refused" for report in fresh),
         "isolated": sum(
             report.apply_outcome == "applied" and report.isolated_error_count > 0
-            for report in reports
+            for report in fresh
         ),
     }
+    if carried:
+        summary["carried"] = len(carried)
+        summary["carried_refused"] = sum(report.apply_outcome == "refused" for report in carried)
+    return summary
+
+
+# LLM: 只打印本轮新判定的整份拒绝（carried 已在原 epoch 打过）；每条带 epoch、目标 owner 目录与结构化原因（错误码@路径），
+#   不含文件正文；打印失败只交 loop_health 记账，不改变维护结果。
+# 函数用途: 让每次保留整份拒绝都在 Gateway 日志里留下 epoch、原因和目标。
+def _print_maintenance_refusals(reports: list[OwnerMaintenanceResult]) -> None:
+    for report in reports:
+        if report.apply_outcome != "refused" or getattr(report, "carried", False):
+            continue
+        try:
+            print(
+                "[gateway-owner-maintenance-refused] "
+                + hot_json.dumps(
+                    {"epoch": getattr(report, "epoch", 0), "target": getattr(report, "target", ""),
+                     "reasons": list(getattr(report, "reasons", ()))},
+                    ensure_ascii=False, sort_keys=True,
+                ),
+                flush=True,
+            )
+        except Exception as print_exc:
+            loop_health.note_print_failure("gateway_owner_maintenance.refused", print_exc)
 
 
 # LLM: 原 SQLite due 索引优先；legacy 全盘修复延到启动保护后，不建立第二调度权威。

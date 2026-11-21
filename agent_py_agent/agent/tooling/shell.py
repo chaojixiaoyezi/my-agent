@@ -190,6 +190,8 @@ class _ShellArtifactExecutionRequest:
     # H3：registry 给的本任务核验记录保护状态（protected / no_task_root），原样进回执；没经 registry 时为空、回执不加这一项。
     task_records: str = ""
     artifact_registry_root: Path | None = None
+    # 4.3：命令默认目录被改到任务工作区时给模型的一行说明；未改时为空、输出不变。
+    cwd_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -1197,6 +1199,7 @@ def _build_shell_runtime_policy(default_timeout: int) -> ToolRuntimePolicy:
                 "__tool_call_id",
                 "__operation_id",
                 "__operation_managed",
+                "__command_task_root",
             ),
             safe_parameter_defaults=(
                 ("timeout", default_timeout),
@@ -1206,6 +1209,11 @@ def _build_shell_runtime_policy(default_timeout: int) -> ToolRuntimePolicy:
                 (
                     "working_dir",
                     TrustedParameterBinding(source_refs=("registry.effective_cwd",)),
+                ),
+                # 4.3：本次任务工作区只由宿主写边界给出（模型传同名内部参数会被执行器拒绝），供命令默认目录判定。
+                (
+                    "__command_task_root",
+                    TrustedParameterBinding(source_refs=("write_boundary.task_root",), authority="host_authoritative"),
                 ),
             ),
         ),
@@ -1478,6 +1486,7 @@ class ShellTool(BaseTool):
                 operation_id=str(params.get("__operation_id") or ""),
                 operation_managed=params.get("__operation_managed") is True,
                 task_records=str(params.get("__sandbox_task_records") or ""),
+                cwd_note=_command_default_cwd_note(params, self.workspace_root, target),
             )
         )
 
@@ -1973,6 +1982,8 @@ def _build_protected_shell_outcome(
                                             tool.host_private_roots))
         notice = _sandbox_scope_notice(hidden, private_hidden=bool(tool.host_private_roots), home_hidden=home_hidden)
         output = f"{output}\n{notice}"
+    if request.cwd_note:
+        output = f"{output}\n{request.cwd_note}"
     sandbox: dict[str, object] = {
         "file_scope": "exact" if exact_read else "owner_workspace_only" if owner_scoped else "full_access",
         "external_host_paths_hidden": hidden,
@@ -2095,6 +2106,36 @@ def _artifact_source_roots(
     return tuple(roots)
 
 
+# LLM: 4.3 接口检查点的 shell 侧消费：命令目录解析为 canonical owner 家目录（宿主默认 cwd 或显式写成家目录）、且宿主经
+#   host_authoritative 内部参数 __command_task_root（来自 write_boundary.task_root）给出本次任务工作区时，改在任务工作区运行；
+#   家目录取执行器注入的 __run_scope.owner_home。判定复用 runtime_paths.command_default_cwd；typed 项目目录、子代理目录、
+#   无任务或任务目录缺失时返回 None，最终目录照常经 owner 墙与工作区根检查。PTY 走同一 _shell_execution_target，声明同一内部参数即生效。
+# 函数用途: 返回命令默认目录应改去的任务工作区；不改时返回 None。
+def _command_default_cwd(params: dict[str, Any], workspace_root: Path) -> Path | None:
+    task_root = str(params.get("__command_task_root") or "").strip()
+    run_scope = params.get("__run_scope")
+    owner_home = str(run_scope.get("owner_home") or "").strip() if isinstance(run_scope, dict) else ""
+    if not task_root or not owner_home:
+        return None
+    from ..user_space.runtime_paths import command_default_cwd
+
+    working_dir = str(params.get("working_dir", "")).strip()
+    current = Path(working_dir).expanduser() if working_dir else Path(workspace_root)
+    if not current.is_absolute():
+        current = Path(workspace_root) / current
+    return command_default_cwd({"canonical_owner_home_root": owner_home, "task_root": task_root}, current)
+
+
+# LLM: 提示词里文件工具与 shell 同 cwd；改目录后文件工具相对路径仍按原 cwd 解析，必须在回执里说清，避免模型按相对路径跨工具找文件。
+# 函数用途: 命令确实被改到任务工作区运行时返回一行说明，否则返回空串。
+def _command_default_cwd_note(params: dict[str, Any], workspace_root: Path, target: Path) -> str:
+    default_cwd = _command_default_cwd(params, workspace_root)
+    if default_cwd is None or Path(target) != default_cwd:
+        return ""
+    return (f"[cwd] 命令目录为 owner 家目录，已改在本任务工作区运行：{target}；"
+            "文件工具的相对路径仍按原 cwd 解析，跨工具引用同一文件请用绝对路径。")
+
+
 # LLM: Shell and PTY must resolve the same trusted cwd and access override; command text never
 # grants a directory or participates in containment decisions.
 # 函数用途: 根据结构化工作目录参数和当前访问策略返回命令的规范执行目录。
@@ -2106,8 +2147,9 @@ def _shell_execution_target(
         tool.access_mode,
         params.get("__access_mode"),
     )
+    default_cwd = _command_default_cwd(params, tool.workspace_root)
     return _working_dir_from_params(
-        params,
+        params if default_cwd is None else {**params, "working_dir": str(default_cwd)},
         tool.workspace_root,
         workspace_roots=tool.workspace_roots,
         path_access_policy=tool.path_access_policy,
