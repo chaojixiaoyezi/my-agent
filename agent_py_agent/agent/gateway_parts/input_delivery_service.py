@@ -575,14 +575,16 @@ def _settle_one_steer_closeout(
     summary: dict[str, int],
 ) -> None:
     replay = steer_replay_input(receipt)
-    queued = False
+    disposition = "unavailable"
     if replay is not None:
         request_id, digest = replay.identity()
         payload = _replay_request_payload(receipt, request_id, digest)
-        queued = queue_steer_replay(paths, payload, replay, _steer_replay_queue())
-    outcome = CLOSEOUT_REPLAY_QUEUED if queued else CLOSEOUT_REPLAY_UNAVAILABLE
-    if queued:
+        disposition = queue_steer_replay(paths, payload, replay, _steer_replay_queue())
+    outcome = CLOSEOUT_REPLAY_UNAVAILABLE if disposition == "unavailable" else CLOSEOUT_REPLAY_QUEUED
+    if disposition == "queued":
         summary["steer_replay_queued"] = summary.get("steer_replay_queued", 0) + 1
+    elif disposition == "settled":
+        summary["steer_replay_already_settled"] = summary.get("steer_replay_already_settled", 0) + 1
     else:
         thread_id = replay.thread_id if replay is not None else _receipt_thread_id(receipt)
         notice_steer_closeout(conversation_store, thread_id)

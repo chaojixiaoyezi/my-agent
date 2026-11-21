@@ -99,7 +99,7 @@ def _run_replay_gateway(path, base, ready, shutdown, *, crash_after_queue):
 
             def die_at_durable_queue(*args, **kwargs):
                 persisted = queue(*args, **kwargs)
-                if persisted:
+                if persisted == "queued":
                     os._exit(73)
                 return persisted
 
