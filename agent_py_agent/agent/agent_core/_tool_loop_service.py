@@ -161,6 +161,7 @@ from .tool_loop.round_execution import (
     ToolCallRecordParams,
     ToolRoundExecutionRequest,
     execute_tool_round,
+    execute_tool_round_steps,
 )
 from .tool_model_generation import (
     ModelGenerateParams,
@@ -2248,9 +2249,12 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 break
             # R1-03：每轮续租执行权锁（fail-silent），活 worker 持续占有防误接管。
             _renew_exec_lock_if_held(agent, params)
-            tool_rounds, pending_final, drained, pending_prompt = _pending_drain_outcome(
-                agent, params, tool_rounds
-            )
+            if park:
+                tool_rounds, pending_final, drained, pending_prompt = yield from _pending_drain_outcome_steps(
+                    agent, params, tool_rounds, park=True,
+                )
+            else:
+                tool_rounds, pending_final, drained, pending_prompt = _pending_drain_outcome(agent, params, tool_rounds)
             if drained and pending_final is None:
                 continue
             if drained:
@@ -2331,15 +2335,13 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 routed_response = action.response
                 final_response = routed_response if routed_response is not None else final_response
                 break
-            final_prompt, final_response, tool_rounds = _tool_step_or_limit(
-                agent,
-                _ToolStepRequest(
-                    params=params,
-                    tool_rounds=tool_rounds,
-                    action=action,
-                    current_prompt=final_prompt,
-                ),
+            step = _ToolStepRequest(
+                params=params, tool_rounds=tool_rounds, action=action, current_prompt=final_prompt,
             )
+            if park:
+                final_prompt, final_response, tool_rounds = yield from _tool_step_or_limit_steps(agent, step, park=True)
+            else:
+                final_prompt, final_response, tool_rounds = _tool_step_or_limit(agent, step)
             if final_response:
                 break
 
@@ -2382,10 +2384,17 @@ def _interrupted_conversation_response(agent: object) -> ModelResponse:
 # LLM: 必要输入表达阶段禁止重开延迟业务工具；其它延迟队列仍沿本 run，回复和来源 prompt 成对返回。
 # 函数用途: 驱动待处理工具并归一化分支；已登记等待回执时让原零工具模型先完成表达。
 def _pending_drain_outcome(agent, params, tool_rounds):
+    return finish_immediate_steps(_pending_drain_outcome_steps(agent, params, tool_rounds, park=False))
+
+
+def _pending_drain_outcome_steps(agent, params, tool_rounds, *, park):
     phase = pending_natural_user_reply(params)
     if phase is not None and phase.get('kind') in {'input_wait', 'input_resume_pending'}:
         return tool_rounds, None, False, ""
-    pending = _drain_pending_deferred_tool_calls(agent, params, tool_rounds)
+    if park:
+        pending = yield from _drain_pending_deferred_tool_calls_steps(agent, params, tool_rounds, park=True)
+    else:
+        pending = _drain_pending_deferred_tool_calls(agent, params, tool_rounds)
     if pending is None:
         return tool_rounds, None, False, ""
     return pending.tool_rounds, pending.final_response, True, pending.final_prompt
@@ -2398,6 +2407,10 @@ def _drain_pending_deferred_tool_calls(
     params: ToolLoopExecuteParams,
     tool_rounds: int,
 ) -> _PendingDeferredToolDrainResult | None:
+    return finish_immediate_steps(_drain_pending_deferred_tool_calls_steps(agent, params, tool_rounds, park=False))
+
+
+def _drain_pending_deferred_tool_calls_steps(agent, params, tool_rounds, *, park):
     pending_calls = _pop_pending_deferred_tool_calls(params)
     if not pending_calls:
         return None
@@ -2413,19 +2426,20 @@ def _drain_pending_deferred_tool_calls(
         # prompt 会是上一轮的（跨请求配对）。这里只传递归属，不改任何裁决。
         return _PendingDeferredToolDrainResult(tool_rounds, final_response, final_prompt)
     next_round = tool_rounds + 1
-    next_round, final_response = _run_tool_round(
+    round_request = ToolRoundExecutionRequest(
         agent,
-        ToolRoundExecutionRequest(
-            agent,
-            params,
-            next_round,
-            ModelResponse(text="[PENDING_DEFERRED_TOOL_CALLS]", backend="tool_loop"),
-            pending_calls,
-            partial(execute_one_tool_call, agent),
-            partial(_record_tool_call, agent),
-            _deferred_drain_prompt(agent, params),
-        ),
+        params,
+        next_round,
+        ModelResponse(text="[PENDING_DEFERRED_TOOL_CALLS]", backend="tool_loop"),
+        pending_calls,
+        partial(execute_one_tool_call, agent),
+        partial(_record_tool_call, agent),
+        _deferred_drain_prompt(agent, params),
     )
+    if park:
+        next_round, final_response = yield from _run_tool_round_steps(agent, round_request, park=True)
+    else:
+        next_round, final_response = _run_tool_round(agent, round_request)
     return _PendingDeferredToolDrainResult(next_round, final_response)
 
 
@@ -2596,6 +2610,10 @@ def _response_action(agent, loop_params: ToolLoopExecuteParams, response, repair
 # LLM: 工具请求的执行、记账回调绑定同一 agent；只按 typed interrupt、预算和显式硬门收口，需同步核对工具及中断测试。
 # 函数用途: 运行一批工具并更新原账，硬边界命中时请求模型收口；普通可恢复失败留在当前循环内返工。
 def _tool_step_or_limit(agent, request: _ToolStepRequest):
+    return finish_immediate_steps(_tool_step_or_limit_steps(agent, request, park=False))
+
+
+def _tool_step_or_limit_steps(agent, request: _ToolStepRequest, *, park):
     if is_interrupted():
         return (
             request.current_prompt,
@@ -2618,19 +2636,20 @@ def _tool_step_or_limit(agent, request: _ToolStepRequest):
         )
         return final_prompt, final_response, request.tool_rounds
     next_round = request.tool_rounds + 1
-    next_round, final_response = _run_tool_round(
+    round_request = ToolRoundExecutionRequest(
         agent,
-        ToolRoundExecutionRequest(
-            agent,
-            request.params,
-            next_round,
-            request.action.response,
-            request.action.calls,
-            partial(execute_one_tool_call, agent),
-            partial(_record_tool_call, agent),
-            request.current_prompt,
-        ),
+        request.params,
+        next_round,
+        request.action.response,
+        request.action.calls,
+        partial(execute_one_tool_call, agent),
+        partial(_record_tool_call, agent),
+        request.current_prompt,
     )
+    if park:
+        next_round, final_response = yield from _run_tool_round_steps(agent, round_request, park=True)
+    else:
+        next_round, final_response = _run_tool_round(agent, round_request)
     # 这里处理部署者显式开启的 hard_failure_halt，以及子代理授权阶段同码连续失败收口。默认同类失败只会把
     # 结构化错误和换路提示交还模型，不会设置 repeated_failure_halt。
     if request.params.repeated_failure_halt is not None:
@@ -2698,7 +2717,14 @@ def _user_input_yield_response(agent) -> ModelResponse:
 # LLM: 执行普通工具轮后只处理真实转换；创建子代理不会再触发隐式等待或按产物推断轮结束。
 # 函数用途: 运行工具并保存完整配对；必要输入只追加原零工具表达，不再执行业务或直接返回空正文。
 def _run_tool_round(agent, request: ToolRoundExecutionRequest):
-    execute_tool_round(request)
+    return finish_immediate_steps(_run_tool_round_steps(agent, request, park=False))
+
+
+def _run_tool_round_steps(agent, request: ToolRoundExecutionRequest, *, park):
+    if park:
+        yield from execute_tool_round_steps(request, park=True)
+    else:
+        execute_tool_round(request)
     update_runtime_fact_progress_if_enabled(agent, request.params, tool_round=request.tool_rounds)
     append_tool_guardrail_action_block_hint(request)
     # 检索完备性软引导(R5b/R6c 实锤):同一工具系统失败达阈值即提醒枚举未试渠道。

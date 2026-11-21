@@ -892,6 +892,10 @@ class ToolRegistry:
         self.operation_store = params.operation_store
         self.operation_store_required = params.operation_store_required
         self.operation_owner_id = str(params.operation_owner_id or "local/main").strip()
+        owner = self._plugin_owner
+        self._operation_owner_root = (
+            owner.home_dir.resolve() if owner is not None and owner.owner_id == self.operation_owner_id else None
+        )
         self.approval_mode_reader = params.approval_mode_reader
         self.plugin_gate_reviewer = params.plugin_gate_reviewer
         self.retrieval_limit = params.retrieval_limit
@@ -1296,6 +1300,7 @@ class ToolRegistry:
                 operation_store=self.operation_store,
                 operation_store_required=self.operation_store_required,
                 operation_owner_id=self.operation_owner_id,
+                operation_owner_root=self._operation_owner_root,
                 owner_type=self.owner_type,
                 trusted_run_context=trusted_run_context,
                 business_actor=business_actor,

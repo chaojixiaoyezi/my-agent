@@ -17,7 +17,7 @@ from functools import partial
 from operator import attrgetter
 from typing import ClassVar, Literal
 
-from .tool_wait_input import await_tool_futures, flush_resume_inputs, submit_wait_item
+from .tool_wait_input import await_tool_futures_steps, flush_resume_inputs, submit_wait_item
 from .tool_wait_input import enabled as wait_input_reply_enabled
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,7 @@ def _must_propagate_round_exception(exc: BaseException) -> bool:
 
 from ...backends import ModelResponse
 from ...common import hot_json
+from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_frozen, fast_replace
 from ...concurrency.interrupt import is_interrupted, register_interrupt_callback
 from ...contracts.model_call_ledger import (
@@ -266,6 +267,10 @@ class _ToolRoundProgress:
 # LLM: 每段原位绑定实时Compact/描述查询，保留provider顺序与审批；已完成工具轮末由宿主受限入口刷新方法目录。
 # 函数用途: 执行一轮 canonical 工具调用，保留只读并发段和顺序屏障，为执行、拒绝、延后与取消写入配对 ToolResult。
 def execute_tool_round(request: ToolRoundExecutionRequest) -> bool:
+    return finish_immediate_steps(execute_tool_round_steps(request, park=False))
+
+
+def execute_tool_round_steps(request: ToolRoundExecutionRequest, *, park=True):
     from ..runtime.capability_refresh import refresh_subagent_capabilities
     request = fast_replace(request, params=refresh_subagent_capabilities(request.agent, request.params))
     before_context_count = len(getattr(request.params, "tool_context", []) or [])
@@ -292,23 +297,25 @@ def execute_tool_round(request: ToolRoundExecutionRequest) -> bool:
             describe_call=partial(_describe_round_call_concurrency, request),
         )
         if parallel_end - position >= 2:
-            position = _execute_parallel_step(
+            position = yield from _execute_parallel_step(
                 request,
                 calls,
                 position,
                 parallel_end,
                 before_context_count,
                 progress,
+                park=park,
             )
             if progress.deferred_reason:
                 break
             continue
-        _execute_serial_step(
+        yield from _execute_serial_step(
             request,
             calls,
             position,
             before_context_count,
             progress,
+            park=park,
         )
         if progress.deferred_reason:
             break
@@ -482,21 +489,21 @@ def _execute_parallel_step(
     parallel_end: int,
     before_context_count: int,
     progress: _ToolRoundProgress,
-) -> int:
-    outcomes = _execute_parallel_segment(
+    *,
+    park: bool,
+):
+    outcomes = yield from _execute_parallel_segment_steps(
         request,
         calls[position:parallel_end],
         start_idx=position + 1,
         bulkhead=True,
+        park=park,
     )
     transition_index = 0
     for outcome_idx, outcome_call, started_at, execution in outcomes:
         try:
-            execution = _resolve_tool_approval(
-                request,
-                outcome_idx,
-                outcome_call,
-                execution,
+            execution = yield from _resolve_tool_approval_steps(
+                request, outcome_idx, outcome_call, execution, park=park,
             )
         except _MUST_PROPAGATE_TOOL_EXCEPTIONS:
             raise
@@ -569,7 +576,9 @@ def _execute_serial_step(
     position: int,
     before_context_count: int,
     progress: _ToolRoundProgress,
-) -> None:
+    *,
+    park: bool,
+):
     idx = position + 1
     call = calls[position]
     started_at = time.monotonic()
@@ -585,16 +594,16 @@ def _execute_serial_step(
             )
         else:
             started_emitted = True
-            execution = _execute_owned_serial(request,
+            execution = yield from _execute_owned_serial_steps(request,
                 ToolCallExecuteParams(
                     request.params,
                     request.tool_rounds,
                     idx,
                     call,
                     model_call=_model_visible_call(request, idx, call),
-                ), emit_started=True,
+                ), emit_started=True, park=park,
             )
-            execution = _resolve_tool_approval(request, idx, call, execution)
+            execution = yield from _resolve_tool_approval_steps(request, idx, call, execution, park=park)
     except _MUST_PROPAGATE_TOOL_EXCEPTIONS:
         raise
     except Exception as exc:
@@ -687,6 +696,12 @@ def _resolve_tool_approval(
     original_call: ToolCall,
     execution: ToolExecution,
 ) -> ToolExecution:
+    return finish_immediate_steps(_resolve_tool_approval_steps(
+        request, idx, original_call, execution, park=False,
+    ))
+
+
+def _resolve_tool_approval_steps(request, idx, original_call, execution, *, park):
     if execution.decision.status != "ask":
         return execution
     if (closed := _closed_admission_execution(request, original_call)) is not None:
@@ -717,7 +732,9 @@ def _resolve_tool_approval(
         decision = ToolApprovalDecision(approval_request.permission_id, "cancelled")
     elif time.time() >= approval_deadline(approval_request):
         decision = ToolApprovalDecision(approval_request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT")
-    return _apply_tool_approval_decision(request, idx, original_call, execution, approval_request, decision)
+    return (yield from _apply_tool_approval_decision(
+        request, idx, original_call, execution, approval_request, decision, park=park,
+    ))
 
 
 # LLM: consumer在工具许可外等待；原纯退休异常同对象穿透，其它故障沿原unavailable路径。
@@ -748,7 +765,7 @@ def _consume_tool_approval(request, execution, approval_request, consumer):
 
 # LLM: 批准后仍原绑定/actor重入唯一executor；关门不写批准，拒绝/无人审批事实不改变。
 # 函数用途: 落本轮内存审批绑定并执行或拒绝同一调用。
-def _apply_tool_approval_decision(request, idx, original_call, execution, approval_request, decision):
+def _apply_tool_approval_decision(request, idx, original_call, execution, approval_request, decision, *, park):
     if decision.approved:
         if (closed := _closed_admission_execution(request, original_call)) is not None:
             return carry_gate_decisions(execution, closed)  # 等审批期间宿主停机关门：批准了也不再执行
@@ -758,15 +775,16 @@ def _apply_tool_approval_decision(request, idx, original_call, execution, approv
         approved_actions.append(
             approval_request.approved_binding(decision)
         )
-        resumed = _execute_owned_serial(request,
-            ToolCallExecuteParams(
+        resumed = yield from _execute_owned_serial_steps(
+            request, ToolCallExecuteParams(
                 request.params,
                 request.tool_rounds,
                 idx,
                 original_call,
                 model_call=_model_visible_call(request, idx, original_call),
                 actor=request.actor,
-            )
+            ),
+            park=park,
         )
         resumed = _with_applied_approval_fact(
             resumed,
@@ -1026,6 +1044,12 @@ def _execute_parallel_segment(
     start_idx: int,
     bulkhead: bool = False,
 ) -> list[tuple[int, ToolCall, float, ToolExecution]]:
+    return finish_immediate_steps(_execute_parallel_segment_steps(
+        request, calls, start_idx=start_idx, bulkhead=bulkhead, park=False,
+    ))
+
+
+def _execute_parallel_segment_steps(request, calls, *, start_idx, bulkhead, park):
     context = _capture_parallel_thread_context(request.agent)
     scheduler = scheduler_for_agent(request.agent)
     items = [_round_work_item(request, start_idx + offset, call, context, scheduler is not None, bulkhead=bulkhead)
@@ -1033,24 +1057,23 @@ def _execute_parallel_segment(
     token = getattr(request.params, "cancellation_token", None)
     cancel = getattr(token, "cancel", None)
     callback = (lambda: cancel("interrupted")) if callable(cancel) else (lambda: None)
+    waiting = wait_input_reply_enabled(request)
     with register_interrupt_callback(callback):
         if scheduler is not None:
-            if wait_input_reply_enabled(request):
-                return execute_work_items(items, partial(_submit_round_item, request, scheduler),
-                    await_futures=partial(await_tool_futures, request,
-                        before_input_error=partial(_record_completed_before_input_error, request)))
-            return execute_work_items(items, partial(_submit_round_item, request, scheduler))
-        if wait_input_reply_enabled(request):
-            return await_tool_futures(request, [submit_wait_item(item) for item in items],
-                before_input_error=partial(_record_completed_before_input_error, request))
-        with ThreadPoolExecutor(
-            max_workers=len(items),
-            thread_name_prefix="my-agent-tool",
-        ) as pool:
-            futures = [pool.submit(item.captured_context.run, item.run) for item in items]
-            return (await_tool_futures(request, futures,
-                        before_input_error=partial(_record_completed_before_input_error, request)) if wait_input_reply_enabled(request)
-                    else [future.result() for future in futures])
+            submit = partial(_submit_round_item, request, scheduler)
+            if not (park or waiting):
+                return execute_work_items(items, submit)
+            futures = execute_work_items(items, submit, await_futures=list)
+        elif park or waiting:
+            futures = [submit_wait_item(item) for item in items]
+        else:
+            with ThreadPoolExecutor(max_workers=len(items), thread_name_prefix="my-agent-tool") as pool:
+                futures = [pool.submit(item.captured_context.run, item.run) for item in items]
+                return [future.result() for future in futures]
+        return (yield from await_tool_futures_steps(
+            request, futures, before_input_error=partial(_record_completed_before_input_error, request),
+            park=park,
+        ))
 
 
 # LLM: 优先读工具ConcurrencyPolicy声明（支持ToolRuntimeSnapshot.runtime及映射表），同时兼容内置轻量控制集；wait、退休名、畸形动作和模型priority不获额外槽。
@@ -1175,6 +1198,12 @@ def _execute_parallel_call(
 # LLM: 串行与批准重试共用单项边界及控制通道；启用等待答复时使用工作线程，并同步工作区晋升。
 # 函数用途: 为一条原执行请求安装可选owner额度和始终复用的独立SQLite作用域。
 def _execute_owned_serial(request, work, *, emit_started=False):
+    return finish_immediate_steps(_execute_owned_serial_steps(
+        request, work, emit_started=emit_started, park=False,
+    ))
+
+
+def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
     started_at = time.monotonic()
 
     def record_before_input_error(results, error):
@@ -1182,31 +1211,26 @@ def _execute_owned_serial(request, work, *, emit_started=False):
             [(work.idx, work.call, started_at, results[0])], error)
 
     scheduler = scheduler_for_agent(request.agent)
-    waiting = wait_input_reply_enabled(request)
+    waiting = park or wait_input_reply_enabled(request)
     context = _capture_parallel_thread_context(request.agent) if scheduler is not None or waiting else None
     promoted = []
     invoke = partial(_owned_serial_call, request, work, context, emit_started, scheduler is not None, promoted)
     item = ToolWorkItem(work.call.call_id, invoke, getattr(request.params, "cancellation_token", None),
                        lambda: _synthetic_execution(work.call, _interrupted_result(work.call), "CANCELLED"), True,
                        priority='control' if _is_control_lane_call(work.call, _request_tool_snapshot(request)) else 'normal')
-    if scheduler is None:
-        if not waiting:
-            return item.run()
-        token = getattr(request.params, "cancellation_token", None)
-        cancel = getattr(token, "cancel", None)
-        # 等待线程不继承主 runner 的中断旗；用同一令牌将精确停止传给已启动的工具。
-        with register_interrupt_callback(lambda: cancel("interrupted") if callable(cancel) else None):
-            execution = await_tool_futures(request, [submit_wait_item(item)],
-                before_input_error=record_before_input_error)[0]
-        if promoted and promoted[-1] is not None:
-            request.agent._current_run_task_workspace = promoted[-1]
-        return execution
+    if scheduler is None and not waiting:
+        return item.run()
     token = getattr(request.params, "cancellation_token", None)
     cancel = getattr(token, "cancel", None)
     with register_interrupt_callback(lambda: cancel("interrupted") if callable(cancel) else None):
-        future = _submit_round_item(request, scheduler, item)
-        execution = await_tool_futures(request, [future],
-            before_input_error=record_before_input_error)[0] if waiting else future.result()
+        future = submit_wait_item(item) if scheduler is None else _submit_round_item(request, scheduler, item)
+        if waiting:
+            executions = yield from await_tool_futures_steps(
+                request, [future], before_input_error=record_before_input_error, park=park,
+            )
+            execution = executions[0]
+        else:
+            execution = future.result()
     if promoted and promoted[-1] is not None:
         request.agent._current_run_task_workspace = promoted[-1]
     return execution

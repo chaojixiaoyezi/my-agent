@@ -117,6 +117,7 @@ class ToolExecutorRequest:
     operation_store: object | None = None
     operation_store_required: bool = True
     operation_owner_id: str = "local/main"
+    operation_owner_root: Path | None = field(default=None, kw_only=True)
     owner_type: str = "main_agent"
     trusted_run_context: dict[str, object] | None = None
     required_action: object | None = None
@@ -1125,6 +1126,7 @@ def _invoke_with_operation_policy(
             attempt_id=call.attempt_id,
             redacted_input=redacted_input,
             settled_effect_outcome="none" if decision.resolved_effect == "read_only" else "committed",
+            renewal_owner_root=request.operation_owner_root,
         )
     )
 

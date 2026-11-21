@@ -1,4 +1,4 @@
-"""在模型等待期间保存原 Gateway 请求执行权，执行池只运行可推进的片段。"""
+"""在模型或工具等待期间保存原 Gateway 请求执行权。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from ..concurrency.interrupt import (
     close_continuation_interrupt,
     continuation_interrupt_scope,
 )
+from ..concurrency.work_item_pool import ParkedFutureGroup
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import gateway_worker_busy
 from .io import read_json_snapshot, try_gateway_turn_transition, update_json_file_atomic
@@ -136,15 +137,32 @@ class _RequestContinuation:
         return True
 
     def _release_physical_item(self) -> None:
-        if self.parked.started:
+        if isinstance(self.parked, ParkedFutureGroup) or self.parked.started:
             return
         if not self.interrupt.cancelled and not self._record("prepared"):
             return
         # 已取消的预备工作项在精确中断句柄下结算，不会发出模型请求。
         self.parked.start()
 
+    def _prepare_tool_wait(self) -> bool:
+        if not self.interrupt.cancelled:
+            report = read_json_snapshot(self.claim.path, context="gateway.tool_continuation")
+            if report.load_error and not self.parked.exited():
+                self.retry_at = time.monotonic() + _READ_RETRY_SECONDS
+                return False
+            if (report.load_error or not _claim_matches(self.claim, report.payload)
+                    or report.payload.get("cancel_requested") is True):
+                self.interrupt.cancel()
+        if not self.parked.ready():
+            return False
+        # 到期已获本轮推进资格。须等业务片重设期限，避免旧期限反复抢回探测车道。
+        self.outcome = True
+        return True
+
     def _prepare(self) -> bool:
         self.retry_at = 0.0
+        if isinstance(self.parked, ParkedFutureGroup):
+            return self._prepare_tool_wait()
         if not self.interrupt.cancelled:
             report = read_json_snapshot(self.claim.path, context="gateway.model_continuation")
             if report.load_error:

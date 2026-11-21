@@ -9,7 +9,8 @@ import time
 from concurrent.futures import Future, TimeoutError
 from dataclasses import is_dataclass, replace
 
-from ...concurrency.work_item_pool import TOOL_WAIT_POOL
+from ...concurrency.interrupt import is_interrupted
+from ...concurrency.work_item_pool import TOOL_WAIT_POOL, ParkedFutureGroup
 
 _LOG = logging.getLogger(__name__)
 
@@ -36,42 +37,68 @@ def submit_wait_item(item):
     return future
 
 
+def _wait_item_worker(future):
+    return getattr(future, "_tool_wait_worker", None)
+
+
 def enabled(request):
     return (getattr(getattr(request.agent, 'config', None), 'tool_wait_input_reply_enabled', True) is True
             and getattr(request.params, 'consume_pending_turn_input', True) is not False)
 
 
 def await_tool_futures(request, futures, *, input_reply=None, before_input_error=None):
-    """不取消/替换Future，不造ToolResult；输入处理失败也等原物理工作完成并保留结果。"""
+    from ...common.continuation import finish_immediate_steps
+
+    return finish_immediate_steps(await_tool_futures_steps(
+        request, futures, input_reply=input_reply, before_input_error=before_input_error, park=False,
+    ))
+
+
+def await_tool_futures_steps(request, futures, *, input_reply=None, before_input_error=None, park=True):
+    """维持 provider 顺序；工具结果可见前，先确认原工作项实际结清。"""
     reply = input_reply or reply_to_pending_input
     failed = False
     input_error = None
     next_input_probe = 0.0
     try:
-        for future in futures:
-            while not future.done():
+        if park:
+            wait = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
+            while not wait.exited():
+                token = getattr(request.params, "cancellation_token", None)
+                can_probe = (enabled(request) and not failed and not is_interrupted()
+                             and not getattr(token, "cancelled", False))
+                wait.deadline = max(time.monotonic() + 0.1, next_input_probe) if can_probe else None
+                yield wait
+                if wait.exited() or wait.deadline is None or time.monotonic() < wait.deadline:
+                    continue
+                if is_interrupted() or getattr(token, "cancelled", False):
+                    continue
                 try:
-                    future.result(timeout=0.1)
-                except TimeoutError:
-                    token = getattr(request.params, 'cancellation_token', None)
-                    if (enabled(request) and not failed and not getattr(token, 'cancelled', False)
-                            and time.monotonic() >= next_input_probe):
-                        next_input_probe = time.monotonic() + 0.5
-                        try:
-                            reply(request)
-                        except Exception as error:
-                            from .round_execution import _must_propagate_round_exception
-                            if _must_propagate_round_exception(error):
-                                input_error = error
-                            _LOG.warning('TOOL_WAIT_INPUT_REPLY_FAILED effect=tool_still_running error_type=%s error=%s',
-                                         type(error).__name__, str(error)[:240])
-                            failed = True
-                # 工具自身异常不在这里消费；最终仍由原收集顺序传播。
-                except Exception:
-                    break
+                    reply(request)
+                except Exception as error:
+                    input_error = _report_input_reply_error(error)
+                    failed = True
+                next_input_probe = time.monotonic() + 0.5
+        else:
+            for future in futures:
+                while not future.done():
+                    try:
+                        future.result(timeout=0.1)
+                    except TimeoutError:
+                        token = getattr(request.params, "cancellation_token", None)
+                        if (enabled(request) and not failed and not getattr(token, "cancelled", False)
+                                and time.monotonic() >= next_input_probe):
+                            next_input_probe = time.monotonic() + 0.5
+                            try:
+                                reply(request)
+                            except Exception as error:
+                                input_error = _report_input_reply_error(error)
+                                failed = True
+                    except Exception:
+                        break
         results = [future.result() for future in futures]
         if input_error is not None:
-            # 已启动工具的真实结果先交原轮次按序记账；输入失源不能把物理成功变成未执行或丢掉回执。
+            # 已启动工具的真实结果先交原轮次按序记账。
             if before_input_error is not None:
                 try:
                     before_input_error(results, input_error)
@@ -90,10 +117,18 @@ def await_tool_futures(request, futures, *, input_reply=None, before_input_error
             try:
                 future.result()
             except BaseException:
-                pass  # 原结果/异常已按原顺序处理；这里只等物理退出，不能替换首因。
-            worker = getattr(future, '_tool_wait_worker', None)
+                pass  # 物理结清不能替换原结果或首因。
+            worker = _wait_item_worker(future)
             if worker is not None:
                 worker.join()
+
+
+def _report_input_reply_error(error):
+    from .round_execution import _must_propagate_round_exception
+
+    _LOG.warning('TOOL_WAIT_INPUT_REPLY_FAILED effect=tool_still_running error_type=%s error=%s',
+                 type(error).__name__, str(error)[:240])
+    return error if _must_propagate_round_exception(error) else None
 
 
 def _reply_params(params):
