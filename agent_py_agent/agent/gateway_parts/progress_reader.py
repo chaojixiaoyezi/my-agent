@@ -442,8 +442,24 @@ def _read_sealed_progress(paths, candidates):
         raise ProgressArchiveUnavailable("progress_archive_unavailable") from error
 
 
-def _open_loose_progress(path: Path) -> tuple[BinaryIO, os.stat_result]:
+def _open_loose_progress(root: Path, path: Path, *, strict: bool) -> tuple[BinaryIO, os.stat_result]:
     """打开原子移动或追加的普通文件，拒绝 FIFO 和符号链接。"""
+    if strict:
+        from ..common.nofollow_fs import NoFollowPathError, open_readonly_file_beneath
+
+        relative = path.relative_to(root).parts
+        try:
+            descriptor = open_readonly_file_beneath(root, relative)
+        except NoFollowPathError as error:
+            if not error.transient_open_race:
+                raise
+            descriptor = open_readonly_file_beneath(root, relative)
+        try:
+            current = os.fstat(descriptor)
+            return os.fdopen(descriptor, "rb"), current
+        except BaseException:
+            os.close(descriptor)
+            raise
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ProgressArchiveUnavailable("invalid_progress_source")
@@ -459,7 +475,7 @@ def _open_loose_progress(path: Path) -> tuple[BinaryIO, os.stat_result]:
 
 
 @contextmanager
-def _request_progress_source(paths, request_id, *, snapshot=None):
+def _request_progress_source(paths, request_id, *, snapshot=None, strict=False):
     if (not isinstance(request_id, str) or not request_id
             or request_id in {".", ".."} or any(c in request_id for c in ("/", "\\", ":", "\x00"))):
         raise ProgressArchiveUnavailable("invalid_progress_request_id")
@@ -467,7 +483,7 @@ def _request_progress_source(paths, request_id, *, snapshot=None):
     candidates = (*gateway_chunk_path_candidates(origin), paths.responses / origin.name)
     for path in candidates:
         try:
-            handle, info = _open_loose_progress(path)
+            handle, info = _open_loose_progress(paths.root, path, strict=strict)
         except FileNotFoundError:
             continue
         except OSError as error:
@@ -493,9 +509,9 @@ def _request_progress_source(paths, request_id, *, snapshot=None):
 
 
 @contextmanager
-def open_request_progress(paths, request_id, *, snapshot=None):
+def open_request_progress(paths, request_id, *, snapshot=None, strict=False):
     """读取调用方已鉴权的原始进度，同一游标可跨松散与封存正文。"""
-    with _request_progress_source(paths, request_id, snapshot=snapshot) as (handle, _):
+    with _request_progress_source(paths, request_id, snapshot=snapshot, strict=strict) as (handle, _):
         yield handle
 
 
