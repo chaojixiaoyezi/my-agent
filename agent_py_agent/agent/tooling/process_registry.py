@@ -22,6 +22,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
+from weakref import WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
 from ..common.json_io import read_json_object
@@ -410,14 +411,10 @@ def _test_session_identity_matches(entry, payload) -> bool:
 # LLM: 只移除指定规范目录和 session 缓存；无目录时只接受唯一匹配，保留原 host 句柄回收责任，不写 Store 或发信号。
 # 函数用途: 让测试仅清掉已到期会话，不破坏其它 owner 或仍有效的共享 fixture 查找索引。
 def _forget_cached_process_session(registry, session_id: str, store_root) -> None:
-    root = str(Path(store_root).expanduser().resolve(strict=False)) if store_root else None
-    with registry._lock:
-        keys = [key for key in registry._processes if key[1] == session_id and (root is None or key[0] == root)]
-        if root is None and len(keys) != 1:
-            return
-        registry._drain_pending_reap_locked()
-        for key in keys:
-            registry._discard_cached_locked(key)
+    root = registry._resolve_root(session_id, store_root)
+    if root is not None:
+        with registry._root_lock(root):
+            registry._discard_cached((root, session_id))
 
 
 # LLM: 日志观测只携读取事实，不能决定进程状态或扩大路径权限；正文与元数据分开，避免再造输出归档。
@@ -493,15 +490,33 @@ class ProcessRegistry:
     def __init__(self) -> None:
         self._processes: dict[tuple[str, str], BackgroundProcess] = {}
         self._lock = threading.Lock()
+        self._root_locks: WeakValueDictionary[str, Any] = WeakValueDictionary()
         self._pending_reap: list[subprocess.Popen[str]] = []
 
-    # LLM: 必须持registry锁；只poll已有本地Popen，最多64项，不按PID重建句柄或操作业务child组长。
-    # 函数用途: 顺带回收已经物理退出的host，仍活着的句柄继续留在内存列表。
-    def _drain_pending_reap_locked(self) -> None:
-        self._pending_reap[:] = [proc for proc in self._pending_reap if proc.poll() is None]
+    def _resolve_root(self, session_id: str, store_root: str | Path | None) -> str | None:
+        if store_root:
+            return str(Path(store_root).expanduser().resolve(strict=False))
+        with self._lock:
+            matches = [root for root, sid in self._processes if sid == session_id]
+        return matches[0] if len(matches) == 1 else None
 
-    # LLM: 只reap本Registry持有的外层host；终态最多等50ms，移除只poll；去重上限64，满额明确报错由调用方保留原记录，不发信号。
-    # 函数用途: 等待host在写终态后真正退出，暂未退出时把回收责任留给下次Registry操作。
+    def _root_lock(self, root: str):
+        # 返回值在整个 with 块持强引用，空闲目录的锁随最后一个调用释放。
+        with self._lock:
+            lock = self._root_locks.get(root)
+            if lock is None:
+                lock = threading.RLock()
+                self._root_locks[root] = lock
+            return lock
+
+    def _drain_pending_reap(self) -> None:
+        with self._lock:
+            candidates = tuple(self._pending_reap)
+        done = {id(proc) for proc in candidates if proc.poll() is not None}
+        if done:
+            with self._lock:
+                self._pending_reap[:] = [proc for proc in self._pending_reap if id(proc) not in done]
+
     def _reap_popen_or_retain_locked(self, proc: subprocess.Popen[str] | None, *, wait_seconds: float = 0.05) -> None:
         if proc is None:
             return
@@ -509,20 +524,26 @@ class ProcessRegistry:
             with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
                 proc.wait(timeout=wait_seconds)
         if proc.poll() is not None:
-            self._pending_reap[:] = [pending for pending in self._pending_reap if pending is not proc]
-        elif all(pending is not proc for pending in self._pending_reap):
-            self._drain_pending_reap_locked()
-            if len(self._pending_reap) >= 64:
-                raise RuntimeError("managed host reap capacity exhausted")
-            self._pending_reap.append(proc)
+            self._drain_pending_reap()
+            return
+        self._drain_pending_reap()
+        with self._lock:
+            if all(pending is not proc for pending in self._pending_reap):
+                if len(self._pending_reap) >= 64:
+                    raise RuntimeError("managed host reap capacity exhausted")
+                self._pending_reap.append(proc)
 
-    # LLM: 必须持registry锁；先移交本地host句柄再撤缓存，满额异常时原记录不动；未终态也仅poll，不更新存储或发信号。
-    # 函数用途: 安全移除一条内存记录，避免权威缺失、裁剪或枚举刷新时漏掉host回收。
-    def _discard_cached_locked(self, key: tuple[str, str]) -> BackgroundProcess | None:
-        old = self._processes.get(key)
+    def retain_child_reap(self, process: subprocess.Popen) -> None:
+        """保留本进程的直接子进程句柄；后台核验只回收该句柄，不重发信号。"""
+        self._reap_popen_or_retain_locked(process, wait_seconds=0)
+
+    def _discard_cached(self, key: tuple[str, str]) -> BackgroundProcess | None:
+        with self._lock:
+            old = self._processes.get(key)
         if old is not None:
             self._reap_popen_or_retain_locked(old.process, wait_seconds=0.0)
-            self._processes.pop(key, None)
+            with self._lock:
+                self._processes.pop(key, None)
         return old
 
     # LLM: 原记录必须已经提交；附加 Popen 不新建 ID 或重写生命周期，实例不符明确拒绝。
@@ -530,7 +551,8 @@ class ProcessRegistry:
     def attach(self, payload: dict[str, object], process: subprocess.Popen, store_root: Path) -> BackgroundProcess:
         from .process_session_records import merge_process_record
 
-        with self._lock:
+        store_root = Path(store_root).expanduser().resolve(strict=False)
+        with self._root_lock(str(store_root)):
             record = self._visible_record_locked(str(payload["session_id"]), None, store_root)
             if record is None:
                 raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
@@ -551,7 +573,10 @@ class ProcessRegistry:
     # 函数用途: 获取当前有效会话，并检查托管进程是否失去控制。
     def get(self, session_id: str, access_scope: ProcessAccessScope | None = None,
             store_root: str | Path | None = None) -> BackgroundProcess | None:
-        with self._lock:
+        store_root = self._resolve_root(session_id, store_root)
+        if store_root is None:
+            return None
+        with self._root_lock(store_root):
             record = self._visible_record_locked(session_id, access_scope, store_root)
             if record is not None:
                 self._refresh_locked(record)
@@ -561,7 +586,7 @@ class ProcessRegistry:
     #   业务终态只对持有的外层host做有界reap；未退出则保留待回收，不改WNOWAIT或业务树清理顺序。
     # 函数用途: 更新失去托管的未知状态，或读取旧版本已经退出的命令结果。
     def _refresh_locked(self, record: BackgroundProcess) -> None:
-        self._drain_pending_reap_locked()
+        self._drain_pending_reap()
         if record.is_terminal():
             self._reap_popen_or_retain_locked(record.process, wait_seconds=0.05)
             return
@@ -580,7 +605,7 @@ class ProcessRegistry:
                         current = transaction.write({**current, "status": "unknown"})
                     self._cache_payload(current, Path(record.store_root))
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                self._discard_cached_locked((record.store_root, record.session_id))
+                self._discard_cached((record.store_root, record.session_id))
                 raise ProcessSessionAuthorityError(process_session_error_report(exc, "process_registry.refresh")) from exc
             return
         return_code = record.process.poll() if record.process is not None else None
@@ -603,7 +628,10 @@ class ProcessRegistry:
         """只观察已证明的同一执行，既不打开日志，也不调用含命令/路径的旧summary。"""
         from dataclasses import asdict
 
-        with self._lock:
+        store_root = self._resolve_root(session_id, store_root)
+        if store_root is None:
+            return None
+        with self._root_lock(store_root):
             record = self._visible_record_locked(session_id, access_scope, store_root)
             if record is None or not all(asdict(execution_scope).values()):
                 return None
@@ -656,78 +684,92 @@ class ProcessRegistry:
     # 函数用途: 列出当前范围的后台会话，并单列损坏或恢复错误。
     def list_report(self, access_scope: ProcessAccessScope | None = None,
                     store_root: str | Path | None = None) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
-        with self._lock:
-            self._drain_pending_reap_locked()
-            roots = {str(Path(store_root).resolve())} if store_root else {rec.store_root for rec in self._processes.values()}
-            errors = []
-            for root in roots:
-                errors.extend(self._hydrate_store_locked(root))
-            records = [rec for rec in self._processes.values() if (access_scope is None or
-                       rec.persisted_snapshot.get("activation_scope") is None and rec.access_scope == access_scope)
-                       and _record_matches_store(rec, store_root)]
-            for record in records:
-                self._refresh_locked(record)
-            records.sort(key=lambda item: (item.is_terminal(), -item.started_at))
-            return [record.to_summary() for record in records], errors
+        self._drain_pending_reap()
+        if store_root:
+            roots = (str(Path(store_root).expanduser().resolve(strict=False)),)
+        else:
+            with self._lock:
+                roots = tuple({root for root, _sid in self._processes})
+        errors = []
+        records = []
+        for root in roots:
+            payloads, read_errors = ProcessSessionStore(root).list_records()
+            errors.extend(read_errors)
+            for payload in payloads:
+                record = BackgroundProcess.from_record(payload, store_root=Path(root))
+                if access_scope is None or (
+                    payload.get("activation_scope") is None and record.access_scope == access_scope
+                ):
+                    records.append(record)
+        records.sort(key=lambda item: (item.is_terminal(), -item.started_at))
+        return [record.to_summary() for record in records], errors
+
+    def list_page(
+        self, scope: ProcessAccessScope, store_root: str | Path, *, limit: int, cursor: str = ""
+    ) -> tuple[list[dict[str, Any]], list[dict[str, object]], str]:
+        self._drain_pending_reap()
+        store = ProcessSessionStore(store_root)
+        page = store.list_page(scope, limit=limit, cursor=cursor)
+        rows = [BackgroundProcess.from_record(record, store_root=store.root).to_summary() for record in page.records]
+        return rows, page.load_errors, page.next_cursor
 
     # LLM: v2/v3 精确冻结一个 ID 再锁外清理；业务范围不得访问共享激活，launcher 绝不参与终止。
     # 函数用途: 停止显式指定的会话；只有可信树退出回执才报告已停止。
     def kill(self, session_id: str, access_scope: ProcessAccessScope | None = None,
              store_root: str | Path | None = None) -> dict[str, Any] | None:
-        with self._lock:
+        store_root = self._resolve_root(session_id, store_root)
+        if store_root is None:
+            return None
+        with self._root_lock(store_root):
             record = self._visible_record_locked(session_id, access_scope, store_root)
             if record is None:
                 return None
             payload, process = record.to_record(), record.process
             root = Path(record.store_root)
-        if payload["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS:
-            from .process_session_cleanup import stop_process_session
+            if payload["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS:
+                from .process_session_cleanup import stop_process_session
 
-            cleanup = stop_process_session(ProcessSessionStore(root), payload, host_process=process)
-            if cleanup.authority_missing:
-                # 与旧版路径同一口径：权威记录不见了就是权威读不出，不是“停止未确认”（这时一个信号都没发）。
-                raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
-            with self._lock:
-                current = self._cache_payload(cleanup.record, root)
-                summary = current.to_summary()
-            stored_cleanup = (cleanup.record.get("termination") or {}).get("cleanup")
-            if isinstance(stored_cleanup, dict):
-                summary["termination"] = deepcopy(stored_cleanup)
-            else:
-                summary["termination"] = {
-                    "confirmed": cleanup.confirmed,
-                    "instances": [serialize_cleanup_receipt(r) for r in cleanup.terminations],
-                }
-            return summary
-        return self._kill_legacy(record, access_scope)
+                cleanup = stop_process_session(ProcessSessionStore(root), payload, host_process=process)
+                if cleanup.authority_missing:
+                    # 与旧版路径同一口径：权威记录不见了就是权威读不出，不是“停止未确认”（这时一个信号都没发）。
+                    raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
+                summary = BackgroundProcess.from_record(cleanup.record, store_root=root).to_summary()
+                stored_cleanup = (cleanup.record.get("termination") or {}).get("cleanup")
+                if isinstance(stored_cleanup, dict):
+                    summary["termination"] = deepcopy(stored_cleanup)
+                else:
+                    summary["termination"] = {
+                        "confirmed": cleanup.confirmed,
+                        "instances": [serialize_cleanup_receipt(r) for r in cleanup.terminations],
+                    }
+                return summary
+            return self._kill_legacy(record, access_scope)
 
     # LLM: 已发布 v1 仅按原 session 管理，不推导 task 身份；原出生标识必须传入终止快照边界。
     #   发信号之后的失败（第二次读记录出错，或记录已经不在了）一律改抛 ProcessSessionCleanupError：
     #   那时信号已经发出，可能已有副作用，不能让它退化成「发信号前失败」的 AuthorityError。
     # 函数用途: 保留旧记录的显式句柄停止，确认失败时不登记 killed。
     def _kill_legacy(self, record: BackgroundProcess, access_scope: ProcessAccessScope | None) -> dict[str, Any]:
-        with self._lock:
-            self._refresh_locked(record)
-            if record.is_terminal():
-                return {"session_id": record.session_id, "status": "already_exited" if record.status == "exited" else record.status,
-                        "exit_code": record.exit_code, "message": "进程已经结束，无需终止。"}
+        self._refresh_locked(record)
+        if record.is_terminal():
+            return {"session_id": record.session_id, "status": "already_exited" if record.status == "exited" else record.status,
+                    "exit_code": record.exit_code, "message": "进程已经结束，无需终止。"}
         receipt = terminate_process_tree(record.pid, record.process, expected_birth_token=record.pid_birth_token)
         # 信号已经发出：此后无论读记录还是持久化失败，都属于「清理结果未定」。捕获范围与托管路径 stop_process_session
         # 一致：旧格式写盘失败会直接抛 OSError / ValueError（write_json_file_atomic_unlocked、validate_process_record），
         # 不能逃出工具变成 TOOL_ERROR；ProcessSessionAuthorityError 本身属于 RuntimeError。
-        with self._lock:
-            try:
-                current = self._visible_record_locked(record.session_id, access_scope, record.store_root)
-                if current is None:
-                    raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
-                if receipt.confirmed:
-                    current.status, current.finished_at, current.exit_code = "killed", time.time(), receipt.return_code
-                    self._persist_locked(current)
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                raise self._legacy_cleanup_unresolved(record, receipt, exc) from exc
-            summary = current.to_summary()
-            summary.update(signal=receipt.method, termination=asdict(receipt))
-            return summary
+        try:
+            current = self._visible_record_locked(record.session_id, access_scope, record.store_root)
+            if current is None:
+                raise ProcessSessionAuthorityError({"error_type": "authority_missing"})
+            if receipt.confirmed and not current.is_terminal():
+                current.status, current.finished_at, current.exit_code = "killed", time.time(), receipt.return_code
+                self._persist_locked(current)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise self._legacy_cleanup_unresolved(record, receipt, exc) from exc
+        summary = current.to_summary()
+        summary.update(signal=receipt.method, termination=asdict(receipt))
+        return summary
 
     # LLM: 只把「已发信号之后」的权威故障翻译成 cleanup 语义，回执原样带上供人工核对；
     #   已确认的终止不会被降级成未发生，也不触发自动重做。
@@ -778,18 +820,13 @@ class ProcessRegistry:
     # 函数用途: 从权威目录读当前记录，再做访问身份比较。
     def _visible_record_locked(self, session_id: str, access_scope: ProcessAccessScope | None,
                                store_root: str | Path | None) -> BackgroundProcess | None:
-        if not store_root:
-            matches = [rec for rec in self._processes.values() if rec.session_id == session_id]
-            if len(matches) != 1:
-                return None
-            store_root = matches[0].store_root
-        root = Path(store_root).expanduser().resolve(strict=False)
+        root = Path(store_root)
         report = ProcessSessionStore(root).load(session_id)
         if report.load_error:
-            self._discard_cached_locked((str(root), session_id))
+            self._discard_cached((str(root), session_id))
             raise ProcessSessionAuthorityError(report.load_error)
         if not report.record:
-            cached = self._discard_cached_locked((str(root), session_id))
+            cached = self._discard_cached((str(root), session_id))
             if cached is not None and not cached.is_terminal():
                 raise ProcessSessionAuthorityError({"error_type": "active_authority_missing"})
             return None
@@ -803,7 +840,8 @@ class ProcessRegistry:
     # 函数用途: 刷新可信快照并兼容旧locale，阻止把旧Popen附给复用PID的新实例，不改写存储token。
     def _cache_payload(self, payload: dict[str, object], root: Path) -> BackgroundProcess:
         key = (str(root), str(payload["session_id"]))
-        cached = self._processes.get(key)
+        with self._lock:
+            cached = self._processes.get(key)
         fresh = BackgroundProcess.from_record(payload, store_root=root)
         if cached is not None:
             try:
@@ -821,22 +859,24 @@ class ProcessRegistry:
                 self._reap_popen_or_retain_locked(cached.process, wait_seconds=0.0)
             cached.__dict__.update(fresh.__dict__)
             return cached
-        self._processes[key] = fresh
+        with self._lock:
+            self._processes[key] = fresh
         return fresh
 
-    # LLM: 读取错误的记录从缓存撤下，健康子集来自同一次枚举；不可拿原缓存绕过恢复错误。
-    #   枚举中消失的记录仅非阻塞移交本地host句柄，不因记录缺失就终止仍活着的进程。
-    # 函数用途: 刷新一个规范目录的完整可读记录，并返回独立错误。
     def _hydrate_store_locked(self, store_root: str | Path) -> list[dict[str, object]]:
         root = Path(store_root).expanduser().resolve(strict=False)
-        records, errors = ProcessSessionStore(root).list_records()
-        present = {str(payload["session_id"]) for payload in records}
-        for key in list(self._processes):
-            if key[0] == str(root) and key[1] not in present:
-                self._discard_cached_locked(key)
-        for payload in records:
-            self._cache_payload(payload, root)
-        return errors
+        with self._root_lock(str(root)):
+            records, errors = ProcessSessionStore(root).list_records()
+            if errors:
+                return errors
+            present = {str(payload["session_id"]) for payload in records}
+            with self._lock:
+                missing = [key for key in self._processes if key[0] == str(root) and key[1] not in present]
+            for key in missing:
+                self._discard_cached(key)
+            for payload in records:
+                self._cache_payload(payload, root)
+            return errors
 
     # LLM: 此入口只写已发布 v1 的观察更新；v2/v3 必须在原事务重读，不能强换 revision 写旧缓存。
     # 函数用途: 保存旧会话终态并吸收实际提交结果。
@@ -850,11 +890,13 @@ class ProcessRegistry:
     #   先poll原待回收句柄，裁剪记录前将未退出host留待回收；不能改变业务终态或发信号。
     # 函数用途: 限制已完成缓存数量，并在本次启动所属的原目录裁剪历史。
     def _prune_finished_locked(self, store_root: Path) -> None:
-        self._drain_pending_reap_locked()
-        finished = [(key, rec) for key, rec in self._processes.items() if rec.is_terminal()]
+        self._drain_pending_reap()
+        with self._lock:
+            finished = [(key, rec) for key, rec in self._processes.items()
+                        if key[0] == str(store_root) and rec.is_terminal()]
         finished.sort(key=lambda item: item[1].finished_at or item[1].started_at)
         for key, _record in finished[:max(0, len(finished) - _MAX_FINISHED_COUNT)]:
-            self._discard_cached_locked(key)
+            self._discard_cached(key)
         ProcessSessionStore(store_root).prune_finished(_MAX_FINISHED_COUNT)
 
     # LLM: 精确 session/目录或唯一同名缓存才可撤下；沿原有界句柄回收，不写权威或发信号。
@@ -865,11 +907,12 @@ class ProcessRegistry:
     # LLM: 只丢本进程记录缓存；持有的host句柄只非阻塞poll并留待回收，不改持久记录或发信号。
     # 函数用途: 清除会话缓存，仍保留host的有界回收责任；测试负责显式结束自己创建的活资源。
     def clear(self) -> None:
+        self._drain_pending_reap()
         with self._lock:
-            self._drain_pending_reap_locked()
-            for record in self._processes.values():
-                self._reap_popen_or_retain_locked(record.process, wait_seconds=0.0)
-            self._processes.clear()
+            keys = tuple(self._processes)
+        for key in keys:
+            with self._root_lock(key[0]):
+                self._discard_cached(key)
 
 
 # LLM: Host state is never used while the recorded PID identity is alive. Once
@@ -941,6 +984,7 @@ def terminate_process_tree(
     *,
     grace_seconds: float | None = None,
     expected_birth_token: str | None = None,
+    deadline: float | None = None,
 ) -> ProcessTerminationReceipt:
     """终止观察到的后代进程树，并返回退出核对结果。
 
@@ -965,7 +1009,7 @@ def terminate_process_tree(
             return ProcessTerminationReceipt(
                 "identity_changed", False, None, 0, (pid,), tree_observation_complete=False,
             )
-        return _terminate_windows_tree(pid, proc)
+        return _terminate_windows_tree(pid, proc, deadline=deadline)
     snapshot, complete = _fresh_process_tree_snapshot(pid)
     if expected_birth_token is not None:
         if not snapshot.get(pid):
@@ -999,7 +1043,7 @@ def terminate_process_tree(
                 (pid,),
                 tree_observation_complete=False,
             )
-    if not complete and snapshot.get(pid) and _same_process(pid, snapshot[pid]):
+    if deadline is None and not complete and snapshot.get(pid) and _same_process(pid, snapshot[pid]):
         for _ in range(2):
             time.sleep(0.01)
             retry_snapshot, retry_complete = _fresh_process_tree_snapshot(pid)
@@ -1015,6 +1059,8 @@ def terminate_process_tree(
     terminated: set[int] = set()
     signalled = _signal_process_snapshot(snapshot, signal.SIGTERM)
     grace = _KILL_GRACE_SECONDS if grace_seconds is None else max(0.0, grace_seconds)
+    if deadline is not None:
+        grace = min(grace, max(0.0, (deadline - time.monotonic()) / 2))
     if signalled:
         method = "SIGTERM"
         if not _wait_process_snapshot_gone(snapshot, proc, grace, terminated):
@@ -1027,14 +1073,13 @@ def terminate_process_tree(
             method = "SIGTERM->SIGKILL"
     if proc is not None:
         try:
-            proc.wait(timeout=2)
+            proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
-    _wait_process_snapshot_gone(
-        snapshot, proc,
-        _FINAL_CONFIRM_WITH_HANDLE_SECONDS if proc is not None else _FINAL_CONFIRM_WITHOUT_HANDLE_SECONDS,
-        terminated,
-    )
+    final_grace = _FINAL_CONFIRM_WITH_HANDLE_SECONDS if proc is not None else _FINAL_CONFIRM_WITHOUT_HANDLE_SECONDS
+    if deadline is not None:
+        final_grace = min(final_grace, max(0, deadline - time.monotonic()))
+    _wait_process_snapshot_gone(snapshot, proc, final_grace, terminated)
     unresolved_pairs = tuple(
         (member, token) for member, token in snapshot.items()
         if member not in terminated and not _process_instance_terminated(member, token)
@@ -1062,16 +1107,18 @@ def terminate_process_tree(
 
 # LLM: Windows 仅在 taskkill /T /F 成功且直接子进程已回收时确认；单独 Popen.kill 不能证明后代退出。
 # 函数用途: 调用系统进程树终止工具并核对返回码，失败时尽力终止直接子进程但保留未确认结果。
-def _terminate_windows_tree(pid: int, proc: subprocess.Popen | None) -> ProcessTerminationReceipt:
+def _terminate_windows_tree(
+    pid: int, proc: subprocess.Popen | None, *, deadline: float | None = None
+) -> ProcessTerminationReceipt:
     try:
         result = subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=10 if deadline is None else min(10, max(0, deadline - time.monotonic())),
         )
         if proc is not None:
-            proc.wait(timeout=2)
+            proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
         code = proc.poll() if proc is not None else None
         confirmed = result.returncode == 0 and proc is not None and code is not None
         return ProcessTerminationReceipt(
@@ -1613,6 +1660,115 @@ def capture_process_birth_token(pid: int) -> str:
     return _read_host_birth_token(pid)
 
 
+def observe_owned_posix_root(process: subprocess.Popen) -> bool | None:
+    """直接子进程仍钉住时返回是否退出；无法核验时返回 None。"""
+    if process.returncode is not None or signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN:
+        return None
+    try:
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            event = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return False if event is None else True if event.si_pid == process.pid else None
+        if sys.platform == "darwin":
+            from ..gateway_parts import multiprocess_native_host_observation as native
+
+            children, complete = native._darwin_members(6, os.getpid())
+            if process.pid not in children or not complete:
+                return None
+            if _darwin_zombie_kernel_identity(process.pid) is not None:
+                return True
+            info, error = native._darwin_info(process.pid)
+            if info is not None and not error:
+                return False if info.prefix[4] == os.getpid() else None
+    except OSError:
+        return None
+    return None
+
+
+def _owned_group_has_live_members(group: int, deadline: float) -> bool | None:
+    if sys.platform == "darwin":
+        from ..gateway_parts import multiprocess_native_host_observation as native
+
+        members, complete = native._darwin_members(2, group)
+        if not complete:
+            return None
+        for pid in members:
+            if pid == group:
+                continue
+            if time.monotonic() >= deadline:
+                return None
+            info, error = native._darwin_info(pid)
+            if info is not None and not error and info.scope[1] == group:
+                return True
+            if info is None and error != errno.ESRCH and _darwin_zombie_kernel_identity(pid) is None:
+                return None
+        return False if time.monotonic() < deadline else None
+    try:
+        with os.scandir("/proc") as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > 8192 or time.monotonic() >= deadline:
+                    return None
+                if not entry.name.isdigit() or int(entry.name) == group:
+                    continue
+                try:
+                    with open(os.path.join(entry.path, "stat"), "rb") as status:
+                        raw = status.read(8192)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                fields = raw.rpartition(b")")[2].split()
+                if len(fields) < 3 or len(raw) >= 8192:
+                    return None
+                if int(fields[2]) == group and fields[0] != b"Z":
+                    return True
+    except (OSError, ValueError):
+        return None
+    return False if time.monotonic() < deadline else None
+
+
+def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) -> tuple[bool, bool]:
+    """在组长尚未回收时处置同组孤儿，返回 (完整证明, 观察到活后代)。"""
+    group = process.pid
+    if observe_owned_posix_root(process) is not True:
+        return False, False
+    live = _owned_group_has_live_members(group, deadline)
+    descendants = live is not False
+    if descendants:
+        if observe_owned_posix_root(process) is not True:
+            return False, True
+        try:
+            if sys.platform == "darwin":
+                zombie_identity = _darwin_zombie_kernel_identity(group)
+                pinned_group = zombie_identity[0] if zombie_identity is not None else None
+            else:
+                pinned_group = os.getpgid(group)
+            if pinned_group != group or group == os.getpgrp():
+                return False, True
+            os.killpg(group, signal.SIGKILL)
+        except PermissionError:
+            # 没有可发信号的成员与权限不足均由后续活成员观察区分。
+            pass
+        except OSError:
+            return False, True
+    while live is not False and time.monotonic() < deadline:
+        live = _owned_group_has_live_members(group, deadline)
+        if live is not False:
+            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+    if live is not False or observe_owned_posix_root(process) is not True:
+        return False, descendants
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return False, descendants
+    return time.monotonic() <= deadline, descendants
+
+
+def capture_owned_process_birth(pid: int) -> str:
+    """直接受控进程优先记录内核出生时刻，不派生 ps 子进程。"""
+    if sys.platform == "darwin":
+        value = _observed_kernel_birth(pid) or _observed_zombie_birth(pid)
+        return f"kernel:{value}" if value else ""
+    return capture_process_birth_token(pid)
+
+
 # LLM: 与取缓存键时同一条libproc读取；未知/读失败返回None。发布前复核时None只表示观察不到（返回ps结果但不入缓存），
 #   只有观察到不同出生身份才视为身份已变。
 # 函数用途: 读取PID当前实例的完整内核微秒出生身份。
@@ -1715,6 +1871,12 @@ def _birth_tokens_match(expected: str | None, current: str | None) -> bool:
 # LLM: 双新格式不等不得落入旧locale；旧投影须重采完整身份，丢失微秒时抛观察错误，不能以False伪造死亡。
 # 函数用途: 为实例/信号资格和旧投影调用方共用身份匹配；未知由原调用方保守处理，旧locale复核保持。
 def _birth_token_matches(pid: int, expected_birth_token: str, current_token: str | None = None) -> bool:
+    if expected_birth_token and expected_birth_token.startswith("kernel:"):
+        if current_token is None:
+            current_token = capture_owned_process_birth(pid)
+        if current_token and "#kb=" in current_token:
+            current_token = "kernel:" + current_token.rsplit("#kb=", 1)[1]
+        return current_token == expected_birth_token
     current = current_token if current_token is not None else capture_process_birth_token(pid)
     if not expected_birth_token or not current:
         return False
@@ -1770,22 +1932,6 @@ def _same_process(pid: int, birth_token: str) -> bool:
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return False
     return _pid_alive(pid)
-
-
-# LLM: A cached record may be reused only for its canonical authority directory;
-# equal owner/thread scope never aliases two independently configured stores.
-# 函数用途: 核对缓存会话是否属于本次工具绑定的同一个持久目录。
-def _record_matches_store(
-    record: BackgroundProcess,
-    store_root: str | Path | None,
-) -> bool:
-    if not store_root:
-        return True
-    if not record.store_root:
-        return False
-    expected = Path(store_root).expanduser().resolve(strict=False)
-    actual = Path(record.store_root).expanduser().resolve(strict=False)
-    return actual == expected
 
 
 # LLM: 仅同出生活进程可授组信号范围，跳过僵尸避免虚报sent及空等宽限；调用者自身及原组边界不变。
@@ -1859,7 +2005,7 @@ def _wait_process_snapshot_gone(
             return True
         if time.monotonic() >= deadline:
             return False
-        time.sleep(0.05)
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
 
 # 当前进程的共享缓存；跨主/子代理的权威事实由 ProcessSessionStore 提供。

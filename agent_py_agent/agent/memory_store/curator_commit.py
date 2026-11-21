@@ -8,10 +8,15 @@ from __future__ import annotations
 # 锁前清单只发现锁集合；quota 先于有序目标锁，锁内必须重读清单和 state，竞争不能变成模型错误。
 # 模块用途: 为 Curator 提供整批校验、配额检查、备份、提交、异常回滚和进程重启恢复。
 
+import errno
 import hashlib
 import json
 import logging
+import math
+import os
 import shutil
+import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -20,17 +25,16 @@ from pathlib import Path
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import (
     locked_json_path,
-    read_json_object_report,
-    write_json_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
 from ..common.request_execution_ports import (
     RequestExecutionContextUnavailable,
     RequestExecutionOutcomeUncertainError,
     gateway_short_transaction,
     gateway_transaction_writer,
 )
+from ..user_space.directory_paging import directory_page
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange, OwnerQuotaLockContention
 from .candidate_ledger import (
     CandidateRows,
@@ -75,6 +79,12 @@ from .daily import (
 )
 
 CURATOR_TRANSACTION_SCHEMA_VERSION = "my-agent.memory-curator-transaction.v1"
+_RECOVERY_CURSOR_VERSION = 1
+_RECOVERY_PAGE_ENTRIES = 32
+_RECOVERY_CURSOR_BYTES = 64 * 1024
+_RECOVERY_MANIFEST_BYTES = 4 * 1024 * 1024
+_RECOVERY_SLICE_SECONDS = 0.05
+_RECOVERY_RESCAN_SECONDS = 300
 logger = logging.getLogger(__name__)
 
 
@@ -172,7 +182,6 @@ class _CuratorRecoveryBusy(CuratorCommitRecoveryError):
 # 类用途: 保存一次接管准备阶段发现的事务、规范锁集合与时间口径。
 @dataclass(frozen=True)
 class _RecoveryPlan:
-    manifests: dict[Path, dict[str, object] | None]
     paths: tuple[Path, ...]
     current: datetime
     blocking: bool = True
@@ -245,22 +254,56 @@ class CuratorBatchCommitter:
     # 函数用途: 在同一原权限窗口内提交或恢复唯一候选、Daily、审计和state批次。
     def recover_incomplete(self, *, now: datetime | None = None) -> int:
         with gateway_short_transaction("recover_incomplete"):
-            plan = _recovery_plan(self, now)
-            with _recovery_section(self, plan) as admissions:
-                return _recover_locked(self, plan, admissions)
-
-    # LLM: 前台服务使用这个完整接管入口；任一目标锁竞争立即 busy，不等待持锁清理的对端。
-    # 函数用途: 在同一临界区恢复旧事务并领取新租约，模型执行在解锁之后。
-    # LLM: 原T/P3/P5覆盖完整文件短事务，再取既有quota/规范锁；网络和join均在门外，main候选/F4确认与state最后提交顺序不变。
-    # 函数用途: 在同一原权限窗口内提交或恢复唯一候选、Daily、审计和state批次。
-    def recover_and_acquire(self, request: CuratorLeaseRequest):
-        with gateway_short_transaction("recover_and_acquire"):
-            plan = replace(_recovery_plan(self, request.now), blocking=False)
+            current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            ensure_private_dir(self.transactions_dir)
             try:
-                with _recovery_section(self, plan) as admissions:
-                    _recover_locked(self, plan, admissions)
-                    return self.state._acquire_unlocked(request)
-            except _CuratorRecoveryBusy:
+                with locked_json_path(self.state.path, blocking=False):
+                    required = _required_recovery_names(self.state._load_unlocked())
+            except BlockingIOError:
+                return 0
+            count = 0
+            for name in required:
+                directory = self.transactions_dir / name
+                plan = _recovery_plan(self, directory, current, blocking=False)
+                try:
+                    with _recovery_section(self, plan) as admissions:
+                        count += _recover_directory(self, directory, plan, admissions)
+                except _CuratorRecoveryBusy:
+                    continue
+        self.reconcile_transaction_backlog(now=current)
+        return count
+
+    def reconcile_transaction_backlog(self, *, now: datetime | None = None) -> None:
+        """维护页独立推进；前台领取只检查当前 state 指向的事务。"""
+        with gateway_short_transaction("reconcile_transaction_backlog"):
+            ensure_private_dir(self.transactions_dir)
+            cursor_path = self.state.path.parent / "transaction_recovery.json"
+            with ExitStack() as locks:
+                try:
+                    locks.enter_context(locked_json_path(cursor_path, blocking=False))
+                except BlockingIOError:
+                    return
+                _reconcile_orphan_transactions(self, cursor_path, now or datetime.now(timezone.utc))
+
+    def recover_and_acquire(self, request: CuratorLeaseRequest):
+        """只恢复当前 owner state 指向的事务，取得新租约前原锁下复核指针。"""
+        with gateway_short_transaction("recover_and_acquire"):
+            ensure_private_dir(self.transactions_dir)
+            current = (request.now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            try:
+                with locked_json_path(self.state.path, blocking=False):
+                    initial = _required_recovery_names(self.state._load_unlocked())
+                directories = [self.transactions_dir / name for name in initial] or [None]
+                for index, directory in enumerate(directories):
+                    plan = _recovery_plan(self, directory, current, blocking=False)
+                    with _recovery_section(self, plan) as admissions:
+                        if _required_recovery_names(self.state._load_unlocked()) != initial:
+                            raise _CuratorRecoveryBusy("curator recovery state changed; retry acquisition")
+                        if directory is not None:
+                            _recover_directory(self, directory, plan, admissions)
+                        if index == len(directories) - 1:
+                            return self.state._acquire_unlocked(request)
+            except (BlockingIOError, _CuratorRecoveryBusy):
                 return None
 
     # LLM: Target locks cover every daily shard plus the three owner ledgers, with state sorted
@@ -376,7 +419,7 @@ class CuratorBatchCommitter:
                 "targets": targets,
                 "manifest_path": str((directory / "manifest.json").resolve(strict=False)),
             }
-            write_json_file_atomic(directory / "manifest.json", manifest, sort_keys=True)
+            _write_transaction_manifest(directory / "manifest.json", manifest)
             return manifest
 
     # LLM: State is deliberately moved to the final replace; its last_committed_run_id is the
@@ -580,37 +623,156 @@ def _discover_manifest(directory: Path, memory_root: Path):
         return None
 
 
-# LLM: 两次扫描共用写入器命名规则；缺目录只补原路径，规范坏类型和符号链接仍拒绝，不重放副本。
-# 函数用途: 为发现和锁内恢复提供相同的规范事务目录，每次接管只在发现时报告杂项。
-def _transaction_directories(committer: CuratorBatchCommitter, *, warn: bool = True) -> list[Path]:
-    ensure_private_dir(committer.transactions_dir)
-    directories = []
-    for directory in sorted(committer.transactions_dir.iterdir()):
+def _required_recovery_names(state) -> tuple[str, ...]:
+    # committed 清理先于 active 回滚，两个事务始终分别取有序锁。
+    run_ids = (state.last_committed_run_id, state.active_lease.get("run_id"))
+    return tuple(dict.fromkeys(_safe_run_name(run_id) for run_id in run_ids if run_id))
+
+
+def _recovery_plan(committer: CuratorBatchCommitter, directory: Path | None, current: datetime, *, blocking: bool):
+    manifest = _discover_manifest(directory, committer.memory_root) if directory is not None else None
+    paths = {committer.state.path}
+    if directory is not None and directory.exists():
+        paths.add(committer.candidates.path)
+        audit_at = (manifest or {}).get("rollback_audit_at") or datetime.now(timezone.utc).isoformat()
+        paths.add(run_log_path(committer.run_log.runs_dir, str(audit_at)))
+    if manifest is not None:
+        paths.update(Path(item["path"]) for item in manifest["targets"])
+    return _RecoveryPlan(tuple(path.resolve(strict=False) for path in paths), current, blocking)
+
+
+def _read_recovery_cursor(path: Path) -> dict:
+    try:
+        raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=_RECOVERY_CURSOR_BYTES)
+        if raw is None:
+            return {"version": _RECOVERY_CURSOR_VERSION, "page": {}, "pending": [], "after": 0.0}
+        cursor = json.loads(raw)
+        if (not isinstance(cursor, dict) or set(cursor) != {"version", "page", "pending", "after"}
+                or cursor["version"] != _RECOVERY_CURSOR_VERSION
+                or not isinstance(cursor["page"], dict)
+                or not isinstance(cursor["pending"], list)
+                or len(cursor["pending"]) > _RECOVERY_PAGE_ENTRIES
+                or not _recovery_time_valid(cursor["after"])):
+            raise ValueError("cursor schema")
+        for row in cursor["pending"]:
+            if (not isinstance(row, dict) or set(row) != {"name", "attempts", "after"}
+                    or not isinstance(row["name"], str) or row["name"] in {"", ".", ".."}
+                    or any(char in row["name"] for char in ("/", "\\", "\x00"))
+                    or type(row["attempts"]) is not int or not 0 <= row["attempts"] <= 6
+                    or not _recovery_time_valid(row["after"])):
+                raise ValueError("pending row schema")
+        return cursor
+    except (OSError, ValueError) as exc:
+        raise CuratorCommitRecoveryError(
+            "CURATOR_RECOVERY_CURSOR_INVALID: legacy maintenance cursor unreadable; "
+            "effect_outcome=not_started; inspect transaction_recovery.json before resuming"
+        ) from exc
+
+
+def _recovery_time_valid(value: object) -> bool:
+    if type(value) is int:
+        return 0 <= value < 2 ** 53
+    return type(value) is float and math.isfinite(value) and value >= 0
+
+
+def _write_recovery_cursor(path: Path, cursor: dict) -> None:
+    write_private_text_file_atomic_unlocked(
+        path, json.dumps(cursor, ensure_ascii=True, sort_keys=True) + "\n",
+    )
+
+
+def _reconcile_orphan_transactions(committer: CuratorBatchCommitter, cursor_path: Path, now: datetime) -> None:
+    current = now.timestamp()
+    cursor = _read_recovery_cursor(cursor_path)
+    if cursor["after"] and current >= cursor["after"]:
+        cursor["page"], cursor["after"] = {}, 0.0
+    pending = cursor["pending"]
+    if (not cursor["after"] and len(pending) < _RECOVERY_PAGE_ENTRIES
+            and all(row["after"] > current for row in pending)):
+        names, cursor["page"], complete = directory_page(
+            committer.transactions_dir.parent, (committer.transactions_dir.name,), cursor["page"],
+            _RECOVERY_PAGE_ENTRIES - len(pending), require_dir_fd=False,
+        )
+        queued = {row["name"] for row in pending}
+        pending.extend({"name": name, "attempts": 0, "after": 0.0} for name in names if name not in queued)
+        if complete:
+            # 每 owner 稳定错开下一次完整扫描；当前待处理页照常推进。
+            jitter = hashlib.sha256(os.fsencode(committer.transactions_dir)).digest()[0] % 60
+            cursor["after"] = current + _RECOVERY_RESCAN_SECONDS + jitter
+        # 先记录目录续点和未处理名字，崩溃可以继续精确处理当前页。
+        _write_recovery_cursor(cursor_path, cursor)
+    # 目录页和游标写入各自有行/字节上界，慢盘上也保留一次实际处理机会。
+    deadline = time.monotonic() + _RECOVERY_SLICE_SECONDS
+    unsafe_entry = False
+    attempted = False
+    remaining = []
+    for row in pending:
+        if row["after"] > current or (attempted and time.monotonic() >= deadline):
+            remaining.append(row)
+            continue
+        attempted = True
         try:
-            canonical = _safe_run_name(directory.name) == directory.name
-        except ValueError:
-            canonical = False
-        if directory.is_symlink() or (canonical and not directory.is_dir()):
-            raise CuratorCommitRecoveryError("curator transaction root contains non-directory")
-        if canonical:
-            directories.append(directory)
-        elif warn:
-            logger.warning("CURATOR_TRANSACTION_STRAY_SKIPPED name=%s", directory.name)
-    return directories
+            unsafe_entry |= _reconcile_orphan_directory(committer, row["name"], now)
+        except OSError as exc:
+            attempts = row["attempts"] + 1
+            if attempts > 6:
+                logger.warning(
+                    "CURATOR_TRANSACTION_RETRY_EXHAUSTED name=%s error_type=%s "
+                    "effect_outcome=source_retained next_action=inspect before next maintenance pass",
+                    row["name"], type(exc).__name__,
+                )
+                continue
+            remaining.append({"name": row["name"], "attempts": attempts, "after": current + 2 ** attempts})
+            logger.warning(
+                "CURATOR_TRANSACTION_RETRY name=%s error_type=%s retry_seconds=%s "
+                "effect_outcome=source_retained next_action=retry maintenance after delay",
+                row["name"], type(exc).__name__, 2 ** attempts,
+            )
+    if remaining != pending:
+        cursor["pending"] = remaining
+        _write_recovery_cursor(cursor_path, cursor)
+    if unsafe_entry:
+        raise CuratorCommitRecoveryError(
+            "CURATOR_TRANSACTION_UNSAFE_ENTRY: transaction root contains non-directory or link; "
+            "effect_outcome=not_started; inspect the logged entry before retry"
+        )
 
 
-# LLM: candidates 是每个成功提交都会持有的规范锁；与 state、实际日期审计及全部旧目标一起排序取锁。
-# 函数用途: 在锁前仅发现完整目标集合；恢复审计绝不采用回放的未来时间。
-def _recovery_plan(committer: CuratorBatchCommitter, now: datetime | None):
-    manifests = {directory: _discover_manifest(directory, committer.memory_root)
-                 for directory in _transaction_directories(committer)}
-    audit = run_log_path(committer.run_log.runs_dir, datetime.now(timezone.utc).isoformat())
-    paths = {committer.candidates.path, committer.state.path, audit}
-    for manifest in manifests.values():
-        if manifest is not None:
-            paths.update(Path(item["path"]) for item in manifest["targets"])
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    return _RecoveryPlan(manifests, tuple(path.resolve(strict=False) for path in paths), current)
+def _reconcile_orphan_directory(committer: CuratorBatchCommitter, name: str, now: datetime) -> bool:
+    directory = committer.transactions_dir / name
+    try:
+        canonical = _safe_run_name(name) == name
+    except ValueError:
+        canonical = False
+    if directory.is_symlink() or (canonical and directory.exists() and not directory.is_dir()):
+        logger.warning("CURATOR_TRANSACTION_UNSAFE_ENTRY_SKIPPED name=%s", name)
+        return True
+    if not canonical:
+        logger.warning("CURATOR_TRANSACTION_STRAY_SKIPPED name=%s", name)
+        return False
+    if not directory.exists():
+        return False
+    # 活跃或已提交指针仍由原事务路径处理，隔离路径无回放权。
+    quarantine = committer.state.path.parent / "transaction_quarantine" / now.date().isoformat()
+    with locked_json_path(committer.state.path, blocking=False):
+        if name in _required_recovery_names(committer.state._load_unlocked()) or not directory.exists():
+            return False
+        if directory.is_symlink() or not directory.is_dir():
+            logger.warning("CURATOR_TRANSACTION_UNSAFE_ENTRY_SKIPPED name=%s", name)
+            return True
+        try:
+            directory.rmdir()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            retained = quarantine / uuid.uuid4().hex
+            ensure_private_dir(retained)
+            os.replace(directory, retained / name)
+            logger.warning(
+                "CURATOR_TRANSACTION_QUARANTINED name=%s effect_outcome=quarantined "
+                "next_action=inspect saved manifest and curator state before recovery", name,
+            )
+    return False
 
 
 # LLM: 只有取锁阶段的锁竞争是 busy（文件锁的 BlockingIOError 或配额锁包装出的
@@ -639,25 +801,24 @@ def _recovery_section(committer: CuratorBatchCommitter, plan: _RecoveryPlan):
             raise CuratorCommitRecoveryError("curator recovery or lease acquisition failed") from exc
 
 
-# LLM: 发现后若又出现未锁住的事务则退出重试；等待者只处理锁内仍存在且已严格复核的清单。
-# 函数用途: 持完整锁集合后重新枚举权威事务目录并恢复尚未处理的事务。
-def _recover_locked(committer: CuratorBatchCommitter, plan: _RecoveryPlan, admissions=()) -> int:
-    directories = _transaction_directories(committer, warn=False)
-    if set(directories) - plan.manifests.keys():
-        raise _CuratorRecoveryBusy("curator recovery discovery changed")
-    return sum(_recover_directory(committer, directory, plan, admissions) for directory in directories)
-
-
 # LLM: 缺失仅在规范锁内复核后跳过；真实清理失败不吞。换代目标不得绕过发现阶段的锁集合。
 # 函数用途: 严格重读当前清单；已处理事务不再恢复，坏清单原样报错。
 def _read_recovery_manifest(committer: CuratorBatchCommitter, directory: Path, plan: _RecoveryPlan):
-    if directory.is_symlink() or not directory.is_dir():
+    if directory.is_symlink():
+        raise CuratorCommitRecoveryError("curator transaction root contains non-directory")
+    if not directory.exists():
+        return None
+    if not directory.is_dir():
         raise CuratorCommitRecoveryError("curator transaction root contains non-directory")
     path = directory / "manifest.json"
     if not path.exists():
         _cleanup_transaction(directory)
         return None
+    if committer.candidates.path.resolve(strict=False) not in plan.paths:
+        raise _CuratorRecoveryBusy("curator transaction appeared after discovery")
     manifest = _read_manifest(path, committer.memory_root)
+    if str(manifest["run_id"]) != directory.name:
+        raise CuratorCommitRecoveryError("curator transaction manifest run does not match directory")
     targets = {Path(item["path"]).resolve(strict=False) for item in manifest["targets"]}
     if not targets.issubset(plan.paths):
         raise _CuratorRecoveryBusy("curator recovery targets changed")
@@ -666,8 +827,8 @@ def _read_recovery_manifest(committer: CuratorBatchCommitter, directory: Path, p
 
 # LLM: 真实时钟决定恢复审计分片；发现等待跨日时必须先重新发现锁集合，不能锁错分片仍写入。
 # 函数用途: 在真正开始恢复时确定审计时间并检查其分片锁已持有。
-def _recovery_time(committer: CuratorBatchCommitter, plan: _RecoveryPlan) -> str:
-    finished_at = datetime.now(timezone.utc).isoformat()
+def _recovery_time(committer: CuratorBatchCommitter, plan: _RecoveryPlan, manifest: dict) -> str:
+    finished_at = str(manifest.get("rollback_audit_at") or datetime.now(timezone.utc).isoformat())
     path = run_log_path(committer.run_log.runs_dir, finished_at).resolve(strict=False)
     if path not in plan.paths:
         raise _CuratorRecoveryBusy("curator recovery audit day changed")
@@ -677,10 +838,12 @@ def _recovery_time(committer: CuratorBatchCommitter, plan: _RecoveryPlan) -> str
 # LLM: 复核、恢复、清理及审计都必须留在完整临界区；随后锁内领取会再次重读恢复后的 state。
 # 函数用途: 根据当前提交标记和共享死亡判据恢复一个事务，不触碰仍活跃的运行。
 def _recover_directory(committer: CuratorBatchCommitter, directory: Path, plan: _RecoveryPlan, admissions=()) -> int:
+    state = committer.state._load_unlocked()
+    if directory.name not in _required_recovery_names(state):
+        return 0
     manifest = _read_recovery_manifest(committer, directory, plan)
     if manifest is None:
         return 0
-    state = committer.state._load_unlocked()
     run_id = str(manifest["run_id"])
     if state.last_committed_run_id == run_id:
         header = read_manifest(committer.candidates.path)
@@ -691,10 +854,14 @@ def _recover_directory(committer: CuratorBatchCommitter, directory: Path, plan: 
         return 0
     if _same_live_lease(state.active_lease, run_id=run_id, now=plan.current):
         return 0
-    finished_at = _recovery_time(committer, plan)
-    committer._restore_transaction(manifest, paths_locked=True)
-    _cleanup_transaction(directory)
+    finished_at = _recovery_time(committer, plan, manifest)
+    if "rollback_audit_at" not in manifest:
+        committer._restore_transaction(manifest, paths_locked=True)
+        # 固定回滚已完成及审计时间；重启后只补同一条审计，即使清理仅完成一部分。
+        manifest["rollback_audit_at"] = finished_at
+        _write_transaction_manifest(directory / "manifest.json", manifest)
     committer.run_log._append_unlocked(_recovery_record(manifest, finished_at=finished_at))
+    _cleanup_transaction(directory)
     return 1
 
 
@@ -776,13 +943,33 @@ def _load_manifest(path: Path, memory_root: Path) -> dict[str, object]:
     return _read_manifest(path, memory_root)
 
 
+def _write_transaction_manifest(path: Path, manifest: dict[str, object]) -> None:
+    content = json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n"
+    # 初始清单为后续回滚审计标志预留固定字段空间，确保写出的记录可恢复。
+    limit = _RECOVERY_MANIFEST_BYTES - (128 if "rollback_audit_at" not in manifest else 0)
+    if len(content.encode("utf-8")) > limit:
+        raise CuratorCommitRecoveryError(
+            "CURATOR_TRANSACTION_MANIFEST_LIMIT: manifest exceeds recovery byte budget; "
+            "effect_outcome=no_targets_written; reduce batch size before retry"
+        )
+    with locked_json_path(path):
+        write_private_text_file_atomic_unlocked(path, content)
+
+
 # LLM: 同一严格解析器供发现与锁内重读，保持路径、备份和 Schema 的精确 fail-closed 合同。
 # 函数用途: 从磁盘重新读取并验证当前事务清单，绝不复用发现时的内容。
 def _read_manifest(path: Path, memory_root: Path) -> dict[str, object]:
-    report = read_json_object_report(path, context="memory_curator.transaction")
-    if report.load_error:
-        raise CuratorCommitRecoveryError("curator transaction manifest is unreadable")
-    manifest = dict(report.payload)
+    try:
+        relative = (path.parent.resolve() / path.name).relative_to(memory_root)
+        raw = read_bytes_beneath(memory_root, relative.parts, max_bytes=_RECOVERY_MANIFEST_BYTES)
+        manifest = json.loads(raw) if raw is not None else None
+    except (OSError, ValueError) as exc:
+        raise CuratorCommitRecoveryError(
+            f"CURATOR_TRANSACTION_MANIFEST_UNREADABLE: {type(exc).__name__}; "
+            "effect_outcome=not_started; inspect manifest before retry"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise CuratorCommitRecoveryError("curator transaction manifest must be an object")
     required = {
         "schema_version",
         "run_id",
@@ -795,15 +982,24 @@ def _read_manifest(path: Path, memory_root: Path) -> dict[str, object]:
         "targets",
         "manifest_path",
     }
-    if set(manifest) != required or manifest.get("schema_version") != CURATOR_TRANSACTION_SCHEMA_VERSION:
+    if (set(manifest) - {"rollback_audit_at"} != required or
+            manifest.get("schema_version") != CURATOR_TRANSACTION_SCHEMA_VERSION):
         raise CuratorCommitRecoveryError("curator transaction manifest schema mismatch")
+    rollback_recorded = "rollback_audit_at" in manifest
+    if rollback_recorded:
+        try:
+            audit_at = datetime.fromisoformat(manifest["rollback_audit_at"])
+            if audit_at.tzinfo is None:
+                raise ValueError("timezone required")
+        except (TypeError, ValueError) as exc:
+            raise CuratorCommitRecoveryError("curator transaction rollback_audit_at is invalid") from exc
     if Path(str(manifest.get("manifest_path"))).resolve(strict=False) != path.resolve(strict=False):
         raise CuratorCommitRecoveryError("curator transaction manifest path mismatch")
     targets = manifest.get("targets")
     if not isinstance(targets, list) or not targets:
         raise CuratorCommitRecoveryError("curator transaction targets are invalid")
     for item in targets:
-        _validate_manifest_target(item, path.parent, memory_root)
+        _validate_manifest_target(item, path.parent, memory_root, backup_required=not rollback_recorded)
     target_paths = [str(item["path"]) for item in targets]
     if len(target_paths) != len(set(target_paths)):
         raise CuratorCommitRecoveryError("curator transaction targets contain duplicates")
@@ -813,14 +1009,15 @@ def _read_manifest(path: Path, memory_root: Path) -> dict[str, object]:
 # LLM: Recovery targets use exact keys, local backup basenames, and owner-memory-contained paths;
 # symlink or traversal attempts fail closed.
 # 函数用途: 校验一条事务目标记录。
-def _validate_manifest_target(item: object, directory: Path, memory_root: Path) -> None:
+def _validate_manifest_target(item: object, directory: Path, memory_root: Path, *, backup_required: bool) -> None:
     keys = {"path", "backup", "existed", "before_sha256", "after_sha256"}
     if not isinstance(item, dict) or set(item) != keys:
         raise CuratorCommitRecoveryError("curator transaction target schema mismatch")
     target = Path(str(item["path"]))
     _assert_target(target, memory_root)
     backup_name = str(item["backup"])
-    if Path(backup_name).name != backup_name or not (directory / backup_name).is_file():
+    if (not backup_name or Path(backup_name).name != backup_name or
+            (backup_required and not (directory / backup_name).is_file())):
         raise CuratorCommitRecoveryError("curator transaction backup path is invalid")
     if not isinstance(item["existed"], bool):
         raise CuratorCommitRecoveryError("curator transaction existed flag is invalid")

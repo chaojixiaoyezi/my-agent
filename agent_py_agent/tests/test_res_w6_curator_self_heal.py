@@ -86,7 +86,7 @@ def test_stray_transaction_file_and_copy_do_not_block_or_replay(tmp_path, monkey
     assert {p.relative_to(copied): p.read_bytes() for p in copied.rglob("*") if p.is_file()} == copy_before
     assert service.candidate_service.path.read_bytes() == candidates_before
     warnings = [r.getMessage() for r in caplog.records if "CURATOR_TRANSACTION_STRAY_SKIPPED" in r.getMessage()]
-    assert len(warnings) == 4  # 两个杂项，每个公共恢复入口各警告一次。
+    assert len(warnings) == 2  # 维护为每个杂项记录一次，前台领取不重复扫描。
     assert any("name=operator.bak" in text for text in warnings)
     assert any("name=" + copied.name in text for text in warnings)
 

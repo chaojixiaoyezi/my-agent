@@ -18,10 +18,12 @@ def test_scale_schema_is_migration_owned_and_readiness_is_read_only(tmp_path) ->
     with pytest.raises(MigrationError):
         require_runtime_schema_current(db)
     assert db.table_names() == []
-    assert [item.version for item in apply_runtime_migrations(db)] == [1, 2, 3]
+    assert [item.version for item in apply_runtime_migrations(db)] == [1, 2, 3, 14, 15, 16, 18, 19]
     require_runtime_schema_current(db)
     assert "ingress_messages" in db.table_names()
     assert "my_agent_schema_migrations" in db.table_names()
+    assert "ingress_reply_outbox" in db.table_names()
+    assert "ingress_queue_counts" in db.table_names()
 
 
 def test_runtime_migrations_upgrade_legacy_ingress_table(tmp_path) -> None:
@@ -48,9 +50,15 @@ def test_runtime_migrations_upgrade_legacy_ingress_table(tmp_path) -> None:
 def test_scale_migration_registry_includes_release_channel_and_owner_manifest(tmp_path) -> None:
     db = StorageBackend.for_path(tmp_path / "registry.db")
     migrations = runtime_migrations(db, include_scale_data=True, app_role="my_agent_app")
-    assert [item.version for item in migrations] == list(range(1, 14))
+    assert [item.version for item in migrations] == list(range(1, 20))
     assert migrations[6].name == "expand_release_channel"
     assert migrations[8].name == "expand_owner_file_manifest"
     assert migrations[10].name == "expand_owner_snapshot_head"
     assert migrations[11].name == "secure_owner_snapshot_head_rls"
     assert migrations[12].name == "expand_owner_manifest_generation"
+    assert migrations[13].name == "expand_queue_fences"
+    assert migrations[14].name == "index_queue_fences"
+    assert migrations[15].name == "expand_queue_counts"
+    assert migrations[16].name == "grant_queue_extensions"
+    assert migrations[17].name == "expand_ingress_delivery_attempts"
+    assert migrations[18].name == "expand_outbox_provider_usage_receipt"

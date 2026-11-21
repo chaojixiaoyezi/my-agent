@@ -2,6 +2,7 @@
 # 模块用途: 为长期记忆冷热分片提供带耐久游标和coverage的SQLite读索引。
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -15,8 +16,12 @@ from ..common.text_norm import fold_key
 from .generation_manifest import MemoryGenerationStore
 from .scope_contract import canonical_scope_key
 
-# 水位版本 4 表示本代所有行已填充结构化范围和主题。
-_READ_INDEX_FORMAT_VERSION = 4
+# 水位版本 6 以不可变分片路径保留已覆盖的行。
+_READ_INDEX_FORMAT_VERSION = 6
+
+
+def _segment_key(segment):
+    return segment.get("index_key", segment["path"])
 
 
 # LLM: 只表达派生坐标/水位已换代，不吞真正分片完整性错误或native拒绝。
@@ -55,7 +60,7 @@ class MemoryReadIndex:
 
     # LLM: 语义签名含坐标/ID/version/索引正文，touch不重置；仍以当前根绑定候选，旧格式索引需重建。
     # 函数用途: 查询派生水位，缺库时返回可观察的missing而非零条完整结果。
-    def coverage(self, root=None, *, connection=None):
+    def coverage(self, root=None, *, connection=None, details=False):
         root = root or self.store.manifest()
         if root is None:
             return {"status": "unmigrated", "indexed_records": 0, "total_records": None}
@@ -72,96 +77,188 @@ class MemoryReadIndex:
             state = {}
         except (sqlite3.Error, ValueError, TypeError):
             return {"status": "unavailable", "indexed_records": None, "total_records": root["total_records"]}
-        current = (state.get("index_signature") == root.get("index_signature", root["operation_id"])
-                   and state.get("format_version") == _READ_INDEX_FORMAT_VERSION
-                   and state.get("owner") == self.store.tombstones.owner)
-        return {"status": ("complete" if state.get("complete") else "partial") if current else "missing",
-                "operation_id": root["operation_id"], "generation": root["generation"],
-                "indexed_records": state.get("indexed_records", 0) if current else 0,
-                "total_records": root["total_records"], "cursor": state.get("cursor", [0, 0]) if current else [0, 0]}
+        compatible = (state.get("format_version") == _READ_INDEX_FORMAT_VERSION
+                      and state.get("owner") == self.store.tombstones.owner)
+        completed = set(state.get("completed_paths", ())) if compatible else set()
+        partial_path = state.get("partial_path") if compatible else None
+        paths = [_segment_key(item) for item in root["segments"]]
+        completed.intersection_update(paths)
+        segment_no = next((number for number, path in enumerate(paths) if path not in completed), len(paths))
+        row_no = state["cursor"][1] if segment_no < len(paths) and paths[segment_no] == partial_path else 0
+        revisions = state.get("delta_revisions", {}) if compatible else {}
+        pending = [(number, delta) for number, segment in enumerate(root["segments"])
+                   if (key := _segment_key(segment)) in completed and (delta := segment.get("index_delta"))
+                   and revisions.get(key) != delta["operation_id"]]
+        indexed_records = sum(item["count"] for item in root["segments"] if _segment_key(item) in completed) + row_no - len(pending)
+        coverage = {"status": ("complete" if segment_no == len(paths) and not pending else "partial") if compatible else "missing",
+                    "operation_id": root["operation_id"], "generation": root["generation"],
+                    "indexed_records": indexed_records, "total_records": root["total_records"],
+                    "cursor": [segment_no, row_no]}
+        if details:
+            coverage.update(completed_paths=completed, watermark=state, pending_deltas=pending)
+        return coverage
 
     # LLM: 调用方持formal锁及原quota准入；先准备不超过batch_size的记录，SQLite只在固定短事务中发表水位。
     # 函数用途: 有界追平本代索引，重启按分片号/行号续作，不重扫所有旧行。
     def rebuild_step(self, *, batch_size=1000, admission=None):
-        from ..user_space.owner_quota import OwnerQuotaChange
-        from .jsonl import memory_content_hash
-
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("MEMORY_INDEX_BATCH_INVALID")
         root = self.store.manifest()
         if root is None:
             return self.coverage(root)
-        before = self.coverage(root)
+        before = self.coverage(root, details=True)
         if before["status"] == "complete":
-            return before
+            return self.coverage(root)
         if before["status"] == "unavailable":
             raise ValueError("MEMORY_READ_INDEX_UNREADABLE")
         segment_no, row_no = before["cursor"]
         prepared = []
+        completed = before["completed_paths"]
+        revisions = {key: operation for key, operation in before["watermark"].get("delta_revisions", {}).items()
+                     if key in completed}
+        for number, delta in before["pending_deltas"][:batch_size]:
+            segment = root["segments"][number]
+            offset = delta["offset"]
+            row = _project_index_row(self.store.segment_rows(segment)[offset], number, offset, segment)
+            if row[0] != delta["entry_id"]:
+                raise ValueError("MEMORY_READ_INDEX_DELTA_CONFLICT")
+            prepared.append(row)
+            revisions[_segment_key(segment)] = delta["operation_id"]
         while segment_no < len(root["segments"]) and len(prepared) < batch_size:
             segment = root["segments"][segment_no]
+            if _segment_key(segment) in completed:
+                segment_no, row_no = segment_no + 1, 0
+                continue
             rows = self.store.segment_rows(segment)
             while row_no < len(rows) and len(prepared) < batch_size:
-                record = _read_index_record(rows[row_no])
-                if record is None:
-                    raise ValueError("MEMORY_AUTHORITY_UNREADABLE")
-                scope_type, scope_key = record_index_scope(record) or ("", "")
-                attrs = record.attributes if isinstance(record.attributes, dict) else {}
-                subject_key = str(attrs.get("subject_key") or "")
-                prepared.append((record.entry_id, record.version, memory_content_hash(record.content),
-                    segment_no, row_no, record.expires_at, scope_type, scope_key, subject_key, _lexical_projection(record)))
+                prepared.append(_project_index_row(rows[row_no], segment_no, row_no, segment))
                 row_no += 1
             if row_no == len(rows):
+                key = _segment_key(segment)
+                completed.add(key)
+                if delta := segment.get("index_delta"):
+                    revisions[key] = delta["operation_id"]
                 segment_no, row_no = segment_no + 1, 0
         state = {"owner": self.store.tombstones.owner, "operation_id": root["operation_id"],
                  "index_signature": root.get("index_signature", root["operation_id"]),
                  "format_version": _READ_INDEX_FORMAT_VERSION,
                  "generation": root["generation"], "indexed_records": before["indexed_records"] + len(prepared),
-                 "cursor": [segment_no, row_no], "complete": segment_no == len(root["segments"])}
-        if admission is not None:
-            try:
-                size = self.path.stat().st_size
-            except FileNotFoundError:
-                size = 0
-            payload_bytes = sum(len(value.encode()) for row in prepared for value in row[-4:])
-            admission.check([OwnerQuotaChange(self.path, size + 65536 + payload_bytes * 4 + len(prepared) * 512)])
+                  "cursor": [segment_no, row_no], "completed_paths": sorted(completed), "delta_revisions": revisions,
+                 "partial_path": _segment_key(root["segments"][segment_no]) if row_no else None}
+        payload_bytes = sum(len(value.encode()) for row in prepared for value in row[7:])
+        # 词面投影还会展开 trigram、倒排及身份 B-tree 页；SQLite 用同一边界硬限制文件增长。
+        growth = 65536 + payload_bytes * 12 + len(prepared) * 2048
+        db_limit = self._admit_sqlite(admission, growth)
 
         # LLM: 本叶只有已准备的有界SQL和连接生命周期，不读取正文或等待领域锁；忙库零等待失败保原水位。
         # 函数用途: 在同一SQLite事务内写候选与耐久游标。
         def publish():
             with closing(self._connect(write=True)) as conn, conn:
-                conn.execute("PRAGMA secure_delete=ON")
+                self._write_pragmas(conn, db_limit)
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
                 conn.execute("CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY,version INTEGER,content_hash TEXT,segment INTEGER,row_no INTEGER,expires_at REAL,search_text TEXT)")
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(entries)")}
                 for name, kind in (("expires_at", "REAL"), ("scope_type", "TEXT"),
-                                   ("scope_key", "TEXT"), ("subject_key", "TEXT")):
+                                   ("scope_key", "TEXT"), ("subject_key", "TEXT"), ("segment_path", "TEXT"),
+                                   ("identity_digest", "TEXT"), ("subject_digest", "TEXT")):
                     if name not in columns:
                         conn.execute(f"ALTER TABLE entries ADD COLUMN {name} {kind}")
                 conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(id UNINDEXED,search_text,tokenize='trigram')")
+                if sqlite3.sqlite_version_info >= (3, 42, 0):
+                    conn.execute("INSERT INTO entries_fts(entries_fts,rank) VALUES ('secure-delete',1)")
                 row = conn.execute("SELECT value FROM metadata WHERE key='watermark'").fetchone()
                 actual = json.loads(row[0]) if row else {}
                 if actual.get("owner") not in (None, state["owner"]):
                     raise ValueError("MEMORY_INDEX_OWNER_MISMATCH")
-                if (actual.get("index_signature") != state["index_signature"]
-                        or actual.get("format_version") != _READ_INDEX_FORMAT_VERSION):
+                if actual.get("format_version") != _READ_INDEX_FORMAT_VERSION:
                     conn.execute("DELETE FROM entries")
                     conn.execute("DELETE FROM entries_fts")
-                elif actual.get("indexed_records", 0) != before["indexed_records"]:
+                elif actual != before["watermark"]:
                     raise ValueError("MEMORY_INDEX_CURSOR_CONFLICT")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_subject ON entries(scope_type,scope_key,subject_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_content_hash ON entries(content_hash)")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO entries(id,version,content_hash,segment,row_no,expires_at,"
-                    "scope_type,scope_key,subject_key,search_text) VALUES (?,?,?,?,?,?,?,?,?,?)", prepared)
-                conn.executemany("INSERT INTO entries_fts(id,search_text) VALUES (?,?)", [(row[0], row[-1]) for row in prepared])
+                conn.execute("CREATE INDEX IF NOT EXISTS entries_segment ON entries(segment_path)")
+                conn.execute("CREATE INDEX IF NOT EXISTS entries_identity_digest ON entries(identity_digest)")
+                conn.execute("CREATE INDEX IF NOT EXISTS entries_subject_digest ON entries(subject_digest)")
+                for record in prepared:
+                    entry_id = record[0]
+                    conn.execute("DELETE FROM entries_fts WHERE rowid=(SELECT rowid FROM entries WHERE id=?)", (entry_id,))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO entries(id,version,content_hash,segment,row_no,segment_path,expires_at,"
+                        "scope_type,scope_key,subject_key,identity_digest,subject_digest,search_text)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
+                    conn.execute("INSERT INTO entries_fts(rowid,id,search_text) SELECT rowid,id,search_text FROM entries WHERE id=?",
+                                 (entry_id,))
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES ('watermark',?)", (json.dumps(state),))
         if self.coordinator_io:
             execute_global_write(publish, require_scope=True)
         else:
             publish()
         return self.coverage(root)
+
+    def _admit_sqlite(self, admission, growth):
+        from ..user_space.owner_quota import OwnerQuotaChange
+
+        if not getattr(admission, "enabled", False):
+            return None
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        journal = self.path.with_name(self.path.name + "-journal")
+        journal_peak = size * 2 + 65536
+        admission.check([OwnerQuotaChange(self.path, size + growth), OwnerQuotaChange(journal, None)],
+                        staging_bytes=growth + journal_peak, reclaimable=True)
+        return size + growth
+
+    @staticmethod
+    def _write_pragmas(conn, db_limit):
+        conn.execute("PRAGMA secure_delete=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        if db_limit is not None:
+            if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise ValueError("MEMORY_READ_INDEX_ROLLBACK_MODE_UNAVAILABLE")
+            conn.execute("PRAGMA cache_spill=OFF")
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+            conn.execute(f"PRAGMA max_page_count={db_limit // page_size}")
+
+    def purge_entries(self, ids, hashes, *, admission=None):
+        """仅对已启用安全 FTS 擦除的投影点删；旧库沿原整库擦除。"""
+        from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
+
+        try:
+            with closing(self._connect()) as conn:
+                if sqlite3.sqlite_version_info < (3, 42, 0):
+                    return False
+                setting = conn.execute("SELECT v FROM entries_fts_config WHERE k='secure-delete'").fetchone()
+                if setting is None or setting[0] != 1:
+                    return False
+            db_limit = self._admit_sqlite(admission, 65536)
+        except FileNotFoundError:
+            return True
+        except (sqlite3.Error, OwnerQuotaExceeded, OwnerQuotaUnavailable):
+            return False
+
+        def publish():
+            with closing(self._connect(write=True)) as conn, conn:
+                self._write_pragmas(conn, db_limit)
+                conn.execute("BEGIN IMMEDIATE")
+                for column, values in (("id", ids), ("content_hash", hashes)):
+                    for value in values:
+                        conn.execute(
+                            f"DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE {column}=?)",
+                            (value,))
+                        conn.execute(f"DELETE FROM entries WHERE {column}=?", (value,))
+
+        try:
+            if self.coordinator_io:
+                execute_global_write(publish, require_scope=True)
+            else:
+                publish()
+        except sqlite3.Error:
+            return False
+        return True
 
     # LLM: 同一只读事务取水位及OR候选；短词/bigram编码成trigram可检索token，不丢英文关键词。
     # 函数用途: 从冷热读索引选取有界候选并附实际coverage。
@@ -180,58 +277,178 @@ class MemoryReadIndex:
             return [], self.coverage(root)
         with closing(connection) as conn:
             conn.execute("BEGIN")
-            coverage = self.coverage(root, connection=conn)
-            if coverage["status"] != "complete":
+            coverage = self.coverage(root, connection=conn, details=True)
+            pending = coverage.pop("pending_deltas", ())
+            coverage.pop("watermark", None)
+            coverage.pop("completed_paths", None)
+            if coverage["status"] not in ("complete", "partial"):
                 return [], coverage
             scope_sql, scope_args = _scope_filter(scopes)
-            expiry = " AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
+            expiry = (" AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
+                      " AND e.segment_path IN (SELECT value FROM json_each(?))")
+            coordinates = "e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path"
+            paths = json.dumps(list({
+                key for segment in root["segments"]
+                for key in (_segment_key(segment), *segment.get("index_previous_keys", ()))
+            }))
             now = time.time()
             if terms:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
                 # 有范围时让外层 SQL 排序，避免 FTS 在连接过滤之前对全部命中计算排名。
                 order = " ORDER BY +f.rank LIMIT ?" if scopes is not None else " ORDER BY rank LIMIT ?"
                 rows = conn.execute(
-                    "SELECT e.* FROM entries_fts f JOIN entries e ON e.id=f.id WHERE entries_fts MATCH ?"
+                    f"SELECT {coordinates} FROM entries_fts f JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
                     + expiry + scope_sql + order,
-                    (expression, now, *scope_args, limit + 1)).fetchall()
+                    (expression, now, paths, *scope_args, limit + 1)).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT e.* FROM entries e WHERE instr(e.search_text,?) > 0"
+                    f"SELECT {coordinates} FROM entries e WHERE instr(e.search_text,?) > 0"
                     + expiry + scope_sql + " ORDER BY e.id LIMIT ?",
-                    (folded, now, *scope_args, limit + 1)).fetchall()
+                    (folded, now, paths, *scope_args, limit + 1)).fetchall()
             semantic_rows = []
             if include_semantic:
                 # A separate bounded window from the same snapshot supplies records without a lexical match.
                 semantic_rows = conn.execute(
-                    "SELECT e.id,e.version,e.content_hash,e.segment,e.row_no FROM entries e WHERE 1=1"
+                    f"SELECT {coordinates} FROM entries e WHERE 1=1"
                     + expiry + scope_sql + " ORDER BY e.rowid DESC LIMIT ?",
-                    (now, *scope_args, limit + 1)).fetchall()
+                    (now, paths, *scope_args, limit + 1)).fetchall()
         coverage = {**coverage, "result_truncated": len(rows) > limit}
-        candidates = {row["id"]: row for row in rows[:limit]}
+        candidates = {row["id"]: dict(row) for row in rows[:limit]}
         if include_semantic:
             coverage["semantic_window_truncated"] = len(semantic_rows) > limit
             for row in semantic_rows[:limit]:
                 candidates.setdefault(row["id"], row)
+        for number, delta in pending[:limit]:
+            segment = root["segments"][number]
+            offset = delta["offset"]
+            row = _project_index_row(self.store.segment_rows(segment)[offset], number, offset, segment)
+            entry_id, version, digest = row[:3]
+            expires, scope_type, scope_key = row[6:9]
+            text = row[-1]
+            if entry_id != delta["entry_id"]:
+                raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_DELTA_CONFLICT")
+            if (expires and expires <= now) or (scopes is not None and (scope_type, scope_key) not in scopes):
+                candidates.pop(entry_id, None)
+                continue
+            if include_semantic or not folded or any(term in text for term in terms or [folded]):
+                candidates[entry_id] = {"id": entry_id, "version": version, "content_hash": digest,
+                                        "segment": number, "row_no": offset, "segment_path": _segment_key(segment)}
         return [{**dict(row), "operation_id": root["operation_id"]} for row in candidates.values()], coverage
 
     # LLM: 最终注入只点查已入选身份；缺/旧索引返回None交有界权威降级，不能全账或全live枚举。
     # 函数用途: 用本代索引定位最终确认的一小批正式事实。
-    def resolve_ids(self, ids):
+    def resolve_ids(self, ids, *, allow_partial=False):
         root = self.store.manifest()
         if root is None:
             return None
         try:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN")
-                if self.coverage(root, connection=conn)["status"] != "complete":
+                status = self.coverage(root, connection=conn)["status"]
+                if status != "complete" and (not allow_partial or status != "partial"):
                     return None
+                paths = {_segment_key(segment) for segment in root["segments"]}
                 candidates = []
                 for entry_id in dict.fromkeys(ids):
-                    if row := conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone():
+                    row = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+                    if row and row["segment_path"] in paths:
                         candidates.append({**dict(row), "operation_id": root["operation_id"]})
+                    elif status == "partial":
+                        return None
         except (FileNotFoundError, sqlite3.Error):
             return None
         return self.resolve(candidates, operation_id=root["operation_id"])
+
+    def _mutation_view(self, root, connection):
+        coverage = self.coverage(root, connection=connection, details=True)
+        if coverage["status"] not in ("complete", "partial"):
+            return None
+        keys = coverage["completed_paths"]
+        keys.difference_update(_segment_key(root["segments"][number]) for number, _ in coverage["pending_deltas"])
+        unfinished = [segment for segment in root["segments"] if _segment_key(segment) not in keys]
+        if len(unfinished) > 8:
+            return None
+        used = 0
+        for segment in unfinished:
+            size = (self.store.path.parent / segment["path"]).stat(follow_symlinks=False).st_size
+            used += size
+            if used > 4 * 1024 * 1024:
+                return None
+        return keys, unfinished
+
+    def mutation_candidates(self, root, *, entry_id, incoming=None, check_identity=False):
+        """用当前已覆盖键和有界未覆盖分片缩小正式写入的前像读取。"""
+        from .jsonl import memory_content_hash
+
+        identity, subject = _mutation_digests(incoming) if incoming is not None else ("", "")
+        predicates, args = ["id=?"], [entry_id]
+        if check_identity:
+            predicates.append("identity_digest=?")
+            args.append(identity)
+        if subject:
+            predicates.append("subject_digest=?")
+            args.append(subject)
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN")
+                view = self._mutation_view(root, conn)
+                if view is None:
+                    return None
+                keys, unfinished = view
+                rows = conn.execute("SELECT * FROM entries WHERE (" + " OR ".join(predicates) + ") "
+                                    "AND segment_path IN (SELECT value FROM json_each(?))",
+                                    [*args, json.dumps(list(keys))]).fetchall()
+        except (FileNotFoundError, sqlite3.Error):
+            return None
+        operation = root["operation_id"]
+        candidates = [{**dict(row), "operation_id": operation} for row in rows]
+        pending_paths = {segment["path"] for segment in unfinished}
+        for number, segment in enumerate(root["segments"]):
+            if segment["path"] not in pending_paths:
+                continue
+            for offset, payload in enumerate(self.store.segment_rows(segment)):
+                record = _read_index_record(payload)
+                if record is None:
+                    raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_DELTA_CONFLICT")
+                row_identity, row_subject = _mutation_digests(record)
+                if (record.entry_id == entry_id or (check_identity and row_identity == identity)
+                        or (subject and row_subject == subject)):
+                    candidates.append({"id": record.entry_id, "version": record.version,
+                        "content_hash": memory_content_hash(record.content), "segment": number, "row_no": offset,
+                        "segment_path": _segment_key(segment), "operation_id": operation})
+        return self.resolve(candidates, operation_id=operation, for_write=True, include_expired=True)
+
+    def access_locations(self, ids, root):
+        """从当前权威分片找精确行号，未覆盖量必须在增量预算内。"""
+        from .jsonl import memory_content_hash
+
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN")
+                view = self._mutation_view(root, conn)
+                if view is None:
+                    return None
+                keys, unfinished = view
+                paths = {_segment_key(segment): segment for segment in root["segments"]}
+                wanted = set(ids)
+                locations = {}
+                for entry_id in wanted:
+                    row = conn.execute("SELECT segment_path,row_no,version,content_hash FROM entries WHERE id=?",
+                                       (entry_id,)).fetchone()
+                    if row and row[0] in keys:
+                        locations[entry_id] = (paths[row[0]], row[1], row[2], row[3])
+        except (FileNotFoundError, sqlite3.Error):
+            return None
+        wanted.difference_update(locations)
+        for segment in unfinished:
+            if not wanted:
+                break
+            for offset, payload in enumerate(self.store.segment_rows(segment)):
+                entry_id = payload.get("entry_id")
+                if entry_id in wanted:
+                    locations[entry_id] = (segment, offset, payload["version"], memory_content_hash(payload["content"]))
+                    wanted.remove(entry_id)
+        return locations
 
     def locate_for_write(self, *, entry_id="", subject_key="", scope=None, content_hash=""):
         """调用方持正式库锁，以同代坐标回读原始记录。"""
@@ -261,7 +478,7 @@ class MemoryReadIndex:
                 if self.coverage(root, connection=conn)["status"] != "complete":
                     return None
                 rows = conn.execute(
-                    "SELECT id,version,content_hash,segment,row_no FROM entries WHERE "
+                    "SELECT id,version,content_hash,segment,row_no,segment_path FROM entries WHERE "
                     + " OR ".join(conditions), args).fetchall()
         except (OSError, sqlite3.Error):
             return None
@@ -284,7 +501,7 @@ class MemoryReadIndex:
                     return None
                 scope_sql, scope_args = _scope_filter(scopes)
                 rows = conn.execute(
-                    "SELECT id, version, content_hash, segment, row_no FROM entries e WHERE id > ? "
+                    "SELECT id, version, content_hash, segment, row_no, segment_path FROM entries e WHERE id > ? "
                     "AND (expires_at IS NULL OR expires_at=0 OR expires_at>?)" + scope_sql + " ORDER BY id LIMIT ?",
                     (str(after_id or ""), time.time(), *scope_args, limit + 1)).fetchall()
         except (FileNotFoundError, sqlite3.Error):
@@ -294,7 +511,7 @@ class MemoryReadIndex:
 
     # LLM: 坐标只解释于绑定根；换代显式冲突而非完整空命中，读取后再次核根及当前墓碑。
     # 函数用途: 将候选恢复为当前真正可见的正式事实。
-    def resolve(self, candidates, *, operation_id=None, for_write=False):
+    def resolve(self, candidates, *, operation_id=None, for_write=False, include_expired=False):
         from .jsonl import memory_content_hash
         from .recall import normalize_dream_relocation
 
@@ -305,35 +522,68 @@ class MemoryReadIndex:
         if root is None or bound != {root["operation_id"]}:
             raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_GENERATION_CONFLICT")
         loaded, records = {}, []
+        segments = {_segment_key(segment): number for number, segment in enumerate(root["segments"])}
+        aliases = {}
+        for number, segment in enumerate(root["segments"]):
+            for key in segment.get("index_previous_keys", ()):
+                aliases.setdefault(key, []).append(number)
         now = time.time()
+
+        def segment_row(number, item, direct):
+            if number not in loaded:
+                rows = self.store.segment_rows(root["segments"][number])
+                loaded[number] = rows, {row.get("entry_id"): row for row in rows}
+            rows, by_id = loaded[number]
+            if direct:
+                offset = item["row_no"]
+                return rows[offset] if type(offset) is int and 0 <= offset < len(rows) else None
+            return by_id.get(item["id"])
+
         for item in candidates:
-            index, offset = item["segment"], item["row_no"]
+            key = item.get("segment_path")
+            index = segments.get(key) if key is not None else item["segment"]
+            numbers = ([index] if type(index) is int and 0 <= index < len(root["segments"]) else [])
+            if key is not None:
+                numbers.extend(number for number in aliases.get(key, ())[:16] if number != index)
             record = None
-            if type(index) is int and type(offset) is int and 0 <= index < len(root["segments"]):
-                if index not in loaded:
-                    loaded[index] = self.store.segment_rows(root["segments"][index])
-                rows = loaded[index]
-                if 0 <= offset < len(rows):
-                    record = _read_index_record(rows[offset], normalize_dream=False)
-            if (record is None or record.entry_id != item["id"] or record.version != item["version"]
-                    or memory_content_hash(record.content) != item["content_hash"]):
+            for number in numbers:
+                row = segment_row(number, item, number == index)
+                if row is None:
+                    continue
+                candidate = _read_index_record(row, normalize_dream=False)
+                if (candidate is not None and candidate.entry_id == item["id"] and candidate.version == item["version"]
+                        and memory_content_hash(candidate.content) == item["content_hash"]):
+                    record = candidate
+                    break
+            if record is None:
                 if for_write:
                     raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_GENERATION_CONFLICT")
-            elif not record.expires_at or record.expires_at > now:
+            elif include_expired or not record.expires_at or record.expires_at > now:
                 records.append(record)
         current = self.store.manifest()
         if current is None or current["operation_id"] != root["operation_id"]:
             raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_GENERATION_CONFLICT")
         blocked = self.store.tombstones.blocked((r.entry_id, memory_content_hash(r.content)) for r in records)
-        return [normalize_dream_relocation(record) for record in records if record.entry_id not in blocked]
+        current = self.store.manifest()
+        if current is None or current["operation_id"] != root["operation_id"]:
+            raise MemoryReadIndexGenerationConflict("MEMORY_READ_INDEX_GENERATION_CONFLICT")
+        now = time.time()
+        return [normalize_dream_relocation(record) for record in records
+                if record.entry_id not in blocked and (include_expired or not record.expires_at or record.expires_at > now)]
 
     # LLM: 删除后整份派生库可丢弃，清空字节后移除精确DB及journal/WAL/SHM；调用方持formal锁，无常驻连接。
     # 函数用途: 让已遗忘正文不留在SQLite空闲页或FTS历史段中。
-    def invalidate(self):
+    def invalidate(self, *, admission=None):
+        from ..user_space.owner_quota import OwnerQuotaChange
+
+        suffixes = ("", "-journal", "-wal", "-shm")
+        if getattr(admission, "enabled", False):
+            admission.check([OwnerQuotaChange(self.path.with_name(self.path.name + suffix), None)
+                             for suffix in suffixes])
         # LLM: 固定四个本库路径的擦除进入当前C末门，符号链接/多链接拒绝，不扩大到其它owner。
         # 函数用途: 安全擦除本次删除的派生索引文件。
         def erase():
-            for suffix in ("", "-journal", "-wal", "-shm"):
+            for suffix in suffixes:
                 path = self.path.with_name(self.path.name + suffix)
                 try:
                     descriptor = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -352,6 +602,31 @@ class MemoryReadIndex:
             execute_global_write(erase, require_scope=True)
         else:
             erase()
+
+
+def _mutation_digests(record):
+    from .jsonl import _memory_identity_key, _memory_subject_identity
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+    subject = _memory_subject_identity(record)
+    return digest(_memory_identity_key(record)), digest(subject) if subject[0] else ""
+
+
+def _project_index_row(payload, segment_no, offset, segment):
+    from .jsonl import memory_content_hash
+
+    record = _read_index_record(payload)
+    if record is None:
+        raise ValueError("MEMORY_AUTHORITY_UNREADABLE")
+    scope_type, scope_key = record_index_scope(record) or ("", "")
+    attrs = record.attributes if isinstance(record.attributes, dict) else {}
+    subject_key = str(attrs.get("subject_key") or "")
+    identity, subject = _mutation_digests(record)
+    return (record.entry_id, record.version, memory_content_hash(record.content), segment_no,
+            offset, _segment_key(segment), record.expires_at, scope_type, scope_key,
+            subject_key, identity, subject, _lexical_projection(record))
 
 
 # LLM: 原词法分词与index_text为唯一语义；额外hex token只用于FTS候选，不作为正式正文。

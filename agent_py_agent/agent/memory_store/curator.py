@@ -12,6 +12,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -548,6 +549,17 @@ class _CuratorLifecycleMixin:
             TypeError,
             json.JSONDecodeError,
         )
+
+        try:
+            self.committer.reconcile_transaction_backlog(now=current.astimezone(timezone.utc))
+        except (OSError, ValueError, CuratorCommitRecoveryError) as exc:
+            partial = True
+            step_errors["transaction_recovery"] = _maintenance_error_code(exc)
+            _LOGGER.warning(
+                "CURATOR_TRANSACTION_MAINTENANCE_FAILED error_type=%s "
+                "effect_outcome=partial_or_not_started "
+                "next_action=inspect the recovery cursor and retry maintenance", type(exc).__name__,
+            )
 
         def _load_hot_pins() -> tuple[tuple[str, ...], bool]:
             if hot is None:
@@ -1229,7 +1241,10 @@ class _CuratorLifecycleMixin:
 
     # LLM: 领取租约前的恢复错误不能安全改写状态或虚构运行 ID；持久待办请求保留给运维修复与重试。
     # 函数用途: 返回未取得 lease 时的稳定失败结果。
-    def _unleased_failure(self, reason: str, failure_code: str) -> CuratorRunResult:
+    def _unleased_failure(
+        self, reason: str, failure_code: str, *, recovery_error: BaseException | None = None,
+    ) -> CuratorRunResult:
+        warnings = (_recovery_failure_warning(recovery_error),) if recovery_error is not None else ()
         return CuratorRunResult(
             run_id="",
             status="failed",
@@ -1237,6 +1252,7 @@ class _CuratorLifecycleMixin:
             provider=self.provider_name,
             model=self.model_name,
             failure_code=failure_code,
+            warnings=warnings,
         )
 
     # LLM: 未实际运行的结果共用同一枚举校验，绝不合成运行 ID。
@@ -2155,8 +2171,10 @@ class _CuratorRunMixin:
         except CuratorStateCorruptError as exc:
             # 崩溃恢复阶段也读 state: 损坏同样隔离留证, 不进无落账的 unleased 路径。
             return self._corrupt_failure(reason, exc), 0
-        except Exception:
-            return self._unleased_failure(reason, "CURATOR_COMMIT_RECOVERY_FAILED"), 0
+        except Exception as exc:
+            return self._unleased_failure(
+                reason, "CURATOR_COMMIT_RECOVERY_FAILED", recovery_error=exc,
+            ), 0
         if acquired is None:
             return self._result(status="busy", reason=reason), 0
         context = _run_context(reason, *acquired)
@@ -2195,6 +2213,7 @@ class _CuratorRunMixin:
             curator_lease_heartbeat,
             lease_exception_metadata,
             release_curator_lease,
+            retire_curator_lease,
         )
 
         live_cfg = _context_config(self, context)
@@ -2206,6 +2225,24 @@ class _CuratorRunMixin:
             return result, int(context.route.get("remaining", 0) or 0)
         except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
             raise
+        except CuratorCommitRecoveryError as exc:
+            # 回滚未知时保留事务标识；常规失败写入会清租约且改写前镜像。
+            if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
+                raise
+            retire_curator_lease(self.state_store, context.lease_id)
+            _LOGGER.warning(
+                "CURATOR_COMMIT_RECOVERY_FAILED error_type=%s effect_outcome=unknown "
+                "next_action=retry curator recovery after lease expiration", type(exc).__name__,
+            )
+            return CuratorRunResult(
+                run_id=context.run_id,
+                status="failed",
+                reason=context.reason,
+                provider=str(context.route.get("provider", self.provider_name)),
+                model=str(context.route.get("model", self.model_name)),
+                failure_code="CURATOR_COMMIT_RECOVERY_FAILED",
+                warnings=(_recovery_failure_warning(exc),),
+            ), 0
         except Exception as exc:
             if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
                 raise
@@ -2346,7 +2383,12 @@ class MemoryCuratorService(
         )
         try:
             transactions_dir = self.committer.transactions_dir
-            if transactions_dir.is_symlink() or any(transactions_dir.iterdir()):
+            recovery_needed = transactions_dir.is_symlink()
+            if not recovery_needed:
+                # Path.iterdir 在支持的解释器上可能先读取整目录；这里只探一条。
+                with os.scandir(transactions_dir) as entries:
+                    recovery_needed = next(entries, None) is not None
+            if recovery_needed:
                 self.committer.recover_incomplete()
         except Exception as exc:
             _LOGGER.warning(
@@ -2856,6 +2898,15 @@ def _corrupt_run_id(quarantine: dict[str, object]) -> str:
 # 无正文标量;输出不合格时并入违规码和字段路径（_violation_facts）;键集同步 docs/modules/memory/04-structure.md
 # 与 test_curator_failure_attribution.py。
 # 函数用途: 构造失败 run audit 的诊断字典(类名、HTTP 状态码、脱敏截断后的异常正文、根因、响应形状)。
+def _recovery_failure_warning(exc: BaseException) -> str:
+    diagnostic = _failure_diagnostic(exc)
+    if "message" in diagnostic:
+        diagnostic["message"] = _DIAGNOSTIC_PATH.sub("<path>", str(diagnostic["message"]))
+    diagnostic.update(effect_outcome="partial_or_not_started",
+                      next_action="inspect_curator_state_and_transaction_then_retry")
+    return _failure_diagnostic_warning(diagnostic)
+
+
 def _failure_diagnostic(exc: BaseException) -> dict[str, object]:
     """提取机器可判定的失败形状：异常类名 + 供应商 HTTP 状态码（能拿到才记）+ 脱敏异常正文。
 

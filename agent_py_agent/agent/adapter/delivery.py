@@ -11,16 +11,21 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import stat
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from time import monotonic
 
 from ..common.json_io import locked_json_path, terminal_json_path
+from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 8
@@ -464,7 +469,7 @@ class _GatewayReplyClaimStoreMixin:
                     claim_epoch=current.claim_epoch + 1,
                     claim_expires_at=expires_at,
                 )
-                _atomic_write_json(path, claimed.to_dict())
+                self._write_pending(path, claimed)
                 return claimed
 
     # LLM: Poll/provider results are valid only for the exact durable owner/epoch snapshot that
@@ -510,7 +515,7 @@ class _GatewayReplyClaimStoreMixin:
                 current = self._read_pending(path) if path.exists() else None
                 if current != expected:
                     return None
-                _atomic_write_json(path, committed.to_dict())
+                self._write_pending(path, committed)
                 return committed
 
     # LLM: WAIT releases only the current epoch, never a newer claimant.
@@ -567,6 +572,9 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._volatile_sent: set[str] = set()
         self._volatile_receipts: dict[str, dict[str, object]] = {}
         self._volatile_durable_at: dict[str, float] = {}
+        self._pending_index_initialized = False
+        self._pending_storage_due_at = monotonic() + random.uniform(60.0, 75.0)
+        self._pending_migration_scan = None
         self._sent_cursor = ""
         self._sent_maintenance_due_at = 0.0
         self._sent_scan = None
@@ -618,7 +626,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                         allow_unbound_control_replay=True,
                     )
                     return current, False
-                _atomic_write_json(path, record.to_dict())
+                self._write_pending(path, record)
                 return record, True
 
     # LLM: Mutable delivery state advances only from the exact record a worker observed. The
@@ -658,37 +666,158 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 if current != expected:
                     return False
                 _ensure_same_pending_route(current, replacement)
-                _atomic_write_json(path, replacement.to_dict())
+                self._write_pending(path, replacement)
                 return True
 
-    def pending(self) -> list[PendingGatewayReply]:
-        with self._lock:
-            if self.root is None:
-                return sorted(
-                    self._volatile_pending.values(),
-                    key=lambda item: (item.created_at, item.stable_id),
-                )
-            self._ensure_dirs()
-            records = [
-                record
-                for path in sorted((self.root / "pending").glob("*.json"))
-                if (record := self._read_pending(path)) is not None
-            ]
-            return sorted(records, key=lambda item: (item.created_at, item.stable_id))
+    def pending(
+        self, *, limit: int = 128, after: tuple[float, str] | None = None,
+    ) -> list[PendingGatewayReply]:
+        """只读列出有界待回送页，翻页键为 (created_at, stable_id)。"""
+        return self.pending_page(limit=limit, after=after)[0]
 
-    # LLM: pending只读原结构化账并走原隔离；错误日志只匿名引用/type，不回显损坏正文或秘密。
-    # 函数用途: 加载原pending回执，保留坏数据的原隔离处理和恢复协议。
-    def _read_pending(self, path: Path) -> PendingGatewayReply | None:
+    def pending_page(
+        self, *, limit: int = 128, after: tuple[float, str] | None = None,
+    ) -> tuple[list[PendingGatewayReply], tuple[float, str] | None]:
+        """游标来自索引页，已发送或损坏行被跳过时仍可继续翻页。"""
+        return self._pending_page(limit=limit, after=after)
+
+    def due(
+        self, now: float, *, after: tuple[float, float, str] | None = None,
+    ) -> list[PendingGatewayReply]:
+        return self.due_page(now, after=after)[0]
+
+    def due_page(self, now: float, *, after: tuple[float, float, str] | None = None):
+        return self._pending_page(limit=128, after=after, now=now)
+
+    def for_request(self, request_id: str) -> list[PendingGatewayReply]:
+        return self._pending_page(limit=128, request_id=request_id)[0]
+
+    def _pending_page(self, *, limit, after=None, now=None, request_id=None):
+        if not 1 <= limit <= 128:
+            raise ValueError("reply pending limit must be between 1 and 128")
+        sort_key = _reply_pending_key if now is None else _reply_due_key
+        cursor = after or ((float('-inf'), '') if now is None else (float('-inf'), float('-inf'), ''))
+        ordering = 'created_at, stable_id' if now is None else 'due_at, created_at, stable_id'
+        if self.root is None:
+            with self._lock:
+                records = (record for record in self._volatile_pending.values()
+                    if sort_key(record) > cursor
+                    and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now))
+                    and (request_id is None or record.request_id == request_id))
+                page = sorted(records, key=sort_key)[:limit]
+                return page, sort_key(page[-1]) if len(page) == limit else None
+        index = self.root / 'pending.sqlite3'
+        if not index.exists():
+            return [], None
+        placeholders = ', '.join('?' for _ in cursor)
+        terms = [f"({ordering}) > ({placeholders})"]
+        args = list(cursor)
+        if now is not None:
+            terms += ["watch_kind != 'host_delivery'", "due_at <= ?"]
+            args.append(now)
+        if request_id is not None:
+            terms.append("request_id = ?")
+            args.append(request_id)
+        with private_projection_connection(index, read_only=True) as db:
+            rows = db.execute(
+                f"SELECT key, {ordering} FROM pending WHERE " + " AND ".join(terms)
+                + f" ORDER BY {ordering} LIMIT ?", (*args, limit)).fetchall()
+        records = (self._read_pending(self.root / 'pending' / (row[0] + '.json'))
+                   for row in rows if re.fullmatch(r'[a-f0-9]{64}', row[0]))
+        page = [record for record in records if record is not None
+                and (now is None or _reply_due_at(record) <= now)
+                and (request_id is None or record.request_id == request_id)]
+        return page, tuple(rows[-1][1:]) if len(rows) == limit else None
+
+    def _read_pending(self, path: Path, *, include_sent: bool = False) -> PendingGatewayReply | None:
         try:
             record = PendingGatewayReply.from_dict(json.loads(path.read_text(encoding="utf-8")))
-            if self.was_sent(record.stable_id):
-                path.unlink(missing_ok=True)
-                return None
-            return record
-        except Exception as exc:
-            # 坏记录必须留在原处供运维修复，不能静默删除并永久丢失回复。
-            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s", hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__)
+            if path.stem != _record_key(record.stable_id):
+                raise ValueError('reply pending canonical key mismatch')
+            return None if not include_sent and self.was_sent(record.stable_id) else record
+        except FileNotFoundError:
             return None
+        except Exception as exc:
+            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s",
+                hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__)
+            return None
+
+    def _begin_pending(self, key: str) -> None:
+        assert self.root is not None
+        with private_projection_connection(self.root / 'pending.sqlite3') as db:
+            db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (key,))
+
+    def _write_pending(self, path: Path, record: PendingGatewayReply) -> None:
+        self._begin_pending(path.stem)
+        _atomic_write_json(path, record.to_dict())
+        self._settle_pending(path.stem, record)
+
+    def _settle_pending(self, key: str, record: PendingGatewayReply | None) -> None:
+        assert self.root is not None
+        with private_projection_connection(self.root / 'pending.sqlite3') as db:
+            if record is None:
+                db.execute("DELETE FROM pending WHERE key = ?", (key,))
+            else:
+                db.execute("INSERT OR REPLACE INTO pending VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, record.stable_id, record.created_at, _reply_due_at(record),
+                     record.watch_kind, record.request_id))
+            db.execute("DELETE FROM intents WHERE key = ?", (key,))
+
+    def maintain_pending(self) -> None:
+        """修复有限写前责任，并按原目录游标发现升级前的回送。"""
+        if self.root is None:
+            return
+        self._ensure_dirs()
+        index = self.root / 'pending.sqlite3'
+        directory = self.root / 'pending'
+        with private_projection_connection(index) as db:
+            intents = [row[0] for row in db.execute("SELECT key FROM intents ORDER BY key LIMIT 128")]
+            legacy, cookie = db.execute("SELECT legacy, cookie FROM migration").fetchone()
+        names, next_cookie, complete = self._pending_migration_page(directory, cookie) if legacy else ((), '', False)
+        for key in dict.fromkeys((*intents, *(Path(name).stem for name in names if name.endswith('.json')))):
+            if not re.fullmatch(r'[a-f0-9]{64}', key):
+                continue
+            path = directory / (key + '.json')
+            with locked_json_path(path):
+                item = self._read_pending(path, include_sent=True)
+                if item is not None and self.was_sent(item.stable_id):
+                    # sent 墓碑由原保留策略管理，只退役对应旧 pending。
+                    path.unlink(missing_ok=True)
+                    item = None
+                self._settle_pending(key, item)
+        if legacy:
+            with private_projection_connection(index) as db:
+                db.execute("UPDATE migration SET legacy = ?, cookie = ? WHERE legacy = 1 AND cookie = ?",
+                           (not complete, next_cookie, cookie))
+        with self._lock:
+            now = monotonic()
+            if now < self._pending_storage_due_at:
+                return
+            self._pending_storage_due_at = now + random.uniform(60.0, 75.0)
+        _maintain_delivery_projection(index)
+
+    def _pending_migration_page(self, directory: Path, cookie: str):
+        if sys.platform != 'win32':
+            return directory_page(directory, cookie)
+        # Windows 的 os.scandir 提供状态化句柄，生命周期结束时关闭。
+        with self._lock:
+            if self._pending_migration_scan is None:
+                self._pending_migration_scan = os.scandir(directory)
+            try:
+                names = tuple(entry.name for entry in islice(self._pending_migration_scan, 128))
+            except BaseException:
+                self.close()
+                raise
+            complete = len(names) < 128
+            if complete:
+                self.close()
+            return names, '', complete
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pending_migration_scan is not None:
+                self._pending_migration_scan.close()
+                self._pending_migration_scan = None
 
     def was_sent(self, stable_id: str) -> bool:
         if stable_id in self._volatile_sent:
@@ -717,6 +846,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             self._ensure_dirs()
             pending_path = self._pending_path(stable_id)
             with terminal_json_path(pending_path) as cleanup:
+                self._begin_pending(pending_path.stem)
                 _atomic_write_json(
                     self._sent_path(stable_id),
                     {
@@ -730,6 +860,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
                 pending_path.unlink(missing_ok=True)
+                self._settle_pending(pending_path.stem, None)
                 cleanup()
 
     # LLM: A discard receipt is terminal delivery state for one interrupted request, preventing restart replay.
@@ -752,6 +883,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             self._ensure_dirs()
             pending_path = self._pending_path(stable_id)
             with terminal_json_path(pending_path) as cleanup:
+                self._begin_pending(pending_path.stem)
                 _atomic_write_json(
                     self._sent_path(stable_id),
                     {
@@ -767,6 +899,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
                 pending_path.unlink(missing_ok=True)
+                self._settle_pending(pending_path.stem, None)
                 cleanup()
 
     # LLM: 原 sent 回执保留逻辑消息序号和实际 claim epoch；旧 owner/epoch 不能覆盖新的 unknown/sent。
@@ -803,10 +936,12 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 current = self._read_pending(pending_path) if pending_path.exists() else None
                 if current != record:
                     return False
+                self._begin_pending(pending_path.stem)
                 _atomic_write_json(self._sent_path(stable_id), receipt)
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
                 pending_path.unlink(missing_ok=True)
+                self._settle_pending(pending_path.stem, None)
                 cleanup()
                 self._volatile_sent.add(stable_id)
                 self._volatile_receipts[stable_id] = dict(receipt)
@@ -937,8 +1072,28 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
 
     def _ensure_dirs(self) -> None:
         assert self.root is not None
-        (self.root / "pending").mkdir(parents=True, exist_ok=True)
-        (self.root / "sent").mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            directory = self.root / "pending"
+            legacy = directory.exists()
+            directory.mkdir(parents=True, exist_ok=True)
+            (self.root / "sent").mkdir(parents=True, exist_ok=True)
+            index = self.root / 'pending.sqlite3'
+            if self._pending_index_initialized and index.exists():
+                return
+            with private_projection_connection(index) as db:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS pending (
+                        key TEXT PRIMARY KEY, stable_id TEXT NOT NULL, created_at REAL NOT NULL,
+                        due_at REAL NOT NULL, watch_kind TEXT NOT NULL, request_id TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS pending_order ON pending(created_at, stable_id);
+                    CREATE INDEX IF NOT EXISTS pending_request ON pending(request_id, created_at, stable_id);
+                    CREATE INDEX IF NOT EXISTS pending_due ON pending(due_at, created_at, stable_id)
+                        WHERE watch_kind != 'host_delivery';
+                    CREATE TABLE IF NOT EXISTS intents (key TEXT PRIMARY KEY);
+                    CREATE TABLE IF NOT EXISTS migration (legacy INTEGER NOT NULL, cookie TEXT NOT NULL);
+                """)
+                db.execute("INSERT INTO migration SELECT ?, '' WHERE NOT EXISTS (SELECT 1 FROM migration)", (legacy,))
+            self._pending_index_initialized = True
 
     def _pending_path(self, stable_id: str) -> Path:
         assert self.root is not None
@@ -1490,6 +1645,7 @@ class GatewayReplyDeliveryWorker(
         self._run_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
+        self._due_after: tuple[float, float, str] | None = None
         self._loop_error_last = ""
         self._loop_error_key = ""
         self._loop_error_log_at = 0.0
@@ -1513,11 +1669,13 @@ class GatewayReplyDeliveryWorker(
         predicate: Callable[[PendingGatewayReply], bool],
         *,
         reason: str,
+        request_id: str | None = None,
     ) -> list[PendingGatewayReply]:
         """Synchronously retire matching replies, excluding an in-flight delivery race."""
         discarded: list[PendingGatewayReply] = []
         with self._run_lock:
-            for record in self.store.pending():
+            records = self.store.for_request(request_id) if request_id else self.store.pending()
+            for record in records:
                 if not predicate(record):
                     continue
                 self.store.mark_discarded(record, reason=reason)
@@ -1529,7 +1687,6 @@ class GatewayReplyDeliveryWorker(
             if self._thread is not None and self._thread.is_alive():
                 self._wake.set()
                 return
-            self.store.prune_sent_receipts()
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="gateway-reply-delivery", daemon=True)
             self._thread.start()
@@ -1541,6 +1698,8 @@ class GatewayReplyDeliveryWorker(
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, timeout))
+        if thread is None or not thread.is_alive():
+            self.store.close()
 
     # LLM: Maintenance runs after delivery under the existing worker lock; failures never change delivered count.
     # 函数用途: 投递完成后顺手跑一片共享维护，组合入口同样生效。
@@ -1550,7 +1709,8 @@ class GatewayReplyDeliveryWorker(
             return 0
         try:
             now = time.time()
-            records = list(self.store.pending())
+            self.store.maintain_pending()
+            records, self._due_after = self.store.due_page(now, after=self._due_after)
             self._sync_hub_subscriptions(records)
             delivered = 0
             for record in records:
@@ -1723,25 +1883,29 @@ class GatewayReplyDeliveryWorker(
     # LLM: Clear before the durable tick, never after; a commit during the tick remains visible to the following wait.
     # 函数用途: 有通知提前对账，无通知按原间隔兜底，结束时释放全部订阅。
     def _run(self) -> None:
-        while not self._stop.is_set():
-            self._wake.clear()
-            # LLM: 单轮意外异常（例如持续落盘失败时 release_claim 抛错）不能让投递线程静默退出——
-            #   线程一死，之后所有通道回复都停了，而且没有任何信号。这里记 warning 并按轮询间隔退避后继续，
-            #   既保留可观测性又不打满 CPU；停止请求仍然生效。
-            #   InterruptedError 是项目约定的停止信号（OSError 子类），必须显式放行交给上层，不能被兜底吞掉；
-            #   KeyboardInterrupt/SystemExit 等 BaseException 同样穿过本兜底。BlockingIOError 不放行：
-            #   本项目用它表示“锁正忙”（json_io 非阻塞锁、目录锁），是临时状态——放行会让一次锁冲突
-            #   就永久停掉投递线程，所以按普通单轮异常记录（限频）后下一轮再试。
-            try:
-                self.run_once()
-            except InterruptedError:
-                raise
-            except Exception as exc:  # noqa: BLE001 投递线程必须活着，异常只记录不上抛
-                self._log_loop_error(exc)
-            self._wake.wait(self._poll_interval)
-        for _, subscription in self._hub_subscriptions.values():
-            subscription.close()
-        self._hub_subscriptions.clear()
+        try:
+            while not self._stop.is_set():
+                self._wake.clear()
+                # LLM: 单轮意外异常（例如持续落盘失败时 release_claim 抛错）不能让投递线程静默退出——
+                #   线程一死，之后所有通道回复都停了，而且没有任何信号。这里记 warning 并按轮询间隔退避后继续，
+                #   既保留可观测性又不打满 CPU；停止请求仍然生效。
+                #   InterruptedError 是项目约定的停止信号（OSError 子类），必须显式放行交给上层，不能被兜底吞掉；
+                #   KeyboardInterrupt/SystemExit 等 BaseException 同样穿过本兜底。BlockingIOError 不放行：
+                #   本项目用它表示“锁正忙”（json_io 非阻塞锁、目录锁），是临时状态——放行会让一次锁冲突
+                #   就永久停掉投递线程，所以按普通单轮异常记录（限频）后下一轮再试。
+                try:
+                    self.run_once()
+                except InterruptedError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 投递线程必须活着，异常只记录不上抛
+                    self._log_loop_error(exc)
+                self._wake.wait(self._poll_interval)
+        finally:
+            for _, subscription in self._hub_subscriptions.values():
+                subscription.close()
+            self._hub_subscriptions.clear()
+
+            self.store.close()
 
     def _log_record_error(self, record: PendingGatewayReply, exc: BaseException, *, stage: str, delivery_outcome: str) -> None:
         """每项每拍最多一次尝试；复用原日志限频，不保存无界坏项字典或异常正文。"""
@@ -1843,6 +2007,29 @@ def _ensure_same_pending_route(
         raise ValueError(
             f"pending gateway reply route conflict for request_id={candidate.request_id}"
         )
+
+
+def _maintain_delivery_projection(path: Path) -> None:
+    """在业务提交之后有界维护索引，繁忙时留给下一轮。"""
+    from ..gateway_parts.recovery_pending_index import maintain_private_projection
+
+    try:
+        with private_projection_connection(path, blocking=False) as db:
+            maintain_private_projection(db)
+    except BlockingIOError:
+        return
+
+
+def _reply_due_at(record: PendingGatewayReply) -> float:
+    return max(record.next_delivery_at, record.claim_expires_at if record.claim_owner else 0.0)
+
+
+def _reply_pending_key(record: PendingGatewayReply) -> tuple[float, str]:
+    return record.created_at, record.stable_id
+
+
+def _reply_due_key(record: PendingGatewayReply) -> tuple[float, float, str]:
+    return _reply_due_at(record), record.created_at, record.stable_id
 
 
 def _record_key(stable_id: str) -> str:
@@ -1979,7 +2166,7 @@ def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def deliver_host_envelope(service, store, context, envelope, *, reply_policy: str = ''):
+def deliver_host_envelope(service, store, context, envelope, *, reply_policy: str = '', send_prepared=None):
     """显式宿主/工具投递复用原 pending/sent、claim 与分组件 CAS，不另起消费队列。"""
     from ..delivery.service import ComponentDeliveryReceipt
 
@@ -2007,7 +2194,7 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
     receipts = []
 
     def send(record, _text):
-        receipt = service.deliver(context, envelope, reply_policy=reply_policy)
+        receipt = service.deliver(context, envelope, reply_policy=reply_policy) if send_prepared is None else send_prepared()
         receipts.append(receipt)
         return receipt.delivery_status == 'sent'
 

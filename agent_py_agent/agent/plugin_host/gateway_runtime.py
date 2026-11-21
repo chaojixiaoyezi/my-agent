@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from contextlib import closing
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -26,36 +27,46 @@ from .local_users import UserRuntimeUsage
 from .requests import read_request_facts
 from .schemas import canonical_json, strict_json, thaw
 
-# 每次观察最多读取1024份原记录；超过预算失败关闭，不报告不完整零占用。
-RUNTIME_OBSERVATION_MAX_COUNT = 1024
-# 单条原claim或输入记录的读取上限，单位字节。
+# 兼容目录发现按总字节和单次截止限制，记录数本身不是不可用的原因。
+RUNTIME_SCAN_MAX_BYTES = 64 * 1024 * 1024
+RUNTIME_SCAN_MAX_SECONDS = 1.5
 RUNTIME_RECORD_MAX_BYTES = 4 * 1024 * 1024
 
 
-# LLM: 目录和文件都不跟随链接；不存在为真实空集合，错误/超限不是零占用。
-# 函数用途: 有界冷读一个原运行目录。
-def runtime_rows(home, directory):
+def runtime_rows(home, directory, *, after=0, with_position=False):
+    """逐条读取原记录。提前停止的调用方负责关闭迭代器。"""
+    from ..common.nofollow_fs import open_directory_beneath
+
+    relative = directory.relative_to(home.root)
     try:
-        relative = directory.relative_to(home.root)
-        # 使用原nofollow目录打开器，目录FD固定到同一次观察。
-        from ..common.nofollow_fs import open_directory_beneath
         descriptor = open_directory_beneath(home.root, relative.parts)
     except FileNotFoundError:
-        return []
-    rows = []
+        return
+    except OSError as exc:
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                           f"运行目录无法安全打开（{type(exc).__name__}），请在宿主核验目录后重试。") from exc
+    remaining = RUNTIME_SCAN_MAX_BYTES
+    deadline = time.monotonic() + RUNTIME_SCAN_MAX_SECONDS
     try:
         with os.scandir(descriptor) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".json"):
+            for position, entry in enumerate(entries, 1):
+                if time.monotonic() >= deadline:
+                    raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                                       "运行目录观察超时，请等待宿主完成当前记录整理后重试。")
+                if position <= after or not entry.name.endswith(".json"):
                     continue
-                if len(rows) >= RUNTIME_OBSERVATION_MAX_COUNT:
-                    raise HostAPIError("STORE_UNAVAILABLE", 503)
-                raw = read_bytes_beneath(home.root, (*relative.parts, entry.name), max_bytes=RUNTIME_RECORD_MAX_BYTES,
-                                         require_dir_fd=True)
-                rows.append(strict_json(raw, RUNTIME_RECORD_MAX_BYTES))
-        return rows
-    except (OSError, ValueError, TypeError):
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+                raw = read_bytes_beneath(home.root, (*relative.parts, entry.name),
+                                         max_bytes=min(remaining, RUNTIME_RECORD_MAX_BYTES), require_dir_fd=True)
+                if raw is None:
+                    continue
+                remaining -= len(raw)
+                row = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
+                yield (position, row) if with_position else row
+    except HostAPIError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                           f"运行记录超限或无法验证（{type(exc).__name__}），请核验宿主记录后重试。") from exc
     finally:
         os.close(descriptor)
 
@@ -65,12 +76,17 @@ def runtime_rows(home, directory):
 def runtime_usage(resources, uid):
     home = resources.users.owner_home(uid)
     context = SimpleNamespace(owner_home=home)
-    claims = runtime_rows(home, resources.store_for(context).storage.background_claims_dir)
     paths = resources.paths_for(context)
-    requests = runtime_rows(home, paths.inbox) + runtime_rows(home, paths.processing)
-    active = [row for row in claims if row.get("status") in {"running", "claimed"}]
-    busy = any(row.get("cancel_requested") is not True for row in requests)
-    return UserRuntimeUsage(len(active), 0, bool(active) or busy, complete=False)
+    with closing(runtime_rows(home, resources.store_for(context).storage.background_claims_dir)) as claims:
+        active = sum(row.get("status") in {"running", "claimed"} for row in claims)
+    busy = bool(active)
+    if not busy:
+        for folder in (paths.inbox, paths.processing):
+            with closing(runtime_rows(home, folder)) as requests:
+                if any(row.get("cancel_requested") is not True for row in requests):
+                    busy = True
+                    break
+    return UserRuntimeUsage(active, 0, busy, complete=False)
 
 
 # LLM: 只标记本owner原队列，禁用账号已由C持久提交；资源停止未知，不能报告已终止。
@@ -80,21 +96,22 @@ def stop_owner_requests(resources, uid, revision):
     paths = resources.paths_for(SimpleNamespace(owner_home=home))
     requested = False
     for folder in (paths.inbox, paths.processing):
-        for row in runtime_rows(home, folder):
-            request_id = row.get("id")
-            if not isinstance(request_id, str) or not request_id.startswith("plugin-"):
-                continue
-            with inputs.gateway_input_transition(paths, request_id):
-                raw = read_bytes_beneath(home.root, (folder / (request_id + ".json")).relative_to(home.root).parts,
-                                         max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)
-                if raw is None:
+        with closing(runtime_rows(home, folder)) as rows:
+            for row in rows:
+                request_id = row.get("id")
+                if not isinstance(request_id, str) or not request_id.startswith("plugin-"):
                     continue
-                current = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
-                if current.get("host_request_owner.v1") != asdict(home.identity):
-                    raise HostAPIError("TARGET_DENIED", 403)
-                current.update(cancel_requested=True, cancel_requested_at=time.time())
-                write_json_file_atomic(folder / (request_id + ".json"), current)
-                requested = True
+                with inputs.gateway_input_transition(paths, request_id):
+                    raw = read_bytes_beneath(home.root, (folder / (request_id + ".json")).relative_to(home.root).parts,
+                                             max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)
+                    if raw is None:
+                        continue
+                    current = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
+                    if current.get("id") != request_id or current.get("host_request_owner.v1") != asdict(home.identity):
+                        raise HostAPIError("TARGET_DENIED", 403)
+                    current.update(cancel_requested=True, cancel_requested_at=time.time())
+                    write_json_file_atomic(folder / (request_id + ".json"), current)
+                    requested = True
     return requested
 
 

@@ -78,12 +78,15 @@ def test_shell_created_attachment_reaches_delivery(tmp_path, monkeypatch):
     tool = SendMessageTool(prototype.agent)
     uploads = []
 
-    def upload(content, name, kind, fields, token):
+    def upload(snapshot, name, kind, fields, token):
         assert name == "report.bin" and kind == "file" and token == "fixture-token"
-        uploads.append((hashlib.sha256(content).hexdigest(), len(content)))
+        digest = hashlib.sha256()
+        for chunk in snapshot.iter_chunks():
+            digest.update(chunk)
+        uploads.append((digest.hexdigest(), snapshot.size))
         return "file_m68_fixture"
 
-    monkeypatch.setattr(feishu, "_upload_feishu_bytes", upload)
+    monkeypatch.setattr(feishu, "_upload_feishu_snapshot", upload)
     result = tool.execute({
         "attachments": ["output/report.bin"],
         "__artifact_task_root": str(task),

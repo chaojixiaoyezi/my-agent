@@ -466,9 +466,10 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
             pass
 
     try:
-        raw_run = read_text_beneath(home, ('data', 'workflow_runs', operation_id, 'run.json'))
-        if raw_run is not None:
-            run_data = json.loads(raw_run)
+        from ..workflows.run_store import WorkflowRunStore
+
+        run_data = WorkflowRunStore(home)._read(operation_id, 'run.json', concurrent_publication=True)
+        if run_data is not None:
             if run_data.get('owner_id') == owner:
                 st = run_data.get('status', 'unknown')
                 state = 'completed' if st in ('succeeded', 'skipped') else (

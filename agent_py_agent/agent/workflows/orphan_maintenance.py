@@ -39,6 +39,98 @@ def _save(store, value):
         json.dumps(value, ensure_ascii=False, allow_nan=False) + '\n', file_mode=0o600)
 
 
+def mark_effect_cleanup_pending(owner_home):
+    """激活现有 Owner 维护节拍；原运行步骤仍是未决责任的权威。"""
+    from ..assets.workflow_store import WorkflowStore
+
+    store = WorkflowStore(owner_home)
+    with store._locked():
+        state = _record(store)
+        if not state.get('effect_cleanup_pending'):
+            state['effect_cleanup_pending'] = True
+            _save(store, state)
+
+
+def stage_effect_cleanup_receipt(owner_home, obligation, step):
+    """仅存原执行体退出后的操作凭据，完成状态仍由原工具账核验。"""
+    from ..assets.workflow_store import WorkflowStore
+    from .governance import tool_operation_receipt_matches
+
+    facts = step.escalation_result
+    binding = facts.get('tool_operation_binding')
+    receipt = facts.get('tool_receipt')
+    keys = ('workflow_run_id', 'step_id')
+    if (not isinstance(binding, dict)
+            or any(binding.get(key) != obligation[key] for key in keys)
+            or binding.get('effect_attempt_id') != obligation['attempt_id']
+            or facts.get('effect_reservation_id') != obligation['effect_reservation_id']
+            or not tool_operation_receipt_matches(binding, receipt)):
+        return
+    store = WorkflowStore(owner_home)
+    with store._locked():
+        state = _record(store)
+        observations = state.setdefault('effect_cleanup_receipts', {})
+        key = obligation['effect_reservation_id']
+        if key not in observations and len(observations) >= BUSINESS_MAINTENANCE_MAX_ROWS:
+            raise RuntimeError('WORKFLOW_EFFECT_CLEANUP_EVIDENCE_CAPACITY')
+        observations[key] = {**{key: obligation[key] for key in (*keys, 'attempt_id', 'effect_reservation_id')},
+                             'binding': binding, 'receipt': {
+                                 field: receipt[field] for field in (
+                                     'schema', 'effect_id', 'operation_id', 'tool_name', 'operation_reference',
+                                     'effect_outcome', 'handler_executed', 'status', 'error_code') if field in receipt}}
+        state['effect_cleanup_pending'] = True
+        _save(store, state)
+
+
+def read_effect_cleanup_receipt(observations, obligation):
+    from .governance import tool_operation_receipt_matches
+
+    evidence = observations.get(obligation['effect_reservation_id'])
+    keys = ('workflow_run_id', 'step_id', 'attempt_id', 'effect_reservation_id')
+    if not isinstance(evidence, dict) or any(evidence.get(key) != obligation[key] for key in keys):
+        return None
+    binding = evidence.get('binding')
+    receipt = evidence.get('receipt')
+    if (not isinstance(binding, dict) or any(binding.get(key) != obligation[key] for key in keys[:2])
+            or binding.get('effect_attempt_id') != obligation['attempt_id']
+            or not tool_operation_receipt_matches(binding, receipt)):
+        return None
+    return binding, receipt
+
+
+def _maintain_effect_cleanup(service):
+    from .engine import WorkflowEngine
+    from .run_store import _RunBusy
+
+    state = _record(service.store)
+    if not state.get('effect_cleanup_pending'):
+        return None
+    engine = WorkflowEngine(service.store.owner_home, owner_id=service.owner_id)
+    page = engine.store.status_page(statuses=('paused_for_resume', 'cancelling', 'failed', 'waiting_for_agent'),
+                                    limit=16, after=state.get('effect_cleanup_cursor'))
+    count, consumed = 0, set()
+    observations = state.get('effect_cleanup_receipts', {})
+    for row in page['runs']:
+        if row.get('effect_outcome') != 'unknown':
+            continue
+        try:
+            changed, receipts = engine.reconcile_pending_cleanup(row['workflow_run_id'], observations)
+            count += changed
+            consumed.update(receipts)
+        except _RunBusy:
+            continue
+    if consumed or state.get('effect_cleanup_cursor') != page['next_cursor']:
+        with service.store._locked():
+            latest = _record(service.store)
+            latest['effect_cleanup_cursor'] = page['next_cursor']
+            # 不在资产锁内读运行；只消费已在原 reservation 落盘的凭据。
+            for key in consumed:
+                latest.get('effect_cleanup_receipts', {}).pop(key, None)
+            _save(service.store, latest)
+    return {'examined': page['read_count'], 'reconciled': count, 'coverage': page['coverage'],
+            'next_cursor': page['next_cursor']}
+
+
 def _key(row):
     return row['orphan_since'], row['workflow_ref']
 
@@ -274,6 +366,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
     """现有 Owner 节拍和手动动作调用同一片；无自己的线程或轮询器。"""
     from .reference_index import discover
 
+    effects = _maintain_effect_cleanup(service)
     discover(service.store, limit=BUSINESS_MAINTENANCE_MAX_ROWS)
     identity, fingerprint = _operation_identity('workflows.cleanup.run', {}, idempotency_key)
     with service.store._locked():
@@ -283,7 +376,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         if resume_inflight and pending is not None:
             identity = pending['identity']
         if saved := record['operations'].get(identity):
-            return saved['result']
+            return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
         if pending is not None and pending['identity'] != identity:
             raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')
         if pending is None:
@@ -296,7 +389,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         with service.store._locked():
             record = _record(service.store)
             if saved := record['operations'].get(identity):
-                return saved['result']
+                return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
             pending = record['inflight']
             if pending is None or pending['identity'] != identity:
                 raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')
@@ -308,7 +401,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
                 record.update(cursor=cursor, inflight=None)
                 record['operations'][identity] = {'fingerprint': fingerprint, 'result': result}
                 _save(service.store, record)
-                return result
+                return {**result, **({'effect_cleanup': effects} if effects is not None else {})}
         row = pending['rows'][position]
         outcome = 'skipped'
         service._authorize(actor, 'workflows.cleanup.run', row['workflow_ref'])
@@ -332,7 +425,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         with service.store._locked():
             record = _record(service.store)
             if saved := record['operations'].get(identity):
-                return saved['result']
+                return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
             current = record['inflight']
             if current is None or current['identity'] != identity:
                 raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')

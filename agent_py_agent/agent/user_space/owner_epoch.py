@@ -6,10 +6,12 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from ..io.sqlite_scope import _file_identity
 
 _ACTIVATION_LOCK = threading.Lock()
+_ACTIVATION_PATH_LOCKS: WeakValueDictionary = WeakValueDictionary()
 _ACTIVATED: dict[tuple[int, str], tuple[tuple[int, int] | None, int]] = {}
 _WRITE_CONTEXT: ContextVar[tuple | None] = ContextVar("owner_epoch_write_context", default=None)
 
@@ -55,12 +57,21 @@ def ensure_process_owner_epoch_activated(repo) -> int:
     path = Path(repo.db_path).resolve()
     key = (os.getpid(), str(path))
     with _ACTIVATION_LOCK:
-        cached = _ACTIVATED.get(key)
-        if cached is None or cached[0] != _file_identity(path) or read_owner_epoch(repo) == 0:
-            value = activate_owner_epoch(repo, minimum=cached[1] if cached else 0)
-            # 激活事务可能刚刚重建缺失的库，因此在提交后采样物理身份。
-            _ACTIVATED[key] = (_file_identity(path), value)
-        return _ACTIVATED[key][1]
+        path_lock = _ACTIVATION_PATH_LOCKS.get(key)
+        if path_lock is None:
+            path_lock = threading.Lock()
+            _ACTIVATION_PATH_LOCKS[key] = path_lock
+    # 保留锁的强引用直到提交并发表缓存，等待同一路径不占全局登记锁。
+    with path_lock:
+        with _ACTIVATION_LOCK:
+            cached = _ACTIVATED.get(key)
+        if cached is not None and cached[0] == _file_identity(path) and read_owner_epoch(repo) != 0:
+            return cached[1]
+        value = activate_owner_epoch(repo, minimum=cached[1] if cached else 0)
+        identity = _file_identity(path)
+        with _ACTIVATION_LOCK:
+            _ACTIVATED[key] = (identity, value)
+        return value
 
 
 def require_current(repo, expected: int) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from contextlib import nullcontext
 from pathlib import Path
+from queue import Full
 from typing import TYPE_CHECKING, Any
 
 from .chat_style import CHAT_RESPONSE_STYLE_INJECT
@@ -131,6 +132,16 @@ def _tui_execution_options(
     )
 
 
+def _tui_publish_and_queue(jobs, job, receipt):
+    # TUI 也接受调用方提供的标准 Queue；主入口用同一个准入事务发布 UI 回执。
+    publish_and_put = getattr(jobs, "put_with_receipt", None)
+    if publish_and_put is None:
+        receipt()
+        jobs.put(job)
+    else:
+        publish_and_put(job, receipt)
+
+
 # LLM: 用户块先于job进入唯一执行队列；原输入在slash解析前冻结，display_text只供显示，HTTP宿主仍重解析原命令。
 # 函数用途: 构造含媒体refs和原始命令的任务，显示草稿并按当前快照排队，不让显示摘要成为机器来源。
 def _tui_enqueue_job(
@@ -140,7 +151,7 @@ def _tui_enqueue_job(
     display_text: str | None = None,
     execution_options=None,
     inject_complete: bool = False,
-) -> None:
+) -> bool:
     from ...agent.conversation.control_commands import parse_conversation_task_command
     from ...agent.conversation.models import new_id
 
@@ -170,12 +181,18 @@ def _tui_enqueue_job(
         inject_complete=inject_complete,
         input_media=options.input_media,
     )
+    runtime = _required_tui_runtime(params)
     with params.state_lock:
         queued = bool(params.is_running_ref[0]) or int(params.pending_jobs_ref_for_enqueue[0]) > 0
+        try:
+            _tui_publish_and_queue(
+                params.jobs, job, lambda: runtime.enqueue_prompt(job.request_id, visible_text, queued=queued),
+            )
+        except Full as error:
+            runtime.set_notice(str(error) or "CHAT_QUEUE_FULL：本条消息未入队，请稍后重新发送。", duration_seconds=4)
+            return False
         params.pending_jobs_ref_for_enqueue[0] += 1
-    runtime = _required_tui_runtime(params)
-    runtime.enqueue_prompt(job.request_id, visible_text, queued=queued)
-    params.jobs.put(job)
+    return True
 
 
 # LLM: Gateway 已创建原请求；本地只入观察队列，失败撤回去重预留与计数，让持久 outbox 重试同一 ID。
@@ -212,15 +229,18 @@ def _tui_attach_gateway_job(
     )
     if not runtime.claim_gateway_job_attachment(request_id):
         return
-    with params.state_lock:
-        params.pending_jobs_ref_for_enqueue[0] += 1
-    try:
+    def receipt():
         runtime.register_gateway_request(request_id)
         runtime.enqueue_prompt(request_id, display_text, queued=True, observed=True)
-        params.jobs.put(job)
-    except Exception:
+
+    try:
         with params.state_lock:
-            params.pending_jobs_ref_for_enqueue[0] -= 1
+            _tui_publish_and_queue(params.jobs, job, receipt)
+            params.pending_jobs_ref_for_enqueue[0] += 1
+    except Full:
+        runtime.release_gateway_job_attachment(request_id)
+        raise
+    except Exception:
         runtime.release_gateway_request(request_id, completed=False)
         runtime.release_gateway_job_attachment(request_id)
         raise
@@ -771,13 +791,16 @@ def _ensure_active_input_reconciler(
     # 函数用途: 明确拒绝时撤下等待项并安全排到下一轮。
     def on_rejected(entry) -> None:
         if runtime.cancel_active_turn_input(entry.message_id):
-            _tui_enqueue_job(
+            admitted = _tui_enqueue_job(
                 params,
                 entry.text,
                 display_text=entry.display_text,
                 execution_options=entry.execution_options,
                 inject_complete=True,
             )
+            if not admitted:
+                runtime.enqueue_active_turn_input(entry.message_id, entry.display_text)
+                raise Full("CHAT_QUEUE_FULL：本地观察队列已满，等待原消息重试。")
         runtime.set_notice("Current turn ended · queued next", duration_seconds=1.8)
 
     # LLM: Reusing one immutable client id with another payload is quarantined. Retrying or queueing

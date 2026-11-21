@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -28,7 +29,7 @@ class GatewayExecutionTarget:
     turn_id: str
     claim_id: str
     execution_attempt_id: str = ""
-    runtime_authority: dict[str, str] = field(default_factory=dict)
+    runtime_authority: dict[str, object] = field(default_factory=dict)
     task_id: str = ""
 
     # LLM: 只输出身份字段，不输出任务正文、路径、模型内容或凭据。
@@ -51,9 +52,47 @@ class GatewayExecutionTarget:
         task_id = data.get("task_id", "")
         if not isinstance(attempt, str) or not isinstance(authority, dict) or not isinstance(task_id, str):
             return None
-        if any(not isinstance(key, str) or not isinstance(value, str) for key, value in authority.items()):
+        if not _valid_runtime_authority(authority):
             return None
-        return cls(data["thread_id"], data["kind"], data["turn_id"], data["claim_id"], attempt, dict(authority), task_id)
+        return cls(
+            data["thread_id"], data["kind"], data["turn_id"], data["claim_id"], attempt,
+            deepcopy(authority), task_id,
+        )
+
+
+def _valid_runtime_authority(authority: dict) -> bool:
+    """复核宿主写入的扩展记录，同时保留精确比较所用的原始值。"""
+    for key, value in authority.items():
+        if not isinstance(key, str):
+            return False
+        if key == "delegable_scope":
+            from ..path_access_policy import DelegableScope
+
+            scope = DelegableScope.from_record(value)
+            if scope is None or scope.to_record() != value:
+                return False
+        elif key == "workspace_ref":
+            from ..tooling.registry_workspace import read_workspace_ref
+
+            workspace = read_workspace_ref(value)
+            if workspace is None or workspace.to_record() != value:
+                return False
+        elif key == "staged_deliverables":
+            if not isinstance(value, list) or not all(_valid_staged_delivery(item) for item in value):
+                return False
+        elif not isinstance(value, str):
+            return False
+    return True
+
+
+def _valid_staged_delivery(item: object) -> bool:
+    required = {"space_id", "asset_id", "version_ref", "child_run_id", "staging_ref", "destination", "sha256"}
+    return (
+        isinstance(item, dict)
+        and required <= item.keys()
+        and all(isinstance(key, str) and isinstance(value, str) for key, value in item.items())
+        and all(item[key].strip() for key in required)
+    )
 
 
 # LLM: 调用方已按认证 owner 解析 store/thread；只读原账两次核对 claim，单有 processing、task active 或预绑定均不够。

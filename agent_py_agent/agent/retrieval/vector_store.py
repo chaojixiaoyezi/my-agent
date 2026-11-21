@@ -26,6 +26,7 @@ from heapq import heappush, heapreplace
 from io import DEFAULT_BUFFER_SIZE
 from itertools import islice
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from agent_py_agent.agent.common.json_io import (
     _replace_with_retry,
@@ -83,12 +84,18 @@ class _Row:
     invalid: object = None
 
 
+_PACKED_GUARD = threading.Lock()
+_PACKED_SNAPSHOTS = WeakValueDictionary()
+_PACKED_LOAD_LOCKS = WeakValueDictionary()
+
+
 class _Packed:
     def __init__(self):
         self.values = array("f")
         self.rows: dict[str, _Row] = {}
         self.tombstones: set[str] = set()
         self.readers = 0
+        self.snapshot = None
 
     def put(self, key, item):
         vector = item.get("vector") if isinstance(item, dict) else None
@@ -410,9 +417,9 @@ class VectorStore:
     def _editable_rows(self):
         # 活跃搜索固定行表，通过原实例锁分块读数组。追加只扩展数组末尾，旧行偏移保持不变。
         current = self._packed
-        if current.readers:
+        if current.snapshot is not None or current.readers:
             new = _Packed()
-            new.values = current.values
+            new.values = array("f", current.values) if current.snapshot is not None else current.values
             new.rows = current.rows.copy()
             new.tombstones = current.tombstones.copy()
             self._packed = new
@@ -421,17 +428,27 @@ class VectorStore:
     def _reload(self) -> None:
         try:
             with self._path.open("rb") as handle:
-                stamp = _file_stamp(os.fstat(handle.fileno()))
-                if self._read_appended(handle, stamp):
-                    return
-                handle.seek(0)
-                prefix = handle.read(len(_V3_PREFIX))
-                handle.seek(0)
-                if prefix == _V3_PREFIX:
-                    header, state, tail = _read_v3(handle, stamp[1])
-                    self._header, self._packed, self._readable, self._tail = header, state, True, tail
-                else:
-                    self._header, self._packed, self._readable, self._tail = _parse_store(handle.read(stamp[1]))
+                info = os.fstat(handle.fileno())
+                stamp = _file_stamp(info)
+                path = self._path.absolute()
+                key = path, info.st_dev, info.st_ctime_ns, stamp
+                with _PACKED_GUARD:
+                    load_lock = _PACKED_LOAD_LOCKS.get(path)
+                    if load_lock is None:
+                        load_lock = threading.Lock()
+                        _PACKED_LOAD_LOCKS[path] = load_lock
+                with load_lock:
+                    with _PACKED_GUARD:
+                        state = _PACKED_SNAPSHOTS.get(key)
+                    if state is None:
+                        state = self._decode_snapshot(handle, stamp)
+                        if self._readable and _file_stamp(os.fstat(handle.fileno())) == stamp:
+                            state.snapshot = (self._header, self._tail)
+                            with _PACKED_GUARD:
+                                _PACKED_SNAPSHOTS[key] = state
+                    else:
+                        self._header, self._tail = state.snapshot
+                        self._packed, self._readable = state, True
         except FileNotFoundError:
             self._header, self._packed, self._readable, self._stamp, self._tail = None, _Packed(), True, None, None
             return
@@ -439,6 +456,19 @@ class VectorStore:
             self._header, self._packed, self._readable, self._stamp, self._tail = None, _Packed(), False, None, None
             return
         self._stamp = stamp
+
+    def _decode_snapshot(self, handle, stamp):
+        if self._read_appended(handle, stamp):
+            return self._packed
+        handle.seek(0)
+        prefix = handle.read(len(_V3_PREFIX))
+        handle.seek(0)
+        if prefix == _V3_PREFIX:
+            header, state, tail = _read_v3(handle, stamp[1])
+            self._header, self._packed, self._readable, self._tail = header, state, True, tail
+        else:
+            self._header, self._packed, self._readable, self._tail = _parse_store(handle.read(stamp[1]))
+        return self._packed
 
     def _read_appended(self, handle, stamp: tuple[int, int, int]) -> bool:
         tail, known = self._tail, self._stamp
@@ -511,7 +541,7 @@ class VectorStore:
                 packed.put(key, item)
         return packed
 
-    def _write_snapshot(self, packed, identity, dim) -> None:
+    def _write_snapshot(self, packed, identity, dim, *, admit=None) -> None:
         if identity is None:
             dimensions = {row.length for row in packed.rows.values() if row.length}
             dim = dimensions.pop() if len(dimensions) == 1 else None
@@ -523,6 +553,8 @@ class VectorStore:
             "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         raw = _snapshot_bytes(header, packed)
+        if admit is not None:
+            admit(self._path, len(raw), append=False)
         if self.coordinator_io:
             _coordinator_vector_write(lambda: _write_private_snapshot_unlocked(self._path, raw, replace_once=True))
         else:
@@ -569,7 +601,7 @@ class VectorStore:
     # LLM: C仅锁FD出生进原scope，等待/reload/身份/维度/合并仍Root外，原行过滤和一次写保持。
     # LLM: 全是新 id 且快照头不变时只追加一条记录（_append_payload 定条件）；其余情况仍整份写回并压实追加段。
     # 函数用途: 批量写原向量，保唯一快照与原跨实例一致性。
-    def upsert_many(self, rows: list[tuple[str, list[float], str, dict[str, object]]]) -> None:
+    def upsert_many(self, rows: list[tuple[str, list[float], str, dict[str, object]]], *, admit=None) -> None:
         """批量 upsert(只 flush 一次,省 IO)。rows: [(id, vector, text, metadata), ...]。"""
         rows = [row for row in rows if row[0]]
         if not rows:
@@ -580,9 +612,11 @@ class VectorStore:
             added = {id: _item(vector, text, metadata) for id, vector, text, metadata in rows}
             payload = self._append_payload(added, dim)
             if payload is not None:
+                if admit is not None:
+                    admit(self._path, len(payload), append=True)
                 self._append_items(added, (), payload)
             else:
-                self._write_snapshot(self._compact(added, ()), self._identity, dim)
+                self._write_snapshot(self._compact(added, ()), self._identity, dim, admit=admit)
 
     def _append_payload(self, added, dim, *, removed=()) -> bytes | None:
         tail, header = self._tail, self._header or {}
@@ -636,7 +670,7 @@ class VectorStore:
     # 函数用途: 原子替换整个向量库，返回写入条数。
     # LLM: C只接准确FD出生与原末writer，完整维度/内容准备Root外，原重建身份算法不变。
     # 函数用途: 替换原向量快照，不另造恢复库或跨请求来源。
-    def replace_all(self, rows: list[tuple[str, list[float], str, dict[str, object]]]) -> int:
+    def replace_all(self, rows: list[tuple[str, list[float], str, dict[str, object]]], *, admit=None) -> int:
         rows = [row for row in rows if row[0]]
         dim = _rows_dim(rows) if self._identity is not None else None
         packed = _Packed()
@@ -649,14 +683,14 @@ class VectorStore:
                 compacted.copy_row(key, row, packed.values)
             packed = compacted
         with self._lock, self._locked_snapshot():
-            self._write_snapshot(packed, self._identity, dim)
+            self._write_snapshot(packed, self._identity, dim, admit=admit)
         return len(packed.rows)
 
-    def remove(self, id: str) -> bool:
+    def remove(self, id: str, *, admit=None) -> bool:
         """单条删除保留立即落盘清理的原语义。"""
-        return id in self.remove_many([id], purge=True)
+        return id in self.remove_many([id], purge=True, admit=admit)
 
-    def remove_many(self, ids: Iterable[str], *, purge: bool = False) -> set[str]:
+    def remove_many(self, ids: Iterable[str], *, purge: bool = False, admit=None) -> set[str]:
         """批量移除活跃行。隐私清理传 purge=True，立即压实原行及相关墓碑。"""
         wanted = set(ids)
         with self._lock, self._locked_snapshot():
@@ -669,11 +703,19 @@ class VectorStore:
             dim = self._stored_dim()
             payload = None if purge else self._append_payload({}, dim, removed=removed)
             if payload is not None:
+                if admit is not None:
+                    admit(self._path, len(payload), append=True)
                 self._append_items({}, removed, payload)
             else:
                 identity = _normalized_identity((self._header or {}).get("identity"))
-                self._write_snapshot(self._compact({}, removed), identity, dim)
+                self._write_snapshot(self._compact({}, removed), identity, dim, admit=admit)
             return removed
+
+    def discard(self, *, admit=None) -> None:
+        """容量不足时回收可重建的投影，避免隐私删除依赖暂存空间。"""
+        with self._lock, self._locked_snapshot():
+            _discard_vector_projection(self._path, admit=admit, coordinator_io=self.coordinator_io)
+            self._reload()
 
     def search(self, query_vector: list[float], *, top_k: int = 5, min_score: float = 0.0) -> list[VectorHit]:
         """按原点积排序，只保留 top_k 个候选，以 ID 处理同分。"""
@@ -688,7 +730,9 @@ class VectorStore:
             if not qlen or top_k <= 0:
                 return []
             packed = self._packed
-            packed.readers += 1
+            pinned_locally = packed.snapshot is None
+            if pinned_locally:
+                packed.readers += 1
         try:
             heap: list[_Rank] = []
             rows = iter(packed.rows.items())
@@ -716,7 +760,19 @@ class VectorStore:
             return hits
         finally:
             with self._lock:
-                packed.readers -= 1
+                if pinned_locally:
+                    packed.readers -= 1
+
+    def completed_projections(self, expected: dict[str, dict]) -> set[str]:
+        """只点查当前向量空间及事实版本，无须解包向量。"""
+        with self._lock:
+            self._refresh()
+            if self._identity_reason():
+                return set()
+            return {key for key, obligation in expected.items()
+                    if (row := self._items.get(key)) is not None and row.length
+                    and isinstance(row.metadata, dict) and row.metadata.get("vector_projection") == obligation
+                    and row.metadata.get("version") == obligation["version"]}
 
     def stored_vectors(self, ids: Iterable[str]) -> dict[str, tuple[list[float], str]]:
         wanted = set(ids)
@@ -742,3 +798,25 @@ class VectorStore:
 # 函数用途: 为本地向量快照的准确出生和raw末写调用原同步写门。
 def _coordinator_vector_write(operation):
     return execute_global_write(operation, require_scope=True)
+
+
+def _discard_vector_projection(path, *, admit=None, coordinator_io=False, commit=None) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise VectorStoreError("VECTOR_PROJECTION_PATH_UNSAFE")
+    if admit is not None:
+        admit(path, 0, append=False)
+
+    def discard():
+        path.unlink()
+        _sync_parent_directory(path)
+
+    if commit is not None:
+        commit(discard)
+    elif coordinator_io:
+        _coordinator_vector_write(discard)
+    else:
+        discard()

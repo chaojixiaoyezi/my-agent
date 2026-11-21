@@ -1,16 +1,25 @@
 """审计 #5 修复真测:崩溃 worker 的租约回收 + 心跳抗瞬时 DB 错误。
 
 真起队列/reaper 线程:worker 领了消息却不再心跳(模拟崩在多步 turn 中途)→ reaper 周期 recover_stale
-把它退回 pending、整条 lane 解封(不再永久卡死);心跳调用每次抛错也不杀心跳线程(防 lease 过期→在途
-消息被误回收重复处理)。学 参考实现/通道运行时 在 worker 循环里实际消费 reclaim_stale。
+把它退回 pending、整条 lane 解封。短暂心跳错误允许在已确认期限内恢复，
+持续错误超过安全期限时旧代失权。
 """
 
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
-from agent_py_agent.agent.ingress_queue import IngressQueue, QueueConfig
-from agent_py_agent.agent.queue_worker import StaleReaper, _Heartbeat
+import pytest
+
+from agent_py_agent.agent import queue_worker
+from agent_py_agent.agent.ingress_queue import ClaimedMessage, IngressQueue, QueueConfig
+from agent_py_agent.agent.queue_worker import (
+    DeliveryContext,
+    LostDeliveryLease,
+    StaleReaper,
+    _Heartbeat,
+)
 from agent_py_agent.agent.storage_backend import StorageBackend
 
 
@@ -49,21 +58,48 @@ def test_reaper_thread_reclaims_crashed_worker_message(tmp_path) -> None:
 
 
 class _FlakyQueue:
-    def __init__(self) -> None:
+    def __init__(self, errors: int) -> None:
         self.calls = 0
+        self.errors = errors
 
-    def heartbeat(self, token: str, lease_seconds: int = 0) -> None:
+    def heartbeat(self, token: str, lease_seconds: int = 0) -> bool:
         self.calls += 1
-        raise RuntimeError("transient db blip")  # 每次心跳都炸
+        if self.calls <= self.errors:
+            raise RuntimeError("transient db blip")
+        return True
 
 
-def test_heartbeat_survives_transient_db_error() -> None:
-    q = _FlakyQueue()
-    hb = _Heartbeat(q, "tok", 2)  # interval = max(1, 2/2) = 1s
-    hb.start()
-    try:
-        time.sleep(2.2)  # 跑过约 2 个 interval
-        assert q.calls >= 2  # 第一次心跳抛错后仍继续调 → 循环没被异常杀掉
-        assert hb.is_alive()  # 心跳线程仍活(否则 lease 过期,在途消息被误回收重复处理)
-    finally:
-        hb.stop()
+def _run_pulses(monkeypatch, *, errors, ticks):
+    clock = 0.0
+    scheduled = iter(ticks)
+
+    def wait(_interval):
+        nonlocal clock
+        tick = next(scheduled, None)
+        if tick is None:
+            return True
+        clock = tick
+        return False
+
+    monkeypatch.setattr(queue_worker, 'time', SimpleNamespace(monotonic=lambda: clock))
+    queue = _FlakyQueue(errors)
+    delivery = DeliveryContext(ClaimedMessage(1, 'lane', {}, 'tok', 1), 1.8)
+    heartbeat = _Heartbeat(queue, delivery, 2)
+    heartbeat._stop_event = SimpleNamespace(wait=wait)
+    heartbeat.run()
+    return queue, delivery
+
+
+def test_heartbeat_survives_transient_db_error(monkeypatch) -> None:
+    queue, delivery = _run_pulses(monkeypatch, errors=1, ticks=(0.6, 1.2))
+    assert queue.calls == 2
+    assert delivery.is_active()
+    assert delivery.safe_until_monotonic == pytest.approx(3.0)
+
+
+def test_heartbeat_persistent_errors_revoke_at_last_confirmed_expiry(monkeypatch) -> None:
+    queue, delivery = _run_pulses(monkeypatch, errors=2, ticks=(0.6, 1.2, 1.8))
+    assert queue.calls == 2
+    assert delivery.safe_until_monotonic == pytest.approx(1.8)
+    with pytest.raises(LostDeliveryLease):
+        delivery.require_active()

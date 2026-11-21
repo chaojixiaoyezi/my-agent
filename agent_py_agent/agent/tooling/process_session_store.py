@@ -5,19 +5,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
+import sqlite3
 import stat
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.cancellation import raise_if_cancelled
 from ..common.directory_lock import locked_private_directory
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
@@ -28,13 +31,20 @@ from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..settings.defaults import resident_owner_capacity
 from .process_cleanup_evidence import confirm_cleanup_reference, validate_cleanup_reference
-from .process_scope import ProcessActivationScope, ProcessExecutionScope
+from .process_scope import ProcessAccessScope, ProcessActivationScope, ProcessExecutionScope
 from .process_session_commit import (
+    _PROCESS_LIST_DIR,
     _REDO_FILE,
+    ProcessListProjectionUnavailable,
     ProcessSessionCommitPendingError,
     ProcessSessionCommitReceipt,
+    _record_digest,
     _validate_redo,
     commit_process_records,
+    process_list_publication,
+    process_list_scope_key,
+    publish_process_list,
+    read_process_list_page,
     read_process_record,
     recover_process_commit,
 )
@@ -51,6 +61,18 @@ try:
     from ..common import cache_capacity
 except ImportError:  # R0 尚未合入的独立分片沿当前 main 已登记的容量运行。
     cache_capacity = None
+
+
+_LOGGER = logging.getLogger(__name__)
+PROCESS_SESSION_PAGE_MAX = 100
+_PROCESS_LIST_MIGRATION_MAX_ENTRIES = 2048
+
+
+def _process_list_stamp(root: Path) -> str:
+    status = root.lstat()
+    if not stat.S_ISDIR(status.st_mode):
+        raise OSError("managed process list root is not a directory")
+    return f"{status.st_dev}:{status.st_ino}:{status.st_mtime_ns}:{status.st_ctime_ns}"
 
 
 def _process_records_capacity() -> int:
@@ -95,27 +117,19 @@ class _ProcessRecordFiles:
 _PROCESS_RECORD_FILES_CACHE: OrderedDict[str, _ProcessRecordFiles] = OrderedDict()
 
 
-# 同根同模式合并读取；待通知批次不拿目录锁，也不与持锁全量批次互相等待。
-# 显式扫描预算不入批，预算仍按单次调用计；所有候选在实际写回前仍要锁内重读。
-# 类用途: 承载一次合并读取的模式、到达人数与共享结果。
+# 无队列的冷读额度；卡在宿主文件系统的读者占住自己的额度，调用者按墙钟期限退出。
+_PROCESS_RECORDS_SCAN_SLOTS = threading.BoundedSemaphore(16)
+
+
 class _ProcessRecordsScanBatch:
-    def __init__(self, key: tuple[str, bool], pending_only: bool) -> None:
-        self.key = key
-        self.pending_only = pending_only
+    def __init__(self) -> None:
         self.followers = 0
         self.done = threading.Event()
-        self.result: tuple[list[dict[str, object]], list[dict[str, object]]] | None = None
-
-    # LLM: 只在持目录锁之后调用；封批后到达的调用另起下一批，本批模式从此固定。
-    # 函数用途: 停止接纳新成员并返回本批是否只需待通知记录。
-    def seal(self) -> bool:
-        with _PROCESS_RECORDS_PROJECTION_LOCK:
-            if _PROCESS_RECORDS_SCAN_BATCHES.get(self.key) is self:
-                _PROCESS_RECORDS_SCAN_BATCHES.pop(self.key)
-            return self.pending_only
+        self.result: tuple[list[dict[str, object]], list[dict[str, object]]] | ProcessSessionPage | None = None
 
 
-_PROCESS_RECORDS_SCAN_BATCHES: dict[tuple[str, bool], _ProcessRecordsScanBatch] = {}
+_PROCESS_RECORDS_SCAN_BATCHES: dict[tuple, _ProcessRecordsScanBatch] = {}
+
 
 # 宿主缺失且可证明进程已结清，保留失联原因及未知退出码。
 PROCESS_LOST_REASON = "lost"
@@ -255,6 +269,8 @@ def _read_listed_record(
         before = os.stat(path)
     except FileNotFoundError:
         return None, False
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("process record is not a regular file")
     signature = cache_stat_signature(before)
     trusted = cache_entry_trustworthy(before.st_mtime_ns)
     if trusted and cached is not None and cached[0] == signature:
@@ -287,10 +303,23 @@ class ProcessSessionListReport:
     load_errors: list[dict[str, object]]
 
 
+@dataclass(frozen=True)
+class ProcessSessionPage:
+    records: list[dict[str, object]]
+    load_errors: list[dict[str, object]]
+    next_cursor: str = ""
+
+
 # LLM: 过期 v2/v3/v4 写入不得通过生命周期合并绕过 CAS；调用方应重读原句柄而不是启动新进程。
 # 类用途: 表示调用者拿着旧记录版本更新，磁盘事实没有被本次请求改动。
 class ProcessSessionRevisionConflict(ValueError):
     pass
+
+
+class ProcessSessionScanIncomplete(RecoverableRuntimeError):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"process_session_scan_budget_exceeded: {reason}")
 
 
 class ProcessSessionRedoPending(RecoverableRuntimeError):
@@ -353,6 +382,8 @@ class ProcessSessionTransaction:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.active = True
+        self.list_changes: dict[str, dict[str, object] | None] = {}
+        self.list_maintenance = False
         # 只读投影专用：置 True 时 list_records 复用代次未变文件的已校验记录(与投影共享的只读对象)；
         # 改写、停止、裁剪等事务保持 False，逐条新读并独占返回值。
         self.reuse_listed_records = False
@@ -394,7 +425,7 @@ class ProcessSessionTransaction:
                 if max_ms is None:
                     deadline = start + (_PROCESS_SESSION_SCAN_BASE_MS + count * _PROCESS_SESSION_SCAN_ENTRY_MS) / 1000
                 if count > max_entries or clock() >= deadline:
-                    raise RuntimeError("process_session_scan_budget_exceeded")
+                    raise ProcessSessionScanIncomplete("entry_limit" if count > max_entries else "deadline")
                 if entry.name.startswith("bg-") and entry.name.endswith(".json"):
                     names.append((entry.name, _listed_inode(entry) if skip_settled else None))
         # deadline 保留最终目录项计数的额度，读取阶段不能继续无限延长。
@@ -408,7 +439,7 @@ class ProcessSessionTransaction:
         reused_unverified = False
         for name, inode in sorted(names):
             if clock() >= deadline:
-                raise RuntimeError("process_session_scan_budget_exceeded")
+                raise ProcessSessionScanIncomplete("deadline")
             try:
                 if previous is None:
                     record = self.load(Path(name).stem)
@@ -419,7 +450,13 @@ class ProcessSessionTransaction:
                 if record is not None:
                     records.append(record)
             except (OSError, TypeError, ValueError) as exc:
-                errors.append(process_session_error_report(exc, "process_session_store.validate", path=self.root / name))
+                report = process_session_error_report(exc, "process_session_store.validate", path=self.root / name)
+                report["coverage"] = "partial"
+                if self.reuse_listed_records:
+                    report["read_side_effects"] = "none"
+                errors.append(report)
+        if clock() >= deadline:
+            raise ProcessSessionScanIncomplete("deadline")
         if previous is not None:
             self.listed_unverified = reused_unverified
             validated_at = previous.validated_at if reused_unverified else scanned_at
@@ -443,6 +480,7 @@ class ProcessSessionTransaction:
                 effective = merge_process_record(existing, incoming) if existing else incoming
                 write_json_file_atomic_unlocked(path, effective)
                 path.chmod(0o600)
+            self.list_changes[session_id] = effective
             return effective
         existing, effective = self._prepare_managed(incoming)
         return self._commit([(existing, effective)]).records[0]
@@ -453,7 +491,9 @@ class ProcessSessionTransaction:
         self, transitions: list[tuple[dict[str, object] | None, dict[str, object]]]
     ) -> ProcessSessionCommitReceipt:
         try:
-            return commit_process_records(self.root, transitions)
+            receipt = commit_process_records(self.root, transitions)
+            self.list_changes.update((record["session_id"], record) for record in receipt.records)
+            return receipt
         except ProcessSessionCommitPendingError:
             self.active = False
             raise
@@ -527,6 +567,7 @@ class ProcessSessionTransaction:
                 confirm_cleanup_reference(reference, record)
                 _append_log_retirement(self.root, record)
                 unlink_file_beneath(self.root, (f"{session_id}.json",))
+                self.list_changes[session_id] = None
             try:
                 unlink_file_beneath(self.root, (f"{session_id}.json.lock",))
             except FileNotFoundError:
@@ -579,9 +620,43 @@ class ProcessSessionTransaction:
             # 尚需保留的普通历史立即离开活跃目录；共享激活的资源证据继续沿原清理/TTL 边界。
             if (record["session_id"] not in selected and record.get("activation_scope") is None
                     and locations[record["session_id"]] == self.root):
-                _archive_session_if_unchanged(self.root, record)
-        return [session_id for session_id, record in selected.items()
-                if _unlink_session_if_unchanged(self.root, record, record_root=locations[session_id])]
+                self.archive_session(record)
+        removed = [session_id for session_id, record in selected.items()
+                   if _unlink_session_if_unchanged(self.root, record, record_root=locations[session_id])]
+        self.list_changes.update((session_id, None) for session_id in removed if locations[session_id] == self.root)
+        return removed
+
+    def archive_session(self, record: dict[str, object]) -> bool:
+        self._require_active()
+        if not _archive_session_if_unchanged(self.root, record):
+            return False
+        self.list_changes[record["session_id"]] = None
+        return True
+
+    def publish_list(self, before: str) -> None:
+        """在原锁内发布已接受的变更；冷目录先有界核对其完整历史兼容视图。"""
+        self._require_active()
+        try:
+            try:
+                prior = process_list_publication(self.root)
+            except (OSError, sqlite3.Error):
+                prior = None
+            rebuild = prior is None or prior[1] != before
+            if self.list_maintenance and not self.list_changes and not rebuild and _process_list_stamp(self.root) == before:
+                return
+            changes = self.list_changes
+            if rebuild:
+                records, errors = self.list_records(
+                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, max_ms=_PROCESS_SESSION_SCAN_BASE_MS
+                )
+                if errors:
+                    return
+                changes = {record["session_id"]: record for record in records}
+            ensure_private_dir(self.root / _PROCESS_LIST_DIR, canonical_root=self.root)
+            publish_process_list(self.root, _process_list_stamp(self.root), changes, rebuild=rebuild)
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+            # 规范会话可能已提交，摘要延迟只影响覆盖，不能把独立投影失败解释为重派许可。
+            _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
 
 
 # LLM: pending状态优先保留；规范空目标{}无收件人，有目标必须有回执且消费读口明确证明结清，缺读口即保留。
@@ -725,10 +800,15 @@ class ProcessSessionStore:
     def transaction(self, *, wait_check: Callable[[], None] | None = None) -> Iterator[ProcessSessionTransaction]:
         options = {"wait_check": wait_check} if wait_check is not None else {}
         with locked_private_directory(self.root, lock_name=".process-sessions.lock", **options):
-            recover_process_commit(self.root)
+            before = _process_list_stamp(self.root)
+            recovered = recover_process_commit(self.root)
             transaction = ProcessSessionTransaction(self.root)
+            if recovered is not None:
+                transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
             try:
                 yield transaction
+                if transaction.active and (transaction.list_changes or transaction.list_maintenance):
+                    transaction.publish_list(before)
             finally:
                 transaction.active = False
 
@@ -762,6 +842,71 @@ class ProcessSessionStore:
         records, errors = self._load_records_projection_cached(cheap_checks=True, scan_budget=budget)
         return [deepcopy(record) for record in records], [deepcopy(error) for error in errors]
 
+    def list_projection_current(self) -> bool:
+        try:
+            published = process_list_publication(self.root)
+            return published is not None and published[1] == _process_list_stamp(self.root)
+        except (OSError, sqlite3.Error):
+            return False
+
+    def list_page(self, access_scope: ProcessAccessScope, *, limit: int, cursor: str = "") -> ProcessSessionPage:
+        """读取写者投影中的单页，返回独占的原记录及覆盖错误。"""
+        if (not access_scope.is_bound() or type(limit) is not int or not 1 <= limit <= PROCESS_SESSION_PAGE_MAX
+                or not isinstance(cursor, str) or len(cursor) > 256):
+            raise ValueError("invalid process list page scope, cursor or limit")
+        scope = process_list_scope_key(asdict(access_scope))
+        key = (str(self.root), "page", scope, cursor, limit)
+        result = self._bounded_list_read(
+            key,
+            lambda: self._read_list_page(access_scope, scope, limit, cursor),
+            time.monotonic() + _PROCESS_SESSION_SCAN_BASE_MS / 1000,
+            lambda reason: ProcessSessionPage([], self._incomplete_list(reason)[1]),
+        )
+        return deepcopy(result)
+
+    def _read_list_page(self, access_scope, scope, limit, cursor) -> ProcessSessionPage:
+        try:
+            try:
+                stamp = _process_list_stamp(self.root)
+            except FileNotFoundError:
+                return ProcessSessionPage([], [])
+            _raise_if_process_redo_pending(self.root)
+            try:
+                rows, next_cursor = read_process_list_page(self.root, scope, stamp, cursor, limit)
+            except FileNotFoundError as exc:
+                raise ProcessSessionScanIncomplete("projection_uninitialized") from exc
+            except ProcessListProjectionUnavailable as exc:
+                raise ProcessSessionScanIncomplete(exc.reason) from exc
+            except sqlite3.Error as exc:
+                raise ProcessSessionScanIncomplete(f"projection_{type(exc).__name__}") from exc
+            records = []
+            errors = []
+            for session_id, digest in rows:
+                try:
+                    name = f"{validate_session_id(session_id)}.json"
+                    raw = read_bytes_beneath(
+                        self.root, (name,), max_bytes=1024 * 1024,
+                        snapshot_retries=int(os.stat in os.supports_dir_fd),
+                    )
+                    record = validate_process_record(json.loads(raw)) if raw is not None else None
+                    if (record is None or record.get("activation_scope") is not None
+                            or record["session_id"] != session_id
+                            or record["access_scope"] != asdict(access_scope)
+                            or _record_digest(record) != digest):
+                        raise ValueError("process record differs from its writer-published projection")
+                    records.append(record)
+                except (OSError, TypeError, ValueError, RecursionError) as exc:
+                    errors.append(process_session_error_report(
+                        ProcessSessionScanIncomplete(f"page_record_{type(exc).__name__}"),
+                        "process_session_store.page", path=self.root,
+                    ))
+            _raise_if_process_redo_pending(self.root)
+            if _process_list_stamp(self.root) != stamp:
+                raise ProcessSessionScanIncomplete("directory_changed")
+            return ProcessSessionPage(records, errors, next_cursor)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return ProcessSessionPage([], [process_session_error_report(exc, "process_session_store.page", path=self.root)])
+
     # LLM: 先取完整未过滤快照，再在存储层筛选并只复制命中；空规范目标{}不欠通知，错误不被过滤。
     # 函数用途: 提供完成协调专用查询，避免每tick深拷贝全部历史记录。
     def list_pending_completion_records_report(
@@ -788,48 +933,86 @@ class ProcessSessionStore:
 
     # LLM: 私有只读底座永远是全量记录和错误，冷读移交新对象或逐文件缓存中的共享只读对象；公开API负责复制，兼容参数不再选分支。
     #   信任在读前冻结，发布时只核目录身份；不因慢读跨过保护窗口而将旧视图变可信。
-    #   普通全量读取沿原事务恢复 redo；完成候选只读活跃集，不获取写锁。同根同模式的并发未命中合并读取。
+    #   普通列表和完成候选都只观察原子发表，不获取写锁。同根同模式的并发未命中合并读取。
     #   pending_only 只给完成协调读口：结果里的已结清记录可能是核对期内免 stat 复用的对象，调用方只取待通知记录；
     #   这样的结果不发布为目录投影，目录投影始终来自逐个核对过的扫描。
     # 函数用途: 复用目录内容投影，不缓存通知结论或暴露可变对象给外部。
     def _load_records_projection_cached(self, *, cheap_checks: bool = True, scan_budget: dict | None = None,
                                         pending_only: bool = False):
+        started = time.monotonic()
+        timeout = (scan_budget or {}).get("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
         hit = _lookup_process_records_projection(self.root)
         if hit is not None:
-            if pending_only:
-                try:
-                    _raise_if_process_redo_pending(self.root)
-                except (OSError, ProcessSessionRedoPending) as exc:
-                    return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
+            try:
+                _raise_if_process_redo_pending(self.root)
+            except (OSError, ProcessSessionRedoPending) as exc:
+                return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
+            if (time.monotonic() - started) * 1000 >= timeout:
+                return self._incomplete_list("deadline")
             return hit.records, hit.errors
-        if scan_budget:
-            return self._scan_records_projection(scan_budget=scan_budget, pending_only=pending_only)
-        # 只读批次不加入会等待写锁的全量批次，避免被另一读口间接串行化。
-        key = (str(self.root), pending_only)
+        if not math.isfinite(timeout) or timeout <= 0:
+            exc = ValueError("invalid process record scan budget")
+            return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
+        # 同根、同范围、同预算的冷读取合并。控制线程永远不接手卡住的文件系统读取。
+        key = (str(self.root), pending_only, *sorted((scan_budget or {}).items()))
+        return self._bounded_list_read(
+            key,
+            lambda: self._scan_records_projection(scan_budget=scan_budget, pending_only=pending_only)
+            if scan_budget else self._scan_records_projection(pending_only=pending_only),
+            started + timeout / 1000,
+            self._incomplete_list,
+        )
+
+    def _bounded_list_read(self, key, operation, deadline, unavailable):
         with _PROCESS_RECORDS_PROJECTION_LOCK:
             batch = _PROCESS_RECORDS_SCAN_BATCHES.get(key)
             if batch is None:
-                batch = _PROCESS_RECORDS_SCAN_BATCHES[key] = _ProcessRecordsScanBatch(key, pending_only)
+                if sum(existing[0] == key[0] for existing in _PROCESS_RECORDS_SCAN_BATCHES) >= 2:
+                    return unavailable("owner_reader_capacity")
+                if not _PROCESS_RECORDS_SCAN_SLOTS.acquire(blocking=False):
+                    return unavailable("reader_capacity")
+                batch = _PROCESS_RECORDS_SCAN_BATCHES[key] = _ProcessRecordsScanBatch()
                 leader = True
             else:
                 batch.followers += 1
-                batch.pending_only = batch.pending_only and pending_only
                 leader = False
-        if not leader:
-            batch.done.wait()
-            # 领头者被中断(未产出结果)时各自回到原持锁扫描，不等下一位领头者。
-            return batch.result if batch.result is not None else self._scan_records_projection(pending_only=pending_only)
-        try:
-            batch.result = self._scan_records_projection(batch=batch)
-        finally:
-            batch.seal()
-            batch.done.set()
-        return batch.result
+        if leader:
+            def scan():
+                try:
+                    batch.result = operation()
+                except (OSError, RuntimeError, TypeError, ValueError, RecursionError) as exc:
+                    batch.result = unavailable(type(exc).__name__)
+                finally:
+                    with _PROCESS_RECORDS_PROJECTION_LOCK:
+                        _PROCESS_RECORDS_SCAN_BATCHES.pop(key, None)
+                    _PROCESS_RECORDS_SCAN_SLOTS.release()
+                    batch.done.set()
 
-    # 普通读取持锁恢复；候选读取只观察原子发表的文件，未恢复 redo 时明确返回未知，不能自行修复。
+            reader = threading.Thread(target=scan, name="process-session-list", daemon=True)
+            try:
+                reader.start()
+            except RuntimeError as exc:
+                with _PROCESS_RECORDS_PROJECTION_LOCK:
+                    _PROCESS_RECORDS_SCAN_BATCHES.pop(key, None)
+                _PROCESS_RECORDS_SCAN_SLOTS.release()
+                batch.done.set()
+                return unavailable(type(exc).__name__)
+        while (remaining := deadline - time.monotonic()) > 0:
+            raise_if_cancelled()
+            if batch.done.wait(min(0.05, remaining)):
+                if time.monotonic() < deadline and batch.result is not None:
+                    return batch.result
+                break
+        return unavailable("deadline")
+
+    def _incomplete_list(self, reason: str):
+        exc = ProcessSessionScanIncomplete(reason)
+        return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
+
+    # 列表只观察原子发表的文件，未恢复 redo 时明确返回未知。
     # 函数用途: 按查询模式读取活跃集，只有完整核对的结果才可能发布目录投影。
-    def _scan_records_projection(self, *, scan_budget: dict | None = None, batch: _ProcessRecordsScanBatch | None = None,
-                                 pending_only: bool = False):
+    def _scan_records_projection(self, *, scan_budget: dict | None = None, pending_only: bool = False):
+        started = time.monotonic()
         before = _process_dir_stat_key(self.root)
         # MC4-1201: 在读取这一刻冻结"本次读取是否可信"——读取前目录 mtime 已离开 2 秒窗口才允许
         #   把结果写进缓存;发布处只认这个事实,不用发布时的目录年龄(跨窗口延迟发布时旧结果不得
@@ -838,18 +1021,24 @@ class ProcessSessionStore:
         try:
             if not self.root.exists():
                 return [], []
-            pending_only = batch.pending_only if batch is not None else pending_only
-            if pending_only:
-                _raise_if_process_redo_pending(self.root)
-            # 通知候选只读原子替换的根目录文件；认领/写回仍由原事务逐条重读并执行 CAS。
-            context = nullcontext(ProcessSessionTransaction(self.root)) if pending_only else self.transaction()
-            with context as transaction:
-                transaction.reuse_listed_records = True
-                transaction.skip_settled_records = batch.seal() if batch is not None else pending_only
-                records, errors = transaction.list_records(**(scan_budget or {}))
-                complete = not transaction.listed_unverified
-            if pending_only:
-                _raise_if_process_redo_pending(self.root)
+            _raise_if_process_redo_pending(self.root)
+            transaction = ProcessSessionTransaction(self.root)
+            transaction.reuse_listed_records = True
+            transaction.skip_settled_records = pending_only
+            budget = dict(scan_budget or {})
+            max_ms = budget.pop("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
+            if not math.isfinite(max_ms) or max_ms <= 0:
+                raise ValueError("invalid process record scan budget")
+            remaining = max_ms - (time.monotonic() - started) * 1000
+            if remaining <= 0:
+                raise ProcessSessionScanIncomplete("deadline")
+            records, errors = transaction.list_records(max_ms=remaining, **budget)
+            complete = not transaction.listed_unverified
+            _raise_if_process_redo_pending(self.root)
+            if not pending_only and before != _process_dir_stat_key(self.root):
+                raise ProcessSessionScanIncomplete("directory_changed")
+            if (time.monotonic() - started) * 1000 >= max_ms:
+                raise ProcessSessionScanIncomplete("deadline")
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
         if read_trusted and complete:
@@ -896,6 +1085,7 @@ def process_session_error_report(
         report.update(
             error_code=exc.error_code,
             stage=exc.stage,
+            coverage="partial",
             committed=exc.committed,
             committed_effects=list(exc.committed_effects) if exc.committed is True else "unknown",
             record_installation="unknown",
@@ -912,6 +1102,20 @@ def process_session_error_report(
             report["session_id"] = exc.session_id
         if exc.observation_error_type:
             report["observation_error_type"] = exc.observation_error_type
+    elif isinstance(exc, ProcessSessionScanIncomplete):
+        if exc.reason.startswith("cursor_"):
+            action = "用相同访问范围从第一页重新读取，不传旧 cursor。"
+        elif exc.reason.startswith("projection_"):
+            action = "通过原 session_id 查看单条状态，待原会话写入或后台维护重新发布摘要后刷新列表。"
+        else:
+            action = "通过已知的会话 ID 查询单条状态，或等原读操作结束后刷新列表。"
+        report.update(
+            error_code="PROCESS_SESSION_LIST_INCOMPLETE",
+            coverage="partial",
+            reason=exc.reason,
+            read_side_effects="none",
+            next_action=action,
+        )
     elif isinstance(exc, ProcessSessionCommitPendingError):
         report.update(
             committed=True,

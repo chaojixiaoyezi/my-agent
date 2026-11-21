@@ -1,4 +1,4 @@
-"""P1-R7-01：终态 run.json 单次发表 EIO 后，公开恢复只补发原运行终态，不重放已确认工作。"""
+"""P1-R7-01：终态事务单次提交 EIO 后，公开恢复只补发原运行终态，不重放已确认工作。"""
 from __future__ import annotations
 
 import errno
@@ -175,18 +175,18 @@ def counters(f):
 
 
 def fail_terminal_once(f, monkeypatch, statuses):
-    """只在原 Agent 步骤已有 canonical 完成后，对终态 run.json 发表前注入唯一一次 EIO。"""
-    write = run_records._write_json
+    """原终态头和步骤已暂存时中断真实事务，保留首次完成事实供原控制键重试。"""
+    write = run_records.WorkflowRunStore._put_published_header
 
-    def fail(root, parts, value):
-        data = payload(value)
-        if (parts[-1] == 'run.json' and data.get('status') in statuses and not f.faults
-                and data['steps'][0]['escalation_result'].get('completion_ref')):
-            f.faults.append(data)
-            raise OSError(errno.EIO, 'one pre-publication terminal run.json EIO')
-        return write(root, parts, value)
+    def fail(store, conn, data):
+        write(store, conn, data)
+        if data.get('status') in statuses and not f.faults:
+            row = conn.execute('SELECT body FROM published_steps ORDER BY position LIMIT 1').fetchone()
+            if row and json.loads(row[0])['escalation_result'].get('completion_ref'):
+                f.faults.append(data)
+                raise OSError(errno.EIO, 'one pre-commit terminal publication EIO')
 
-    monkeypatch.setattr(run_records, '_write_json', fail)
+    monkeypatch.setattr(run_records.WorkflowRunStore, '_put_published_header', fail)
 
 
 def terminal_eio(f, monkeypatch, workflow_ref='terminal-flow', statuses=('succeeded',)):
@@ -216,7 +216,7 @@ def assert_affected_shape(case):
     assert paused.status == 'paused_for_resume' and paused.needs_repair is True
     assert paused.phase == 'terminal' and paused.effect_outcome == 'unknown'
     assert {key: paused.breakpoint[key] for key in TERMINAL_BREAKPOINT} == TERMINAL_BREAKPOINT
-    assert 'terminal run.json EIO' in paused.breakpoint['error_message']
+    assert 'terminal publication EIO' in paused.breakpoint['error_message']
     assert paused.current_step_id == paused.failed_step_id == ''
     step = paused.steps[0]
     assert step.status == 'succeeded' and step.output_snapshot == {'value': 7} and not step.needs_repair
@@ -299,7 +299,7 @@ def test_same_key_retry_and_replay_keep_original_operation(terminal, monkeypatch
     assert_recovered(f, case, retried, done)
     replay = resume(f, case.run_id, 'finish', revision=original)
     assert replay == retried and f.runs.load_run(case.run_id).to_dict() == done.to_dict()
-    raw = json.loads((f.home.owner_home_dir / 'data' / 'workflow_runs' / case.run_id / 'run.json').read_text())
+    raw = f.runs._read(case.run_id, 'run.json')
     assert raw['control_operations']['finish']['state'] == 'completed'
     assert raw['control_operations']['finish']['expected_revision'] == original
     with pytest.raises(ValueError, match='IDEMPOTENCY_CONFLICT'):
@@ -436,7 +436,7 @@ def test_terminal_recovery_rejects_step_set_that_differs_from_frozen_definition(
 def _terminal_shape(record, **changes):
     """复刻终态发表失败写下的 run 级暂停形状，只替换指定的步骤事实。"""
     shaped = replace_run_record(record, dict(status='paused_for_resume', needs_repair=True, current_step_id='',
-        failed_step_id='', breakpoint={**TERMINAL_BREAKPOINT, 'error_message': 'terminal run.json EIO'}, **changes))
+        failed_step_id='', breakpoint={**TERMINAL_BREAKPOINT, 'error_message': 'terminal publication EIO'}, **changes))
     execution_receipt(shaped, phase='terminal', effect_outcome='unknown')
     return shaped
 

@@ -1,4 +1,4 @@
-# LLM: 连接规格为唯一权威；Owner私有nofollow Vault认证加密不抵御主密钥同时失窃，SQLite持FD核身份；迁移仍须版本CAS。
+# LLM: 连接规格为唯一权威；Owner私有nofollow Vault认证加密不抵御主密钥同时失窃，SQLite复核连接前后的路径身份；迁移仍须版本CAS。
 # 模块用途: 保存分层数据源和密文凭据，安全打开SQLite并准备/切换迁移，公开出口统一脱敏。
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     _supports_dir_fd,
     ensure_private_dir,
     list_names_beneath,
@@ -434,9 +435,7 @@ def _windows_sqlite_path_state(path):
 
 # LLM: Windows3.12路径ctime为创建时间而fstat为变更时间，不能跨源比较；身份仍跨源严格匹配，路径快照与持有FD时间各自复核。
 # 函数用途: 打开并持有数据库的只读校验FD，拒绝链接、特殊文件、硬链接及观察到的路径替换，调用方负责关闭。
-def _open_sqlite_descriptor(path):
-    if os.name != 'nt':
-        return open_readonly_file_beneath(path.anchor, path.parts[1:])
+def _open_windows_sqlite_descriptor(path):
     before = _windows_sqlite_path_state(path)
     if not stat.S_ISREG(before[0][3]) or before[0][4] != 1:
         raise ValueError('DATASOURCE_UNSAFE_DATABASE_PATH')
@@ -471,58 +470,59 @@ def _sqlite_directory_state(path):
     return tuple(result)
 
 
-# LLM: Linux通过/proc/self/fd快照读取存活常规文件FD的(dev,ino)，补足粗粒度ctime下的同毫秒ABA替换检测。
-# 函数用途: 采集当前进程存活常规文件FD的身份映射。
-def _live_regular_fds():
-    if not Path('/proc/self/fd').is_dir():
-        return None
-    mapping = {}
-    for entry in os.listdir('/proc/self/fd'):
-        try:
-            fd = int(entry)
-            info = os.stat(f'/proc/self/fd/{fd}')
-            if stat.S_ISREG(info.st_mode):
-                mapping[fd] = (info.st_dev, info.st_ino)
-        except OSError:
-            continue
-    return mapping
+def _sqlite_posix_leaf_state(parent_fd, name):
+    info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise NoFollowPathError('DATASOURCE_UNSAFE_DATABASE_PATH: SQLite 数据库必须是单链接普通文件')
+    return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-# LLM: 校验FD跨connect存活；POSIX原strict链不变，Windows走局部路径复核；连接后仍核dev/ino、ctime、父链及可用的/proc FD。
-# 函数用途: 按ro/rw打开SQLite，连接窗口身份/元数据不稳定一律关闭并拒绝，成功连接由调用方关闭。
+def _verify_windows_sqlite_leaf(path, descriptor, expected):
+    actual = os.stat(path, follow_symlinks=False)
+    identity = expected.st_dev, expected.st_ino
+    if (actual.st_dev, actual.st_ino) != identity:
+        raise ValueError('replaced')
+    if os.fstat(descriptor).st_ctime_ns != expected.st_ctime_ns:
+        raise ValueError('changed during connect')
+    check = _open_windows_sqlite_descriptor(path)
+    try:
+        verified = os.fstat(check)
+        if (verified.st_dev, verified.st_ino) != identity:
+            raise ValueError('replaced')
+    finally:
+        os.close(check)
+
+
 def open_sqlite(spec, *, read_only=False):
+    """按只读或读写 URI 打开，复核连接前后的路径身份。"""
     if spec.database_path == ':memory:':
         return sqlite3.connect(':memory:')
     path = Path(spec.database_path)
-    if not path.is_absolute():
+    if not path.is_absolute() or not path.name or '..' in path.parts:
         raise ValueError('DATASOURCE_UNSAFE_DATABASE_PATH')
     uri = path.as_uri() + ('?mode=ro' if read_only or spec.read_only else '?mode=rw')
-    descriptor = _open_sqlite_descriptor(path)
+    windows = os.name == 'nt'
+    if windows:
+        descriptor = _open_windows_sqlite_descriptor(path)
+    else:
+        # POSIX 关闭任何指向库 inode 的辅助 FD 都会释放本进程持有的 SQLite 记录锁。
+        descriptor = open_directory_beneath(path.anchor, path.parent.parts[1:], require_dir_fd=True)
     conn = None
     try:
-        expected = os.fstat(descriptor)
+        expected = os.fstat(descriptor) if windows else _sqlite_posix_leaf_state(descriptor, path.name)
         parents = _sqlite_directory_state(path)
-        fds_before = _live_regular_fds()
+        if not windows:
+            parent = os.fstat(descriptor)
+            if (parent.st_dev, parent.st_ino, parent.st_ctime_ns) != parents[0]:
+                raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
         conn = sqlite3.connect(uri, uri=True, timeout=5)
         try:
-            fds_after = _live_regular_fds()
-            if fds_before is not None and fds_after is not None:
-                opened_inodes = {ino for fd, ino in fds_after.items() if fds_before.get(fd) != ino}
-                if opened_inodes and (expected.st_dev, expected.st_ino) not in opened_inodes:
-                    raise ValueError('fd inode mismatch')
-            actual = os.stat(path, follow_symlinks=False)
-            if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-                raise ValueError('replaced')
-            held = os.fstat(descriptor)
-            if held.st_ctime_ns != expected.st_ctime_ns or _sqlite_directory_state(path) != parents:
-                raise ValueError('changed during connect')
-            check = _open_sqlite_descriptor(path)
-            try:
-                verified = os.fstat(check)
-                if (verified.st_dev, verified.st_ino) != (expected.st_dev, expected.st_ino):
-                    raise ValueError('replaced')
-            finally:
-                os.close(check)
+            if _sqlite_directory_state(path) != parents:
+                raise ValueError('ancestor changed during connect')
+            if windows:
+                _verify_windows_sqlite_leaf(path, descriptor, expected)
+            elif _sqlite_posix_leaf_state(descriptor, path.name) != expected:
+                raise ValueError('database changed during connect')
         except (OSError, ValueError):
             raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED') from None
         return conn

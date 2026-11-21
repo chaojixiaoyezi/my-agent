@@ -26,6 +26,7 @@ from threading import Event, Timer
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
+from ..llm_scale.admission import admit_execution_provider, require_execution_authority
 from .errors import ProviderResponseError, ProviderTransientError
 from .gateway_helpers import (
     _PROVIDER_ATTEMPT_OBSERVER,
@@ -228,7 +229,7 @@ def _sticky_request(request: GatewayRequest, state: SessionState | None) -> Gate
 # 函数用途: 为复用连接上的真实发送补齐请求尝试观察事件。
 def _reused_attempt(request: GatewayRequest) -> None:
     event = _attempt_event(request, 1)
-    _admit_provider_attempt(event)
+    _admit_provider_attempt({**event, "billable": False})
     _emit_provider_attempt({**event, "status": "started"})
     _emit_provider_attempt({**event, "status": "response_opened", "http_status": 101})
 
@@ -299,7 +300,7 @@ def _open_connection(request: GatewayRequest):
         lease = acquire_provider_request(request, _emit_provider_queue)
         try:
             event = _attempt_event(request, attempt + 1)
-            _admit_provider_attempt(event)
+            _admit_provider_attempt({**event, "billable": False})
             _emit_provider_attempt({**event, "status": "started"})
             try:
                 connection = _connect_admitted(request, lease)
@@ -372,12 +373,14 @@ def _send_create_message(connection, request: GatewayRequest) -> None:
     #   ensure_ascii=False 只在切换瞬间产生一次性字节变化，不改变服务端可见内容或 token。
     #   改首包格式须同步 test_responses_websocket.py 的首包用例。
     message = gateway_request_body({"type": "response.create", **request.payload}).decode("utf-8")
+    admit_execution_provider({"method": "WEBSOCKET", "model": request.payload.get("model")})
     timed_out = Event()
     timer = Timer(_stream_first_event_timeout(request), _expire_websocket_send, args=(connection, timed_out))
     timer.daemon = True
     started = time.monotonic()
     timer.start()
     try:
+        require_execution_authority()
         connection.send(message)
     except ConnectionClosed as exc:
         _raise_if_stopped(exc)

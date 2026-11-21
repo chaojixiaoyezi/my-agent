@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import secrets
 from pathlib import Path
@@ -136,7 +137,7 @@ def _rotate_rounds(home, metadata):
         raise ValueError('task round rotation source conflict')
     if not generation:
         write_text_atomic_beneath(home, _parts(task_id), _encode(_frame(secrets.token_hex(32), 0, None)))
-    segments.append(dict(generation=sealed_generation, stamp=sealed_stamp))
+    segments.append(dict(generation=sealed_generation, stamp=sealed_stamp, end_sequence=reference['count']))
     metadata['_rounds'] = _reference(home, task_id, reference['count'], {**reference, 'segments': segments})
     _write_metadata(home, metadata)
 
@@ -167,8 +168,25 @@ def prepare_task_rounds(home, row, *, replace=False):
     if existing is None:
         # 轮次源是遥测投影：原子发布但不刷盘；随后的轮次追加仍逐行 fsync。
         write_text_atomic_beneath(home, _parts(task_id), blob, durable=False)
+    timeline = {}
+    for value in rounds:
+        add_timeline_round(timeline, value)
     return {**row, "rounds": [], "token_usage": _sum_usage(rounds),
-            "_rounds": _reference(home, task_id, len(rounds))}
+            "_rounds": _reference(home, task_id, len(rounds), {"timeline": timeline})}
+
+
+def add_timeline_round(timeline: dict, data: dict) -> None:
+    """沿轮次写入水位累计状态面需要的数值，同一个函数也支持旧源读取。"""
+    started = data.get("started_at")
+    if type(started) not in (int, float) or not math.isfinite(started) or started <= 0:
+        return
+    timeline.setdefault("first_started_at", started)
+    timeline["model_rounds"] = timeline.get("model_rounds", 0) + 1
+    for field, total in (("duration_ms", "model_total_ms"),
+                         ("context_assembly_ms", "context_assembly_total_ms")):
+        raw = data.get(field)
+        if type(raw) in (int, float) and math.isfinite(raw) and raw >= 0:
+            timeline[total] = timeline.get(total, 0.0) + round(float(raw), 1)
 
 
 # LLM: 轮次追加/封卷只改水位、用量和根运行号，这些都来自已脱敏的新行；已存元数据首次保存时已脱敏，
@@ -187,7 +205,10 @@ def _apply_round(home, row, data):
     usage = _usage(data.get("token_usage", data))
     row["token_usage"] = {key: row["token_usage"][key] + usage[key] for key in usage}
     row["root_run_id"] = row.get("root_run_id") or str(data.get("root_run_id") or "")
-    row["_rounds"] = _reference(home, row["task_id"], row["_rounds"]["count"] + 1, row["_rounds"])
+    reference = row["_rounds"]
+    if "timeline" in reference or reference["count"] == 0:
+        add_timeline_round(reference.setdefault("timeline", {}), data)
+    row["_rounds"] = _reference(home, row["task_id"], reference["count"] + 1, reference)
 
 
 def append_task_round(owner_home: Path, task_id: str, row: dict[str, object]) -> None:

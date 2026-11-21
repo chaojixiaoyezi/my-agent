@@ -6,9 +6,10 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
-from contextlib import closing, nullcontext
-from dataclasses import dataclass, field
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 
 from ..assets.datasource_store import (
@@ -164,12 +165,15 @@ class _SqlAuthorization:
     # 函数用途: 初始化本次查询的授权上下文。
     def __init__(self, handle):
         self.handle, self.denied = handle, ''
+        self.read_only_statement = True
 
     # LLM: 返回SQLite原生允许/拒绝码；不解析摘要、不把未知写动作当只读，拒绝原因留给统一异常出口。
     # 函数用途: 检查每个SQLite语义动作。
     def __call__(self, action, first, second, database, trigger):
-        if self.handle.read_only and action not in _READ_ACTIONS:
-            return self._deny(_READ_ONLY)
+        if action not in _READ_ACTIONS:
+            self.read_only_statement = False
+            if self.handle.read_only:
+                return self._deny(_READ_ONLY)
         if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH) or action == sqlite3.SQLITE_FUNCTION and (second or '').lower() in ('load_extension', 'readfile', 'writefile') or action == sqlite3.SQLITE_PRAGMA and (first or '').lower() in ('writable_schema', 'temp_store_directory', 'data_store_directory'):
             return self._deny('DATASOURCE_SQL_SCOPE_VIOLATION')
         if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
@@ -185,10 +189,41 @@ class _SqlAuthorization:
         return sqlite3.SQLITE_DENY
 
 
-# LLM: 参数绑定不拼接值，单条execute禁止多语句；先声明门、再只读前检及原生authorizer，事务结束与连接关闭覆盖所有出口。
-# 函数用途: 使用逻辑代号查询SQLite，返回列名到值的字典列表。
-def query_sql(datasource_id: str, sql: str, params: Sequence[object] | Mapping[str, object] | None = None) -> list[dict[str, object]]:
-    handle = get_datasource(datasource_id)
+_SQL_MAX_ROWS = 1024
+_SQL_MAX_BYTES = 1024 * 1024
+_SQL_MAX_SECONDS = 2.0
+
+
+class SqlQueryLimitExceeded(ValueError):
+    """一次性查询超限。可继续读取的查询应在同一个分页作用域中消费。"""
+
+    def __init__(self, reason, *, rows_read, bytes_read, read_only):
+        self.code = 'DATASOURCE_SQL_RESULT_LIMIT'
+        self.reason = reason
+        self.rows_read = rows_read
+        self.bytes_read = bytes_read
+        self.outcome = 'not_started' if read_only else 'rolled_back'
+        can_page = read_only and reason in ('rows', 'bytes')
+        self.continuation = {'method': 'query_sql_pages', 'restart': True} if can_page else None
+        if can_page:
+            next_action = '改用 with query_sql_pages(datasource_id, sql, params) as pages，从第一页消费'
+        elif read_only:
+            next_action = '收窄 SELECT 的列或范围，再重查；已关闭本次游标'
+        else:
+            next_action = '用有界语句降低每次返回的行数/字节，再核对写入事务后重试'
+        super().__init__(f'{self.code}: {reason}，已读取 {rows_read} 行/{bytes_read} 字节，'
+                         f'数据库副作用={self.outcome}。{next_action}。')
+
+
+@dataclass(frozen=True)
+class SqlQueryPage:
+    """作用域内同一 SQLite 快照的一页，后续页通过迭代器读取。"""
+
+    rows: list[dict[str, object]]
+    bytes_read: int
+
+
+def _check_sql(handle, sql, params):
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError('DATASOURCE_SQL_REQUIRED')
     if handle.read_only and _MUTATING_START.match(sql):
@@ -197,18 +232,114 @@ def query_sql(datasource_id: str, sql: str, params: Sequence[object] | Mapping[s
         raise NotImplementedError('DATASOURCE_SQL_DRIVER_UNSUPPORTED')
     if params is not None and (not isinstance(params, (Mapping, Sequence)) or isinstance(params, (str, bytes))):
         raise ValueError('DATASOURCE_SQL_INVALID_PARAMS')
+
+
+def _row_bytes(row, columns_bytes):
+    # 以 UTF-8 和原始 BLOB 计量，固定计入数值槽及每列字典入口。
+    return columns_bytes + sum(len(value.encode('utf-8')) if isinstance(value, str) else
+                               len(value) if isinstance(value, bytes) else 8 for value in row)
+
+
+def _page_limits(max_rows, max_bytes, timeout):
+    if type(max_rows) is not int or not 1 <= max_rows <= _SQL_MAX_ROWS:
+        raise ValueError('max_rows 必须为 1 到 1024 的整数')
+    if type(max_bytes) is not int or not 1 <= max_bytes <= _SQL_MAX_BYTES:
+        raise ValueError('max_bytes 必须为 1 到 1048576 的整数')
+    if type(timeout) not in (int, float) or not 0 < timeout <= _SQL_MAX_SECONDS:
+        raise ValueError('timeout 必须为大于 0 且不超过 2 秒的数值')
+
+
+@contextmanager
+def _query_cursor(handle, sql, params, *, timeout):
+    _check_sql(handle, sql, params)
     authorizer = _SqlAuthorization(handle)
-    # 可写事务全程持共享物理闸门：复核、执行、提交/回滚与连接关闭都在闸门内，切换方排他闸门不能插入其间。
+    deadline = time.monotonic() + timeout
     with _writer_gate(handle), closing(open_sqlite(handle._spec, read_only=handle.read_only)) as conn:
-        if handle._control and not handle.read_only:
+        if handle._control:
             require_gated_database(handle._spec.database_path, handle._control)
-        conn.row_factory = sqlite3.Row
+        # busy_timeout 约束锁等待，progress_handler 约束编译/计算/取结果。
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        conn.execute(f'PRAGMA busy_timeout={remaining_ms}')
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _SQL_MAX_BYTES)
+        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         conn.set_authorizer(authorizer)
         try:
-            with conn:
-                cursor = conn.execute(sql, params if params is not None else ())
-                return [dict(row) for row in cursor.fetchall()] if cursor.description else []
-        except sqlite3.DatabaseError:
+            with conn, closing(conn.execute(sql, params if params is not None else ())) as cursor:
+                yield cursor, deadline, authorizer.read_only_statement
+        except sqlite3.DatabaseError as exc:
             if authorizer.denied:
                 raise PermissionError(authorizer.denied) from None
+            reason = ('row_bytes' if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_TOOBIG
+                      else 'timeout' if time.monotonic() >= deadline else None)
+            if reason:
+                raise SqlQueryLimitExceeded(reason, rows_read=0, bytes_read=0,
+                                            read_only=authorizer.read_only_statement) from exc
             raise
+
+
+def _sql_pages(cursor, deadline, max_rows, max_bytes, *, read_only):
+    if not cursor.description:
+        return
+    columns = tuple(item[0] for item in cursor.description)
+    columns_bytes = sum(len(name.encode('utf-8')) + 8 for name in columns)
+    rows, size = [], 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise SqlQueryLimitExceeded('timeout', rows_read=len(rows), bytes_read=size, read_only=read_only)
+        row = cursor.fetchone()
+        if row is None:
+            break
+        weight = _row_bytes(row, columns_bytes)
+        if weight > max_bytes:
+            raise SqlQueryLimitExceeded('row_bytes', rows_read=len(rows), bytes_read=size, read_only=read_only)
+        if rows and size + weight > max_bytes:
+            yield SqlQueryPage(rows, size)
+            rows, size = [], 0
+            if time.monotonic() >= deadline:
+                raise SqlQueryLimitExceeded('timeout', rows_read=0, bytes_read=0, read_only=read_only)
+        rows.append(dict(zip(columns, row)))
+        size += weight
+        if len(rows) == max_rows:
+            yield SqlQueryPage(rows, size)
+            rows, size = [], 0
+    if rows:
+        yield SqlQueryPage(rows, size)
+
+
+@contextmanager
+def query_sql_pages(datasource_id: str, sql: str, params: Sequence[object] | Mapping[str, object] | None = None,
+                    *, max_rows: int = 256, max_bytes: int = _SQL_MAX_BYTES,
+                    timeout: float = _SQL_MAX_SECONDS) -> Iterator[Iterator[SqlQueryPage]]:
+    """在 with 块中分页读取同一快照。退出块或发生异常后关闭游标及连接。
+
+    可写绑定也以只读连接打开；需要写入的单条事务使用 query_sql。
+    继续取页时按原截止时间核对，包括调用方处理前一页所用时间；停止读取时应退出 with 块。
+    """
+    _page_limits(max_rows, max_bytes, timeout)
+    handle = replace(get_datasource(datasource_id), read_only=True)
+    with _query_cursor(handle, sql, params, timeout=timeout) as (cursor, deadline, _):
+        with closing(_sql_pages(cursor, deadline, max_rows, max_bytes, read_only=True)) as pages:
+            yield pages
+
+
+def query_sql(datasource_id: str, sql: str, params: Sequence[object] | Mapping[str, object] | None = None) -> list[dict[str, object]]:
+    """执行一次有界查询；只读大结果可改用 query_sql_pages，超限写事务回滚。"""
+    handle = get_datasource(datasource_id)
+    with _query_cursor(handle, sql, params, timeout=_SQL_MAX_SECONDS) as (cursor, deadline, read_only):
+        if not cursor.description:
+            return []
+        columns = tuple(item[0] for item in cursor.description)
+        columns_bytes = sum(len(name.encode('utf-8')) + 8 for name in columns)
+        rows, size = [], 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise SqlQueryLimitExceeded('timeout', rows_read=len(rows), bytes_read=size, read_only=read_only)
+            row = cursor.fetchone()
+            if row is None:
+                return rows
+            weight = _row_bytes(row, columns_bytes)
+            reason = 'rows' if len(rows) >= _SQL_MAX_ROWS else 'bytes' if size + weight > _SQL_MAX_BYTES else None
+            if reason:
+                raise SqlQueryLimitExceeded(reason, rows_read=len(rows), bytes_read=size, read_only=read_only)
+            rows.append(dict(zip(columns, row)))
+            size += weight

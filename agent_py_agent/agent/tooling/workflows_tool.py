@@ -565,6 +565,9 @@ class WorkflowsTool(BaseTool):
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
             'include_monitors': {'type': 'boolean',
                 'description': 'impact/status 查询时是否一并包含关联监控引用。'},
+            'status_cursor': {'type': 'array', 'minItems': 2, 'maxItems': 2,
+                'items': {'type': ['number', 'string']},
+                'description': 'status 续页时原样传入上一页返回的 next_cursor 两元素数组。'},
             'idempotency_key': {'type': 'string', 'minLength': 1, 'maxLength': 256,
                 'description': '业务写动作或触发调用的客户端幂等键（1 至 256 字符）。'},
             'workflow_ref': {'type': 'string', 'minLength': 1, 'maxLength': 128,
@@ -1356,12 +1359,10 @@ class WorkflowsTool(BaseTool):
         runs = self.engine.store if self.engine is not None else WorkflowRunStore(self.owner_home)
         limit = params.get('limit', 50)
         workflow_id = params.get('workflow_id')
-        active = [*runs.list_runs(workflow_id, status='running', limit=limit),
-                  *runs.list_runs(workflow_id, status='queued', limit=limit),
-                  *runs.list_runs(workflow_id, status='paused_for_resume', limit=limit)]
+        page = runs.status_page(workflow_id, statuses=('running', 'queued', 'paused_for_resume'),
+                                limit=limit, after=params.get('status_cursor'))
         result = []
-        for value in sorted(active, key=lambda item: (_plain(item).get('started_at', 0)), reverse=True):
-            data = _plain(value)
+        for data in page['runs']:
             context = data.get('trigger_context')
             context = context if isinstance(context, dict) else {}
             trigger = data.get('trigger_kind', context.get('trigger_kind', 'manual'))
@@ -1389,7 +1390,9 @@ class WorkflowsTool(BaseTool):
                 completed = summary.get('completed') if type(summary.get('completed')) is int else 0
                 row['batch_progress'] = f"Batch {min(completed + 1, summary['total'])}/{summary['total']}"
             result.append(row)
-        return {'runs': result[:limit], 'limit': limit, 'truncated': len(result) > limit}
+        if page['coverage'] == 'partial':
+            page['next_action'] = '待原索引恢复后重查；需继续浏览已知记录时，原样传入 next_cursor。'
+        return {**page, 'runs': result, 'limit': limit}
 
     # LLM: 数据源只读当前授权脚本；监控引用来自只读列表，不启动调度或改共享AssetRefs。
     # 函数用途: 保存时补齐画布关联的数据源和监控编号。

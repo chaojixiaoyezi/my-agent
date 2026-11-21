@@ -864,35 +864,50 @@ def test_wp16_sqlite_replacement_closes_connection(store, read_only, monkeypatch
         connections[0].execute('SELECT 1')
 
 
-# LLM: 在真实connect回调内fstat验证原FD仍存活，返回连接后原FD必须回收；不把连接成功当FD身份核验通过。
-# 函数用途: 验证SQLite打开期间持有已验证普通文件FD及正常查询不回归。
+def _track_sqlite_verification_handle(module, monkeypatch, path):
+    # POSIX 校验 FD 指向父目录。Windows 仍持数据库校验句柄。
+    leaf = path if os.name == 'nt' else path.parent
+    expected = leaf.stat()
+    opener = '_open_windows_sqlite_descriptor' if os.name == 'nt' else 'open_directory_beneath'
+    open_handle = getattr(module, opener)
+    handles = []
+
+    def track(*args, **kwargs):
+        fd = open_handle(*args, **kwargs)
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):
+            handles.append(fd)
+        return fd
+
+    monkeypatch.setattr(module, opener, track)
+    if os.name != 'nt':
+        def forbid_raw_database_open(*args, **kwargs):
+            pytest.fail('POSIX SQLite must own the database descriptor')
+
+        monkeypatch.setattr(module, 'open_readonly_file_beneath', forbid_raw_database_open)
+    return expected, handles
+
+
 def test_wp16_sqlite_holds_verified_fd_through_connect(store, monkeypatch):
     import agent_py_agent.agent.assets.datasource_store as module
     path = database(store)
     spec = store.get_datasource_spec('orders')
-    expected = path.stat()
-    original_fstat, original_connect, descriptors = os.fstat, sqlite3.connect, []
-    # LLM: 观察真实fstat，不替换os.open（其身份属于supports_dir_fd能力检测），也不伪造元数据。
-    # 函数用途: 记录真正指向初始数据库inode的FD且不扰动平台能力探测。
-    def observed(fd):
-        actual = original_fstat(fd)
-        if (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino) and fd not in descriptors:
-            descriptors.append(fd)
-        return actual
-    # LLM: 只在连接窗口断言FD存在且仍指向原文件，再执行真实SQLite连接。
-    # 函数用途: 核对FD生命周期跨过connect而不是预先关闭。
+    expected, handles = _track_sqlite_verification_handle(module, monkeypatch, path)
+    original_connect = sqlite3.connect
+
     def connected(*args, **kwargs):
-        assert descriptors, 'SQLITE_VERIFIED_FD_MISSING_AT_CONNECT'
-        assert original_fstat(descriptors[0]).st_ino == expected.st_ino
+        assert handles, 'SQLITE_VERIFIED_FD_MISSING_AT_CONNECT'
+        info = os.fstat(handles[0])
+        assert (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
         return original_connect(*args, **kwargs)
-    monkeypatch.setattr(module.os, 'fstat', observed)
+
     monkeypatch.setattr(module.sqlite3, 'connect', connected)
     conn = module.open_sqlite(spec, read_only=True)
     try:
         assert conn.execute('SELECT count(*) FROM orders').fetchone() == (2,)
     finally:
         conn.close()
-    for fd in descriptors:
+    for fd in handles:
         with pytest.raises(OSError):
             os.fstat(fd)
 
@@ -961,30 +976,25 @@ def test_wp16_invalid_initial_manifest_fails_closed(store, monkeypatch, fault):
         active.close()
 
 
-# LLM: 只在不可稳定制造的驱动connect错误处注入异常；nofollow打开与FD清理都是真实执行，不改平台能力判断。
-# 函数用途: 验证连接失败也会回收已验证数据库FD。
+# 在连接点注入驱动异常，验证真实的校验 FD 在失败后回收。
 def test_wp16_sqlite_connect_failure_releases_verified_fd(store, monkeypatch):
     import agent_py_agent.agent.assets.datasource_store as module
-    database(store)
+    path = database(store)
     spec = store.get_datasource_spec('orders')
-    original, descriptors = module.open_readonly_file_beneath, []
-    # LLM: 完全透传原nofollow入口，记录其真实返回的FD供失败后核对。
-    # 函数用途: 观察实际数据库FD，不创建假描述符。
-    def observed(*args, **kwargs):
-        fd = original(*args, **kwargs)
-        descriptors.append(fd)
-        return fd
-    # LLM: 原生驱动故障无法可靠强制，替身仅抛同类型异常，不接管FD处理。
-    # 函数用途: 在connect窗口拒绝连接以覆盖finally。
+    expected, handles = _track_sqlite_verification_handle(module, monkeypatch, path)
+
     def failed(*args, **kwargs):
+        assert handles, 'SQLITE_VERIFIED_FD_MISSING_AT_CONNECT'
+        info = os.fstat(handles[0])
+        assert (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
         raise sqlite3.OperationalError('unit-connect-refused')
-    monkeypatch.setattr(module, 'open_readonly_file_beneath', observed)
+
     monkeypatch.setattr(module.sqlite3, 'connect', failed)
     with pytest.raises(sqlite3.OperationalError, match='unit-connect-refused'):
         module.open_sqlite(spec)
-    assert len(descriptors) == 1
-    with pytest.raises(OSError):
-        os.fstat(descriptors[0])
+    for fd in handles:
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
 
 # LLM: shell可启动尚未预载SDK的Python；只用临时Owner合成绑定，完整重签后走当前checkout的真实SDK。

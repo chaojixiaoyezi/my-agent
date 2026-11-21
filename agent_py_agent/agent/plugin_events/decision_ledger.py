@@ -19,7 +19,7 @@ PLUGIN_GATE_DECISION_FIELDS = (
 )
 
 #: 设计第 9 节 outcome 的封闭集合；不在集合内的值一律按 error 收紧，避免意外 outcome 流出到展示层。
-PLUGIN_GATE_OUTCOMES = ("ok", "timeout", "error", "malformed", "unavailable", "revoked")
+PLUGIN_GATE_OUTCOMES = ("ok", "timeout", "cancelled", "error", "malformed", "unavailable", "revoked")
 
 #: 决定事实在 ActionDecision.evidence 里使用的键；执行器与归档投影共用，避免两边各拼一份字符串。
 PLUGIN_GATE_DECISION_EVIDENCE_KEY = "plugin_gate_decisions"

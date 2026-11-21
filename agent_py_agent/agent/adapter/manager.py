@@ -59,6 +59,7 @@ from .ingress import (
     GatewayIngressStore,
     build_gateway_ingress_record,
 )
+from .ingress_index import ingress_lane
 from .protocol import IncomingMessage, provider_message_reference
 
 logger = logging.getLogger(__name__)
@@ -532,6 +533,8 @@ class _ChannelIngressCoordinator:
         if record.kind == 'observation':
             return dict(record.metadata['observation'])
         msg = _gateway_ingress_message(record)
+        if ingress_lane(record)[1]:
+            return _gateway_ask_payload(msg)
         original_content = msg.content
         adapter = self._manager._adapters.get(msg.channel)
         quoted = None
@@ -1256,7 +1259,7 @@ class ChannelManager:
     # -------------------------------------------------------------------------
 
     # LLM: Adapters start before durable recovery so media and channel callbacks have a live provider;
-    # only the combined delivery worker is started, never the reply worker's own thread.
+    # The ingress coordinator also starts the independent reply worker.
     # 函数用途: 启动所有通道后恢复未完成的入站提交和结果回送。
     # LLM: 只启动原登记adapter/worker，失败诊断仅类型；不改变注册、owner或后台恢复语义。
     # 函数用途: 启动当前管理器的原通道，保留既有启动顺序和失败处理。
@@ -1311,7 +1314,7 @@ class ChannelManager:
     def stop_all(self):
         """停止所有已注册的适配器。"""
         self._lifecycle_started = False
-        # 先停唯一投递线程，再断开通道；未完成记录仍在磁盘，下次 start_all 会继续。
+        # 停止接领新阶段，再断开通道；未完成记录由后续生命周期恢复。
         self._delivery_worker.stop()
         from ..delivery.registry import ChannelStopResult
 
@@ -1428,6 +1431,7 @@ class ChannelManager:
                 and record.conversation_id == msg.conversation_id
             ),
             reason="conversation_user_stop",
+            request_id=request_id,
         )
         adapter = self._adapters.get(msg.channel)
         if adapter is None:

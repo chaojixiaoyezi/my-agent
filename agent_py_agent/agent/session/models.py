@@ -4,7 +4,6 @@ from __future__ import annotations
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
 
 
@@ -18,6 +17,9 @@ class Session:
     last_active_channel: str = "chat"
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    incarnation: str = ""
+    revision: int = 0
+
     def __post_init__(self) -> None:
         """确保时间戳合理。"""
         if self.updated_at < self.created_at:
@@ -30,11 +32,17 @@ class Session:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Session:
         """从字典创建会话实例。"""
-        return cls(**data)
+        session = cls(**data)
+        if not session.incarnation:
+            session.incarnation = f"legacy:{session.created_at!r}"
+        return session
 
     def touch(self, channel: str | None = None) -> None:
         """更新最后活跃时间。"""
-        self.updated_at = time.time()
+        observed_at = time.time()
+        if observed_at <= self.updated_at:
+            return
+        self.updated_at = observed_at
         if channel:
             self.last_active_channel = channel
 

@@ -354,6 +354,22 @@ def _workflow_runtime_ports(agent):
 @contextmanager
 def _workflow_execution_scope(agent, caller_params, engine, record):
     """已有caller复用原轮；无模型的原生运行在实际执行期进入同一core宿主生命周期。"""
+    from time import monotonic
+
+    from ..backends.request_scope import provider_request_budget, provider_request_deadline
+    from ..workflows.batching import bind_workflow_deadline, current_workflow_deadline
+
+    budget = agent.config.gateway_processing_timeout_seconds
+    deadline = provider_request_deadline(explicit=monotonic() + budget)
+    with bind_workflow_deadline(deadline):
+        # 传输层的原绝对预算继续与单次请求自身的超时取交集。
+        with (provider_request_budget(current_workflow_deadline() - monotonic()),
+              _workflow_bound_execution_scope(agent, caller_params, engine, record) as bound):
+            yield bound
+
+
+@contextmanager
+def _workflow_bound_execution_scope(agent, caller_params, engine, record):
     if caller_params is not None:
         yield engine
         return
@@ -555,15 +571,17 @@ class _WorkflowToolDispatcher:
 
         def execute():
             from ..conversation.business_context import business_execution_policy_scope
+            from ..workflows.batching import workflow_cancellation
 
-            execution = self.registry.execute_tool(call, write_boundary=self.boundary, runtime_snapshot=self.snapshot,
-                business_effect=effect,
-                **business_execution_policy_scope(self.agent),
-                trusted_run_context={'interactive': callable(getattr(getattr(params, 'on_chunk', None), 'request_permission', None)),
-                    'task_attributes': dict(getattr(params, 'task_attributes', None) or {}),
-                    'run_scope': {'run_id': run_id, 'task_id': str(getattr(params, 'task_id', '') or ''),
-                        'attempt_id': attempt_id}},
-                cancellation_token=getattr(params, 'cancellation_token', None))
+            with workflow_cancellation(getattr(params, 'cancellation_token', None)) as cancellation:
+                execution = self.registry.execute_tool(call, write_boundary=self.boundary, runtime_snapshot=self.snapshot,
+                    business_effect=effect,
+                    **business_execution_policy_scope(self.agent),
+                    trusted_run_context={'interactive': callable(getattr(getattr(params, 'on_chunk', None), 'request_permission', None)),
+                        'task_attributes': dict(getattr(params, 'task_attributes', None) or {}),
+                        'run_scope': {'run_id': run_id, 'task_id': str(getattr(params, 'task_id', '') or ''),
+                            'attempt_id': attempt_id}},
+                    cancellation_token=cancellation)
             result = execution.result
             if effect is not None and result.operation is not None:
                 # 每次先走本轮Executor权限门；历史游标不是当前授权来源。

@@ -230,6 +230,191 @@ def _create_owner_manifest_generation(conn, app_role: str) -> None:
         conn.execute(text(statement))
 
 
+def _expand_queue_fences(conn) -> None:
+    columns = {item["name"] for item in inspect(conn).get_columns("ingress_messages")}
+    for name, definition in {
+        "release_channel": "VARCHAR(20) NOT NULL DEFAULT 'stable'",
+        "version": "BIGINT NOT NULL DEFAULT 0",
+        "finalized_at": "BIGINT",
+        "last_claim_at": "BIGINT",
+    }.items():
+        if name not in columns:
+            conn.execute(text(f"ALTER TABLE ingress_messages ADD COLUMN {name} {definition}"))
+    # 旧终态没有完成时间；从升级时起完整保留一个重投窗口。
+    clock = (
+        "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
+        if conn.dialect.name == "postgresql"
+        else "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+    )
+    conn.execute(text(
+        f"UPDATE ingress_messages SET finalized_at = {clock} "
+        "WHERE status IN ('completed', 'failed') AND finalized_at IS NULL"
+    ))
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS ingress_reply_outbox (
+            message_id BIGINT NOT NULL REFERENCES ingress_messages(id) ON DELETE CASCADE,
+            fragment_index INTEGER NOT NULL, payload TEXT NOT NULL,
+            idempotency_key VARCHAR(200) NOT NULL UNIQUE, status VARCHAR(20) NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, claim_token VARCHAR(64), lease_until BIGINT,
+            next_visible_at BIGINT NOT NULL DEFAULT 0, first_attempt_at BIGINT, reconcile_until BIGINT,
+            finalized_at BIGINT, last_error TEXT, provider_message_id TEXT, provider_code INTEGER, token_count BIGINT,
+            PRIMARY KEY (message_id, fragment_index)
+        )
+    """))
+
+
+def _create_queue_fence_indexes(conn) -> None:
+    concurrently = " CONCURRENTLY" if conn.dialect.name == "postgresql" else ""
+    indexes = (
+        ("UNIQUE", "ux_ingress_claim_token", "(claim_token) WHERE claim_token IS NOT NULL"),
+        ("", "ix_ingress_finalized", "(release_channel, finalized_at, id) WHERE status IN ('completed', 'failed')"),
+        ("", "ix_ingress_lease", "(lease_until, id) WHERE status = 'claimed'"),
+        ("", "ix_ingress_claimed_lane", "(lane) WHERE status = 'claimed'"),
+        ("", "ix_ingress_pending_lane",
+         "(release_channel, lane, created_at, id) WHERE status = 'pending'"),
+        ("", "ix_ingress_pending_visibility",
+         "(release_channel, (CASE WHEN created_at > next_visible_at THEN created_at ELSE next_visible_at END), id) "
+         "WHERE status = 'pending'"),
+    )
+    for unique, name, columns in indexes:
+        if concurrently:
+            valid = conn.execute(text(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+            ), {"name": name}).scalar_one_or_none()
+            if valid is False:
+                conn.execute(text(f"DROP INDEX CONCURRENTLY {name}"))
+        conn.execute(text(f"CREATE {unique} INDEX{concurrently} IF NOT EXISTS {name} ON ingress_messages {columns}"))
+
+
+_QUEUE_STATES = ("pending", "claimed", "completed", "failed")
+
+
+def _create_queue_counts(conn) -> None:
+    """安装事务内投影；旧版生产者写同一表时也更新配额和探针。"""
+    conn.execute(text("""
+        CREATE TABLE ingress_queue_counts (
+            scope VARCHAR(16) NOT NULL, scope_key VARCHAR(200) NOT NULL,
+            pending BIGINT NOT NULL DEFAULT 0, claimed BIGINT NOT NULL DEFAULT 0,
+            completed BIGINT NOT NULL DEFAULT 0, failed BIGINT NOT NULL DEFAULT 0,
+            last_claim_at BIGINT, PRIMARY KEY (scope, scope_key)
+        )
+    """))
+    postgres = conn.dialect.name == "postgresql"
+    if postgres:
+        conn.execute(text("LOCK TABLE ingress_messages IN SHARE ROW EXCLUSIVE MODE"))
+    columns = ", ".join(_QUEUE_STATES)
+    for scope, key in (("global", "''"), ("lane", "lane"), ("channel", "release_channel")):
+        counts = ", ".join(f"SUM(CASE WHEN status = '{state}' THEN 1 ELSE 0 END)" for state in _QUEUE_STATES)
+        group = f"GROUP BY {key}" if scope != "global" else "HAVING COUNT(*) > 0"
+        where = "WHERE status IN ('pending', 'claimed')" if scope == "lane" else ""
+        conn.execute(text(
+            f"INSERT INTO ingress_queue_counts (scope, scope_key, {columns}, last_claim_at) "
+            f"SELECT '{scope}', {key}, {counts}, MAX(last_claim_at) FROM ingress_messages {where} {group}"
+        ))
+
+    def statements(row: str, sign: int) -> str:
+        parts = []
+        for scope, key in (("global", "''"), ("channel", f"{row}.release_channel"), ("lane", f"{row}.lane")):
+            delta = ", ".join(f"CASE WHEN {row}.status = '{state}' THEN {sign} ELSE 0 END" for state in _QUEUE_STATES)
+            last_claim = f"{row}.last_claim_at" if sign > 0 and scope == "channel" else "NULL"
+            condition = (
+                f"WHERE {row}.status IN ('pending', 'claimed')" if scope == "lane" else "WHERE 1 = 1"
+            )
+            changes = ", ".join(
+                f"{state} = ingress_queue_counts.{state} + excluded.{state}" for state in _QUEUE_STATES
+            )
+            parts.append(
+                f"INSERT INTO ingress_queue_counts (scope, scope_key, {columns}, last_claim_at) "
+                f"SELECT '{scope}', {key}, {delta}, {last_claim} {condition} "
+                f"ON CONFLICT(scope, scope_key) DO UPDATE SET {changes}, last_claim_at = CASE "
+                "WHEN ingress_queue_counts.last_claim_at IS NULL OR excluded.last_claim_at > ingress_queue_counts.last_claim_at "
+                "THEN excluded.last_claim_at ELSE ingress_queue_counts.last_claim_at END;"
+            )
+            if scope == "lane" and sign < 0:
+                parts.append(
+                    f"DELETE FROM ingress_queue_counts WHERE scope = 'lane' AND scope_key = {key} "
+                    "AND pending = 0 AND claimed = 0;"
+                )
+        return "\n".join(parts)
+
+    plus, minus = statements("NEW", 1), statements("OLD", -1)
+    if postgres:
+        conn.execute(text(f"""
+            CREATE FUNCTION ingress_queue_count_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP = 'UPDATE' AND NEW.status = OLD.status
+                    AND NEW.lane = OLD.lane AND NEW.release_channel = OLD.release_channel THEN
+                    RETURN NULL;
+                END IF;
+                IF TG_OP <> 'INSERT' THEN
+                    {minus}
+                END IF;
+                IF TG_OP <> 'DELETE' THEN
+                    {plus}
+                END IF;
+                RETURN NULL;
+            END $$;
+        """))
+        conn.execute(text("""
+            CREATE TRIGGER ingress_queue_count_change AFTER INSERT OR UPDATE OF status, lane, release_channel
+            OR DELETE ON ingress_messages FOR EACH ROW EXECUTE FUNCTION ingress_queue_count_change()
+        """))
+    else:
+        for event, body in (
+            ("INSERT", plus),
+            ("DELETE", minus),
+            ("UPDATE OF status, lane, release_channel", minus + plus),
+        ):
+            conn.execute(text(
+                f"CREATE TRIGGER ingress_queue_count_{event.split()[0].lower()} AFTER {event} "
+                f"ON ingress_messages BEGIN {body} END"
+            ))
+
+
+def _grant_queue_extensions(conn, app_role: str) -> None:
+    if not app_role or not app_role.replace("_", "").isalnum():
+        raise ValueError("DATABASE_APP_ROLE 非法")
+    for table in ("ingress_reply_outbox", "ingress_queue_counts"):
+        conn.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {app_role}"))
+
+
+def _expand_delivery_attempts(conn) -> None:
+    columns = {column["name"] for column in inspect(conn).get_columns("ingress_messages")}
+    if "delivery_attempts" not in columns:
+        conn.execute(text("ALTER TABLE ingress_messages ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0"))
+        conn.execute(text("UPDATE ingress_messages SET delivery_attempts = attempts WHERE attempts > 0"))
+
+
+def _expand_outbox_provider_receipt(conn) -> None:
+    conn.execute(text("ALTER TABLE ingress_reply_outbox ADD COLUMN provider_usage_receipt TEXT"))
+    if conn.dialect.name == "postgresql":
+        conn.execute(text("""
+            CREATE FUNCTION ingress_provider_usage_immutable() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.provider_usage_receipt IS DISTINCT FROM OLD.provider_usage_receipt THEN
+                    RAISE EXCEPTION 'OUTBOX_PROVIDER_USAGE_IMMUTABLE: provider_usage_receipt is fixed at staging'
+                        USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END $$;
+        """))
+        conn.execute(text("""
+            CREATE TRIGGER ingress_provider_usage_immutable
+            BEFORE UPDATE OF provider_usage_receipt ON ingress_reply_outbox
+            FOR EACH ROW EXECUTE FUNCTION ingress_provider_usage_immutable()
+        """))
+    else:
+        conn.execute(text("""
+            CREATE TRIGGER ingress_provider_usage_immutable
+            BEFORE UPDATE OF provider_usage_receipt ON ingress_reply_outbox
+            WHEN NEW.provider_usage_receipt IS NOT OLD.provider_usage_receipt
+            BEGIN
+                SELECT RAISE(ABORT, 'OUTBOX_PROVIDER_USAGE_IMMUTABLE: provider_usage_receipt is fixed at staging');
+            END
+        """))
+
+
 def runtime_migrations(
     backend: StorageBackend,
     *,
@@ -246,8 +431,17 @@ def runtime_migrations(
             transactional=not backend.is_postgres,
         ),
     )
+    queue_extensions = (
+        Migration(14, "expand_queue_fences", _expand_queue_fences),
+        Migration(15, "index_queue_fences", _create_queue_fence_indexes, transactional=not backend.is_postgres),
+        Migration(16, "expand_queue_counts", _create_queue_counts),
+    )
+    queue_receipts = (
+        Migration(18, "expand_ingress_delivery_attempts", _expand_delivery_attempts),
+        Migration(19, "expand_outbox_provider_usage_receipt", _expand_outbox_provider_receipt),
+    )
     if not include_scale_data:
-        return base
+        return base + queue_extensions + queue_receipts
     return base + (
         Migration(4, "expand_tenant_runtime_state", _create_tenant_runtime_state),
         Migration(5, "secure_tenant_runtime_state_rls", lambda conn: _enable_tenant_runtime_rls(conn, app_role)),
@@ -268,7 +462,9 @@ def runtime_migrations(
         Migration(11, "expand_owner_snapshot_head", _create_owner_snapshot_head),
         Migration(12, "secure_owner_snapshot_head_rls", lambda conn: _secure_owner_snapshot_head(conn, app_role)),
         Migration(13, "expand_owner_manifest_generation", lambda conn: _create_owner_manifest_generation(conn, app_role)),
-    )
+    ) + queue_extensions + (
+        Migration(17, "grant_queue_extensions", lambda conn: _grant_queue_extensions(conn, app_role)),
+    ) + queue_receipts
 
 
 def runtime_migration_runner(
@@ -320,12 +516,32 @@ def _require_physical_schema(backend: StorageBackend, *, include_scale_data: boo
     if "ingress_messages" not in inspector.get_table_names():
         raise RuntimeError("数据库迁移版本与物理 schema 漂移: 缺 ingress_messages")
     columns = {str(item["name"]) for item in inspector.get_columns("ingress_messages")}
-    missing = {"next_visible_at", "last_error"} - columns
+    missing = {"next_visible_at", "last_error", "version", "finalized_at", "last_claim_at", "delivery_attempts"} - columns
     if missing:
         raise RuntimeError("数据库迁移版本与物理 schema 漂移: 缺列 " + ",".join(sorted(missing)))
-    indexes = {str(item["name"]) for item in inspector.get_indexes("ingress_messages")}
+    index_sql = (
+        "SELECT indexrelid::regclass::text FROM pg_index "
+        "WHERE indrelid = 'ingress_messages'::regclass AND indisvalid"
+        if backend.is_postgres
+        else "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ingress_messages'"
+    )
+    with backend.connect() as conn:
+        indexes = set(conn.execute(text(index_sql)).scalars().all())
     if "ix_ingress_status_visible" not in indexes:
         raise RuntimeError("数据库迁移版本与物理 schema 漂移: 缺 ix_ingress_status_visible")
+    expected_indexes = {
+        "ux_ingress_claim_token", "ix_ingress_finalized", "ix_ingress_lease", "ix_ingress_claimed_lane",
+        "ix_ingress_pending_lane", "ix_ingress_pending_visibility",
+    }
+    missing_indexes = expected_indexes - indexes
+    if missing_indexes:
+        raise RuntimeError("数据库迁移版本与物理 schema 漂移: 缺索引 " + ",".join(sorted(missing_indexes)))
+    for table in ("ingress_reply_outbox", "ingress_queue_counts"):
+        if not inspector.has_table(table):
+            raise RuntimeError(f"数据库迁移版本与物理 schema 漂移: 缺 {table}")
+    outbox_columns = {item["name"] for item in inspector.get_columns("ingress_reply_outbox")}
+    if "provider_usage_receipt" not in outbox_columns:
+        raise RuntimeError("数据库迁移版本与物理 schema 漂移: 缺 ingress_reply_outbox.provider_usage_receipt")
     if include_scale_data:
         _require_scale_physical_schema(backend, inspector)
 
@@ -378,6 +594,8 @@ def _require_scale_privileges(backend: StorageBackend) -> None:
             text(
                 "SELECT "
                 "has_table_privilege(current_user, 'ingress_messages', 'SELECT,INSERT,UPDATE,DELETE') AS queue_ok, "
+                "has_table_privilege(current_user, 'ingress_reply_outbox', 'SELECT,INSERT,UPDATE,DELETE') AS outbox_ok, "
+                "has_table_privilege(current_user, 'ingress_queue_counts', 'SELECT,INSERT,UPDATE,DELETE') AS counts_ok, "
                 "has_sequence_privilege(current_user, 'ingress_messages_id_seq', 'USAGE,SELECT') AS sequence_ok, "
                 "has_table_privilege(current_user, 'tenant_runtime_state', 'SELECT,INSERT,UPDATE,DELETE') AS tenant_ok, "
                 "has_table_privilege(current_user, 'owner_file_manifest', 'SELECT,INSERT,UPDATE,DELETE') AS owner_ok, "
@@ -389,6 +607,8 @@ def _require_scale_privileges(backend: StorageBackend) -> None:
     if not all(
         (
             privileges.queue_ok,
+            privileges.outbox_ok,
+            privileges.counts_ok,
             privileges.sequence_ok,
             privileges.tenant_ok,
             privileges.owner_ok,

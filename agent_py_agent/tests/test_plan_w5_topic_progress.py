@@ -47,7 +47,7 @@ def test_a1_text_slices_progress_and_same_envelope_media_share_original_anchor(t
         sent.append((method, path, body))
         return {'code': 0, 'data': {'message_id': 'om_progress'}}
     _adapter, service = _provider(monkeypatch, api)
-    monkeypatch.setattr(feishu, '_upload_feishu_bytes', lambda *_: 'file_confirmed')
+    monkeypatch.setattr(feishu, '_upload_feishu_snapshot', lambda *_: 'file_confirmed')
     path = tmp_path / 'result.bin'
     path.write_bytes(b'frozen')
     attachment = ChannelAttachment('artifact-original', str(path), path.name,

@@ -7,8 +7,10 @@ import atexit
 import copy
 import hashlib
 import json
+import logging
 import os
 import shutil
+import tempfile
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -26,7 +28,12 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_request_path
 from agent_py_agent.agent.observability.tracing import TraceContext
-from agent_py_agent.agent.owner_object_store import OWNER_SNAPSHOT_MODES, owner_store_from_runtime
+from agent_py_agent.agent.owner_object_store import (
+    OWNER_SNAPSHOT_MODES,
+    OwnerSnapshotConflict,
+    owner_store_from_runtime,
+)
+from agent_py_agent.agent.scale_delivery_outbox import ScaleReplyOutbox, reply_key
 from agent_py_agent.agent.scale_runtime import ScaleRole, ScaleRuntimeConfig
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.services.runtime_config_env import (
@@ -34,6 +41,8 @@ from agent_py_agent.agent.settings.services.runtime_config_env import (
 )
 from agent_py_agent.agent.storage_backend import StorageBackend
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -120,7 +129,7 @@ class ScaleAgentPool:
     # 函数用途: 初始化 owner 池、快照模式和存储依赖。
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._slots: OrderedDict[tuple[str, str, str], _AgentSlot] = OrderedDict()
+        self._slots: OrderedDict[tuple[str, ...], _AgentSlot] = OrderedDict()
         self._limit = max(1, int(os.environ.get("SCALE_AGENT_CACHE_SIZE", "32")))
         default_config = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
         config_path = Path(os.environ.get("MY_AGENT_CONFIG") or default_config)
@@ -130,7 +139,9 @@ class ScaleAgentPool:
         self._lease_ttl_seconds = float(getattr(self._base_config, "background_claim_ttl_seconds", 90) or 90)
         self._workspaces = Path(os.environ["MY_AGENT_SCALE_WORKSPACE_ROOT"]).expanduser().resolve()
         runtime = ScaleRuntimeConfig.from_env(ScaleRole.WORKER, os.environ)
-        self._store = owner_store_from_runtime(runtime, StorageBackend(runtime.database_url))
+        backend = StorageBackend(runtime.database_url)
+        self._store = owner_store_from_runtime(runtime, backend)
+        self._outbox = ScaleReplyOutbox(backend)
         atexit.register(self.close)
 
     # LLM: slot 从选中到等待和执行结束始终带 pin，异常也在池锁下归还。
@@ -144,12 +155,112 @@ class ScaleAgentPool:
             with self._lock:
                 slot.pins -= 1
 
+    def run_fenced(
+        self, message, trace, delivery, *, require_active, start_provider,
+        prepare_provider_receipt=None, reconcile_provider=None,
+    ):
+        from .queue_worker import LostDeliveryLease
+
+        outbox = self._outbox
+        base_key = reply_key(message, outbox.event_key(delivery))
+        tokens = None
+        try:
+            rows = outbox.load(delivery)
+            if not rows:
+                slot = self._slot(message, isolated=True)
+                try:
+                    with slot.lock:
+                        require_active()
+                        rows = outbox.load(delivery)
+                        if not rows:
+                            tokens = self._stage_reply(
+                                message, trace, delivery, base_key, require_active, start_provider,
+                                prepare_provider_receipt=prepare_provider_receipt,
+                            )
+                finally:
+                    with self._lock:
+                        slot.pins -= 1
+                rows = outbox.load(delivery)
+            if not rows:
+                raise RuntimeError("REPLY_OUTBOX_MISSING: 未找到已提交回复，请核对 owner 与出站事务")
+            receipt = rows[0]["provider_usage_receipt"]
+            if receipt is not None and reconcile_provider is not None:
+                require_active()
+                reconcile_provider(json.loads(receipt))
+            try:
+                return outbox.send(delivery, _adapter(), message, base_key, rows, require_active), tokens
+            except LostDeliveryLease:
+                raise
+            except Exception as exc:
+                from .queue_worker import DeliveryAck
+
+                ack = outbox.recovery_ack(delivery)
+                if ack is DeliveryAck.RETRY and tokens is None:
+                    raise
+                _LOGGER.warning("REPLY_TRANSPORT_INTERRUPTED error_type=%s disposition=%s",
+                                type(exc).__name__, ack.value)
+                return ack, tokens
+        except LostDeliveryLease:
+            return outbox.recovery_ack(delivery), tokens
+
+    def _stage_reply(
+        self, message, trace, delivery, base_key, require_active, start_provider, *, prepare_provider_receipt,
+    ):
+        execution = self._execution_root(message, trace, isolated=True)
+        paths = self._execution_paths(message, execution, isolated=True)
+        try:
+            response = ""
+            tokens = None
+            provider_receipt = None
+
+            def publish(conn):
+                require_active()
+                self._outbox.assert_claim(conn, delivery)
+                require_active()
+                self._outbox.stage(conn, delivery, base_key, response, getattr(tokens, "tokens", tokens),
+                                   provider_receipt=provider_receipt)
+
+            try:
+                with self._store.checkout_delta(
+                    message.tenant, message.owner_kind, message.owner_id, paths.owner_home,
+                    warm_dir=paths.home_root.parent, lease_ttl_seconds=self._lease_ttl_seconds,
+                    hold_advisory_lock=self._snapshot_mode != "delta", publish=publish, require_active=require_active,
+                    isolated_execution=True,
+                ) as selected_home:
+                    selected = self._selected_execution_paths(paths, selected_home)
+                    response, tokens = self._execute(
+                        message, trace, selected, start_provider=start_provider, require_active=require_active,
+                    )
+                    if prepare_provider_receipt is not None:
+                        provider_receipt = prepare_provider_receipt(tokens)
+            except OwnerSnapshotConflict as exc:
+                self._outbox.hold_for_reconciliation(
+                    delivery, base_key, response, getattr(tokens, "tokens", tokens),
+                    require_active=require_active, reason_code=exc.reason_code, provider_receipt=provider_receipt,
+                )
+                _LOGGER.warning(
+                    "%s disposition=reconcile; owner 未提交，回复冻结，请核对执行期间的外部效果", exc.reason_code,
+                )
+            return tokens
+        finally:
+            shutil.rmtree(execution, ignore_errors=True)
+
     # LLM: 温缓存仅由 slot 生命周期管理，回合只删除 trace workspace；快照提交必须早于外部回复。
     # 函数用途: 在持有 owner 锁时复用温缓存执行消息。
     def _run_locked(self, message: ScaleMessage, trace: TraceContext) -> int:
         execution = self._execution_root(message, trace)
+        try:
+            paths = self._execution_paths(message, execution)
+            response, tokens = self._execute_and_commit(message, trace, paths)
+            if not _adapter().reply_message(message.message_id, response):
+                raise RuntimeError("飞书回复失败，队列消息将重试")
+            return tokens
+        finally:
+            shutil.rmtree(execution, ignore_errors=True)
+
+    def _execution_paths(self, message, execution, *, isolated=False):
         workspace = execution / "workspace"
-        warm = self._warm_dir((message.tenant, message.owner_kind, message.owner_id))
+        warm = self._warm_dir(self._warm_key(message, isolated=isolated))
         home_root = warm / "home"
         identity = (
             OwnerIdentity.provider_user("feishu", message.owner_id)
@@ -157,14 +268,7 @@ class ScaleAgentPool:
             else OwnerIdentity.provider_group("feishu", message.owner_id)
         )
         owner_home = resolve_owner_home(home_root, identity).home_dir
-        try:
-            paths = _ExecutionPaths(home_root, workspace, owner_home)
-            response, tokens = self._execute_and_commit(message, trace, paths)
-            if not _adapter().reply_message(message.message_id, response):
-                raise RuntimeError("飞书回复失败，队列消息将重试")
-            return tokens
-        finally:
-            shutil.rmtree(execution, ignore_errors=True)
+        return _ExecutionPaths(home_root, workspace, owner_home)
 
     # LLM: Gateway 的公开结构化响应是唯一投递来源；必须先提交 owner 快照，不能退回原始模型正文。
     # 函数用途: 在用户快照事务内执行一轮并返回回复和用量，空回复不确认队列消息。
@@ -179,14 +283,31 @@ class ScaleAgentPool:
             warm_dir=paths.home_root.parent, lease_ttl_seconds=self._lease_ttl_seconds,
             hold_advisory_lock=self._snapshot_mode != "delta",
         )
-        with snapshot:
-            agent = self._build_agent(message, paths.home_root, paths.workspace)
-            result = self._run_conversation_turn(agent, message, trace)
-            response = str(result.get("response") or "").strip()
-            if not response:
-                raise RuntimeError("Agent 返回空响应，拒绝确认队列消息")
+        with snapshot as selected_home:
+            return self._execute(message, trace, self._selected_execution_paths(paths, selected_home))
+
+    @staticmethod
+    def _selected_execution_paths(paths, selected_home):
+        if selected_home is None or selected_home == paths.owner_home:
+            return paths
+        relative = paths.owner_home.relative_to(paths.home_root)
+        root = selected_home.parents[len(relative.parts) - 1] if relative.parts else selected_home
+        return _ExecutionPaths(root, paths.workspace, selected_home)
+
+    def _execute(self, message, trace, paths, *, start_provider=None, require_active=None):
+        agent = self._build_agent(message, paths.home_root, paths.workspace)
+        turn_options = (
+            {"start_provider": start_provider, "require_active": require_active} if start_provider is not None else {}
+        )
+        result = self._run_conversation_turn(agent, message, trace, **turn_options)
+        response = str(result.get("response") or "").strip()
+        if not response:
+            raise RuntimeError("Agent 返回空响应，拒绝确认队列消息")
+        if start_provider is None:
             tokens = max(0, int(result.get("turn_token_estimate") or result.get("prompt_token_estimate") or 0))
-            return response, tokens
+        else:
+            tokens = _verified_provider_usage(result)
+        return response, tokens
 
     # LLM: 普通和规模入口必须走相同持久队列认领；相同 trace 重放不得覆盖请求或重复执行已完成的工具。
     # 函数用途: 将一条结构化通道消息交给现有 Gateway worker；不启动额外 Gateway，不绕过 active turn 校验。
@@ -195,6 +316,9 @@ class ScaleAgentPool:
         agent: SimpleAgent,
         message: ScaleMessage,
         trace: TraceContext,
+        *,
+        start_provider=None,
+        require_active=None,
     ) -> dict:
         conversation_id = str(message.conversation_id or "").strip()
         channel_user_id = str(message.channel_user_id or "").strip()
@@ -244,18 +368,22 @@ class ScaleAgentPool:
         ensure_gateway_folders(queue_paths)
         request_path, _created = write_gateway_request_once(queue_paths, request)
         if request_path.parent == queue_paths.inbox:
+            if start_provider is not None:
+                start_provider(model_name=lambda: agent.config.model_name)
             _process_gateway_request_path(agent, queue_paths, request_path, f"scale-{trace.trace_id}")
         response = read_json_file(gateway_response_path(queue_paths, trace.trace_id))
         if not response.get("ok"):
+            if require_active is not None:
+                require_active()
             code = str(response.get("error_code") or "GATEWAY_RESPONSE_UNAVAILABLE")
             raise RuntimeError(f"规模 Gateway 请求未成功：{code}")
         return response
 
     # LLM: 池锁只修改表和 pins；淘汰在独立 slot 锁内做 IO，重新到达的同 owner 仍复用原 slot。
     # 函数用途: 取得已 pin 的 owner slot 并清理可淘汰的最旧温缓存。
-    def _slot(self, message: ScaleMessage) -> _AgentSlot:
-        key = (message.tenant, message.owner_kind, message.owner_id)
-        evictions: list[tuple[tuple[str, str, str], _AgentSlot]] = []
+    def _slot(self, message: ScaleMessage, *, isolated=False) -> _AgentSlot:
+        key = self._warm_key(message, isolated=isolated)
+        evictions: list[tuple[tuple[str, ...], _AgentSlot]] = []
         with self._lock:
             slot = self._slots.pop(key, None)
             if slot is None:
@@ -295,7 +423,11 @@ class ScaleAgentPool:
 
     # LLM: 缓存根由租户和 owner 三元组摘要决定，不由消息正文或 trace 决定。
     # 函数用途: 返回 owner 独立的温缓存目录。
-    def _warm_dir(self, key: tuple[str, str, str]) -> Path:
+    def _warm_key(self, message, *, isolated):
+        owner = (message.tenant, message.owner_kind, message.owner_id)
+        return (*owner, message.conversation_id) if isolated else owner
+
+    def _warm_dir(self, key: tuple[str, ...]) -> Path:
         digest = hashlib.sha256("\x1f".join(key).encode()).hexdigest()
         return self._workspaces / ".owner-warm" / digest
 
@@ -309,14 +441,43 @@ class ScaleAgentPool:
         config.workspace_root = str(workspace)
         return SimpleAgent(config, workspace, workspace_roots=[workspace])
 
-    def _execution_root(self, message: ScaleMessage, trace: TraceContext) -> Path:
+    def _execution_root(self, message: ScaleMessage, trace: TraceContext, *, isolated=False) -> Path:
         digest = hashlib.sha256(
             f"{message.tenant}\x1f{message.owner_kind}\x1f{message.owner_id}\x1f{trace.trace_id}".encode()
         ).hexdigest()
-        root = self._workspaces / ".owner-executions" / digest
+        parent = self._workspaces / ".owner-executions"
+        if isolated:
+            parent.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=f"{digest}-", dir=parent))
+        root = parent / digest
         shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=False)
         return root
+
+
+def _verified_provider_usage(result):
+    from .llm_scale.admission import ProviderUsage
+
+    total = result.get("model_total_tokens")
+    calls = result.get("model_provider_usage_call_count")
+    if (type(total) is not int or total < 0 or type(calls) is not int or calls <= 0
+            or result.get("model_estimated_usage_call_count") != 0):
+        return None
+    breakdown = result.get("model_usage_breakdown")
+    provider = breakdown.get("provider") if isinstance(breakdown, dict) else None
+    if not isinstance(provider, dict):
+        return total
+    fields = ("input_tokens", "output_tokens")
+    if any(provider.get(f"{field}_reported_call_count") != calls for field in fields):
+        return total
+    input_tokens, output_tokens = (provider.get(field) for field in fields)
+    if any(type(value) is not int or value < 0 for value in (input_tokens, output_tokens)):
+        return total
+    return ProviderUsage(
+        tokens=total, input_tokens=input_tokens, output_tokens=output_tokens,
+        cached_input_tokens=int(provider.get("cache_read_input_tokens") or 0),
+        cache_creation_input_tokens=int(provider.get("cache_write_input_tokens") or 0),
+    )
 
 
 _POOL: ScaleAgentPool | None = None
@@ -350,6 +511,16 @@ def run(payload: dict, trace: TraceContext) -> int:
     return _pool().run(_extract_message(payload), trace)
 
 
+def run_fenced(
+    payload, trace, delivery, *, require_active, start_provider,
+    prepare_provider_receipt=None, reconcile_provider=None,
+):
+    return _pool().run_fenced(
+        _extract_message(payload), trace, delivery, require_active=require_active, start_provider=start_provider,
+        prepare_provider_receipt=prepare_provider_receipt, reconcile_provider=reconcile_provider,
+    )
+
+
 def start_pool():
     _pool().start()
 
@@ -364,6 +535,8 @@ def close_pool():
 
 
 # handler 的显式生命周期能力；worker 只读取函数属性，不解析 WORKER_HANDLER 文本作控制。
+run_fenced.provider_usage_receipts = True
+run.handle_fenced = run_fenced
 run.startup = start_pool
 run.close = close_pool
 
