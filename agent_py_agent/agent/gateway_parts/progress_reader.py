@@ -8,16 +8,22 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
+import sqlite3
+import stat
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
 from ..common import cache_capacity
+from ..runtime_errors import DataCorruptionError
+from .paths import gateway_chunk_path, gateway_chunk_path_candidates, gateway_paths_from_root
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +65,7 @@ _INDEXES: OrderedDict[str, _FileIndex] = OrderedDict()
 #   Windows 没有可靠 inode，按任务合同退化为创建时间（追加不改创建时间，替换会变）。
 # 函数用途: 取文件身份元组（POSIX 用设备号+inode；Windows 用创建时间）。
 def _identity(st: os.stat_result) -> tuple[object, ...]:
-    if os.name == "nt":
+    if os.name == "nt" and st.st_dev != -1:
         return (st.st_ctime_ns,)
     return (st.st_dev, st.st_ino)
 
@@ -398,3 +404,157 @@ def read_progress_lines(
     f, st = opened
     with f:
         return _read_with_index(f, path, st, (since, limit))
+
+
+class ProgressArchiveUnavailable(OSError):
+    """已授权的进度源暂不可读，本次不能确认页尾。"""
+
+
+@dataclass(frozen=True)
+class _SealedVersion:
+    st_size: int
+    st_ino: int
+    st_dev: int = -1
+    st_mtime_ns: int = 0
+    st_ctime_ns: int = 0
+
+
+# 缓存只保存已核验的不变单记录，16 MiB 跨根共享上限。发布标记变化即重新点读索引。
+_SEALED_CACHE_LIMIT_BYTES = 16 * 1024 * 1024
+_SEALED_CACHE: OrderedDict[tuple, tuple[bytes, _SealedVersion]] = OrderedDict()
+_SEALED_CACHE_LOCK = threading.Lock()
+_sealed_cache_bytes = 0
+
+
+def _archive_version(root):
+    parts = ("receipts-manifest.json", "receipts-index.sqlite3", "receipts-index.sqlite3-wal")
+    stamps = []
+    for name in parts:
+        try:
+            info = (root / "archive" / name).lstat()
+        except FileNotFoundError:
+            stamps.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ProgressArchiveUnavailable("invalid_progress_archive_source")
+        stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(stamps)
+
+
+def _read_sealed_progress(paths, candidates):
+    from .owner_retention import lookup_sealed_receipt
+
+    global _sealed_cache_bytes
+    try:
+        before = _archive_version(paths.root)
+        if before[0] is None:
+            return None
+        key = (str(paths.root.absolute()), candidates[0].name, before)
+        with _SEALED_CACHE_LOCK:
+            cached = _SEALED_CACHE.get(key)
+            if cached is not None:
+                _SEALED_CACHE.move_to_end(key)
+                return cached
+        for path in candidates:
+            body = lookup_sealed_receipt(paths, str(path.relative_to(paths.root)), no_repair=True)
+            if body is not None:
+                break
+        else:
+            return None
+        version = _SealedVersion(len(body), int.from_bytes(hashlib.sha256(body).digest(), "big"))
+        if before == _archive_version(paths.root) and len(body) <= _SEALED_CACHE_LIMIT_BYTES:
+            with _SEALED_CACHE_LOCK:
+                if key not in _SEALED_CACHE:
+                    _SEALED_CACHE[key] = body, version
+                    _sealed_cache_bytes += len(body)
+                    while _sealed_cache_bytes > _SEALED_CACHE_LIMIT_BYTES or len(_SEALED_CACHE) > _MAX_INDEXED_FILES:
+                        _, (old_body, _) = _SEALED_CACHE.popitem(last=False)
+                        _sealed_cache_bytes -= len(old_body)
+        return body, version
+    except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as error:
+        raise ProgressArchiveUnavailable("progress_archive_unavailable") from error
+
+
+def _open_loose_progress(path: Path) -> tuple[BinaryIO, os.stat_result]:
+    """打开原子移动或追加的普通文件，拒绝 FIFO 和符号链接。"""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ProgressArchiveUnavailable("invalid_progress_source")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        current = os.fstat(descriptor)
+        if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ProgressArchiveUnavailable("progress_source_identity_changed")
+        return os.fdopen(descriptor, "rb"), current
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+@contextmanager
+def _request_progress_source(paths, request_id):
+    if (not isinstance(request_id, str) or not request_id
+            or request_id in {".", ".."} or any(c in request_id for c in ("/", "\\", "\x00"))):
+        raise ProgressArchiveUnavailable("invalid_progress_request_id")
+    origin = gateway_chunk_path(paths, request_id)
+    candidates = (*gateway_chunk_path_candidates(origin), paths.responses / origin.name)
+    for path in candidates:
+        try:
+            handle, info = _open_loose_progress(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ProgressArchiveUnavailable("progress_source_unavailable") from error
+        with handle:
+            yield handle, info
+        return
+    sealed = _read_sealed_progress(paths, candidates[1:])
+    if sealed is None:
+        yield None, None
+    else:
+        body, info = sealed
+        with io.BytesIO(body) as handle:
+            yield handle, info
+
+
+@contextmanager
+def open_request_progress(paths, request_id):
+    """读取调用方已鉴权的原始进度，同一游标可跨松散与封存正文。"""
+    with _request_progress_source(paths, request_id) as (handle, _):
+        yield handle
+
+
+def read_request_progress_lines(paths, request_id, since, *, limit=200):
+    """公开行号读取复用原行索引，已封存文件采用其内容身份。"""
+    with _request_progress_source(paths, request_id) as (handle, info):
+        if handle is None:
+            return (), since
+        return _read_with_index(handle, gateway_chunk_path(paths, request_id), info, (since, limit))
+
+
+def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
+    """本地 CLI 沿原字节游标读取完整行。"""
+    from .io import read_complete_utf8_rows
+
+    if chunk_path.parent.name != "processing" or not chunk_path.name.endswith(".chunks.jsonl"):
+        try:
+            return read_complete_utf8_rows(chunk_path, offset, max_bytes=max_bytes)
+        except FileNotFoundError:
+            return (), offset, False
+    paths = gateway_paths_from_root(chunk_path.parent.parent.parent)
+    request_id = chunk_path.name.removesuffix(".chunks.jsonl")
+    with open_request_progress(paths, request_id) as handle:
+        if handle is None:
+            return (), offset, False
+        handle.seek(0, 2)
+        start = offset if 0 <= offset <= handle.tell() else 0
+        handle.seek(start)
+        data = handle.read(max_bytes)
+    boundary = data.rfind(b"\n")
+    if boundary < 0:
+        return (), start, False
+    complete = data[:boundary + 1]
+    try:
+        return tuple(complete[:-1].decode("utf-8").split("\n")), start + len(complete), False
+    except UnicodeDecodeError:
+        return tuple(complete[:-1].decode("utf-8", "replace").split("\n")), start + len(complete), True
