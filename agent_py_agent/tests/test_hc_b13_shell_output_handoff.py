@@ -1,6 +1,7 @@
 """在原 shell Popen 上验证共享 reader、迟到字节和 B07 清退证据。"""
 from __future__ import annotations
 
+import errno
 import os
 import shlex
 import signal
@@ -146,16 +147,31 @@ def _record_pumps(monkeypatch):
     def start(pump):
         streams = dict(pump.streams)
         actual(pump)
-        starts.append((pump, streams))
+        identities = {fd: _fd_identity(fd) for fd in pump.descriptors.values()}
+        starts.append((pump, streams, identities))
 
     monkeypatch.setattr(execution.ProcessPipePump, "start", start)
     return starts
 
 
+def _fd_identity(fd):
+    info = os.fstat(fd)
+    return (info.st_dev, info.st_ino)
+
+
 def _assert_released(process, starts):
-    [(pump, streams)] = starts
+    [(pump, streams, identities)] = starts
     assert streams["stdout"] is process.stdout and streams["stderr"] is process.stderr
     assert process.stdout.closed and process.stderr.closed
     assert pump.watch.done.wait(3)
     assert not pump.descriptors
+    assert len(identities) == 2
+    for fd, pipe_identity in identities.items():
+        try:
+            remaining = _fd_identity(fd)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            # 其他线程可以合法重用这个整数，但旧管道必须已从进程句柄表移除。
+            assert remaining != pipe_identity
     assert sum(thread.name == "native-process-reads" for thread in threading.enumerate()) == 1
