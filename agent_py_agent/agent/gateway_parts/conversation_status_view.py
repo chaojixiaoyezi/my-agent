@@ -10,6 +10,7 @@ from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
 from ..user_space.owner_resolver import OwnerIdentity
 from .control_service import (
+    GatewayControlScope,
     _scope_request_payload,
     build_gateway_status_snapshot,
 )
@@ -38,6 +39,8 @@ def _view(server):
 
 def read_snapshot_conversation_control(server, scope) -> dict:
     """认证入口已冻结通道范围；这里重新核对原 owner 规则并只消费其会话视图。"""
+    if not (scope.user_id and scope.channel and scope.conversation_id):
+        return _unavailable("CONVERSATION_STATUS_SCOPE_REQUIRED", "请使用已认证的当前会话编号重新查询。")
     host = getattr(server, "control_plane", None)
     if host is None:
         agent = server.agent
@@ -62,8 +65,9 @@ def read_snapshot_conversation_control(server, scope) -> dict:
     owner_key = json.dumps((owner.provider, owner.owner_kind, owner.owner_id), ensure_ascii=False)
     key = json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
     paths = server.paths
+    view_scope = GatewayControlScope(scope.user_id, scope.channel, scope.conversation_id)
     snapshot, meta = _view(server).read(
-        key, partial(build_gateway_status_snapshot, paths, scope, config, home_root, owner),
+        key, partial(build_gateway_status_snapshot, paths, view_scope, config, home_root, owner),
         stamp=partial(directory_stamp, paths.inbox, paths.processing), owner=owner_key,
     )
     if snapshot is None:
