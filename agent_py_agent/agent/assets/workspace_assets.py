@@ -590,14 +590,23 @@ def _request_catalog_refresh(root, kind):
     global _CATALOG_REFRESH_WORKER
 
     key = root, kind
+    worker = None
     with _CATALOG_LOCK:
         if key in _CATALOG_REFRESH_PENDING or len(_CATALOG_REFRESH_PENDING) >= _LIST_CACHE_MAX_ENTRIES:
             return
         _CATALOG_REFRESH_PENDING[key] = None
         if _CATALOG_REFRESH_WORKER is None:
-            _CATALOG_REFRESH_WORKER = threading.Thread(
+            worker = _CATALOG_REFRESH_WORKER = threading.Thread(
                 target=_refresh_catalogs, name='asset-catalog-refresh', daemon=True)
-            _CATALOG_REFRESH_WORKER.start()
+    if worker is not None:
+        # Thread.start 会等待线程完成启动，不能占住热目录共用的内存锁。
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            with _CATALOG_LOCK:
+                _CATALOG_REFRESH_PENDING.clear()
+                _CATALOG_REFRESH_WORKER = None
+            _LOGGER.warning('ASSET_CATALOG_REFRESH_START_FAILED kind=%s reason=%s', kind, type(exc).__name__)
 
 
 def _refresh_catalogs():
