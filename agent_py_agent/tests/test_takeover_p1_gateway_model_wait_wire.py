@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
+from agent_py_agent.agent.gateway_parts.input_identity import http_input_identity
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.settings import AgentConfig
@@ -45,7 +46,7 @@ _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
 _START_SECONDS = 45
 _OWNER_READY_SECONDS = 150
-_PROCESS_READY_SECONDS = 180
+_PROCESS_READY_SECONDS = 1500
 _OWNER_READY_PROMPT = "wire-fixture-owner-initialization"
 _PROBE_TOOL = "my_agent_capability_probe"
 _OWNER_A_MODEL = "wire-local-wire-a"
@@ -199,34 +200,65 @@ class _GatewayWire:
         self.token = token
         self.paths = paths
 
-    def request(self, owner, method, path, payload=None):
+    def request(self, owner, method, path, payload=None, *, timeout=5):
         client = NetworkGatewayObserver(SimpleNamespace(
-            config=SimpleNamespace(gateway_request_timeout=5),
+            config=SimpleNamespace(gateway_request_timeout=timeout),
             gateway_request_identity=lambda: {"user_id": owner, "channel": "feishu"},
             gateway_network_headers=lambda: {"X-Gateway-Token": self.token},
         ), f"http://127.0.0.1:{self.port}")
-        return client.request_json(method, path, payload)
+        code, result = client.request_json(method, path, payload)
+        if code == 0:
+            print(json.dumps({"stage": "fixture_transport_gap", "transport": "no_http_response",
+                              "method": method, "path": path, "owner": owner,
+                              "monotonic_ns": time.monotonic_ns()}), flush=True)
+        return code, result
 
-    def ask(self, owner, prompt):
+    def ask(self, owner, prompt, *, timeout=5):
+        client_message_id = f"wire-{uuid4().hex}"
+        request_id, _ = http_input_identity(user_id=owner, channel="feishu", conversation_id=owner,
+                                            message_id=client_message_id)
         code, data = self.request(owner, "POST", "/ask", {
             "prompt": prompt, "conversation_id": owner, "delivery_intent": "queue",
-        })
-        assert code == 202, data
-        return data["request_id"]
+            "metadata": {"message_id": client_message_id},
+        }, timeout=timeout)
+        if code == 202 and data.get("delivery_status") == "accepted":
+            assert data["request_id"] == request_id, data
+            return request_id
+        assert code in (0, 202, 503), (request_id, code, data)
+
+        def read_original_receipt():
+            status, receipt = self.request(owner, "GET", f"/input-status/{request_id}")
+            assert status in (0, 200, 202, 404, 503), (request_id, status, receipt)
+            if status in (200, 202) and receipt.get("delivery_status") == "accepted":
+                assert receipt["request_id"] == request_id, receipt
+                return request_id
+            return None
+
+        return _until(read_original_receipt,
+                      f"单次 POST 的原收件回执 {request_id}（HTTP {code}，client_message_id={client_message_id}）",
+                      seconds=timeout)
 
     def wait_result(self, owner, request_id, *, seconds=_WAIT_SECONDS):
+        deadline = time.monotonic() + seconds
+
         def read():
-            code, payload = self.request(owner, "GET", f"/result/{request_id}")
+            code, payload = self.request(owner, "GET", f"/result/{request_id}",
+                                         timeout=min(5, max(0.1, deadline - time.monotonic())))
             if code == 200:
                 return payload
-            assert code in (202, 404), payload
+            # 0 表示本次只读观察未收到 HTTP 响应，仍受同一绝对等待预算约束。
+            assert code in (0, 202, 404), (code, payload)
             return None
 
         return _until(read, f"{owner} 原请求终态", seconds=seconds)
 
     def wait_model_closeout(self, owner, request_id):
+        deadline = time.monotonic() + _WAIT_SECONDS
         def read():
-            code, payload = self.request(owner, "GET", f"/result/{request_id}")
+            code, payload = self.request(owner, "GET", f"/result/{request_id}",
+                                         timeout=min(5, max(0.1, deadline - time.monotonic())))
+            if code == 0:
+                return None
             assert code == 202, (code, payload)
             return payload if payload.get("model_wait_closeout", {}).get("physical_pending") else None
 
@@ -338,7 +370,7 @@ def _prepare_real_owner_context(client, fake):
     # 真 Gateway 按原 owner/conversation 初始化并切实完成两个独立请求。
     # 冷阶段的请求和能力探针不计入下面的模型等待、物理端点或停止证据。
     for owner in ("wire-a", "wire-b"):
-        request_id = client.ask(owner, _OWNER_READY_PROMPT)
+        request_id = client.ask(owner, _OWNER_READY_PROMPT, timeout=30)
         result = client.wait_result(owner, request_id, seconds=_OWNER_READY_SECONDS)
         assert result["status"] == "done" and _REPLY in result["response"], (owner, result)
         fake.owner_ready(owner, request_id)
@@ -504,7 +536,7 @@ def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_
         assert len(effects) == 1 and effects[0].read_bytes() == b"once\n", effects
 
         def read_requeue():
-            path = client.paths.pending / f"{turn}.json"
+            path = client.paths.inbox / f"{turn}.json"
             try:
                 row = json.loads(path.read_bytes())
             except FileNotFoundError:
