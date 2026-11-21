@@ -55,7 +55,13 @@ class GatewayHistoryPreparationPending(RuntimeError):
         self.lease_epoch = request.get('lease_epoch')
         self.thread_id = thread_id
         self.progress = dict(progress)
-        super().__init__('会话去重索引已按有界切片推进，原请求等待下次认领；模型及工具尚未运行，无需重发')
+        super().__init__('会话历史需要按最新代次重新核验。原请求等待下次认领，本轮模型和工具尚未运行，无需重发')
+
+    @property
+    def retryable(self):
+        return self.progressed or self.progress.get('preflight_reason') in {
+            'canonical_history_changed', 'background_repair_pending',
+        }
 
     @property
     def progressed(self):

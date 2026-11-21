@@ -164,6 +164,41 @@ def test_cold_service_without_owner_writer_does_not_start_maintenance(tmp_path):
     (tmp_path / "owned").mkdir(mode=0o700)
     service = SubAgentPersistenceService(SimpleNamespace(workspace=tmp_path / "owned"))
     report = service.list_runs_for_root_report("scope")
-    assert report.load_errors and report.coverage == "unknown"
+    assert report.coverage == "unknown"
+    assert report.load_errors[0]["error_code"] == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+    assert report.load_errors[0]["effect_outcome"] == "not_started"
     assert service._run_index_maintenance_thread is None
     assert list((tmp_path / "owned").iterdir()) == []
+
+
+def test_incomplete_wal_is_unavailable_without_recreating_missing_shm(tmp_path):
+    writer = SubagentRunIndex(tmp_path)
+    writer.upsert(task("present"))
+    shm = tmp_path / ".run-index.sqlite3-shm"
+    parked = tmp_path / "parked-shm"
+    shm.replace(parked)
+    try:
+        before = inventory(tmp_path)
+        reader = SubagentRunIndex(tmp_path, read_only=True)
+        with pytest.raises(SubagentRunIndexUnavailable):
+            reader.owner_capacity_snapshot(["present"])
+        assert inventory(tmp_path) == before
+    finally:
+        parked.replace(shm)
+    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+
+
+@pytest.mark.parametrize("persist_sidecars", [True, False])
+def test_last_writer_close_keeps_committed_snapshot_available(tmp_path, monkeypatch, persist_sidecars):
+    from agent_py_agent.agent.io.sqlite_pool import invalidate
+
+    if not persist_sidecars:
+        monkeypatch.delattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", raising=False)
+    writer = SubagentRunIndex(tmp_path)
+    writer.upsert(task("present"))
+    invalidate(writer.path)
+    before = inventory(tmp_path)
+    reader = SubagentRunIndex(tmp_path, read_only=True)
+    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+    assert inventory(tmp_path).keys() == before.keys()
+    assert inventory(tmp_path)[writer.path.name] == before[writer.path.name]

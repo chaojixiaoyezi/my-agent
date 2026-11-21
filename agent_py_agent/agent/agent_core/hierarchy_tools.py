@@ -149,13 +149,16 @@ def execute_child_creation(
                 return prepared
             decision = prepare_subagent_model_decision(agent, params, lambda: _decision_children(agent, params, prepared))
             outcome = decide_subagent_models(agent, decision) if decision is not None else None
-            if caps:
+            if caps and prepared.apply:
                 _decision_children(agent, params, prepared)
                 run_ids = [run.run_id for run in prepared.prepared_runs if run is not None]
                 reservation = reserve_owner_creation_capacity(agent, caps, len(run_ids), run_ids)
                 if isinstance(reservation, ToolHandlerOutcome):
                     return reservation
-            with bind_owner_reservation(reservation), _creation_guard(agent):
+            manager = agent.subagents
+            root = _nested_publication_root(manager, prepared)
+            guard = manager.root_creation_guard(root) if root else _creation_guard(agent)
+            with bind_owner_reservation(reservation), guard:
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()
@@ -164,7 +167,9 @@ def execute_child_creation(
                     if isinstance(current, ToolHandlerOutcome):
                         return current
                     prepared = replace(current, prepared_runs=prepared.prepared_runs)
-                    if caps:
+                    if root and _nested_publication_root(manager, prepared) != root:
+                        return _owner_reservation_lost_result()
+                    if caps and prepared.apply:
                         _decision_children(agent, params, prepared)
                         if not {run.run_id for run in prepared.prepared_runs if run}.issubset(run_ids):
                             return _owner_reservation_lost_result()
@@ -172,10 +177,27 @@ def execute_child_creation(
                     advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, params, prepared))
                     for index, proposal in advice.items():
                         prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
-                return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
+                if not root:
+                    return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
+                publication = _materialize_child_creation(
+                    agent, params, prepared, tool_name=tool_name, release_before_start=True,
+                )
+            raise_if_cancelled()
+            return publication() if callable(publication) else publication
     finally:
         release_owner_reservation(reservation, manager=getattr(agent, "subagents", None))
 
+
+
+def _nested_publication_root(manager, prepared: HierarchyScheduleRequest) -> str:
+    if not prepared.apply or not callable(getattr(manager, "root_creation_guard", None)):
+        return ""
+    parent = manager.load(prepared.parent_run_id)
+    attributes = getattr(parent, "attributes", None) or {}
+    root = attributes.get("conversation_task_id") if isinstance(attributes, dict) else None
+    if isinstance(root, str) and root and parent.root_id == root:
+        return root
+    return ""
 
 # LLM: 锁对象仍由 manager 唯一拥有，本函数不新建锁或持久状态；普通测试适配器允许没有该接口。
 # 函数用途: 取得原递归创建事务边界，确保网络前后使用同一把锁。
@@ -302,7 +324,8 @@ def _decision_children(agent: object, params: dict, prepared: HierarchyScheduleR
 
 # LLM: 原递归保存出口持创建锁；包资格只给同一已授权准备对象，既有复用/调度判定及模型建议边界保持。
 # 函数用途: 沿原层级调度器物化已校验的孩子并发布启动回执。
-def _materialize_child_creation(agent: object, params: dict, prepared: HierarchyScheduleRequest, *, tool_name: str) -> ToolHandlerOutcome:
+def _materialize_child_creation(agent: object, params: dict, prepared: HierarchyScheduleRequest, *,
+                                tool_name: str, release_before_start=False):
     from ..capability.subagent_package_entries import (
         prepare_subagent_entry_initialization,
         subagent_entries_enabled,
@@ -328,6 +351,12 @@ def _materialize_child_creation(agent: object, params: dict, prepared: Hierarchy
             effect_outcome="not_started",
         )
     _persist_scheduled_delegation_scopes(agent, result)
+    if release_before_start:
+        return lambda: _child_creation_response(agent, result, params, tool_name=tool_name)
+    return _child_creation_response(agent, result, params, tool_name=tool_name)
+
+
+def _child_creation_response(agent, result, params, *, tool_name: str) -> ToolHandlerOutcome:
     lifecycle = _schedule_lifecycle(agent, result, params)
     auto_start = _schedule_auto_start_payload(lifecycle.auto_start)
     state_payload = dispatch_state_contract_payload(agent)

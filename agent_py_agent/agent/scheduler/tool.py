@@ -57,6 +57,7 @@ from .repository import (
     SchedulerJobCreateRequest,
     SchedulerNotFoundError,
     SchedulerRepositoryError,
+    SchedulerStateError,
 )
 from .rules import RULES_SCHEMA
 from .schedule import ScheduleValidationError, build_schedule, iso_from_timestamp, parse_instant
@@ -482,6 +483,16 @@ class ScheduleTool(BaseTool):
             return _error(str(exc), "OWNER_DISK_QUOTA_EXCEEDED", metadata_only=metadata_only)
         except OwnerQuotaUnavailable:
             return _error("owner 配额策略当前不可用，已拒绝写入", "OWNER_QUOTA_UNAVAILABLE")
+        except SchedulerStateError as exc:
+            outcome = _error(
+                str(exc), exc.error_code,
+                effect_outcome=str(exc.details.get("effect_outcome") or ("not_started" if metadata_only else "unknown")),
+                metadata_only=metadata_only,
+            )
+            outcome.result_envelope.update({key: exc.details[key] for key in (
+                "asset_batch_pending", "next_action",
+            ) if key in exc.details})
+            return outcome
         except (OSError, SchedulerRepositoryError, ValueError) as exc:
             # 存储异常可能发生在落盘期间，工具无法证明副作用是否已发生。
             return _error(str(exc), "SCHEDULER_UNAVAILABLE", effect_outcome="not_started" if metadata_only else "unknown", metadata_only=metadata_only)

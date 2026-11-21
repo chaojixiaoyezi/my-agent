@@ -59,7 +59,13 @@ def close_stale_capability_requests(store, *, parent_task_id: str, reason: str,
                                     selection_metadata=None) -> list[str]:
     _validate_closeout(parent_task_id, reason)
     changed: list[str] = []
-    with gateway_short_transaction("release"), store.creation_guard():
+    from .coordination import active_creation_root
+
+    root = active_creation_root(store.workspace)
+    if root and (root != parent_task_id or replaced_by_run_id):
+        raise ValueError("根级收口范围与原父任务不一致")
+    guard = store.root_creation_guard(root) if root else store.creation_guard()
+    with gateway_short_transaction("release"), guard:
         replacement = store.load(replaced_by_run_id) if replaced_by_run_id else None
         if run_ids is None:
             report = store.list_runs_for_root_report(parent_task_id)

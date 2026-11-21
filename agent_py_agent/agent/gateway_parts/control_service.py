@@ -2506,6 +2506,7 @@ def _steer_active_request(
                 if target_type == "request"
                 else None
             )
+            fresh_payload = None
             if live_record is not None:
                 fresh_payload = _load_open_exact_turn(paths, live_record, scope, turn_id)
                 if fresh_payload is None:
@@ -2553,6 +2554,7 @@ def _steer_active_request(
                             scope,
                             thread_id,
                             turn_id, input_commit=(paths, deadline) if deadline is not None else None,
+                            source_request=fresh_payload,
                         )
                         if isinstance(entry, ConversationControlResult):
                             return entry
@@ -2659,11 +2661,21 @@ def _append_control_guidance(
     turn_id: str,
     *,
     input_commit: tuple[GatewayPaths, float] | None = None,
+    source_request: dict | None = None,
 ):
     from .control_guidance_payload import control_guidance_payload
 
     channel_message_id = _steer_channel_message_id(scope)
     payload = control_guidance_payload(target_type, request_id, command, scope, thread_id, turn_id)
+    if source_request is not None and not payload["metadata"]["gateway_input_request_id"]:
+        attempt_id = source_request.get("execution_attempt_id")
+        lease_epoch = source_request.get("lease_epoch")
+        if isinstance(attempt_id, str) and attempt_id and type(lease_epoch) is int and lease_epoch > 0:
+            payload["metadata"]["steer_closeout_source"] = {
+                "request_id": turn_id,
+                "execution_attempt_id": attempt_id,
+                "lease_epoch": lease_epoch,
+            }
     if input_commit is not None:
         paths, deadline = input_commit
         return _append_ordinary_input_guidance(store, paths, scope, payload, turn_id, deadline)

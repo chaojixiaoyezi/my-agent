@@ -415,7 +415,11 @@ def execute_create_subagents_service(
             reservation = _reserve_owner_batch(agent, prepared)
             if isinstance(reservation, ToolHandlerOutcome):
                 return reservation
-            with bind_owner_reservation(reservation), _create_subagents_transaction(agent):
+            manager = agent.subagents
+            root = _publication_root(agent, prepared)
+            guard = manager.root_creation_guard(root) if root else _create_subagents_transaction(agent)
+            # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
+            with bind_owner_reservation(reservation), guard:
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()
@@ -423,6 +427,8 @@ def execute_create_subagents_service(
                     current = _prepare_create_subagents(agent, params)
                     if isinstance(current, ToolHandlerOutcome):
                         return current
+                    if root and _publication_root(agent, current) != root:
+                        return _owner_reservation_lost_result()
                     if _owner_capacity_caps(agent) and (
                         len(current.task_params) != len(prepared.task_params)
                         or any(run is None and find_reusable_named_child(agent.subagents, request) is None
@@ -435,7 +441,11 @@ def execute_create_subagents_service(
                     for index, proposal in advice.items():
                         prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
                 materialization_started = True
-                return _materialize_create_subagents(agent, prepared)
+                if not root:
+                    return _materialize_create_subagents(agent, prepared)
+                publication = _materialize_create_subagents(agent, prepared, release_before_start=True)
+            raise_if_cancelled()
+            return publication()
     except (ToolCancelled, InterruptedError):
         raise
     except Exception as exc:
@@ -718,9 +728,20 @@ def _decision_children(agent: SimpleAgent, prepared: PreparedSubagentCreation) -
     return result
 
 
+
+def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
+    run = getattr(agent, "_current_run_params", None)
+    attributes = getattr(run, "task_attributes", None) or {}
+    root = attributes.get("conversation_task_id") if isinstance(attributes, dict) else None
+    if not isinstance(root, str) or not root or not callable(getattr(agent.subagents, "root_creation_guard", None)):
+        return ""
+    if not prepared.task_params or any(params.root_id != root for params in prepared.task_params):
+        return ""
+    return root
+
 # LLM: 唯一物化出口持原 creation_guard；开启包准备时给同一 canonical 对象传 typed 初始化材料，Jev off 不调用选择模型。
 # 函数用途: 把最终验证过的单项或批量规格沿原幂等和发布机制落盘。
-def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagentCreation) -> ToolHandlerOutcome:
+def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagentCreation, *, release_before_start=False):
     from ..capability.subagent_package_entries import (
         prepare_subagent_entry_initialization,
         subagent_entries_enabled,
@@ -732,25 +753,31 @@ def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagent
                                      for run in prepared.prepared_runs]
     resolutions = _resolve_task_params(agent, prepared.task_params, prepared.prepared_runs)
     if not prepared.batch:
-        return _created_tasks_result(agent, resolutions, prepared.allowed_tools[0], prepared.request_params)
-    return _created_items_result(CreatedItemsResultRequest(
-        agent=agent,
-        resolutions=resolutions,
-        allowed_tool_values=prepared.allowed_tools,
-        request_params=prepared.request_params,
-        capped_items=prepared.items,
-    ))
+        def finish():
+            return _created_tasks_result(agent, resolutions, prepared.allowed_tools[0], prepared.request_params)
+    else:
+        request = CreatedItemsResultRequest(
+            agent=agent, resolutions=resolutions, allowed_tool_values=prepared.allowed_tools,
+            request_params=prepared.request_params, capped_items=prepared.items,
+        )
+        _save_created_items(request)
+        def finish():
+            return _created_items_result(request)
+    return finish if release_before_start else finish()
 
 
 # LLM: Batch persistence is cancellation-aware between records.  Partial canonical records are
 # intentional and remain discoverable by exact request lineage; no late lifecycle publication is
 # allowed after the token flips.
 # 函数用途: 批量保存和发布子代理时逐项检查停止信号，让大批派工可以在安全点及时收口。
+def _save_created_items(request: CreatedItemsResultRequest) -> None:
+    for item in request.resolutions:
+        raise_if_cancelled()
+        request.agent.subagents.save(item.task)
+
+
 def _created_items_result(request: CreatedItemsResultRequest) -> ToolHandlerOutcome:
     tasks = [item.task for item in request.resolutions]
-    for task in tasks:
-        raise_if_cancelled()
-        request.agent.subagents.save(task)
     raise_if_cancelled()
     replacement_records = record_create_replacements(request.agent, tasks)
     if replacement_records and not replacement_records_allow_start(replacement_records):

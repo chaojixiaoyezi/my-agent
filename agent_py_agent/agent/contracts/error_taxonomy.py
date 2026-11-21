@@ -11539,6 +11539,11 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="回执字段 client_input_digest 校验失败；已消费的不需要重放，terminal_unknown 先用 audit_records message_lifecycle 核对，禁止原样重放。",
     ),
+    "STEER_REPLAY_PROVENANCE_INVALID": ErrorContract(
+        code="STEER_REPLAY_PROVENANCE_INVALID", category="data_corruption", retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="本次重放未执行业务。请核对原 owner、原插话及入口回执的消息生命周期再决定是否重发。",
+    ),
     "INPUT_RECEIPT_EMPTY": ErrorContract(
         code="INPUT_RECEIPT_EMPTY", category="data_corruption", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,

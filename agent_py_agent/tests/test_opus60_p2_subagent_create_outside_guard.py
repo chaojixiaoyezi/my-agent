@@ -197,3 +197,50 @@ def test_role_template_store_reuses_parse_until_a_source_changes(template_dir, m
     third = rt.load_role_template_store(template_dir)
     assert "opus60_extra_role" in third.templates, "新增模板文件必须立即可见"
     assert len(reads) > builtin_reads
+
+
+def test_business_root_guards_overlap_but_project_barrier_excludes_them(tmp_path):
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.common.runtime_gate_registry import SubagentCreationGuardBusy
+
+    if json_io.fcntl is None:
+        pytest.skip("Windows falls back to the original mutually exclusive file gate")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with coordination.subagent_root_creation_guard(tmp_path, "root-a"):
+            entered.set()
+            assert release.wait(5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        with coordination.subagent_root_creation_guard(tmp_path, "root-b", blocking=False):
+            with pytest.raises(RuntimeError, match="禁止升级"):
+                with subagent_creation_guard(tmp_path, blocking=False):
+                    raise AssertionError("upgrade unexpectedly succeeded")
+        with pytest.raises(SubagentCreationGuardBusy):
+            with coordination.subagent_root_creation_guard(tmp_path, "root-a", blocking=False):
+                raise AssertionError("same-root transaction passed")
+        with pytest.raises(SubagentCreationGuardBusy):
+            with subagent_creation_guard(tmp_path, blocking=False):
+                raise AssertionError("exclusive project barrier passed")
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_root_commit_advances_only_its_generation_and_later_exclusive_fences_both(tmp_path):
+    root_guard = coordination.subagent_root_creation_guard
+    note = coordination.note_creation_commit
+    with root_guard(tmp_path, "root-a"), pinned_creation_generation(tmp_path, root_id="root-b") as second:
+        first = creation_generation(tmp_path, root_id="root-a")
+        note(tmp_path)
+    assert creation_generation(tmp_path, root_id="root-a") != first
+    assert creation_generation(tmp_path, root_id="root-b") == second
+    with subagent_creation_guard(tmp_path):
+        note(tmp_path)
+    assert creation_generation(tmp_path, root_id="root-b") != second

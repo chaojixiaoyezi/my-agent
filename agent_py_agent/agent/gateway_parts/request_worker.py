@@ -1806,15 +1806,27 @@ def _requeue_history_preparation(context, paths, pending):
 
     payload = context.request_payload
     expected = (context.request_id, payload.get('execution_attempt_id'), payload.get('lease_epoch'))
-    if (type(pending) is not GatewayHistoryPreparationPending or not pending.progressed
+    if (type(pending) is not GatewayHistoryPreparationPending or not pending.retryable
             or (pending.request_id, pending.execution_attempt_id, pending.lease_epoch) != expected
-            or payload.get('kind') != 'ask'):
+            or payload.get('kind') not in {'ask', 'steer_closeout_replay'}):
         raise DataCorruptionError('GATEWAY_HISTORY_PREPARATION_IDENTITY_MISMATCH: original unstarted claim required')
     claim = GatewayClaim(context.processing_path, context.request_id, pending.execution_attempt_id,
                          pending.lease_epoch, str(payload.get('lease_owner') or context.worker_id))
     transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
-    requeued = requeue_current_processing_request(paths, claim, transition, not_before_at=time.time() + 0.1,
-        preserve_priority=True, deferred_reason=pending.error_code, conversation_store=context.agent.conversation_store)
+    from .recovery import provider_retry_recovery_times
+
+    count = payload.get("history_preparation_retry_count", 0)
+    if type(count) is not int or count < 0:
+        raise DataCorruptionError("invalid history_preparation_retry_count")
+    delay = min(1.0, 0.1 * 2 ** min(count, 4))
+    now = time.time()
+    _, deadline_at = provider_retry_recovery_times(payload)
+    if ((deadline_at and now + delay >= deadline_at)
+            or ((deadline := gateway_cleanup_deadline()) is not None and time.monotonic() + delay >= deadline)):
+        return False
+    requeued = requeue_current_processing_request(paths, claim, transition, not_before_at=now + delay,
+        preserve_priority=True, deferred_reason=pending.error_code, conversation_store=context.agent.conversation_store,
+        history_retry_limit=16)
     if requeued:
         _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
     return requeued
@@ -1833,7 +1845,7 @@ def _requeue_lane_deferred(context, paths, deferred):
     from .request_binding import GatewayActiveTurnTransition
 
     payload = context.request_payload
-    if type(deferred) is not ConversationLaneDeferred or payload.get('kind') != 'ask':
+    if type(deferred) is not ConversationLaneDeferred or payload.get('kind') not in {'ask', 'steer_closeout_replay'}:
         raise DataCorruptionError('GATEWAY_LANE_DEFERRED_IDENTITY_MISMATCH: original unstarted claim required')
     claim = GatewayClaim(context.processing_path, context.request_id, str(payload.get('execution_attempt_id') or ''),
                          payload.get('lease_epoch'), str(payload.get('lease_owner') or context.worker_id))
@@ -1923,7 +1935,20 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                 try:
                     if type(pending) is ConversationLaneDeferred:
                         return _requeue_lane_deferred(context, paths, pending)
-                    return _requeue_history_preparation(context, paths, pending)
+                    if _requeue_history_preparation(context, paths, pending):
+                        return True
+                    from .request_execution import (
+                        _build_gateway_response_base,
+                        _GatewayResponseBaseContext,
+                    )
+
+                    now = time.time()
+                    response = _build_gateway_response_base(_GatewayResponseBaseContext(
+                        request_payload, processing_path, request_id, request_payload["kind"], now))
+                    response.update(ok=False, status="failed", error_code="GATEWAY_HISTORY_PREPARATION_RETRY_EXHAUSTED",
+                                    error="原请求的上下文准备重试额度或截止时间已到，模型与工具未开始。"
+                                          "请核实会话索引维护状态后重新发起。",
+                                    effect_outcome="not_started", ended_at=now, updated_at=now)
                 except InterruptedError:
                     # stop 可在准备完成与回队间到达；只有仍是原代次的明确取消才走既有取消收尾。
                     fresh = read_json_file_report(processing_path, context='gateway.history_preparation.cancel').payload
@@ -1938,7 +1963,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                     )
                     now = time.time()
                     response = _build_gateway_response_base(_GatewayResponseBaseContext(
-                        request_payload, processing_path, request_id, 'ask', now))
+                        request_payload, processing_path, request_id, request_payload["kind"], now))
                     _apply_cancelled_gateway_response(response)
                     response.update(ended_at=now, updated_at=now)
                     # 不重入handler。唯一终态提交仍核原attempt/epoch，检查后换代也不能收掉新执行。
@@ -2217,7 +2242,6 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
         close_parent_capability_requests,
         parent_capability_request_boundary,
     )
-    from .io import gateway_turn_transition
     from .recovery import (
         _capability_selection_scope,
         _reconcile_capability_closeout,
@@ -2230,16 +2254,29 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
         return
 
     def attempt():
+        from ..common.runtime_gate_registry import SubagentCreationGuardBusy
+
         source = current_request_execution_source("release")
-        # Count0没有M/L登记，T内CG会阻塞，必须在原T/读取之前取得同一owner的CG。
-        if source is None:
-            guard = (manager.creation_guard(blocking=False) if gateway_cleanup_deadline() is not None
-                     else manager.creation_guard())
-        else:
-            guard = nullcontext()
-        with guard, gateway_short_transaction("release"):
-            with gateway_turn_transition(paths, request_id) if source is None else nullcontext():
-                report = read_json_file_report(processing_path)
+        preliminary = read_json_file_report(processing_path, blocking=False)
+        if preliminary.lock_busy:
+            raise SubagentCreationGuardBusy(str(processing_path))
+        authority = gateway_runtime_authority(preliminary.payload, request_id)
+        bound_root = str(authority.get("task_id") or "")
+        root_guard = getattr(manager, "root_creation_guard", None)
+
+        def creation_guard():
+            if bound_root and callable(root_guard):
+                return root_guard(bound_root, blocking=False)
+            return manager.creation_guard(blocking=False)
+
+        # Count0 在取得 turn 锁之前先固定业务根，受管 source 在原 release 内做非阻塞尝试。
+        with (creation_guard() if source is None else nullcontext()), gateway_short_transaction("release"):
+            with (try_gateway_turn_transition(paths, request_id) if source is None else nullcontext(True)) as acquired:
+                if not acquired:
+                    raise SubagentCreationGuardBusy(str(processing_path))
+                report = read_json_file_report(processing_path, blocking=False)
+                if report.lock_busy:
+                    raise SubagentCreationGuardBusy(str(processing_path))
                 payload = report.payload
                 # 终态未知向原收尾错误上报，不写新的 closeout 证明或推进旧执行。
                 if (report.load_error is not None or payload.get("id") != request_id
@@ -2251,7 +2288,9 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
                 authority = gateway_runtime_authority(payload, request_id)
                 runtime = payload.get("conversation_runtime")
                 parent = str(authority.get("task_id") or (runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
-                with manager.creation_guard():
+                if bound_root and parent != bound_root:
+                    raise SubagentCreationGuardBusy(str(processing_path))
+                with creation_guard():
                     proof = payload.get("capability_closeout")
                     if proof is None:
                         proof = {"schema_version": "gateway_capability_closeout.v1", "request_id": request_id,

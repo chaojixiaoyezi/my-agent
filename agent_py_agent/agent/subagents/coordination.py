@@ -2,6 +2,7 @@
 # 模块用途: 为创建、换轮和控制的嵌套短事务提供同一把锁，模型调用和进程等待必须在锁外。
 from __future__ import annotations
 
+import hashlib
 import itertools
 import os
 import threading
@@ -9,7 +10,11 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from ..common.json_io import locked_json_path
+from ..common.json_io import (
+    locked_json_path,
+    shared_json_file_lock,
+    write_private_json_file_atomic_unlocked,
+)
 from ..common.runtime_gate_registry import (
     SubagentCreationGuardBusy,
     current_thread_holds_runtime_gate,
@@ -29,6 +34,16 @@ _CREATION_GENERATION_SEQUENCE = itertools.count(1)
 def _guard_path(workspace: str | Path) -> Path:
     return (Path(workspace) / ".create-subagents.guard").resolve()
 
+
+
+def _root_guard_path(workspace: str | Path, root_id: str) -> Path:
+    digest = hashlib.sha256(root_id.encode("utf-8")).hexdigest()
+    return _guard_path(workspace).parent / ".creation-roots" / digest[:2] / digest
+
+
+def active_creation_root(workspace: str | Path) -> str:
+    roots = getattr(_HELD_GUARDS, "roots", None) or {}
+    return roots.get((os.getpid(), str(_guard_path(workspace))), "")
 
 def _held_paths() -> set:
     held = getattr(_HELD_GUARDS, "paths", None)
@@ -83,25 +98,32 @@ def _unpin_generation(key: str) -> None:
 # LLM: 代次 = 本进程代次值 + 锁文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都推进二者，别的进程的
 #   创建、停止与换代也可见。只 stat，不创建锁文件；锁文件缺失记 None（尚无任何事务）。
 # 函数用途: 读取工作区子代理创建事务的当前代次。
-def creation_generation(workspace: str | Path) -> tuple:
-    path = _guard_path(workspace)
+def creation_generation(workspace: str | Path, *, root_id: str = "") -> tuple:
+    path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
     with _CREATION_GENERATIONS_LOCK:
         local = _generation_entry_locked(str(path))[0]
+    stamp = _guard_stamp(path if root_id else Path(f"{path}.lock"))
+    if not root_id:
+        return (local, stamp)
+    return (local, stamp, _guard_stamp(_guard_path(workspace).with_name(".creation-exclusive-generation.lock")))
+
+
+def _guard_stamp(path: Path) -> tuple | None:
     try:
-        info = os.stat(f"{path}.lock", follow_symlinks=False)
-    except OSError:
-        return (local, None)
-    return (local, (info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
 # LLM: 锁外准备从记代次到锁内 CAS 全程钉住该条目（活动引用），表满时淘汰只落在别的空闲条目上，身份不丢。
 # 函数用途: 钉住工作区创建代次条目，并给出准备开始前的代次。
 @contextmanager
-def pinned_creation_generation(workspace: str | Path):
-    key = str(_guard_path(workspace))
+def pinned_creation_generation(workspace: str | Path, *, root_id: str = ""):
+    key = str(_root_guard_path(workspace, root_id) if root_id else _guard_path(workspace))
     _pin_generation(key)
     try:
-        yield creation_generation(workspace)
+        yield creation_generation(workspace, root_id=root_id)
     finally:
         _unpin_generation(key)
 
@@ -113,7 +135,9 @@ def note_creation_commit(workspace: str | Path) -> None:
     held = getattr(_HELD_GUARDS, "paths", None)
     if not held:
         return
-    key = (os.getpid(), str(_guard_path(workspace)))
+    root_id = active_creation_root(workspace)
+    path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
+    key = (os.getpid(), str(path))
     if key in held:
         dirty = getattr(_HELD_GUARDS, "dirty", None)
         if dirty is None:
@@ -126,10 +150,7 @@ def note_creation_commit(workspace: str | Path) -> None:
 def _bump_creation_generation(path: Path) -> None:
     with _CREATION_GENERATIONS_LOCK:
         _generation_entry_locked(str(path))[0] = next(_CREATION_GENERATION_SEQUENCE)
-    try:
-        os.utime(f"{path}.lock", follow_symlinks=False)
-    except (OSError, NotImplementedError):
-        pass
+    os.utime(f"{path}.lock", follow_symlinks=False)
 
 
 # 函数用途: 外层取得创建锁后登记重入并钉住该路径的代次条目。
@@ -140,7 +161,7 @@ def _enter_guard(key: tuple, held: set) -> None:
 
 # LLM: 仍持文件锁时调用；本事务有真实写入才推进代次，然后解钉。
 # 函数用途: 外层退出创建锁前撤销重入登记并按需推进代次。
-def _exit_guard(key: tuple, held: set, path: Path) -> None:
+def _exit_guard(key: tuple, held: set, path: Path) -> bool:
     held.remove(key)
     dirty = getattr(_HELD_GUARDS, "dirty", None)
     committed = dirty is not None and key in dirty
@@ -151,6 +172,7 @@ def _exit_guard(key: tuple, held: set, path: Path) -> None:
             _bump_creation_generation(path)
     finally:
         _unpin_generation(key[1])
+    return committed
 
 
 # LLM: 同线程/PID 重入不变；首次获取若已持任一 M/L 则 CG 只 try，竞争异常在 yield 前转换，业务体异常原样传播。
@@ -163,6 +185,8 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
     if key in held:
         yield
         return
+    if active_creation_root(workspace):
+        raise RuntimeError("根级子代理创建锁禁止升级为项目排他锁")
 
     with ExitStack() as stack:
         if not blocking or current_thread_holds_runtime_gate():
@@ -176,7 +200,48 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
         try:
             yield
         finally:
-            _exit_guard(key, held, path)
+            if _exit_guard(key, held, path):
+                write_private_json_file_atomic_unlocked(path.with_name(".creation-exclusive-generation.lock"), {})
+
+
+@contextmanager
+def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blocking: bool = True):
+    """共享项目屏障，排他持有同一业务根；原全局写者与所有根互斥。"""
+    if not root_id or creation_guard_held(workspace):
+        with subagent_creation_guard(workspace, blocking=blocking):
+            yield
+        return
+    current_root = active_creation_root(workspace)
+    if current_root:
+        if current_root != root_id:
+            raise RuntimeError("不允许在一个子代理创建事务中持有两个业务根")
+        yield
+        return
+    workspace_path = _guard_path(workspace)
+    root_path = _root_guard_path(workspace, root_id)
+    workspace_key = (os.getpid(), str(workspace_path))
+    root_key = (os.getpid(), str(root_path))
+    held = _held_paths()
+    roots = getattr(_HELD_GUARDS, "roots", None)
+    if roots is None:
+        roots = _HELD_GUARDS.roots = {}
+    blocking = blocking and not current_thread_holds_runtime_gate()
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(shared_json_file_lock(workspace_path, category=LockLevel.CG_BARRIER, blocking=blocking))
+            stack.enter_context(locked_json_path(root_path, category=LockLevel.CG, blocking=blocking))
+        except BlockingIOError as error:
+            raise SubagentCreationGuardBusy(str(root_path)) from error
+        _enter_guard(root_key, held)
+        roots[workspace_key] = root_id
+        try:
+            yield
+        finally:
+            del roots[workspace_key]
+            if _exit_guard(root_key, held, root_path):
+                # 仅在提交后发布根级代次，首次取锁不会使锁外准备失效。
+                write_private_json_file_atomic_unlocked(root_path, {})
+                _bump_creation_generation(workspace_path)
 
 
 # LLM: owner 预留回收专用：锁序 owner 预留→根创建锁，只尝试一次、绝不等待；拿到才可在锁内核实“从未发表”。

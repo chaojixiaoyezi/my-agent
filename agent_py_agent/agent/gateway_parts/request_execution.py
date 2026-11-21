@@ -514,20 +514,17 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         observer = GatewayModelObservation(context, captured, claim)
         with observer.scope():
             try:
-                conversation = request_context.gateway_conversation_context(replace(load_request, on_thread_loaded=observer, defer_compact=True, allow_history_defer=True))
-                _record_gateway_stage(context.stages, "conversation_prep_ms", _conversation_prep_started)
+                try:
+                    conversation = request_context.gateway_conversation_context(
+                        replace(load_request, defer_compact=True, allow_history_defer=True))
+                finally:
+                    _record_gateway_stage(context.stages, "conversation_prep_ms", _conversation_prep_started)
                 if isinstance(context.stages, dict):
                     prep_steps = getattr(conversation, "prep_steps_ms", None)
                     if isinstance(prep_steps, dict):
                         context.stages["conversation_prep_steps_ms"] = dict(prep_steps)
                 _require_gateway_conversation_ready(request, conversation)
-                from ..gateway_compact_recovery import prepare_gateway_compact_recovery
-
-                # 首次准备是发送前按完整请求的自动阈值预检：触发来源记为 preflight。
-                observer.compact_recovery = (
-                    prepare_gateway_compact_recovery(context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT)
-                    if conversation.compact_source is not None else None
-                )
+                _require_gateway_history_coverage(context, conversation, deferred=True)
                 _configure_gateway_main_activity(context, conversation)
                 if conversation.compact_generation > preflight.compact_generation:
                     _publish_gateway_compact_boundary(context.on_chunk, conversation.compact_generation)
@@ -627,6 +624,14 @@ def _execute_gateway_conversation_turn_steps(
             "首次模型调用前未确认会话消息写入，本轮模型和工具均未启动。"
             "请核对原请求的会话记录及存储状态后继续。"
         )
+    if observer is not None and conversation.thread_id:
+        from ..gateway_compact_recovery import prepare_gateway_compact_recovery
+
+        thread = context.agent.conversation_store.threads.require(conversation.thread_id)
+        observer(thread)
+        if conversation.compact_source is not None:
+            observer.compact_recovery = prepare_gateway_compact_recovery(
+                context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT)
     reset_goal_progress_fuse(getattr(context.agent, "conversation_store", None), conversation.thread_id)
     notices = _publish_gateway_host_notices(context, conversation)
     from .im_task_routing import prepare_im_task_dispatch
@@ -1038,6 +1043,7 @@ def _gateway_compact_overflowing_turn(
         replace(load, defer_compact=observer is not None), force_compact=observer is None,
     )
     _require_gateway_conversation_ready(request, refreshed)
+    _require_gateway_history_coverage(context, refreshed, deferred=False)
     if (observer is not None and refreshed.compact_source is not None
             and (refreshed.compact_source.messages or carried_archive_tool_calls or run_params.native_compact_carry is not None)):
         from ..gateway_compact_recovery import prepare_gateway_compact_recovery
@@ -1200,6 +1206,26 @@ def _publish_gateway_turn_resumed(writer: BufferedChunkStreamWriter, request: di
         return
     marker = request.get("active_turn_recovery")
     writer.write_turn_resumed(str(marker.get("cause") or "") if isinstance(marker, dict) else "")
+
+
+def _require_gateway_history_coverage(context, conversation, *, deferred):
+    progress = conversation.history_repair_progress
+    if not progress or progress.get("verified_read_only"):
+        return
+    from .request_errors import GatewayHistoryPreparationPending
+
+    cause = progress.get("history_repair_cause") or "history_state_unreadable"
+    if deferred and cause == "canonical_history_changed":
+        raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
+                                               {"preflight_reason": cause})
+    if deferred and progress.get("history_repair_enqueued"):
+        raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
+                                               {"preflight_reason": "background_repair_pending"})
+    if deferred:
+        raise ConversationPersistenceError(
+            f"会话原文覆盖未核实（{cause}）。本轮用户消息、模型和工具尚未开始；请等待后台核验原线程后再试。")
+    raise ConversationPersistenceError(
+        f"原会话重新核验未完成（{cause}）。本轮已有的工具和模型记录保留；请核对原请求的结果，避免重复执行。")
 
 
 # LLM: 声明 conversation 的请求必须拿到可读 canonical thread；加载失败不能降级成无历史的新对话。
@@ -1656,6 +1682,14 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
         result = execute_background_request(context)
         response.update(ok=True, status="done", background_result=result)
         return
+    ask_request = context["request"]
+    if kind == "steer_closeout_replay":
+        from .input_delivery_service import validate_steer_closeout_replay
+        from .paths import gateway_paths
+
+        ask_request = validate_steer_closeout_replay(
+            gateway_paths(context["agent"]), ask_request, context["agent"].conversation_store)
+        kind = "ask"
     if kind != "ask":
         response["error_code"] = "UNSUPPORTED_KIND"
         raise ValueError(f"unsupported gateway request kind: {kind or 'empty'}")
@@ -1673,7 +1707,7 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
                 with provider_request_budget(remaining) if remaining is not None else nullcontext():
                     ask_context = request_context.GatewayAskRunContext(
                         context["agent"],
-                        context["request"],
+                        ask_request,
                         context["request_path"],
                         context["response_path"],
                         context["request_id"],
@@ -2005,7 +2039,7 @@ def _handle_gateway_request_steps(
         except Exception as exc:
             failure = exc
             # 取得车道前的让出（L01）与有进展的历史准备同属“业务未开始”：不记失败、不收口插话，交 worker 原代次回队。
-            if (type(exc) is GatewayHistoryPreparationPending and exc.progressed) or type(exc) is ConversationLaneDeferred:
+            if (type(exc) is GatewayHistoryPreparationPending and exc.retryable) or type(exc) is ConversationLaneDeferred:
                 history_preparation_pending = True
                 raise
             with _measure_gateway_stage(stage_timings, "execution_error_ms"):
@@ -2287,7 +2321,7 @@ def _settle_pending_gateway_guidance(
     from .multiprocess_active_input import finish_pending_turn_inputs
 
     # canonical kind与原body分派同源；后台已由自身事务收口，不能在端口退出后借前台来源。
-    if request_kind == "ask":
+    if request_kind in {"ask", "steer_closeout_replay"}:
         finish_pending_turn_inputs(agent, request_id)
     store = getattr(agent, "conversation_store", None)
     if store is None or not str(request_id or "").strip():

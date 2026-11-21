@@ -79,7 +79,7 @@ def steer_replay_input(receipt: object) -> SteerReplayInput | None:
 #   created 只说明"这次有没有新建入口项"，重跑命中已存在的请求时它是 False，但内容其实已经在队列里。
 #   用 created 会把已排队的插话误判成"排不了"，进而发"请重新发送"——用户一重发就是双份
 #   （be 2026-10-03 复审在"enqueue 成功、mark_closeout_replay 还没落盘就重启重跑"的窗口上实测到）。
-#   state=="consumed" 时 queue_gateway_input_locked 不排队、直接原样返回，正好被 state=="queued" 排除在外。
+#   原请求回执已终结时保留结算事实，重复收口不重新入队或发重发提示。
 # 函数用途: 把一条可重放的插话排成“备用下一轮”，返回内容现在是否已经在队列里。
 def queue_steer_replay(paths: object, prepared_request: dict, replay: SteerReplayInput, queue: SteerReplayQueue) -> bool:
     request_id, digest = replay.identity()
@@ -92,6 +92,8 @@ def queue_steer_replay(paths: object, prepared_request: dict, replay: SteerRepla
             guidance_dedupe_key=replay.dedupe_key,
             prepared_request=dict(prepared_request),
         )
+        if receipt.state in {"consumed", "terminal_unknown"} and prepared_request.get("host_request_owner.v1"):
+            return True
         queued_receipt, _created_now = queue.enqueue(paths, receipt)
     return str(getattr(queued_receipt, "state", "") or "") == "queued"
 

@@ -596,6 +596,7 @@ def append_gateway_conversation_message(
     assistant_part_id: str = "final",
     defer_index_pending: bool = False,
 ) -> bool:
+    from ..conversation.store_messages import ConversationHistoryChanged
     from .request_errors import GatewayHistoryPreparationPending
 
     empty_terminal = (
@@ -611,30 +612,33 @@ def append_gateway_conversation_message(
     try:
         ledger = GatewayHistoryLedger(store)
         progress = {}
-        if role == 'user' and (ledger.path.exists() or (Path(store.storage.root) / 'message_repairs').exists()):
-            repair_gateway_conversation_messages(store, conversation.thread_id, [], progress=progress)
-            snapshot = getattr(conversation, 'history_repair_progress', {})
-            changed = (progress.get('transcript_appended', 0) > 0 or
-                       bool(snapshot) and snapshot.get('legacy_source_stamp') != progress.get('legacy_source_stamp'))
-            if not history_repair_ready(progress) or changed:
-                pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
-                if defer_index_pending and pending.progressed:
-                    raise pending
-                raise HistoryIndexPending('GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload context before execution')
+        is_first = role == "user" and defer_index_pending and conversation.history_revision is not None
         with ledger.connection() as ledger_conn:
-            ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
-            if role == 'user':
-                source = getattr(conversation, 'history_repair_progress', {}) or progress
-                remaining = ledger_conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,)).fetchone()
-                changed = source.get('legacy_source_stamp') != _legacy_source_stamp(Path(store.storage.root) / 'message_repairs')
-                if remaining or changed:
-                    # 已持有原账锁，复用连接完成一片补交；不能递归获取非重入锁。
-                    race_progress = {}
-                    _repair_gateway_conversation_messages(store, conversation.thread_id, [],
-                        progress=race_progress, connection=ledger_conn)
-                    ledger_conn.commit()
-                    progress.update(race_progress)
-                    ready = False
+            if is_first:
+                if store.messages.history_revision(conversation.thread_id) != conversation.history_revision:
+                    raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                        "preflight_reason": "canonical_history_changed",
+                    })
+                source = conversation.history_repair_progress
+                remaining = ledger_conn.execute(
+                    "SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,),
+                ).fetchone()
+                if (remaining or source.get("legacy_source_stamp") != _legacy_source_stamp(
+                        Path(store.storage.root) / "message_repairs")):
+                    if request_context._schedule_history_repair(store, conversation.thread_id):
+                        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                            "preflight_reason": "background_repair_pending",
+                        })
+                    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
+                ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
+                if not ready:
+                    if request_context._schedule_history_repair(store, conversation.thread_id):
+                        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                            "preflight_reason": "background_repair_pending",
+                        })
+                    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
+            else:
+                ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
             if ready:
                 normalized_part_id = (
                     str(assistant_part_id or "final").strip() or "final" if role == "assistant" else ""
@@ -679,7 +683,8 @@ def append_gateway_conversation_message(
                         "channel": gateway_request_channel(request) or thread_channel(store, conversation.thread_id),
                         "channel_message_id": channel_message_id,
                         "metadata": entry_metadata,
-                    }
+                    },
+                    **({"expected_history_revision": conversation.history_revision} if is_first else {}),
                 )
         if not ready:
             # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
@@ -703,6 +708,12 @@ def append_gateway_conversation_message(
             indexed = getattr(agent, "_conversation_indexed_threads", set())
             indexed.discard(conversation.thread_id)
         return True
+    except ConversationHistoryChanged as exc:
+        if defer_index_pending:
+            raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                "preflight_reason": "canonical_history_changed",
+            }) from exc
+        raise
     except GatewayHistoryPreparationPending:
         logger.info('GATEWAY_HISTORY_INDEX_PENDING thread=%s; append not_started, same request deferred', conversation.thread_id)
         raise
@@ -816,7 +827,7 @@ def repair_gateway_conversation_messages(
 
 def _repair_gateway_conversation_messages(
     store, thread_id, load_errors, *, progress=None, limit=None,
-    max_bytes=None, deadline=None, migrate_only=False, connection=None,
+    max_bytes=None, deadline=None, migrate_only=False, connection=None, blocking=True,
 ):
     report = dict(repair_thread_id=thread_id, legacy_complete=False,
                   legacy_source_stamp=None, legacy_entries_advanced=0, repairs_imported=0,
@@ -841,7 +852,7 @@ def _repair_gateway_conversation_messages(
     try:
         if thread_id and not migrate_only:
             try:
-                store.messages.seal_torn_tail(thread_id)
+                store.messages.seal_torn_tail(thread_id, **({} if blocking else {"blocking": False}))
             except Exception as exc:
                 report.update(repair_error=True, repair_error_code=type(exc).__name__)
                 _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.tail_seal'))

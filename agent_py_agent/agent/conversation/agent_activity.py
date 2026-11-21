@@ -1527,7 +1527,9 @@ def parent_capability_request_boundary(agent, parent_task_id, owner_id):
     from ..subagents.capability_request_expiry import capability_request_selection_boundary
 
     manager = agent.subagents
-    with gateway_short_transaction("release"), manager.creation_guard():
+    root_guard = getattr(manager, "root_creation_guard", None)
+    guard = root_guard(parent_task_id) if callable(root_guard) else manager.creation_guard()
+    with gateway_short_transaction("release"), guard:
         report = manager.list_runs_for_root_report(parent_task_id)
         if report.load_errors:
             raise OSError("parent capability selection boundary unavailable")

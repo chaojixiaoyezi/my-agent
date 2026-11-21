@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
@@ -466,7 +467,28 @@ def _sanitize_checkpoint_metadata_for_turn(storage_root: Path, thread_id: str, m
     return safe_meta if isinstance(safe_meta, dict) else metadata
 
 
+class ConversationHistoryChanged(DataCorruptionError):
+    """准备时冻结的原文已换代，当前用户输入尚未落账。"""
+
+
+def _transcript_revision(path: Path) -> tuple:
+    def identity(member):
+        try:
+            info = member.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    return identity(path.with_suffix(".manifest.json")), identity(path)
+
+
 class MessageStore:
+    def history_revision(self, thread_id: str) -> tuple:
+        """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。"""
+        return _transcript_revision(self.storage.message_path(thread_id))
+
     # LLM: 与原消息文件同源，不丢错误；此读口不取会创建sidecar的锁，提交端须在原append锁内重核。
     # 函数用途: 只读消息尾部指纹，损坏或并发读变更时返回错误而不是空消息证明。
     def tail_marker_report(self, thread_id: str):
@@ -502,18 +524,21 @@ class MessageStore:
 
     # LLM: 会话记录锁内先恢复布局并封口坏尾；追加后活动投影合并到最新线程，不回写旧快照。
     # 函数用途: 追加一条对话记录，并只刷新会话活动时间，避免迟到消息把新任务目录改回旧目录。
-    def append(self, request: dict) -> MessageLogEntry:
+    def append(self, request: dict, *, expected_history_revision: tuple | None = None) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
         with locked_json_path(path):
+            if expected_history_revision is not None and _transcript_revision(path) != expected_history_revision:
+                raise ConversationHistoryChanged(
+                    "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history")
             recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             return self._append_unlocked(request)
 
     # LLM: Gateway turn-start repair uses the same writer lock; missing files remain absent, thread state is untouched.
     # 函数用途: 在读上下文前收口当前线程半行，不扫描其他账本。
-    def seal_torn_tail(self, thread_id: str) -> str:
+    def seal_torn_tail(self, thread_id: str, *, blocking=True) -> str:
         path = self.storage.message_path(thread_id)
-        with locked_json_path(path):
+        with locked_json_path(path, blocking=blocking):
             return _seal_torn_jsonl_tail(path)
 
     # LLM: 仅供已持原消息锁的普通/幂等入口调用；消息写入与活动合并使用原方向，不递归获取非重入消息锁。

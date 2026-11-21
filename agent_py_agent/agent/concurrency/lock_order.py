@@ -17,6 +17,7 @@ class LockLevel(IntEnum):
     CONVERSATION = 20
     # 60-TUI L40：owner 级子代理整批预留短事务；先于任何根创建锁（CG）获取，持 CG 时只可尝试。
     OWNER_CAPACITY = 25
+    CG_BARRIER = 29
     CG = 30
     T = 40
     M = 50

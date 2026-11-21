@@ -35,6 +35,7 @@ from ..common.request_execution_ports import (
 from ..conversation.guidance_pending_index import GuidanceIndexIncomplete
 from ..conversation.observation_index import ObservationIndexIncomplete
 from ..conversation.store_guidance_recovery import (
+    CLOSEOUT_REPLAY_PENDING,
     CLOSEOUT_REPLAY_QUEUED,
     CLOSEOUT_REPLAY_UNAVAILABLE,
     TurnEndSettlement,
@@ -636,6 +637,59 @@ def _replay_request_payload(receipt: object, request_id: str, digest: str) -> di
     return payload
 
 
+def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: object) -> dict:
+    """校验原回执后，只为执行投影补齐原会话，不改请求或其签名。"""
+    from .request_owner_binding import frozen_request_owner
+
+    request_id = str(request.get("id") or "")
+    if not request_id.startswith("steer-replay-") or len(request_id) != 37:
+        raise _steer_replay_invalid("重放请求号不是原插话派生值")
+    receipt = read_gateway_input_receipt(paths, request_id)
+    if (receipt is None or receipt.state not in {"pending", "queued"}
+            or not _prepared_input_matches(receipt, request)):
+        raise _steer_replay_invalid("入口回执不存在、已终结或与原请求摘要不匹配")
+    owner = frozen_request_owner(request)
+    guidance = store.guidance.receipt(receipt.guidance_dedupe_key) if store is not None else None
+    replay = steer_replay_input(guidance)
+    if owner is None or replay is None or not all((replay.channel, replay.conversation_id,
+                                                   replay.user_id, replay.client_message_id)):
+        raise _steer_replay_invalid("缺少原 owner、会话或消息绑定")
+    key, digest = replay.identity()
+    if (key != request_id or digest != receipt.client_input_digest
+            or guidance.status != "rejected"
+            or guidance.migration.get("closeout_replay") not in {CLOSEOUT_REPLAY_PENDING, CLOSEOUT_REPLAY_QUEUED}
+            or not _prepared_input_matches(receipt, _replay_request_payload(guidance, key, digest))):
+        raise _steer_replay_invalid("原插话状态、宿主归属或回执绑定不匹配")
+    source = guidance.entry.metadata.get("steer_closeout_source")
+    if source is not None:
+        keys = {"request_id", "execution_attempt_id", "lease_epoch"}
+        if (not isinstance(source, dict) or set(source) != keys
+                or not isinstance(source["execution_attempt_id"], str) or not source["execution_attempt_id"]
+                or type(source["lease_epoch"]) is not int or source["lease_epoch"] <= 0
+                or source["request_id"] != guidance.entry.metadata.get("expected_turn_id")):
+            raise _steer_replay_invalid("原请求、执行代次或租约字段不一致")
+    thread, error = store.threads.load_report(replay.thread_id)
+    if error is not None or thread is None:
+        raise _steer_replay_invalid("原会话已无法读取")
+    return {
+        **request,
+        "metadata": {**request["metadata"], "message_id": replay.client_message_id},
+        "conversation": {
+            "thread_id": replay.thread_id,
+            "channel": replay.channel,
+            "channel_conversation_id": replay.conversation_id,
+            "channel_user_id": replay.user_id,
+            "canonical_user_id": replay.user_id,
+        },
+    }
+
+
+def _steer_replay_invalid(reason: str) -> DataCorruptionError:
+    error = DataCorruptionError(f"原插话收口重放未执行，{reason}。请核对原消息生命周期再决定是否重发。")
+    error.error_code = "STEER_REPLAY_PROVENANCE_INVALID"
+    return error
+
+
 # LLM: 提示要有地方送：优先用会话身份里可重放的 thread_id；重放不了的回执常常连着 thread_id 也没有，
 #   这时只能留空，调用方按“没有会话就不发提示”处理，绝不猜一个会话。
 # 函数用途: 从回执里取这条插话所属的会话编号。
@@ -806,18 +860,41 @@ def _terminal_request_without_hot(paths: GatewayPaths, request_id: str) -> bool:
 # LLM: 调用方持原输入锁并已核canonical摘要；只有原guidance确认consumed才写消费，拒绝/缺失仍保终态未知。
 # 函数用途: 收敛已结束运输请求的queued回执，不重排业务，也不把请求完成冒充消息已消费。
 def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputReceipt, store: object) -> str:
+    is_replay = receipt.prepared_request.get("kind") == "steer_closeout_replay"
     try:
-        binding = gateway_input_guidance_binding(receipt, store)
+        if is_replay:
+            consumed = _steer_replay_user_message_committed(receipt, store)
+        else:
+            binding = gateway_input_guidance_binding(receipt, store)
+            consumed = binding is not None and binding[0].status == "consumed"
     except Exception as exc:
+        if is_replay and isinstance(exc, (BlockingIOError, sqlite3.OperationalError)):
+            return receipt.state
         _raise_input_transport_uncertain(exc)
         _write_terminal_unknown(paths, receipt, exc)
         return "terminal_unknown"
-    if binding is not None and binding[0].status == "consumed":
+    if consumed:
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
         write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
         return "consumed"
     _write_terminal_unknown(paths, receipt, None)
     return "terminal_unknown"
+
+
+def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object) -> bool:
+    """以原线程的历史账核对独立请求的用户消息。旧插话状态仍保留 rejected。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .history_ledger import GatewayHistoryLedger
+
+    metadata = receipt.prepared_request["metadata"]
+    path = GatewayHistoryLedger(store).path
+    if not path.is_file():
+        return False
+    with readonly_sqlite_connection(path, blocking=False) as conn:
+        return bool(conn.execute(
+            "SELECT 1 FROM facts WHERE thread=? AND request=? AND role='user' AND channel_message=? LIMIT 1",
+            (metadata["thread_id"], receipt.request_id, receipt.client_message_id),
+        ).fetchone())
 
 
 _RECEIPT_NEXT_STEPS = {

@@ -94,11 +94,12 @@ def test_scheduler_tick_recovers_pending_batch_then_reads_succeed(seeded, writes
     assert [row["job_id"] for row in repo.list_jobs()[0]] == [job["job_id"]]
 
 
-def test_reserve_due_runs_recovers_before_its_readonly_prechecks(seeded):
+def test_reserve_due_runs_leaves_pending_batch_for_tick(seeded, writes):
     home, repo, job = seeded
     _crash_batch(home)
     assert repo.reserve_due_runs(now=float(job["next_run_at"]) - 30) == []
-    assert not (home / ".asset-batch.json").exists()
+    assert (home / ".asset-batch.json").exists()
+    assert writes == []
 
 
 def test_reader_waits_for_in_flight_batch_writer_instead_of_recovering(seeded, writes):
