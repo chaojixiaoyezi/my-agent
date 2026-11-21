@@ -571,8 +571,8 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             # 恢复锚点有独立固定预算，避免小候选窗口在缓存逐出后永远重扫同一前缀。
             resume_entries = 0
             seen_entries = 0
-            while (result['scanned_entries'] < max_entries and seen_entries < max_entries
-                   and resume_entries < max_entries + 256 and time.monotonic() < deadline):
+            while (result['scanned_entries'] < max_entries and seen_entries < max_entries + 256
+                   and resume_entries < max_entries + 1024 and time.monotonic() < deadline):
                 try:
                     entry = next(iterator)
                 except StopIteration:
@@ -588,10 +588,10 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                         seeking = scan.seeking = ''
                     continue
                 seen_entries += 1
+                examined.append(entry.name)
                 if not entry.name.endswith('.json') or not entry.is_file(follow_symlinks=False):
                     continue
                 result['scanned_entries'] += 1
-                examined.append(entry.name)
                 try:
                     with processing_metadata_scope(paths, Path(entry.name).stem):
                         bundle = _receipt_bundle(paths, Path(entry.path), before)
