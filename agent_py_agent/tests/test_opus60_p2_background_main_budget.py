@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.concurrency import DurableDaemonThreadPoolExecutor
+from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
 from agent_py_agent.agent.owner_wake_discovery import OwnerWakeDiscoveryPage
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_lane_retry import BackgroundLaneRetry
@@ -35,6 +36,9 @@ def discovery(monkeypatch, tmp_path):
     supervisor._base_agent = SimpleNamespace(config=SimpleNamespace(),
                                              home_paths=SimpleNamespace(owners_dir=str(tmp_path / "owners")))
     supervisor._registry = _Registry()
+    supervisor._shutdown_control = BackgroundShutdown()
+    supervisor._shutdown_control.bind(supervisor)
+    supervisor._inflight = {}
     supervisor._wake_rescan_interval = 60.0
     supervisor._next_wake_rescan_at = 0.0
     supervisor._wake_discovery_cursor = None
@@ -43,23 +47,25 @@ def discovery(monkeypatch, tmp_path):
 
 
 def test_slow_discovery_never_blocks_the_tick_and_is_applied_on_a_later_tick(discovery, monkeypatch):
-    release, calls = threading.Event(), []
+    release, entered, calls = threading.Event(), threading.Event(), []
     cursor = ("local", "user", "owner-b")
     page = OwnerWakeDiscoveryPage(("hard-a", "soft-a"), cursor, 2, hard_owners=("hard-a",), soft_owners=("soft-a",))
 
     def slow_discover(owners_dir, *, limit, after_cursor):
         calls.append((owners_dir, after_cursor))
-        release.wait(10)
+        entered.set()
+        assert release.wait(10)
         return page
 
     monkeypatch.setattr(loops, "discover_wake_pending_owner_page", slow_discover)
-    started = time.monotonic()
-    discovery._maybe_seed_wake_pending_owners()
-    assert time.monotonic() - started < loops._OWNER_DISCOVERY_TICK_WAIT_SECONDS + 0.5, "慢发现拖住了后台拍"
-    assert discovery._registry.records == [] and discovery._wake_discovery_cursor is None
-    discovery._maybe_seed_wake_pending_owners()
-    assert len(calls) == 1, "在途发现期间不得重复发起"
-    release.set()
+    try:
+        discovery._maybe_seed_wake_pending_owners()
+        assert entered.wait(5)
+        assert discovery._registry.records == [] and discovery._wake_discovery_cursor is None
+        discovery._maybe_seed_wake_pending_owners()
+        assert len(calls) == 1, "在途发现期间不得重复发起"
+    finally:
+        release.set()
     pending = discovery._owner_discovery_pending
     pending[0].result(5)
     discovery._maybe_seed_wake_pending_owners()
@@ -77,9 +83,39 @@ def test_failed_discovery_keeps_the_cursor_and_seeds_nothing(discovery, monkeypa
 
     monkeypatch.setattr(loops, "discover_wake_pending_owner_page", broken)
     discovery._maybe_seed_wake_pending_owners()
+    future = discovery._owner_discovery_pending[0]
+    with pytest.raises(OSError, match="owners dir unreadable"):
+        future.result(5)
+    discovery._maybe_seed_wake_pending_owners()
     assert discovery._registry.records == []
     assert discovery._wake_discovery_cursor == cursor
+    assert discovery._wake_discovery_retry_at > time.monotonic()
+    discovery._maybe_seed_wake_pending_owners()
+    assert discovery._owner_discovery_pending is None
     assert "owner wake discovery failed" in caplog.text
+
+
+def test_shutdown_leaves_an_unfinished_discovery_page_unpublished(discovery, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(10)
+        return OwnerWakeDiscoveryPage(("owner-a",), None, 1, hard_owners=("owner-a",))
+
+    monkeypatch.setattr(loops, "discover_wake_pending_owner_page", delayed)
+    try:
+        discovery._maybe_seed_wake_pending_owners()
+        assert entered.wait(5)
+        future = discovery._owner_discovery_pending[0]
+        discovery.shutdown()
+        assert not future.done()
+        assert discovery._owner_discovery_pending is None
+    finally:
+        release.set()
+    future.result(5)
+    discovery._maybe_seed_wake_pending_owners()
+    assert discovery._registry.records == []
 
 
 def _planning_supervisor(monkeypatch, *, owners, plan_seconds):

@@ -143,10 +143,11 @@ _COLD_OWNER_WARMUP_WAIT_SECONDS = 0.5
 _OWNER_WORKER_IDLE_SECONDS = 0.25
 # 派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。
 _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
-# 后台主循环每拍为待唤醒 owner 发现最多同步等待的秒数；超时后发现在后台单线程继续，结果留给后续拍应用。
-_OWNER_DISCOVERY_TICK_WAIT_SECONDS = 0.2
+# 一次失败最多等一秒再读同一页；新唤醒提示也不跳过磁盘错误冷却。
+_OWNER_DISCOVERY_FAILURE_RETRY_SECONDS = 1.0
 # 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
 _THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.5
+_OWNER_SYNC_SLICE_COUNT = 16
 _OWNER_DISCOVERY_EXECUTOR = None
 _OWNER_DISCOVERY_EXECUTOR_LOCK = threading.Lock()
 
@@ -160,6 +161,8 @@ def _owner_discovery_executor():
             _OWNER_DISCOVERY_EXECUTOR = DurableDaemonThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="gateway-owner-discovery")
         return _OWNER_DISCOVERY_EXECUTOR
+
+
 _BACKGROUND_TICK_PHASES = ("seed", "collect", "retire", "sync", "watch", "curators", "submit")
 
 
@@ -2045,6 +2048,7 @@ class _BackgroundOwnerPlannerMixin:
     # 函数用途: 将指数退避限制在原有待办的最早可行动时间以内。
     def _owner_plan_idle_delay(
         self, scheduler: object, delay: float, planned_at: float, cooling: frozenset[str],
+        *, paged: bool = False,
     ) -> float:
         store = getattr(scheduler, "store", None)
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
@@ -2058,6 +2062,9 @@ class _BackgroundOwnerPlannerMixin:
             )
             if complete and not has_signals:
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
+        if paged:
+            # 不为计算空闲节拍再次全读旧 Wake/Pending；有提示或未知覆盖按原快节拍重试。
+            return 0.0
         wakes = getattr(store, "wakes", None)
         pending = getattr(wakes, "pending", None)
         if callable(pending):
@@ -2245,6 +2252,14 @@ def _retire_deleted_thread_sources(scheduler, thread_id: str = "") -> bool:
 
 # LLM: 仅持有本进程执行槽；规划缓存继承私有mixin，原scheduler/store仍是durable执行权威。
 # 类用途: 公平提交owner/thread后台车道，不把规划连接传给执行线程。
+def _retain_background_owner_order(previous, current):
+    """保留仍活着的 owner 排队顺序，新增 owner 加在本轮后面。"""
+    retained = deque(key for key in previous if key in current)
+    seen = set(retained)
+    retained.extend(key for key in current if key not in seen)
+    return retained
+
+
 class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
     # LLM: 规划单线程且不调用模型，提交按所有者轮转、同时受全局及逐所有者上限约束，并以持久线程身份为键。
     # base及结构化main身份使用管理员上限，其余owner使用普通上限；就绪查询与剩余槽位共用同一所选预算。
@@ -2257,14 +2272,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         available = max(0, global_limit - len(self._inflight))
         per_owner_limit = _background_threads_per_owner(self._base_agent)
         admin_per_owner_limit = _background_admin_threads_per_owner(self._base_agent)
-        schedulers = [
-            (_BASE_SCHEDULER_KEY, self._base_scheduler),
-            *list(self._owner_schedulers.items()),
-        ]
-        self._retain_owner_planner_scopes({key for key, _scheduler in schedulers})
+        schedulers = {_BASE_SCHEDULER_KEY: self._base_scheduler, **self._owner_schedulers}
+        self._retain_owner_planner_scopes(set(schedulers))
         if available <= 0:
             return
-        self._lane_retry.retain_owners(str(key) for key, _scheduler in schedulers)
+        self._lane_retry.retain_owners(str(key) for key in schedulers)
         candidates: list[tuple[object, BackgroundMainAgentScheduler, list[str]]] = []
         planned_mono = time.monotonic()
         planned_at = time.time()
@@ -2279,7 +2291,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if isinstance(key, tuple) and len(key) == 2:
                 active_by_owner.setdefault(key[0], set()).add(str(key[1]))
         owner_count = len(schedulers)
-        owner_cursor = getattr(self, "_thread_plan_cursor", 0) % owner_count
+        owner_order = _retain_background_owner_order(getattr(self, "_thread_plan_order", ()), schedulers)
+        self._thread_plan_order = owner_order
         segments = candidates_planned = 0
         # 2.8：规划阶段时间预算；至少规划一个 owner，用尽即停，下一拍从游标处继续，后面的 owner 不被饿死。
         plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
@@ -2288,8 +2301,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             for _ in range(min(available, owner_count)):
                 if segments and time.monotonic() >= plan_deadline:
                     break
-                owner_key, scheduler = schedulers[owner_cursor]
-                owner_cursor = (owner_cursor + 1) % owner_count
+                owner_key = owner_order[0]
+                owner_order.rotate(-1)
+                scheduler = schedulers[owner_key]
                 segments += 1
                 owner_limit = (
                     admin_per_owner_limit
@@ -2304,6 +2318,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     active_agents=active_agents,
                     planned_at=planned_at,
                     planned_mono=planned_mono,
+                    deadline=plan_deadline,
                 )[:available]
                 candidates_planned += len(pending)
                 if pending and owner_count > 1:
@@ -2319,7 +2334,6 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if candidates or not candidates_planned:
                 self._submit_thread_candidates(candidates, available=available)
         finally:
-            self._thread_plan_cursor = owner_cursor
             self._thread_submit_counts = (segments, candidates_planned)
 
     def _plan_owner_threads(
@@ -2332,6 +2346,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         active_agents: set[int],
         planned_at: float,
         planned_mono: float,
+        deadline: float,
     ) -> list[str]:
         """只在本 owner 的规划阶段激活 SQLite 作用域，返回后才提交车道。"""
         owner_slots = max(0, owner_limit - len(active_threads))
@@ -2346,23 +2361,32 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 return []
             with self._planner_sqlite_scope(owner_key):
                 try:
-                    scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False)
+                    scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=deadline)
                 except ObservationIndexIncomplete:
                     pass
                 try:
                     ready = scheduler.ready_thread_ids(
                         now=planned_at,
                         limit=owner_limit + len(active_threads) + self._lane_retry.count(str(owner_key)),
+                        deadline=deadline,
                     )
                 except ObservationIndexIncomplete:
                     # 同一原就绪查询取一个工位即可在读观察前返回已有 wake，所有准入门保持原样。
-                    ready = scheduler.ready_thread_ids(now=planned_at, limit=1)
+                    ready = scheduler.ready_thread_ids(now=planned_at, limit=1, deadline=deadline)
                 streak = self._owner_idle_streaks.get(owner_key, 0) + 1
                 cooling = self._lane_retry.cooling(str(owner_key))
                 idle = not set(ready) - cooling
                 delay = min(cap, 0.5 * (2 ** min(streak, 5))) if not reset and idle else 0.0
-                if delay:
-                    delay = self._owner_plan_idle_delay(scheduler, delay, planned_at, cooling)
+                incomplete = getattr(scheduler, "gateway_ready_planning_incomplete", None)
+                if delay and time.monotonic() < deadline:
+                    if callable(incomplete) and incomplete():
+                        delay = 0.0
+                    else:
+                        delay = self._owner_plan_idle_delay(
+                            scheduler, delay, planned_at, cooling, paged=callable(incomplete),
+                        )
+                elif delay:
+                    delay = 0.0
             self._note_owner_plan(owner_key, signature, delay, planned_mono)
         except BackgroundCommitRefused:
             return []
@@ -2508,6 +2532,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
 
         mark_inflight_attempts_stopping(now=time.time())
         self._shutdown_control.stop()
+        pending_discovery = getattr(self, "_owner_discovery_pending", None)
+        self._owner_discovery_pending = None
+        if pending_discovery is not None:
+            pending_discovery[0].cancel()
         executors = (
             getattr(self, "_executor", None),
             getattr(self, "_curator_executor", None),
@@ -2523,6 +2551,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 if executor is not None:
                     executor.shutdown(wait=False, cancel_futures=True)
             self._shutdown_control.wait()
+            for scheduler in (getattr(self, "_base_scheduler", None), *getattr(self, "_owner_schedulers", {}).values()):
+                close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
+                if close_planning is not None:
+                    close_planning()
         except BaseException as exc:
             body_error = exc
             raise
@@ -2598,7 +2630,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._owner_next_check_at: dict[object, float] = {}
         self._owner_plan_signatures: dict[object, tuple | None] = {}
         self._next_owner_retire_at = 0.0
-        self._owner_build_cursor = 0
+        self._owner_build_order = deque()
         # 后台整合按 owner + thread 分车道。持久 run claim 保证同会话单飞，
         # 进程内 in-flight 去重防止同一 thread 重复提交；不同 thread 可在有界池中并发。
         self._executor: object | None = None
@@ -2779,21 +2811,20 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             _print_gateway_loop_error("gateway_background_main.owner_result", str(key), exc)
             return []
 
-    # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
-    # 函数用途: 按统一配置容量把待唤醒owner加入登记表，避免每拍全量播种。
-    # LLM: 60-TUI 2.8：逐 owner 判事实的发现页改在后台单线程只读执行，本拍最多等 _OWNER_DISCOVERY_TICK_WAIT_SECONDS；
-    #   等不到就留给后续拍取结果，在途期间不重复发起。种入登记表、推进游标与下次发现时刻仍在本拍提交步骤内完成。
-    # 函数用途: 按游标分页发现待唤醒 owner 并种入登记表，慢盘时不阻塞后台主循环。
     def _maybe_seed_wake_pending_owners(self) -> None:
-        if self._wake_rescan_interval <= 0:
+        """只消费已完成的发现页。本拍从不等 owner 磁盘读。"""
+        if self._wake_rescan_interval <= 0 or getattr(getattr(self, "_shutdown_control", None), "stopping", False):
             return
         pending = getattr(self, "_owner_discovery_pending", None)
         if pending is not None:
-            if pending[0].done():
+            future, cursor, interval = pending
+            if future.done():
                 self._owner_discovery_pending = None
-                self._apply_owner_discovery(*pending)
+                self._apply_owner_discovery(future, cursor, interval)
             return
         now = time.monotonic()
+        if now < getattr(self, "_wake_discovery_retry_at", 0.0):
+            return
         hints = getattr(self, "_wake_hints", None)
         if now < self._next_wake_rescan_at and (hints is None or not self._wake_event.is_set()):
             return
@@ -2808,29 +2839,20 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         cursor = self._wake_discovery_cursor
         future = _owner_discovery_executor().submit(
             discover_wake_pending_owner_page, owners_dir, limit=limit, after_cursor=cursor)
-        try:
-            future.result(timeout=_OWNER_DISCOVERY_TICK_WAIT_SECONDS)
-        except TimeoutError:
-            self._owner_discovery_pending = (future, cursor, interval)
-            return
-        except Exception:  # noqa: BLE001 失败在应用处按原发现失败语义记录
-            pass
-        self._apply_owner_discovery(future, cursor, interval)
+        self._owner_discovery_pending = (future, cursor, interval)
 
-    # LLM: 发现失败与原 seed_registry_page_from_disk 同语义：记告警、游标不前进、不种入。
-    #   一轮发现仍然逐页有界，但只在完整扫完后才进入长间隔。否则第 N 页的活跃 owner 在 Gateway 重启后
-    #   会平白等待 N × rescan_interval，真实长任务看起来像永久卡住。下一页留给下一个 supervisor tick。
-    # 函数用途: 在后台主循环线程里把一页发现结果种入登记表并推进游标与下次发现时刻。
     def _apply_owner_discovery(self, future, cursor, interval) -> None:
+        """在原停机提交门内登记完成页。读失败保留原游标并限制重试频率。"""
         try:
             page = future.result()
-        except Exception:  # noqa: BLE001 发现只是提示，失败下一轮重试
+        except Exception:  # noqa: BLE001 发现只是提示，失败保留原页
             logging.getLogger(__name__).warning("owner wake discovery failed (owners_dir=%s)",
                                                 getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None),
                                                 exc_info=True)
-            seeded, next_cursor = 0, cursor
-        else:
-            seeded, next_cursor = record_discovery_page(self._registry, page), page.next_cursor
+            self._wake_discovery_retry_at = time.monotonic() + min(interval, _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS)
+            return
+        self._wake_discovery_retry_at = 0.0
+        seeded, next_cursor = record_discovery_page(self._registry, page), page.next_cursor
         self._wake_discovery_cursor = next_cursor
         self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
         if seeded:
@@ -2854,16 +2876,21 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         managed = self._ensure_managed_owner_pool()
         owners = self._registry.hard_snapshot()
         missed: dict[int, object] = {}
-        if owners:
-            start = int(getattr(self, "_owner_build_cursor", 0) or 0) % len(owners)
-            rotated = [*owners[start:], *owners[:start]]
+        owner_by_key = {(owner.provider, owner.owner_kind, owner.owner_id): owner for owner in owners}
+        order = _retain_background_owner_order(getattr(self, "_owner_build_order", ()), owner_by_key)
+        self._owner_build_order = order
+        if order:
             builds = 0
-            next_cursor = (start + 1) % len(owners)
+            deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
             warmups = getattr(self, "_owner_warmups", None)
             if warmups is None:
                 warmups = self._owner_warmups = {}
-            for offset, owner in enumerate(rotated):
-                index = (start + offset) % len(owners)
+            for index in range(min(len(order), _OWNER_SYNC_SLICE_COUNT)):
+                if index and time.monotonic() >= deadline:
+                    break
+                key = order[0]
+                owner = owner_by_key[key]
+                order.rotate(-1)
                 try:
                     is_managed = managed is not None and managed.handles(owner)
                     target = managed if is_managed else pool
@@ -2887,26 +2914,26 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                             continue
                         missed[id(peeked)] = peeked
                     # 冷构建交有界预热池（受管与普通共用两槽、去重与游标）：已在预热的不重复提交，池满留给后续拍按游标轮转。
-                    key = (owner.provider, owner.owner_kind, owner.owner_id)
                     if key in warmups or builds >= _COLD_OWNER_BUILDS_PER_TICK_COUNT \
                             or len(warmups) >= _COLD_OWNER_BUILDS_PER_TICK_COUNT:
                         continue
                     builds += 1
-                    next_cursor = (index + 1) % len(owners)
                     warmups[key] = self._get_owner_warmup_executor().submit(
                         self._warm_owner, target, owner, is_managed)
                 except BackgroundCommitRefused:
                     return
                 except Exception as exc:
                     _print_gateway_loop_error("gateway_background_main.owner_build", str(getattr(owner, "owner_id", "")), exc)
-            self._owner_build_cursor = next_cursor
             self._settle_owner_warmups(warmups)
         active = {id(agent): agent for agent in pool.hard_agents() if id(agent) not in missed}
         if managed is not None:
             active.update((id(agent), agent) for agent in managed.hard_agents() if id(agent) not in missed)
         for key in list(self._owner_schedulers):
             if key not in active and not self._active_threads_for_owner(key):
-                self._owner_schedulers.pop(key, None)  # scoped agent 被 LRU 逐出且没在跑 → 丢弃其调度器
+                scheduler = self._owner_schedulers.pop(key)
+                close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
+                if close_planning is not None:
+                    close_planning()
                 self._drop_owner_planner_scope(key)
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
