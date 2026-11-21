@@ -744,7 +744,8 @@ def _bound_publication_root(agent) -> str:
 def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
     root = _bound_publication_root(agent)
     if not prepared.task_params or any(
-        params.root_id != root or (params.attributes or {}).get("replacement_for_run_ids")
+        params.root_id != root or params.parent_id not in {"", root}
+        or (params.attributes or {}).get("replacement_for_run_ids")
         for params in prepared.task_params
     ):
         return ""

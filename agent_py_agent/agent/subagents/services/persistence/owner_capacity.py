@@ -162,6 +162,10 @@ def _counted_workspaces(directory: Path, ledger: dict, own: str) -> list[str]:
                     path = Path(entry.path) / "subagents"
                     if _index_exists(path):
                         found.setdefault(_workspace_key(path))
+                    elif path.is_dir():
+                        with os.scandir(path) as inventory:
+                            if next(inventory, None) is not None:
+                                raise OwnerCapacityUnavailable("存在无法核验的项目库存，请先完成运行索引迁移")
     except FileNotFoundError:
         pass
     if len(found) > _OWNER_CAPACITY_WORKSPACE_MAX_COUNT:
