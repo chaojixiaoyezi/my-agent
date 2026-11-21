@@ -4,11 +4,9 @@ from __future__ import annotations
 
 """Process-wide due-owner projection for owner-local scheduler ledgers.
 
-Owner ``store.json`` files remain the only scheduler authority.  This SQLite
-index contains only the owner identity and its earliest wake time so a gateway
-restart can find due owners without walking every tenant directory.  Every
-claimed owner is revalidated against its owner ledger before any run is
-reserved or executed.
+Owner ``store.json`` files define scheduler jobs and run identities. Each
+owner-local claim clock stores renewal times. The global due-owner index only
+projects earliest wake times and every dispatch revalidates its owner ledger.
 """
 
 import json
@@ -18,7 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
@@ -520,35 +518,42 @@ class SchedulerClaimClock:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-        if not write:
-            return conn
-        try:
-            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+        return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+    @contextmanager
+    def write_scope(self):
+        """初始化与首次数据写共用事务，配额拒绝时不提交新 schema。"""
+        with closing(self.connect(write=True)) as conn, conn:
+            initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
+            if initialize:
                 conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                with conn:
-                    conn.executescript("""
-                        BEGIN IMMEDIATE;
-                        CREATE TABLE IF NOT EXISTS claim_clock_state (
-                            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                            source TEXT NOT NULL, static_due REAL NOT NULL
-                        );
-                        CREATE TABLE IF NOT EXISTS claim_clock (
-                            run_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL,
-                            expires_at REAL NOT NULL, updated_at REAL NOT NULL,
-                            renewed INTEGER NOT NULL DEFAULT 0
-                        );
-                        CREATE INDEX IF NOT EXISTS claim_clock_due ON claim_clock(expires_at);
-                        CREATE INDEX IF NOT EXISTS claim_clock_renewed ON claim_clock(run_id)
-                            WHERE renewed = 1;
-                        PRAGMA user_version=1;
-                        COMMIT;
-                    """)
             conn.execute("PRAGMA journal_size_limit=262144")
-            return conn
-        except BaseException:
-            conn.close()
-            raise
+            conn.execute("BEGIN IMMEDIATE")
+            if initialize:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS claim_clock_state (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        source TEXT NOT NULL, static_due REAL NOT NULL
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS claim_clock (
+                        run_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL,
+                        expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+                        renewed INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS claim_clock_due ON claim_clock(expires_at)")
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS claim_clock_renewed ON claim_clock(run_id)
+                    WHERE renewed = 1
+                """)
+                conn.execute("PRAGMA user_version=1")
+            yield conn
+
+    @staticmethod
+    def logical_bytes(conn: sqlite3.Connection) -> int:
+        return conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
 
     def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
         """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
