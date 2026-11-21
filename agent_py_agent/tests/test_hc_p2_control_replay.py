@@ -14,6 +14,32 @@ from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
 )
 
 
+
+def _control(client, owner, command, message_id, *, expected_turn_id=None):
+    start = monotonic()
+    metadata = {"message_id": message_id}
+    if expected_turn_id:
+        metadata["expected_turn_id"] = expected_turn_id
+    code, result = client.request(owner, "POST", "/control", {
+        "command": command, "conversation_id": owner, "metadata": metadata,
+    }, timeout=18)
+    if code == 202 and result.get("control_state") != "completed":
+        operation = result["operation_id"]
+
+        def settled():
+            remaining = 18 - (monotonic() - start)
+            if remaining <= 0:
+                return None
+            status, observed = client.request(owner, "GET", f"/control-status/{operation}", timeout=remaining)
+            return (status, observed) if observed.get("control_state") == "completed" else None
+
+        code, result = _until(settled, message_id, seconds=max(0, 18 - (monotonic() - start)))
+    elapsed = monotonic() - start
+    print(json.dumps({"stage": message_id, "seconds": elapsed, "http": code}))
+    assert elapsed <= 18
+    assert code in (200, 202) and result["ok"], (code, result)
+    return result
+
 def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypatch):
     owner = "wire-a"
     initializing = monotonic()
@@ -21,16 +47,7 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         print(json.dumps({"stage": "gateway_and_profiles_ready", "seconds": monotonic() - initializing}))
         turn = client.ask(owner, _HELD, timeout=18)
         assert backend.entered.wait(_START_SECONDS)
-        started = monotonic()
-        code, steer = client.request(owner, "POST", "/control", {
-            "command": "/btw p2-original-steer",
-            "conversation_id": owner,
-            "metadata": {"message_id": "p2-steer", "expected_turn_id": turn},
-        }, timeout=18)
-        elapsed = monotonic() - started
-        print(json.dumps({"stage": "steer", "seconds": elapsed, "http": code}))
-        assert elapsed <= 18
-        assert code in (200, 202) and steer["ok"], (code, steer)
+        steer = _control(client, owner, "/btw p2-original-steer", "p2-steer", expected_turn_id=turn)
         original = client.processing(turn)
         thread = original["conversation_claim"]["thread_id"]
         dedupe_key = steer["guidance_dedupe_key"]
@@ -39,16 +56,7 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
             f"steer_closeout_replay|{thread}|{dedupe_key}".encode(),
         ).hexdigest()[:24]
 
-        started = monotonic()
-        code, stop = client.request(owner, "POST", "/control", {
-            "command": "/stop",
-            "conversation_id": owner,
-            "metadata": {"message_id": "p2-stop", "expected_turn_id": turn},
-        }, timeout=18)
-        elapsed = monotonic() - started
-        print(json.dumps({"stage": "stop", "seconds": elapsed, "http": code}))
-        assert elapsed <= 18
-        assert code in (200, 202) and stop["ok"], (code, stop)
+        _control(client, owner, "/stop", "p2-stop", expected_turn_id=turn)
         backend.allow_followup.set()
         backend.release_endpoint("p2-stop-accepted")
         result = client.wait_result(owner, turn)
@@ -58,16 +66,8 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert replay["ok"] and replay.get("kind") == "steer_closeout_replay", replay
         assert client.request("wire-b", "GET", f"/result/{replay_id}")[0] in (403, 404)
 
-        started = monotonic()
-        code, new = client.request(owner, "POST", "/control", {
-            "command": "/new",
-            "conversation_id": owner,
-            "metadata": {"message_id": "p2-new"},
-        }, timeout=18)
-        elapsed = monotonic() - started
-        print(json.dumps({"stage": "new", "seconds": elapsed, "http": code}))
-        assert elapsed <= 18
-        assert code in (200, 202) and new["ok"] and new["details"]["binding_confirmed"], (code, new)
+        new = _control(client, owner, "/new", "p2-new")
+        assert new["details"]["binding_confirmed"], new
         assert new["details"]["thread_id"] != thread, new
         next_turn = client.ask(owner, _FREE, timeout=18)
         assert client.wait_result(owner, next_turn)["ok"]
