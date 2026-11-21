@@ -39,6 +39,15 @@ _RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
 _RECEIPT_SCANS: OrderedDict = OrderedDict()
 
 
+class _ReceiptScan:
+    def __init__(self, entries, seeking):
+        self.entries = entries
+        self.seeking = seeking
+
+    def close(self):
+        self.entries.close()
+
+
 # 上下文由有界缓存拥有，完成、错误与逐出时关闭生成器，跨片不丢位置也不无限积累FD。
 def _receipt_scan_entries(directory):
     with os.scandir(directory) as entries:
@@ -454,6 +463,7 @@ def _remove_sealed_bundle(paths, bundle):
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True,
                                 resume_after: str = '') -> dict:
+    from .io import retire_gateway_turn_transition
     from .multiprocess_processing_recovery import processing_metadata_scope
 
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
@@ -474,16 +484,20 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
         identity = str(paths.root.absolute())
         scan = _RECEIPT_SCANS.get(identity)
         if scan is None:
-            scan = _receipt_scan_entries(paths.terminal), resume_after
+            scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), resume_after)
             _RECEIPT_SCANS[identity] = scan
-        iterator, seeking = scan
+        iterator, seeking = scan.entries, scan.seeking
         _RECEIPT_SCANS.move_to_end(identity)
         while len(_RECEIPT_SCANS) > 32:
-            _key, (old, _) = _RECEIPT_SCANS.popitem(last=False)
+            _key, old = _RECEIPT_SCANS.popitem(last=False)
             old.close()
         bundles, size, examined, removed = [], 0, [], set()
         try:
-            while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
+            # 恢复锚点有独立固定预算，避免小候选窗口在缓存逐出后永远重扫同一前缀。
+            resume_entries = 0
+            seen_entries = 0
+            while (result['scanned_entries'] < max_entries and seen_entries < max_entries
+                   and resume_entries < max_entries + 256 and time.monotonic() < deadline):
                 try:
                     entry = next(iterator)
                 except StopIteration:
@@ -493,14 +507,15 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     if seeking:
                         result['resume_after'] = ''
                     break
-                result['scanned_entries'] += 1
                 if seeking:
+                    resume_entries += 1
                     if entry.name == seeking:
-                        seeking = ''
-                        _RECEIPT_SCANS[identity] = iterator, ''
+                        seeking = scan.seeking = ''
                     continue
+                seen_entries += 1
                 if not entry.name.endswith('.json') or not entry.is_file(follow_symlinks=False):
                     continue
+                result['scanned_entries'] += 1
                 examined.append(entry.name)
                 try:
                     with processing_metadata_scope(paths, Path(entry.name).stem):
@@ -555,6 +570,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                         if remove_loose and current == (key, bundle) and _remove_sealed_bundle(paths, bundle):
                             result['sealed_requests'] += 1
                             removed.add(f'{key}.json')
+                            retire_gateway_turn_transition(paths, key)
                 result['bytes'] = size
             if not result['complete']:
                 if seeking and identity in _RECEIPT_SCANS:

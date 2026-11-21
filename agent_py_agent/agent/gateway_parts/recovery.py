@@ -38,6 +38,7 @@ from .io import (
     read_json_file_report,
     read_json_snapshot,
     release_moved_lock_sidecar,
+    retire_gateway_turn_transition,
     validated_gateway_request_fingerprint,
     write_json_file_atomic,
 )
@@ -1732,6 +1733,7 @@ def _commit_gateway_terminal_request(
         _refresh_terminal_display_projection(projection, display_source, projection_report.payload)
     else:
         write_json_file_atomic(projection, project_gateway_terminal_display(display_source))
+    retire_gateway_turn_transition(paths, request_id)
     return canonical
 
 

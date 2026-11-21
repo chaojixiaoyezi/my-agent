@@ -270,8 +270,8 @@ def test_committed_sse_observes_terminal_publication_without_second_headers(serv
             client.request("GET", f"/client/requests/{request_id}/events", headers={"X-Gateway-Token": "wire-test"})
             response = client.getresponse()
             assert response.status == 200
+            assert b"event: heartbeat" in _read_sse_frame(response)
             if not published:
-                assert b"event: heartbeat" in _read_sse_frame(response)
                 assert b"event: heartbeat" in _read_sse_frame(response)
             assert _request(server, "GET", "/status")[0] == 200
             if published:

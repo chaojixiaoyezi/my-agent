@@ -19,6 +19,7 @@ from ..common.nofollow_fs import (
 )
 from .io import (
     _cleanup_orphan_lock_at,
+    retire_gateway_turn_transition,
     try_existing_file_transition_at,
     try_gateway_turn_transition,
 )
@@ -107,6 +108,7 @@ def _retire_ref(paths, path, before):
             # 年轻锁或读者在退出窗口借走原锁时，保留定位前像，下一片仍有明确终态来源可重试。
             write_bytes_atomic_beneath(paths.root, parts, raw)
             return 0
+        retire_gateway_turn_transition(paths, target)
         return len(raw)
 
 
