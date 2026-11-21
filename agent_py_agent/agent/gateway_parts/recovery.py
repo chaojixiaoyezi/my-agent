@@ -36,8 +36,8 @@ from .io import (
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
+    read_json_snapshot,
     release_moved_lock_sidecar,
-    retire_gateway_turn_transition,
     validated_gateway_request_fingerprint,
     write_json_file_atomic,
 )
@@ -768,6 +768,7 @@ def mark_gateway_terminal_projection_complete(
         raise DataCorruptionError(
             f"gateway terminal outcome projection is incomplete: {selected}"
         )
+    _refresh_terminal_display_projection(projection, canonical_report.payload, projection_report.payload)
     response_path = gateway_response_path(paths, selected)
     response_report = read_json_file_report(
         response_path,
@@ -785,6 +786,7 @@ def mark_gateway_terminal_projection_complete(
         marker,
         {
             "schema_version": _TERMINAL_PROJECTION_MARKER_SCHEMA,
+            "display_derivation_version": 1,
             "request_id": selected,
             "projection_folder": target.name,
             "settlement_pending": settlement_pending is not False,
@@ -803,7 +805,7 @@ def mark_gateway_terminal_projection_complete(
 # LLM: 未结输入标记不构成追平，旧无字段仍沿Count0原合同；快照不授owner写权。
 # 函数用途: 检查原终态展示与结算欠账，变化后回原幂等修复。
 def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path) -> bool:
-    marker_report = read_json_file_report(
+    marker_report = read_json_snapshot(
         _terminal_projection_marker_path(paths, canonical.stem),
         context="gateway.recovery.terminal_marker.read",
     )
@@ -824,6 +826,7 @@ def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path) ->
     response_path = gateway_response_path(paths, canonical.stem)
     return bool(
         marker.get("schema_version") == _TERMINAL_PROJECTION_MARKER_SCHEMA
+        and marker.get("display_derivation_version") == 1
         and marker.get("settlement_pending", False) is False
         and marker.get("capability_closeout_pending", False) is False
         and str(marker.get("request_id") or "").strip() == canonical.stem
@@ -1650,6 +1653,9 @@ def _commit_gateway_terminal_request(
     request_id: str,
     terminal_payload: dict,
 ) -> Path:
+    from .response_renderer import project_gateway_terminal_display
+
+    display_source = terminal_payload
     paths.terminal.mkdir(parents=True, exist_ok=True)
     canonical = paths.terminal / f"{request_id}.json"
     # 终态未知沿原提交失败路径退出，不能覆盖已封存的唯一终态。
@@ -1663,6 +1669,7 @@ def _commit_gateway_terminal_request(
             or not _same_gateway_terminal_outcome(existing_report.payload, terminal_payload)
         ):
             raise RuntimeError(f"conflicting gateway terminal outcome: {request_id}")
+        display_source = existing_report.payload
         if path.exists() and path != canonical:
             hot_report = read_json_file_report(
                 path,
@@ -1685,7 +1692,7 @@ def _commit_gateway_terminal_request(
         # Commit the complete terminal authority before retiring the mutable
         # processing record. A crash can leave both files, but never leaves a
         # completed answer only inside a record that recovery may requeue.
-        write_json_file_atomic(canonical, terminal_payload)
+        write_json_file_atomic(canonical, project_gateway_terminal_display(terminal_payload))
         if path.exists() and path != canonical:
             path.unlink()
             release_moved_lock_sidecar(path)
@@ -1722,11 +1729,19 @@ def _commit_gateway_terminal_request(
             or not _same_gateway_terminal_outcome(projection_report.payload, terminal_payload)
         ):
             raise RuntimeError(f"conflicting gateway terminal projection: {request_id}")
+        _refresh_terminal_display_projection(projection, display_source, projection_report.payload)
     else:
-        write_json_file_atomic(projection, terminal_payload)
-    # 1.4：唯一终态已提交；调用方持有本回合转换锁时，退出前删掉其锁文件（未持有则留给周期清理巡）。
-    retire_gateway_turn_transition(paths, request_id)
+        write_json_file_atomic(projection, project_gateway_terminal_display(display_source))
     return canonical
+
+
+def _refresh_terminal_display_projection(projection: Path, canonical: dict, current: dict) -> None:
+    from .response_renderer import project_gateway_terminal_display
+
+    derived = project_gateway_terminal_display(canonical)
+    fields = ("status_phase", "status_message", "foreground_work")
+    if any((field in derived, derived.get(field)) != (field in current, current.get(field)) for field in fields):
+        write_json_file_atomic(projection, derived)
 
 
 # LLM: Idempotent terminal replay requires both the immutable request fingerprint and complete
@@ -2192,6 +2207,8 @@ def _terminal_gateway_request_payload(
     current_payload: dict,
     terminal_response: dict,
 ) -> dict:
+    from .response_renderer import project_gateway_terminal_display
+
     payload = dict(current_payload) if isinstance(current_payload, dict) else {}
     request_fingerprint = validated_gateway_request_fingerprint(payload, request_id)
     response_id = str(terminal_response.get("id") or "").strip()
@@ -2238,7 +2255,7 @@ def _terminal_gateway_request_payload(
     )
     if "request_id" in payload:
         payload["request_id"] = request_id
-    return payload
+    return project_gateway_terminal_display(payload)
 
 
 # LLM: 真实恢复只消费同期issued source的冷Store与原Runtime绑定；Count0继续原owner resolver，不补当前身份。
