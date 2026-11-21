@@ -913,7 +913,9 @@ def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callab
     started_at = lock_wait_start("file")
     acquired_at = None
     try:
-        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, shared=shared, **options)
+        if shared:
+            options["shared"] = True
+        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
         acquired_at = time.monotonic_ns() if started_at is not None else None
         try:
             yield descriptor
@@ -965,7 +967,10 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
             if deadline_s is None:
                 flock(descriptor, blocking=blocking)
             else:
-                _flock_until(descriptor, deadline_s, acquire=flock)
+                if shared:
+                    _flock_until(descriptor, deadline_s, acquire=flock)
+                else:
+                    _flock_until(descriptor, deadline_s)
                 check_io_deadline(deadline_s)
         except BaseException:
             os.close(descriptor)

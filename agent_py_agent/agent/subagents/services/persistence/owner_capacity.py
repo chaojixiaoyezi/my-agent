@@ -134,6 +134,9 @@ def _owner_transaction(directory: Path):
 
 def _index_exists(workspace: Path) -> bool:
     try:
+        directory_info = os.lstat(workspace)
+        if not stat.S_ISDIR(directory_info.st_mode):
+            raise OwnerCapacityUnavailable("项目子代理目录不是普通目录")
         info = os.lstat(workspace / _INDEX_NAME)
     except FileNotFoundError:
         return False
@@ -146,7 +149,7 @@ def _run_index(manager: object, own: str, workspace: str):
     if workspace == own:
         return manager.persistence.run_index
     path = Path(workspace)
-    if not _index_exists(path):
+    if path.resolve() != path or not _index_exists(path):
         raise OwnerCapacityUnavailable("已登记项目缺少子代理索引，请先恢复索引")
     return SubagentRunIndex(path, read_only=True)
 
@@ -274,7 +277,9 @@ def owner_reservation_held(reservation: OwnerCapacityReservation) -> bool:
         ledger = _read_ledger(reservation.directory)
     except OwnerCapacityUnavailable:
         return False
-    return reservation.reservation_id in ledger["reservations"]
+    row = ledger["reservations"].get(reservation.reservation_id)
+    return bool(row and row["workspace"] == reservation.workspace and row["count"] == reservation.count
+                and row["expires_at"] == reservation.expires_at and not row.get("published_pending_index"))
 
 
 # LLM: 发表结束或放弃后、已退出根创建锁时调用，幂等删除；已发表孩子由各项目索引继续计数。owner 锁忙或账本不可读时
@@ -289,10 +294,12 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
             row = ledger["reservations"].get(reservation.reservation_id)
             if row is None:
                 return False
-            if manager is not None:
-                _, known = _run_index(manager, reservation.workspace, reservation.workspace).owner_capacity_snapshot(row["run_ids"])
-                if _unindexed_locators(Path(reservation.workspace), row["run_ids"], known):
-                    return False
+            path = Path(reservation.workspace)
+            index = (_run_index(manager, reservation.workspace, reservation.workspace) if manager is not None
+                     else SubagentRunIndex(path, read_only=True))
+            _, known = index.owner_capacity_snapshot(row["run_ids"])
+            if _unindexed_locators(path, row["run_ids"], known):
+                return False
             del ledger["reservations"][reservation.reservation_id]
             write_private_json_file_atomic_unlocked(reservation.directory / _LEDGER_NAME, ledger)
             return True
