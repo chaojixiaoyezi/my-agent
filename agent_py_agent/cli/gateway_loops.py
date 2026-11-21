@@ -698,9 +698,10 @@ class _GatewayViewMaintenance:
 
 # 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
 def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecarSweeper,
-                             views: _GatewayViewMaintenance) -> None:
+                             views: _GatewayViewMaintenance | None) -> None:
     def tick():
-        views.tick(stop_event)
+        if views is not None:
+            views.tick(stop_event)
         if not stop_event.is_set():
             sweeper.tick()
 
@@ -718,7 +719,8 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
     except Exception as exc:
         _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
         return None
-    views = _GatewayViewMaintenance(context, paths)
+    # 协调模式只在原 coordinator 后台循环刷新同一 Gateway 根。
+    views = _GatewayViewMaintenance(context, paths) if getattr(context, "control_plane", None) is None else None
     thread = threading.Thread(
         target=_run_lock_sidecar_sweeper,
         name="gateway-lock-sidecar-sweep",
