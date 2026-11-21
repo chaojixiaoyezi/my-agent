@@ -169,9 +169,16 @@ class _LoopbackProvider:
                 exit_reason = "response_sent"
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                    if payload.get("stream"):
+                        self.send_header("Content-Type", "text/event-stream")
+                        response = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+                    else:
+                        self.send_header("Content-Type", "application/json")
+                        chunk["object"] = "chat.completion"
+                        chunk["choices"] = [{"index": 0, "message": delta, "finish_reason": finish}]
+                        response = json.dumps(chunk).encode()
                     self.end_headers()
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+                    self.wfile.write(response)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     # 停止已断开真实连接时，端点仍完成原物理尝试。
@@ -248,7 +255,7 @@ def _provider(tmp_path, *, late_tool=False, tool_round=False):
         worker.join(timeout=4)
 
 
-def _agent(tmp_path, base, *, short_deadline=False, setup_profiles=True, lease_timeout=60):
+def _agent(tmp_path, base, *, wall_deadline=False, short_deadline=False, setup_profiles=True, lease_timeout=60):
     home = tmp_path / "home"
     config = AgentConfig(
         model_backend="echo", model_name="wire-bootstrap", my_agent_home=str(home),
@@ -257,6 +264,7 @@ def _agent(tmp_path, base, *, short_deadline=False, setup_profiles=True, lease_t
         gateway_processing_timeout_seconds=lease_timeout, request_timeout=2 if short_deadline else 30, prompt_files=[],
         dynamic_timeout_min=2 if short_deadline else 30, dynamic_timeout_max=3 if short_deadline else 120,
         enable_plugins=False, enable_subagents=False, enable_self_learning=False,
+        stream_enabled=not wall_deadline, **({"provider_transient_turn_resume_max_count": 0} if wall_deadline else {}),
     )
     agent = SimpleAgent(config, tmp_path / "workspace")
     for user in (("wire-a", "wire-b") if setup_profiles else ()):
@@ -338,14 +346,15 @@ def _prepare_real_owner_context(client, fake):
 
 
 @contextmanager
-def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pause_unwind=False, tool_round=False):
+def _gateway(tmp_path, monkeypatch, *, late_tool=False, wall_deadline=False, short_deadline=False,
+             pause_unwind=False, tool_round=False):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
     _limit_physical_pool(monkeypatch)
     with _provider(tmp_path, late_tool=late_tool, tool_round=tool_round) as (base, fake):
         if pause_unwind:
             _pause_native_unwind(monkeypatch, fake)
-        agent = _agent(tmp_path, base, short_deadline=short_deadline)
+        agent = _agent(tmp_path, base, wall_deadline=wall_deadline, short_deadline=short_deadline)
         with _serve_gateway(agent, tmp_path) as client:
             try:
                 _prepare_real_owner_context(client, fake)
@@ -458,18 +467,75 @@ def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
 
 
 def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, monkeypatch):
-    with _gateway(tmp_path, monkeypatch, late_tool=True, short_deadline=True) as (client, fake):
+    # 非流式 OpenAI HTTP 由模型宿主管墙钟。暂停真实 transport 返回后的清退，
+    # 以观察超时公布、真实退出和规范终态的先后关系。
+    with _gateway(tmp_path, monkeypatch, late_tool=True, wall_deadline=True,
+                  short_deadline=True, pause_unwind=True) as (client, fake):
         turn = client.ask("wire-a", _HELD)
         assert fake.entered.wait(_START_SECONDS)
-        assert _fingerprint(client.processing(turn))[0] == turn
-        result = client.wait_result("wire-a", turn)
-        assert result.get("ok") is False and result["error_code"] == "PROVIDER_TIMEOUT", result
-        assert not fake.finished.is_set()
-        fake.release_endpoint("provider_timeout_terminal_verified")
-        assert fake.finished.wait(_WAIT_SECONDS)
+        original = _fingerprint(client.processing(turn))
+        closeout = client.wait_model_closeout("wire-a", turn)
+        assert closeout["status_phase"] == "closing", closeout
+        marker = closeout["model_wait_closeout"]
+        assert marker["phase"] == "timeout" and marker["error_code"] == "PROVIDER_TIMEOUT", marker
+        assert _fingerprint(client.processing(turn)) == original
+        assert not fake.finished.is_set() and not fake.release.is_set()
         assert client.wait_result("wire-b", client.ask("wire-b", _FREE))["ok"]
-        assert client.wait_result("wire-a", turn).get("ok") is False
+        fake.release_endpoint("provider_wall_deadline_verified")
+        assert fake.finished.wait(_WAIT_SECONDS)
+        assert fake.unwind_entered.wait(_WAIT_SECONDS)
+        assert client.request("wire-a", "GET", f"/result/{turn}")[0] == 202
+        fake.release_unwind.set()
+        result = client.wait_result("wire-a", turn)
+        assert result["status"] == "failed" and result["error_code"] == "PROVIDER_TIMEOUT", result
+        assert result["interruption_reason"] == "provider_wall_deadline", result
+        assert _LATE not in str(result)
         assert not list(tmp_path.rglob(_EFFECT))
+        with fake.lock:
+            assert sum(held for held, _ in fake.prompts) == 1
+
+
+def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_path, monkeypatch):
+    with _gateway(tmp_path, monkeypatch, tool_round=True, short_deadline=True) as (client, fake):
+        turn = client.ask("wire-a", _TOOL)
+        assert fake.entered.wait(_START_SECONDS), "真实端点没有收到原工具结果"
+        original = _fingerprint(client.processing(turn))
+        effects = list(tmp_path.rglob(_EFFECT))
+        assert len(effects) == 1 and effects[0].read_bytes() == b"once\n", effects
+
+        def read_requeue():
+            path = client.paths.pending / f"{turn}.json"
+            try:
+                row = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                return None
+            return row if row.get("active_turn_recovery", {}).get("cause") == "provider_transient_resume" else None
+
+        pending = _until(read_requeue, "默认 provider 瞬态重排", seconds=_START_SECONDS)
+        recovery = pending["active_turn_recovery"]
+        assert pending["id"] == turn and pending["attempts"] == 1, pending
+        assert (recovery["dead_execution_attempt_id"], pending["lease_epoch"]) == original[1:3], pending
+        assert recovery["provider_resume_count"] == 1, recovery
+        assert (recovery["provider_first_failed_at"] < recovery["requeued_at"]
+                < recovery["first_eligible_at"] < recovery["provider_retry_deadline_at"]), recovery
+        code, stop = client.request("wire-a", "POST", "/control", {
+            "command": "/stop", "conversation_id": "wire-a",
+            "metadata": {"message_id": "wire-stop-requeued", "expected_turn_id": turn},
+        })
+        assert code in (200, 202) and stop.get("ok") is not False, stop
+        result = client.wait_result("wire-a", turn)
+        assert result["status"] in {"cancelled", "interrupted"}, result
+        fake.release_endpoint("transient_requeue_cancelled")
+        assert fake.finished.wait(_WAIT_SECONDS)
+        fake.allow_followup.set()
+        assert client.wait_result("wire-a", client.ask("wire-a", _FREE))["ok"]
+        assert client.wait_result("wire-a", turn)["status"] == result["status"]
+        assert effects[0].read_bytes() == b"once\n"
+        with fake.lock:
+            sent = [payload for held, payload in fake.prompts if held]
+        assert 1 <= len(sent) <= 2, sent
+        assert all(sum(message.get("tool_call_id") == "call_wire_write_file" for message in payload["messages"]) == 1
+                   for payload in sent), sent
 
 
 def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):

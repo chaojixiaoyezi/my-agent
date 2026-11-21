@@ -114,7 +114,7 @@ def current_http_request_work():
     return _CURRENT_HTTP_WORK.get()
 
 
-# LLM: 只消费原server ctor保存的同一executor/runtime与Root登记线程，born表原实现只追加，用exact get不等group锁；不等待线程或创建owner。
+# LLM: 只消费原server ctor保存的同一executor/runtime与Root登记线程，通过原资源观察准确的出生对象；不等待线程或创建owner。
 # 函数用途: 核当前池工作仍属于原设施与原C，缺失或复制均明确拒绝。
 def require_http_request_work(work, *, handler=None, server=None):
     if (type(work) is not _HTTPRequestWork or work._origin is not work or not work._active
@@ -135,8 +135,7 @@ def require_http_request_work(work, *, handler=None, server=None):
     group = work.runtime._resources.get('http/requests')
     if group is None:
         raise ValueError('http_original_work_required')
-    group._require_original()
-    if group.owner is not work.executor or group._born_threads.get(work.thread) is not work.thread:
+    if group.owner is not work.executor or not group.has_worker_birth(work.thread):
         raise ValueError('http_original_work_required')
     if handler is not None and (work._handler is not handler
             or getattr(handler, 'server', None) is not selected

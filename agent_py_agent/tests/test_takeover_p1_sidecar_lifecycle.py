@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from contextvars import copy_context
 
 import pytest
 
@@ -164,6 +166,76 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
         for chunk in chunks.values():
             relative = chunk.relative_to(paths.root).as_posix()
             assert lookup_sealed_receipt(paths, relative, no_repair=True) == chunk_bytes
+
+
+def test_distinct_retired_turns_sharing_a_stripe_do_not_wait_on_themselves(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    candidates = {}
+    for number in range(257):
+        request_id = f"retired-{number}"
+        key = hashlib.sha256(request_id.encode()).hexdigest()[:2]
+        previous = candidates.setdefault(key, request_id)
+        if previous != request_id:
+            first, second = previous, request_id
+            break
+    else:
+        pytest.fail("两条退役请求必须在固定条带内相撞")
+    for request_id in (first, second):
+        write_json_file_atomic(paths.terminal / f"{request_id}.json", {
+            "id": request_id, "schema_version": "gateway_terminal_request.v1",
+            "status": "done", "turn_phase": "closed",
+        })
+
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        with gateway_turn_transition(paths, first), gateway_turn_transition(paths, second):
+            assert not _turn_lock(paths, first).exists() and not _turn_lock(paths, second).exists()
+            with try_gateway_turn_transition(paths, first) as acquired:
+                assert not acquired
+            attempts = []
+
+            def probe_from_copied_context():
+                with try_gateway_turn_transition(paths, second) as acquired:
+                    attempts.append(acquired)
+
+            context = copy_context()
+            worker = threading.Thread(target=lambda: context.run(probe_from_copied_context), daemon=True)
+            worker.start()
+            worker.join(10)
+            assert attempts == [False] and not worker.is_alive()
+        assert len(list((paths.root / "terminal_replays").glob("*.lock"))) == 1
+
+
+def test_nested_turn_never_waits_for_another_threads_terminal_replay(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    write_json_file_atomic(paths.terminal / "retired.json", {
+        "id": "retired", "schema_version": "gateway_terminal_request.v1",
+        "status": "done", "turn_phase": "closed",
+    })
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_retired():
+        with gateway_turn_transition(paths, "retired"):
+            entered.set()
+            release.wait(30)
+
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        worker = threading.Thread(target=hold_retired, daemon=True)
+        worker.start()
+        try:
+            assert entered.wait(10)
+            with gateway_turn_transition(paths, "active"):
+                with pytest.raises(BlockingIOError, match="gateway_terminal_replay_busy"), gateway_turn_transition(paths, "retired"):
+                    pytest.fail("嵌套请求不应在原活动锁内等待其他线程的重放锁")
+        finally:
+            release.set()
+            worker.join(10)
+        assert not worker.is_alive()
 
 
 @pytest.mark.parametrize(("case", "expected", "reason"), [
