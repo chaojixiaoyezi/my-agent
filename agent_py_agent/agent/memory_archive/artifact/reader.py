@@ -1061,7 +1061,7 @@ def _verified_scope_index_rows(
             if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
                 return None
             floor = _verified_mark_offset(handle, mark) if mark is not None else 0
-            if mark and mark[-1] and not floor:
+            if mark is not None and mark != [0, 0, 0] and not floor:
                 return None
             fast = _ARTIFACT_OFFSETS.lookup(
                 (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
