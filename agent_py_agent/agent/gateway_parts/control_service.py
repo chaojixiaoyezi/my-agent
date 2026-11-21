@@ -3469,6 +3469,127 @@ def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     ).start()
 
 
+# 每个会话视图只采样热目录的有界前缀；截断后必须标部分覆盖，不能把未知当成空闲。
+_STATUS_VIEW_MAX_QUEUE_ENTRIES = 128
+
+
+def _snapshot_status_queue(paths, folder, scope, *, processing):
+    import os
+
+    from .io import read_json_snapshot
+
+    selected = None
+    count = 0
+    complete = True
+    try:
+        with os.scandir(folder) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _STATUS_VIEW_MAX_QUEUE_ENTRIES:
+                    complete = False
+                    break
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                path = Path(entry.path)
+                report = read_json_snapshot(path, context="gateway.conversation_status.request")
+                payload = report.payload
+                if report.load_error is not None or not payload or payload.get("id") != path.stem:
+                    complete = False
+                    continue
+                if not _stop_request_owner_matches(payload, scope):
+                    continue
+                record = _GatewayRequestRecord(path, payload)
+                state = payload.get("status", "processing" if processing else "pending")
+                if (_request_is_detached(record)
+                        or state not in (("processing", "running") if processing else ("pending",))):
+                    continue
+                if processing and (paths.terminal / entry.name).is_file():
+                    continue
+                count += 1
+                if selected is None or _request_timestamp(payload) < _request_timestamp(selected.payload):
+                    selected = record
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, DataCorruptionError):
+        complete = False
+    return (selected if not processing or count == 1 else None), count, complete
+
+
+def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
+    """在视图刷新线程内读取准确会话的既有事实，不初始化 Agent、目录或索引。"""
+    import math
+
+    from ..conversation.channels import redact_host_absolute_paths
+    from .multiprocess_control_target import authenticated_control_store
+    from .status_projection import (
+        context_usage_from_thread,
+        public_model_metrics,
+        public_model_timing,
+    )
+
+    scoped = fast_replace(scope, resolved_owner=owner)
+    active, active_count, active_complete = _snapshot_status_queue(paths, paths.processing, scoped, processing=True)
+    queued, queued_count, queued_complete = _snapshot_status_queue(paths, paths.inbox, scoped, processing=False)
+    task_status = {}
+    store_complete = True
+    try:
+        store = authenticated_control_store(config, home_root, owner)
+        thread, error = store.threads.resolve_report(
+            channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
+        )
+        store_complete = error is None
+        if thread is not None and store_complete:
+            usage = context_usage_from_thread(thread)
+            metrics = getattr(thread, "model_metrics", None)
+            task_status.update(
+                context_usage=usage,
+                compact_generation=thread.compact_generation,
+                model_usage=public_model_metrics(metrics),
+                model_timing=public_model_timing(metrics),
+            )
+            claim, claim_error = store.claims.load_report(thread.thread_id)
+            if claim_error is not None:
+                store_complete = False
+            elif not active and _claim_is_current(claim, thread.thread_id):
+                task_status["state"] = "running"
+            elif not active and thread.active_task_ids:
+                # 尚有规范任务索引，不能猜测它们已完成或全部在运行。
+                store_complete = False
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        store_complete = False
+
+    record = active or queued
+    if active is not None:
+        cancelled = active.payload.get("cancel_requested") is True
+        task_status["state"] = "stopping" if cancelled else "running"
+        started = _request_started_at(active.payload)
+        if started > 0 and math.isfinite(started):
+            task_status["elapsed_seconds"] = max(0.0, time.time() - started)
+        if isinstance(progress := active.payload.get("status_message"), str):
+            task_status["recent_progress"] = redact_host_absolute_paths(progress[:160])
+    elif queued is not None and active_complete and active_count == 0:
+        task_status.setdefault("state", "queued")
+    elif active_complete and active_count == 0 and queued_complete and store_complete:
+        task_status.setdefault("state", "idle")
+
+    if queued_complete:
+        task_status["queued_count"] = queued_count
+    if record is not None:
+        task_status["task"] = redact_host_absolute_paths(_request_prompt(record.payload)[:160])
+
+    base = {"kind": "status", "status": "control", "disposition": "system_command"}
+    if not (state := task_status.get("state")):
+        return {**base, "ok": False, "request_id": "", "error_code": "CONVERSATION_STATUS_COVERAGE_UNKNOWN",
+                "message": "当前状态证据不完整，请稍后重新查询同一会话。", "effect_outcome": "not_started"}, "unknown"
+
+    from ..user_space.owner_resolver import OwnerIdentity
+
+    task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
+    labels = {"idle": "空闲", "queued": "排队中", "running": "运行中", "stopping": "停止中"}
+    message = f"状态：{labels[state]}\n部分详情尚未核验。"
+    return {**base, "ok": True, "request_id": _record_id(active), "message": message,
+            "delivery_status": "accepted", "task_status": task_status}, "partial"
+
+
 # LLM: 同owner监控与原线程模型累计/匿名request计时只作投影；缺指标不补零，不跨线程或owner统计，不发请求或写配置。
 # 函数用途: 汇总当前请求、队列、子代理、压缩及模型等待；只统计 scope 可见的原监控，未知不伪造零数量。
 def _gateway_task_status(
