@@ -306,7 +306,8 @@ class BackgroundAgentService:
 
     # LLM: 工作态核对同thread的claim、canonical任务和有界guidance报告；坏账或覆盖不足不假称idle。
     # 函数用途: 给身份DTO添加独立当前工作观察，available从不等价于running。
-    def _agent_view(self, thread, *, guidance=None, task_page=None, execution_state=None):
+    def _agent_view(self, thread, *, guidance=None, task_page=None, execution_state=None,
+                    projection_only=False, pending_guidance=None):
         view = _agent_view(thread)
         view["work_state"] = "unknown"
         try:
@@ -328,11 +329,16 @@ class BackgroundAgentService:
             if pending:
                 view["work_state"] = "waiting"
             elif page["coverage"] == "complete" and page["next_cursor"] is None:
-                inputs, errors = (guidance if guidance is not None
-                                  else self.store.guidance.pending_report("thread", thread.thread_id, limit=100))
-                if errors:
+                if projection_only:
+                    pending_input = (pending_guidance if execution_state is not None else
+                                     self.store.guidance.ledger.pending_index().pending_presence("thread", thread.thread_id))
+                else:
+                    inputs, errors = (guidance if guidance is not None else
+                                      self.store.guidance.pending_report("thread", thread.thread_id, limit=100))
+                    pending_input = None if errors else bool(inputs)
+                if pending_input is None:
                     return view
-                if inputs:
+                if pending_input:
                     view["work_state"] = "waiting"
                 elif page["items"]:
                     latest = max(page["items"], key=lambda task: task.updated_at)
@@ -490,7 +496,8 @@ class BackgroundAgentService:
         except Exception:
             task_pages = {}
         unavailable = {"items": (), "coverage": "unknown", "load_errors": (), "next_cursor": None}
-        items = [self._agent_view(thread, task_page=task_pages.get(thread.thread_id, unavailable if projection_only else None))
+        items = [self._agent_view(thread, projection_only=projection_only,
+                                 task_page=task_pages.get(thread.thread_id, unavailable if projection_only else None))
                  for thread in selected]
         coverage = "partial" if page["load_errors"] and page["coverage"] == "complete" else page["coverage"]
         quota = self._read_quota_projection() if projection_only else self.quota_summary(actor=actor)
@@ -522,11 +529,14 @@ class BackgroundAgentService:
             execution_error = exc.code if isinstance(exc, ExecutionViewError) else 'EXECUTION_AUTHORITY_UNAVAILABLE'
         guidance, pending_inputs = None, None
         if not open_tasks and not page["load_errors"]:
-            try:
-                guidance = self.store.guidance.pending_report("thread", thread.thread_id, limit=100)
-            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-                guidance = ([], [{"code": "GUIDANCE_READ_FAILED"}])
-            pending_inputs = None if guidance[1] else bool(guidance[0])
+            if projection_only:
+                pending_inputs = self.store.guidance.ledger.pending_index().pending_presence("thread", thread.thread_id)
+            else:
+                try:
+                    guidance = self.store.guidance.pending_report("thread", thread.thread_id, limit=100)
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                    guidance = ([], [{"code": "GUIDANCE_READ_FAILED"}])
+                pending_inputs = None if guidance[1] else bool(guidance[0])
         ready, reason = model_readiness(self.host, thread)
         complete = not page["load_errors"] and page["coverage"] == "complete" and page["next_cursor"] is None
         scheduling = scheduling_view(self.store, thread_id=thread.thread_id, tasks=open_tasks,
@@ -539,6 +549,7 @@ class BackgroundAgentService:
             if execution is None and scheduling["state"] != "waiting_child":
                 scheduling["state"] = "unknown"
         return {"agent": self._agent_view(thread, guidance=guidance, task_page=page,
+                                          projection_only=projection_only, pending_guidance=pending_inputs,
                                           execution_state=(execution, known_running, execution_error)), "current_execution": execution,
                 "pending_tasks": [self._task_view(task, execution) for task in open_tasks],
                 "allowed_actions": ["background_agents.get", "background_agents.messages.send", "background_agents.suspend",

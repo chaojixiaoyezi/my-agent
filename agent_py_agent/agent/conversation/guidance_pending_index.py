@@ -527,6 +527,41 @@ class GuidancePendingIndex(ObservationIndex):
                   for row in conn.execute('SELECT offset,error FROM errors WHERE path=? ORDER BY offset', (str(path),))]
         return rows, errors
 
+    def pending_presence(self, target_type, target_id) -> bool | None:
+        """无锁查看已覆盖的当前队列；库或已提交水位尚不可验证时保留未知。"""
+        queue = self.storage.guidance_path(target_type, target_id)
+
+        def dirty():
+            try:
+                with os.scandir(self.dirty_dir) as names:
+                    return next(names, None) is not None
+            except FileNotFoundError:
+                return False
+
+        try:
+            if dirty():
+                return None
+            queue_stamp = _identity(queue)
+            if queue_stamp is None:
+                return None if dirty() or _identity(queue) is not None else False
+            with self._read_connection(blocking=False) as conn:
+                if conn is None or not self._acks_current(conn):
+                    return None
+                source = conn.execute('SELECT stamp,offset FROM sources WHERE path=?', (str(queue),)).fetchone()
+                if source is None or json.loads(source[0]) != list(queue_stamp) or source[1] != queue_stamp[2]:
+                    return None
+                if conn.execute('SELECT 1 FROM errors WHERE path=? LIMIT 1', (str(queue),)).fetchone():
+                    return None
+                present = conn.execute(
+                    "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='pending' LIMIT 1",
+                    (target_type, target_id),
+                ).fetchone() is not None
+                if dirty() or _identity(queue) != queue_stamp or not self._acks_current(conn):
+                    return None
+                return present
+        except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError):
+            return None
+
     def has_pending(self, target_type=None, target_id=None) -> bool:
         """Fast lock-free check for pending guidance entries."""
         if not self.path.exists():
