@@ -32,7 +32,12 @@ from ...common.tool_output_paths import (
 )
 from ..tool_output_externalizer import _BLOB_BLOCK_SIZE
 from ..tool_output_retention import retired_tool_output
-from .offset_index import ArtifactOffsetIndexes, tolerant_json
+from .offset_index import (
+    ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
+    ARTIFACT_OFFSET_MIN_BYTES,
+    ArtifactOffsetIndexes,
+    tolerant_json,
+)
 from .read_modes import (
     ArtifactContentReadRequest,
     ArtifactContentReadResult,
@@ -894,6 +899,16 @@ class _ArtifactIndexSource:
     def exists(self) -> bool:
         return os.path.lexists(self.path)
 
+    def open_append_witness(self):
+        descriptor = open_readonly_file_beneath(
+            self.root, (*self.relative_parts[:-1], ARTIFACT_OFFSET_APPEND_WITNESS_FILE),
+        )
+        try:
+            return os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+
     # LLM: Path.open最终把整数交给io.open，复用原索引计量；流创建失败关闭未移交FD，不按路径重开。
     # 函数用途: 安全打开索引并将同一FD包装成共用解码器所需的二进制流。
     def open(self, mode: str):
@@ -1003,11 +1018,15 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None):
         before = _blob_stat_signature(os.fstat(handle.fileno()))
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
-        if oversized and literal_ref is not None:
-            # 1.7：超驻留上限的大索引先查已验证的字节偏移表；未就绪/失效返回 None，沿下方原整读路径。
-            fast = _ARTIFACT_OFFSETS.lookup(key[:2], handle, literal_ref, lambda: source.open("rb"))
+        if before[2] > ARTIFACT_OFFSET_MIN_BYTES and literal_ref is not None:
+            # 只有已发布完整代次才能回答缺失。其余仍读取同一认证 FD 的原 JSONL。
+            fast = _ARTIFACT_OFFSETS.lookup(
+                key[:2], handle, literal_ref, lambda: source.open("rb"),
+                getattr(source, "open_append_witness", None),
+            )
             if fast is not None:
                 return fast
+            handle.seek(0)
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None
         if literal_only:
