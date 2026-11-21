@@ -855,6 +855,17 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         for key in ("status_phase", "status_message", "updated_at", "tool_rounds"):
             if key in payload:
                 response[key] = payload[key]
+        if "model_wait_closeout" in payload:
+            from .request_continuation import read_model_wait_closeout
+
+            model_wait = read_model_wait_closeout(payload)
+            phase = model_wait["phase"] if model_wait else None
+            if phase in {"stop", "timeout"}:
+                response["model_wait_closeout"] = {
+                    "phase": phase,
+                    "error_code": "INTERRUPTED" if phase == "stop" else "PROVIDER_TIMEOUT",
+                    "physical_pending": True,
+                }
     if request_load_error:
         response["request_load_error"] = request_load_error
     handler._send_json(202, response)
