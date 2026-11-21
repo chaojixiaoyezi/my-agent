@@ -1210,8 +1210,10 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
         return False, None
     lock_path = directory / name
     try:
-        modified_at = lock_path.stat().st_mtime
-        if lock_path.with_name(name[: -len(".lock")]).exists():
+        info = lock_path.lstat()
+        modified_at = info.st_mtime
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or os.path.lexists(lock_path.with_name(name[: -len(".lock")]))):
             return False, None
     except OSError:
         return False, None
@@ -1234,9 +1236,9 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                 or current - info.st_mtime < min_age_seconds
                 or _lock_data_exists_at(directory_fd, name)):
             return False
-        descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory_fd)
+        descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         try:
-            handle = os.fdopen(descriptor, "a+", encoding="utf-8")
+            handle = os.fdopen(descriptor, "rb+", buffering=0)
         except BaseException:
             try:
                 os.close(descriptor)
@@ -1276,12 +1278,13 @@ def _cleanup_one_orphan_lock(lock_path: Path, *, current: float) -> bool:
     if len(lock_path.name) <= len(".lock"):
         return False
     try:
-        modified_at = lock_path.stat().st_mtime
+        info = lock_path.lstat()
     except OSError:
         return False
-    if current - modified_at < _ORPHAN_LOCK_MIN_AGE_SECONDS:
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or current - info.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS):
         return False
-    if lock_path.with_name(lock_path.name[: -len(".lock")]).exists():
+    if os.path.lexists(lock_path.with_name(lock_path.name[: -len(".lock")])):
         return False
     try:
         return _remove_orphan_lock_file(lock_path, current=current)
@@ -1300,7 +1303,7 @@ def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -
     try:
         if not _try_flock_exclusive(handle) or not _lock_handle_matches_path(handle, lock_path):
             return False
-        if lock_path.with_name(lock_path.name[: -len(".lock")]).exists():
+        if os.path.lexists(lock_path.with_name(lock_path.name[: -len(".lock")])):
             return False
         if current is not None and current - os.fstat(handle.fileno()).st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS:
             return False
@@ -1319,7 +1322,7 @@ def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -
 # 函数用途: 删除已移走队列文件留下的 <name>.lock sidecar，避免 5Hz 调度目录累积。
 def release_moved_lock_sidecar(source: Path) -> bool:
     lock_path = source.with_name(source.name + ".lock")
-    if not lock_path.exists():
+    if not os.path.lexists(lock_path):
         return False
     try:
         return _remove_orphan_lock_file(lock_path)
