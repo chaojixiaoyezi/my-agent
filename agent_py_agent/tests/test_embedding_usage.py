@@ -405,6 +405,8 @@ def test_profile_unavailable_warning_is_logged_once_per_owner_and_reason(monkeyp
     with caplog.at_level(logging.WARNING, logger=core.__name__):
         statuses = [build("owner-a"), build("owner-a"), build("owner-a"), build("owner-b"), build("owner-b")]
     lines = [record.getMessage() for record in caplog.records if "语义记忆档案不可用" in record.getMessage()]
-    assert lines == ["语义记忆档案不可用（profile_not_found）；当前使用关键词召回"] * 2 + \
-        ["语义记忆档案不可用（credential_missing）；当前使用关键词召回"], "同一 (owner, 原因) 只打一次；换 owner 或换原因各打一次"
+    assert len(lines) == 3
+    assert ["profile_not_found" in line for line in lines] == [True, True, False]
+    assert "credential_missing" in lines[-1]
+    assert all("/settings show embedding_model_profile" in line and "关键词召回" in line for line in lines)
     assert all(status["error_code"] == "MEMORY_EMBEDDING_PROFILE_UNAVAILABLE" for status in statuses), "结构化诊断每次照写"

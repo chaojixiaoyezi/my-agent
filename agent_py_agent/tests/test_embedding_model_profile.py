@@ -169,3 +169,27 @@ def test_ordinary_owner_cannot_resolve_the_admin_profile_and_never_reads_its_key
                       "profile_id": admin_profile, "profile_reason": "profile_not_found"}
     assert reads == [model_profiles_path(member_home)], "只读普通 owner 自己的目录"
     assert model_profiles_path(host.home_paths) not in reads and clients == [], "不碰管理员目录，不建客户端"
+
+
+def test_missing_embedding_profile_recovers_from_current_owner_catalog(host):
+    profile_id, _ = _add(host)
+    agent = _agent(host, profile_id)
+    path = model_profiles_path(host.home_paths)
+    original_catalog = path.read_bytes()
+    status: dict[str, str] = {}
+
+    path.unlink()
+    assert core._memory_semantic_channel(agent, status) == (None, None)
+    assert status["profile_reason"] == "profile_not_found"
+
+    path.write_bytes(original_catalog)
+    embedder, identity = core._memory_semantic_channel(agent, status)
+    assert embedder is not None and identity["profile_id"] == profile_id
+    assert status == {"state": "configured"}
+
+    path.unlink()
+    assert core._memory_semantic_channel(agent, status) == (None, None)
+    assert status["profile_reason"] == "profile_not_found"
+    host.config.memory_semantic_recall = False
+    assert core._memory_semantic_channel(agent, status) == (None, None)
+    assert status == {"state": "disabled"}

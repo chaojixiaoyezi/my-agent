@@ -148,8 +148,15 @@ def test_attachment_obligation_cannot_be_cancelled_and_internal_result_survives(
     monkeypatch.setattr(receipt, '_has_pending_delivery_artifacts', lambda _params, *, agent=None: True)
     response, _ = _response(params, _body('internal_only', ''))
     action, final = receipt.prepare_background_public_receipt(params, response)
-    assert action == 'finish' and final.runtime_reason == 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION'
-    assert final.internal_response and final.text == ''
+    assert action == 'repair' and final.internal_response and final.text == ''
+    phase = pending_natural_user_reply(params)
+    assert phase['facts']['attachments_required'] is True
+    repair, _ = _response(params, '', purpose='background_receipt_repair', call_id='call-2')
+    verdict, failed = _natural_user_reply_step(None, params, repair)
+    assert verdict == 'finish' and failed.runtime_reason == 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION'
+    assert failed.internal_response == final.internal_response and failed.public_receipt is None
+    assert pending_natural_user_reply(params) is None
+    assert receipt.prepare_background_public_receipt(params, response)[0] == 'finish'
     response, _ = _response(params, _body(public=''))
     action, final = receipt.prepare_background_public_receipt(params, response)
     assert action == 'finish' and final.runtime_status == 'ok' and final.text == ''

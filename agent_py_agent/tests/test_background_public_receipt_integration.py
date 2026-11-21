@@ -230,3 +230,23 @@ def test_mixed_receipt_with_markdown_value_repairs_once_through_scheduler(tmp_pa
     rows = case.store.messages.recent(case.thread.thread_id, limit=0)
     assert not any(row.content == original for row in rows)
     assert scheduler.tick(now=case.job['next_run_at'] + 31) == [] and len(prompts) == 2
+
+
+def test_pending_attachment_repairs_suppression_once_through_scheduler(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.tool_loop import background_public_receipt
+
+    # 注入已核实的待交付义务，后续的模型修复、调度记账和外发走正式链路。
+    monkeypatch.setattr(background_public_receipt, '_has_pending_delivery_artifacts',
+                        lambda _params, *, agent=None: True)
+    public = '这项检查有待交付附件。'
+    internal = '原始合成检查已经运行。'
+    case, prompts, channels, scheduler = _case(tmp_path, [_body('internal_only', '', internal), public])
+    scheduler.tick(now=case.job['next_run_at'])
+
+    history, errors = case.agent.scheduler_repository.history()
+    assert not errors and history[0]['status'] == 'done'
+    assert len(prompts) == 2 and len(channels.attempts) == 1
+    assert channels.attempts[0][1].content == public
+    assert '"attachments_required": true' in prompts[1]
+    rows = case.store.messages.recent(history[0]['thread_id'], limit=0)
+    assert any(row.metadata.get('internal_execution_result') == internal for row in rows)
