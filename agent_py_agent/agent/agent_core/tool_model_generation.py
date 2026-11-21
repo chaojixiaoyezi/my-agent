@@ -177,6 +177,7 @@ class _BackendGenerateResult:
     response: object | None = None
     exc: BaseException | None = None
     completed_mono: float = field(default_factory=time.monotonic)
+    guard_outcome: str = ""
 
 
 @dataclass(frozen=True)
@@ -1467,6 +1468,10 @@ class _GenerationInterruptWake(Event):
                 return
         callback()
 
+    def close_notification(self) -> None:
+        with self._send_lock:
+            self._notify = None
+
 
 @dataclass
 class _ParkedModelCall:
@@ -1505,13 +1510,13 @@ class _ParkedModelCall:
     def try_failure(self) -> _BackendGenerateResult | None:
         if self.wake.is_set():
             _abandon_call(self.state)
-            return _BackendGenerateResult(exc=InterruptedError("模型接口请求已被用户停止"))
+            return _BackendGenerateResult(exc=InterruptedError("模型接口请求已被用户停止"), guard_outcome="stop")
         if self._deadline_expired():
             _abandon_call(self.state)
             _interrupt_generation_worker(self.worker)
             return _BackendGenerateResult(exc=ProviderTimeoutError(
                 f"模型接口请求超时: request_timeout={self.timeout:g}s", stage="wall_clock",
-            ))
+            ), guard_outcome="timeout")
         return None
 
     def try_result(self) -> _BackendGenerateResult | None:
@@ -1661,6 +1666,7 @@ def _generate_through_wall_guard_steps(
             if worker.cancel_if_not_started():
                 worker_retention.release()
         finally:
+            wake.close_notification()
             results.close_consumer()
 
 
@@ -2125,7 +2131,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             waiter.close()
     if workflow_provider_remaining(getattr(state, "params", None)) == 0:
         raise ProviderTimeoutError("The read-only workflow deadline expired during model execution.", stage="wall_clock")
-    if not isinstance(liveness, _CallLiveness) or liveness.accepting():
+    if not isinstance(liveness, _CallLiveness) or liveness._stop_fence is None or liveness.accepting():
         remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
 
