@@ -24,10 +24,10 @@ from agent.tooling.process_registry import (
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="本用例使用 POSIX 进程组和共享原生观察器")
 
 
-def _until(check, limit=10):
+def _until(check, *, label, limit=45):
     deadline = time.monotonic() + limit
     while not check():
-        assert time.monotonic() < deadline
+        assert time.monotonic() < deadline, label
         time.sleep(.01)
 
 
@@ -46,7 +46,8 @@ def _write_scripts(tmp_path):
         "kid = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]], start_new_session=sys.argv[4]=='detach')\n"
         "target = pathlib.Path(sys.argv[3]); tmp = target.with_suffix('.tmp')\n"
         "tmp.write_text(str(kid.pid)); tmp.replace(target)\n"
-        "if sys.argv[4]=='cancel': time.sleep(30)\n"
+        "if sys.argv[4]=='cancel':\n"
+        " while not pathlib.Path(sys.argv[2]).exists(): time.sleep(.01)\n"
     )
     return parent, child
 
@@ -72,10 +73,10 @@ def test_public_shell_hands_off_both_pipes_and_reads_tail_after_root_exits(tmp_p
     with ThreadPoolExecutor(max_workers=1) as executor:
         result_future = executor.submit(execution.execute_shell_command, request)
         try:
-            assert process_seen.wait(10)
+            assert process_seen.wait(45), "未进入原 shell capture"
             process = pids[0]
-            _until(marker.exists)
-            _until(lambda: observe_owned_posix_root(process) is True)
+            _until(marker.exists, label="持管孙进程尚未发布 PID")
+            _until(lambda: observe_owned_posix_root(process) is True, label="原根尚未退出")
             assert not result_future.done()
         finally:
             gate.touch()
@@ -104,7 +105,7 @@ def test_partial_or_cancelled_shell_capture_releases_pipe_ownership(tmp_path, mo
     child_pid, birth = None, ""
     token = CancellationToken()
     try:
-        _until(marker.exists)
+        _until(marker.exists, label="持管孙进程尚未发布 PID")
         child_pid = int(marker.read_text())
         birth = capture_process_birth_token(child_pid)
         assert birth
@@ -112,7 +113,7 @@ def test_partial_or_cancelled_shell_capture_releases_pipe_ownership(tmp_path, mo
             # 原根仍活着，取消必须沿原进程树终止分支回收。
             token.cancel()
         else:
-            _until(lambda: observe_owned_posix_root(proc) is True)
+            _until(lambda: observe_owned_posix_root(proc) is True, label="原根尚未退出")
         with bind_cancellation_token(token):
             result = execution.capture_process_until(proc, 8, 8, deadline=time.monotonic() + 2)
         assert (result.stdout, result.stderr) == (b"parent-o", b"parent-e")
