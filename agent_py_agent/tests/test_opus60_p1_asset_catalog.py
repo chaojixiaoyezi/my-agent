@@ -400,6 +400,7 @@ def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, m
         if root == first:
             starter.set()
             assert resume.wait(10)
+        yield
         return (), (None, None, None), True
 
     monkeypatch.setattr(wa, "_read_background_catalog", background)

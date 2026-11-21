@@ -14,7 +14,7 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
 from heapq import nsmallest
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
@@ -60,6 +60,7 @@ _CATALOG_KINDS = ('script', 'workflow')
 _CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
 _CATALOG_PAGE_ROWS = 256
 _ASSET_LIST_CHUNK_ROWS = 32
+_CATALOG_SCAN_SLICE_ENTRIES = 256
 _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
 # 手工更改叶文件可能不刷新集合目录，完整验证须定期重做。
 _CATALOG_REVALIDATE_SECONDS = 5.0
@@ -565,16 +566,28 @@ def _refresh_catalogs():
             if not _CATALOG_REFRESH_PENDING:
                 _CATALOG_REFRESH_WORKER = None
                 return
-            root, kind = next(iter(_CATALOG_REFRESH_PENDING))
+            key, work = next(iter(_CATALOG_REFRESH_PENDING.items()))
+        root, kind = key
+        if work is None:
+            work = _read_background_catalog(root, kind)
         try:
-            rows, observed, complete = _read_background_catalog(root, kind)
-            if _catalog_stamp(root, kind) == observed:
-                _remember_catalog(root, kind, observed, rows, complete=complete)
+            next(work)
+        except StopIteration as done:
+            rows, observed, complete = done.value
+            try:
+                if _catalog_stamp(root, kind) == observed:
+                    _remember_catalog(root, kind, observed, rows, complete=complete)
+            except (OSError, ValueError) as exc:
+                _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
         except (OSError, ValueError, TypeError, AssetCatalogInitializing, _SnapshotMiss) as exc:
             _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
-        finally:
+        else:
             with _CATALOG_LOCK:
-                _CATALOG_REFRESH_PENDING.pop((root, kind), None)
+                _CATALOG_REFRESH_PENDING[key] = work
+                _CATALOG_REFRESH_PENDING.move_to_end(key)
+            continue
+        with _CATALOG_LOCK:
+            del _CATALOG_REFRESH_PENDING[key]
 
 
 def _capture_store_texts(view, names, *, read):
@@ -601,9 +614,12 @@ def _read_background_catalog(root, kind):
     if observed[1] is None:
         return (), observed, True
     # 扫 ID 从不持根锁。只保留最先一页和是否存在后续页，内容分小批按原锁验证。
+    names = []
     with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
-        names = nsmallest(_CATALOG_PAGE_ROWS + 1, (
-            safe_asset_id(entry.name) for entry in entries if not entry.name.startswith('.')))
+        while page := list(islice(entries, _CATALOG_SCAN_SLICE_ENTRIES)):
+            names = nsmallest(_CATALOG_PAGE_ROWS + 1, chain(names, (
+                safe_asset_id(entry.name) for entry in page if not entry.name.startswith('.'))))
+            yield
     rows = []
     for start in range(0, min(len(names), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
         page = names[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
@@ -613,6 +629,7 @@ def _read_background_catalog(root, kind):
             with view._locked():
                 texts = _capture_store_texts(view, page, read=read)
         rows.extend(_decode_store_texts(root, kind, page, texts))
+        yield
     return tuple(rows), observed, len(names) <= _CATALOG_PAGE_ROWS
 
 
