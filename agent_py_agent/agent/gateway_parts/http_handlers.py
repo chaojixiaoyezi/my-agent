@@ -1939,7 +1939,7 @@ def handle_client_agent_view(handler, server) -> None:
     if body is None:
         return
     try:
-        owner_agent, scope = _agent_control_context(handler, server, body)
+        owner_agent, scope = _agent_control_context(handler, server, body, read_only=True)
         session_task_id = str(body.get("session_task_id") or "")
         bound_root_id = str(body.get("bound_root_id") or "")
         mode = str(body.get("mode") or "").strip().lower()
@@ -1953,6 +1953,7 @@ def handle_client_agent_view(handler, server) -> None:
                 event_after=max(0, _safe_request_int(body.get("event_after"))),
                 task_limit=_safe_request_int(body.get("task_limit")) or 8,
                 node_limit=_safe_request_int(body.get("node_limit")) or 32,
+                projection_only=True,
             )
         else:
             result = read_agent_view(
@@ -2127,6 +2128,8 @@ def _agent_control_context(
     handler,
     server,
     body: dict[str, object],
+    *,
+    read_only: bool = False,
 ) -> tuple[object, GatewayControlScope]:
     user_id, channel = _request_channel(handler)
     scope = _gateway_control_scope(
@@ -2136,7 +2139,8 @@ def _agent_control_context(
         channel=channel,
     )
     try:
-        owner_agent = resolve_gateway_scope_agent(server.agent, scope)
+        selector = resolve_loaded_gateway_scope_agent if read_only else resolve_gateway_scope_agent
+        owner_agent = selector(server.agent, scope)
     except GatewayLockDeadlineExpired:
         raise
     except Exception as exc:

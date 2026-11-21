@@ -305,6 +305,7 @@ def list_authorized_task_panel(
     event_after: int = 0,
     task_limit: int = 8,
     node_limit: int = 32,
+    projection_only: bool = False,
 ) -> dict[str, object]:
     store = getattr(agent, "conversation_store", None)
     if not isinstance(store, ConversationStore):
@@ -420,10 +421,13 @@ def list_authorized_task_panel(
     if selected_task_dict is not None:
         task_map[str(selected_task_dict["task_ref"])] = selected_task_dict
 
+    page_view = {"coverage": "unavailable", "generation": None, "publication_position": 0}
     session_tasks = getattr(store, "session_tasks", None)
     if session_tasks is not None and hasattr(session_tasks, "list_page"):
         try:
-            page = session_tasks.list_page(limit=32, cursor=None)
+            page = session_tasks.list_page(limit=32, cursor=None,
+                                           **({"projection_only": True} if projection_only else {}))
+            page_view = {**page_view, **{key: page[key] for key in page_view if key in page}}
             items = page.get("items") or []
             for item in items:
                 if str(getattr(item, "sender_thread_id", "") or "").strip() in authorized_sender_ids:
@@ -639,6 +643,7 @@ def list_authorized_task_panel(
         "selected_run_id": actual_selected_run_id,
         "selected_agent_view": selected_agent_view,
         "warnings": [],
+        **({"task_read_view": page_view} if projection_only else {}),
     }
 
 
