@@ -11,8 +11,8 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
-from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -138,9 +138,15 @@ class ConversationRunClaimHeartbeat:
         self.interval_seconds = max(0.05, float(config.get("interval_seconds") or 0.05))
         self.stop_event = threading.Event()
         self._lease_deadline: float | None = None
+        self._queued: Future | None = None
+        self._retry = lease_scheduler.RenewalRetryBudget()
+        storage = getattr(self.store, "storage", None)
+        self._owner_key = storage.resolve_compact_root().parent.resolve() if storage is not None else id(self.store)
 
     def start(self) -> None:
         with self._gate:
+            if self._queued is not None:
+                return
             if self._pending is not None:
                 self._pending.cancel()
                 self._pending = None
@@ -150,11 +156,30 @@ class ConversationRunClaimHeartbeat:
             if self._lease_deadline is None:
                 self._lease_deadline = _monotonic_now() + self.lease_seconds
             self._done.clear()
-            pending = daemon_executor.DeferredCall(
-                lambda: _CLAIM_RENEWS.submit(copy_context().run, self._tick)
-            )
-            self._pending = pending
-            _CLAIM_TICKS.start(pending, self.interval_seconds)
+            self._schedule(self.interval_seconds)
+
+    def _schedule(self, delay: float) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+        pending = daemon_executor.DeferredCall(lambda: self._submit(pending))
+        self._pending = pending
+        _CLAIM_TICKS.start(pending, delay)
+
+    def _submit(self, pending: daemon_executor.DeferredCall) -> None:
+        with self._gate:
+            if self._pending is not pending:
+                return
+            if self.stop_event.is_set():
+                self._finish()
+                return
+            try:
+                self._queued = lease_scheduler.try_submit_renewal(self._owner_key, self._tick)
+            except (RuntimeError, OSError):
+                _CLAIM_RENEWS.count("io_error")
+                self._finish()
+                return
+            if self._queued is None:
+                self._schedule(self._retry.next_delay(self.interval_seconds))
 
     def is_alive(self) -> bool:
         return self._pending is not None and not self._done.is_set()
@@ -166,16 +191,23 @@ class ConversationRunClaimHeartbeat:
         self.stop_event.set()
         if self._gate.acquire(timeout=self.interval_seconds + 5.0):
             try:
-                if self._pending is not None:
-                    self._pending.cancel()
-                    self._pending = None
-                self._lease_deadline = None
-                self._done.set()
+                self._finish()
             finally:
                 self._gate.release()
 
+    def _finish(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+        if self._queued is not None:
+            self._queued.cancel()
+            self._queued = None
+        self._lease_deadline = None
+        self._done.set()
+
     def _tick(self) -> None:
         with self._gate:
+            self._queued = None
             self.run()
 
     def run(self) -> None:
@@ -189,9 +221,18 @@ class ConversationRunClaimHeartbeat:
                             "claim_id": self.claim_id,
                             "lease_seconds": self.lease_seconds,
                             "now": time.time(),
+                            "blocking": False,
                         }
                     )
+                except (BlockingIOError, InterruptedError):
+                    _CLAIM_RENEWS.count("busy_unknown")
+                    if not self.stop_event.is_set():
+                        self._schedule(self._retry.next_delay(self.interval_seconds))
+                        return
+                    break
                 except OSError as exc:
+                    _CLAIM_RENEWS.count("io_error")
+                    self._retry.reset()
                     _LOGGER.warning(
                         "conversation claim heartbeat transient renew error thread=%s claim=%s: %s",
                         self.thread_id,
@@ -206,6 +247,7 @@ class ConversationRunClaimHeartbeat:
                         interrupt_by_name(conversation_claim_interrupt_name(self.claim_id))
                     break
                 except BaseException as exc:  # noqa: BLE001 - daemon heartbeat must not crash raw
+                    _CLAIM_RENEWS.count("io_error")
                     _LOGGER.warning(
                         "conversation claim heartbeat stopped early thread=%s claim=%s: %s",
                         self.thread_id,
@@ -214,17 +256,17 @@ class ConversationRunClaimHeartbeat:
                     )
                     break
                 if renewed is None:
+                    _CLAIM_RENEWS.count("fenced")
                     if not self.stop_event.is_set() and self.claim_id:
                         interrupt_by_name(conversation_claim_interrupt_name(self.claim_id))
                     break
+                _CLAIM_RENEWS.count("renewed")
+                self._retry.reset()
                 self._lease_deadline = _monotonic_now() + self.lease_seconds
                 if self.stop_event.is_set():
                     break
                 return self.start()
-            if self._pending is not None:
-                self._pending.cancel()
-                self._pending = None
-            self._done.set()
+            self._finish()
 
 
 # LLM: Acquisition retains cancellation/cadence; a host transition serializes each attempt with

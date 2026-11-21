@@ -504,10 +504,16 @@ class ClaimStore:
             running_claim_expiry(updated)
             return updated
 
-        updated = update_json_file_atomic(
-            self.storage.background_claim_path(claim_scope_id),
-            updater,
-        )
+        path = self.storage.background_claim_path(claim_scope_id)
+        options = {"blocking": False, "require_existing": True} if request.get("blocking") is False else {}
+        if options and not path.is_file():
+            return None
+        try:
+            updated = update_json_file_atomic(path, updater, **options)
+        except FileNotFoundError:
+            if options:
+                return None
+            raise
         return updated if renewed else None
 
     # LLM: Finish by exact claim ID, or by host-published exact task at Gateway terminal commit.

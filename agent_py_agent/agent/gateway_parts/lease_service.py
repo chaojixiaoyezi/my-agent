@@ -14,18 +14,23 @@ including heartbeat threads and lease state updates.
 import sys
 import threading
 import time
-from contextvars import copy_context
+from concurrent.futures import Future
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..concurrency.daemon_executor import DeferredCall
-from ..concurrency.lease_scheduler import LEASE_RENEWS, LEASE_TICKS
+from ..concurrency.lease_scheduler import (
+    LEASE_RENEWS,
+    LEASE_TICKS,
+    RenewalRetryBudget,
+    try_submit_renewal,
+)
 from ..runtime_errors import runtime_error_report
 from ..settings.defaults import default_config_float
 from .audit_service import audit_heartbeat_abandoned
 from .io import (
-    gateway_turn_transition,
     read_json_file_report,
     try_gateway_turn_transition,
     update_json_file_atomic,
@@ -43,7 +48,7 @@ GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 5.0
 
 # Tracks active heartbeat threads per request ID
 _active_heartbeat_request_ids: set[str] = set()
-_active_heartbeat_attempts: set[tuple[str, str, int]] = set()
+_active_heartbeat_attempts: dict[str, dict[tuple[str, int], int]] = {}
 _active_heartbeat_lock = threading.RLock()
 
 
@@ -60,12 +65,27 @@ class _HeartbeatLoopContext:
     interval: float
 
 
+class LeaseRefreshOutcome(StrEnum):
+    RENEWED = "renewed"
+    UNKNOWN = "busy_unknown"
+    FENCED = "fenced"
+    ERROR = "io_error"
+
+
 @dataclass(frozen=True)
 class LeaseRefreshReport:
     ok: bool
     load_error: dict | None = None
     # LLM: 回合锁或请求文件锁暂时忙只是本拍让路，不是租约丢失；心跳线程据此继续下一拍且不计失败。
     busy: bool = False
+
+    @property
+    def outcome(self) -> LeaseRefreshOutcome:
+        if self.busy:
+            return LeaseRefreshOutcome.UNKNOWN
+        if self.ok:
+            return LeaseRefreshOutcome.RENEWED
+        return LeaseRefreshOutcome.ERROR if self.load_error is not None else LeaseRefreshOutcome.FENCED
 
 
 def get_active_heartbeat_request_ids() -> set[str]:
@@ -86,7 +106,7 @@ def is_heartbeat_alive_for_request(
     epoch = _normalized_lease_epoch(lease_epoch)
     with _active_heartbeat_lock:
         if attempt_id or epoch:
-            return (str(request_id), attempt_id, epoch) in _active_heartbeat_attempts
+            return (attempt_id, epoch) in _active_heartbeat_attempts.get(str(request_id), ())
         return request_id in _active_heartbeat_request_ids
 
 
@@ -132,53 +152,36 @@ def refresh_processing_lease_report(
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
 ) -> LeaseRefreshReport:
+    if not request_path.is_file():
+        return LeaseRefreshReport(False)
     paths = gateway_paths_from_root(_gateway_root_for_processing_path(request_path))
-    acquired_context = None
-    for attempt in range(3):
-        ctx = try_gateway_turn_transition(paths, request_id)
-        acquired = ctx.__enter__()
-        if acquired:
-            acquired_context = ctx
-            break
-        ctx.__exit__(None, None, None)
-        if attempt < 2:
-            time.sleep(0.03)
-
-    if acquired_context is None:
-        # 回合转换锁当前由其他操作持有；非阻塞跳过本拍心跳，避免线程拥塞
-        return LeaseRefreshReport(False, busy=True)
-
-    try:
-        read_report = read_json_file_report(request_path, context="gateway.lease.request.read")
+    with try_gateway_turn_transition(paths, request_id) as acquired:
+        if not acquired:
+            return LeaseRefreshReport(False, busy=True)
+        if not request_path.is_file():
+            return LeaseRefreshReport(False)
+        read_report = read_json_file_report(request_path, context="gateway.lease.request.read", blocking=False)
         if read_report.load_error is not None:
             return LeaseRefreshReport(False, read_report.load_error, busy=read_report.lock_busy)
         if not _lease_payload_matches_request(
-            read_report.payload,
-            request_path,
-            request_id,
-            worker_id=worker_id,
-            execution_attempt_id=execution_attempt_id,
-            lease_epoch=lease_epoch,
+            read_report.payload, request_path, request_id, worker_id=worker_id,
+            execution_attempt_id=execution_attempt_id, lease_epoch=lease_epoch,
         ):
             return LeaseRefreshReport(False)
-        matched_ref = [False]
+        matched = False
 
         def refresh(payload: dict) -> dict:
-            if not _lease_payload_matches_request(
-                payload,
-                request_path,
-                request_id,
-                worker_id=worker_id,
-                execution_attempt_id=execution_attempt_id,
-                lease_epoch=lease_epoch,
-            ):
-                return payload
-            matched_ref[0] = True
-            _update_lease_payload(payload, request_path, worker_id)
+            nonlocal matched
+            matched = _lease_payload_matches_request(
+                payload, request_path, request_id, worker_id=worker_id,
+                execution_attempt_id=execution_attempt_id, lease_epoch=lease_epoch,
+            )
+            if matched:
+                _update_lease_payload(payload, request_path, worker_id)
             return payload
 
         try:
-            update_json_file_atomic(request_path, refresh, require_existing=True)
+            update_json_file_atomic(request_path, refresh, require_existing=True, blocking=False)
         except FileNotFoundError:
             return LeaseRefreshReport(False)
         except (BlockingIOError, InterruptedError):
@@ -187,9 +190,7 @@ def refresh_processing_lease_report(
             _report_gateway_side_effect_error("gateway_lease_heartbeat", request_id, exc)
             error = runtime_error_report(exc, context="gateway.lease.request.update")
             return LeaseRefreshReport(False, {**error, "path": str(request_path)})
-        return LeaseRefreshReport(matched_ref[0])
-    finally:
-        acquired_context.__exit__(None, None, None)
+        return LeaseRefreshReport(matched)
 
 
 # LLM: Production requests live under root/requests/processing; focused tests may use a direct
@@ -213,7 +214,7 @@ def _lease_payload_matches_request(
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
 ) -> bool:
-    if not payload:
+    if not payload or payload.get("status", "processing") != "processing":
         return False
     if str(payload.get("id") or request_path.stem) != request_id:
         return False
@@ -290,7 +291,8 @@ def start_lease_heartbeat(
     epoch = _normalized_lease_epoch(lease_epoch)
     with _active_heartbeat_lock:
         _active_heartbeat_request_ids.add(request_id)
-        _active_heartbeat_attempts.add((request_id, attempt_id, epoch))
+        attempts = _active_heartbeat_attempts.setdefault(request_id, {})
+        attempts[(attempt_id, epoch)] = attempts.get((attempt_id, epoch), 0) + 1
     heartbeat = _LeaseHeartbeat(_HeartbeatLoopContext(
         agent, request_path, request_id, worker_id, attempt_id, epoch, stop_event, interval))
     heartbeat.start()
@@ -308,61 +310,78 @@ class _LeaseHeartbeat:
         self._done = threading.Event()
         self._pending: DeferredCall | None = None
         self._running = False
+        self._queued: Future | None = None
+        self._retry = RenewalRetryBudget()
+        home = getattr(getattr(context.agent, "home_paths", None), "owner_home_dir", None)
+        self._owner_key = Path(home).resolve() if isinstance(home, (str, Path)) else _gateway_root_for_processing_path(context.request_path)
         self._failures = 0
 
-    # 函数用途: 登记下一拍（停止后直接收尾）。
     def start(self) -> None:
         with self._gate:
-            if self.context.stop_event.is_set():
-                self._finish_locked()
-                return
-            pending = DeferredCall(self._submit)
-            self._pending = pending
-        LEASE_TICKS.start(pending, self.context.interval)
+            self._schedule_locked(self.context.interval)
 
-    # 函数用途: 到期时把续租投到共享续约池（到期堆线程不做 I/O）。
+    def _schedule_locked(self, delay: float) -> None:
+        if self.context.stop_event.is_set() or self._done.is_set():
+            self._finish_locked()
+            return
+        pending = DeferredCall(self._submit)
+        self._pending = pending
+        LEASE_TICKS.start(pending, delay)
+
     def _submit(self) -> None:
-        try:
-            LEASE_RENEWS.submit(copy_context().run, self._tick)
-        except RuntimeError:
-            self._finish()
-
-    # 函数用途: 在续约池里执行一拍续租，并按原失败阈值决定继续或停止。
-    def _tick(self) -> None:
         with self._gate:
             self._pending = None
             if self.context.stop_event.is_set() or self._done.is_set():
                 self._finish_locked()
                 return
+            try:
+                self._queued = try_submit_renewal(self._owner_key, self._tick)
+            except (RuntimeError, OSError) as exc:
+                _report_gateway_side_effect_error("heartbeat_submit", self.context.request_id, exc)
+                self._finish_locked()
+                return
+            if self._queued is None:
+                self._schedule_locked(self._retry.next_delay(self.context.interval))
+
+    def _tick(self) -> None:
+        with self._gate:
+            self._queued = None
+            if self.context.stop_event.is_set() or self._done.is_set():
+                self._finish_locked()
+                return
             self._running = True
         keep = False
+        delay = self.context.interval
         try:
-            ok, self._failures = _refresh_or_count_failure(
+            outcome, self._failures = _refresh_outcome(
                 self.context.request_path, self.context.request_id, self.context.worker_id,
                 self.context.execution_attempt_id, self.context.lease_epoch, self._failures)
-            keep = ok or not _should_stop_heartbeat(
-                self.context.agent, self.context.request_path, self.context.request_id, self._failures)
+            if outcome is LeaseRefreshOutcome.UNKNOWN:
+                delay = self._retry.next_delay(delay)
+                keep = True
+            else:
+                self._retry.reset()
+                keep = outcome is LeaseRefreshOutcome.RENEWED or not _should_stop_heartbeat(
+                    self.context.agent, self.context.request_path, self.context.request_id, self._failures)
         finally:
             with self._gate:
                 self._running = False
-                if not keep:
+                if keep:
+                    self._schedule_locked(delay)
+                else:
                     self._finish_locked()
-        if keep:
-            self.start()
-
-    # 函数用途: 加锁收尾。
-    def _finish(self) -> None:
-        with self._gate:
-            self._finish_locked()
 
     # 函数用途: 撤掉待触发的一拍，标记结束并注销活动登记（幂等）。
     def _finish_locked(self) -> None:
         if self._pending is not None:
             self._pending.cancel()
             self._pending = None
+        if self._queued is not None:
+            self._queued.cancel()
+            self._queued = None
         if not self._done.is_set():
-            self._done.set()
             _unregister_heartbeat(self.context)
+            self._done.set()
 
     def is_alive(self) -> bool:
         return not self._done.is_set()
@@ -379,9 +398,16 @@ class _LeaseHeartbeat:
 # 函数用途: 心跳结束时注销该请求尝试的活动登记。
 def _unregister_heartbeat(context: _HeartbeatLoopContext) -> None:
     with _active_heartbeat_lock:
-        _active_heartbeat_attempts.discard((context.request_id, context.execution_attempt_id, context.lease_epoch))
-        if not any(item[0] == context.request_id for item in _active_heartbeat_attempts):
-            _active_heartbeat_request_ids.discard(context.request_id)
+        attempts = _active_heartbeat_attempts.get(context.request_id)
+        if attempts is not None:
+            key = (context.execution_attempt_id, context.lease_epoch)
+            if attempts.get(key, 0) > 1:
+                attempts[key] -= 1
+            else:
+                attempts.pop(key, None)
+            if not attempts:
+                del _active_heartbeat_attempts[context.request_id]
+                _active_heartbeat_request_ids.discard(context.request_id)
 
 
 def _heartbeat_loop(context: _HeartbeatLoopContext) -> None:
@@ -426,14 +452,14 @@ def _should_stop_heartbeat(
     return True
 
 
-def _refresh_or_count_failure(
+def _refresh_outcome(
     request_path: Path,
     request_id: str,
     worker_id: str,
     execution_attempt_id: str,
     lease_epoch: int,
-    consecutive_failures: int,
-) -> tuple[bool, int]:
+    failures: int,
+) -> tuple[LeaseRefreshOutcome, int]:
     try:
         report = refresh_processing_lease_report(
             request_path,
@@ -442,16 +468,30 @@ def _refresh_or_count_failure(
             execution_attempt_id=execution_attempt_id,
             lease_epoch=lease_epoch,
         )
-        # LLM: 锁忙只跳过本拍，保留失败计数继续心跳；读写错误累计到原三次阈值，租约不匹配仍立即退出。
-        if report.busy:
-            return True, consecutive_failures
-        if not report.ok:
-            _report_lease_load_error(request_id, report.load_error)
-            return False, 0 if report.load_error is None else consecutive_failures + 1
-        return True, 0
     except Exception as exc:
         _report_gateway_side_effect_error("heartbeat", request_id, exc)
-        return False, consecutive_failures + 1
+        state = LeaseRefreshOutcome.ERROR
+    else:
+        state = report.outcome
+        if state is LeaseRefreshOutcome.ERROR:
+            _report_lease_load_error(request_id, report.load_error)
+    LEASE_RENEWS.count(state.value)
+    if state is LeaseRefreshOutcome.UNKNOWN:
+        return state, failures
+    return state, failures + 1 if state is LeaseRefreshOutcome.ERROR else 0
+
+
+def _refresh_or_count_failure(
+    request_path: Path,
+    request_id: str,
+    worker_id: str,
+    execution_attempt_id: str,
+    lease_epoch: int,
+    consecutive_failures: int,
+) -> tuple[bool, int]:
+    state, failures = _refresh_outcome(
+        request_path, request_id, worker_id, execution_attempt_id, lease_epoch, consecutive_failures)
+    return state in (LeaseRefreshOutcome.RENEWED, LeaseRefreshOutcome.UNKNOWN), failures
 
 
 def _report_lease_load_error(request_id: str, load_error: dict | None) -> None:
