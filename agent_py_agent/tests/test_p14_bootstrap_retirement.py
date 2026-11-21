@@ -62,7 +62,10 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 paths = gateway_paths_from_root(Path(observed["root"]))
 observed["scope_after_exit"] = io.gateway_lock_writers_drained(paths)
 observed["stop"] = io.read_json_file(paths.state)["standalone_stop"]
-Path(output).write_text(json.dumps(observed))
+output_path = Path(output)
+staged = output_path.with_suffix(".tmp")
+staged.write_text(json.dumps(observed))
+staged.replace(output_path)
 if mode == "stay-alive":
     sys.stdin.readline()
 """
