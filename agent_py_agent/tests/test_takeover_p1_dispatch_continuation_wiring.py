@@ -18,11 +18,9 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServerParams,
 )
 from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
+from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-from agent_py_agent.agent.gateway_parts.queue_service import (
-    ensure_gateway_folders,
-    gateway_terminal_exists,
-)
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_continuation import read_model_wait_closeout
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_layout import home_paths
