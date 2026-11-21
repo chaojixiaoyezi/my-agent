@@ -95,10 +95,9 @@ def _settled_replay(paths):
 
 
 def _seal(paths):
-    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
-
     from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
     _, identity = _old_birth(True)
     _write_stop_fact(paths, identity=identity)
