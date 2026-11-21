@@ -1515,6 +1515,8 @@ def _business_view_call(services, service, action, params, actor, call):
     if params.get('cursor') and view.generation(first_scope) != generation:
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_generation_changed_during_read'})
     result = snapshot.data if snapshot is not None else {'items': [], 'next_cursor': None, 'coverage': 'unknown'}
+    if params.get('cursor') and result.get('coverage') == 'expired':
+        raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_source_projection_changed'})
     if action == 'background_agents.list':
         rows = result['items']
         result['items'] = _current_roster_rows(service, actor, rows)
