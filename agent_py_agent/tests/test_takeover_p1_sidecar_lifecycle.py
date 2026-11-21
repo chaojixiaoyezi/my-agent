@@ -179,6 +179,7 @@ def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, ex
     from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.processing.mkdir(parents=True)
     request_id, request_path, _response = submit_gateway_ask(paths, params=GatewayAskParams(prompt="恢复模型等待"))
     claim = claim_request(paths, request_path)
     assert claim is not None
