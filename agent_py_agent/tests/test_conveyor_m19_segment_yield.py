@@ -61,21 +61,26 @@ def test_slow_owner_planning_interleaves_submission(monkeypatch, slots):
     supervisor, clock, events = _supervisor_with_ready_owners(monkeypatch, slots=slots, owners=64)
     durations = []
     counts = []
-    for _ in range((64 + slots - 1) // slots):
+    submitted = []
+    for _ in range(64):
+        if len(submitted) >= 64:
+            break
         started = clock[0]
         supervisor._submit_ready_thread_ticks()
         durations.append(clock[0] - started)
         counts.append(getattr(supervisor, "_thread_submit_counts", None))
         assert len(supervisor._inflight) <= slots
         supervisor._inflight.clear()
+        submitted = [owner for operation, owner in events if operation == "submit"]
 
     assert events.index(("submit", "base")) < events.index(("plan", "owner-63"))
-    assert [owner for operation, owner in events if operation == "submit"] == [
-        "base", *supervisor._owner_schedulers,
-    ]
-    assert counts == [(min(slots, 64), min(slots, 64))] * len(durations)
-    assert max(durations) == pytest.approx(min(slots, 64) * 0.05)
-    assert max(durations) < 5.0
+    assert submitted[:64] == ["base", *supervisor._owner_schedulers]
+    assert all(segments == planned for segments, planned in counts)
+    # 60-TUI 2.8：每拍规划受阶段预算约束，预算在 owner 之间检查，最多超出一个 owner 的规划时长；
+    # 空槽多于预算内能规划的 owner 时，剩余 owner 由后续拍从游标处继续。
+    assert max(durations) <= loops._THREAD_PLAN_STAGE_BUDGET_SECONDS + 0.05 + 1e-9
+    if slots < 64:
+        assert counts == [(slots, slots)] * len(durations)
 
 
 def test_each_owner_gets_a_slot_before_any_second_thread(monkeypatch):
@@ -103,7 +108,12 @@ def test_partial_pass_fills_free_slots_then_rotates_to_unvisited_owners(monkeypa
 
 
 def test_slow_gateway_tick_reports_segment_counters(monkeypatch, caplog):
-    supervisor, _, _ = _supervisor_with_ready_owners(monkeypatch, slots=128, owners=64)
+    supervisor, clock, _ = _supervisor_with_ready_owners(monkeypatch, slots=128, owners=64)
+
+    def slow_base_plan(**_kwargs):  # 单个 owner 的规划无法被打断；阶段预算在 owner 之间生效
+        clock[0] += 1.2
+
+    supervisor._base_scheduler.prepare_tick = slow_base_plan
     supervisor._maybe_write_heartbeat = lambda: None
     supervisor._maybe_seed_wake_pending_owners = lambda: None
     supervisor._collect_finished_ticks = list
@@ -114,7 +124,7 @@ def test_slow_gateway_tick_reports_segment_counters(monkeypatch, caplog):
     monkeypatch.setattr(loops, "restart_draining", lambda: False)
 
     assert supervisor.tick() is False
-    assert "segments=64 candidates_planned=64 submit_ms=3200" in caplog.text
+    assert "segments=1 candidates_planned=1 submit_ms=1200" in caplog.text
 
 
 def _load_budget_config(tmp_path, *, days=3, entries=17, ms=9):

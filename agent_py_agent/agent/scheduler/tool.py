@@ -501,7 +501,7 @@ class ScheduleTool(BaseTool):
             if getattr(getattr(self.agent, "home_paths", None), "owner_kind", "") == "group":
                 jobs = _visible_jobs(self.agent, repository.list_jobs()[0])
                 ids={job['job_id'] for job in jobs}
-                runs=repository._valid_runs(repository._store_snapshot())[0]
+                runs=repository._valid_runs(repository._store_snapshot(readonly=True))[0]
                 facts.update(active_jobs=sum(j["status"] == "active" for j in jobs), paused_jobs=sum(j["status"] == "paused" for j in jobs),
                     active_runs=sum(run['job_id'] in ids for run in runs),
                     schedule_kinds=sorted({rule['schedule']['kind'] for job in jobs for rule in job.get('rules') or [job]}))

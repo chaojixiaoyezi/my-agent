@@ -93,6 +93,24 @@ def background_stop_guard(store, scope):
         yield matches
 
 
+# LLM: 60-TUI 2.9：前台请求被重排（供应商瞬时失败让出执行槽、租约回收）后，同一请求会以新 claim/attempt 重新认领。
+#   用户对原请求发出的停止仍指向这个请求本身：只在两侧都是前台请求、同线程、同请求号时改绑到当前代次，
+#   并留下原快照供诊断；请求号不同（下一回合）或后台任务的新工作片仍按原规则拒绝，绝不改投。插话与中断不走此路。
+# 函数用途: 把停止绑定到原请求跨重排的当前代次，返回改绑后的作用域或空。
+def rebind_stop_to_original_request(scope, target):
+    expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
+    if expected is None or expected.kind != "request" or target.kind != "request":
+        return None
+    if (expected.thread_id, expected.turn_id) != (target.thread_id, target.turn_id):
+        return None
+    if str(scope.metadata.get("expected_turn_id") or expected.turn_id) != target.turn_id:
+        return None
+    return fast_replace(scope, metadata={
+        **scope.metadata, "expected_turn_id": target.turn_id, "expected_execution": target.to_dict(),
+        "original_expected_execution": expected.to_dict(),
+    })
+
+
 # LLM: 优先实际执行者；旧客户端显式指定等待请求仍由原 request 取消入口处理，不传播到后台任务。
 # 函数用途: 选择真实前台/后台进行停止，无执行者时返回空交给原空闲任务与遗留资源控制。
 def execute_running_stop(agent, paths, scope, command):
@@ -116,6 +134,8 @@ def execute_running_stop(agent, paths, scope, command):
                 return requeued
         return _execution_changed_result("stop", str(scope.metadata.get("expected_turn_id") or ""))
     bound = bind_execution_scope(scope, target)
+    if bound is None and command.operation != "interrupt":
+        bound = rebind_stop_to_original_request(scope, target)
     if bound is None:
         if "expected_execution" in scope.metadata:
             return _execution_changed_result("stop", str(scope.metadata.get("expected_turn_id") or ""))
@@ -129,5 +149,5 @@ def execute_running_stop(agent, paths, scope, command):
 
 __all__ = [
     "resolve_execution_control", "bind_execution_scope", "execution_scope_guard",
-    "background_stop_guard", "execute_running_stop",
+    "background_stop_guard", "execute_running_stop", "rebind_stop_to_original_request",
 ]

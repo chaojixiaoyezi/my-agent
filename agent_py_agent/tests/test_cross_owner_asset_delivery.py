@@ -1257,12 +1257,16 @@ def test_round4_snapshot_recovers_journal_created_before_read_lock(kit, monkeypa
             yield
 
     monkeypatch.setattr(workspace_assets, '_read_lock', crash_before_read_lock)
-    try:
-        jobs, errors = repo.list_jobs()
-    except Exception as error:
-        pytest.fail(f'普通读取应当恢复pending，而非抛出{type(error).__name__}')
+    # 60-TUI 2.3：只读快照不恢复批量；读锁内见到崩溃遗留批量即报结构化 pending，批量留给调度拍（写口）恢复。
+    from agent_py_agent.agent.scheduler.repository import SchedulerStateError
+    with pytest.raises(SchedulerStateError) as caught:
+        repo.list_jobs()
+    assert caught.value.error_code == 'SCHEDULER_ASSET_RECOVERY_REQUIRED' and 'asset_batch_pending' in str(caught.value)
+    assert injected and (kit.alice / '.asset-batch.json').exists()
+    assert repo.recover_pending_asset_batch() == [True]
+    jobs, errors = repo.list_jobs()
     assert not errors and {row['job_id'] for row in jobs} == {other['job_id']}
-    assert injected and not (kit.alice / '.asset-batch.json').exists()
+    assert not (kit.alice / '.asset-batch.json').exists()
 
 
 def test_round4_toggle_commit_history_failure_is_replayed_without_rollback(kit, monkeypatch):
@@ -1288,6 +1292,8 @@ def test_round4_toggle_commit_history_failure_is_replayed_without_rollback(kit, 
         with pytest.raises(OSError, match='synthetic history'):
             kit.service.toggle_asset('local/alice', 'monitor', identifier, False)
     assert (kit.alice / '.asset-batch.json').exists()
+    # 60-TUI 2.3：只读不重放已提交批量的历史；由调度拍（写口）恢复后再读。
+    assert repo.recover_pending_asset_batch() == [True]
     assert repo.get_job(identifier)['enabled'] is False
     history = [json.loads(line) for line in repo.history_path.read_text().splitlines()]
     assert len([row for row in history if row['run_id'] == run['run_id']]) == 1
@@ -1308,6 +1314,8 @@ def test_round4_toggle_hard_exit_after_commit_decision_replays_history(kit):
     journal = json.loads((kit.alice / '.asset-batch.json').read_text())
     assert journal['committed'] is True and journal['scheduler_history']
     assert json.loads(repo.store_path.read_text())['jobs'][identifier]['enabled'] is False
+    # 60-TUI 2.3：只读不重放已提交批量的历史；由调度拍（写口）恢复后再读。
+    assert repo.recover_pending_asset_batch() == [True]
     assert repo.get_job(identifier)['enabled'] is False
     rows = [json.loads(line) for line in repo.history_path.read_text().splitlines()]
     assert len([row for row in rows if row['run_id'] == run['run_id']]) == 1

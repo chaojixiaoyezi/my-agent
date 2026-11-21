@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,16 @@ def _damage(index, damage='missing'):
     elif damage == 'no_schema':
         with sqlite3.connect(index) as connection:
             connection.execute('CREATE TABLE unrelated(value TEXT)')
+
+
+# 60-TUI 2.4：读路径只请求后台重建并返回可重试的忙；轮询到重建落定为止。
+def _read_until_settled(path, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        report = read_json_file_report(path)
+        if not report.lock_busy or time.monotonic() >= deadline:
+            return report
+        time.sleep(0.02)
 
 
 def _cold_bytes(paths):
@@ -65,13 +77,24 @@ def sealed(tmp_path):
 
 
 @pytest.mark.parametrize('damage', ['missing', 'empty', 'no_schema'])
-def test_reader_rebuilds_exact_locator_once_and_preserves_cold_bytes(sealed, damage):
+def test_reader_rebuilds_exact_locator_once_and_preserves_cold_bytes(sealed, damage, monkeypatch):
     paths, index, originals, rows, cold = sealed
     _damage(index, damage)
+    rebuilders = []
+    real_rebuild = archive._rebuild_receipt_index
 
-    # 原在途 response 不在归档里；它也必须能先修索引再正常返回“尚无答复”。
-    pending = read_json_file_report(paths.responses / 'inflight.json')
+    def recording_rebuild(*args, **kwargs):
+        rebuilders.append(threading.current_thread())
+        return real_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(archive, '_rebuild_receipt_index', recording_rebuild)
+
+    # 2.4：读口不再自己重建，先得到可重试的忙；后台单飞重建落定后在途 response 正常返回“尚无答复”。
+    first = read_json_file_report(paths.responses / 'inflight.json')
+    assert first.payload == {} and first.lock_busy and first.load_error is not None
+    pending = _read_until_settled(paths.responses / 'inflight.json')
     assert pending.payload == {} and pending.load_error is None and not pending.lock_busy
+    assert rebuilders and threading.main_thread() not in rebuilders, '索引重建不能发生在读线程上'
     rebuilt = index.stat()
     assert _rows(index) == rows
     assert rebuilt.st_mode & 0o777 == 0o600
@@ -105,7 +128,8 @@ def test_reader_losing_rebuild_election_reports_retryable_lock_busy(sealed):
         with pytest.raises(BlockingIOError):
             archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json')
         assert not index.exists()
-    assert not read_json_file_report(paths.responses / 'inflight.json').lock_busy
+    settled = _read_until_settled(paths.responses / 'inflight.json')
+    assert not settled.lock_busy and settled.load_error is None
     assert _rows(index) == rows
 
 

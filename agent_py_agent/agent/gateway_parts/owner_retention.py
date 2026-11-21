@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -39,6 +40,11 @@ _RECEIPT_MAX_FILE_BYTES = 1_048_576
 # 终态回执单个不可变归档段允许累积的最大字节数。
 _RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
 _RECEIPT_SCANS: OrderedDict = OrderedDict()
+# 读路径请求的后台索引重建失败（非选举落败）后，同一 Gateway 根在这么多秒内不再为读者重复调度重建。
+_RECEIPT_INDEX_REPAIR_RETRY_SECONDS = 30.0
+# Gateway 根 -> [后台重建线程, 最近一次失败的单调时刻]；根只有一两个，不需淘汰。
+_RECEIPT_INDEX_REPAIRS: dict[str, list] = {}
+_RECEIPT_INDEX_REPAIRS_LOCK = threading.Lock()
 
 
 class _ReceiptScan:
@@ -345,6 +351,61 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
         if descriptor >= 0:
             os.close(descriptor)
         os.close(directory)
+
+
+# LLM: 只读判定：已提交 manifest 存在、而索引缺失或表结构不兼容（空库、无表、缺列）才算可由重建恢复；
+#   打不开或页损坏属于损坏，只由授权封存维护隔离后重建，读者不得请求。
+# 函数用途: 判断收据索引是否处于可由后台重建恢复的缺失/不兼容状态。
+def _receipt_index_rebuildable(paths) -> bool:
+    index = paths.root / 'archive' / 'receipts-index.sqlite3'
+    if not (index.parent / 'receipts-manifest.json').exists() or index.is_symlink():
+        return False
+    if not index.exists():
+        return True
+    try:
+        connection = sqlite3.connect(index.absolute().as_uri() + '?mode=ro', uri=True, timeout=0.05)
+        try:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
+        finally:
+            connection.close()
+    except sqlite3.DatabaseError:
+        return False
+    return not {'path', 'segment', 'offset', 'length', 'digest'} <= columns
+
+
+# LLM: 2.4 读路径不修索引：只把重建交给单飞后台线程，与封存维护共用 receipts-maintenance 选举锁（忙即让给持锁者）。
+#   返回 True 表示重建已在进行或刚调度（读者按“重建中”可重试）；近期重建失败或不属可重建状态返回 False，读者保留原错误。
+# 函数用途: 为读路径请求一次异步收据索引重建。
+def request_receipt_index_repair(paths) -> bool:
+    if not _receipt_index_rebuildable(paths):
+        return False
+    key = str(paths.root.absolute())
+    with _RECEIPT_INDEX_REPAIRS_LOCK:
+        state = _RECEIPT_INDEX_REPAIRS.setdefault(key, [None, None])
+        worker, failed_at = state
+        if worker is not None and worker.is_alive():
+            return True
+        if failed_at is not None and time.monotonic() - failed_at < _RECEIPT_INDEX_REPAIR_RETRY_SECONDS:
+            return False
+        worker = threading.Thread(target=_repair_receipt_index, args=(paths, state),
+                                  name='gateway-receipt-index-repair', daemon=True)
+        state[0] = worker
+        worker.start()
+    return True
+
+
+# 函数用途: 后台线程体：持维护选举锁重建索引；落败让给持锁者，其它失败记时以免读者轮询时反复重建。
+def _repair_receipt_index(paths, state):
+    failed = None
+    try:
+        with locked_json_path(paths.root / 'archive' / 'receipts-maintenance', blocking=False):
+            _receipt_index(paths, writable=True).close()
+    except BlockingIOError:
+        pass
+    except Exception:  # noqa: BLE001 重建失败只延后重试，原坏证据由 _rebuild_receipt_index 自己保留
+        failed = time.monotonic()
+    with _RECEIPT_INDEX_REPAIRS_LOCK:
+        state[1] = failed
 
 
 # LLM: 只核规范路径在已提交封存索引中是否存在，不读段正文；索引损坏原样失败关闭，不能当作不存在。

@@ -30,17 +30,79 @@ def checked_creation_capacity(
     try:
         slots, limits = available_creation_slots(agent)
     except SubagentCapacityStateError as exc:
-        return ToolHandlerOutcome(
-            "create_subagents",
-            False,
-            f"当前无法读取权威子代理容量状态（{exc}）；本批没有创建任何子代理。"
-            "请核实容量账本可读、父代理记录完整后再重试，不要原样盲目重试。",
-            error_code="SUBAGENT_CAPACITY_UNAVAILABLE",
-            effect_outcome="not_started",
-        )
+        return _capacity_unavailable_result(exc)
     if limits.get("descendants_forbidden"):
         return subagent_quota_result(1, 0, limits)
     return slots, limits
+
+
+# 函数用途: 生成权威容量读不到时的整批未启动回执。
+def _capacity_unavailable_result(exc: Exception) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        "create_subagents",
+        False,
+        f"当前无法读取权威子代理容量状态（{exc}）；本批没有创建任何子代理。"
+        "请核实容量账本可读、父代理记录完整后再重试，不要原样盲目重试。",
+        error_code="SUBAGENT_CAPACITY_UNAVAILABLE",
+        effect_outcome="not_started",
+    )
+
+
+# LLM: 60-TUI L40：只有 owner 级上限要跨项目整批预留——owner 策略 max_subagents、max_active_agents（主代理占一个），
+#   以及没有根任务时按 owner 计的会话上限；根任务、单次与累计上限仍由根创建锁内的原检查负责。
+#   没有正式 manager 或没有 owner 范围（本地非托管）时返回空，调用方沿用原项目内检查。
+# 函数用途: 返回需要在 owner 短事务里核对的各 owner 级上限。
+def owner_capacity_caps(agent: object) -> dict[str, int]:
+    from ...subagents.manager import SubAgentManager
+    from ...subagents.services.persistence.owner_capacity import owner_capacity_dir
+
+    manager = getattr(agent, "subagents", None)
+    if not isinstance(manager, SubAgentManager) or owner_capacity_dir(manager) is None:
+        return {}
+    owner_policy = getattr(agent, "owner_policy", None)
+    caps: dict[str, int] = {}
+    owner_cap = _positive_limit(getattr(owner_policy, "max_subagents", 0))
+    if owner_cap:
+        caps["owner_cap"] = owner_cap
+    active_agent_cap = _positive_limit(getattr(owner_policy, "max_active_agents", 0))
+    if active_agent_cap:
+        caps["active_agent_cap"] = active_agent_cap - 1
+    session_cap = _configured_max_subagents(agent)
+    if session_cap and not _current_root_task_id(agent):
+        caps["session_cap"] = session_cap
+    return caps
+
+
+# LLM: 在根创建锁与版本核对之前调用；超任一 owner 级上限整批拒绝、不截断；账本、owner 锁或任一项目索引不可用同原容量
+#   不可读回执，都是 not_started。无需预留时返回 None。
+# 函数用途: 为根创建整批预留 owner 级名额，返回预留对象或结构化拒绝。
+def reserve_owner_creation_capacity(
+    agent: object,
+    caps: dict[str, int],
+    count: int,
+    run_ids: list[str],
+):
+    from ...subagents.services.persistence.owner_capacity import reserve_owner_batch
+
+    if not caps or count <= 0:
+        return None
+    try:
+        decision = reserve_owner_batch(agent.subagents, count=count, run_ids=run_ids, caps=caps)
+    except Exception as exc:  # noqa: BLE001 owner 级占用读不到时不能按零占用放行
+        return _capacity_unavailable_result(exc)
+    if decision is None:
+        return None
+    if decision.admitted:
+        return decision.reservation
+    owner_policy = getattr(agent, "owner_policy", None)
+    limits = {name: value for name, value in (
+        ("session_cap", caps.get("session_cap", 0)),
+        ("owner_cap", caps.get("owner_cap", 0)),
+        ("active_agent_cap", _positive_limit(getattr(owner_policy, "max_active_agents", 0)) if "active_agent_cap" in caps else 0),
+    ) if value}
+    limits.update(owner_active=decision.owner_active, owner_reserved=decision.reserved,
+                  owner_reclaimed=decision.reclaimed)
+    return subagent_quota_result(count, decision.available, limits)
 
 
 # LLM: ``max_subagents`` is root-session scoped like 会话运行时 AgentControl;
@@ -311,6 +373,8 @@ __all__ = [
     "available_creation_slots",
     "checked_creation_capacity",
     "cumulative_created_child_count",
+    "owner_capacity_caps",
     "parent_delegation_constraints",
+    "reserve_owner_creation_capacity",
     "subagent_quota_result",
 ]

@@ -32,6 +32,7 @@ from ....io.sqlite_connection import TrackedSQLiteConnection
 from ....io.sqlite_pool import PooledSqlite
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
+from ...coordination import note_creation_commit
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     SUBAGENT_ENDED_STATUSES,
@@ -263,6 +264,9 @@ class SubagentRunIndex:
             if write:
                 raise PermissionError("read-only subagent run index")
             return self._connect_existing()
+        if write:
+            # A18：持创建锁事务里的任何索引写都算真实提交，退出锁时才推进创建代次；锁外写者不推进。
+            note_creation_commit(self.workspace)
         return self._pool.checkout(write=write)
 
     def _connect_existing(self):
@@ -297,6 +301,12 @@ class SubagentRunIndex:
                 _verify_sqlite_files(self.workspace, self.path, root, files)
                 if self.read_only:
                     db.execute("PRAGMA query_only=ON").close()
+                else:
+                    # 2.1：写者改用 WAL，读者不再被提交中的写事务挡住；持久设置，并发连接占用时留待下次打开再试。
+                    try:
+                        db.execute("PRAGMA journal_mode=WAL").close()
+                    except sqlite3.OperationalError:
+                        pass
                 return db
             except BaseException:
                 db.close()
@@ -449,10 +459,10 @@ class SubagentRunIndex:
 
     # LLM: 参数全来自宿主结构化身份；UNION 消除多个谱系键命中的同一 run。
     # 函数用途: 生成同时供请求列表与容量计数使用的唯一谱系选择器。
-    def _selection(self, scope_ids, request_key, epoch):
+    def _selection(self, scope_ids, request_key, epoch, columns="r.run_id"):
         scopes = sorted(scope_ids)
         placeholders = ",".join("?" for _ in scopes)
-        sql = ("SELECT r.run_id FROM runs r JOIN (SELECT run_id FROM membership WHERE kind='lineage' "
+        sql = (f"SELECT {columns} FROM runs r JOIN (SELECT run_id FROM membership WHERE kind='lineage' "
                f"AND scope_id IN ({placeholders}) UNION SELECT run_id FROM membership "
                "WHERE kind='request' AND scope_id=?) m ON m.run_id=r.run_id")
         params = [*scopes, request_key]
@@ -494,6 +504,22 @@ class SubagentRunIndex:
             self._require_scope_complete(db, scope_ids, request_key)
             sql, params = self._selection(scope_ids, request_key, epoch)
             return [row[0] for row in db.execute(sql + " ORDER BY r.updated DESC,r.run_id", params)]
+
+    # LLM: 2.1 只读选择：覆盖不全仍拒绝；同一读事务返回本作用域已提交 id 与未结 id（含尚无成员行、归属未知的新 run），
+    #   未结 id 由调用方按 pending 报告，不当作缺失或已发表，也不在读路径上等恢复。
+    # 函数用途: 返回指定请求或根任务的已提交候选 id 及未结 id。
+    def request_ids_with_pending(self, scope_ids, request_key, epoch) -> tuple[list[str], list[str]]:
+        with self.connect() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            sql, params = self._selection(scope_ids, request_key, epoch, columns="r.run_id,r.pending")
+            committed, pending = [], []
+            for run_id, is_pending in db.execute(sql + " ORDER BY r.updated DESC,r.run_id", params):
+                (pending if is_pending else committed).append(run_id)
+            pending.extend(row[0] for row in db.execute(
+                "SELECT r.run_id FROM runs r INDEXED BY runs_pending WHERE r.pending=1 AND NOT EXISTS "
+                "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id)"))
+            return committed, sorted(set(pending))
 
     def recovery_ids(self, *, after: str = "", limit: int) -> tuple[list[str], str]:
         """只分页读取活跃集与结构化未结交付，终态历史不进入恢复热路。"""

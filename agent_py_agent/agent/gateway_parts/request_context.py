@@ -1,13 +1,18 @@
 # LLM: preflight 先解析 canonical thread；车道内原读取后可执行内部观察钩子，再按 repair、索引、Compact、历史、任务取快照。
 # 同片展示和延迟Compact来源只在原请求内存传递；defer只跳过摘要和提交，不跳过repair、索引及作用域读取。
+# 60TUI-2.5：repair 一步只做无锁只读核验；去重索引追平交本模块的后台单飞执行者；改正文的补交（旧格式包导入、
+#   待补交行写回）仍由用户消息落账时的原有界片完成并由它检出变化，请求只报部分覆盖。
 # 模块用途: 准备会话与目录事实并冻结同源压缩历史；补交历史、索引与模型调用保持原权限。
 from __future__ import annotations
 
 import logging
 import os
+import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -39,12 +44,14 @@ from ..conversation.learning_source import (
 )
 from ..conversation.models import PREVIOUS_USER_TURN_PREVIEW_MAX_CHARS, PreviousUserTurn
 from ..conversation.verbose import effective_verbose_level, initial_verbose_settings
+from ..io.sqlite_scope import sqlite_connection_factory
 from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
 from ..runtime_errors import runtime_error_report
 from . import request_binding, request_history
+from .history_ledger import GatewayHistoryLedger
 from .stream_events import CONTEXT_USAGE_SCHEMA
 from .workspace_scope import gateway_request_workspace_scope, path_is_within
 
@@ -57,6 +64,17 @@ logger = logging.getLogger(__name__)
 
 # 上下文最近任务工作区最多保留 4 个：只给模型最近几个可续做的现场。
 _MAX_RECENT_TASK_WORKSPACES_COUNT = 4
+# 后台单次去重索引追平（同一线程连续多片）的墙钟上限：与原请求内修复循环的 30 秒同一刻度，超时留给下一次调度续做。
+_BACKGROUND_REPAIR_BUDGET_SECONDS = 30.0
+# 只读核验读修复账本的 SQLite 忙等上限：读不到就按“未核验”处理，绝不在请求路径上久等写锁。
+_LEDGER_READ_TIMEOUT_SECONDS = 0.25
+
+# 后台去重索引追平执行者的单飞状态：键为 (存储根, 线程)；全部只在 _HISTORY_REPAIR_LOCK 下读写。
+_HISTORY_REPAIR_LOCK = threading.Lock()
+_HISTORY_REPAIR_QUEUE: OrderedDict[tuple[str, str], object] = OrderedDict()
+_HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
+_HISTORY_REPAIR_WORKER: threading.Thread | None = None
+_HISTORY_REPAIR_IDLE = threading.Condition(_HISTORY_REPAIR_LOCK)
 
 # 只用于表达读取窗口范围的提示码，不算上下文降级，不触发 GATEWAY_CONTEXT_DEGRADED 告警。
 _COVERAGE_ONLY_WARNINGS = frozenset({"task_context_window"})
@@ -224,6 +242,16 @@ class GatewayConversationContext:
     compact_source: ConversationCompactSource | None = field(default=None, repr=False)
     load_warnings: tuple[dict, ...] = ()
     prep_steps_ms: dict[str, float] = field(default_factory=dict, kw_only=True, repr=False)
+    # LLM: 60TUI-2.5：由 load_warnings 中会降低上下文完整性的项投影成结构化原因（来源、错误码、错误类型、覆盖），
+    #   不含正文；仅覆盖说明类告警（task_context_window）不算降级。调用方与日志据此区分降级上下文与完整上下文。
+    # 字段用途: 本轮上下文部分覆盖的结构化原因；空元组即完整覆盖。
+    partial_reasons: tuple[dict[str, str], ...] = field(default=(), kw_only=True)
+
+    # LLM: 只由 partial_reasons 推出，不另存第二份事实。
+    # 函数用途: 返回本轮上下文覆盖级别：complete 或 partial。
+    @property
+    def coverage(self) -> str:
+        return "partial" if self.partial_reasons else "complete"
 
 
 class _GatewayLoadErrors(list):
@@ -372,23 +400,182 @@ def preflight_gateway_conversation(
     )
 
 
-# LLM: 首片沿原有界切片；可延期的首次加载照旧只跑一片再交回队列。已运行模型/工具的同轮重载不能延期，
-#   只在每片都有结构化推进、无阻断错误、未被停止且未到时限时继续同一修复；就绪判据不放宽，
-#   中间片的“未追平”告警不带进已就绪的上下文。
-# 函数用途: 运行会话历史修复并返回最后一片进度，让同轮溢出重载不因可追平的索引重建而整轮失败。
-def _repair_gateway_history(inputs, store, thread_id, load_errors, *, budget_seconds=30.0):
+# LLM: 60TUI-2.5：请求路径不再同步运行历史修复循环（原 30 秒切片循环与账本排他锁都在这里，60 TUI 时单步 14 秒）。
+#   先无锁只读核验：没有待补交修复即按已核验原文继续（完整覆盖），去重索引未追平时交后台单飞追平。有待补交或读不清时
+#   本轮按已持久的原文继续并登记 history_repair_pending 部分覆盖原因（reason 为具体原因码），待补交行不在后台写回：
+#   用户消息落账时的原有界片照旧导入、写回并据本片写回或旧格式目录戳变化检出 CONTEXT_CHANGED，重排后重载，主模型
+#   不会带着缺行的上下文运行。不读请求 JSON，不触发其它重建。
+# 函数用途: 返回本轮读取历史所依据的修复进度；核验不过时登记部分覆盖原因，只把去重索引追平交后台，不在请求内修复。
+def _repair_gateway_history(store, thread_id, load_errors):
+    verified, cause = _verified_history_progress(store, thread_id)
+    if verified is not None:
+        if verified.get("index_ready") is not True:
+            # 读取已完整；只把去重索引追平交后台，让本轮稍后的落账能直接去重提交。
+            _schedule_history_repair(store, thread_id)
+        return verified
+    # 落账片要先有追平的索引才能写回待补交行；先交后台追平，缩短落账片在账本锁内的时间。
+    _schedule_history_repair(store, thread_id)
+    _degrade(load_errors, {
+        "code": "history_repair_pending", "context": "gateway.conversation.history_repair", "coverage": "partial",
+        "reason": cause,
+    })
+    root = getattr(getattr(store, "storage", None), "root", None)
+    stamp = request_history._legacy_source_stamp(Path(root) / "message_repairs") if root is not None else None
+    return {"repair_thread_id": thread_id, "legacy_source_stamp": stamp, "repairs_remaining": True,
+            "repair_error": False, "verified_read_only": False, "history_repair_deferred": True,
+            "history_repair_cause": cause}
+
+
+# LLM: 只读：不取账本 flock、不开写事务、不封尾、不导入或删除修复包；读不清（锁忙、坏库、目录不可读）一律按未核验，
+#   由调用方报告部分覆盖，不能把读不清当成完整。去重索引是否追平不影响读取完整性，只如实放进 index_ready（未追平时调用方
+#   交后台追平，供本轮稍后的落账直接去重）；legacy_source_stamp 与原修复进度同口径，供用户消息落账比较。
+# 函数用途: 无锁核对某线程是否还有待补交的历史修复；返回 (已核验进度或 None, 未核验原因码)。
+def _verified_history_progress(store: object, thread_id: str) -> tuple[dict[str, object] | None, str]:
+    root = getattr(getattr(store, "storage", None), "root", None)
+    if root is None or not thread_id:
+        return None, "history_state_unreadable"
+    repair_dir = Path(root) / "message_repairs"
+    try:
+        stamp = request_history._legacy_source_stamp(repair_dir)
+        if stamp is not None and _legacy_repairs_present(repair_dir):
+            return None, "legacy_repairs_pending"
+        ledger = GatewayHistoryLedger(store)
+        pending, coverage = _ledger_read_state(ledger.path, thread_id) if ledger.path.exists() else (False, None)
+        if pending:
+            return None, "queued_repairs_pending"
+        index_ready = coverage is not None and tuple(coverage) == tuple(ledger._snapshot(thread_id))
+    except (OSError, sqlite3.Error):
+        return None, "history_state_unreadable"
+    return {
+        "repair_thread_id": thread_id, "legacy_complete": True, "legacy_source_stamp": stamp,
+        "legacy_entries_advanced": 0, "repairs_imported": 0, "repairs_consumed": 0, "transcript_appended": 0,
+        "repairs_remaining": False, "index_ready": index_ready, "repair_error": False, "repair_error_code": "",
+        "visited_entries": 0, "visited_bytes": 0, "verified_read_only": True,
+    }, ""
+
+
+# LLM: 与 legacy_repair_page 同一判据：目录下直接的 *.json 常规文件才是待导入修复包，隔离子目录等其它项不算。
+# 函数用途: 判断旧格式修复目录里是否还有待导入的修复包，看到第一个就停。
+def _legacy_repairs_present(repair_dir: Path) -> bool:
+    try:
+        with os.scandir(repair_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                    return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+# LLM: URI 只读打开（WAL 下读者不等写者），一个连接读待补交与覆盖行；表缺失视为空账本，其余 SQLite 错误原样上抛
+#   给核验方按未核验处理。覆盖行与 GatewayHistoryLedger.catch_up 的有效判据同一组字段（identity、cursor、stamp）。
+# 函数用途: 只读查询修复账本里该线程是否还有待补交消息，并取其去重索引覆盖行。
+def _ledger_read_state(path: Path, thread_id: str) -> tuple[bool, tuple[object, ...] | None]:
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=_LEDGER_READ_TIMEOUT_SECONDS,
+                                 factory=sqlite_connection_factory())) as conn:
+        try:
+            pending = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()
+            coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return False, None
+            raise
+    return pending is not None, coverage
+
+
+# LLM: 单飞：同一 (存储根, 线程) 已排队时只合并不重复；正在追平时只合并成一次后续补跑（追平中途新落的原文不会
+#   因“已在跑”被漏掉），同一线程永不并发。全进程只有一个后台执行者按 FIFO 串行追平（各线程追平本来就在同一账本锁上
+#   串行，多开线程只会排队）。不阻塞调用方、不在调用方线程里做任何修复。只由上下文准备调用，读接口不调用。
+# 函数用途: 把某线程的去重索引追平交给后台单飞执行者，返回本次是否新排队。
+def _schedule_history_repair(store: object, thread_id: str) -> bool:
+    global _HISTORY_REPAIR_WORKER
+    root = getattr(getattr(store, "storage", None), "root", None)
+    if root is None or not thread_id:
+        return False
+    key = (str(root), str(thread_id))
+    with _HISTORY_REPAIR_LOCK:
+        if key in _HISTORY_REPAIR_QUEUE:
+            return False
+        _HISTORY_REPAIR_QUEUE[key] = store
+        if _HISTORY_REPAIR_WORKER is None or not _HISTORY_REPAIR_WORKER.is_alive():
+            _HISTORY_REPAIR_WORKER = threading.Thread(
+                target=_drain_history_repairs, name="gateway-history-repair", daemon=True)
+            _HISTORY_REPAIR_WORKER.start()
+    return True
+
+
+# LLM: 执行者自己出队、追平、出栈；队列空时登记退出并唤醒等待空闲的观察者。单个线程失败只记日志，不影响其它线程。
+# 函数用途: 后台按序执行排队的线程去重索引追平，直到队列为空。
+def _drain_history_repairs() -> None:
+    global _HISTORY_REPAIR_WORKER
+    while True:
+        with _HISTORY_REPAIR_LOCK:
+            if not _HISTORY_REPAIR_QUEUE:
+                _HISTORY_REPAIR_WORKER = None
+                _HISTORY_REPAIR_IDLE.notify_all()
+                return
+            key, store = _HISTORY_REPAIR_QUEUE.popitem(last=False)
+            _HISTORY_REPAIR_RUNNING.add(key)
+        try:
+            _catch_up_history_index(store, key[1])
+        except Exception:  # noqa: BLE001 - 后台追平失败不能杀死执行者；原文仍权威，落账片照旧追平
+            logger.warning("GATEWAY_HISTORY_BACKGROUND_REPAIR_FAILED thread=%s", key[1], exc_info=True)
+        finally:
+            with _HISTORY_REPAIR_LOCK:
+                _HISTORY_REPAIR_RUNNING.discard(key)
+
+
+# LLM: 后台只追平去重索引（账本 coverage/facts 两表），不封尾、不导入旧格式修复包、不把待补交行写回原文：落账检测只认
+#   落账片自己的写回与旧格式目录戳，后台写回会让已加载上下文的请求带着缺行上下文放行（账本待补交行）或被误判
+#   CONTEXT_CHANGED 失败（旧格式包），所以改正文的修复仍由落账时的原有界片完成。与原修复循环同一停止判据：追平、
+#   无结构化推进或用完后台预算即停；读写错误由执行者记日志后放弃本次。
+# 函数用途: 连续执行一个线程的有界去重索引追平片，直到追平、不再推进或用完后台预算。
+def _catch_up_history_index(store: object, thread_id: str) -> dict[str, object]:
     from .request_errors import GatewayHistoryPreparationPending
 
-    deadline = time.monotonic() + budget_seconds
+    ledger = GatewayHistoryLedger(store)
+    deadline = time.monotonic() + _BACKGROUND_REPAIR_BUDGET_SECONDS
     while True:
-        slice_errors, progress = _GatewayLoadErrors(), {}
-        request_history.repair_gateway_conversation_messages(store, thread_id, slice_errors, progress=progress)
-        if (request_history.history_repair_ready(progress) or inputs.allow_history_defer or slice_errors
-                or not GatewayHistoryPreparationPending(inputs.request, thread_id, progress).progressed
-                or is_interrupted() or time.monotonic() >= deadline):
-            load_errors.extend(slice_errors)
-            load_errors.warnings.extend(slice_errors.warnings)
+        progress: dict[str, object] = {}
+        with ledger.connection() as conn:
+            ready = ledger.catch_up(conn, thread_id, progress=progress)
+        if (ready or not GatewayHistoryPreparationPending({}, thread_id, progress).progressed
+                or time.monotonic() >= deadline):
             return progress
+
+
+# LLM: 只供诊断与测试等待后台执行者排空；不改变队列，也不触发追平或修复。
+# 函数用途: 等待后台历史修复执行者空闲，返回是否在时限内空闲。
+def history_repair_worker_idle(timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with _HISTORY_REPAIR_LOCK:
+        while (_HISTORY_REPAIR_QUEUE or _HISTORY_REPAIR_RUNNING
+               or (_HISTORY_REPAIR_WORKER is not None and _HISTORY_REPAIR_WORKER.is_alive())):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _HISTORY_REPAIR_IDLE.wait(remaining)
+        return True
+
+
+# LLM: 只投影结构化字段（来源、错误码、错误类型、覆盖），不带消息正文或路径；与 GATEWAY_CONTEXT_DEGRADED 同一筛选口径。
+# 函数用途: 把本轮会降低上下文完整性的告警整理成结构化部分覆盖原因。
+def _partial_coverage_reasons(warnings: list[dict]) -> tuple[dict[str, str], ...]:
+    reasons: list[dict[str, str]] = []
+    for warning in warnings:
+        code = str(warning.get("code") or warning.get("error_code") or warning.get("category") or "")
+        source = str(warning.get("context") or code or "unknown")
+        if code in _COVERAGE_ONLY_WARNINGS or source in _COVERAGE_ONLY_WARNINGS:
+            continue
+        reason = {"source": source, "code": code, "error_type": str(warning.get("error_type") or ""),
+                  "coverage": str(warning.get("coverage") or "partial")}
+        for key in ("reason", "reason_code"):
+            if warning.get(key):
+                reason[key] = str(warning[key])
+        if reason not in reasons:
+            reasons.append(reason)
+    return tuple(reasons)
 
 
 # 函数用途: 用单调时钟成对计量单个会话上下文准备步骤的耗时（毫秒，保留一位小数）。
@@ -426,19 +613,7 @@ def gateway_conversation_context(
     _bind_gateway_stream_identity(inputs, thread, include_model=True)
     steps: dict[str, float] = {}
     with _measure_context_prep_step(steps, "repair"):
-        repair_progress = _repair_gateway_history(inputs, store, thread.thread_id, load_errors)
-    if not request_history.history_repair_ready(repair_progress):
-        from .request_errors import (
-            ConversationPersistenceError,
-            GatewayHistoryPreparationPending,
-            GatewayHistoryRepairUnsettledError,
-        )
-        pending = GatewayHistoryPreparationPending(inputs.request, thread.thread_id, repair_progress)
-        if inputs.allow_history_defer and pending.progressed:
-            raise pending
-        unsettled = GatewayHistoryRepairUnsettledError if pending.progressed else ConversationPersistenceError
-        raise unsettled(
-            "GATEWAY_HISTORY_REPAIR_UNSETTLED: history not ready; do not replay model/tools; reconcile history first")
+        repair_progress = _repair_gateway_history(store, thread.thread_id, load_errors)
     if inputs.on_thread_loaded is not None and not force_compact:
         inputs.on_thread_loaded(thread)
     scope = conversation_scope(agent, thread, spec)
@@ -493,15 +668,16 @@ def gateway_conversation_context(
             workspace_task,
             load_errors,
         )
-    if load_errors.warnings:
-        sources = sorted({
-            source
-            for error in load_errors.warnings
-            if str(error.get("code") or "") not in _COVERAGE_ONLY_WARNINGS
-            and (source := str(error.get("context") or error.get("code") or "unknown")) not in _COVERAGE_ONLY_WARNINGS
-        })
-        if sources:
-            logger.warning("GATEWAY_CONTEXT_DEGRADED thread=%s sources=%s", thread.thread_id, ",".join(sources))
+    partial_reasons = _partial_coverage_reasons(load_errors.warnings)
+    if partial_reasons:
+        sources = sorted({reason["source"] for reason in partial_reasons})
+        # 60TUI-2.5：日志带请求号与每个来源的错误类型/码，降级原因可按请求复原，不再只有来源名。
+        logger.warning(
+            "GATEWAY_CONTEXT_DEGRADED thread=%s request=%s sources=%s reasons=%s", thread.thread_id,
+            inputs.request_id, ",".join(sources),
+            ",".join(f"{reason['source']}:{reason['error_type'] or reason['code']}" for reason in partial_reasons),
+            extra={"context_coverage": "partial", "context_partial_reasons": list(partial_reasons)},
+        )
     total_ms = round(sum(steps.values()), 1)
     if total_ms >= _CONTEXT_PREP_SLOW_LOG_MS:
         logger.warning(
@@ -543,6 +719,7 @@ def gateway_conversation_context(
         compact_context=compact_context,
         compact_source=compact_source,
         prep_steps_ms=steps,
+        partial_reasons=partial_reasons,
     )
 
 

@@ -216,7 +216,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     try:
         if not path.exists():
-            archived = lookup_gateway_receipt_bytes(path)
+            archived = _lookup_receipt_for_read(path)
             if archived is None:
                 return GatewayJsonReadReport({})
             payload = json.loads(archived)
@@ -287,6 +287,15 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
         path, ValueError(f"gateway JSON root is {type(payload).__name__}, expected object"), context))
 
 
+# 函数用途: 按已知 Gateway 队列/response 布局求规范文件所属 Gateway 根，非已知布局返回 None。
+def _gateway_receipt_root(path: Path) -> Path | None:
+    if path.parent.name == 'responses':
+        return path.parent.parent
+    if path.parent.parent.name == 'requests' and path.parent.name in ('terminal', 'done', 'failed', 'completed', 'cancelled') or path.parent.name == 'terminal_complete' and path.parent.parent.name == 'projection_state':
+        return path.parent.parent.parent
+    return None
+
+
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
 # 函数用途: 对已封存的规范文件路径提供精确字节读口。
 def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = False) -> bytes | None:
@@ -294,13 +303,26 @@ def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = False) -> byte
     from .paths import gateway_paths_from_root
 
     path = Path(path)
-    if path.parent.name == 'responses':
-        root = path.parent.parent
-    elif path.parent.parent.name == 'requests' and path.parent.name in ('terminal', 'done', 'failed', 'completed', 'cancelled') or path.parent.name == 'terminal_complete' and path.parent.parent.name == 'projection_state':
-        root = path.parent.parent.parent
-    else:
+    root = _gateway_receipt_root(path)
+    if root is None:
         return None
     return lookup_sealed_receipt(gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair)
+
+
+# LLM: 2.4 通用读回退只读已提交归档（no_repair），读路径从不重建索引；索引缺失/不兼容时请求单飞后台重建，并按
+#   “重建进行中”抛可重试的忙（与输掉重建选举同一语义）。损坏索引与其它错误保持原分类。
+# 函数用途: 读路径专用的封存回执回读。
+def _lookup_receipt_for_read(path: Path) -> bytes | None:
+    try:
+        return lookup_gateway_receipt_bytes(path, no_repair=True)
+    except (OSError, DataCorruptionError) as exc:
+        from .owner_retention import request_receipt_index_repair
+        from .paths import gateway_paths_from_root
+
+        root = _gateway_receipt_root(Path(path))
+        if root is not None and request_receipt_index_repair(gateway_paths_from_root(root)):
+            raise BlockingIOError(errno.EAGAIN, 'gateway receipt index rebuild in progress') from exc
+        raise
 
 
 # LLM: Gateway 读取错误沿通用运行错误报告附加目标路径，只构造诊断、不写文件；保持 context 与异常分类供上层识别。

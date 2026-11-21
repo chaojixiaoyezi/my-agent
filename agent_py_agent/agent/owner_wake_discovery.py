@@ -611,6 +611,19 @@ def seed_registry_from_disk(registry: Any, owners_dir: str | Path, *, limit: int
     return seed_registry_page_from_disk(registry, owners_dir, limit=limit).seeded
 
 
+# LLM: 硬事实 owner 先种(registry 满时优先逐软、软 owner 被拒时硬仍然入表),软事实(curator)后种；只写内存登记表。
+# 函数用途: 把一页发现结果按硬先软后写入登记表，返回新种入数。
+def record_discovery_page(registry: Any, page: OwnerWakeDiscoveryPage) -> int:
+    seeded = 0
+    for owner in page.hard_owners:
+        if registry.record(owner, hard=True):
+            seeded += 1
+    for owner in page.soft_owners:
+        if registry.record(owner, hard=False):
+            seeded += 1
+    return seeded
+
+
 def seed_registry_page_from_disk(
     registry: Any,
     owners_dir: str | Path,
@@ -628,14 +641,7 @@ def seed_registry_page_from_disk(
             limit=limit,
             after_cursor=after_cursor,
         )
-        seeded = 0
-        for owner in page.hard_owners:
-            if registry.record(owner, hard=True):
-                seeded += 1
-        for owner in page.soft_owners:
-            if registry.record(owner, hard=False):
-                seeded += 1
-        return OwnerWakeSeedPage(seeded, page.next_cursor, page.scanned)
+        return OwnerWakeSeedPage(record_discovery_page(registry, page), page.next_cursor, page.scanned)
     except Exception:
         _LOGGER.warning("owner wake discovery failed (owners_dir=%s)", owners_dir, exc_info=True)
         return OwnerWakeSeedPage(0, after_cursor, 0)

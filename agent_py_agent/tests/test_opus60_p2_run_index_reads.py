@@ -1,0 +1,132 @@
+"""60-TUI 2.1 回归：子代理根列表/引导/逐轮清扫只读已提交索引，绝不新等创建锁；未结行按 pending 报告；索引用 WAL。
+
+现场：组提示栈每次经 prepare_run_index 在 .create-subagents.guard.lock 下同步点修 pending，创建高峰时整批模型调用排在创建锁后面。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from agent_py_agent.agent.subagents.models import SubAgentTask
+from agent_py_agent.agent.subagents.services.persistence.run_index import (
+    SubagentRunIndex,
+    SubagentRunIndexUnavailable,
+)
+
+
+def _task(run_id: str, root: str) -> SubAgentTask:
+    return SubAgentTask(id=run_id, goal="work", thought="", plan=[], status="RUNNING", root_id=root, parent_id=root)
+
+
+def _published_pending_run(tmp_path, monkeypatch):
+    from agent_py_agent.agent.subagents.manager import SubAgentManager
+    from agent_py_agent.agent.subagents.services.base import CreateRunParams
+    from agent_py_agent.agent.subagents.services.persistence import service
+
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    params = CreateRunParams(goal="同一工作", thought="", plan=[], attributes={"work_scope_key": "one-work"})
+    original = service.write_private_json_file_atomic
+    published = []
+
+    def fail_locator(path, payload, *args, **kwargs):
+        if path.parent.parent == manager.workspace and path.name == "task.json":
+            published.append(payload["run_id"])
+            raise OSError("locator interrupted after canonical publication")
+        return original(path, payload, *args, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(service, "write_private_json_file_atomic", fail_locator)
+        with pytest.raises(OSError, match="locator interrupted"):
+            manager.create_run(params=params)
+    run_id, = published
+    assert manager.persistence.run_index.readiness()["pending"]
+    return manager, run_id
+
+
+def _hold_creation_guard(manager):
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with manager.creation_guard():
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert held.wait(5)
+    return release, thread
+
+
+def _join_maintenance(manager):
+    worker = manager.persistence._run_index_maintenance_thread
+    if worker is not None:
+        worker.join(10)
+        assert not worker.is_alive()
+
+
+def test_request_ids_with_pending_splits_committed_pending_and_unknown_scope(tmp_path):
+    index = SubagentRunIndex(tmp_path)
+    for run_id, root in (("run-a1", "root-a"), ("run-a2", "root-a"), ("run-b1", "root-b")):
+        index.upsert(_task(run_id, root))
+    index.mark_pending("run-a2")  # 本作用域在途更新
+    index.mark_pending("run-b1")  # 其它作用域在途更新：不影响本作用域
+    index.mark_pending("brand-new")  # 尚无成员行、归属未知的新 run
+    committed, pending = index.request_ids_with_pending(("root-a",), "", None)
+    assert committed == ["run-a1"] and pending == ["brand-new", "run-a2"]
+    with index.connect() as db:
+        db.execute("UPDATE meta SET value=0 WHERE key='complete'")
+    with pytest.raises(SubagentRunIndexUnavailable, match="coverage is partial"):
+        index.request_ids_with_pending(("root-a",), "", None)
+
+
+def test_root_listing_reports_pending_without_waiting_for_creation_guard(tmp_path, monkeypatch):
+    manager, run_id = _published_pending_run(tmp_path, monkeypatch)
+    release, holder = _hold_creation_guard(manager)
+    try:
+        started = time.monotonic()
+        report = manager.list_runs_for_root_report(run_id)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5, f"根列表在创建锁后面等了 {elapsed:.2f}s"
+        pending = [error for error in report.load_errors if error.get("pending")]
+        assert [error["run_ids"] for error in pending] == [[run_id]]
+        assert pending[0]["error_type"] == "SubagentRunIndexUnavailable"
+        assert manager.persistence.run_index.readiness()["pending"], "读路径不在锁外点修"
+    finally:
+        release.set()
+        holder.join(5)
+    _join_maintenance(manager)
+    assert not manager.persistence.run_index.readiness()["pending"], "单飞后台维护在锁空出后完成点修"
+    assert not [error for error in manager.list_runs_for_root_report(run_id).load_errors if error.get("pending")]
+
+
+def test_closeout_holding_creation_guard_still_recovers_pending_inline(tmp_path, monkeypatch):
+    manager, run_id = _published_pending_run(tmp_path, monkeypatch)
+    with manager.creation_guard():
+        report = manager.list_runs_for_root_report(run_id)
+    assert not [error for error in report.load_errors if error.get("pending")]
+    assert not manager.persistence.run_index.readiness()["pending"]
+    _join_maintenance(manager)
+
+
+def test_tolerant_current_runs_never_wait_on_creation_guard(tmp_path, monkeypatch):
+    manager, _run_id = _published_pending_run(tmp_path, monkeypatch)
+    release, holder = _hold_creation_guard(manager)
+    try:
+        started = time.monotonic()
+        manager.persistence.list_current_runs_report(tolerate_pending=True)
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+        holder.join(5)
+    _join_maintenance(manager)
+
+
+def test_run_index_uses_wal(tmp_path):
+    index = SubagentRunIndex(tmp_path)
+    with index.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    reader = SubagentRunIndex(tmp_path, read_only=True)
+    assert reader.readiness() == {"complete": True, "pending": False}

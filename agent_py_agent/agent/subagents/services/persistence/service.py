@@ -36,6 +36,7 @@ from ....concurrency.exceptions import ConcurrencyConflictError
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_errors import runtime_error_report
+from ...coordination import creation_guard_held
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     CAPABILITY_GRANTED_BLOCKER_FAILURE_TYPES,
@@ -191,40 +192,12 @@ def _list_runs_for_root_report(
         report["root_task_id"] = str(root_task_id or "")
         return SubAgentListRunsReport(load_errors=[report])
 
+    # 2.1：热读只读已提交索引，绝不新取创建锁、不在请求线程里轮询等待；本作用域的未结行按 pending 报告。
     try:
         identity = service._run_index_identity()
-        service.prepare_run_index()
-        deadline = time.monotonic() + 0.25
-        poll_budget = 25
-        retries_left = 3
-        while True:
-            try:
-                selected_ids = service.run_index.request_ids((root_id,), "", None)
-                service._require_run_index_identity(identity)
-                break
-            except SubagentRunIndexUnavailable as exc:
-                if (
-                    service.read_only
-                    or "pending canonical commits" not in str(exc)
-                    or retries_left <= 0
-                    or poll_budget <= 0
-                    or time.monotonic() >= deadline
-                ):
-                    raise
-                settled = False
-                while poll_budget > 0 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                    poll_budget -= 1
-                    service._require_run_index_identity(identity)
-                    state = service.run_index.readiness()
-                    if not state.get("complete"):
-                        break
-                    if not state.get("pending"):
-                        settled = True
-                        break
-                if not settled:
-                    raise
-                retries_left -= 1
+        service.prepare_run_index_for_read()
+        selected_ids, pending_ids = service.run_index.request_ids_with_pending((root_id,), "", None)
+        service._require_run_index_identity(identity)
     except Exception as exc:
         report = runtime_error_report(exc, context="subagents.load_root_index")
         report["root_task_id"] = root_id
@@ -248,6 +221,15 @@ def _list_runs_for_root_report(
         )
         report["root_task_id"] = root_id
         report["run_ids"] = sorted(mismatched_ids)
+        load_errors.append(report)
+    if pending_ids:
+        report = runtime_error_report(
+            SubagentRunIndexUnavailable("subagent run index has pending canonical commits"),
+            context="subagents.load_root_index",
+        )
+        report["root_task_id"] = root_id
+        report["run_ids"] = list(pending_ids)
+        report["pending"] = True
         load_errors.append(report)
     return SubAgentListRunsReport(runs=canonical, load_errors=load_errors)
 
@@ -321,6 +303,19 @@ class SubAgentPersistenceService:
         if not state["complete"] or state["pending"]:
             self._start_run_index_maintenance()
         return {**state, **recovery}
+
+    # LLM: 2.1 热读入口（根列表、引导/组提示、逐轮能力清扫）绝不新取创建锁：当前线程已持该锁（收口短事务）时照旧
+    #   锁内点修一批；否则只调度单飞后台维护，未结行由调用方按 pending 报告。覆盖不全仍由选择调用 fail closed。
+    # 函数用途: 为容忍 pending 的只读选择准备索引，不在读路径上等待创建锁。
+    def prepare_run_index_for_read(self):
+        state = self.run_index.readiness()
+        if self.read_only:
+            return state
+        if state["pending"] and creation_guard_held(self.workspace):
+            return self.prepare_run_index(tolerate_pending=True)
+        if not state["complete"] or state["pending"]:
+            self._start_run_index_maintenance()
+        return state
 
     def _run_index_identity(self):
         info = self.run_index.path.lstat()
@@ -532,7 +527,10 @@ class SubAgentPersistenceService:
                          include_open_capabilities=include_open_capabilities)
         try:
             identity = self._run_index_identity()
-            self.prepare_run_index(tolerate_pending=tolerate_pending)
+            if tolerate_pending:
+                self.prepare_run_index_for_read()
+            else:
+                self.prepare_run_index()
             run_ids, pending_ids, after = [], [], ""
             generation, complete = "unknown", False
             while True:

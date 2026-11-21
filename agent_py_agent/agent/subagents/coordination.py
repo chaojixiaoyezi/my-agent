@@ -2,8 +2,10 @@
 # 模块用途: 为创建、换轮和控制的嵌套短事务提供同一把锁，模型调用和进程等待必须在锁外。
 from __future__ import annotations
 
+import itertools
 import os
 import threading
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -15,17 +17,149 @@ from ..common.runtime_gate_registry import (
 from ..concurrency.lock_order import LockLevel
 
 _HELD_GUARDS = threading.local()
+# 本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。
+_CREATION_GENERATION_MAX_ENTRIES = 1024
+# A18：锁路径 -> [代次, 活动引用数]。代次取自进程内单调序列，只在持锁事务真实写入后推进；
+#   条目被淘汰后重建只会拿到更大的新值，锁外准备绝不会因代次回绕而误判"期间没有提交"。
+_CREATION_GENERATIONS: OrderedDict[str, list[int]] = OrderedDict()
+_CREATION_GENERATIONS_LOCK = threading.Lock()
+_CREATION_GENERATION_SEQUENCE = itertools.count(1)
+
+
+def _guard_path(workspace: str | Path) -> Path:
+    return (Path(workspace) / ".create-subagents.guard").resolve()
+
+
+def _held_paths() -> set:
+    held = getattr(_HELD_GUARDS, "paths", None)
+    if held is None:
+        held = _HELD_GUARDS.paths = set()
+    return held
+
+
+# LLM: 只读线程本地重入表，不取锁、不创建文件；用于热读判断“已在收口短事务里”，从而可在锁内点修而不新等锁。
+# 函数用途: 判断当前线程是否已持某工作区的子代理创建锁。
+def creation_guard_held(workspace: str | Path) -> bool:
+    return (os.getpid(), str(_guard_path(workspace))) in (getattr(_HELD_GUARDS, "paths", None) or ())
+
+
+# LLM: 只看本线程本进程的重入表；owner 预留据此判断是否已在某个根创建锁内（锁序要求此时 owner 锁只可尝试）。
+# 函数用途: 判断当前线程是否已持任一工作区的子代理创建锁。
+def holds_any_creation_guard() -> bool:
+    pid = os.getpid()
+    return any(owner == pid for owner, _ in (getattr(_HELD_GUARDS, "paths", None) or ()))
+
+
+# LLM: 调用方持 _CREATION_GENERATIONS_LOCK。缺失条目以新序列值建立；超界时按最久未用顺序只淘汰引用数为 0 的条目，
+#   正被持锁事务或锁外准备引用的条目原样保留（上界只会被这些活动引用暂时撑高）。
+# 函数用途: 取得并刷新一条创建代次表条目，同时维持表的条数上界。
+def _generation_entry_locked(key: str) -> list[int]:
+    entry = _CREATION_GENERATIONS.get(key)
+    if entry is None:
+        entry = _CREATION_GENERATIONS[key] = [next(_CREATION_GENERATION_SEQUENCE), 0]
+    _CREATION_GENERATIONS.move_to_end(key)
+    excess = len(_CREATION_GENERATIONS) - _CREATION_GENERATION_MAX_ENTRIES
+    if excess > 0:
+        idle = [name for name, (_, refs) in _CREATION_GENERATIONS.items() if refs == 0 and name != key]
+        for name in idle[:excess]:
+            del _CREATION_GENERATIONS[name]
+    return entry
+
+
+# 函数用途: 给创建代次条目加一个活动引用，期间不会被淘汰。
+def _pin_generation(key: str) -> None:
+    with _CREATION_GENERATIONS_LOCK:
+        _generation_entry_locked(key)[1] += 1
+
+
+# 函数用途: 归还一个活动引用；引用归零后条目才可被淘汰。
+def _unpin_generation(key: str) -> None:
+    with _CREATION_GENERATIONS_LOCK:
+        entry = _CREATION_GENERATIONS.get(key)
+        if entry is not None and entry[1] > 0:
+            entry[1] -= 1
+
+
+# LLM: 代次 = 本进程代次值 + 锁文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都推进二者，别的进程的
+#   创建、停止与换代也可见。只 stat，不创建锁文件；锁文件缺失记 None（尚无任何事务）。
+# 函数用途: 读取工作区子代理创建事务的当前代次。
+def creation_generation(workspace: str | Path) -> tuple:
+    path = _guard_path(workspace)
+    with _CREATION_GENERATIONS_LOCK:
+        local = _generation_entry_locked(str(path))[0]
+    try:
+        info = os.stat(f"{path}.lock", follow_symlinks=False)
+    except OSError:
+        return (local, None)
+    return (local, (info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+
+
+# LLM: 锁外准备从记代次到锁内 CAS 全程钉住该条目（活动引用），表满时淘汰只落在别的空闲条目上，身份不丢。
+# 函数用途: 钉住工作区创建代次条目，并给出准备开始前的代次。
+@contextmanager
+def pinned_creation_generation(workspace: str | Path):
+    key = str(_guard_path(workspace))
+    _pin_generation(key)
+    try:
+        yield creation_generation(workspace)
+    finally:
+        _unpin_generation(key)
+
+
+# LLM: 只标记持锁事务：本线程正持该工作区创建锁时记“已真实写入”，退出锁时才推进代次。锁外写者（心跳等）
+#   本来就不与锁内准备串行、不在 CAS 覆盖范围内，不推进；只读或无改动的事务（如无事可收的父回合收口）也不推进。
+# 函数用途: 记录当前创建锁事务对子代理状态做了真实提交。
+def note_creation_commit(workspace: str | Path) -> None:
+    held = getattr(_HELD_GUARDS, "paths", None)
+    if not held:
+        return
+    key = (os.getpid(), str(_guard_path(workspace)))
+    if key in held:
+        dirty = getattr(_HELD_GUARDS, "dirty", None)
+        if dirty is None:
+            dirty = _HELD_GUARDS.dirty = set()
+        dirty.add(key)
+
+
+# LLM: 仍持锁时调用：先推进本进程代次（取新序列值），再刷新锁文件时间戳给别的进程看；平台不支持不跟随链接的 utime 时只靠本进程代次。
+# 函数用途: 宣告一次真实提交的创建锁事务已结束，使在此之前的锁外准备在提交时走重新准备。
+def _bump_creation_generation(path: Path) -> None:
+    with _CREATION_GENERATIONS_LOCK:
+        _generation_entry_locked(str(path))[0] = next(_CREATION_GENERATION_SEQUENCE)
+    try:
+        os.utime(f"{path}.lock", follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        pass
+
+
+# 函数用途: 外层取得创建锁后登记重入并钉住该路径的代次条目。
+def _enter_guard(key: tuple, held: set) -> None:
+    held.add(key)
+    _pin_generation(key[1])
+
+
+# LLM: 仍持文件锁时调用；本事务有真实写入才推进代次，然后解钉。
+# 函数用途: 外层退出创建锁前撤销重入登记并按需推进代次。
+def _exit_guard(key: tuple, held: set, path: Path) -> None:
+    held.remove(key)
+    dirty = getattr(_HELD_GUARDS, "dirty", None)
+    committed = dirty is not None and key in dirty
+    if committed:
+        dirty.discard(key)
+    try:
+        if committed:
+            _bump_creation_generation(path)
+    finally:
+        _unpin_generation(key[1])
 
 
 # LLM: 同线程/PID 重入不变；首次获取若已持任一 M/L 则 CG 只 try，竞争异常在 yield 前转换，业务体异常原样传播。
 # 函数用途: 在原创建锁上执行短事务，避免协调者持门等待 CG 形成 AB-BA 环。
 @contextmanager
 def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
-    path = (Path(workspace) / ".create-subagents.guard").resolve()
+    path = _guard_path(workspace)
     key = (os.getpid(), str(path))
-    held = getattr(_HELD_GUARDS, "paths", None)
-    if held is None:
-        held = _HELD_GUARDS.paths = set()
+    held = _held_paths()
     if key in held:
         yield
         return
@@ -38,8 +172,35 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
                 raise SubagentCreationGuardBusy(str(path)) from error
         else:
             stack.enter_context(locked_json_path(path, category=LockLevel.CG))
-        held.add(key)
+        _enter_guard(key, held)
         try:
             yield
         finally:
-            held.remove(key)
+            _exit_guard(key, held, path)
+
+
+# LLM: owner 预留回收专用：锁序 owner 预留→根创建锁，只尝试一次、绝不等待；拿到才可在锁内核实“从未发表”。
+#   本线程已持同一锁（外层事务重入）一律按没拿到处理：外层可能正在发表，不能据此回收。
+# 函数用途: 非阻塞尝试子代理创建锁，产出是否真正取得独占。
+@contextmanager
+def try_subagent_creation_guard(workspace: str | Path):
+    path = _guard_path(workspace)
+    key = (os.getpid(), str(path))
+    held = _held_paths()
+    if key in held:
+        yield False
+        return
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(locked_json_path(path, blocking=False, category=LockLevel.CG))
+        except BlockingIOError:
+            acquired = False
+        else:
+            acquired = True
+            _enter_guard(key, held)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                _exit_guard(key, held, path)

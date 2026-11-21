@@ -724,6 +724,11 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="当前通道会话绑定不可用或无法核验，未自动改绑其它线程；核对会话存储与通道绑定记录后再操作。",
     ),
+    "THREAD_SUCCESSOR_BINDING_UNCONFIRMED": ErrorContract(
+        code="THREAD_SUCCESSOR_BINDING_UNCONFIRMED", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="新会话已创建，但当前通道绑定未确认指向该继任线程，客户端未切换视图；先用 /status 只读核对当前会话再继续，不要原样重复 /new。",
+    ),
     "THREAD_SUCCESSOR_OWNER_MISMATCH": ErrorContract(
         code="THREAD_SUCCESSOR_OWNER_MISMATCH", category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,

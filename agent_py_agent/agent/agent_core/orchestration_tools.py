@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -43,6 +43,12 @@ from .orchestration.capacity import (
 )
 from .orchestration.capacity import (
     checked_creation_capacity as _checked_creation_capacity,
+)
+from .orchestration.capacity import (
+    owner_capacity_caps as _owner_capacity_caps,
+)
+from .orchestration.capacity import (
+    reserve_owner_creation_capacity as _reserve_owner_creation_capacity,
 )
 from .orchestration.capacity import (
     subagent_quota_result as _subagent_quota_result,
@@ -378,7 +384,11 @@ def _nested_create_params(
     }
 
 
-# LLM: 关闭路径仍在一次原事务内准备/物化；增强只在两次原校验间释放锁，不得绕过停止、容量或持久幂等检查。
+# LLM: 60-TUI 2.2：模板、工具与规格准备（含模型建议）全部在创建锁外完成；锁内只核版本 CAS 后物化。
+#   准备前钉住创建事务代次，锁内代次未变即沿用锁外准备；变了（期间有别的创建/停止/换代事务真实提交）就在锁内按原样
+#   重新准备并复用已冻结的 run 准备，停止、容量与持久幂等检查从不被绕过。
+#   L40：准备之后、根创建锁与版本核对之前，先在 owner 短事务里整批预留 owner 级名额（锁序 owner 预留→根创建锁）；
+#   锁内发表前复核预留仍在，退出根创建锁后幂等释放，已发表的孩子由各项目索引继续计数。
 # 函数用途: 在原创建服务批量建议模型，复核后只把 pending 绑定原准备载体，等待期间仍可取消。
 def execute_create_subagents_service(
     agent: SimpleAgent,
@@ -386,30 +396,40 @@ def execute_create_subagents_service(
 ) -> ToolHandlerOutcome:
     """Create audit/runtime children without pretending an internal service call is a model tool call."""
 
+    from ..subagents.services.persistence.owner_capacity import (
+        bind_owner_reservation,
+        owner_reservation_held,
+        release_owner_reservation,
+    )
     from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
 
     materialization_started = False
+    reservation = None
     try:
-        with _create_subagents_transaction(agent):
+        with _pinned_creation_generation(agent) as generation:
             prepared = _prepare_create_subagents(agent, params)
             if isinstance(prepared, ToolHandlerOutcome):
                 return prepared
             decision = prepare_subagent_model_decision(agent, params, lambda: _decision_children(agent, prepared))
-            if decision is None:
+            outcome = decide_subagent_models(agent, decision) if decision is not None else None
+            reservation = _reserve_owner_batch(agent, prepared)
+            if isinstance(reservation, ToolHandlerOutcome):
+                return reservation
+            with bind_owner_reservation(reservation), _create_subagents_transaction(agent):
+                raise_if_cancelled()
+                if reservation is not None and not owner_reservation_held(reservation):
+                    return _owner_reservation_lost_result()
+                if _prepared_is_stale(agent, generation, decision):
+                    current = _prepare_create_subagents(agent, params)
+                    if isinstance(current, ToolHandlerOutcome):
+                        return current
+                    prepared = replace(current, prepared_runs=prepared.prepared_runs)
+                if decision is not None:
+                    advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, prepared))
+                    for index, proposal in advice.items():
+                        prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
                 materialization_started = True
                 return _materialize_create_subagents(agent, prepared)
-        outcome = decide_subagent_models(agent, decision)
-        with _create_subagents_transaction(agent):
-            raise_if_cancelled()
-            current = _prepare_create_subagents(agent, params)
-            if isinstance(current, ToolHandlerOutcome):
-                return current
-            prepared = replace(current, prepared_runs=prepared.prepared_runs)
-            advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, prepared))
-            for index, proposal in advice.items():
-                prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
-            materialization_started = True
-            return _materialize_create_subagents(agent, prepared)
     except (ToolCancelled, InterruptedError):
         raise
     except Exception as exc:
@@ -447,6 +467,87 @@ def execute_create_subagents_service(
             result_envelope={"error_type": type(exc).__name__, "partial_creation_possible": True,
                              "error_category": "storage" if isinstance(exc, OSError) else "internal"},
         )
+    finally:
+        release_owner_reservation(reservation)
+
+
+# LLM: L40：只有 owner 级上限适用时才在锁外给尚未冻结的新孩子分配准备身份（不重冻已有项、不取创建锁），让预留记下将发表的
+#   run id 作“从未发表”的核验依据；锁内物化沿同一准备对象重冻并提交，id 不变。分配出错不在这里报，留给锁内原物化路径照旧处理。
+# 函数用途: 在根创建锁之前为本批申请 owner 级整批预留，返回预留、结构化拒绝或 None。
+def _reserve_owner_batch(agent: SimpleAgent, prepared: PreparedSubagentCreation):
+    caps = _owner_capacity_caps(agent)
+    if not caps or not prepared.task_params:
+        return None
+    runs = prepared.prepared_runs
+    while len(runs) < len(prepared.task_params):
+        runs.append(None)
+    try:
+        for index, params in enumerate(prepared.task_params):
+            if runs[index] is None and find_reusable_named_child(agent.subagents, params) is None:
+                runs[index] = agent.subagents.base_service.prepare_run(params=params)
+    except (ToolCancelled, InterruptedError):
+        raise
+    except Exception:  # noqa: BLE001 缺 id 的名额只按根创建锁协议回收；真实错误由锁内物化原样报告
+        pass
+    run_ids = [run.run_id for run in runs if run is not None]
+    return _reserve_owner_creation_capacity(agent, caps, len(prepared.task_params), run_ids)
+
+
+# 函数用途: 本批 owner 预留在进入根创建锁前已过期并被回收时的整批未启动回执。
+def _owner_reservation_lost_result() -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        "create_subagents",
+        False,
+        "本批的 owner 级子代理名额预留已过期，并在确认没有发表任何子代理后被回收；本批没有创建任何子代理。"
+        "可以直接重新提交同一派工。",
+        error_code="SUBAGENT_CAPACITY_UNAVAILABLE",
+        effect_outcome="not_started",
+    )
+
+
+# 无创建锁（无 manager 或其不提供创建锁）时的代次哨兵：没有互斥语义可核，直接沿用锁外准备。
+_NO_CREATION_GUARD = object()
+
+
+# LLM: 有创建锁时钉住其工作区代次条目直到锁内 CAS 结束（A18 活动引用不被淘汰）；无创建锁给哨兵，拿不到工作区给 None。
+# 函数用途: 记下并钉住锁外准备所依据的子代理创建事务代次。
+@contextmanager
+def _pinned_creation_generation(agent: object):
+    manager = getattr(agent, "subagents", None)
+    if not callable(getattr(manager, "creation_guard", None)):
+        yield _NO_CREATION_GUARD
+        return
+    workspace = getattr(manager, "workspace", None)
+    if workspace is None:
+        yield None
+        return
+    from ..subagents.coordination import pinned_creation_generation
+
+    with pinned_creation_generation(workspace) as generation:
+        yield generation
+
+
+# LLM: 有创建锁时取其工作区的事务代次；拿不到工作区返回 None，提交时一律在锁内重新准备。
+# 函数用途: 读取锁外准备所依据的子代理创建事务代次，供锁内版本 CAS 比对。
+def _creation_generation(agent: object):
+    manager = getattr(agent, "subagents", None)
+    if not callable(getattr(manager, "creation_guard", None)):
+        return _NO_CREATION_GUARD
+    workspace = getattr(manager, "workspace", None)
+    if workspace is None:
+        return None
+    from ..subagents.coordination import creation_generation
+
+    return creation_generation(workspace)
+
+
+# LLM: 有创建锁：锁内代次与准备前一致才沿用锁外准备（版本 CAS），拿不到代次一律重新准备。
+#   无创建锁（无互斥可核）：保持原两段语义，只有锁外做过模型建议时才在提交前重新准备。
+# 函数用途: 判断锁外准备在提交时是否必须在锁内重新准备。
+def _prepared_is_stale(agent: object, generation, decision) -> bool:
+    if generation is _NO_CREATION_GUARD:
+        return decision is not None
+    return generation is None or _creation_generation(agent) != generation
 
 
 # LLM: One owner-local file guard serializes only create preflight/materialization;

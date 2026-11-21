@@ -387,16 +387,21 @@ def request_scope_runs(manager, scope_ids, request_key, epoch):
     return report.runs
 
 
-# LLM: 请求范围解析器与 prepare 接线唯一；容量只计活跃 SQL 索引，未结错误不降级。
+# LLM: 请求范围解析器唯一；容量只计活跃 SQL 索引，覆盖不全仍抛出不降级。
+#   2.1：容量读只读已提交索引（未结提交按 active 保守计入），不在请求线程点修 pending、绝不新等创建锁。
+#   L40：owner 级占用再加 owner 其它项目的活跃孩子与全部尚未发表的整批预留名额（无锁快照，裁决在 owner 短事务）。
 # 函数用途: 读取创建容量，非持久化适配器仍按其原列表合同计算。
 def creation_capacity_counts(agent, task_id):
     from .models import SUBAGENT_ENDED_STATUSES, task_status_in
+    from .services.persistence.owner_capacity import owner_active_elsewhere
     from .services.persistence.run_index import request_selection
 
     manager = agent.subagents
     if isinstance(manager, SubAgentManager):
         selection = request_selection(agent, task_id) if task_id else ((), "", None)
-        return creation_run_index(manager).active_counts(*selection)
+        manager.persistence.prepare_run_index_for_read()
+        owner_active, task_active = manager.persistence.run_index.active_counts(*selection)
+        return owner_active + owner_active_elsewhere(manager), task_active
     runs = [run for run in manager.list_runs() if str(getattr(run, "id", "") or "").strip()
             and not task_status_in(getattr(run, "status", ""), SUBAGENT_ENDED_STATUSES)]
     related_ids = set(agent.subagent_run_ids_for_request(task_id)) if task_id else set()

@@ -1138,11 +1138,44 @@ def _execute_gateway_new_session(base_agent, paths, command, scope):
             "cwd": str(getattr(agent, "effective_workspace_root", "") or getattr(home, "owner_home_dir", ""))})
     if home is not None and (current.owner_id != home.owner_id or current.owner_home != str(home.owner_home_dir)):
         return ConversationControlResult("new", False, "会话不属于当前用户。", error_code="THREAD_SUCCESSOR_OWNER_MISMATCH")
-    binding = next((row for row in current.channel_bindings if row.channel == scope.channel
-        and row.channel_user_id == scope.user_id and row.channel_conversation_id == scope.conversation_id), None)
+    binding = _new_session_binding(current, scope)
+    if binding is None and current.channel_bindings:
+        # 2.9：通道索引已解析到本线程却缺本窗口的绑定行时，先在同线程补记本窗口绑定（不改路由），
+        # 不让继任事务从别的窗口绑定里猜（单个他人绑定会把新会话建给别的窗口，多个则报歧义）。
+        current = store.threads.bind_channel({
+            "thread_id": current.thread_id, "channel": scope.channel, "channel_user_id": scope.user_id,
+            "channel_conversation_id": scope.conversation_id, "canonical_user_id": scope.user_id,
+        })
+        binding = _new_session_binding(current, scope)
     roots = _session_background_roots(agent, scope, include_current=True)
-    return new_session_result(store, current.thread_id, title=command.value, binding=binding,
-                              background_root_count=len(roots))
+    result = new_session_result(store, current.thread_id, title=command.value, binding=binding,
+                                background_root_count=len(roots))
+    return _confirm_new_session_binding(store, scope, result)
+
+
+# 函数用途: 取当前线程上与本次认证窗口（通道、用户、会话）完全相同的绑定行。
+def _new_session_binding(thread, scope):
+    return next((row for row in thread.channel_bindings if row.channel == scope.channel
+        and row.channel_user_id == scope.user_id and row.channel_conversation_id == scope.conversation_id), None)
+
+
+# LLM: 60-TUI 2.9：/new 只有在本窗口的通道绑定确实解析到新建的继任线程（绑定回执）后才报告成功，
+#   客户端据此清屏并把下一回合发往新会话；解析不到时如实报告未确认，不让客户端切到网关不会路由的线程。
+# 函数用途: 复核本窗口绑定已指向实际继任线程，成功时在结果里标记 binding_confirmed。
+def _confirm_new_session_binding(store, scope, result):
+    if not result.ok:
+        return result
+    details = dict(result.details or {})
+    successor = str(details.get("thread_id") or "")
+    resolved, error = store.threads.resolve_report(channel=scope.channel,
+        channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
+    if error is None and resolved is not None and successor and resolved.thread_id == successor:
+        return fast_replace(result, details={**details, "binding_confirmed": True})
+    return ConversationControlResult(
+        "new", False, "新会话已创建，但当前通道尚未确认切换到新会话；请用 /status 核对后再继续。",
+        error_code="THREAD_SUCCESSOR_BINDING_UNCONFIRMED", delivery_status="unknown",
+        details={**details, "binding_confirmed": False, "view_reset": False},
+    )
 
 
 # LLM: 调用方已完成命令鉴权；首次绑定同时记录认证Home的owner；缺HomePaths时保留canonical storage.root，不猜基础Agent或最新线程。

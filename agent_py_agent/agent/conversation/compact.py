@@ -1360,6 +1360,12 @@ def _build_compact_candidate(
             and final_media.reason == COMPACT_VISION_SUMMARY_FAILED):
         # 看图小请求一次都没成功：写同代次标记；若本次提交失败，同代次重试直接选归档引用，不再发看图请求。
         record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
+    if not str(summary or "").strip():
+        # 60TUI-2.7：任何摘要器（含宿主注入的）给出空或只有空白的摘要都是失败；在计量与提交前拒绝，保留上一检查点。
+        raise ConversationCompactError(
+            "conversation compact summarizer returned an empty summary; previous checkpoint kept",
+            code="COMPACT_EMPTY_SUMMARY",
+        )
     remeasure = partial(_measure_candidate, request, _CandidateTail(
         retained_tail, evidence, dict(provider_outcome[-1]) if provider_outcome else {},
     ))
@@ -1957,12 +1963,18 @@ def _remote_transcript_summary(agent, selected_call, message_source) -> str:
     return provider_compaction_marker(record)
 
 
-# LLM: 模型没给正文时生成机械续接包（保留媒体要点）；再追加原话备份段，并把可按更小预算重建的对象交给调用方。
+# LLM: 模型没给正文（空或只有空白）时只有严格恢复可走无损机械回退：原样附上一代摘要与本次全部原文，由容量门裁决。
+#   普通压缩的有界机械续接包会截断原文，是降级摘要，不能替换好历史（60TUI-2.7）：抛 COMPACT_EMPTY_SUMMARY，
+#   由 _compact_pending 记失败并保留上一检查点；空摘要永不算成功。
 #   原话备份的新行、裁剪行与继承行共用本线程的出站净化（活动回合凭据绑定 + 配置作用域/常见凭据模式），重建时沿用同一个。
-#   严格恢复的机械回退仍在备份段之后原样附上一代摘要与本次全部原文，由容量门决定能否提交。
 # 函数用途: 按结构化失败原因收尾摘要、媒体要点与原文备份，不改变证据权威或提交边界。
 def _finish_summary(finish: _SummaryFinish, summary: str) -> str:
-    mechanical = not summary
+    mechanical = not str(summary or "").strip()
+    if mechanical and not finish.call.preserve_complete_fallback:
+        raise ConversationCompactError(
+            f"compact provider returned no usable summary text ({finish.fallback_reason}); previous checkpoint kept",
+            code="COMPACT_EMPTY_SUMMARY",
+        )
     if mechanical:
         summary = _mechanical_conversation_summary(
             finish.previous_summary, finish.operation_evidence, finish.foreground_rows, finish.fallback_reason,

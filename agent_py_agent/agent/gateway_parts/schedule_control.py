@@ -170,7 +170,7 @@ def _visible_monitor_runs(repository, visible):
         return [], [], 0
     if any(repo.owner != repository.owner for repo, _job in visible):
         raise ScheduleOwnerChanged('监控 owner 已变化')
-    store = repository._store_snapshot()
+    store = repository._store_snapshot(readonly=True)
     rows, failures = repository._valid_runs(store)
     jobs, job_errors = repository._valid_jobs(store)
     known_ids = {job['job_id'] for job in jobs}

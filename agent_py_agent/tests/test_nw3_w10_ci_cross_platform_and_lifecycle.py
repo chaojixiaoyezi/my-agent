@@ -286,6 +286,7 @@ def test_ci2a_execution_threads_snapshot_retries_and_missing_wake_dir(tmp_path, 
 
 
 def test_ci2a_subagent_run_index_unavailable_recoverable_and_transient_pending_retry(tmp_path) -> None:
+    # 60-TUI 2.1：根列表不再在请求线程里轮询重试 pending、也不新取创建锁；未结行作为可恢复的 pending 错误随已提交行返回。
     import time
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -309,42 +310,30 @@ def test_ci2a_subagent_run_index_unavailable_recoverable_and_transient_pending_r
     manager = SimpleNamespace(workspace=workspace, creation_guard=nullcontext)
     service = SubAgentPersistenceService(manager, read_only=False)
     try:
-        state = {"calls": 0, "ready_checks": 0}
-        real_readiness = service.run_index.readiness
-        real_request_ids = service.run_index.request_ids
+        calls = {"count": 0}
 
-        def fake_readiness():
-            state["ready_checks"] += 1
-            if state["calls"] >= 1 and state["ready_checks"] == 2:
-                return {"complete": True, "pending": True}
-            return real_readiness()
-
-        def fake_request_ids(scope_ids, request_key, epoch):
-            state["calls"] += 1
-            if state["calls"] == 1:
-                raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits")
-            return real_request_ids(scope_ids, request_key, epoch)
-
-        service.run_index.readiness = fake_readiness
-        service.run_index.request_ids = fake_request_ids
-
-        report_ok = _list_runs_for_root_report(service, "root-task-1")
-        assert report_ok.load_errors == []
-        assert state["calls"] == 2
-
-        persistent_calls = {"count": 0}
-
-        def always_pending_request_ids(scope_ids, request_key, epoch):
-            persistent_calls["count"] += 1
-            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits")
+        def pending_selection(scope_ids, request_key, epoch):
+            calls["count"] += 1
+            return [], ["run-pending"]
 
         service.run_index.readiness = lambda: {"complete": True, "pending": True}
-        service.run_index.request_ids = always_pending_request_ids
+        service.run_index.request_ids_with_pending = pending_selection
         started = time.monotonic()
-        report_fail = _list_runs_for_root_report(service, "root-task-1")
+        report_pending = _list_runs_for_root_report(service, "root-task-1")
         elapsed = time.monotonic() - started
-        assert persistent_calls["count"] == 1
+        assert calls["count"] == 1
         assert elapsed < 1.0
+        assert len(report_pending.load_errors) == 1
+        pending_error = report_pending.load_errors[0]
+        assert pending_error["category"] == "recoverable_runtime"
+        assert pending_error["error_type"] == "SubagentRunIndexUnavailable"
+        assert pending_error["pending"] is True and pending_error["run_ids"] == ["run-pending"]
+
+        def unavailable(scope_ids, request_key, epoch):
+            raise SubagentRunIndexUnavailable("subagent run index coverage is partial")
+
+        service.run_index.request_ids_with_pending = unavailable
+        report_fail = _list_runs_for_root_report(service, "root-task-1")
         assert len(report_fail.load_errors) == 1
         assert report_fail.load_errors[0]["category"] == "recoverable_runtime"
         assert report_fail.load_errors[0]["error_type"] == "SubagentRunIndexUnavailable"

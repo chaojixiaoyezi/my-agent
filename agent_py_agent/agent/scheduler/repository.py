@@ -257,6 +257,13 @@ class SchedulerStateError(SchedulerRepositoryError):
     """The owner scheduler ledger cannot be read safely."""
 
 
+# LLM: 只读快照/投影在根共享锁内仍见资产批量文件=崩溃遗留待恢复；沿用既有恢复码，不在读路径上恢复。
+# 函数用途: 构造读路径上 asset_batch_pending 的结构化错误。
+def _asset_batch_pending_error() -> SchedulerStateError:
+    return SchedulerStateError('asset_batch_pending: asset batch awaits recovery by the scheduler tick',
+                               error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED')
+
+
 class SchedulerNotFoundError(SchedulerRepositoryError):
     """A requested job or run does not exist in this owner store."""
 
@@ -641,6 +648,7 @@ class _SchedulerReservationOperations:
         cheap_checks: bool = True,
     ) -> list[dict[str, object]]:
         self.maintain_history_index()
+        self._recover_pending_asset_batch()  # 写口：先恢复崩溃遗留批量，前置只读候选判定才不报 pending
         current = _now(now)
         if not self._cheap_due_candidates_exist(now=current):
             return []
@@ -1066,7 +1074,7 @@ class _SchedulerRunOperations:
     # LLM: 原根读锁排除半提交；冷读门在根锁之后取得且不跨owner，重入只用于原有fallback。
     # 函数用途: 读取同一代调度账本，热单记录查询只解冻所选记录。
     def _store_snapshot(self, *, readonly: bool = False) -> Mapping[str, Any]:
-        with self._asset_read_scope():
+        with self._asset_read_scope(readonly=readonly):
             stamp = _store_payload_stamp(self.store_path)
             hit = self._store_payload_cache_hit(stamp, readonly=readonly)
             if hit is not None:
@@ -1088,7 +1096,7 @@ class _SchedulerRunOperations:
                             store = _freeze_store_payload(store)
                         self._remember_store_payload(stamp, store, len(probe.data), expected_epoch=cache_epoch)
                         return store
-                store = self._load_store_unlocked()
+                store = self._load_store_unlocked(recover=not readonly)
                 return _freeze_store_payload(store) if readonly else store
 
     # LLM: 纯函数式的账本投影(不做 I/O、不读共享状态),因此锁内锁外调用都不改变语义:
@@ -1302,9 +1310,11 @@ class _SchedulerStoreSupport:
         return True
 
     # LLM: 只读锁内新发现pending须先释放读锁，再按quota→root→store恢复并有限重读，不能读锁内升级取写锁。
+    #   readonly 快照（列表/详情/状态/投影）绝不恢复：共享锁内仍见批量文件即崩溃遗留，报结构化 pending，
+    #   恢复只在后台调度拍与写口（recover_pending_asset_batch、_mutation_scope 的根写锁）里做。
     # 函数用途: 为调度只读快照提供与资产发表互斥的原根锁。
     @contextmanager
-    def _asset_read_scope(self):
+    def _asset_read_scope(self, *, readonly: bool = False):
         from ..assets import asset_root_lock_held
         from ..assets.workspace_assets import _BATCH_FILE, _read_lock
 
@@ -1313,12 +1323,49 @@ class _SchedulerStoreSupport:
             yield
             return
         for _attempt in range(2):
-            self._recover_pending_asset_batch()
+            if not readonly:
+                self._recover_pending_asset_batch()
             with _read_lock(home, ('.asset-batch.lock',)):
                 if not regular_file_exists_beneath(home, (_BATCH_FILE,)):
                     yield
                     return
+            if readonly:
+                raise _asset_batch_pending_error()
         raise SchedulerStateError('asset transaction kept changing', error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED')
+
+    # LLM: 读路径专用：无批量文件直接返回 False；有则取根共享锁等在途写者提交（不恢复、不取写锁），
+    #   锁内仍在即崩溃遗留，抛结构化 pending；在途写者已提交则丢弃旧投影并返回 True（调用方弃用旧 probe）。
+    # 函数用途: 只读投影前确认资产批量已提交，绝不在读路径上恢复批量。
+    def _await_committed_asset_batch(self) -> bool:
+        from ..assets.workspace_assets import _BATCH_FILE, _read_lock
+
+        if not self._foreign_asset_batch_visible():
+            return False
+        home = self.root.parent.parent
+        with _read_lock(home, ('.asset-batch.lock',)):
+            if regular_file_exists_beneath(home, (_BATCH_FILE,)):
+                raise _asset_batch_pending_error()
+        self._invalidate_store_payload()
+        _drop_store_projection(self.waiting_projection_cache_key())
+        _drop_waiting_projection(self.waiting_projection_cache_key())
+        return True
+
+    # LLM: 只看规范 data/scheduler 根，且本线程未持该资产根（持根者自己的在途批量不算待恢复）；只 stat 不取锁。
+    # 函数用途: 判断资产根下是否存在别的事务留下的批量文件。
+    def _foreign_asset_batch_visible(self) -> bool:
+        from ..assets import asset_root_lock_held
+        from ..assets.workspace_assets import _BATCH_FILE
+
+        home = self.root.parent.parent
+        if self.root.parts[-2:] != ('data', 'scheduler') or asset_root_lock_held(home):
+            return False
+        return regular_file_exists_beneath(home, (_BATCH_FILE,))
+
+    # LLM: 写口：只给后台调度拍在本拍首个只读快照之前调用；整拍有界等待资产根锁，繁忙本拍跳过下一拍再试。
+    # 函数用途: 由调度后台拍恢复崩溃遗留的资产批量，使本拍后续只读快照读到一致账本。
+    @_skip_tick_when_asset_lock_busy
+    def recover_pending_asset_batch(self) -> list[bool]:
+        return [True] if self._recover_pending_asset_batch() else []
 
     # LLM: 规范调度写共享资产root锁，固定quota→root→store序；旧独立scheduler路径仍维持原锁，恢复回调不重入root。
     # 函数用途: 在读取和修改调度账本前先恢复监控事务，保护已确认的普通调度写入。
@@ -1338,8 +1385,9 @@ class _SchedulerStoreSupport:
 
     # LLM: 先恢复pending再取实例冷读门；等待后重新核对代次和stat，异常自动释放门且不缓存。
     # 函数用途: 读取校验原账本并缓存稳定代次，缺失与坏内容保留原语义。
-    def _load_store_unlocked(self) -> dict[str, Any]:
-        self._recover_pending_asset_batch()
+    def _load_store_unlocked(self, *, recover: bool = True) -> dict[str, Any]:
+        if recover:
+            self._recover_pending_asset_batch()
         stamp = _store_payload_stamp(self.store_path)
         hit = self._store_payload_cache_hit(stamp)
         if hit is not None:
@@ -1381,7 +1429,7 @@ class _SchedulerStoreSupport:
     # LLM: 投影前恢复pending时弃用旧probe；其它stat/摘要及缓存判定保持，投影不授予写权。
     # 函数用途: 查找 waiting 的有界缓存，文件变化或内容变化时现读解析，错误不留脏缓存。
     def _waiting_runs_projection_unlocked(self, probe: _StoreBytesProbe | None) -> _WaitingRunsProjection:
-        if self._recover_pending_asset_batch():
+        if self._await_committed_asset_batch():
             probe = None
         cache_key = self.waiting_projection_cache_key()
         stat_key = _store_stat_key(self.store_path)
@@ -1431,7 +1479,7 @@ class _SchedulerStoreSupport:
             if probe is not None:
                 store = self._load_store_from_bytes_unlocked(probe.data)
             else:
-                store = self._load_store_unlocked()
+                store = self._load_store_unlocked(recover=False)
             runs, errors = self._valid_runs(store)
         except Exception:
             _drop_waiting_projection(cache_key)
@@ -1892,7 +1940,7 @@ class _SchedulerProjectionSupport:
     # 函数用途: 从一致账本建立调度/等待投影，避免沿用半提交代次。
     def _store_projection_unlocked(self, probe: _StoreBytesProbe | None) -> _StoreProjection:
         """只读复核原子快照内容投影，保留当前主线的错误与无写锁读取语义。"""
-        if self._recover_pending_asset_batch():
+        if self._await_committed_asset_batch():
             probe = None
         cache_key = self.waiting_projection_cache_key()
         stat_key = _store_stat_key(self.store_path)
@@ -1925,7 +1973,8 @@ class _SchedulerProjectionSupport:
     # LLM: 先恢复pending再用原廉价投影，不能因缓存判断为空而漏掉恢复；其它nofollow/身份/时限不变。
     # 函数用途: 用文件身份和原访问边界复用有界内容投影，命中只记录诊断计数。
     def _cheap_projection_hit(self) -> _StoreProjection | None:
-        self._recover_pending_asset_batch()
+        if self._foreign_asset_batch_visible():
+            return None  # 有未提交批量时不给便宜结论；回完整只读投影，由其等待在途写者或报 pending
         try:
             stat_key = _store_stat_key(self.store_path)
             if stat_key is None:
@@ -1969,7 +2018,7 @@ class _SchedulerProjectionSupport:
             if probe is not None:
                 store = self._load_store_from_bytes_unlocked(probe.data)
             else:
-                store = self._load_store_unlocked()
+                store = self._load_store_unlocked(recover=False)
             runs, errors = self._valid_runs(store)
             jobs, _job_errors = self._valid_jobs(store)
         except Exception:

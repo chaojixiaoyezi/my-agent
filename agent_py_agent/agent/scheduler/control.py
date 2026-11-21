@@ -185,7 +185,7 @@ def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
     from .repository import _runner_liveness
     job = repository.get_job(job_id)
     authorize_job(repository, job, actor, home_root=getattr(getattr(agent, 'home_paths', None), 'root', None), operation='read')
-    rows, errors = repository._valid_runs(repository._store_snapshot())
+    rows, errors = repository._valid_runs(repository._store_snapshot(readonly=True))
     result = []
     for run in rows:
         if run['job_id'] != job_id:

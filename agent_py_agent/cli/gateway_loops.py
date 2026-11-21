@@ -92,7 +92,9 @@ from ..agent.owner_wake_discovery import (
     OwnerWakeCursor,
     bind_owner_activity_index,
     discover_owner_home_page,
+    discover_wake_pending_owner_page,
     owner_wake_schedule,
+    record_discovery_page,
     seed_registry_page_from_disk,
 )
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
@@ -141,6 +143,23 @@ _COLD_OWNER_WARMUP_WAIT_SECONDS = 0.5
 _OWNER_WORKER_IDLE_SECONDS = 0.25
 # 派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。
 _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
+# 后台主循环每拍为待唤醒 owner 发现最多同步等待的秒数；超时后发现在后台单线程继续，结果留给后续拍应用。
+_OWNER_DISCOVERY_TICK_WAIT_SECONDS = 0.2
+# 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
+_THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.5
+_OWNER_DISCOVERY_EXECUTOR = None
+_OWNER_DISCOVERY_EXECUTOR_LOCK = threading.Lock()
+
+
+# LLM: 进程内一个常驻守护工人串行做只读的待唤醒 owner 发现（逐 owner 判事实要读盘）；不登记退出等待，卡住不拖重启。
+# 函数用途: 取（或建）owner 发现专用的单线程守护执行器。
+def _owner_discovery_executor():
+    global _OWNER_DISCOVERY_EXECUTOR
+    with _OWNER_DISCOVERY_EXECUTOR_LOCK:
+        if _OWNER_DISCOVERY_EXECUTOR is None:
+            _OWNER_DISCOVERY_EXECUTOR = DurableDaemonThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="gateway-owner-discovery")
+        return _OWNER_DISCOVERY_EXECUTOR
 _BACKGROUND_TICK_PHASES = ("seed", "collect", "retire", "sync", "watch", "curators", "submit")
 
 
@@ -2179,9 +2198,13 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         owner_count = len(schedulers)
         owner_cursor = getattr(self, "_thread_plan_cursor", 0) % owner_count
         segments = candidates_planned = 0
+        # 2.8：规划阶段时间预算；至少规划一个 owner，用尽即停，下一拍从游标处继续，后面的 owner 不被饿死。
+        plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
         try:
             # 每拍最多按入口空槽数访问 owner，下一拍从未访问的位置继续。
             for _ in range(min(available, owner_count)):
+                if segments and time.monotonic() >= plan_deadline:
+                    break
                 owner_key, scheduler = schedulers[owner_cursor]
                 owner_cursor = (owner_cursor + 1) % owner_count
                 segments += 1
@@ -2675,8 +2698,17 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 按统一配置容量把待唤醒owner加入登记表，避免每拍全量播种。
+    # LLM: 60-TUI 2.8：逐 owner 判事实的发现页改在后台单线程只读执行，本拍最多等 _OWNER_DISCOVERY_TICK_WAIT_SECONDS；
+    #   等不到就留给后续拍取结果，在途期间不重复发起。种入登记表、推进游标与下次发现时刻仍在本拍提交步骤内完成。
+    # 函数用途: 按游标分页发现待唤醒 owner 并种入登记表，慢盘时不阻塞后台主循环。
     def _maybe_seed_wake_pending_owners(self) -> None:
         if self._wake_rescan_interval <= 0:
+            return
+        pending = getattr(self, "_owner_discovery_pending", None)
+        if pending is not None:
+            if pending[0].done():
+                self._owner_discovery_pending = None
+                self._apply_owner_discovery(*pending)
             return
         now = time.monotonic()
         hints = getattr(self, "_wake_hints", None)
@@ -2689,21 +2721,37 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._next_wake_rescan_at = now + self._wake_rescan_interval
             return
         limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=AgentConfig.owner_agent_pool_max_agents)
-        page = seed_registry_page_from_disk(
-            self._registry,
-            owners_dir,
-            limit=limit,
-            after_cursor=self._wake_discovery_cursor,
-        )
-        self._wake_discovery_cursor = page.next_cursor
-        # 一轮发现仍然逐页有界，但只在完整扫完后才进入长间隔。否则第 N 页的活跃
-        # owner 在 Gateway 重启后会平白等待 N × rescan_interval，真实长任务看起来
-        # 像永久卡住。下一页留给下一个 supervisor tick，避免启动线程内全量阻塞。
-        self._next_wake_rescan_at = _next_owner_discovery_at(
-            now, min(self._wake_rescan_interval, hints.backstop) if hints is not None else self._wake_rescan_interval, page.next_cursor
-        )
-        if page.seeded:
-            print(f"[gateway-background-main] wake-pending owners seeded from disk: {page.seeded}", flush=True)
+        interval = min(self._wake_rescan_interval, hints.backstop) if hints is not None else self._wake_rescan_interval
+        cursor = self._wake_discovery_cursor
+        future = _owner_discovery_executor().submit(
+            discover_wake_pending_owner_page, owners_dir, limit=limit, after_cursor=cursor)
+        try:
+            future.result(timeout=_OWNER_DISCOVERY_TICK_WAIT_SECONDS)
+        except TimeoutError:
+            self._owner_discovery_pending = (future, cursor, interval)
+            return
+        except Exception:  # noqa: BLE001 失败在应用处按原发现失败语义记录
+            pass
+        self._apply_owner_discovery(future, cursor, interval)
+
+    # LLM: 发现失败与原 seed_registry_page_from_disk 同语义：记告警、游标不前进、不种入。
+    #   一轮发现仍然逐页有界，但只在完整扫完后才进入长间隔。否则第 N 页的活跃 owner 在 Gateway 重启后
+    #   会平白等待 N × rescan_interval，真实长任务看起来像永久卡住。下一页留给下一个 supervisor tick。
+    # 函数用途: 在后台主循环线程里把一页发现结果种入登记表并推进游标与下次发现时刻。
+    def _apply_owner_discovery(self, future, cursor, interval) -> None:
+        try:
+            page = future.result()
+        except Exception:  # noqa: BLE001 发现只是提示，失败下一轮重试
+            logging.getLogger(__name__).warning("owner wake discovery failed (owners_dir=%s)",
+                                                getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None),
+                                                exc_info=True)
+            seeded, next_cursor = 0, cursor
+        else:
+            seeded, next_cursor = record_discovery_page(self._registry, page), page.next_cursor
+        self._wake_discovery_cursor = next_cursor
+        self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
+        if seeded:
+            print(f"[gateway-background-main] wake-pending owners seeded from disk: {seeded}", flush=True)
 
     # LLM: 只为登记表硬事实保留会话调度器，仅需记忆整理的所有者延后到有界记忆车道内实例化。
     # 函数用途: 同步真正有前台、任务或盯守工作的 owner 会话调度器。

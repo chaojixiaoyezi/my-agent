@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -186,20 +189,75 @@ class RoleTemplateStore:
         return template is not None and template.disabled
 
 
+# 角色模板库缓存最多保留的（用户目录, 排除路径）组合数；超出淘汰最久未用的一组。
+_ROLE_TEMPLATE_STORE_CACHE_MAX_COUNT = 64
+# (用户目录元组, 排除路径元组) -> (来源文件指纹, 模板库)；命中时返回容器副本，模板对象本身不可变共享。
+_ROLE_TEMPLATE_STORE_CACHE: OrderedDict = OrderedDict()
+_ROLE_TEMPLATE_STORE_CACHE_LOCK = threading.Lock()
+
+
+# LLM: 60-TUI 子代理创建在创建锁内对每个孩子整库重读、哈希并解析全部模板文件；按来源文件身份指纹缓存，
+#   任何文件出现、消失或改写（ino、size、mtime、ctime）都重读，内容语义与逐次加载一致。
+#   指纹先于读取计算，读取期间的改动只会让下一次指纹不符而重读；返回新容器，调用方改动不污染缓存。
+# 函数用途: 加载内置与用户角色模板库，来源未变时复用已解析结果。
 def load_role_template_store(
     user_template_dir: str | Path | Iterable[str | Path] | None = None,
     *,
     exclude_paths: Iterable[Path] = (),
 ) -> RoleTemplateStore:
+    directories = _iter_user_template_dirs(user_template_dir)
+    excluded = set(exclude_paths)
+    key = (tuple(str(directory) for directory in directories), tuple(sorted(str(item) for item in excluded)))
+    fingerprint = _template_sources_fingerprint(directories, excluded)
+    with _ROLE_TEMPLATE_STORE_CACHE_LOCK:
+        cached = _ROLE_TEMPLATE_STORE_CACHE.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            _ROLE_TEMPLATE_STORE_CACHE.move_to_end(key)
+            return _role_template_store_copy(cached[1])
     templates: dict[str, RoleTemplate] = {}
     issues: list[RoleTemplateIssue] = []
     source_hashes: dict[str, str] = {}
-    excluded = set(exclude_paths)
     for path in _builtin_template_paths():
         _load_template_file(path, templates, issues, source="builtin")
-    for directory in _iter_user_template_dirs(user_template_dir):
+    for directory in directories:
         _load_user_templates(directory, templates, issues, exclude_paths=excluded, source_hashes=source_hashes)
-    return RoleTemplateStore(templates=templates, issues=issues, source_hashes=source_hashes)
+    store = RoleTemplateStore(templates=templates, issues=issues, source_hashes=source_hashes)
+    with _ROLE_TEMPLATE_STORE_CACHE_LOCK:
+        _ROLE_TEMPLATE_STORE_CACHE[key] = (fingerprint, store)
+        _ROLE_TEMPLATE_STORE_CACHE.move_to_end(key)
+        while len(_ROLE_TEMPLATE_STORE_CACHE) > _ROLE_TEMPLATE_STORE_CACHE_MAX_COUNT:
+            _ROLE_TEMPLATE_STORE_CACHE.popitem(last=False)
+    return _role_template_store_copy(store)
+
+
+# LLM: 只复制三层容器；RoleTemplate/Issue 为冻结对象可共享，已知调用方会改 store.templates 字典本身。
+# 函数用途: 给调用方一份不与缓存共享容器的模板库。
+def _role_template_store_copy(store: RoleTemplateStore) -> RoleTemplateStore:
+    return RoleTemplateStore(templates=dict(store.templates), issues=list(store.issues),
+                             source_hashes=dict(store.source_hashes))
+
+
+# LLM: 与加载同一枚举规则（内置目录与各用户目录的 *.json，跳过隐藏名与排除路径）；只 lstat 不读内容、不跟随链接，
+#   目录缺失与文件不可 stat 也记入指纹，状态一变即重读。
+# 函数用途: 计算一组角色模板来源文件的身份指纹。
+def _template_sources_fingerprint(directories: list[Path], excluded: set[Path]) -> tuple:
+    entries = [_template_file_identity(path) for path in _builtin_template_paths()]
+    for directory in directories:
+        if not directory.exists():
+            entries.append((str(directory), None))
+            continue
+        entries.extend(_template_file_identity(path) for path in sorted(directory.glob("*.json"))
+                       if not path.name.startswith(".") and path not in excluded)
+    return tuple(entries)
+
+
+# 函数用途: 取单个模板文件的 (路径, ino, 大小, mtime, ctime) 身份；不可 stat 记 None。
+def _template_file_identity(path: Path) -> tuple:
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return (str(path), None)
+    return (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def template_for_role(

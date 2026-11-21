@@ -16,6 +16,10 @@ def enqueue_ready_runs(service, *, now=None, limit=32, cheap_checks=True):
     from .service import _SCHEDULER_WAKE_REASON, _wake_metadata
 
     current = float(time.time() if now is None else now)
+    # 2.3：只读快照不再恢复资产批量；本拍首个读取前由调度拍（写口）有界恢复崩溃遗留批量。
+    recover_pending = getattr(service.repository, "recover_pending_asset_batch", None)
+    if callable(recover_pending):  # 非资产根上的仓库替身没有资产批量可恢复
+        recover_pending()
     if service.cancellation_handler is not None:
         for run in service.repository.pending_cancellation_runs():
             service.cancellation_handler(run)

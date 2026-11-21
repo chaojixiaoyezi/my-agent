@@ -491,6 +491,11 @@ class ObservationStore:
         except Exception as exc:  # noqa: BLE001 - report边界保留原异常类型，不以空结果签发完整性
             error = runtime_error_report(exc, context="conversation.observations.thread_pending")
             error["coverage"] = "partial"
+            # 60TUI-2.5：带上结构化原因码与失败时这次索引读取的有界工作计数，上层日志可按请求复原有效错误与索引进度。
+            error["reason_code"] = str(getattr(exc, "error_code", "") or type(exc).__name__)
+            work = getattr(self._index, "last_work", None)
+            if isinstance(work, dict):
+                error["index_work"] = {key: value for key, value in work.items() if type(value) is int}
             return [], [error]
 
     # LLM: 旧 ScanIndex 的小集合记忆化保留，但准入先有界探测 16 个分片/合计 64KiB；大历史只能走 pending。
