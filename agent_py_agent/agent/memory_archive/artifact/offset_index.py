@@ -163,8 +163,10 @@ class ArtifactOffsetIndexes:
                                         thread_name_prefix="artifact-offset-index")
 
     def lookup(self, key: tuple, handle, literal_ref: str, open_again: Callable[[], Any],
-               open_witness: Callable[[], Any] | None = None, *, offset: int = 0):
-        version = index_generation(os.fstat(handle.fileno()))
+               open_witness: Callable[[], Any] | None = None, *, offset: int = 0,
+               source_stat: os.stat_result | None = None):
+        # 调用方提供的观察须来自本 FD；结束时仍独立核验完整代次。
+        version = index_generation(source_stat if source_stat is not None else os.fstat(handle.fileno()))
         table = self._tables.get(key)
         if table is None or table.generation != version:
             self._schedule(key, version, open_again, open_witness)

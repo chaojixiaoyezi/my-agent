@@ -158,3 +158,19 @@ def test_warm_negative_hint_revalidates_after_source_discovery(tmp_path, monkeyp
     monkeypatch.setattr(reader, "tool_output_index_paths_for_lookup", discover)
     result = _read(tmp_path, "current-run:new")
     assert result["content"] == "body-new"
+
+
+def test_cold_scoped_hit_reuses_verified_original_bytes(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    monkeypatch.setattr(indexes, "lookup", lambda *_args, **_kwargs: None)
+    seen = []
+    original = reader._ArtifactIndexSource.open
+
+    def opened(self, mode):
+        seen.append(self.path)
+        return original(self, mode)
+
+    monkeypatch.setattr(reader._ArtifactIndexSource, "open", opened)
+    assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
+    assert seen == [source]

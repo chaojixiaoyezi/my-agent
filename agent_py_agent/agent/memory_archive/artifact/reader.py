@@ -41,6 +41,7 @@ from .offset_index import (
     ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
     ARTIFACT_OFFSET_MIN_BYTES,
     ArtifactOffsetIndexes,
+    index_generation,
     tolerant_json,
 )
 from .read_modes import (
@@ -1058,14 +1059,15 @@ def _verified_scope_index_rows(
         if not stat.S_ISREG(info.st_mode) or info.st_size <= ARTIFACT_OFFSET_MIN_BYTES:
             return None
         with source.open("rb") as handle:
-            if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
+            source_stat = os.fstat(handle.fileno())
+            if source_stat.st_size <= ARTIFACT_OFFSET_MIN_BYTES:
                 return None
             floor = _verified_mark_offset(handle, mark) if mark is not None else 0
             if mark is not None and mark != [0, 0, 0] and not floor:
                 return None
             fast = _ARTIFACT_OFFSETS.lookup(
                 (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
-                source.open_append_witness, offset=floor,
+                source.open_append_witness, offset=floor, source_stat=source_stat,
             )
             return fast[0] if fast is not None else None
     except FileNotFoundError:
@@ -1078,14 +1080,15 @@ def _verified_scope_index_rows(
 def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                            generation_proof: list[tuple[dict[str, Any], ...]] | None = None):
     with source.open("rb") as handle:
-        before = _blob_stat_signature(os.fstat(handle.fileno()))
+        source_stat = os.fstat(handle.fileno())
+        before = _blob_stat_signature(source_stat)
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
         if before[2] > ARTIFACT_OFFSET_MIN_BYTES and literal_ref is not None:
             # 只有已发布完整代次才能回答缺失。其余仍读取同一认证 FD 的原 JSONL。
             fast = _ARTIFACT_OFFSETS.lookup(
                 key[:2], handle, literal_ref, lambda: source.open("rb"),
-                getattr(source, "open_append_witness", None),
+                getattr(source, "open_append_witness", None), source_stat=source_stat,
             )
             if fast is not None:
                 rows = tuple(row for row in fast[0] if any(
@@ -1127,7 +1130,13 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             for ref in {str(row.get(field, "") or "") for field in _INDEX_LITERAL_FIELDS}:
                 by_literal.setdefault(ref, []).append(row)
         result = rows, by_literal
-        stable = _blob_stat_signature(os.fstat(handle.fileno())) == before
+        after = os.fstat(handle.fileno())
+        stable = _blob_stat_signature(after) == before
+        if (generation_proof is not None and literal_ref is not None
+                and before[2] > ARTIFACT_OFFSET_MIN_BYTES
+                and index_generation(after) == index_generation(source_stat)):
+            # 冷启动已经从本次授权 FD 读取完整字节，可直接复用同代次的精确候选。
+            generation_proof.append(tuple(by_literal.get(literal_ref, ())))
         if (stable and local_read == () and literal_ref is not None
                 and len(literal_ref) <= 4096 and len(key[0]) <= 4096 and len(key[1]) <= 4096
                 and literal_ref not in by_literal):
