@@ -5,10 +5,10 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_retirement_scope,
     gateway_lock_writers_drained,
@@ -47,14 +47,8 @@ def _turn_lock(paths, request_id):
 
 
 def _old_birth(exit_now):
-    command = [
-        sys.executable, "-c",
-        "import json; from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity; "
-        "print(json.dumps(build_process_identity()), flush=True); input()",
-    ]
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
-    process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    identity = json.loads(process.stdout.readline())
+    process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, text=True)
+    identity = build_process_identity(process.pid)
     if exit_now:
         process.communicate(input="done\n", timeout=15)
         assert process.returncode == 0
