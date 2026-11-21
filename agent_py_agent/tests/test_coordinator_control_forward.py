@@ -120,10 +120,15 @@ def cold(tmp_path, monkeypatch, request):
 
 # LLM: 凭据来自本fixture原server，命令只通过真实HTTP投递，不直接调用控制业务函数。
 # 函数用途: 提交一条带稳定消息编号的普通控制，并返回原响应。
-def post(case, command='/status', *, message='control-one', metadata=None, actor='alice', credential=True):
+def _durable_probe_command(case):
+    return '/schedule pause ' + case.job['alias']
+
+
+def post(case, command=None, *, message='control-one', metadata=None, actor='alice', credential=True):
     server = case.server
     constructions = len(case.constructions)
-    body = {'command': command, 'conversation_id': 'control-session',
+    body = {'command': _durable_probe_command(case) if command is None else command,
+            'conversation_id': 'control-session',
             'metadata': {'message_id': message, **(metadata or {})}}
     headers = {'Content-Type': 'application/json', 'X-Channel': case.owner.provider, 'X-User-Id': actor}
     if credential:
@@ -210,7 +215,7 @@ def consume(case, pump, operation_id):
 
 
 @pytest.mark.parametrize('cold', ['local', 'feishu'], indirect=True)
-def test_actual_worker_status_and_same_id_use_original_agent_and_receipt(cold, monkeypatch):
+def test_actual_worker_pause_and_same_id_use_original_agent_and_receipt(cold, monkeypatch):
     status, queued = post(cold)
     assert status == 202
     with worker(cold, monkeypatch) as (actual, pump):
@@ -220,9 +225,12 @@ def test_actual_worker_status_and_same_id_use_original_agent_and_receipt(cold, m
         assert receipt.dispatch['executor']['pid'] == os.getpid()
         path = cold.server.paths.root/'control_operations'/f'{receipt.operation_id}.json'
         before = path.read_bytes()
+        job = actual.scheduler_repository.get_job(cold.job['job_id'])
+        assert job['status'] == 'paused' and job['version'] == cold.job['version'] + 1
     status, replay = post(cold)
     assert status == 200 and replay['operation_id'] == receipt.operation_id
     assert path.read_bytes() == before and cold.server.agent is None
+    assert cold.seeded.scheduler_repository.get_job(cold.job['job_id']) == job
 
 
 @pytest.mark.parametrize('cold', ['feishu'], indirect=True)
@@ -293,7 +301,7 @@ def operation_path(case, message):
     from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
     scope = GatewayControlScope('alice', case.owner.provider, 'control-session',
         metadata={'message_id': message}, resolved_owner=case.owner)
-    identity, _digest = gateway_control_operation_identity(scope, '/status')
+    identity, _digest = gateway_control_operation_identity(scope, _durable_probe_command(case))
     return gateway_control_operation_path(case.server.paths, identity)
 
 

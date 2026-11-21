@@ -58,9 +58,9 @@ def test_snapshot_source_is_owner_scoped_and_never_builds_an_owner(tmp_path):
     assert not (paths.root / "control_operations").exists()
 
 
-def _wire(case, method, path, body=None, *, credential=True):
+def _wire(case, method, path, body=None, *, credential=True, actor="alice"):
     headers = {"Content-Type": "application/json", "X-Channel": case.owner.provider,
-               "X-User-Id": "alice", "X-Conversation-Id": "control-session"}
+               "X-User-Id": actor, "X-Conversation-Id": "control-session"}
     if credential:
         headers["X-Gateway-Token"] = case.server._local_client_credential
     port = case.server.server.server_address[1]
@@ -125,9 +125,18 @@ def test_real_old_status_get_and_new_mutating_control_keep_durable_receipts(cold
     status, payload = _wire(case, "GET", f"/control-status/{operation_id}")
     assert status == 200 and payload["operation_id"] == operation_id and payload["control_state"] == "prepared"
     assert path.read_bytes() == before
+    denied, _ = _wire(case, "GET", f"/control-status/{operation_id}", actor="another-user")
+    assert denied == 403
+    status, fresh = _wire(case, "POST", "/control", {
+        "command": "/status", "conversation_id": "control-session",
+        "metadata": {"message_id": scope.metadata["message_id"]},
+    })
+    assert status == 200 and "operation_id" not in fresh
+    assert path.read_bytes() == before
 
     status, payload = _wire(case, "POST", "/control", {
-        "command": "/stop", "conversation_id": "control-session", "metadata": {"message_id": "durable-stop"},
+        "command": "/schedule pause " + case.job["alias"], "conversation_id": "control-session",
+        "metadata": {"message_id": "durable-pause"},
     })
-    assert status == 202 and payload["kind"] == "stop" and payload["control_state"] == "prepared"
+    assert status == 202 and payload["kind"] == "schedule" and payload["control_state"] == "prepared", payload
     assert operations.gateway_control_operation_path(paths, payload["operation_id"]).is_file()
