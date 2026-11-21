@@ -29,6 +29,7 @@ from typing import Literal
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
+    _descriptor_matches_lock_path,
     check_io_deadline,
     path_thread_lock,
     serialize_private_json_no_newline,
@@ -614,8 +615,9 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
         with _deadline_bounded_transition(path, category, armed):
             yield
         return
-    with ordered_lock(category_for_path(path, category), handle.lock):
-        with _locked_file_path(path), _held_gateway_lock():
+    level = category_for_path(path, category)
+    with ordered_lock(level, handle.lock):
+        with _locked_file_path(path, level), _held_gateway_lock():
             yield
 
 
@@ -643,9 +645,13 @@ def try_existing_file_transition_at(directory_fd: int, path: Path):
     handle, acquired = None, False
     try:
         name = path.name + ".lock"
-        descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
         try:
-            handle = os.fdopen(descriptor, "r+")
+            descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
+        except FileNotFoundError:
+            yield False
+            return
+        try:
+            handle = os.fdopen(descriptor, "rb+", buffering=0)
         except BaseException:
             os.close(descriptor)
             raise
@@ -654,9 +660,7 @@ def try_existing_file_transition_at(directory_fd: int, path: Path):
             yield False
             return
         acquired = _try_flock_exclusive(handle)
-        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        yield bool(acquired and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
-                   and (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino))
+        yield bool(acquired and _descriptor_matches_lock_path(handle.fileno(), path.with_name(name), directory_fd=directory_fd))
     finally:
         try:
             _release_transition_file_handle(handle, acquired)
@@ -669,12 +673,24 @@ def try_existing_file_transition_at(directory_fd: int, path: Path):
 # 函数用途: 尝试领取逻辑文件事务锁，锁正被使用时立即返回 False 而不是阻塞。
 @contextmanager
 def try_locked_file_transition(path: Path, *, category=None, create: bool = True):
-    from ..concurrency.lock_order import category_for_path, note_acquired, note_released
+    from ..concurrency.lock_order import (
+        category_for_path,
+        lock_wait_start,
+        note_acquired,
+        note_released,
+        record_lock_timing,
+    )
 
     handle = path_thread_lock(path)
+    level = category_for_path(path, category)
+    thread_started = lock_wait_start("thread")
     if not handle.lock.acquire(blocking=False):
+        record_lock_timing(level, "thread", thread_started, None)
         yield False
         return
+    thread_acquired = time.monotonic_ns() if thread_started is not None else None
+    file_started = lock_wait_start("file")
+    file_acquired = None
     file_handle = None
     os_lock_acquired = False
     tracked = False
@@ -695,7 +711,8 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         if not _lock_handle_matches_path(file_handle, path.with_name(path.name + ".lock")):
             yield False
             return
-        note_acquired(category_for_path(path, category), id(handle.lock), try_acquire=True)
+        file_acquired = time.monotonic_ns() if file_started is not None else None
+        note_acquired(level, id(handle.lock), try_acquire=True)
         tracked = True
         with _held_gateway_lock():
             yield True
@@ -708,6 +725,8 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
                 _release_transition_file_handle(file_handle, os_lock_acquired)
         finally:
             handle.lock.release()
+            record_lock_timing(level, "file", file_started, file_acquired)
+            record_lock_timing(level, "thread", thread_started, thread_acquired)
 
 
 # LLM: 先释放可能已取得的 OS 排他锁，再确保关闭底层锁文件描述符；任一步异常都不吞掉调用方归还线程锁。
@@ -754,13 +773,22 @@ _LOCK_IDENTITY_RETRY_COUNT = 5
 # LLM: 锁与数据文件同口径私有（0600/0700）；缺失目录经 no-follow 原语按 0700 建、已存在一律不动（lkp/pdp）；保留 blocking=False 非阻塞语义。
 # 函数用途: 在 <path>.lock 上取排他锁，包裹调用方的临界区。
 @contextmanager
-def _locked_file_path(path: Path):
-    handle = _acquire_verified_lock(path)
+def _locked_file_path(path: Path, level=None):
+    from ..concurrency.lock_order import category_for_path, lock_wait_start, record_lock_timing
+
+    level = level or category_for_path(path)
+    started = lock_wait_start("file")
+    acquired = None
+    handle = None
     try:
+        handle = _acquire_verified_lock(path)
+        acquired = time.monotonic_ns() if started is not None else None
         yield
     finally:
-        _flock_unlock(handle)
-        handle.close()
+        try:
+            _release_transition_file_handle(handle, handle is not None)
+        finally:
+            record_lock_timing(level, "file", started, acquired)
 
 
 # LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→阻塞取锁→核对身份"；身份不符说明锁文件
@@ -784,14 +812,7 @@ def _acquire_verified_lock(path: Path):
 # LLM: 身份核对只比较 (st_dev, st_ino)，不看 mtime/权限；路径缺失或不可 stat 一律视为不匹配（fail-closed）。
 # 函数用途: 核对锁句柄与锁路径当前指向同一个 inode。
 def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
-    try:
-        fd_stat = os.fstat(handle.fileno())
-        path_stat = os.lstat(lock_path)
-    except OSError:
-        return False
-    return (stat.S_ISREG(fd_stat.st_mode) and stat.S_ISREG(path_stat.st_mode)
-            and fd_stat.st_nlink == path_stat.st_nlink == 1
-            and os.path.samestat(fd_stat, path_stat))
+    return _descriptor_matches_lock_path(handle.fileno(), lock_path)
 
 
 # LLM: 锁文件与数据文件同口径私有（文件 0600、父目录 0700、不跟随符号链接）：原来 lock_path.open("a+")+mkdir
