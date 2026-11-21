@@ -225,6 +225,10 @@ class ArtifactOffsetIndexes:
         digest = _ref_hash(literal_ref)
         return table.buckets[digest >> 24].contains(digest & _BUCKET_HASH_MASK)
 
+    def has_generation(self, key: tuple, source_stat: os.stat_result) -> bool:
+        table = self._tables.get(key)
+        return table is not None and table.generation == index_generation(source_stat)
+
     def unavailable_reason(self, key: tuple, source_stat: os.stat_result) -> tuple[str, str]:
         version = index_generation(source_stat)
         with self._lock:
@@ -291,8 +295,10 @@ class ArtifactOffsetIndexes:
     def _schedule(self, key: tuple, version: tuple, open_again: Callable[[], Any],
                   open_witness: Callable[[], Any] | None) -> None:
         with self._lock:
+            current = self._tables.get(key)
             if (key in self._building or len(self._building) >= ARTIFACT_OFFSET_BUILD_QUEUE
-                    or self._rejected.get(key, (None, ""))[0] == version):
+                    or self._rejected.get(key, (None, ""))[0] == version
+                    or (current is not None and current.generation == version)):
                 return
             self._building.add(key)
         try:

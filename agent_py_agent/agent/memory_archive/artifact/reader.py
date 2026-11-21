@@ -1232,6 +1232,11 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                 fast = _ARTIFACT_OFFSETS.lookup(
                     key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
                 )
+                if fast is None and _ARTIFACT_OFFSETS.has_generation(key[:2], source_stat):
+                    # 同一后台构建恰在 lookup 返回后发布时，立即在同 FD 验证一次。
+                    fast = _ARTIFACT_OFFSETS.lookup(
+                        key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
+                    )
                 if fast is not None:
                     rows = tuple(row for row in fast[0] if any(
                         str(row.get(name) or "") == ref for name in _INDEX_LITERAL_FIELDS

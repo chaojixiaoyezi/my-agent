@@ -158,3 +158,17 @@ def test_repeated_scope_spans_bounded_reference_chunks(tmp_path, monkeypatch):
             handle.readline()
         matches, _ = indexes.lookup(key, handle, "held-scope", partial(open, path, "rb"), offset=handle.tell())
     assert [row["call_id"] for row in matches] == [row["call_id"] for row in rows[-4:]]
+
+
+def test_stale_admission_does_not_rebuild_already_published_generation(tmp_path, monkeypatch):
+    path = tmp_path / "index.jsonl"
+    _write(path, _rows(0, 4))
+    indexes = oi.ArtifactOffsetIndexes(FIELDS, oi.tolerant_json)
+    key = ("root", str(path))
+    _ready(indexes, key, path, "call-2")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a late lookup re-enqueued the already published generation")
+
+    monkeypatch.setattr(indexes._pool, "submit", forbidden)
+    indexes._schedule(key, oi.index_generation(path.stat()), partial(open, path, "rb"), None)
