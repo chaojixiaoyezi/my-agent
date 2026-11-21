@@ -642,6 +642,8 @@ def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: ob
     from .request_owner_binding import frozen_request_owner
 
     request_id = str(request.get("id") or "")
+    if not request_id.startswith("steer-replay-") or len(request_id) != 37:
+        raise _steer_replay_invalid("重放请求号不是原插话派生值")
     receipt = read_gateway_input_receipt(paths, request_id)
     if (receipt is None or receipt.state not in {"pending", "queued"}
             or not _prepared_input_matches(receipt, request)):
@@ -858,18 +860,41 @@ def _terminal_request_without_hot(paths: GatewayPaths, request_id: str) -> bool:
 # LLM: 调用方持原输入锁并已核canonical摘要；只有原guidance确认consumed才写消费，拒绝/缺失仍保终态未知。
 # 函数用途: 收敛已结束运输请求的queued回执，不重排业务，也不把请求完成冒充消息已消费。
 def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputReceipt, store: object) -> str:
+    is_replay = receipt.prepared_request.get("kind") == "steer_closeout_replay"
     try:
-        binding = gateway_input_guidance_binding(receipt, store)
+        if is_replay:
+            consumed = _steer_replay_user_message_committed(receipt, store)
+        else:
+            binding = gateway_input_guidance_binding(receipt, store)
+            consumed = binding is not None and binding[0].status == "consumed"
     except Exception as exc:
+        if is_replay and isinstance(exc, (BlockingIOError, sqlite3.OperationalError)):
+            return receipt.state
         _raise_input_transport_uncertain(exc)
         _write_terminal_unknown(paths, receipt, exc)
         return "terminal_unknown"
-    if binding is not None and binding[0].status == "consumed":
+    if consumed:
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
         write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
         return "consumed"
     _write_terminal_unknown(paths, receipt, None)
     return "terminal_unknown"
+
+
+def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object) -> bool:
+    """以原线程的历史账核对独立请求的用户消息。旧插话状态仍保留 rejected。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .history_ledger import GatewayHistoryLedger
+
+    metadata = receipt.prepared_request["metadata"]
+    path = GatewayHistoryLedger(store).path
+    if not path.is_file():
+        return False
+    with readonly_sqlite_connection(path, blocking=False) as conn:
+        return bool(conn.execute(
+            "SELECT 1 FROM facts WHERE thread=? AND request=? AND role='user' AND channel_message=? LIMIT 1",
+            (metadata["thread_id"], receipt.request_id, receipt.client_message_id),
+        ).fetchone())
 
 
 _RECEIPT_NEXT_STEPS = {

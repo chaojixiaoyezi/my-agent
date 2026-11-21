@@ -65,5 +65,5 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert client.wait_result(owner, next_turn)["ok"]
         assert not client.processing(turn) and not client.processing(replay_id)
         ledger = client.paths.root / "input_receipts" / f"{replay_id}.json"
-        _until(lambda: ledger.exists() and json.loads(ledger.read_bytes())["state"] != "pending",
+        _until(lambda: ledger.exists() and json.loads(ledger.read_bytes())["state"] == "consumed",
                "原重放入口回执")
