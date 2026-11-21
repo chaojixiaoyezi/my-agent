@@ -252,11 +252,12 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
 #   不回填、不重建。只用于写者一律原子替换的记录（读到旧版或新版，不会半截）；解析失败带 load_error 返回，
 #   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
 # 函数用途: 无副作用地读取一份 Gateway JSON 记录快照。
-def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot") -> GatewayJsonReadReport:
+def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None) -> GatewayJsonReadReport:
     path = Path(os.path.abspath(path))
+    root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
     try:
         retries = 2 if nofollow_fs._supports_dir_fd() else 0
-        raw = read_bytes_beneath(Path(path.anchor), path.parts[1:], snapshot_retries=retries)
+        raw = read_bytes_beneath(root, path.relative_to(root).parts, snapshot_retries=retries)
     except FileNotFoundError:
         raw = None
     except (OSError, ValueError) as exc:
@@ -853,7 +854,7 @@ def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
 def _committed_turn(paths, request_id):
     if Path(request_id).name != request_id or "/" in request_id or "\\" in request_id:
         return None
-    report = read_json_snapshot(paths.terminal / f"{request_id}.json")
+    report = read_json_snapshot(paths.terminal / f"{request_id}.json", trusted_root=paths.root)
     if report.load_error:
         raise BlockingIOError("gateway_turn_terminal_coverage_unavailable")
     row = report.payload
