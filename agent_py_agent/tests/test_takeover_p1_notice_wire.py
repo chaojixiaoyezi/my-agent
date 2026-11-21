@@ -103,8 +103,13 @@ def test_60_parked_connections_release_four_original_workers(gateway):
     b = client.request_background_notices('session-b', after=0, cursor_thread_id=thread_b)
     transport = server.server
     with ExitStack() as stack:
-        waiting = [begin(server, stack, 'session-a', thread_a, stream=a['event_stream_id']) for _ in range(59)]
-        other = begin(server, stack, 'session-b', thread_b, stream=b['event_stream_id'])
+        waiting = []
+        # 分批只消除原运输入队过期的干扰，断言时 60 条连接必须同时停泊。
+        for width in (12, 12, 12, 12, 11):
+            waiting.extend(begin(server, stack, 'session-a', thread_a, wait=25,
+                stream=a['event_stream_id']) for _ in range(width))
+            eventually(lambda: transport._deferred.counts() == (len(waiting), 0))
+        other = begin(server, stack, 'session-b', thread_b, wait=25, stream=b['event_stream_id'])
         eventually(lambda: transport._deferred.counts() == (60, 0))
         eventually(lambda: transport._request_slots._value == transport.max_outstanding_requests)
         assert len(transport._request_executor._threads) <= 4
@@ -199,6 +204,35 @@ def test_parked_request_reauthenticates_before_any_body(gateway):
         assert status == 403 and 'notices' not in result and 'execution_target' not in result
         assert '旧凭据' not in str(result)
 
+
+
+def test_publish_between_initial_read_and_socket_handoff(gateway, monkeypatch):
+    server, agent, client = gateway
+    thread = bind(agent, 'session-a')
+    page = client.request_background_notices('session-a', after=0, cursor_thread_id=thread)
+    transport = server.server
+    entered, proceed = threading.Event(), threading.Event()
+    original = transport._deferred.handoff
+
+    def handoff(response, *, valid):
+        entered.set()
+        assert proceed.wait(6)
+        return original(response, valid=valid)
+
+    monkeypatch.setattr(transport._deferred, 'handoff', handoff)
+    with ExitStack() as stack:
+        conn = begin(server, stack, 'session-a', thread, stream=page['event_stream_id'])
+        try:
+            assert entered.wait(6)
+            assert transport._deferred.counts() == (0, 0)
+            message = append(agent, thread, '提交早于连接移交')
+        finally:
+            proceed.set()
+        started = time.monotonic()
+        status, result = finish(conn)
+        assert time.monotonic() - started < 2
+        assert status == 200 and [row['message_id'] for row in result['notices']] == [message.message_id]
+        eventually(lambda: transport._deferred.counts() == (0, 0))
 
 def test_tls_parked_socket_keeps_session_until_resume(gateway, tmp_path):
     openssl = shutil.which('openssl')
