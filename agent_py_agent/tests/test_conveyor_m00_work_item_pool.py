@@ -423,3 +423,46 @@ def test_join_from_inside_the_running_item_raises_instead_of_deadlocking():
     # 与 _ThreadExitObservation 等待自身线程时一致：不死锁，按“未结清”返回。
     assert box["observed"] is False
     assert box["observation"].exited()
+
+
+@pytest.mark.parametrize("cancel_before_start", [False, True])
+def test_settled_callbacks_arrive_after_real_exit_or_proven_cancellation(cancel_before_start):
+    pool = WorkItemPool("callback-proof", max_threads=1)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+    callbacks_observed = threading.Event()
+
+    def work():
+        entered.set()
+        assert release.wait(WAIT_SECONDS)
+        finished.set()
+
+    item = pool.prepare(work, context=contextvars.Context())
+
+    def snapshot(name):
+        observed.append((name, item.done(), item.proven_not_started(), finished.is_set()))
+
+    def early():
+        snapshot("early")
+        item.add_settled_callback(lambda: snapshot("reentrant"))
+        callbacks_observed.set()
+
+    item.add_settled_callback(early)
+    if cancel_before_start:
+        assert item.cancel_if_not_started()
+        assert not item.cancel_if_not_started()
+        item.start()
+        assert not entered.is_set()
+    else:
+        item.start()
+        assert entered.wait(WAIT_SECONDS)
+        assert not observed
+        release.set()
+        assert item.join(WAIT_SECONDS)
+    assert callbacks_observed.wait(WAIT_SECONDS)
+    item.add_settled_callback(lambda: snapshot("late"))
+    item.interrupt()
+    assert observed == [
+        (name, not cancel_before_start, cancel_before_start, not cancel_before_start)
+        for name in ("early", "reentrant", "late")
+    ]
