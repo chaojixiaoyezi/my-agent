@@ -95,7 +95,11 @@ from .control_service import (
     resolve_loaded_gateway_scope_agent,
     steer_active_conversation_if_running,
 )
-from .daemon_control import get_running_pid, stop_request_targets_process, write_targeted_gateway_stop_request
+from .daemon_control import (
+    get_running_pid,
+    stop_request_targets_process,
+    write_targeted_gateway_stop_request,
+)
 from .event_points import prompt_queued
 from .execution_target import execution_target_payload
 from .http_lanes import lane_queue_ms
@@ -123,9 +127,9 @@ from .io import (
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
 from .multiprocess_global_write import GlobalWriteError
 from .owner_retention import gateway_terminal_exists
-from .paths import GatewayPaths, gateway_chunk_path, gateway_chunk_path_candidates
+from .paths import GatewayPaths
 from .progress_reader import read_progress_lines
-from .read_views import ReadView, directory_stamp
+from .read_views import ReadView, directory_stamp, register_gateway_read_view
 from .request_client import GatewayAskExecutionOptions
 from .response_renderer import read_gateway_terminal_envelope_report
 
@@ -253,9 +257,9 @@ def _status_counts_view(server) -> ReadView:
     with _STATUS_COUNT_VIEWS_LOCK:
         view = getattr(server, "status_request_counts_view", None)
         if view is None:
-            view = server.status_request_counts_view = ReadView(
+            view = server.status_request_counts_view = register_gateway_read_view(server.paths, ReadView(
                 "status_request_counts", refresh_interval_seconds=_STATUS_COUNTS_REFRESH_SECONDS,
-                export_dir=server.paths.root / "read_views")
+                export_dir=server.paths.root / "read_views", defer_export=True))
         return view
 
 
@@ -606,21 +610,21 @@ def handle_progress(handler, server) -> None:
     except (TypeError, ValueError):
         handler._send_json(400, {"error": "since must be a non-negative integer"})
         return
-    chunk_path = gateway_chunk_path(server.paths, request_id)
-    actual_path = next((path for path in gateway_chunk_path_candidates(chunk_path) if path.exists()), None)
-    if actual_path is None:
-        handler._send_json(
-            200,
-            {"request_id": request_id, "events": [], "next": since},
-        )
-        return
     channel = _request_channel(handler)[1]
     preserve_host_paths = host_paths_visible_to_viewer(
         channel, can_access_all_users=permission is None or permission.can_access_all_users,
         chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", "")
     ) or _progress_viewer_keeps_frozen_host_paths(server.paths, request_id, user_id, channel)
-    events, next_cursor = _read_public_progress_events(
-        actual_path, since, channel=channel, include=include, preserve_host_paths=preserve_host_paths,
+    from .progress_reader import ProgressArchiveUnavailable, read_request_progress_lines
+
+    try:
+        lines, next_cursor = read_request_progress_lines(server.paths, request_id, since)
+    except ProgressArchiveUnavailable:
+        handler._send_json(503, {"request_id": request_id, "error_code": "GATEWAY_PROGRESS_SOURCE_UNAVAILABLE",
+                                 "events": [], "next": since})
+        return
+    events, next_cursor = _project_public_progress_rows(
+        lines, channel=channel, include=include, preserve_host_paths=preserve_host_paths, next_cursor=next_cursor,
     )
     handler._send_json(
         200,

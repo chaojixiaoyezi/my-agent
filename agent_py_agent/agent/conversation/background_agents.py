@@ -9,7 +9,7 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 
 from ..gateway_parts.io import locked_file_transition
@@ -134,11 +134,12 @@ class BackgroundAgentService:
 
     # LLM: 校验目标后台助手归属与身份；优先按 thread_id 加载，找不到时回退按助手名称定位。
     # 函数用途: 定位并复核一个后台助手的线程记录与空间访问许可。
-    def _thread(self, agent_id, actor):
+    def _thread(self, agent_id, actor, *, projection_only=False):
         self._actor(actor)
         thread = self.store.threads.load(agent_id)
         if thread is None:
-            page = self._index().page(limit=100, cursor=None, filter_key=actor.owner_id)
+            page = self._index().page(limit=100, cursor=None, filter_key=actor.owner_id,
+                                      **({"projection_only": True} if projection_only else {}))
             for payload in page["items"]:
                 cand = ConversationThread.from_dict(payload)
                 if cand.title == agent_id and cand.owner_id == actor.owner_id and background_identity(cand) is not None:
@@ -269,6 +270,38 @@ class BackgroundAgentService:
             return {"limit": limit, "used": None, "available": None, "unassigned": None,
                     "available_agents": None, "over_limit": None, "unlimited": limit == 0 if limit is not None else None,
                     "coverage": "unknown"}
+
+    def _read_quota_projection(self):
+        """从现有额度账只读投影，保留来源缺失、未回填与坏记录的不确定性。"""
+        from .background_agent_quota import _limit
+
+        quota = BackgroundAgentQuota(self)
+        limit = _limit(self)
+        unknown = {"limit": limit, "used": None, "available": None, "unlimited": limit == 0,
+                   "over_limit": None, "available_agents": None, "unassigned": None, "coverage": "unknown"}
+        used = available = unassigned = 0
+        try:
+            with closing(sqlite3.connect(f"{quota.path.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+                ready = conn.execute("SELECT complete FROM bootstrap WHERE owner_id=?", (quota.owner_id,)).fetchone()
+                if not ready or not ready[0]:
+                    return unknown
+                for (agent_id,) in conn.execute("SELECT thread_id FROM active_refs WHERE owner_id=?", (quota.owner_id,)):
+                    path = self.store.storage.thread_path(agent_id)
+                    thread, error = _read_thread_record_report(path)
+                    if error or thread is None or thread.owner_id != quota.owner_id:
+                        return unknown
+                    identity = background_identity(thread)
+                    if identity is None:
+                        return unknown
+                    if identity.identity_state != "retired":
+                        used += 1
+                        available += identity.identity_state == "available"
+                        unassigned += identity.space_id is None
+        except (OSError, ValueError, sqlite3.Error):
+            return unknown
+        return {**unknown, "used": used, "available": max(0, limit - used) if limit else None,
+                "over_limit": bool(limit and used > limit), "available_agents": available,
+                "unassigned": unassigned, "coverage": "complete"}
 
     # LLM: 工作态核对同thread的claim、canonical任务和有界guidance报告；坏账或覆盖不足不假称idle。
     # 函数用途: 给身份DTO添加独立当前工作观察，available从不等价于running。
@@ -405,7 +438,7 @@ class BackgroundAgentService:
 
     # LLM: 供业务名册按Owner读取有界索引页并核空间访问；省略空间表示全部，显式None只选无归属，支持按名称过滤，返回真实分页覆盖与独立配额观察，不派活。
     # 函数用途: 分页列出符合空间、生命周期和名称筛选的后台助手及当前工作观察。
-    def list(self, request: dict, *, actor) -> dict:
+    def list(self, request: dict, *, actor, projection_only=False) -> dict:
         name_filter = request.get("name") if isinstance(request, dict) else None
         cleaned = {k: v for k, v in request.items() if k != "name"} if isinstance(request, dict) and "name" in request else request
         params = _params("background_agents.list", cleaned)
@@ -414,9 +447,10 @@ class BackgroundAgentService:
         self._actor(actor)
         if params.get("space_id"):
             self._space(params["space_id"], actor)
-        page = self._index().page(limit=params.get("limit", 50), cursor=params.get("cursor"), filter_key=actor.owner_id)
+        page = self._index().page(limit=params.get("limit", 50), cursor=params.get("cursor"), filter_key=actor.owner_id,
+                                  **({"projection_only": True} if projection_only else {}))
         candidate_threads = [ConversationThread.from_dict(payload) for payload in page["items"]]
-        if not params.get("cursor"):
+        if not params.get("cursor") and not projection_only:
             seen_ids = {t.thread_id for t in candidate_threads}
             quota = BackgroundAgentQuota(self)
             try:
@@ -450,22 +484,33 @@ class BackgroundAgentService:
                 break
         # 60-TUI 实测：逐个助手各取一次任务索引页（每次独占锁+刷新），名册一次调用 N+1 次；改为一次批量首页。
         try:
-            task_pages = self.store.session_tasks.list_first_pages([thread.thread_id for thread in selected], limit=100)
+            task_pages = self.store.session_tasks.list_first_pages([thread.thread_id for thread in selected], limit=100,
+                                                                  **({"projection_only": True} if projection_only else {}))
         except Exception:
             task_pages = {}
-        items = [self._agent_view(thread, task_page=task_pages.get(thread.thread_id)) for thread in selected]
-        return {"items": items, "next_cursor": page["next_cursor"],
-                "coverage": "partial" if page["load_errors"] else page["coverage"],
-                "quota": self.quota_summary(actor=actor)}
+        unavailable = {"items": (), "coverage": "unknown", "load_errors": (), "next_cursor": None}
+        items = [self._agent_view(thread, task_page=task_pages.get(thread.thread_id, unavailable if projection_only else None))
+                 for thread in selected]
+        coverage = "partial" if page["load_errors"] and page["coverage"] == "complete" else page["coverage"]
+        quota = self._read_quota_projection() if projection_only else self.quota_summary(actor=actor)
+        return {"items": items, "next_cursor": page["next_cursor"], "coverage": coverage, "quota": quota}
+
+    def current_roster_identity(self, agent_id, actor):
+        """读取已知规范身份，用于快照逐行权限复核及发起人的写后点读。"""
+        thread = self.store.threads.load(agent_id)
+        if thread is None or thread.owner_id != actor.owner_id or background_identity(thread) is None:
+            return None
+        return {**_agent_view(thread), "work_state": "unknown"}
 
     # LLM: 业务详情入口先核目标Owner与空间，再读有界待办页和准确执行关联；执行观察异常仅降级为None，不创建任务或改写身份。
     # 函数用途: 查询一个后台助手的身份、待办及可核实的当前执行。
-    def get(self, agent_id, *, actor):
+    def get(self, agent_id, *, actor, projection_only=False):
         from .background_scheduling_view import model_readiness, scheduling_view
 
-        thread = self._thread(agent_id, actor)
+        thread = self._thread(agent_id, actor, projection_only=projection_only)
         resolved_id = thread.thread_id
-        page = self.store.session_tasks.list_page(target_thread_id=resolved_id, limit=100)
+        page = self.store.session_tasks.list_page(target_thread_id=resolved_id, limit=100,
+                                                  **({"projection_only": True} if projection_only else {}))
         open_tasks = [task for task in page["items"] if task.status not in SESSION_TASK_TERMINAL_STATUSES]
         execution_error, known_running = "", False
         try:

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 # 首次读取（无快照也无导出）时最多等待首个发布的秒数，超过即返回 initializing。
 READ_VIEW_FIRST_WAIT_SECONDS = 0.05
@@ -73,10 +74,14 @@ class _Scope:
 #   build 返回 (data, coverage)；后台构建抛异常时保留旧快照并记 last_error（读元数据带 error，调用方可改为内联构建以暴露真实错误）。
 # 类用途: 管理某一类只读数据的快照发布、刷新调度、读己之写与导出。
 class ReadView:
-    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None) -> None:
+    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None,
+                 defer_export: bool = False) -> None:
         self.name = name
         self.refresh_interval_seconds = float(refresh_interval_seconds)
         self.export_dir = Path(export_dir) / name if export_dir is not None else None
+        self._defer_export = defer_export
+        self._dirty: OrderedDict[str, None] = OrderedDict()
+        self._maintenance: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
         self._scopes: OrderedDict[str, _Scope] = OrderedDict()
@@ -87,7 +92,7 @@ class ReadView:
         self._thread: threading.Thread | None = None
         self._generation = 0
         self._seq = 0
-        self._writers: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._writers: OrderedDict[tuple[str, str], tuple[int, tuple[str, ...]]] = OrderedDict()
 
     # LLM: 读者入口：只拿当前快照引用；过期就踢刷新线程并在很短上限内等新发布。reader 是读者身份（例如来源会话），
     #   仅用于读己之写；None 表示不需要读己之写。
@@ -115,13 +120,19 @@ class ReadView:
             snapshot = self._kick_and_wait(entry, lambda current: current is not seen, wait_fresh_seconds)
         state = "stale" if self._stale(entry, snapshot) or snapshot.applied_seq < required else "ready"
         if snapshot.coverage != "complete":
-            state = "unavailable" if snapshot.coverage == "unavailable" else "stale"
+            state = snapshot.coverage if snapshot.coverage in {"initializing", "unavailable"} else "stale"
         meta = snapshot.meta(state)
         if entry.last_error:
             meta["error"] = entry.last_error
             if meta["state"] == "ready":
                 meta["state"] = "stale"
         return snapshot, meta
+
+    def generation(self, scope: str) -> int | None:
+        with self._lock:
+            entry = self._scopes.get(scope)
+            snapshot = entry.snapshot if entry is not None else None
+            return snapshot.generation if snapshot is not None else None
 
     # LLM: 冷 scope 或后台构建失败时由调用方在请求线程内构建一次；构建异常原样抛给调用方（例如权限错误），不吞掉。
     #   内联构建不导出（读路由不写盘），导出留给下一次后台刷新。
@@ -134,14 +145,17 @@ class ReadView:
     # LLM: 写者完成一次变更后调用；prefix 匹配的所有 scope 推进写序号（下一次读即重建）。writer 为写者身份时，
     #   记下本次序号，同一写者随后的读会等到包含本次写入的发布（上限 READ_VIEW_WRITE_WAIT_SECONDS）。
     # 函数用途: 宣告 prefix 下的数据已变化。
-    def note_write(self, prefix: str, *, writer: str | None = None, owner: str = '') -> None:
+    def note_write(self, prefix: str, *, writer: str | None = None, owner: str = '', reference: str = '') -> None:
         with self._lock:
             self._seq += 1
             for key, entry in self._scopes.items():
                 if key.startswith(prefix):
                     entry.write_seq = self._seq
             if writer:
-                self._writers[owner, writer] = self._seq
+                _, references = self._writers.get((owner, writer), (0, ()))
+                if reference and reference not in references:
+                    references = (*references[-99:], reference)
+                self._writers[owner, writer] = self._seq, references
                 self._writers.move_to_end((owner, writer))
                 while len(self._writers) > READ_VIEW_WRITER_MAX_ENTRIES:
                     self._writers.popitem(last=False)
@@ -151,7 +165,11 @@ class ReadView:
         if not reader:
             return 0
         with self._lock:
-            return self._writers.get((owner, reader), 0)
+            return self._writers.get((owner, reader), (0, ()))[0]
+
+    def write_references(self, owner: str, reader: str) -> tuple[int, tuple[str, ...]]:
+        with self._lock:
+            return self._writers.get((owner, reader), (0, ()))
 
     # 函数用途: 判断快照相对写序号、源 stamp 与刷新间隔是否已过期。
     def _stale(self, entry: _Scope, snapshot: ViewSnapshot) -> bool:
@@ -185,6 +203,7 @@ class ReadView:
             entry = self._scopes.get(scope)
             if entry is None:
                 entry = self._scopes[scope] = _Scope(scope, owner, build, stamp)
+                self._maintenance[scope] = None
                 self._evict_locked()
             else:
                 entry.build, entry.stamp = build, stamp
@@ -279,17 +298,22 @@ class ReadView:
                     entry.attempts += 1
                     self._published.notify_all()
                     return None
-                self._generation += 1
+                changed = current is None or current.generation == 0 or current.coverage != coverage or current.encoded != encoded
+                if changed:
+                    self._generation += 1
+                generation = self._generation if changed else current.generation
                 current = entry.snapshot = ViewSnapshot(
-                    encoded=encoded, generation=self._generation, applied_seq=seq, published_at=time.time(),
+                    encoded=encoded, generation=generation, applied_seq=seq, published_at=time.time(),
                     built_monotonic=started, coverage=str(coverage or "complete"), stamp=stamp)
-                publish = True
+                publish = changed and current.coverage == 'complete'
+                if self._defer_export and publish:
+                    self._dirty[entry.key] = None
             else:
                 publish = False
             entry.last_error = ""
             entry.attempts += 1
             self._published.notify_all()
-        if publish and export:
+        if publish and export and not self._defer_export:
             self._export(entry.key, current)
         return current
 
@@ -323,8 +347,29 @@ class ReadView:
 
     def _drop_scope_locked(self, key: str) -> None:
         entry = self._scopes.pop(key)
+        self._dirty.pop(key, None)
+        self._maintenance.pop(key, None)
         if entry.snapshot is not None:
             self._account_locked(entry.owner, -len(entry.snapshot.encoded))
+
+    def maintain(self, *, limit: int) -> None:
+        """时钟维护单独推进已登记范围和持久导出。"""
+        with self._lock:
+            due, exports = [], []
+            for _ in range(min(limit, len(self._maintenance))):
+                key, _ = self._maintenance.popitem(last=False)
+                self._maintenance[key] = None
+                due.append(self._scopes[key])
+            for _ in range(min(limit, len(self._dirty))):
+                key, _ = self._dirty.popitem(last=False)
+                snapshot = self._scopes[key].snapshot
+                if snapshot is not None and snapshot.coverage == "complete":
+                    exports.append((key, snapshot))
+        for entry in due:
+            if entry.snapshot is None or self._stale(entry, entry.snapshot):
+                self._kick(entry)
+        for key, snapshot in exports:
+            self._export(key, snapshot)
 
     # 函数用途: 计算某 scope 的导出文件路径。
     def _export_path(self, scope: str) -> Path | None:
@@ -343,7 +388,7 @@ class ReadView:
         try:
             payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
             json.dumps(payload)  # 不可序列化的数据不导出
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             write_json_file_atomic(path, payload)
             with os.scandir(path.parent) as entries:
                 others = sorted((item for item in entries
@@ -380,6 +425,25 @@ class ReadView:
                 published_at=published_at, built_monotonic=_NEVER,
                 coverage=str(payload.get("coverage") or "complete"), stamp=None)
             self._published.notify_all()
+
+
+_GATEWAY_VIEWS: WeakValueDictionary[tuple[str, str], ReadView] = WeakValueDictionary()
+_GATEWAY_VIEWS_LOCK = threading.Lock()
+
+
+def register_gateway_read_view(paths, view: ReadView) -> ReadView:
+    with _GATEWAY_VIEWS_LOCK:
+        _GATEWAY_VIEWS[str(paths.root), view.name] = view
+    return view
+
+
+def maintain_gateway_read_views(paths, *, limit: int = 8) -> None:
+    root = str(paths.root)
+    with _GATEWAY_VIEWS_LOCK:
+        views = tuple(_GATEWAY_VIEWS.get((root, name)) for name in ("status_request_counts", "business_roster"))
+    for view in views:
+        if view is not None:
+            view.maintain(limit=max(1, limit // len(views)))
 
 
 # 函数用途: 计算源 stamp；stamp 函数自身失败时返回一个永不相等的哨兵，让快照按过期处理。
