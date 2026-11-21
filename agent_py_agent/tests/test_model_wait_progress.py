@@ -152,14 +152,14 @@ def test_disabled_or_local_model_wait_does_not_publish(tmp_path, rich, channel, 
     assert not writer.chunk_path.exists()
 
 
-# LLM: 验证外层调用abandon时立即停止并回收展示观察线程，无需等待阻塞中的模型后端worker返回。
-# 函数用途: 确认调用被放弃后等待心跳线程立刻失权并退出且不再落盘。
+# LLM: 验证外层调用abandon时立即关闭展示观察，无需等待阻塞中的模型后端worker返回。
+# 函数用途: 确认调用被放弃后心跳立刻失权且不再落盘。
 def test_abandon_stops_observer_while_backend_worker_has_not_returned(tmp_path):
     writer = BufferedChunkStreamWriter(tmp_path / 'chunks.jsonl', delivery_channel='feishu')
     state, release, entered = _state(writer), threading.Event(), threading.Event()
 
     # LLM: 进入后置位事件并阻塞等待测试主线程放行，模拟未返回的慢模型调用。
-    # 类用途: 保持模型worker存活以检验abandon对展示线程的独立停止能力。
+    # 类用途: 保持模型worker存活以检验abandon对展示观察的独立停止能力。
     class Backend:
         supports_thinking_completion = False
         supports_provider_request_options = False
@@ -176,10 +176,10 @@ def test_abandon_stops_observer_while_backend_worker_has_not_returned(tmp_path):
     try:
         assert entered.wait(1)
         observer = state.liveness._display_waiter
-        assert observer is not None and observer._thread.is_alive()
+        assert observer is not None and observer.is_current()
         state.liveness.abandon()
         assert worker.is_alive() and not observer.is_current()
-        assert observer.close() and not observer._thread.is_alive()
+        assert observer.close()
         time.sleep(1.05)
         assert not writer.chunk_path.exists()
     finally:
@@ -189,7 +189,7 @@ def test_abandon_stops_observer_while_backend_worker_has_not_returned(tmp_path):
 
 
 # LLM: 验证_generate_with_wall_timeout在正常返回与异常退出两条路径上都会关闭展示观察者并清空引用。
-# 函数用途: 确认外层墙钟守卫退出时必然回收等待观察线程。
+# 函数用途: 确认外层墙钟守卫退出时必然关闭等待观察。
 @pytest.mark.parametrize('failed', [False, True])
 def test_outer_wall_guard_closes_observer_on_every_exit(tmp_path, monkeypatch, failed):
     from agent_py_agent.agent.agent_core import tool_model_generation as generation
@@ -215,7 +215,7 @@ def test_outer_wall_guard_closes_observer_on_every_exit(tmp_path, monkeypatch, f
             generation._generate_with_wall_timeout(request, state)
     else:
         generation._generate_with_wall_timeout(request, state)
-    assert not observer._thread.is_alive() and state.liveness._display_waiter is None
+    assert not observer.is_current() and state.liveness._display_waiter is None
     assert not writer.chunk_path.exists()
 
 
@@ -249,7 +249,8 @@ def test_cancelled_before_start_or_closed_observer_cannot_restart(tmp_path):
     observer = model_wait_activity(state)
     state.params.cancellation_token.cancel()
     observer.start()
-    assert observer._thread is None
+    assert not observer.is_current()
+    assert observer.close()
 
 
 # LLM: 当effective_on_chunk传入绑定方法writer.write_model时，仍能通过__self__解析原BufferedChunkStreamWriter并写入liveness事件。
@@ -266,7 +267,8 @@ def test_bound_callback_uses_original_sink_owner(tmp_path):
     assert _read_public_progress_events(writer.chunk_path, 0)[0][0]['model_call_id'] == state.call_id
     observer.close()
     observer.start()
-    assert observer._thread is None
+    assert not observer.is_current()
+    assert observer.close()
 
 
 # LLM: 覆盖sink回调阻塞与chunk文件锁占用两类场景，验证外层守卫取消与超时不会被展示心跳阻塞，且拿到文件锁后二次复核still_current。
