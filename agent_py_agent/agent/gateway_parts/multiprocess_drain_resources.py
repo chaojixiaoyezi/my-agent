@@ -78,10 +78,9 @@ class DrainResource:
             self._born_threads[thread] = thread
 
     def has_worker_birth(self, thread):
-        """只核准确 Thread 对象，不按可能复用的系统线程 ID 核身份。"""
+        """以单次字典查询核当前工作线程，清退不能移除仍活的调用者。"""
         self._require_original()
-        with self._gate:
-            return type(thread) is threading.Thread and self._born_threads.get(thread) is thread
+        return type(thread) is threading.Thread and self._born_threads.get(thread) is thread
 
     # LLM: 不接收可变替身；本表只限制/观察，不签发权限或按异常正文裁决。
     # 函数用途: 在一次真实启动/提交失败后保留无法确认出生的资源缺口。
