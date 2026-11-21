@@ -167,3 +167,33 @@ def test_cold_service_without_owner_writer_does_not_start_maintenance(tmp_path):
     assert report.load_errors and report.coverage == "unknown"
     assert service._run_index_maintenance_thread is None
     assert list((tmp_path / "owned").iterdir()) == []
+
+
+def test_incomplete_wal_is_unavailable_without_recreating_missing_shm(tmp_path):
+    writer = SubagentRunIndex(tmp_path)
+    writer.upsert(task("present"))
+    shm = tmp_path / ".run-index.sqlite3-shm"
+    parked = tmp_path / "parked-shm"
+    shm.replace(parked)
+    try:
+        before = inventory(tmp_path)
+        reader = SubagentRunIndex(tmp_path, read_only=True)
+        with pytest.raises(SubagentRunIndexUnavailable):
+            reader.owner_capacity_snapshot(["present"])
+        assert inventory(tmp_path) == before
+    finally:
+        parked.replace(shm)
+    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+
+
+def test_last_writer_close_keeps_committed_snapshot_available(tmp_path):
+    from agent_py_agent.agent.io.sqlite_pool import invalidate
+
+    writer = SubagentRunIndex(tmp_path)
+    writer.upsert(task("present"))
+    invalidate(writer.path)
+    before = inventory(tmp_path)
+    reader = SubagentRunIndex(tmp_path, read_only=True)
+    assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
+    assert inventory(tmp_path).keys() == before.keys()
+    assert inventory(tmp_path)[writer.path.name] == before[writer.path.name]
