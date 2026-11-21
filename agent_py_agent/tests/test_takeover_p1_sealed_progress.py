@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +22,10 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths_from_root
+from agent_py_agent.cli.chat_parts.gateway_client import (
+    GatewayChunkPollRequest,
+    NetworkGatewayObserver,
+)
 from agent_py_agent.tests.test_gateway_receipt_archive import _settled
 
 TOKEN = "isolated-progress-test-token"
@@ -83,6 +89,7 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         loose = loose.replace(paths.responses / loose.name)
     original = [_encode("第 1 行"), _encode("不应公开", kind="thinking"), _encode("第 3 行")]
     original += [_encode(f"公开第 {row} 行") for row in range(4, 207)]
+    original += [_encode("末尾内部事件", kind="thinking")]
     content = b"".join(original) + b'{"kind":"assistant_commentary","text":"half'
     loose.write_bytes(content)
     monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 180)
@@ -127,6 +134,16 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         cursor = request_event_routes.DurableCursor.parse(terminal["id"])
         assert (cursor.line, cursor.offset) == (len(original), len(b"".join(original)))
         assert "不应公开" not in repr(resumed) and "half" not in repr(resumed)
+
+        observer = NetworkGatewayObserver(SimpleNamespace(config=SimpleNamespace(gateway_auth_token=TOKEN),
+            gateway_request_identity=lambda: {"user_id": "alice", "channel": "web"}), f"http://127.0.0.1:{port}")
+        observer.cursor = first_cursor
+        seen = []
+        result = observer(GatewayChunkPollRequest(tmp_path / "client-absent.chunks.jsonl", tmp_path / f"{REQUEST}.json",
+            time.time() + 8, lambda _: None, [0], on_event=lambda event: seen.append(event) is None))
+        assert result["status"] == "done"
+        assert [event["text"] for event in seen] == resumed_rows
+        assert observer.cursor == terminal["id"] and observer.line_cursor == len(original)
 
         chunks = gateway_chunk_path(paths, REQUEST)
         rows, offset, invalid = progress_reader.read_request_progress_bytes(chunks, len(original[0]), max_bytes=180)
@@ -175,3 +192,25 @@ def test_unfinished_terminal_reference_keeps_loose_stream(tmp_path):
     result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
     assert result["sealed_requests"] == 0 and loose.exists()
     assert progress_reader.read_request_progress_lines(paths, REQUEST, 0)[1] == 1
+
+
+def test_oversize_archive_source_stays_loose_and_read_is_bounded(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, _, loose = _settled(paths, REQUEST)
+    row = _encode("进度" * 30)
+    offset = owner_retention._RECEIPT_MAX_FILE_BYTES // len(row) + 1
+    loose.write_bytes(row * offset)
+    report = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
+    assert report["sealed_requests"] == 0 and loose.exists()
+    assert report["deferred_requests"][0]["reason"] == "source_exceeds_read_limit"
+    reads = []
+    original = progress_reader._read_line_bytes
+
+    def observe(handle, limit):
+        data = original(handle, limit)
+        reads.append(len(data))
+        return data
+
+    monkeypatch.setattr(progress_reader, "_read_line_bytes", observe)
+    first, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, 0, limit=5)
+    assert len(first) == cursor == 5 and sum(reads) == len(row) * 5
