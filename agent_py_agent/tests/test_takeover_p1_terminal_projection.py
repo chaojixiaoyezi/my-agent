@@ -166,6 +166,16 @@ def test_old_terminal_missing_inner_phase_uses_structured_outcome(status, phase)
     assert "status_phase" not in response and "status_message" not in response
 
 
+def test_terminal_response_with_message_but_no_phase_preserves_canonical_message():
+    original = _legacy_row(_ROWS[0])
+    response = original["terminal_response"]
+    response.pop("status_phase")
+    response["status_message"] = "请求因阶段性故障结束"
+    result = validate_gateway_terminal_envelope_report(original, request_id=original["id"])
+    assert result.payload["status_phase"] == "failed"
+    assert result.payload["status_message"] == response["status_message"]
+
+
 def test_writer_and_maintenance_rebuild_display_without_rewriting_the_58_canonicals(tmp_path):
     from agent_py_agent.agent.gateway_parts import recovery
 
@@ -238,7 +248,6 @@ def test_real_gateway_client_reads_all_terminal_phases_and_waiting_separately(tm
         request_id = original["id"]
         original["request_fingerprint"] = gateway_request_fingerprint(original, request_id)
         write_json_file_atomic(paths.terminal / (request_id + ".json"), original)
-        write_json_file_atomic(paths.responses / (request_id + ".json"), original["terminal_response"])
         rows.append(original)
     write_json_file_atomic(paths.inbox / "replay-w50.json", {
         "id": "replay-w50", "status": "pending", "status_phase": "waiting",
