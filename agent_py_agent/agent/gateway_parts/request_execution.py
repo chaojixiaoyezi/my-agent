@@ -2156,6 +2156,13 @@ def _provider_transient_turn_resume_marker(
 ) -> dict | None:
     if response.get("ok") is not False or context.get("provider_replay_allowed") is False:
         return None
+    if isinstance(failure, ProviderTimeoutError) and failure.stage == "wall_clock":
+        from .request_continuation import read_model_wait_closeout
+
+        report = read_json_file_report(context["request_path"], context="gateway.model_wait.replay_check")
+        marker = read_model_wait_closeout(report.payload)
+        if report.load_error is not None or (marker is not None and marker["phase"] == "timeout"):
+            return None
     if request_binding.gateway_cancel_requested(context["request_path"], context["request_id"]):
         return None
     max_count = int(
