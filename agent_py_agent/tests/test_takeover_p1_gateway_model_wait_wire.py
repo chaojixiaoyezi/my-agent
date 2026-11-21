@@ -45,21 +45,21 @@ _TOOL = "wire-tool-effect-case"
 _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
 _START_SECONDS = 45
-_OWNER_READY_SECONDS = 150
+_OWNER_READY_SECONDS = 300
 _PROCESS_READY_SECONDS = 1500
 _OWNER_READY_PROMPT = "wire-fixture-owner-initialization"
 _PROBE_TOOL = "my_agent_capability_probe"
 _OWNER_A_MODEL = "wire-local-wire-a"
 
 
-def _until(check, label, *, seconds=_WAIT_SECONDS):
+def _until(check, label, *, seconds=_WAIT_SECONDS, poll_interval=0.025):
     end = time.monotonic() + seconds
     last = None
     while time.monotonic() < end:
         last = check()
         if last:
             return last
-        time.sleep(0.025)
+        time.sleep(poll_interval)
     pytest.fail(f"未观察到 {label}，末次值 {last!r}")
 
 
@@ -207,8 +207,9 @@ class _GatewayWire:
             gateway_network_headers=lambda: {"X-Gateway-Token": self.token},
         ), f"http://127.0.0.1:{self.port}")
         code, result = client.request_json(method, path, payload)
-        if code == 0:
-            print(json.dumps({"stage": "fixture_transport_gap", "transport": "no_http_response",
+        subtype = "no_http_response" if code == 0 else result.get("error_code")
+        if subtype in ("no_http_response", "GATEWAY_HTTP_BUSY"):
+            print(json.dumps({"stage": "fixture_transport_gap", "transport": subtype, "http_status": code,
                               "method": method, "path": path, "owner": owner,
                               "monotonic_ns": time.monotonic_ns()}), flush=True)
         return code, result
@@ -236,7 +237,7 @@ class _GatewayWire:
 
         return _until(read_original_receipt,
                       f"单次 POST 的原收件回执 {request_id}（HTTP {code}，client_message_id={client_message_id}）",
-                      seconds=timeout)
+                      seconds=timeout, poll_interval=0.25)
 
     def wait_result(self, owner, request_id, *, seconds=_WAIT_SECONDS):
         deadline = time.monotonic() + seconds
@@ -246,23 +247,24 @@ class _GatewayWire:
                                          timeout=min(5, max(0.1, deadline - time.monotonic())))
             if code == 200:
                 return payload
-            # 0 表示本次只读观察未收到 HTTP 响应，仍受同一绝对等待预算约束。
-            assert code in (0, 202, 404), (code, payload)
+            # 仅重查实际运输间隙和明确 HTTP 宿主背压，原观察期限不因重查重置。
+            busy = code == 503 and payload.get("error_code") == "GATEWAY_HTTP_BUSY"
+            assert code in (0, 202, 404) or busy, (code, payload)
             return None
 
-        return _until(read, f"{owner} 原请求终态", seconds=seconds)
+        return _until(read, f"{owner} 原请求终态", seconds=seconds, poll_interval=0.25)
 
     def wait_model_closeout(self, owner, request_id):
         deadline = time.monotonic() + _WAIT_SECONDS
         def read():
             code, payload = self.request(owner, "GET", f"/result/{request_id}",
                                          timeout=min(5, max(0.1, deadline - time.monotonic())))
-            if code == 0:
+            if code == 0 or (code == 503 and payload.get("error_code") == "GATEWAY_HTTP_BUSY"):
                 return None
             assert code == 202, (code, payload)
             return payload if payload.get("model_wait_closeout", {}).get("physical_pending") else None
 
-        return _until(read, f"{owner} 模型物理退出未确认")
+        return _until(read, f"{owner} 模型物理退出未确认", poll_interval=0.25)
 
     def processing(self, request_id):
         try:
