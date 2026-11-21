@@ -1643,6 +1643,7 @@ def _handle_cold_owner_management_control(handler, server, body):
 # LLM: 正Count普通远端POST统一消费原HTTP源；typed错误原映射，ready本机owner返回False续原本机入口，cold本机仍waiting，Count0不调用。
 # 函数用途: 冷或ready C都经同一首次发表门初始化远端owner并发布原回执，业务仍由Worker执行。
 def _handle_coordinator_control_operation(handler, server, body):
+    from .conversation_status_view import note_completed_conversation_status_stop
     from .coordinator_control_transport import execute_coordinator_control
     try:
         receipt = execute_coordinator_control(handler, server, body)
@@ -1672,6 +1673,7 @@ def _handle_coordinator_control_operation(handler, server, body):
         handler._send_json(503, {'ok': False, 'status': 'waiting',
             'error_code': 'COORDINATOR_BUSINESS_NOT_READY', 'terminal': False})
         return
+    note_completed_conversation_status_stop(server.paths, receipt)
     payload = gateway_control_operation_status_payload(receipt)
     status = 202 if receipt.state != 'completed' or str(payload.get('delivery_status') or '') == 'unknown' else 200
     handler._send_json(status, payload)
@@ -1776,6 +1778,7 @@ def _handle_persistent_control_operation(
 def handle_control_status(handler, server) -> None:
     if require_trusted_source(handler):
         return
+    from .conversation_status_view import note_completed_conversation_status_stop
     from .model_metadata_transaction import coordinator_model_server
     from .multiprocess_http_transport import capture_http_handler_work, require_http_handler_work
     coordinator = coordinator_model_server(server)
@@ -1823,6 +1826,7 @@ def handle_control_status(handler, server) -> None:
         except ValueError:
             handler._send_json(503, {"ok": False, "error_code": GlobalWriteError.error_code})
             return
+        note_completed_conversation_status_stop(server.paths, receipt)
         handler._send_json(200, gateway_control_operation_status_payload(receipt))
         return
     if server.agent is None:
