@@ -169,9 +169,16 @@ class _LoopbackProvider:
                 exit_reason = "response_sent"
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                    if payload.get("stream"):
+                        self.send_header("Content-Type", "text/event-stream")
+                        response = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+                    else:
+                        self.send_header("Content-Type", "application/json")
+                        chunk["object"] = "chat.completion"
+                        chunk["choices"] = [{"index": 0, "message": delta, "finish_reason": finish}]
+                        response = json.dumps(chunk).encode()
                     self.end_headers()
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+                    self.wfile.write(response)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     # 停止已断开真实连接时，端点仍完成原物理尝试。
@@ -486,6 +493,49 @@ def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, m
         assert not list(tmp_path.rglob(_EFFECT))
         with fake.lock:
             assert sum(held for held, _ in fake.prompts) == 1
+
+
+def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_path, monkeypatch):
+    with _gateway(tmp_path, monkeypatch, tool_round=True, short_deadline=True) as (client, fake):
+        turn = client.ask("wire-a", _TOOL)
+        assert fake.entered.wait(_START_SECONDS), "真实端点没有收到原工具结果"
+        original = _fingerprint(client.processing(turn))
+        effects = list(tmp_path.rglob(_EFFECT))
+        assert len(effects) == 1 and effects[0].read_bytes() == b"once\n", effects
+
+        def read_requeue():
+            path = client.paths.pending / f"{turn}.json"
+            try:
+                row = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                return None
+            return row if row.get("active_turn_recovery", {}).get("cause") == "provider_transient_resume" else None
+
+        pending = _until(read_requeue, "默认 provider 瞬态重排", seconds=_START_SECONDS)
+        recovery = pending["active_turn_recovery"]
+        assert pending["id"] == turn and pending["attempts"] == 1, pending
+        assert (recovery["dead_execution_attempt_id"], pending["lease_epoch"]) == original[1:3], pending
+        assert recovery["provider_resume_count"] == 1, recovery
+        assert (recovery["provider_first_failed_at"] < recovery["requeued_at"]
+                < recovery["first_eligible_at"] < recovery["provider_retry_deadline_at"]), recovery
+        code, stop = client.request("wire-a", "POST", "/control", {
+            "command": "/stop", "conversation_id": "wire-a",
+            "metadata": {"message_id": "wire-stop-requeued", "expected_turn_id": turn},
+        })
+        assert code in (200, 202) and stop.get("ok") is not False, stop
+        result = client.wait_result("wire-a", turn)
+        assert result["status"] in {"cancelled", "interrupted"}, result
+        fake.release_endpoint("transient_requeue_cancelled")
+        assert fake.finished.wait(_WAIT_SECONDS)
+        fake.allow_followup.set()
+        assert client.wait_result("wire-a", client.ask("wire-a", _FREE))["ok"]
+        assert client.wait_result("wire-a", turn)["status"] == result["status"]
+        assert effects[0].read_bytes() == b"once\n"
+        with fake.lock:
+            sent = [payload for held, payload in fake.prompts if held]
+        assert 1 <= len(sent) <= 2, sent
+        assert all(sum(message.get("tool_call_id") == "call_wire_write_file" for message in payload["messages"]) == 1
+                   for payload in sent), sent
 
 
 def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):
