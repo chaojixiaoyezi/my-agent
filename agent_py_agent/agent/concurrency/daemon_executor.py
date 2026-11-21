@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import sys
 import threading
 import weakref
@@ -29,7 +30,7 @@ DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
 DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
 
 
-def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs):
+def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout):
     try:
         if worker_context is not None:
             worker_context.initialize()
@@ -57,7 +58,7 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs):
                         executor._waiting_workers += 1
                 del executor
                 try:
-                    item = queue.get(block=True, timeout=DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS)
+                    item = queue.get(block=True, timeout=idle_timeout)
                 except Empty:
                     executor = executor_ref()
                     if executor is None:
@@ -116,8 +117,16 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs):
 class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     """让已排空的线程退休，且进程退出时不等待卡住的持久租约工作。"""
 
-    def __init__(self, max_workers=None, thread_name_prefix="", initializer=None, initargs=()):
+    def __init__(
+        self, max_workers=None, thread_name_prefix="", initializer=None, initargs=(), *,
+        idle_timeout_seconds: float | None = None,
+    ):
         super().__init__(max_workers, thread_name_prefix, initializer, initargs)
+        # 短执行片和长期同步运输有不同的复用窗口，由构造该池的宿主决定。
+        timeout = DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS if idle_timeout_seconds is None else idle_timeout_seconds
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("idle_timeout_seconds must be finite and non-negative")
+        self._idle_timeout = timeout
         self._next_worker = itertools.count()
         self._waiting_workers = 0
 
@@ -144,7 +153,7 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         thread = threading.Thread(
             name=f"{self._thread_name_prefix or self}_{next(self._next_worker)}",
             target=_daemon_worker,
-            args=(weakref.ref(self, weakref_callback), queue, context, initializer, initargs),
+            args=(weakref.ref(self, weakref_callback), queue, context, initializer, initargs, self._idle_timeout),
             daemon=True,
             **kwargs,
         )
