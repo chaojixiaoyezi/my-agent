@@ -107,12 +107,12 @@ def _run_item(handle: WorkItemHandle) -> None:
         del fn, context, on_start
         set_interrupt(False)
         _run_item_local_resets()
-        handle._settled.set()
+        handle._publish_settled()
 
 
 # 类用途: 一个工作项的句柄：交付、查询运行线程 ident、精确中断、开始前取消、等待完成。
 class WorkItemHandle:
-    __slots__ = ("ident", "_state", "_lock", "_settled", "_pool", "_fn", "_context", "_on_start")
+    __slots__ = ("ident", "_state", "_lock", "_settled", "_settled_callbacks", "_pool", "_fn", "_context", "_on_start")
 
     def __init__(self, pool: WorkItemPool, fn: Callable[[], object], context: contextvars.Context,
                  on_start: Callable[[], None] | None) -> None:
@@ -122,10 +122,38 @@ class WorkItemHandle:
         self._lock = threading.Lock()
         # 结算事件：DONE 且卫生步骤完成，或 CANCELLED 时置位。
         self._settled = threading.Event()
+        self._settled_callbacks: list[Callable[[], None]] = []
         self._pool = pool
         self._fn: Callable[[], object] | None = fn
         self._context: contextvars.Context | None = context
         self._on_start: Callable[[], None] | None = on_start
+
+    def add_settled_callback(self, callback: Callable[[], None]) -> None:
+        """每次登记通知一次。已证明退出或未开始时立即通知，回调始终在锁外执行。"""
+        with self._lock:
+            if not self._settled.is_set():
+                self._settled_callbacks.append(callback)
+                return
+        self._notify_settled((callback,))
+
+    def _take_settled_callbacks_locked(self) -> list[Callable[[], None]]:
+        self._settled.set()
+        callbacks = self._settled_callbacks
+        self._settled_callbacks = []
+        return callbacks
+
+    def _publish_settled(self) -> None:
+        with self._lock:
+            callbacks = self._take_settled_callbacks_locked()
+        self._notify_settled(callbacks)
+
+    @staticmethod
+    def _notify_settled(callbacks) -> None:
+        for callback in callbacks:
+            try:
+                callback()
+            except BaseException:
+                _report_exception()
 
     # LLM: PREPARED → RELEASED 后交给池；已被取消的预备项不交付（与执行者认领失败时一样静默跳过），重复 start 与
     #   Thread.start 一样抛 RuntimeError。线程起不来且本项仍未被认领时，本项转 CANCELLED（已证明未开始）并抛出。
@@ -140,12 +168,11 @@ class WorkItemHandle:
         self._pool._release(self)
 
     # 函数用途: 调用方持句柄锁、状态为 PREPARED 或 RELEASED 时转 CANCELLED、释放工作引用并结算；返回此前是否已交付。
-    def _cancel_locked(self) -> bool:
+    def _cancel_locked(self) -> tuple[bool, list[Callable[[], None]]]:
         released = self._state == _RELEASED
         self._state = _CANCELLED
         self._fn = self._context = self._on_start = None
-        self._settled.set()
-        return released
+        return released, self._take_settled_callbacks_locked()
 
     # LLM: 三种情形在同一次句柄锁内判定：RUNNING 时给执行线程立中断旗（结束步骤也要取这把锁，旗只会落在本项运行
     #   期间，结束后的清旗再把它撤掉）；开始前等同 cancel_if_not_started；DONE/CANCELLED 时什么也不做。
@@ -157,18 +184,20 @@ class WorkItemHandle:
                 return
             if self._state != _PREPARED and self._state != _RELEASED:
                 return
-            released = self._cancel_locked()
+            released, callbacks = self._cancel_locked()
         if released:
             self._pool._queue.discard(self)
+        self._notify_settled(callbacks)
 
     # 函数用途: 本次调用把句柄从 PREPARED/RELEASED 转为 CANCELLED 时返回 True（随后只做队列槽位卫生）；否则返回 False。
     def cancel_if_not_started(self) -> bool:
         with self._lock:
             if self._state != _PREPARED and self._state != _RELEASED:
                 return False
-            released = self._cancel_locked()
+            released, callbacks = self._cancel_locked()
         if released:
             self._pool._queue.discard(self)
+        self._notify_settled(callbacks)
         return True
 
     # 函数用途: 只有 CANCELLED（含交付失败后的取消）才证明 fn 从未开始。
