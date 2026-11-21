@@ -56,16 +56,32 @@ class DrainResource:
                 raise ValueError("drain_executor_required")
             self.owner = self._owner_origin = owner
 
-    # LLM: 真实executor initializer在业务前调用；只记录actual current_thread，不赋actor/owner许可。复制、错进程、未绑定池只保unknown。
-    # 函数用途: 在准确worker出生时保留原线程，避免关闭或清空标准库线程表抹去实际责任。
     def remember_current_thread(self):
+        """核原池的 worker 出生，回收已经证实退出且不再属于池的旧对象。"""
         self._require_original()
         thread = threading.current_thread()
-        with self._gate:
-            if type(thread) is not threading.Thread or not isinstance(self.owner, ThreadPoolExecutor):
-                self.retain_fault(ValueError("drain_original_worker_required"))
+        owner = self.owner
+        if not isinstance(owner, ThreadPoolExecutor):
+            raise ValueError("drain_original_worker_required")
+        # submit 在这把锁内 start 后登记；initializer 可能先于登记开始。
+        with owner._shutdown_lock, self._gate:
+            current = owner._threads
+            if type(thread) is not threading.Thread or thread not in current:
                 raise ValueError("drain_original_worker_required")
+            if thread in self._born_threads:
+                raise ValueError("drain_duplicate_worker_birth")
+            for previous in tuple(self._born_threads):
+                if (self._born_threads[previous] is previous and previous not in current
+                        and type(previous) is threading.Thread and previous.ident is not None
+                        and not previous.is_alive()):
+                    del self._born_threads[previous]
             self._born_threads[thread] = thread
+
+    def has_worker_birth(self, thread):
+        """只核准确 Thread 对象，不按可能复用的系统线程 ID 核身份。"""
+        self._require_original()
+        with self._gate:
+            return type(thread) is threading.Thread and self._born_threads.get(thread) is thread
 
     # LLM: 不接收可变替身；本表只限制/观察，不签发权限或按异常正文裁决。
     # 函数用途: 在一次真实启动/提交失败后保留无法确认出生的资源缺口。
@@ -82,7 +98,8 @@ class DrainResource:
             self.owner.shutdown(wait=False, cancel_futures=False)
         elif type(self.owner) is not threading.Thread:
             raise ValueError("drain_resource_required")
-        self._stopped = True
+        with self._gate:
+            self._stopped = True
 
     # LLM: 已停止submit也不能从future/字段清空推物理退出，出生未知或fault永久保留；同原Thread真实join之后才settled。
     # 函数用途: 观察准确资源，返回settled/running/unknown而不写任何业务账。
@@ -91,8 +108,9 @@ class DrainResource:
             self._require_original()
         except ValueError:
             return 'unknown'
-        if not self._stopped or self._fault is not None:
-            return "unknown"
+        with self._gate:
+            if not self._stopped or self._fault is not None:
+                return "unknown"
         if isinstance(self.owner, ThreadPoolExecutor):
             current = executor_threads(self.owner)
             with self._gate:
@@ -105,7 +123,10 @@ class DrainResource:
         pending = join_original_threads(threads, deadline)
         if any(type(thread) is not threading.Thread or thread.ident is None for thread in pending):
             return "unknown"
-        return "running" if pending else "settled"
+        with self._gate:
+            if self._fault is not None:
+                return "unknown"
+            return "running" if pending else "settled"
 
     # LLM: 复制外壳/资源字段替换不能改变原引用；校验失败不消费资源或关闭陌生对象。
     # 函数用途: 保持这条观察仍绑定出生时的准确资源。
