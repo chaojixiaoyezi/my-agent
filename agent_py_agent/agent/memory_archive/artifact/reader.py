@@ -1026,6 +1026,9 @@ def _verified_scope_index_rows(
         return None
     source = _ArtifactIndexSource(workspace.expanduser(), path, relative)
     try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= ARTIFACT_OFFSET_MIN_BYTES:
+            return None
         with source.open("rb") as handle:
             if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
                 return None
