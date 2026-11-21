@@ -52,7 +52,6 @@ from .io import (
     bind_gateway_http_effect_reference,
     gateway_turn_transition,
     read_json_file_report,
-    release_moved_lock_sidecar,
     try_gateway_turn_transition,
     try_locked_file_transition,
     write_json_file_atomic,
@@ -514,7 +513,6 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
     name = entry.name
     operation_id = name.removesuffix('.json')
     result["examined"] += 1
-    removed_before = result["removed"]
     try:
         # 游标跨分片保留，元数据必须通过本片重新核验的目录句柄或路径链读取。
         info = _control_receipt_stat(directory, name)
@@ -560,9 +558,6 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
                     else:
                         unlink_file_beneath(paths.root, ("control_operations", name))
                 result["removed"] += 1
-        if result["removed"] > removed_before:
-            # 1.4：回执已退役且文件锁已释放，按孤儿锁协议立刻回收其 .lock 旁车，不等 24h 宽限。
-            release_moved_lock_sidecar(path)
     except (OSError, ValueError, DataCorruptionError, TypeError, KeyError):
         return
 

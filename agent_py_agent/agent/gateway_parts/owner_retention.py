@@ -427,10 +427,10 @@ def _publish_receipt_segment(paths, bundles):
 
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
-# 函数用途: 安全移除已确认落入段的松散文件，并沿原试锁规则立刻清理其旁车锁。
+# 函数用途: 安全移除已确认落入段的松散文件，并将旁车留给带宽限的既有维护扫描。
 def _remove_sealed_bundle(paths, bundle):
-    from .io import _cleanup_orphan_lock_at
-
+    if any(relative.endswith(".chunks.jsonl") for relative, _ in bundle):
+        return False  # 旧流读取方仍通过松散文件按 offset 拉取。
     for relative, before in bundle:
         parts = Path(relative).parts
         current = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
@@ -441,8 +441,6 @@ def _remove_sealed_bundle(paths, bundle):
         directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         try:
             os.unlink(parts[-1], dir_fd=directory)
-            # 1.4：原件已封存删除，其旁车锁按孤儿协议（试锁+身份+数据缺失）立刻回收，不再等 24h 宽限。
-            _cleanup_orphan_lock_at(directory, parts[-1] + '.lock', current=time.time(), min_age_seconds=0)
         finally:
             os.close(directory)
     return True
@@ -474,32 +472,35 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
         if not paths.terminal.is_dir():
             return {**result, 'complete': True}
         identity = str(paths.root.absolute())
-        iterator, seeking = _RECEIPT_SCANS.get(identity), ''
-        if iterator is None:
-            iterator, seeking = _receipt_scan_entries(paths.terminal), resume_after
-            _RECEIPT_SCANS[identity] = iterator
+        scan = _RECEIPT_SCANS.get(identity)
+        if scan is None:
+            scan = _receipt_scan_entries(paths.terminal), resume_after
+            _RECEIPT_SCANS[identity] = scan
+        iterator, seeking = scan
         _RECEIPT_SCANS.move_to_end(identity)
         while len(_RECEIPT_SCANS) > 32:
-            _key, old = _RECEIPT_SCANS.popitem(last=False)
+            _key, (old, _) = _RECEIPT_SCANS.popitem(last=False)
             old.close()
         bundles, size, examined, removed = [], 0, [], set()
         try:
-            if seeking and next((entry for entry in iterator if entry.name == seeking), None) is None:
-                # 锚点已不在目录（外部删除）：本拍不算走完、锚点清空，下拍从头重扫。
-                iterator.close()
-                _RECEIPT_SCANS.pop(identity, None)
-                return result
-            while result['scanned_entries'] < max_entries and (not examined or time.monotonic() < deadline):
+            while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
                 try:
                     entry = next(iterator)
                 except StopIteration:
                     iterator.close()
                     _RECEIPT_SCANS.pop(identity, None)
-                    result['complete'] = True
+                    result['complete'] = not seeking
+                    if seeking:
+                        result['resume_after'] = ''
                     break
+                result['scanned_entries'] += 1
+                if seeking:
+                    if entry.name == seeking:
+                        seeking = ''
+                        _RECEIPT_SCANS[identity] = iterator, ''
+                    continue
                 if not entry.name.endswith('.json') or not entry.is_file(follow_symlinks=False):
                     continue
-                result['scanned_entries'] += 1
                 examined.append(entry.name)
                 try:
                     with processing_metadata_scope(paths, Path(entry.name).stem):
@@ -514,7 +515,17 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     continue
                 if bundle is None:
                     continue
-                if not remove_loose and all(lookup_sealed_receipt(paths, relative) == raw for relative, raw in bundle[1]):
+                keep_chunks = any(relative.endswith(".chunks.jsonl") for relative, _ in bundle[1])
+                if keep_chunks and remove_loose:
+                    result['deferred_requests'].append({
+                        'request_id': bundle[0],
+                        'entry': entry.name,
+                        'path': str(Path(entry.path).relative_to(paths.root)),
+                        'reason': 'chunk_reader_drain_unconfirmed',
+                    })
+                if (not remove_loose or keep_chunks) and all(
+                    lookup_sealed_receipt(paths, relative) == raw for relative, raw in bundle[1]
+                ):
                     continue
                 weight = sum(len(raw) for relative, raw in bundle[1])
                 if weight > _RECEIPT_MAX_SEGMENT_BYTES // 2:
@@ -546,7 +557,10 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                             removed.add(f'{key}.json')
                 result['bytes'] = size
             if not result['complete']:
-                result['resume_after'] = next((name for name in reversed(examined) if name not in removed), resume_after)
+                if seeking and identity in _RECEIPT_SCANS:
+                    result['resume_after'] = seeking
+                elif not seeking:
+                    result['resume_after'] = next((name for name in reversed(examined) if name not in removed), resume_after)
         except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
             iterator.close()

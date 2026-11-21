@@ -247,7 +247,8 @@ def _read_sse_frame(response):
 
 
 @pytest.mark.parametrize("detached", [False, True], ids=["inline", "detached"])
-def test_committed_sse_retries_terminal_lock_without_second_headers(server, detached):
+@pytest.mark.parametrize("published", [False, True], ids=["pending", "published"])
+def test_committed_sse_observes_terminal_publication_without_second_headers(server, detached, published):
     _, paths = server
     service = http_service._server_instance
     service.agent = None
@@ -257,26 +258,36 @@ def test_committed_sse_retries_terminal_lock_without_second_headers(server, deta
     request_id = "held-stream"
     write_json_file_atomic(paths.inbox / f"{request_id}.json", {"id": request_id})
     terminal = paths.terminal / f"{request_id}.json"
-    write_json_file_atomic(terminal, {
+    receipt = {
         "id": request_id, "schema_version": "gateway_terminal_request.v1",
         "terminal_response": {"id": request_id, "ok": True},
-    })
+    }
+    if published:
+        write_json_file_atomic(terminal, receipt)
     client = HTTPConnection(*server[0], timeout=2)
     try:
         with _hold_lock(locked_file_transition(terminal)):
             client.request("GET", f"/client/requests/{request_id}/events", headers={"X-Gateway-Token": "wire-test"})
             response = client.getresponse()
             assert response.status == 200
-            assert b"event: heartbeat" in _read_sse_frame(response)
-            assert b"event: heartbeat" in _read_sse_frame(response)
+            if not published:
+                assert b"event: heartbeat" in _read_sse_frame(response)
+                assert b"event: heartbeat" in _read_sse_frame(response)
             assert _request(server, "GET", "/status")[0] == 200
+            if published:
+                frame = _read_sse_frame(response)
+                assert b"event: terminal" in frame and b"HTTP/" not in frame
+                assert not response.read()
+                return
+        write_json_file_atomic(terminal, receipt)
         while frame := _read_sse_frame(response):
+            assert b"HTTP/" not in frame
             if b"event: terminal" in frame:
                 break
-        assert b"event: terminal" in frame and b"HTTP/" not in frame
+        assert b"event: terminal" in frame
+        assert not response.read()
     finally:
         client.close()
-
 
 
 def test_handler_still_unwinds_held_lock_after_sending_response(server, monkeypatch):

@@ -1,7 +1,4 @@
-"""60-TUI 1.4 回归：终态提交时删掉回合转换锁（持锁、身份协议），封存/退役时立刻回收旁车锁。
-
-现场：每个请求留下一个 turn_transitions/<digest>.transition.lock，另有约 9.3k 个孤儿旁车锁；24h 宽限内只增不减。
-"""
+"""验证混版保留原锁 inode、迟到续租无创建及孤儿旁车的保护条件。"""
 
 from __future__ import annotations
 
@@ -12,7 +9,6 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
 import pytest
 
@@ -20,8 +16,9 @@ from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import (
     _cleanup_orphan_lock_at,
     gateway_turn_transition,
-    retire_gateway_turn_transition,
+    read_json_snapshot,
     try_gateway_turn_transition,
+    write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
@@ -47,68 +44,80 @@ def _failed_terminal(paths):
     return request_id, claim, recovery._terminal_gateway_request_payload(request_id, payload, response)
 
 
-def test_terminal_commit_unlinks_turn_transition_lock_on_exit(tmp_path):
+def test_terminal_commit_preserves_old_lock_inode(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     recovery._ensure_recovery_dirs(paths)
     request_id, claim, terminal = _failed_terminal(paths)
     lock = _transition_lock(paths, request_id)
-    assert lock.is_file(), "认领经过回合转换锁，锁文件应已存在"
+    original = lock.stat()
     with gateway_turn_transition(paths, request_id):
         canonical = recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
-        assert lock.is_file(), "持锁期间不能删"
-    assert canonical.is_file() and not lock.exists()
-    # 普通进出（无终态提交）保留锁文件；未持锁时退役标记被忽略。
-    with gateway_turn_transition(paths, "plain-turn"):
-        pass
-    assert _transition_lock(paths, "plain-turn").is_file()
-    assert retire_gateway_turn_transition(paths, "plain-turn") is False
-    assert retire_gateway_turn_transition(paths, "") is False
+        assert os.path.samestat(lock.stat(), original)
+    assert canonical.is_file()
+    assert os.path.samestat(lock.stat(), original)
 
 
-def test_retire_under_try_lock_and_nested_holder(tmp_path):
+def test_existing_turn_probe_never_creates_lock(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    with try_gateway_turn_transition(paths, "t1") as acquired:
+    with try_gateway_turn_transition(paths, "missing", create=False) as acquired:
+        assert not acquired
+    assert not paths.root.exists()
+    with gateway_turn_transition(paths, "held"):
+        with try_gateway_turn_transition(paths, "held", create=False) as acquired:
+            assert not acquired
+    with try_gateway_turn_transition(paths, "held", create=False) as acquired:
         assert acquired
-        assert retire_gateway_turn_transition(paths, "t1") is True
-    assert not _transition_lock(paths, "t1").exists()
-    with gateway_turn_transition(paths, "t2"):
-        retire_gateway_turn_transition(paths, "t2")
-        with try_gateway_turn_transition(paths, "t2") as nested:
-            assert not nested  # 同线程再试锁拿不到，也不能抢先删
-        assert _transition_lock(paths, "t2").is_file()
-    assert not _transition_lock(paths, "t2").exists()
+    lock = _transition_lock(paths, "held")
+    lock.unlink()
+    for _ in range(100):
+        with try_gateway_turn_transition(paths, "held", create=False) as acquired:
+            assert not acquired
+    assert not lock.exists()
 
 
 _CHILD = r"""
-import sys, time
-from pathlib import Path
-from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-paths = gateway_paths_from_root(Path(sys.argv[1]))
-print("waiting", flush=True)
-with gateway_turn_transition(paths, "shared"):
-    entered = time.time()
-    lock = Path(sys.argv[2])
-    print(f"entered {entered:.6f} exists={lock.is_file()}", flush=True)
+import fcntl, os, sys
+with open(sys.argv[1], "ab+", buffering=0) as handle:
+    print("opened", flush=True)
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    print(os.fstat(handle.fileno()).st_ino, flush=True)
 """
 
 
-def test_retired_lock_keeps_cross_process_mutual_exclusion(tmp_path):
+def test_legacy_waiter_keeps_cross_process_mutual_exclusion(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    lock = _transition_lock(paths, "shared")
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
-    with gateway_turn_transition(paths, "shared"):
-        child = subprocess.Popen([sys.executable, "-c", _CHILD, str(paths.root), str(lock)], env=env,
-                                 stdout=subprocess.PIPE, text=True)
-        assert child.stdout.readline().strip() == "waiting"
-        time.sleep(0.5)  # 子进程此时已打开旧 inode 并阻塞在 flock 上
-        retire_gateway_turn_transition(paths, "shared")
-        released = time.time()
-    out, _ = child.communicate(timeout=30)
-    assert child.returncode == 0, out
-    entered = float(out.split()[1])
-    assert entered >= released, "子进程不能在父进程临界区结束前进入"
-    assert "exists=True" in out, "迟到者按身份协议重开后持有的是当前路径上的锁"
+    recovery._ensure_recovery_dirs(paths)
+    request_id, claim, terminal = _failed_terminal(paths)
+    lock = _transition_lock(paths, request_id)
+    original = lock.stat()
+    with gateway_turn_transition(paths, request_id):
+        child = subprocess.Popen([sys.executable, "-c", _CHILD, str(lock)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert child.stdout.readline().strip() == "opened"
+            recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
+            assert os.path.samestat(lock.stat(), original)
+            assert child.poll() is None
+        except BaseException:
+            child.kill()
+            child.communicate(timeout=10)
+            raise
+    out, _ = child.communicate(timeout=10)
+    assert child.returncode == 0
+    assert int(out.strip()) == original.st_ino
+
+
+def test_snapshot_uses_atomic_data_without_creating_a_lock_and_rejects_links(tmp_path):
+    target = tmp_path / "receipt.json"
+    write_json_file_atomic(target, {"status": "done"})
+    lock = target.with_name("receipt.json.lock")
+    lock.unlink(missing_ok=True)
+    assert read_json_snapshot(target).payload == {"status": "done"}
+    assert not lock.exists()
+    symlink = tmp_path / "alias.json"
+    symlink.symlink_to(target)
+    assert read_json_snapshot(symlink).load_error
+    os.link(target, tmp_path / "hard.json")
+    assert read_json_snapshot(target).load_error
 
 
 def test_young_orphan_sidecar_removed_without_grace_but_live_or_backed_locks_kept(tmp_path):
