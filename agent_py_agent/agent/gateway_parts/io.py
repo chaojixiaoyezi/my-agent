@@ -762,7 +762,7 @@ def _release_transition_file_handle(file_handle, os_lock_acquired: bool) -> None
 
 _DRAINED_LOCK_LIFECYCLES = {}
 _TURN_LOCK = ContextVar("gateway_turn_lock", default=None)
-_TERMINAL_REPLAY_HELD = ContextVar("gateway_terminal_replay_held", default=())
+_TERMINAL_REPLAY_HELD = threading.local()
 _TURN_BIRTH_GATES = tuple(threading.Lock() for _ in range(256))
 
 
@@ -885,7 +885,8 @@ def _turn_birth_gate(transition):
 
 def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
     turn = _TURN_LOCK.get()
-    if turn is None or turn[:2] != [paths, request_id] or not gateway_lock_writers_drained(paths):
+    if (turn is None or turn[:2] != [paths, request_id] or turn[4] != threading.get_ident()
+            or not gateway_lock_writers_drained(paths)):
         return False
     try:
         row = _committed_turn(paths, request_id)
@@ -924,7 +925,8 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
 
 def _unlink_retired_turn_sidecar(path, handle) -> None:
     turn = _TURN_LOCK.get()
-    if turn is None or turn[2] != path or not turn[3] or not gateway_lock_writers_drained(turn[0]):
+    if (turn is None or turn[2] != path or not turn[3] or turn[4] != threading.get_ident()
+            or not gateway_lock_writers_drained(turn[0])):
         return
     try:
         with _turn_birth_gate(path):
@@ -948,7 +950,7 @@ def _retired_replay_transition_path(transition):
 def _terminal_replay_transition(path: Path, request_id: str, *, blocking: bool):
     from ..concurrency.lock_order import LockLevel
 
-    held = _TERMINAL_REPLAY_HELD.get()
+    held = getattr(_TERMINAL_REPLAY_HELD, "stack", ())
     identity = (path, request_id)
     if identity in held:
         yield False
@@ -966,11 +968,11 @@ def _terminal_replay_transition(path: Path, request_id: str, *, blocking: bool):
         if not acquired:
             yield False
             return
-        token = _TERMINAL_REPLAY_HELD.set((*held, identity))
+        _TERMINAL_REPLAY_HELD.stack = (*held, identity)
         try:
             yield True
         finally:
-            _TERMINAL_REPLAY_HELD.reset(token)
+            _TERMINAL_REPLAY_HELD.stack = held
 
 
 @contextmanager
@@ -978,7 +980,7 @@ def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: b
     from ..concurrency.lock_order import LockLevel
 
     transition = _turn_transition_path(paths, request_id)
-    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False]) if gateway_lock_writers_drained(paths) else None
+    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False, threading.get_ident()]) if gateway_lock_writers_drained(paths) else None
     try:
         with ExitStack() as stack:
             try:
@@ -1000,7 +1002,7 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
     from ..concurrency.lock_order import LockLevel
 
     transition = _turn_transition_path(paths, request_id)
-    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False]) if gateway_lock_writers_drained(paths) else None
+    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False, threading.get_ident()]) if gateway_lock_writers_drained(paths) else None
     try:
         with ExitStack() as stack:
             try:
@@ -1075,7 +1077,7 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     turn = _TURN_LOCK.get()
-    if turn is not None and turn[2] == path:
+    if turn is not None and turn[2] == path and turn[4] == threading.get_ident():
         try:
             return _open_existing_lock_handle(lock_path)
         except FileNotFoundError:
