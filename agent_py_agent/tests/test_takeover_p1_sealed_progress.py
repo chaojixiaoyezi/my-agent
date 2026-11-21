@@ -243,3 +243,56 @@ def test_plugin_host_progress_resumes_signed_position_after_seal(tmp_path):
     with pytest.raises(HostAPIError) as rejected:
         streams.request_progress(paths, facts, dict(position, sha256="0" * 64))
     assert rejected.value.code == "CURSOR_EXPIRED"
+
+
+def test_real_tui_ask_freezes_first_chunk_replay_offer(tmp_path, monkeypatch):
+    from functools import partial
+
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+        supports_sealed_chunk_replay,
+    )
+    from agent_py_agent.agent.gateway_parts.request_http_client import post_gateway_ask
+    from agent_py_agent.cli.chat_parts.gateway_client import ChatRequestContent, submit_chat_request
+    from agent_py_agent.tests.test_local_ask_owner_transport import _client, _http_case
+
+    with _http_case(tmp_path, monkeypatch, 0) as (agent, _, server):
+        client = _client(agent, server)
+
+        def submit_legacy(message):
+            return submit_gateway_ask(
+                server.paths,
+                params=GatewayAskParams(prompt="测试原进度", chat_session_id="replay", client_message_id=message,
+                                        agent=client),
+                submit_request=partial(post_gateway_ask, client),
+            )[0]
+
+        def submit_current(message):
+            return submit_chat_request(
+                server.paths,
+                ChatRequestContent(prompt="测试原进度", inject=[], prompt_files=[], save=True, show_prompt=False,
+                                   resume_context=None, chat_session_id="replay", client_message_id=message),
+                client,
+            )[0]
+
+        old_request = submit_legacy("legacy-first")
+        assert submit_current("legacy-first") == old_request
+        old_receipt = read_gateway_input_receipt(server.paths, old_request)
+        assert not supports_sealed_chunk_replay(old_receipt.prepared_request)
+
+        new_request = submit_current("current-first")
+        assert submit_legacy("current-first") == new_request
+        new_receipt = read_gateway_input_receipt(server.paths, new_request)
+        assert supports_sealed_chunk_replay(new_receipt.prepared_request)
+        assert new_receipt.prepared_request["client_capabilities"]["chunk_replay_protocol"] == "sealed_v1"
+
+
+@pytest.mark.parametrize("bad", [True, 1, "SEALED_V1", ["sealed_v1"], {"value": "sealed_v1"}])
+def test_unknown_chunk_replay_offer_cannot_be_frozen(bad):
+    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions, supports_sealed_chunk_replay
+
+    options = GatewayAskExecutionOptions.from_payload({"client_capabilities": {"chunk_replay_protocol": bad}})
+    assert not options.sealed_chunk_replay
+    assert not supports_sealed_chunk_replay(options.to_payload())

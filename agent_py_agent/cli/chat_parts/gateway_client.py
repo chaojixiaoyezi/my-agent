@@ -170,6 +170,7 @@ def submit_chat_request(
             interactive_approvals=content.interactive_approvals,
             rich_transcript=content.rich_transcript,
             tui_streaming=content.tui_streaming,
+            sealed_chunk_replay=True,
             workspace_root=str(workspace.get("cwd") or ""),
             workspace_roots=[str(item) for item in workspace.get("roots", [])],
         ),

@@ -314,6 +314,7 @@ def _submit_gateway_ask(args, agent, paths) -> GatewaySubmittedAsk:
             prompt_files=args.prompt_file or [],
             save=not args.no_save,
             include_prompt=bool(args.show_prompt),
+            sealed_chunk_replay=True,
             resume_context=resume_context_override(args),
             agent=agent,
             workspace_root=str(getattr(agent, "root", "") or ""),

@@ -50,6 +50,16 @@ class GatewayClientContext:
         return build_owner_local_store(self.config, self.runtime_paths)
 
 
+_SEALED_CHUNK_REPLAY_PROTOCOL = "sealed_v1"
+
+
+def supports_sealed_chunk_replay(payload: object) -> bool:
+    """核实请求提交方是否声明可从封存重读原流。"""
+    capabilities = payload.get("client_capabilities") if isinstance(payload, dict) else None
+    return (isinstance(capabilities, dict)
+            and capabilities.get("chunk_replay_protocol") == _SEALED_CHUNK_REPLAY_PROTOCOL)
+
+
 # LLM: GatewayAskExecutionOptions is the immutable, transport-neutral execution option set for one
 # ordinary ask including immutable media refs. Active-turn fallback must persist this snapshot before POST so a later queued turn
 # has exactly the same inject/files/save/resume/client-capability semantics as direct submission.
@@ -65,11 +75,12 @@ class GatewayAskExecutionOptions:
     rich_transcript: bool = False
     input_media: tuple[dict, ...] = ()
     tui_streaming: bool = False
+    sealed_chunk_replay: bool = False
 
     # LLM: Serialization emits explicit defaults so idempotency digests cover behavior rather than
     # whichever client happened to omit a false/default field.
     # 函数用途: 转成 Gateway `/ask` 可直接传输和持久化的结构化字段；附件只传 refs。
-    def to_payload(self) -> dict[str, object]:
+    def to_payload(self, *, include_chunk_replay: bool = True) -> dict[str, object]:
         payload: dict[str, object] = {
             "inject": list(self.inject),
             "prompt_files": list(self.prompt_files),
@@ -80,6 +91,8 @@ class GatewayAskExecutionOptions:
                 "tool_approval": self.tool_approval,
                 "rich_transcript": self.rich_transcript,
                 **({"tui_streaming": True} if self.tui_streaming else {}),
+                **({"chunk_replay_protocol": _SEALED_CHUNK_REPLAY_PROTOCOL}
+                   if include_chunk_replay and self.sealed_chunk_replay is True else {}),
             },
         }
         if self.resume_context is not None:
@@ -110,6 +123,7 @@ class GatewayAskExecutionOptions:
             tool_approval=capabilities.get("tool_approval") is True,
             rich_transcript=capabilities.get("rich_transcript") is True,
             tui_streaming=capabilities.get("tui_streaming") is True,
+            sealed_chunk_replay=supports_sealed_chunk_replay(raw),
         )
 
 
@@ -160,6 +174,7 @@ class GatewayAskParams:
     original_prompt: str | None = None
     client_message_id: str = ""
     tui_streaming: bool = False
+    sealed_chunk_replay: bool = False
 
 
 _DEFAULT_GATEWAY_CLI_SESSION_ID = "default"
@@ -199,6 +214,8 @@ def submit_gateway_ask(
             "tool_approval": bool(params.interactive_approvals),
             "rich_transcript": bool(params.rich_transcript),
             **({"tui_streaming": True} if params.tui_streaming else {}),
+            **({"chunk_replay_protocol": _SEALED_CHUNK_REPLAY_PROTOCOL}
+               if params.sealed_chunk_replay is True else {}),
         },
     }
     if params.resume_context is not None:
