@@ -13,6 +13,7 @@ from ..common.value_parsing import text_value as _text
 from ..contracts.protocol_status import TOOL_STATUS_DONE, TOOL_STATUS_FAILED
 from ..conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
+    CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
     CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
 )
@@ -245,6 +246,7 @@ def write_boundary_with_runtime_ledger(agent: object, params: object, *, for_att
     _attach_transient_named_work_write_scope(merged, agent, params)
     _attach_granted_execution_workspace_roots(merged, agent, params)
     _attach_managed_business_write_scope(merged, agent, params)
+    _attach_default_task_execution_cwd(merged, agent, params)
     from ..path_access_policy import DelegableScope
 
     scope = getattr(params, "delegable_scope", None)
@@ -497,6 +499,33 @@ def _attach_main_conversation_execution_cwd(boundary: dict[str, object], agent: 
     boundary["execution_workspace_roots"] = roots
     if owner_scope is None or any(not _is_relative_to(Path(root), owner_scope) for root in validated):
         boundary["allowed_write_roots"] = list(dict.fromkeys([*_string_list(boundary.get("allowed_write_roots")), *roots]))
+
+
+def _attach_default_task_execution_cwd(boundary, agent, params) -> None:
+    """以现存任务目录替换 owner 家目录缺省值，供全部工具在核验前使用。"""
+    if (_text(getattr(params, "context_scope", "default")).lower() in {"task_local", "control_plane"}
+            or "workspace_ref" in boundary or boundary.get("read_scope_mode") == "exact"
+            or not boundary.get("canonical_owner_home_root") or not _run_workspace(params)):
+        return
+    attrs = getattr(params, "task_attributes", None)
+    if isinstance(attrs, dict):
+        explicit = attrs.get(CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR)
+        if (attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True
+                or explicit is True
+                or (explicit is not False and _text(attrs.get(CONVERSATION_EXECUTION_CWD_ATTR)))):
+            return
+    if (_text(getattr(params, "source", "")).lower() == "cli_run"
+            and _string_list(getattr(getattr(agent, "config", None), "workspace_root", ()))):
+        return
+
+    from ..user_space.runtime_paths import command_default_cwd
+
+    tools = getattr(agent, "tools", None)
+    current = (_text(boundary.get("execution_cwd"))
+               or getattr(tools, "workspace_root", None)
+               or getattr(agent, "effective_workspace_root", getattr(agent, "root", None)))
+    if task_cwd := command_default_cwd(boundary, current):
+        boundary["execution_cwd"] = str(task_cwd)
 
 
 # LLM: 子代理的产品写根在创建时就由宿主写进 allowed_write_roots；工具执行根必须从同一权威派生，

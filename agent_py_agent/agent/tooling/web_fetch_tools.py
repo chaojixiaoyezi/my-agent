@@ -89,7 +89,8 @@ class CachedFetch:
 WEB_FETCH_FIELD_EXPECTATIONS = {
     "url": "完整的 http/https 地址字符串（单页）；批量读取请改用 urls",
     "urls": "非空的 http/https 地址字符串数组，每次最多 16 个（等同 mode=extract）",
-    "mode": "auto、markdown、text、html、json、raw、extract 之一（format 为同义字段）",
+    "mode": "auto、markdown、text、html、json、raw、extract 之一",
+    "format": "auto、markdown、text、html、json、raw、extract 之一，工具调用请用 mode",
     "method": "HTTP 方法名字符串，如 GET、POST",
     "headers": "请求头对象，或能解析成 JSON 对象的字符串",
     "body": "UTF-8 文本字符串",
@@ -217,18 +218,27 @@ class WebFetchTool(BaseTool):
         return self._execute_with_context(params, getattr(context, "credential_use", None))
 
     def _execute_with_context(self, params: dict[str, Any], credential_use: object | None) -> ToolHandlerOutcome:
+        max_chars = self.response_preview_chars(params, self.max_chars)
+        mode_field = "format" if "mode" not in params and "format" in params else "mode"
+        value = str(params.get(mode_field) or "auto").strip().lower()
         try:
-            max_chars = self.response_preview_chars(params, self.max_chars)
-            mode = str(params.get("mode", params.get("format", "auto")) or "auto").strip().lower()
-            if mode == "extract" or params.get("urls") is not None:
-                if params.get("credential_ref"):
-                    raise WebFetchFieldError("credential_ref", "凭据引用仅用于单接口请求")
-                return _execute_extract(self, params, max_chars)
-            request = self._request_parts(params, mode, max_chars)
-        except ValueError as exc:
+            mode = "extract" if value == "extract" else _checked_field(mode_field, lambda: normalize_fetch_format(value))
+            batch = mode == "extract" or params.get("urls") is not None
+            if batch and params.get("credential_ref"):
+                raise WebFetchFieldError("credential_ref", "凭据引用仅用于单接口请求")
+
+            urls = _extract_urls(self, params) if batch else []
+            request = self._request_parts(
+                {**params, "url": urls[0]} if batch else params, "auto" if batch else mode, max_chars)
+        except WebFetchFieldError as exc:
             return web_fetch_invalid_argument(exc)
-        # 网络安全门已下沉到 _resolve_pin(逐跳:初始 URL + 每个重定向都校验+pin)。不再单独 pre-check——
-        # 否则一次 execute 内 pre-check 与 resolve_pin 二次解析,对 DNS 翻转的判定会不一致。
+        except CredentialInputError as exc:
+            return _credential_input_error_outcome(exc)
+        except (PermissionError, ValueError) as exc:
+            return _credential_value_error_outcome(exc, sent_requests=0)
+        # 参数校验已完成；发出任一请求后的异常不能投影成 not_started。
+        if batch:
+            return _execute_extract(self, urls, request)
         return _execute_single_request(self, request, max_chars, credential_use=credential_use)
 
     # LLM: 每跳重查端点；字面 IP 直接 canonical，不接受 resolver 对已审计地址的替换。
@@ -325,15 +335,7 @@ class WebFetchTool(BaseTool):
                     _record_http_secrets(registered_secrets, from_turn_redaction=False)
                 response = send(raw)
         except CredentialInputError as exc:
-            response = ToolHandlerOutcome(
-                'web_fetch',
-                False,
-                str(exc),
-                error_code=exc.code,
-                effect_outcome=exc.effect_outcome,
-                result_envelope={'credential_error': {'stage': exc.stage, 'error_code': exc.code}},
-                next_action=_credential_input_error_next_action(exc),
-            )
+            response = _credential_input_error_outcome(exc)
         except (PermissionError, ValueError) as exc:
             response = _credential_value_error_outcome(exc, sent_requests=sent_requests)
         except (KeyError, TypeError):
@@ -460,7 +462,7 @@ class WebFetchTool(BaseTool):
             secrets_to_redact=secrets,
             credential_ref=reference,
             body_text=body_text,
-            fmt=_checked_field("mode", lambda: normalize_fetch_format(mode)),
+            fmt=mode,
             max_chars=max_chars,
             refresh=bool(params.get("refresh", False)),
         )
@@ -493,6 +495,14 @@ def _credential_input_error_next_action(exc: CredentialInputError) -> str:
     return (
         f"本次 HTTP 请求状态 effect_outcome={effect}；请先用 request_credentials(operation=\"status\") "
         "核实原引用状态或在新回合继续，勿在聊天发送密码。"
+    )
+
+
+def _credential_input_error_outcome(exc: CredentialInputError) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        "web_fetch", False, str(exc), error_code=exc.code, effect_outcome=exc.effect_outcome,
+        result_envelope={"credential_error": {"stage": exc.stage, "error_code": exc.code}},
+        next_action=_credential_input_error_next_action(exc),
     )
 
 
@@ -626,18 +636,17 @@ def _execute_single_request(
     return result
 
 
-# LLM: 批量读取沿单页相同的逐跳网络闸；共享截止时间与字节预算，停止时明确列出未完成 URL。
-# 函数用途: 抽取最多 16 页，保留被接受的方法/请求头/请求体与每页失败事实。
-def _execute_extract(
-    tool: WebFetchTool,
-    params: dict[str, Any],
-    max_chars: int,
-) -> ToolHandlerOutcome:
+def _extract_urls(tool: WebFetchTool, params: dict[str, Any]) -> list[str]:
     field = "urls" if params.get("urls") is not None else "url"
-    urls = _checked_field(field, lambda: normalize_url_list(params.get("urls", params.get("url")), tool.normalize_url))
+    urls = _checked_field(field, lambda: normalize_url_list(params.get(field), tool.normalize_url))
     if len(urls) > 16:
         raise WebFetchFieldError("urls", "批量抓取每次最多 16 个 URL，请分批读取")
-    parts = tool._request_parts({**params, "url": urls[0]}, "auto", max_chars)
+    return urls
+
+
+# 批量读取沿单页的逐跳网络闸，共享截止和字节预算。
+def _execute_extract(tool: WebFetchTool, urls: list[str], parts: _WebFetchRequest) -> ToolHandlerOutcome:
+    max_chars = parts.max_chars
     pages: list[dict[str, Any]] = []
     failures: list[dict[str, str | None]] = []
     deadline, remaining_bytes = time.monotonic() + tool.timeout, 8 * 1024 * 1024
