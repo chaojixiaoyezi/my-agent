@@ -448,4 +448,3 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
             future.result(5)
         assert continuations.drain().result(5) is None
     assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1
-
