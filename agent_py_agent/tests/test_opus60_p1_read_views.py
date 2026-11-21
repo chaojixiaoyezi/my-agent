@@ -606,3 +606,44 @@ def test_view_export_busy_stays_dirty_for_next_maintenance(tmp_path, monkeypatch
     view.maintain(limit=1)
     assert json.loads(path.read_text())["data"] == {"state": 1}
     assert not list(path.parent.glob("*.lock"))
+
+
+def test_read_view_refresh_rotates_owners_when_one_has_backlog():
+    view = ReadView("fair", refresh_interval_seconds=60.0)
+    reached, release = threading.Event(), threading.Event()
+    order = []
+
+    def build(key):
+        order.append(key)
+        if key == "a-first":
+            reached.set()
+            release.wait(5)
+        return {"name": key}, "complete"
+
+    def register(key, owner):
+        view.read(key, lambda: build(key), owner=owner, wait_first=False)
+
+    register("a-first", "owner-a")
+    try:
+        assert reached.wait(5)
+        register("a-second", "owner-a")
+        register("a-third", "owner-a")
+        register("b-first", "owner-b")
+    finally:
+        release.set()
+    assert _wait_until(lambda: len(order) == 4)
+    assert order == ["a-first", "a-second", "b-first", "a-third"]
+
+
+def test_read_view_export_cannot_evict_another_owner_for_owner_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_views, "READ_VIEW_EXPORT_OWNER_MAX_BYTES", 300)
+    view = ReadView("owner-budget", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+
+    for key, owner in (("b", "owner-b"), ("a-old", "owner-a"), ("a-latest", "owner-a")):
+        def snapshot_present():
+            return view.read(key, lambda: ({"name": "x" * 80}, "complete"), owner=owner)[0] is not None
+        assert _wait_until(snapshot_present)
+        view.maintain(limit=1)
+    assert view._export_path("b", owner="owner-b").is_file()
+    assert not view._export_path("a-old", owner="owner-a").exists()
+    assert view._export_path("a-latest", owner="owner-a").is_file()
