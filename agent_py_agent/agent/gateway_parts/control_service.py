@@ -2568,6 +2568,7 @@ def _steer_active_request(
                         entry = _append_control_guidance(
                             store, target_type, request_id, command, scope, thread_id, turn_id,
                             input_commit=(paths, deadline) if deadline is not None else None,
+                            source_request=fresh_payload,
                         )
                         if isinstance(entry, ConversationControlResult):
                             return entry
