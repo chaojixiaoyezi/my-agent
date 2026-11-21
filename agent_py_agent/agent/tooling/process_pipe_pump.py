@@ -1,130 +1,265 @@
-# LLM: POSIX唯一管道reader；capture拥有字节/EOF账本，本模块只负责selector与描述符生命周期。
-# 模块用途: 一条线程同时排空stdout/stderr，用自唤醒管道打断无超时等待。
+"""POSIX 管道和终端共用一个有界的就绪观察线程。"""
 from __future__ import annotations
 
+import logging
 import os
+import queue
 import selectors
 import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+_NATIVE_READ_LIMIT = 1024
+_NATIVE_EXIT_TICK_SECONDS = 0.05
+_NATIVE_COMMAND_BATCH = 64
+_LOGGER = logging.getLogger(__name__)
 
 
-# LLM: 同一reader独占流的读取与关闭；wake写入/关闭用锁防止FD复用竞争，不记录第二份输出状态。
-# 类用途: 管理两条输出和一条唤醒管道的POSIX事件循环。
-class ProcessPipePump:
-    # LLM: 初始化仅创建自管道；业务管道由run接管，初始化失败不关闭调用方描述符。
-    # 函数用途: 保存采集器和流并建立非阻塞唤醒通道。
-    def __init__(self, capture, streams: dict):
-        self.capture = capture
-        self.streams = dict(streams)
-        self._lock = threading.Lock()
-        self._wake_read, self._wake_write = os.pipe()
+@dataclass(eq=False)
+class NativeReadWatch:
+    """观察器独占注册、注销和清理。回调只做短观察或提交原清退责任。"""
+
+    readers: dict[int, Callable[[], bool]]
+    finished: Callable[[Exception | None], None]
+    observe: Callable[[], bool] | None = None
+    pid: int = field(default_factory=os.getpid, init=False)
+    done: threading.Event = field(default_factory=threading.Event, init=False)
+    cancelled: threading.Event = field(default_factory=threading.Event, init=False)
+
+    _cancel_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+
+    def stop(self):
+        if self.pid != os.getpid():
+            return
+        with self._cancel_lock:
+            if self.done.is_set() or self.cancelled.is_set():
+                return
+            self.cancelled.set()
+            _native_reads().cancel(self)
+
+
+class _NativeReads:
+    def __init__(self):
+        self._commands = queue.SimpleQueue()
+        self._capacity = threading.BoundedSemaphore(_NATIVE_READ_LIMIT)
+        self._reader, self._writer = os.pipe()
         try:
-            os.set_blocking(self._wake_read, False)
-            os.set_blocking(self._wake_write, False)
+            os.set_blocking(self._reader, False)
+            os.set_blocking(self._writer, False)
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._reader, selectors.EVENT_READ)
+            self._active = set()
+            self._observed = set()
+            threading.Thread(target=self._run, name="native-process-reads", daemon=True).start()
         except BaseException:
-            self.close()
+            if hasattr(self, "_selector"):
+                self._selector.close()
+            os.close(self._reader)
+            os.close(self._writer)
             raise
 
-    # LLM: 与wake共锁防止FD复用；初始化或线程启动失败也可调用，不关闭业务流，不覆盖已有异常。
-    # 函数用途: 幂等释放自管道的两个描述符。
-    def close(self) -> None:
-        with self._lock:
-            for attribute in ("_wake_read", "_wake_write"):
-                descriptor = getattr(self, attribute)
-                if descriptor is None:
-                    continue
-                setattr(self, attribute, None)
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+    def add(self, watch):
+        if not self._capacity.acquire(blocking=False):
+            raise RuntimeError("NATIVE_READ_CAPACITY: no watcher registered; close the original process resources")
+        self._commands.put((watch, False))
+        self.wake()
 
-    # LLM: 满管道已有未消费唤醒，不需要再写；关闭后禁止向被复用FD写入。
-    # 函数用途: 让阻塞selector立即复核停止标志。
-    def wake(self) -> None:
-        with self._lock:
-            if self._wake_write is not None:
-                try:
-                    os.write(self._wake_write, b"w")
-                except BlockingIOError:
-                    pass
+    def cancel(self, watch):
+        self._commands.put((watch, True))
+        self.wake()
 
-    # LLM: select无固定超时；每事件只读一块保证两流和WAKE公平，结束/错误关闭仍由同一reader执行。
-    # 函数用途: 同时监听输出与停止通知，退出时释放所有注册和描述符。
-    def run(self) -> None:
-        active = {}
+    def wake(self):
         try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(self._wake_read, selectors.EVENT_READ, None)
-                self._register_streams(selector, active)
-                self._pump_events(selector, active)
-        except (OSError, ValueError) as exc:
-            for name in active.values():
-                self.capture.record_error(name, exc)
-        finally:
-            self._close_streams()
-            self.close()
-
-    # LLM: 无输出时无限阻塞selector，由wake或EOF唤醒；每事件一块，避免饱和stdout饿死stderr/stop。
-    # 函数用途: 在同一selector中公平调度所有输出事件。
-    def _pump_events(self, selector, active: dict) -> None:
-        while active and not self.capture.stopping():
-            for key, _ in selector.select():
-                if key.data is None:
-                    self._drain_wake()
-                elif key.fd in active:
-                    self._read_ready(selector, active, key.fd)
-                if self.capture.stopping():
-                    break
-
-    # LLM: 每流注册失败单独记账，其它流继续排空；None流等价原EOF，不声称进程退出。
-    # 函数用途: 给两条流设置非阻塞并加入同一selector。
-    def _register_streams(self, selector, active: dict) -> None:
-        for name, stream in self.streams.items():
-            if stream is None:
-                self.capture.record_eof(name)
-                continue
-            try:
-                fd = stream.fileno()
-                os.set_blocking(fd, False)
-                selector.register(fd, selectors.EVENT_READ, name)
-                active[fd] = name
-            except (OSError, ValueError) as exc:
-                self.capture.record_error(name, exc)
-
-    # LLM: EAGAIN不是EOF，部分读取也不是EOF；读错只终止该流并保留错误，超限数据交capture继续计数。
-    # 函数用途: 处理一条可读输出，EOF或失败才注销它。
-    def _read_ready(self, selector, active: dict, fd: int) -> None:
-        name = active[fd]
-        try:
-            data = os.read(fd, 65536)
-        except BlockingIOError:
-            return
-        except (OSError, ValueError) as exc:
-            self.capture.record_error(name, exc)
-        else:
-            if data:
-                self.capture.record_data(name, data)
-                return
-            self.capture.record_eof(name)
-        selector.unregister(fd)
-        del active[fd]
-
-    # LLM: 自管道只含唤醒字节，不进入业务输出；非阻塞排空直到EAGAIN。
-    # 函数用途: 清掉当前积累的唤醒通知。
-    def _drain_wake(self) -> None:
-        try:
-            while os.read(self._wake_read, 65536):
-                pass
+            os.write(self._writer, b"w")
         except BlockingIOError:
             pass
 
-    # LLM: 只关闭本次交给pump的流；关闭错误也记capture，ended与EOF保持独立。
-    # 函数用途: 关闭两条流并通知采集器reader已退出。
-    def _close_streams(self) -> None:
-        for name, stream in self.streams.items():
+    def _unregister(self, watch, fd):
+        self._selector.unregister(fd)
+        del watch.readers[fd]
+
+    def _finish(self, watch, error=None):
+        if watch not in self._active:
+            return
+        self._active.remove(watch)
+        for fd in tuple(watch.readers):
+            key = self._selector.get_map().get(fd)
+            if key is not None and key.data is watch:
+                self._unregister(watch, fd)
+        self._observed.discard(watch)
+        try:
+            watch.finished(error)
+        except Exception:
+            _LOGGER.exception("NATIVE_READ_FINISH_FAILED")
+        finally:
+            watch.done.set()
+            self._capacity.release()
+
+    def _accept(self):
+        try:
+            while os.read(self._reader, 65536):
+                pass
+        except BlockingIOError:
+            pass
+        for _ in range(_NATIVE_COMMAND_BATCH):
             try:
-                if stream is not None:
-                    stream.close()
-            except (OSError, ValueError) as exc:
+                watch, cancel = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            if cancel:
+                self._finish(watch)
+                continue
+            self._active.add(watch)
+            try:
+                if watch.cancelled.is_set() or (not watch.readers and watch.observe is None):
+                    self._finish(watch)
+                    continue
+                for fd in watch.readers:
+                    self._selector.register(fd, selectors.EVENT_READ, watch)
+                if watch.observe is not None:
+                    self._observed.add(watch)
+            except (OSError, ValueError, KeyError) as exc:
+                self._finish(watch, exc)
+        self.wake()
+
+    def _read(self, watch, fd):
+        if watch.cancelled.is_set() or fd not in watch.readers:
+            return
+        try:
+            if not watch.readers[fd]():
+                self._unregister(watch, fd)
+                if not watch.readers and watch.observe is None:
+                    self._finish(watch)
+        except Exception as exc:
+            self._finish(watch, exc)
+
+    def _reconcile(self):
+        for watch in tuple(self._observed):
+            try:
+                done = watch.observe()
+            except Exception as exc:
+                self._finish(watch, exc)
+            else:
+                if done:
+                    self._finish(watch)
+
+    def _run(self):
+        next_observation = time.monotonic()
+        while True:
+            timeout = max(0.0, next_observation - time.monotonic()) if self._observed else None
+            for key, _ in self._selector.select(timeout):
+                if key.data is None:
+                    self._accept()
+                elif key.data in self._active:
+                    self._read(key.data, key.fd)
+            if self._observed and time.monotonic() >= next_observation:
+                self._reconcile()
+                next_observation = time.monotonic() + _NATIVE_EXIT_TICK_SECONDS
+
+
+_native_lock = threading.Lock()
+_native_instance = None
+
+
+def _reset_native_reads_after_fork():
+    global _native_instance, _native_lock
+    previous = _native_instance
+    _native_instance = None
+    _native_lock = threading.Lock()
+    if previous is not None:
+        # selector 线程只存在于父进程。子进程释放继承的唤醒句柄。
+        for close in (previous._selector.close,
+                      lambda: os.close(previous._reader), lambda: os.close(previous._writer)):
+            try:
+                close()
+            except OSError:
+                pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_native_reads_after_fork)
+
+
+def _native_reads():
+    global _native_instance
+    with _native_lock:
+        if _native_instance is None:
+            _native_instance = _NativeReads()
+        return _native_instance
+
+
+def watch_native_reads(readers, finished, *, observe=None):
+    watch = NativeReadWatch(dict(readers), finished, observe)
+    _native_reads().add(watch)
+    return watch
+
+
+class ProcessPipePump:
+    """把两条管道的读权一次移交给共享观察器，仍由 capture 保存逐流事实。"""
+
+    def __init__(self, capture, streams: dict):
+        self.capture = capture
+        self.streams = dict(streams)
+        self.descriptors = {}
+        self.watch = None
+
+    def start(self):
+        readers = {}
+        try:
+            for name, stream in self.streams.items():
+                if stream is None:
+                    self.capture.record_eof(name)
+                    continue
+                try:
+                    fd = os.dup(stream.fileno())
+                    self.descriptors[name] = fd
+                    os.set_blocking(fd, False)
+                    readers[fd] = lambda name=name, fd=fd: self._read(name, fd)
+                except (OSError, ValueError) as exc:
+                    self.capture.record_error(name, exc)
+                finally:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError) as exc:
+                        self.capture.record_error(name, exc)
+            # 外层回收可以关闭原 Popen 流。共享轮询只使用本线程拥有的副本。
+            self.watch = watch_native_reads(readers, self._finish)
+        except BaseException:
+            self._finish(None)
+            raise
+
+    def close(self):
+        if self.watch is not None:
+            self.watch.stop()
+
+    def wait(self, timeout):
+        if self.watch is not None:
+            self.watch.done.wait(timeout)
+
+    def _read(self, name, fd):
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            self.capture.record_error(name, exc)
+            return False
+        if data:
+            self.capture.record_data(name, data)
+            return True
+        self.capture.record_eof(name)
+        return False
+
+    def _finish(self, error):
+        for name in self.streams:
+            try:
+                if error is not None:
+                    self.capture.record_error(name, error)
+                fd = self.descriptors.pop(name, None)
+                if fd is not None:
+                    os.close(fd)
+            except OSError as exc:
                 self.capture.record_error(name, exc)
-            self.capture.record_ended(name)
+            finally:
+                self.capture.record_ended(name)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 
 from .process_registry import ProcessTerminationReceipt, capture_process_birth_token
 
@@ -18,10 +19,10 @@ from .process_registry import ProcessTerminationReceipt, capture_process_birth_t
 class PtyOwnedProcess:
     # LLM: raw必须尚未poll/wait；包装器不另开进程、不改变沙箱、命令、工作目录或终端描述符。
     # 函数用途: 冻结真实进程句柄与出生身份。
-    def __init__(self, raw: subprocess.Popen) -> None:
+    def __init__(self, raw: subprocess.Popen, *, birth_token: str | None = None) -> None:
         self.raw = raw
         self.pid = raw.pid
-        self.birth_token = capture_process_birth_token(raw.pid)
+        self.birth_token = birth_token if birth_token is not None else capture_process_birth_token(raw.pid)
         self._lock = threading.RLock()
         self._observed_code = None
         self.termination: ProcessTerminationReceipt | None = None
@@ -139,9 +140,8 @@ def darwin_zombie_wait_status(pid: int) -> int | None:
 # 函数用途: 读取单个进程的内核 kinfo_proc 原始字节，不起子进程、不改变进程状态。
 def _darwin_kinfo_proc(pid: int) -> bytes:
     import ctypes
-    import ctypes.util
 
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc = _darwin_libc()
     mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))  # CTL_KERN, KERN_PROC, KERN_PROC_PID
     size = ctypes.c_size_t(0)
     if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
@@ -150,3 +150,11 @@ def _darwin_kinfo_proc(pid: int) -> bytes:
     if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0:
         raise OSError(ctypes.get_errno(), "sysctl kern.proc.pid failed")
     return buffer.raw[:size.value]
+
+
+
+@lru_cache(maxsize=1)
+def _darwin_libc():
+    import ctypes
+
+    return ctypes.CDLL(None, use_errno=True)

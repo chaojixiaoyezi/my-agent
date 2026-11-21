@@ -12,6 +12,48 @@ from .process_pipe_pump import ProcessPipePump
 
 # 进程输出捕获默认上限 4 MiB：防止后台进程刷屏把内存/磁盘打爆。
 DEFAULT_CAPTURE_BYTES = 4 * 1024 * 1024
+_WINDOWS_CAPTURE_WORKERS = 128
+_WINDOWS_CAPTURE_POLL_SECONDS = 0.01
+_WINDOWS_CAPTURE_LOCK = threading.Lock()
+_windows_active_captures = 0
+
+
+def windows_pipe_wait_snapshot():
+    with _WINDOWS_CAPTURE_LOCK:
+        return {"active": _windows_active_captures, "limit": _WINDOWS_CAPTURE_WORKERS}
+
+
+def _windows_capture_slot(delta):
+    global _windows_active_captures
+    with _WINDOWS_CAPTURE_LOCK:
+        if delta > 0 and _windows_active_captures >= _WINDOWS_CAPTURE_WORKERS:
+            raise RuntimeError("WINDOWS_PIPE_WAIT_CAPACITY: capture not started; close original process resources")
+        _windows_active_captures += delta
+
+
+def _windows_pipe_available(fd):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    peek = kernel.PeekNamedPipe
+    peek.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                     ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                     ctypes.POINTER(wintypes.DWORD))
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+
+    def available():
+        length = wintypes.DWORD()
+        if peek(handle, None, 0, None, ctypes.byref(length), None):
+            return length.value
+        error = ctypes.get_last_error()
+        if error in (109, 233):
+            return None
+        raise ctypes.WinError(error)
+
+    return available
 
 
 # LLM: 只严格解码有界保留前缀一次；失败才按Shell原合同替换字符，坏字节事实不靠搜索替换字符推断。
@@ -23,10 +65,10 @@ def _retained_text(data: bytes | bytearray) -> tuple[str, bool]:
         return data.decode("utf-8", errors="replace"), True
 
 
-# LLM: POSIX单pump，Windows保留双reader；共享状态与generation受同一条件锁保护，超限仍排空。
+# LLM: POSIX共用就绪线程，Windows每次捕获只用一个reader；共享状态与generation受同一条件锁保护，超限仍排空。
 # 类用途: 管理进程有界输出和事实账本，提供不会丢唤醒的变化等待。
 class ProcessOutputCapture:
-    # LLM: 构造时启动 reader，容量分别限制两条流；不读取 stdin，不创建输出文件或发送模型请求。
+    # LLM: POSIX移交读取权，Windows启动单reader，容量分别限制两条流；不读取 stdin，不创建输出文件或发送模型请求。
     # 函数用途: 开始读取进程管道，默认每条流最多在内存保留 4 MiB。
     def __init__(self, proc, *, max_bytes: int = DEFAULT_CAPTURE_BYTES,
                  host_output_redaction: HostOutputRedaction | None = None):
@@ -51,51 +93,61 @@ class ProcessOutputCapture:
         self._pump = None
         if os.name == "posix":
             self._pump = ProcessPipePump(self, {name: getattr(proc, name) for name in self._buffers})
-            thread = threading.Thread(target=self._pump.run, daemon=True)
-            self._threads.append(thread)
-            try:
-                thread.start()
-            except BaseException:
-                self._pump.close()
-                raise
+            self._pump.start()
             return
-        for name in self._buffers:
-            stream = getattr(proc, name)
-            thread = threading.Thread(target=self._read, args=(name, stream), daemon=True)
-            self._threads.append(thread)
-            thread.start()
-
-    # LLM: Windows保留双流读取路径；POSIX不调用此函数，计数与EOF均委托共同账本。
-    # 函数用途: 在旧平台持续排空一条输出，不改变原有限前缀语义。
-    def _read(self, name: str, stream, *, blocking: bool = False) -> None:
+        streams = {name: getattr(proc, name) for name in self._buffers}
+        _windows_capture_slot(1)
         try:
-            if stream is None:
-                self.record_eof(name)
-                return
-            fd = stream.fileno()
-            try:
-                os.set_blocking(fd, blocking)
-            except (OSError, ValueError):
-                pass
-            while not self._stop.is_set():
-                try:
-                    data = os.read(fd, 65536)
-                except BlockingIOError:
-                    self._stop.wait(0.01)
-                    continue
-                if not data:
+            thread = threading.Thread(target=self._read_windows, args=(streams,), name="native-pipe-windows", daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        except BaseException:
+            _windows_capture_slot(-1)
+            raise
+
+    def _read_windows(self, streams):
+        readers = {}
+        try:
+            for name, stream in streams.items():
+                if stream is None:
                     self.record_eof(name)
-                    break
-                self.record_data(name, data)
-        except (OSError, ValueError) as exc:
-            self.record_error(name, exc)
-        finally:
-            if stream is not None:
+                    continue
                 try:
-                    stream.close()
+                    fd = stream.fileno()
+                    readers[name] = fd, _windows_pipe_available(fd)
                 except (OSError, ValueError) as exc:
                     self.record_error(name, exc)
-            self.record_ended(name)
+            while readers and not self._stop.is_set():
+                read_any = False
+                for name, (fd, available) in tuple(readers.items()):
+                    try:
+                        size = available()
+                        if size == 0:
+                            continue
+                        data = b"" if size is None else os.read(fd, min(65536, size))
+                    except (OSError, ValueError) as exc:
+                        self.record_error(name, exc)
+                    else:
+                        if data:
+                            self.record_data(name, data)
+                            read_any = True
+                            continue
+                        self.record_eof(name)
+                    del readers[name]
+                if not read_any:
+                    self._stop.wait(_WINDOWS_CAPTURE_POLL_SECONDS)
+        finally:
+            try:
+                for name, stream in streams.items():
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except (OSError, ValueError) as exc:
+                        self.record_error(name, exc)
+                    finally:
+                        self.record_ended(name)
+            finally:
+                _windows_capture_slot(-1)
 
     # LLM: 调用方必须在检查done/取消之前采样，再传给wait_changed，消除检查与等待之间的竞态。
     # 函数用途: 读取当前输出状态代次。
@@ -123,13 +175,14 @@ class ProcessOutputCapture:
     def wake(self) -> None:
         with self._changed:
             self._notify()
-        if self._pump is not None:
-            self._pump.wake()
+
 
     # LLM: 停止只作用于本地采集，不杀进程，也不伪造EOF；仍由reader关闭流。
     # 函数用途: 请求采集退出并立即唤醒等待器。
     def stop(self) -> None:
         self._stop.set()
+        if self._pump is not None:
+            self._pump.close()
         self.wake()
 
     # LLM: pump只读取停止标志，不能改动输出账本。
@@ -196,15 +249,19 @@ class ProcessOutputCapture:
     # 函数用途: 给已结束进程有限时间排空输出，然后返回是否完整读到管道末尾。
     def finish(self, timeout: float) -> bool:
         deadline = time.monotonic() + max(0, timeout)
-        for thread in self._threads:
-            thread.join(max(0, deadline - time.monotonic()))
+        self._wait_readers(deadline)
         with self._lock:
             drained = len(self._eof) == 2 and not self._errors
         self.stop()
         deadline = time.monotonic() + 0.05
+        self._wait_readers(deadline)
+        return drained
+
+    def _wait_readers(self, deadline):
+        if self._pump is not None:
+            self._pump.wait(max(0, deadline - time.monotonic()))
         for thread in self._threads:
             thread.join(max(0, deadline - time.monotonic()))
-        return drained
 
     # LLM: complete 仅指两流EOF、无读错和丢弃；各流严格解码事实独立，检查程序拒绝坏stdout，Shell仍用替换字符展示。
     # 函数用途: 获取有限输出及截断/失败元数据，供工具结果和持久账本使用。
