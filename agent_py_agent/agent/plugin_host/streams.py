@@ -329,7 +329,7 @@ def _progress_window(paths, request_id, position):
                 if after.st_nlink > 1 or after.st_size < size:
                     raise HostAPIError("CURSOR_EXPIRED", 410)
             return raw, prefix, offset + len(raw) == size
-    except (OSError, ValueError):
+    except OSError:
         raise HostAPIError("STORE_UNAVAILABLE", 503) from None
 
 
