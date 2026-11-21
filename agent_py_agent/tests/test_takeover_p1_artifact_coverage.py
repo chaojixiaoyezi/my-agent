@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -37,9 +39,13 @@ def _write(root, call):
 
 
 def _read(root, ref):
-    return reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(
-        root, ref, run_id="current-run", scope_mode="current_run",
-    ))
+    request = reader.ReadToolOutputArtifactRequest(root, ref, run_id="current-run", scope_mode="current_run")
+    deadline = time.monotonic() + 5
+    while True:
+        current = reader.read_tool_output_artifact(request)
+        if current.get("index_state") not in {"initializing", "saturated"} or time.monotonic() >= deadline:
+            return current
+        time.sleep(.015)
 
 
 def _ready(indexes, root, source, result):
@@ -162,21 +168,21 @@ def test_warm_negative_hint_revalidates_after_source_discovery(tmp_path, monkeyp
     assert result["content"] == "body-new"
 
 
-def test_cold_scoped_hit_reuses_verified_original_bytes(tmp_path, monkeypatch):
+def test_cold_scoped_hit_does_not_scan_original_bytes_on_reader(tmp_path, monkeypatch):
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")
     monkeypatch.setattr(indexes, "lookup", lambda *_args, **_kwargs: None)
-    seen = []
-    original = reader._ArtifactIndexSource.open
 
-    def opened(self, mode, **options):
-        seen.append(self.path)
-        return original(self, mode, **options)
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a foreground cold reader opened the legacy parser")
 
-    monkeypatch.setattr(reader._ArtifactIndexSource, "open", opened)
-    assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
-    assert seen == [source]
-
+    monkeypatch.setattr(reader, "iter_decoded_tool_index_objects", forbidden)
+    request = reader.ReadToolOutputArtifactRequest(tmp_path, first["scoped_call_id"], run_id="current-run")
+    result = reader.read_tool_output_artifact(request)
+    assert result["error_code"] == "artifact_unreadable"
+    assert result["index_state"] == "initializing"
+    assert result["retry_after_ms"] > 0
+    assert result["reads_artifact_body"] is False
 
 
 def _requested(root, ref):
@@ -211,6 +217,9 @@ def test_prepared_artifact_rechecks_current_directories_and_index(tmp_path, monk
 
     actual = reader.read_tool_output_artifact(request, prepared=prepared)
     assert not actual["ok"]
+    if actual.get("index_state") == "initializing":
+        assert not actual["reads_artifact_body"]
+        actual = _read(root, request.artifact_ref)
     expected = "artifact_missing" if replacement == "parent" else "artifact_not_registered"
     assert actual["error_code"] == expected
 
@@ -224,7 +233,11 @@ def test_prepared_absence_reopens_changed_primary_generation(tmp_path, monkeypat
     assert prepared.primary_binding is not None
     assert prepared.record is None
     _write(tmp_path, "new")
-    assert reader.read_tool_output_artifact(request, prepared=prepared)["content"] == "body-new"
+    actual = reader.read_tool_output_artifact(request, prepared=prepared)
+    assert actual.get("error_code") != "artifact_not_registered"
+    if not actual["ok"]:
+        actual = _read(tmp_path, request.artifact_ref)
+    assert actual["content"] == "body-new"
 
 
 def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monkeypatch):
@@ -245,3 +258,57 @@ def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monke
     result = reader.read_tool_output_artifact(request, prepared=prepared)
     assert result["error_code"] == "artifact_not_registered"
     assert not result["reads_artifact_body"]
+
+
+
+def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    entered, release = threading.Event(), threading.Event()
+    scans = []
+    original_scan = indexes._scan
+
+    def held_scan(handle, version):
+        scans.append(version)
+        entered.set()
+        assert release.wait(30)
+        return original_scan(handle, version)
+
+    monkeypatch.setattr(indexes, "_scan", held_scan)
+    requests = [_requested(tmp_path, first["scoped_call_id"] if index % 2 else "current-run:absent")
+                for index in range(60)]
+    try:
+        with ThreadPoolExecutor(max_workers=60) as workers:
+            outcomes = list(workers.map(reader.read_tool_output_artifact, requests))
+        assert entered.wait(5)
+        assert len(scans) == 1
+        assert all(outcome.get("index_state") == "initializing" for outcome in outcomes)
+        assert all(outcome["reads_artifact_body"] is False for outcome in outcomes)
+    finally:
+        release.set()
+    assert _read(tmp_path, first["scoped_call_id"])["ok"]
+    assert _read(tmp_path, "current-run:absent")["error_code"] == "artifact_not_registered"
+
+
+def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    _write(tmp_path, "first")
+    latest = _write(tmp_path, "new")
+    original_scan = indexes._scan
+    entered, release = threading.Event(), threading.Event()
+
+    def held_scan(handle, version):
+        entered.set()
+        assert release.wait(30)
+        return original_scan(handle, version)
+
+    monkeypatch.setattr(indexes, "_scan", held_scan)
+    try:
+        latest_request = _requested(tmp_path, latest["scoped_call_id"])
+        assert reader.read_tool_output_artifact(latest_request)["content"] == "body-new"
+        assert entered.wait(5)
+        assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["index_state"] == "initializing"
+        assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["index_state"] == "initializing"
+    finally:
+        release.set()
+    assert _read(tmp_path, "current-run:first")["ok"]

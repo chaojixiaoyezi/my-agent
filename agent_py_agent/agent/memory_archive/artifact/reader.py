@@ -141,6 +141,21 @@ class ReadToolOutputArtifactRequest:
 
 
 
+_ARTIFACT_INDEX_RETRY_AFTER_MS = 250
+
+
+class _ArtifactIndexDeferred(Exception):
+    def __init__(self, state: str, reason: str) -> None:
+        self.state = state
+        self.retry_after_ms = _ARTIFACT_INDEX_RETRY_AFTER_MS if state in {"initializing", "saturated"} else None
+        action = (
+            f"至少等待 {self.retry_after_ms} 毫秒后用原 artifact_ref 重试，不要并行重试。"
+            if self.retry_after_ms is not None
+            else "使用原始完整逻辑 artifact_ref 或直接读取已授权的原始来源，勿原样盲重试。"
+        )
+        super().__init__(f"工具产物索引覆盖未确认（{state}，{reason}），本次未读取正文。{action}")
+
+
 @dataclass(frozen=True)
 class _PrimaryIndexBinding:
     path: Path
@@ -164,6 +179,8 @@ class PreparedToolOutputArtifactRead:
     record: Mapping[str, Any] | None
     read_error: str = ""
     primary_binding: _PrimaryIndexBinding | None = None
+    index_state: str = ""
+    retry_after_ms: int | None = None
 
 
 # LLM: 正文打开必须使用认证root而非候选parent；path只是已解析的读取目标。
@@ -243,6 +260,11 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
             paths,
             dict(record) if record is not None else None,
             read_error=read_error, primary_binding=absent_binding,
+        )
+    except _ArtifactIndexDeferred as exc:
+        return PreparedToolOutputArtifactRead(
+            request, root, artifact_ref, (), None, read_error=str(exc),
+            index_state=exc.state, retry_after_ms=exc.retry_after_ms,
         )
     finally:
         _PREPARE_INDEX_READ.reset(token)
@@ -337,7 +359,11 @@ def _read_artifact_from_plan(request, plan, parent_fd) -> dict[str, Any]:
         return _error_payload("missing_artifact_ref", artifact_ref, "artifact_ref is required")
     if record is None:
         if plan.read_error:
-            return _error_payload("artifact_unreadable", artifact_ref, plan.read_error)
+            result = _error_payload("artifact_unreadable", artifact_ref, plan.read_error)
+            if plan.index_state:
+                result["index_state"] = plan.index_state
+                result["retry_after_ms"] = plan.retry_after_ms
+            return result
         return _error_payload("artifact_not_registered", artifact_ref, "artifact ref was not found in tool output index")
     if not _record_allowed_for_read_scope(record, request):
         return _error_payload(
@@ -1066,7 +1092,10 @@ def _index_records(index_path: Path, query: _ArtifactIndexQuery | None = None, *
     records: list[_ArtifactIndexCandidate] = []
     try:
         literal_ref = query.artifact_ref if query.resolved_ref is None and not query.physical_only else None
-        rows, by_literal = _parsed_artifact_index(source, literal_ref=literal_ref)
+        rows, by_literal = _parsed_artifact_index(
+            source, literal_ref=literal_ref,
+            physical_ref=str(query.resolved_ref) if query.resolved_ref is not None else None,
+        )
         selected = by_literal.get(query.artifact_ref, ()) if query.resolved_ref is None and not query.physical_only else rows
         for record in selected:
             candidate = _artifact_index_candidate(record, query)
@@ -1106,6 +1135,9 @@ def _artifact_index_candidate(record: dict[str, Any], query: _ArtifactIndexQuery
 # 函数用途: 只验证索引读取和解码，不保留任何记录。
 def _validate_artifact_index_file(path: Path) -> None:
     try:
+        if isinstance(path, _ArtifactIndexSource):
+            _parsed_artifact_index(path, literal_ref="")
+            return
         for _ in iter_decoded_tool_index_objects(path):
             pass
     except OSError:
@@ -1184,27 +1216,49 @@ def _verified_scope_index_rows(
 # 函数用途: 建立字面引用查找表并保留真正热索引，避免历史噪声撑大驻留内存或驱逐命中。
 def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                            generation_proof: list[_VerifiedIndexRead] | None = None,
-                           directory_observations: list[tuple[int, int]] | None = None):
+                           directory_observations: list[tuple[int, int]] | None = None,
+                           physical_ref: str | None = None,
+                           tail_request: ReadToolOutputArtifactRequest | None = None):
     options = {} if directory_observations is None else {"directory_observations": directory_observations}
     with source.open("rb", **options) as handle:
         source_stat = os.fstat(handle.fileno())
         before = _blob_stat_signature(source_stat)
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
-        if before[2] > ARTIFACT_OFFSET_MIN_BYTES and literal_ref is not None:
-            # 只有已发布完整代次才能回答缺失。其余仍读取同一认证 FD 的原 JSONL。
-            fast = _ARTIFACT_OFFSETS.lookup(
-                key[:2], handle, literal_ref, lambda: source.open("rb"),
-                getattr(source, "open_append_witness", None), source_stat=source_stat,
-            )
-            if fast is not None:
-                rows = tuple(row for row in fast[0] if any(
-                    str(row.get(name) or "") == literal_ref for name in _INDEX_LITERAL_FIELDS
-                ))
-                if generation_proof is not None:
-                    generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
-                return rows, ({literal_ref: list(rows)} if rows else {})
-            handle.seek(0)
+        if before[2] > ARTIFACT_OFFSET_MIN_BYTES:
+            ref = literal_ref if literal_ref is not None else physical_ref
+            witness = getattr(source, "open_append_witness", None)
+            if ref is not None:
+                fast = _ARTIFACT_OFFSETS.lookup(
+                    key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
+                )
+                if fast is not None:
+                    rows = tuple(row for row in fast[0] if any(
+                        str(row.get(name) or "") == ref for name in _INDEX_LITERAL_FIELDS
+                    ))
+                    if physical_ref is not None:
+                        rows = tuple(row for row in rows if str(row.get("path") or "") == physical_ref)
+                    if physical_ref is not None and not rows:
+                        raise _ArtifactIndexDeferred("lookup_incomplete", "当前偏移只覆盖字面路径，物理别名未获完整证明")
+                    if generation_proof is not None:
+                        generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
+                    return rows, ({ref: list(rows)} if rows else {})
+                if isinstance(source, _ArtifactIndexSource):
+                    if tail_request is not None and tail_request.scope_mode == "current_run" and tail_request.run_id:
+                        suffix = _ARTIFACT_OFFSETS.verified_append_rows(handle, source_stat, ref, witness)
+                        matched = [row for row in suffix if str(row.get("scoped_call_id") or "") == ref
+                                   and _record_allowed_for_read_scope(row, tail_request)
+                                   and (not tail_request.request_id or tail_request.request_id == row.get("request_id"))]
+                        if matched:
+                            rows = (matched[-1],)
+                            if generation_proof is not None:
+                                generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
+                            return rows, {ref: list(rows)}
+                    state, reason = _ARTIFACT_OFFSETS.unavailable_reason(key[:2], source_stat)
+                    raise _ArtifactIndexDeferred(state, reason)
+                handle.seek(0)
+            elif isinstance(source, _ArtifactIndexSource):
+                raise _ArtifactIndexDeferred("lookup_incomplete", "大索引缺少可验证的字面引用")
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None
         if literal_only:
@@ -1266,9 +1320,11 @@ def _probe_primary_artifact_index(
     source = _ArtifactIndexSource(Path(request.root).expanduser(), index, index.relative_to(root).parts)
     proof: list[_VerifiedIndexRead] = []
     directories: list[tuple[int, int]] | None = [] if observe_directories else None
+    tail_request = request if not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob") else None
     try:
         _rows, literals = _parsed_artifact_index(
             source, literal_ref=artifact_ref, generation_proof=proof, directory_observations=directories,
+            tail_request=tail_request,
         )
     except OSError:
         return False, None, None

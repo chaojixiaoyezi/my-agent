@@ -108,15 +108,16 @@ def test_changed_generation_revokes_negative_hits_immediately(tmp_path):
     assert [row["scoped_call_id"] for row in rows] == ["t:call-90"]
 
 
-def test_bare_cr_file_is_never_indexed(tmp_path):
+def test_legacy_mixed_newlines_keep_exact_offsets(tmp_path, monkeypatch):
+    monkeypatch.setattr(oi, "ARTIFACT_OFFSET_SCAN_CHUNK_BYTES", 17)
     path = tmp_path / "index.jsonl"
-    path.write_bytes(b'{"call_id": "a"}\r{"call_id": "b"}\n' * 40)
+    # CRLF intentionally spans blocks; the final valid record has no separator.
+    path.write_bytes(b'{"call_id": "a"}\r\n{"call_id": "b"}\r{"call_id": "c"}')
     indexes = oi.ArtifactOffsetIndexes(FIELDS, oi.tolerant_json)
     key = ("root", str(path))
-    for _ in range(20):
-        assert _lookup(indexes, key, path, "a") is None
-        time.sleep(0.02)
-    assert not indexes.ready(key)
+    for item in "abc":
+        rows, _ = _ready(indexes, key, path, item)
+        assert [row["call_id"] for row in rows] == [item]
 
 
 def test_hash_collisions_are_filtered_by_exact_compare(tmp_path, monkeypatch):
