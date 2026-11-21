@@ -269,6 +269,10 @@ def _control_command_decision(paths, scope, kind, turn_id, *, agent=None):
     from ..conversation.conversation_actor import Steer, Stop
     from .request_worker import gateway_conversation_scheduler
 
+    if kind == "stop_committed":
+        from .conversation_status_view import note_conversation_status_stop
+
+        note_conversation_status_stop(paths, scope)
     scheduler = gateway_conversation_scheduler(paths, agent)
     if scheduler is None:
         return None
@@ -503,6 +507,10 @@ def execute_gateway_conversation_control(
 ) -> ConversationControlResult:
     keep = _control_reply_keeps_host_paths(agent, scope)
     result = _dispatch_gateway_conversation_control(agent, paths, command, scope, preserve_host_paths=keep)
+    if command.kind == "stop" and result.ok and command.operation != "interrupt":
+        from .conversation_status_view import note_conversation_status_stop
+
+        note_conversation_status_stop(paths, scope)
     if keep and result.kind not in {"admin", "approve", "deny"}:
         return fast_replace(result, host_path_display="full")
     return result
@@ -3519,6 +3527,9 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     import math
 
     from ..conversation.channels import redact_host_absolute_paths
+    from ..user_space.approval_mode import read_permission_state
+    from ..user_space.home_layout import home_paths
+    from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
     from .multiprocess_control_target import authenticated_control_store
     from .status_projection import (
         context_usage_from_thread,
@@ -3581,11 +3592,18 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
         return {**base, "ok": False, "request_id": "", "error_code": "CONVERSATION_STATUS_COVERAGE_UNKNOWN",
                 "message": "当前状态证据不完整，请稍后重新查询同一会话。", "effect_outcome": "not_started"}, "unknown"
 
-    from ..user_space.owner_resolver import OwnerIdentity
-
+    try:
+        home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
+        permission = read_permission_state(home)
+        task_status["permission_mode"] = f"审批 {permission['mode']}（来源 {permission['source']}）"
+    except (OSError, TypeError, ValueError, RuntimeError):
+        pass
     task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
     labels = {"idle": "空闲", "queued": "排队中", "running": "运行中", "stopping": "停止中"}
-    message = f"状态：{labels[state]}\n部分详情尚未核验。"
+    message = f"状态：{labels[state]}"
+    if task := task_status.get("task"):
+        message += f"\n任务：{task}"
+    message += "\n部分详情尚未核验。"
     return {**base, "ok": True, "request_id": _record_id(active), "message": message,
             "delivery_status": "accepted", "task_status": task_status}, "partial"
 

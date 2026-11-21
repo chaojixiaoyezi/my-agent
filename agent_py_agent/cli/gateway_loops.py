@@ -373,6 +373,8 @@ _LOCK_SIDECAR_CLEANUP_SITE = _LoopSite(
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
+# Count0 短工位在没有可运行片时尽快归还线程；其它执行池沿各自原空闲策略。
+_GATEWAY_RUNNABLE_IDLE_SECONDS = 0.25
 # 派发循环停止后等待五个维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
 _MAINTENANCE_LANE_JOIN_SECONDS = 2.0
 # 未到宽限的孤儿锁候选到龄时提前开下一轮清扫，但两轮之间至少隔这么多秒，避免候选接连到龄时整目录反复重扫。
@@ -816,6 +818,19 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
 
 # LLM: 复用原执行池/分页恢复/公平扫描；C的实际gate、claim、线程和P6观察只来自本代组合根，Count0不创建MP来源。
 # 类用途: 把原队列交给同一基础Agent执行，并独立修复历史投影；不持文件门等待线程。
+def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
+    """按进程可用 CPU 和原逻辑额度派生物理额度，留出不同 owner 的运行机会。"""
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    available = process_cpu_count() if process_cpu_count is not None else None
+    if available is None and hasattr(os, "sched_getaffinity"):
+        try:
+            available = len(os.sched_getaffinity(0))
+        except OSError:
+            available = None
+    running = min(limits.global_inflight, max(2, available or os.cpu_count() or 1))
+    return running, min(limits.user_inflight, max(1, running - 1))
+
+
 class _RequestDispatcher:
     """两层限流派发者:admission(request_worker.admission)→ claim → 提交执行池。
 
@@ -840,12 +855,33 @@ class _RequestDispatcher:
         self._drain_runtime = getattr(context, 'drain_runtime', None)
         self._drain_group = (self._drain_runtime.prepare_pool('foreground', 'gateway/request-pool')
                              if self._drain_runtime is not None else None)
-        self._executor = DurableDaemonThreadPoolExecutor(
-            max_workers=self.limits.global_inflight, thread_name_prefix="gw-exec",
-            initializer=self._drain_group.remember_current_thread if self._drain_group is not None else None,
-        )
-        if self._drain_group is not None:
-            self._drain_group.bind_executor(self._executor)
+        self._continuations = None
+        self._ready_executor = None
+        if (self._drain_runtime is None and getattr(context, "control_plane", None) is None
+                and not int(getattr(context, "coordinator_worker_count", 0) or 0)):
+            from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+            running, owner_running = _runnable_gateway_worker_limits(self.limits)
+            self._executor = DurableDaemonThreadPoolExecutor(
+                max_workers=running, thread_name_prefix="gw-exec",
+                idle_timeout_seconds=_GATEWAY_RUNNABLE_IDLE_SECONDS,
+            )
+            # 只承载已暂停模型的就绪、停止与超时探测；工具与 PTY 继续占原执行工位。
+            self._ready_executor = DurableDaemonThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="gw-ready",
+                idle_timeout_seconds=_GATEWAY_RUNNABLE_IDLE_SECONDS,
+            )
+            self._continuations = GatewayRequestContinuations(
+                self._executor, max_running=running, max_owner_running=owner_running,
+                ready_executor=self._ready_executor,
+            )
+        else:
+            self._executor = DurableDaemonThreadPoolExecutor(
+                max_workers=self.limits.global_inflight, thread_name_prefix="gw-exec",
+                initializer=self._drain_group.remember_current_thread if self._drain_group is not None else None,
+            )
+            if self._drain_group is not None:
+                self._drain_group.bind_executor(self._executor)
         self._request_futures = {}
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
@@ -859,11 +895,6 @@ class _RequestDispatcher:
             self._admission_gate = coordinator_admission_gate(self.bootstrap_agent, self.paths, context)
             if self._drain_runtime is not None:
                 self._drain_runtime.retain_admission(self._admission_gate)
-        self._continuations = None
-        if self._admission_gate is None and self._drain_runtime is None:
-            from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
-
-            self._continuations = GatewayRequestContinuations(self._executor)
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
         # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。
@@ -1192,7 +1223,7 @@ class _RequestDispatcher:
                 future = self._executor.submit(self._execute, claim, user_key, conversation_key)
             else:
                 future = self._continuations.submit(
-                    claim, lambda: self._execute_steps(claim, user_key, conversation_key),
+                    claim, lambda: self._execute_steps(claim, user_key, conversation_key), owner_key=user_key,
                 )
             with self._future_gate:
                 self._request_futures[future] = (claim, user_key, conversation_key)
@@ -1282,6 +1313,8 @@ class _RequestDispatcher:
             # 原 Gateway join 持有总停机预算。尚有物理模型调用时保留本循环为存活证据，
             # 且继续接受对原请求的关停片，不能提前关 executor 造成执行义务丢失。
             self._continuations.drain().result()
+        if self._ready_executor is not None:
+            self._ready_executor.shutdown(wait=False)
         self._executor.shutdown(wait=False)
         self._collect_request_futures()
         with self._future_gate:

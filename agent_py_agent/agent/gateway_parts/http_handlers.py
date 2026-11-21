@@ -1580,6 +1580,9 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
         )
 
         if is_snapshot_conversation_control(command):
+            if not _http_conversation_id(body):
+                handler._send_json(400, {"error": "conversation_id is required"})
+                return
             scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
             handler._send_json(200, read_snapshot_conversation_control(server, scope))
             return

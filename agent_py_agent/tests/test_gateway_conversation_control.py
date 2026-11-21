@@ -4134,7 +4134,17 @@ def _http_host_headers(agent) -> dict[str, str]:
     return GatewayClientCredentials(agent.home_paths.root).headers()
 
 
-def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path) -> None:
+def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.agent.gateway_parts import conversation_status_view as status_view
+
+    release = threading.Event()
+    build = status_view.build_gateway_status_snapshot
+
+    def blocked_build(*args):
+        assert release.wait(5)
+        return build(*args)
+
+    monkeypatch.setattr(status_view, "build_gateway_status_snapshot", blocked_build)
     agent = SimpleAgent(
         AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False),
         tmp_path,
@@ -4165,15 +4175,36 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path) -
             headers={"Content-Type": "application/json", **_http_host_headers(agent),
                      "X-User-Id": "u-1", "X-Channel": "feishu"},
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        def observe():
+            with urllib.request.urlopen(request, timeout=5) as response:
+                assert response.status == 200
+                return json.loads(response.read().decode("utf-8"))
+
+        before = {str(path) for path in paths.root.rglob("*")}
+        initial = observe()
+        assert initial["kind"] == "status"
+        assert initial["ok"] is False
+        assert initial["read_view"]["state"] == "initializing"
+        assert initial["read_view"]["coverage"] == "unknown"
+        assert "operation_id" not in initial
+        release.set()
+        deadline = time.monotonic() + 5
+        while True:
+            payload = observe()
+            if payload["ok"]:
+                break
+            assert time.monotonic() < deadline, payload
+            time.sleep(0.02)
+        assert payload["kind"] == "status"
+        assert payload["request_id"] == "req-1"
+        assert "状态：运行中" in payload["message"]
+        assert payload["task_status"]["permission_mode"]
+        assert observe()["request_id"] == "req-1"
+        assert {str(path) for path in paths.root.rglob("*")} == before
     finally:
+        release.set()
         server.stop()
 
-    assert payload["ok"] is True
-    assert payload["kind"] == "status"
-    assert payload["request_id"] == "req-1"
-    assert "状态：运行中" in payload["message"]
 
 
 def test_http_ask_routes_verbose_before_active_turn_guidance(tmp_path) -> None:

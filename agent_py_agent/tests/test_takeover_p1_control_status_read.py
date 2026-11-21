@@ -58,9 +58,9 @@ def test_snapshot_source_is_owner_scoped_and_never_builds_an_owner(tmp_path):
     assert not (paths.root / "control_operations").exists()
 
 
-def _wire(case, method, path, body=None, *, credential=True):
+def _wire(case, method, path, body=None, *, credential=True, actor="alice"):
     headers = {"Content-Type": "application/json", "X-Channel": case.owner.provider,
-               "X-User-Id": "alice", "X-Conversation-Id": "control-session"}
+               "X-User-Id": actor, "X-Conversation-Id": "control-session"}
     if credential:
         headers["X-Gateway-Token"] = case.server._local_client_credential
     port = case.server.server.server_address[1]
@@ -125,9 +125,83 @@ def test_real_old_status_get_and_new_mutating_control_keep_durable_receipts(cold
     status, payload = _wire(case, "GET", f"/control-status/{operation_id}")
     assert status == 200 and payload["operation_id"] == operation_id and payload["control_state"] == "prepared"
     assert path.read_bytes() == before
+    denied, _ = _wire(case, "GET", f"/control-status/{operation_id}", actor="another-user")
+    assert denied == 403
+    status, fresh = _wire(case, "POST", "/control", {
+        "command": "/status", "conversation_id": "control-session",
+        "metadata": {"message_id": scope.metadata["message_id"]},
+    })
+    assert status == 200 and "operation_id" not in fresh
+    assert path.read_bytes() == before
 
     status, payload = _wire(case, "POST", "/control", {
-        "command": "/stop", "conversation_id": "control-session", "metadata": {"message_id": "durable-stop"},
+        "command": "/schedule pause " + case.job["alias"], "conversation_id": "control-session",
+        "metadata": {"message_id": "durable-pause"},
     })
-    assert status == 202 and payload["kind"] == "stop" and payload["control_state"] == "prepared"
+    assert status == 202 and payload["kind"] == "schedule" and payload["control_state"] == "prepared", payload
     assert operations.gateway_control_operation_path(paths, payload["operation_id"]).is_file()
+
+
+def test_live_stop_invalidates_own_status_without_waiting_for_blocked_refresh(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts import conversation_status_view as status_view
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.io import read_json_snapshot
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    processing = paths.processing / "same-request.json"
+    write_json_file_atomic(processing, _pending("same-request", "alice", "control-session", status="processing"))
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
+    server.start()
+    blocked, release = Event(), Event()
+    build = status_view.build_gateway_status_snapshot
+
+    def pause_refresh(*args):
+        if blocked.is_set():
+            assert release.wait(5)
+        return build(*args)
+
+    monkeypatch.setattr(status_view, "build_gateway_status_snapshot", pause_refresh)
+    case = SimpleNamespace(server=server, owner=OwnerIdentity.provider_user("feishu", "alice"))
+
+    def query():
+        code, result = _wire(case, "POST", "/control", {"command": "/status", "conversation_id": "control-session"})
+        assert code == 200 and "operation_id" not in result, result
+        return result
+
+    def wait_for_status():
+        deadline = time.monotonic() + 5
+        while True:
+            result = query()
+            if result["ok"]:
+                return result
+            assert time.monotonic() < deadline, result
+            time.sleep(0.02)
+
+    try:
+        before = wait_for_status()
+        assert before["task_status"]["state"] == "running"
+        blocked.set()
+        code, stop = _wire(case, "POST", "/control", {
+            "command": "/stop", "conversation_id": "control-session",
+            "metadata": {"message_id": "physical-stop"},
+        })
+        assert code in {200, 202} and stop["kind"] == "stop", stop
+        assert read_json_snapshot(processing).payload["cancel_requested"] is True
+        stale = query()
+        assert not stale["ok"] and stale["error_code"] == "CONVERSATION_STATUS_WRITE_PENDING"
+        release.set()
+        after = wait_for_status()
+        assert after["request_id"] == "same-request"
+        assert after["task_status"]["state"] == "stopping"
+        assert after["read_view"]["applied_seq"] > before["read_view"]["applied_seq"]
+    finally:
+        release.set()
+        server.stop()

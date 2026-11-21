@@ -481,6 +481,11 @@ def register_gateway_read_view(paths, view: ReadView) -> ReadView:
     return view
 
 
+def get_gateway_read_view(paths, name: str) -> ReadView | None:
+    with _GATEWAY_VIEWS_LOCK:
+        return _GATEWAY_VIEWS.get((str(paths.root), name))
+
+
 def maintain_gateway_read_views(paths, *, limit: int = 8) -> None:
     root = str(paths.root)
     with _GATEWAY_VIEWS_LOCK:

@@ -567,3 +567,74 @@ def test_model_wall_deadline_closeout_keeps_timeout_separate(tmp_path, monkeypat
     assert request_execution._observe_gateway_execution_failure(SimpleNamespace(), context, response, error) is False
     assert response["status"] == "failed" and response["error_code"] == "PROVIDER_TIMEOUT"
     assert response["interruption_reason"] == "provider_wall_deadline"
+
+
+def test_gateway_runnable_owner_budget_keeps_model_stop_probe_available(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+    parked_entered, backend_release = Event(), Event()
+    cancelled, body_a, body_b, same_owner_entered = Event(), Event(), Event(), Event()
+    release_a, release_b = Event(), Event()
+    ledger = ModelCallLedger()
+    _started_call(ledger, "guard-call")
+    state = _guard_state(ledger)
+    state.liveness.abandon = cancelled.set
+
+    def backend(*_args):
+        parked_entered.set()
+        assert backend_release.wait(10)
+        return "discarded reply"
+
+    monkeypatch.setattr(generation, "_generate_backend_response", backend)
+    paths = gateway_paths_from_root(tmp_path)
+    paths.processing.mkdir(parents=True)
+
+    def claim(name):
+        path = paths.processing / f"{name}.json"
+        path.write_text(json.dumps({
+            "id": name, "status": "processing", "execution_attempt_id": "attempt",
+            "lease_epoch": 1, "lease_owner": "worker",
+        }))
+        with gateway_turn_transition(paths, name):
+            pass
+        return GatewayClaim(path, name, "attempt", 1, "worker")
+
+    def blocking_body(entered, release):
+        entered.set()
+        assert release.wait(10)
+        yield from ()
+
+    def model_body():
+        with register_interruptible("held-model-stop"):
+            yield from generation._generate_through_wall_guard_steps(_guard_request(), state, force_park=True)
+
+    with ThreadPoolExecutor(max_workers=2) as executor, ThreadPoolExecutor(max_workers=1) as ready:
+        scheduler = GatewayRequestContinuations(executor, max_running=2, max_owner_running=1, ready_executor=ready)
+        try:
+            first = scheduler.submit(claim("a1"), lambda: blocking_body(body_a, release_a), owner_key="a")
+            assert body_a.wait(5)
+            same = scheduler.submit(claim("a2"), lambda: blocking_body(same_owner_entered, release_a), owner_key="a")
+            parked_claim = claim("b1")
+            parked = scheduler.submit(parked_claim, model_body, owner_key="b")
+            assert parked_entered.wait(5) and not same_owner_entered.is_set()
+            second = scheduler.submit(claim("b2"), lambda: blocking_body(body_b, release_b), owner_key="b")
+            assert body_b.wait(5) and not same_owner_entered.is_set()
+            assert interrupt_by_name("held-model-stop")
+            assert cancelled.wait(5)
+            end = time.monotonic() + 5
+            while json.loads(parked_claim.path.read_text())["model_wait_closeout"]["phase"] != "stop":
+                assert time.monotonic() < end
+                time.sleep(.001)
+            assert not parked.done() and not first.done() and not second.done()
+            assert _retentions(ledger, "guard-call")
+        finally:
+            backend_release.set()
+            release_a.set()
+            release_b.set()
+        with pytest.raises(InterruptedError):
+            parked.result(5)
+        assert first.result(5) is same.result(5) is second.result(5) is None
+        assert scheduler.drain().result(5) is None

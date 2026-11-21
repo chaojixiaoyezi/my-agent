@@ -25,6 +25,7 @@ from agent_py_agent.agent.conversation.display_archive import (
     archive_display_rows,
     read_display_archive_page,
 )
+from agent_py_agent.agent.conversation.hamt_reachability import HAMT_SWEEP_GRACE_SECONDS
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.conversation.session_task_report import result_report_key
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
@@ -566,29 +567,41 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
     before_fds = _fd_count(root=world.home.root)
     # R2 的 complete 表示扫描一轮完成，不表示 pending 宽限证明已消费；继续驱动后续周期。
     now = world.now
+    root = Path(world.live.store.storage.root).relative_to(world.home.owner_home_dir).as_posix()
+    grace_due_at = None
     for tick in range(24):
         observed.clear()
         summary = controller.tick(now=now)
         assert summary['failed'] == summary['refused'] == summary['isolated'] == 0
         marker, _ = _observe_state(world.home, coordinator=False)
+        cursor = marker['storage_maintenance']['cursors'].get('conversation_messages', {})
+        proof = next((row for row in cursor.get('pending', ())
+                      if row['root'] == root and row['tid'] == world.active.thread_id), None)
+        orphan_exists = world.orphan.exists()
+        if proof is not None and orphan_exists:
+            grace_due_at = proof['marked_at'] + HAMT_SWEEP_GRACE_SECONDS
         # 持久投影可保留上拍字段；覆盖只认本owner本拍实际成功调用，不把旧回执当新执行。
         kinds = set(observed)
         if first_round_complete:
             revisited.update(kinds)
         seen.update(kinds)
-        if tick == 0:
-            assert world.orphan.exists(), '七天宽限期前不能清扫旧索引节点'
+        if tick == 0 or grace_due_at is None or now < grace_due_at:
+            assert orphan_exists, '七天宽限期前不能清扫旧索引节点'
         if not marker['maintenance_partial']:
             if first_round_complete:
                 repeated_all = revisited == set(LANE_BINDINGS)
             elif seen == set(LANE_BINDINGS):
                 first_round_complete = True
         # 在实际完整周期结束时收口；下一拍可能合法开新周期，不能用新周期partial否认本轮完成。
-        if not marker['maintenance_partial'] and not world.orphan.exists() and repeated_all:
+        if not marker['maintenance_partial'] and not orphan_exists and repeated_all:
             break
-        # 完整一轮后遵守原一天维护间隔；未完成片只推进一秒，不缩短七天宽限期。
-        now += 7 * 86400 if tick == 0 else (1 if marker['maintenance_partial'] else
-            MemoryRetentionPolicy().maintenance_interval_seconds)
+        next_now = now + (1 if marker['maintenance_partial'] else
+                          MemoryRetentionPolicy().maintenance_interval_seconds)
+        if proof is not None and orphan_exists and now < grace_due_at:
+            # 发现可跨拍。先驱动保护期末的核验，再到足期，并尊重维护的原续片间隔。
+            boundary = grace_due_at - 1 if now < grace_due_at - 1 else grace_due_at
+            next_now = max(next_now, boundary)
+        now = next_now
     else:
         pytest.fail(f'真实控制器未在有界拍数内消费宽限证明并重新走完全部登记车道：{marker}')
     assert _settled_fd_delta(before_fds, root=world.home.root) <= 0
