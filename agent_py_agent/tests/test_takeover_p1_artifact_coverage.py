@@ -264,17 +264,25 @@ def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monke
 def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeypatch):
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")
-    entered, release = threading.Event(), threading.Event()
+    entered, release, published = threading.Event(), threading.Event(), threading.Event()
     scans = []
     original_scan = indexes._scan
+    original_build = indexes._build
 
     def held_scan(handle, version):
         scans.append(version)
         entered.set()
-        assert release.wait(30)
+        release.wait()
         return original_scan(handle, version)
 
+    def tracked_build(*args, **kwargs):
+        try:
+            return original_build(*args, **kwargs)
+        finally:
+            published.set()
+
     monkeypatch.setattr(indexes, "_scan", held_scan)
+    monkeypatch.setattr(indexes, "_build", tracked_build)
     requests = [_requested(tmp_path, first["scoped_call_id"] if index % 2 else "current-run:absent")
                 for index in range(60)]
     try:
@@ -286,8 +294,10 @@ def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeyp
         assert all(outcome["reads_artifact_body"] is False for outcome in outcomes)
     finally:
         release.set()
-    assert _read(tmp_path, first["scoped_call_id"])["ok"]
-    assert _read(tmp_path, "current-run:absent")["error_code"] == "artifact_not_registered"
+    assert published.wait(60), "claimed build did not finish after release"
+    assert indexes.ready((str(tmp_path), str(source))), indexes.unavailable_reason((str(tmp_path), str(source)), source.stat())
+    assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["ok"]
+    assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["error_code"] == "artifact_not_registered"
 
 
 def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, monkeypatch):
