@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
+from agent_py_agent.agent.gateway_parts.idle_notice_page import capture_notice_watch
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
@@ -131,6 +132,19 @@ def test_60_parked_connections_release_four_original_workers(gateway):
         eventually(lambda: transport._deferred.counts() == (0, 0))
     print(f'parked=60 workers={len(transport._request_executor._threads)} resume_slots_full={transport.max_outstanding_requests}')
 
+
+
+def test_empty_thread_does_not_wake_when_other_thread_creates_shared_message_directory(gateway):
+    _, agent, _ = gateway
+    thread_a = bind(agent, 'session-a')
+    thread_b = bind(agent, 'session-b')
+    store = agent.conversation_store
+    store.storage.messages_dir.rmdir()
+    a = capture_notice_watch(store, thread_a, agent)
+    append(agent, thread_b, '只创建 B 与共用父目录')
+    assert not a.changed(a.read_stamp())
+    append(agent, thread_a, 'A 的首次提交应该唤醒')
+    assert a.changed(a.read_stamp())
 
 def test_thread_cursor_gap_transcript_timeout_and_reconnect(gateway):
     server, agent, client = gateway

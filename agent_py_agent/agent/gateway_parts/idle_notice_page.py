@@ -127,6 +127,9 @@ class _NoticeWatch:
 
         try:
             source = _plain_message_source_stamp(self._store, self._thread_id)
+            if source is not None:
+                # 空线程的等待只看自己的文件。另一线程新建共用父目录不构成本线程变化。
+                source = source[-1] or ()
         except FileNotFoundError:
             source = ()
         except (OSError, ValueError, TypeError, AttributeError):
