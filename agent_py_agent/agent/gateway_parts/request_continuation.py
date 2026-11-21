@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import heapq
 import itertools
+import logging
 import time
 from collections import deque
 from concurrent.futures import Future, InvalidStateError
@@ -24,6 +25,8 @@ from .queue_service import GatewayClaim
 
 _READ_RETRY_SECONDS = 0.05
 _DEADLINE_HEAP_SLACK = 16
+_RESUME_SUBMIT_RETRY_COUNT = 3
+_logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
 _MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
 
@@ -104,6 +107,8 @@ class _RequestContinuation:
     running: bool = True
     enqueued: bool = False
     signalled: bool = False
+    submit_failures: int = 0
+    submit_retry_at: float = 0.0
 
     def _record(self, phase: str) -> bool:
         status = _record_model_wait(self.claim, self.parked.model_call_id, phase)
@@ -184,6 +189,14 @@ class GatewayRequestContinuations:
             if self._draining:
                 raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
             self._active.add(continuation)
+        try:
+            self._launch(continuation)
+        except BaseException as error:
+            self._finish(continuation, error=error)
+            raise
+        return continuation.result
+
+    def _launch(self, continuation) -> None:
         dispatch_decided = Event()
         accepted = False
 
@@ -194,15 +207,10 @@ class GatewayRequestContinuations:
 
         try:
             self._executor.submit(start_if_accepted)
-        except BaseException as error:
-            # 执行器可能已追加队列才报告扩容失败。未收到成功提交回执的执行片不能打开原请求。
-            self._finish(continuation, error=error)
-            raise
-        else:
             accepted = True
         finally:
+            # 扩容可能在排队后报错。没有成功提交回执就不进入业务片。
             dispatch_decided.set()
-        return continuation.result
 
     def drain(self) -> Future:
         with self._gate:
@@ -242,9 +250,22 @@ class GatewayRequestContinuations:
 
     def _submit(self, continuation) -> None:
         try:
-            self._executor.submit(self._advance, continuation)
+            self._launch(continuation)
         except BaseException as error:
-            self._finish(continuation, error=error)
+            with self._gate:
+                continuation.running = False
+                continuation.submit_failures += 1
+                self._clear_timer(continuation)
+                exhausted = continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
+                if not exhausted:
+                    deadline = time.monotonic() + _READ_RETRY_SECONDS * continuation.submit_failures
+                    continuation.submit_retry_at = deadline
+                    self._arm_timer(continuation, deadline)
+            if exhausted:
+                # 不恢复或提前关闭可能仍持有物理请求的原生成器。停机/进程退出沿原接管证据处理。
+                continuation.interrupt.cancel()
+                _logger.error("gateway model continuation resume not submitted: request=%s error=%s",
+                              continuation.claim.request_id, type(error).__name__)
 
     def _advance(self, continuation) -> None:
         previous = continuation.parked
@@ -265,12 +286,12 @@ class GatewayRequestContinuations:
             parked.notify_when_ready(lambda: self._signal(continuation, parked))
         with self._gate:
             continuation.running = False
+            continuation.submit_failures = 0
+            continuation.submit_retry_at = 0.0
             self._clear_timer(continuation)
             deadline = continuation.retry_at or (parked.deadline if continuation.outcome is None else None)
             if deadline is not None:
-                ticket = continuation.timer = next(self._sequence)
-                self._timed[ticket] = continuation
-                heapq.heappush(self._deadlines, (deadline, ticket))
+                self._arm_timer(continuation, deadline)
             if continuation.signalled:
                 self._enqueue(continuation)
             if self._observer is None:
@@ -290,9 +311,16 @@ class GatewayRequestContinuations:
             self._gate.notify()
 
     def _enqueue(self, continuation) -> None:
-        if not continuation.running and not continuation.enqueued:
+        if (not continuation.running and not continuation.enqueued
+                and continuation.submit_failures < _RESUME_SUBMIT_RETRY_COUNT
+                and time.monotonic() >= continuation.submit_retry_at):
             continuation.enqueued = True
             self._ready.append(continuation)
+
+    def _arm_timer(self, continuation, deadline: float) -> None:
+        ticket = continuation.timer = next(self._sequence)
+        self._timed[ticket] = continuation
+        heapq.heappush(self._deadlines, (deadline, ticket))
 
     def _clear_timer(self, continuation) -> None:
         if continuation.timer is not None:
