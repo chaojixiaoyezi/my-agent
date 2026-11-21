@@ -49,8 +49,13 @@ def note_conversation_status_stop(paths, scope, *, reference: str = "") -> None:
     view = get_gateway_read_view(paths, "conversation_status")
     if view is not None:
         owner_key, key = _scope_key(scope, scope.resolved_owner)
-        if not reference or reference not in view.write_references(owner_key, key)[1]:
-            view.note_write(key, writer=key, owner=owner_key, reference=reference)
+        if not reference:
+            view.note_write(key, writer=key, owner=owner_key)
+            return
+        # 同一回执可能由 POST 重放和 GET 并发观察。共享 Gate 使查重与记忆发表相邻。
+        with _VIEW_INIT_LOCK:
+            if reference not in view.write_references(owner_key, key)[1]:
+                view.note_write(key, writer=key, owner=owner_key, reference=reference)
 
 
 def note_completed_conversation_status_stop(paths, receipt) -> None:

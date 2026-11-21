@@ -3542,6 +3542,7 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     active, active_count, active_complete = _snapshot_status_queue(paths, paths.processing, scoped, processing=True)
     queued, queued_count, queued_complete = _snapshot_status_queue(paths, paths.inbox, scoped, processing=False)
     task_status = {}
+    background_turn_id = ""
     store_complete = True
     try:
         store = authenticated_control_store(config, home_root, owner)
@@ -3562,7 +3563,9 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
             if claim_error is not None:
                 store_complete = False
             elif not active and _claim_is_current(claim, thread.thread_id) and claim.get("reason") != "gateway_foreground_turn":
-                if _background_target(store, claim, thread.thread_id) is not None:
+                target = _background_target(store, claim, thread.thread_id)
+                if target is not None:
+                    background_turn_id = target.turn_id
                     task_status["state"] = "running"
                 elif thread.active_task_ids:
                     store_complete = False
@@ -3608,7 +3611,7 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     if task := task_status.get("task"):
         message += f"\n任务：{task}"
     message += "\n部分详情尚未核验。"
-    return {**base, "ok": True, "request_id": _record_id(active), "message": message,
+    return {**base, "ok": True, "request_id": _record_id(active) or background_turn_id, "message": message,
             "delivery_status": "accepted", "task_status": task_status}, "partial"
 
 

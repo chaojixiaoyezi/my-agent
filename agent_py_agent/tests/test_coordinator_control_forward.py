@@ -193,6 +193,10 @@ def worker(case, monkeypatch):
             assert current is not None and current.task_id == case.task.task_id
         pump = WorkerControlPump(frozen, pool)
         try:
+            # 真实 Worker 初始化期间独立续约。夹具没有续约循环，开始消费前发布本活进程的当前心跳。
+            write_json_file_atomic(paths.root/'workers'/f'w{launch.partition.index}.json',
+                registered_worker_heartbeat(launch, launch.instance_id,
+                    {'ready': True, 'gateway_ports': [case.server.server.server_address[1]]}, time.time()))
             yield actual, pump
         finally:
             pump.close()
