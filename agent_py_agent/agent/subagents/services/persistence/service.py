@@ -183,6 +183,14 @@ def _canonical_runs_for_root(
     ]
 
 
+def _run_index_error_report(exc: Exception, *, context: str) -> dict[str, Any]:
+    report = runtime_error_report(exc, context=context)
+    if isinstance(exc, SubagentRunIndexUnavailable):
+        report.update(error_code=exc.error_code, effect_outcome="not_started",
+                      next_action="retry_after_run_index_maintenance")
+    return report
+
+
 # LLM: 唯一 run_index 只挑候选，canonical 核根；索引不可用不回退历史扫描。
 # 函数用途: 实现按根任务的“索引选 ID、文件复核”读取，并返回结构化错误。
 def _list_runs_for_root_report(
@@ -203,7 +211,7 @@ def _list_runs_for_root_report(
         selected_ids, pending_ids = service.run_index.request_ids_with_pending((root_id,), "", None)
         service._require_run_index_identity(identity)
     except Exception as exc:
-        report = runtime_error_report(exc, context="subagents.load_root_index")
+        report = _run_index_error_report(exc, context="subagents.load_root_index")
         report["root_task_id"] = root_id
         return SubAgentListRunsReport(load_errors=[report])
 
@@ -227,7 +235,7 @@ def _list_runs_for_root_report(
         report["run_ids"] = sorted(mismatched_ids)
         load_errors.append(report)
     if pending_ids:
-        report = runtime_error_report(
+        report = _run_index_error_report(
             SubagentRunIndexUnavailable("subagent run index has pending canonical commits"),
             context="subagents.load_root_index",
         )
@@ -540,7 +548,7 @@ class SubAgentPersistenceService:
                         break
             self._require_run_index_identity(identity)
         except Exception as exc:
-            return SubAgentListRunsReport(load_errors=[runtime_error_report(exc, context="subagents.recovery_index")])
+            return SubAgentListRunsReport(load_errors=[_run_index_error_report(exc, context="subagents.recovery_index")])
         # 当前集合只是缓存的子集；删除淘汰由全量 seen 完成，容量仍沿既有有界 FIFO。
         return self.list_runs_by_ids_report(run_ids)
 
@@ -573,9 +581,7 @@ class SubAgentPersistenceService:
                     break
             self._require_run_index_identity(identity)
         except Exception as exc:
-            error = runtime_error_report(exc, context="subagents.current_index")
-            if isinstance(exc, SubagentRunIndexUnavailable):
-                error["error_code"] = exc.error_code
+            error = _run_index_error_report(exc, context="subagents.current_index")
             return SubAgentListRunsReport(load_errors=[error])
         report = self.list_runs_by_ids_report(run_ids)
         runs, errors = [], list(report.load_errors)

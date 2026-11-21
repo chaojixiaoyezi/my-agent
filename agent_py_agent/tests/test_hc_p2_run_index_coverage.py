@@ -164,7 +164,9 @@ def test_cold_service_without_owner_writer_does_not_start_maintenance(tmp_path):
     (tmp_path / "owned").mkdir(mode=0o700)
     service = SubAgentPersistenceService(SimpleNamespace(workspace=tmp_path / "owned"))
     report = service.list_runs_for_root_report("scope")
-    assert report.load_errors and report.coverage == "unknown"
+    assert report.coverage == "unknown"
+    assert report.load_errors[0]["error_code"] == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+    assert report.load_errors[0]["effect_outcome"] == "not_started"
     assert service._run_index_maintenance_thread is None
     assert list((tmp_path / "owned").iterdir()) == []
 
