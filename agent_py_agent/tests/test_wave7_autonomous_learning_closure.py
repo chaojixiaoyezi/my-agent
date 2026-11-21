@@ -450,6 +450,8 @@ def test_f01_candidate_snapshot_fallback_keeps_owner_and_scope(tmp_path, source,
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.capability.decision_candidates import method_descriptors_for_agent
     from agent_py_agent.agent.capability.router import CapabilityRouter
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
 
     home, workspace = tmp_path / 'owner', tmp_path / 'workspace'
     workspace.mkdir()
@@ -458,8 +460,10 @@ def test_f01_candidate_snapshot_fallback_keeps_owner_and_scope(tmp_path, source,
     router_snapshot = frozen if source in ('router', 'router-provider') else snapshot(workspace=workspace)
     router = (CapabilityRouter(skill_snapshot_provider=lambda: router_snapshot) if source == 'router-provider'
               else CapabilityRouter(skill_snapshot=router_snapshot))
+    runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
+    runtime_agent.tools.workspace_root = workspace
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home, owner_id='owner'),
-                            tools=SimpleNamespace(workspace_root=workspace), capability_router=router,
+                            tools=runtime_agent.tools, capability_router=router,
                             _current_run_params=SimpleNamespace(context_scope=scope))
     if source == 'private':
         agent._current_skill_snapshot = frozen
