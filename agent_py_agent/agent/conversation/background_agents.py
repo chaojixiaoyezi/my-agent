@@ -382,7 +382,7 @@ class BackgroundAgentService:
         runtime = getattr(getattr(self.host, 'subagents', None), 'runtime_db', None)
         services = getattr(self, 'services', None)
         if services is not None:
-            runtime = getattr(services.observation, 'runtime', runtime)
+            runtime = getattr(getattr(services, 'projection', None), 'runtime', runtime)
         scopes = set()
         for task in page['items']:
             control = task.metadata.get('cancellation_control', {})
