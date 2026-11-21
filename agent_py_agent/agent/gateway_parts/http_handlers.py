@@ -254,6 +254,9 @@ _STATUS_COUNT_VIEWS_LOCK = threading.Lock()
 
 
 def _status_counts_view(server) -> ReadView:
+    existing = getattr(server, "status_request_counts_view", None)
+    if existing is not None:
+        return existing
     with _STATUS_COUNT_VIEWS_LOCK:
         view = getattr(server, "status_request_counts_view", None)
         if view is None:
@@ -390,10 +393,10 @@ def _read_state(state_path) -> dict:
 # LLM: 文件缺失与坏JSON分开报告；只读状态，不创建目录或把解析失败改成健康状态。
 # 函数用途: 读取Gateway状态及结构化错误，供HTTP展示实际可用性。
 def _read_state_report(state_path) -> tuple[dict, dict[str, Any] | None]:
-    if not state_path.exists():
-        return {}, None
     try:
         payload = json.loads(state_path.read_bytes())
+    except FileNotFoundError:
+        return {}, None
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         return {}, _state_load_error(state_path, exc)
     if isinstance(payload, dict):
