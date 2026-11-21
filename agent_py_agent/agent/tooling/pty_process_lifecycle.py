@@ -19,10 +19,10 @@ from .process_registry import ProcessTerminationReceipt, capture_process_birth_t
 class PtyOwnedProcess:
     # LLM: raw必须尚未poll/wait；包装器不另开进程、不改变沙箱、命令、工作目录或终端描述符。
     # 函数用途: 冻结真实进程句柄与出生身份。
-    def __init__(self, raw: subprocess.Popen, *, birth_token: str | None = None) -> None:
+    def __init__(self, raw: subprocess.Popen) -> None:
         self.raw = raw
         self.pid = raw.pid
-        self.birth_token = birth_token if birth_token is not None else capture_process_birth_token(raw.pid)
+        self.birth_token = capture_process_birth_token(raw.pid)
         self._lock = threading.RLock()
         self._observed_code = None
         self.termination: ProcessTerminationReceipt | None = None
@@ -150,7 +150,6 @@ def _darwin_kinfo_proc(pid: int) -> bytes:
     if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0:
         raise OSError(ctypes.get_errno(), "sysctl kern.proc.pid failed")
     return buffer.raw[:size.value]
-
 
 
 @lru_cache(maxsize=1)

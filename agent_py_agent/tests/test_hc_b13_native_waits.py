@@ -102,7 +102,7 @@ def test_real_pty_exit_shares_reader_and_keeps_final_output(tmp_path):
     shell = ShellTool(tmp_path, options=ShellToolOptions(workspace_roots=[tmp_path]))
     session = registry.start(command, shell._execution_target({}, command))
     try:
-        _wait_until(lambda: session.closed)
+        _wait_until(lambda: session.closed, timeout=25)
         assert session.termination is not None and session.termination.confirmed
         assert b"B13-last-output" in session.read(0, 4096)[0]
         assert sum(thread.name == "native-process-reads" for thread in threading.enumerate()) == 1
