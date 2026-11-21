@@ -111,7 +111,10 @@ class DrainResource:
             if not self._stopped or self._fault is not None:
                 return "unknown"
         if isinstance(self.owner, ThreadPoolExecutor):
-            current = executor_threads(self.owner)
+            try:
+                current = executor_threads(self.owner)
+            except ValueError:
+                return "unknown"
             with self._gate:
                 threads = tuple(self._born_threads)
                 if any(self._born_threads[thread] is not thread for thread in threads) or any(

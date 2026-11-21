@@ -51,6 +51,14 @@ def test_birth_is_owned_by_actual_worker_and_requires_original_object():
         assert set(resource._born_threads) == {worker}
         resource.stop()
         assert resource.observe(time.monotonic() + 5) == "settled"
+        for unproven in (copied, object()):
+            with pool._shutdown_lock:
+                pool._threads.add(unproven)
+            try:
+                assert resource.observe(time.monotonic()) == "unknown"
+            finally:
+                with pool._shutdown_lock:
+                    pool._threads.remove(unproven)
 
 
 def test_shutdown_waits_for_unconfirmed_birth_and_pending_work():
