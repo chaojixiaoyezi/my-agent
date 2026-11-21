@@ -14,7 +14,6 @@ from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
 )
 
 
-
 def _control(client, owner, command, message_id, *, expected_turn_id=None):
     start = monotonic()
     metadata = {"message_id": message_id}
