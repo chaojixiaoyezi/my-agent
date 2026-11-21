@@ -128,7 +128,7 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
     assert worker is not None and not worker.is_alive()
 
 
-def test_coordinated_maintenance_uses_gateway_root_without_owner_side_effects(tmp_path):
+def test_coordinated_maintenance_uses_gateway_root_without_owner_side_effects(tmp_path, monkeypatch):
     home = home_paths(tmp_path / "home")
     base = _store(home, OwnerIdentity.local_main())
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -144,3 +144,13 @@ def test_coordinated_maintenance_uses_gateway_root_without_owner_side_effects(tm
     views.tick(stop)
     assert _inventory(home.root) == before
     assert not base.session_tasks._list_index().path.exists()
+
+    def duplicate_publisher(*_args):
+        raise AssertionError("协调模式 sidecar 线程不拥有读视图发布器")
+
+    monkeypatch.setattr(gateway_loops, "_GatewayViewMaintenance", duplicate_publisher)
+    worker = gateway_loops._start_lock_sidecar_sweeper(context, paths, stop)
+    assert worker is not None
+    stop.set()
+    worker.join(3.0)
+    assert not worker.is_alive()
