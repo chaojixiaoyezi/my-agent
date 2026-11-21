@@ -518,13 +518,7 @@ def database(tmp_path):
 
 
 def _mutex_for(path: Path):
-    key = str(Path(os.path.abspath(path)).with_name(path.name + ".generation.lock"))
-    with json_io._JSON_FILE_LOCKS_GUARD:
-        handle = json_io._JSON_FILE_LOCKS.get(key)
-        if handle is None:
-            handle = json_io._PathLock()
-            json_io._JSON_FILE_LOCKS[key] = handle
-    return handle
+    return json_io.path_thread_lock(path.with_name(path.name + ".generation.lock"))
 
 
 def test_shared_admission_waits_for_in_process_mutex_instead_of_busy(database):
