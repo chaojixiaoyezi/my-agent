@@ -775,11 +775,12 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
     from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 
     def read_state():
-        return read_bytes_beneath(root, (paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES)
+        return nofollow_fs.read_bytes_snapshot_beneath(
+            root, (paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES, require_dir_fd=True)
 
     try:
-        raw = read_state()
-        state = json.loads(raw) if raw is not None else {}
+        original = read_state()
+        state = json.loads(original.content) if original is not None else {}
     except (OSError, ValueError):
         yield False
         return
@@ -816,7 +817,14 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         return
     lifecycle.require_held()
     try:
-        unchanged = read_state() == raw
+        current = read_state()
+        unchanged = (
+            current is not None and original is not None
+            and current.content == original.content
+            and current.parents == original.parents
+            and os.path.samestat(current.stat, original.stat)
+            and current.stat.st_ctime_ns == original.stat.st_ctime_ns
+        )
     except (OSError, ValueError):
         unchanged = False
     if not unchanged:
