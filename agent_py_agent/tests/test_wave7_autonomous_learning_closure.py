@@ -404,6 +404,15 @@ def test_f04_global_search_paginates_without_gaps_or_snapshot_drift():
     assert not tool.execute({'query': '告警汇总', 'cursor': first['next_cursor']}).ok
 
 
+def _method_registry(tmp_path, workspace):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
+    agent.tools.workspace_root = workspace
+    return agent.tools
+
+
 # LLM: 通过真实 Store 保存的脚本与工作流都应进入搜索摘要；该入口不得泄露代码或步骤，也不在此执行。
 # 函数用途: 验证已有脚本和工作流能够作为直接能力候选被发现。
 def test_f01_saved_scripts_and_workflows_are_direct_candidates(tmp_path):
@@ -424,7 +433,7 @@ def test_f01_saved_scripts_and_workflows_are_direct_candidates(tmp_path):
     WorkflowStore(home).save_workflow(WorkflowDefinition(AssetDescriptor(id='alarms', kind='workflow', name='汇总今日告警'),
         (WorkflowStepSpec('s', '汇总', 'deterministic_script', script_id='alarm'),)))
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home, owner_id='owner'),
-                            tools=SimpleNamespace(workspace_root=workspace))
+                            tools=_method_registry(tmp_path, workspace))
     agent.capability_router = CapabilityRouter(skill_snapshot=snapshot(workspace=workspace))
     result = SkillSearchTool(agent).execute({'query': '汇总今日告警'})
     matches = json.loads(result.output)['matches']
@@ -450,9 +459,6 @@ def test_f01_candidate_snapshot_fallback_keeps_owner_and_scope(tmp_path, source,
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.capability.decision_candidates import method_descriptors_for_agent
     from agent_py_agent.agent.capability.router import CapabilityRouter
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.settings import AgentConfig
-
     home, workspace = tmp_path / 'owner', tmp_path / 'workspace'
     workspace.mkdir()
     ScriptStore(home).save_script(AssetDescriptor(id='alarm', kind='script', name='告警汇总'), 'print("{}")')
@@ -460,10 +466,8 @@ def test_f01_candidate_snapshot_fallback_keeps_owner_and_scope(tmp_path, source,
     router_snapshot = frozen if source in ('router', 'router-provider') else snapshot(workspace=workspace)
     router = (CapabilityRouter(skill_snapshot_provider=lambda: router_snapshot) if source == 'router-provider'
               else CapabilityRouter(skill_snapshot=router_snapshot))
-    runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
-    runtime_agent.tools.workspace_root = workspace
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home, owner_id='owner'),
-                            tools=runtime_agent.tools, capability_router=router,
+                            tools=_method_registry(tmp_path, workspace), capability_router=router,
                             _current_run_params=SimpleNamespace(context_scope=scope))
     if source == 'private':
         agent._current_skill_snapshot = frozen
