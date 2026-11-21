@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import threading
 from array import array
 from collections import OrderedDict
@@ -17,10 +18,16 @@ from typing import Any
 ARTIFACT_OFFSET_MIN_BYTES = 16 * 1024 * 1024
 ARTIFACT_OFFSET_MAX_SOURCE_BYTES = 512 * 1024 * 1024
 ARTIFACT_OFFSET_MAX_LINE_BYTES = 1024 * 1024
-ARTIFACT_OFFSET_MAX_TABLE_BYTES = 32 * 1024 * 1024
-ARTIFACT_OFFSET_MAX_CACHE_BYTES = 64 * 1024 * 1024
+ARTIFACT_OFFSET_MAX_TABLE_BYTES = 96 * 1024 * 1024
+ARTIFACT_OFFSET_MAX_CACHE_BYTES = 128 * 1024 * 1024
+# 每 worker 的工作集额度包括预发布表的数组预留和单桶排序临时对象。
+ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES = 116 * 1024 * 1024
 ARTIFACT_OFFSET_MAX_ENTRIES = 8
 ARTIFACT_OFFSET_BUILD_WORKERS = 2
+ARTIFACT_OFFSET_MAX_GLOBAL_BYTES = (
+    ARTIFACT_OFFSET_MAX_CACHE_BYTES
+    + ARTIFACT_OFFSET_BUILD_WORKERS * ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES
+)
 ARTIFACT_OFFSET_BUILD_QUEUE = 8
 ARTIFACT_OFFSET_MAX_CANDIDATES = 512
 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES = 8 * 1024 * 1024
@@ -28,7 +35,10 @@ ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT = 32
 ARTIFACT_OFFSET_APPEND_WITNESS_BYTES = 16 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_FILE = ".index-append-generation.json"
 _BUCKET_COUNT = 256
-_ROW_MASK = 0xFFFFFFFF
+_BUCKET_HASH_MASK = 0xFFFF
+_BUCKET_MAX_SORT_ITEMS = 131_072
+_ROW_PAYLOAD_BYTES = 8
+_REFERENCE_PAYLOAD_BYTES = 6
 _DIGEST_SIZE = hashlib.sha256().digest_size
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,14 +61,47 @@ def index_generation(info) -> tuple[int, int, int, int, int]:
 
 
 @dataclass
+class _ReferenceBucket:
+    # 桶号由摘要高 8 位给出，桶内保留另 16 位。行号用 uint32。
+    hashes: array = field(default_factory=lambda: array("H"))
+    numbers: array = field(default_factory=lambda: array("I"))
+
+    def add(self, digest: int, number: int, *, ordered: bool) -> None:
+        if len(self.hashes) >= _BUCKET_MAX_SORT_ITEMS:
+            raise _Unindexable("projection bucket budget exceeded")
+        if ordered:
+            position = bisect.bisect_right(self.hashes, digest)
+            self.hashes.insert(position, digest)
+            self.numbers.insert(position, number)
+        else:
+            self.hashes.append(digest)
+            self.numbers.append(number)
+
+    def sort(self) -> None:
+        positions = sorted(range(len(self.hashes)), key=self.hashes.__getitem__)
+        self.hashes = array("H", (self.hashes[position] for position in positions))
+        self.numbers = array("I", (self.numbers[position] for position in positions))
+
+    def copy(self) -> _ReferenceBucket:
+        return _ReferenceBucket(array("H", self.hashes), array("I", self.numbers))
+
+
+@dataclass
 class _OffsetTable:
     generation: tuple[int, int, int, int, int]
-    rows: array = field(default_factory=lambda: array("Q"))
+    rows: array = field(default_factory=lambda: array("I"))
     lengths: array = field(default_factory=lambda: array("I"))
     digests: bytearray = field(default_factory=bytearray)
-    buckets: list[array] = field(default_factory=lambda: [array("Q") for _ in range(_BUCKET_COUNT)])
+    buckets: list[_ReferenceBucket] = field(default_factory=lambda: [_ReferenceBucket() for _ in range(_BUCKET_COUNT)])
     cost: int = 0
     aligned_end: bool = True
+    readers: int = 0
+    resident: bool = False
+
+    def allocated_bytes(self) -> int:
+        return (sum(map(sys.getsizeof, (self, self.rows, self.lengths, self.digests, self.buckets)))
+                + sum(sum(map(sys.getsizeof, (bucket, bucket.hashes, bucket.numbers)))
+                      for bucket in self.buckets))
 
 
 class ArtifactOffsetIndexes:
@@ -72,6 +115,7 @@ class ArtifactOffsetIndexes:
         self._building: set[tuple] = set()
         self._rejected: OrderedDict[tuple, tuple] = OrderedDict()
         self._bytes = 0
+        self._building_bytes = 0
         self._pool = ThreadPoolExecutor(max_workers=ARTIFACT_OFFSET_BUILD_WORKERS,
                                         thread_name_prefix="artifact-offset-index")
 
@@ -79,14 +123,14 @@ class ArtifactOffsetIndexes:
                open_witness: Callable[[], Any] | None = None, *, offset: int = 0):
         version = index_generation(os.fstat(handle.fileno()))
         with self._lock:
-            previous = self._tables.get(key)
-            table = previous
+            table = self._tables.get(key)
             if table is not None and table.generation == version:
                 self._tables.move_to_end(key)
+                table.readers += 1
             else:
                 table = None
         if table is None:
-            self._schedule(key, version, open_again, open_witness, previous)
+            self._schedule(key, version, open_again, open_witness)
             return None
         try:
             rows = self._read_hits(table, handle, literal_ref, offset)
@@ -98,27 +142,51 @@ class ArtifactOffsetIndexes:
             # 错误代次不能当成缺失；同一个已认证 FD 的旧读取合同由调用方继续。
             with self._lock:
                 if self._tables.get(key) is table:
-                    self._bytes -= self._tables.pop(key).cost
-            self._schedule(key, version, open_again, open_witness, None)
+                    self._retire_locked(self._tables.pop(key))
+            self._schedule(key, version, open_again, open_witness)
             return None
+        finally:
+            self._release(table)
         return tuple(rows), ({literal_ref: rows} if rows else {})
 
+    def _retire_locked(self, table: _OffsetTable) -> None:
+        table.resident = False
+        if not table.readers:
+            self._bytes -= table.cost
+
+    def _release(self, table: _OffsetTable) -> None:
+        with self._lock:
+            table.readers -= 1
+            if not table.readers and not table.resident:
+                self._bytes -= table.cost
+
     def _schedule(self, key: tuple, version: tuple, open_again: Callable[[], Any],
-                  open_witness: Callable[[], Any] | None, previous: _OffsetTable | None) -> None:
+                  open_witness: Callable[[], Any] | None) -> None:
         with self._lock:
             if (key in self._building or len(self._building) >= ARTIFACT_OFFSET_BUILD_QUEUE
                     or self._rejected.get(key) == version):
                 return
             self._building.add(key)
         try:
-            self._pool.submit(self._build, key, version, open_again, open_witness, previous)
+            self._pool.submit(self._build, key, version, open_again, open_witness)
         except RuntimeError:
             with self._lock:
                 self._building.discard(key)
 
     def _build(self, key: tuple, version: tuple, open_again: Callable[[], Any],
-               open_witness: Callable[[], Any] | None, previous: _OffsetTable | None) -> None:
+               open_witness: Callable[[], Any] | None) -> None:
+        previous = None
+        reserved = False
         try:
+            with self._lock:
+                proposed = self._building_bytes + ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES
+                if self._bytes + proposed > ARTIFACT_OFFSET_MAX_GLOBAL_BYTES:
+                    return
+                self._building_bytes = proposed
+                reserved = True
+                previous = self._tables.get(key)
+                if previous is not None:
+                    previous.readers += 1
             with open_again() as handle:
                 if index_generation(os.fstat(handle.fileno())) != version:
                     return
@@ -128,17 +196,27 @@ class ArtifactOffsetIndexes:
                     table = self._scan(handle, version)
                 if index_generation(os.fstat(handle.fileno())) != version:
                     return
+            table.cost = table.allocated_bytes()
+            if table.cost > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
+                raise _Unindexable("allocated projection exceeds per-table byte budget")
+            if previous is not None:
+                self._release(previous)
+                previous = None
             with open_again() as current:
                 if index_generation(os.fstat(current.fileno())) != version:
                     return
             with self._lock:
-                previous = self._tables.pop(key, None)
-                if previous is not None:
-                    self._bytes -= previous.cost
-                while self._tables and (len(self._tables) >= ARTIFACT_OFFSET_MAX_ENTRIES
-                                        or self._bytes + table.cost > ARTIFACT_OFFSET_MAX_CACHE_BYTES):
-                    self._bytes -= self._tables.popitem(last=False)[1].cost
+                old = self._tables.pop(key, None)
+                if old is not None:
+                    self._retire_locked(old)
+                while (len(self._tables) >= ARTIFACT_OFFSET_MAX_ENTRIES
+                       or self._bytes + table.cost > ARTIFACT_OFFSET_MAX_CACHE_BYTES):
+                    victim = next((item for item, entry in self._tables.items() if not entry.readers), None)
+                    if victim is None:
+                        return
+                    self._retire_locked(self._tables.pop(victim))
                 self._tables[key] = table
+                table.resident = True
                 self._bytes += table.cost
                 self._rejected.pop(key, None)
         except (_Unindexable, ValueError, RecursionError) as exc:
@@ -147,11 +225,16 @@ class ArtifactOffsetIndexes:
                 self._rejected.move_to_end(key)
                 while len(self._rejected) > ARTIFACT_OFFSET_MAX_ENTRIES:
                     self._rejected.popitem(last=False)
-            _LOGGER.debug("artifact index projection rejected: %s", type(exc).__name__)
+            reason = str(exc) if isinstance(exc, _Unindexable) else type(exc).__name__
+            _LOGGER.debug("Artifact projection unavailable (using original reader): %s", reason)
         except OSError as exc:
             _LOGGER.debug("artifact index projection read failed: %s", type(exc).__name__)
         finally:
+            if previous is not None:
+                self._release(previous)
             with self._lock:
+                if reserved:
+                    self._building_bytes -= ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES
                 self._building.discard(key)
 
     def _append_projection(self, handle, version, table, open_witness) -> _OffsetTable | None:
@@ -173,8 +256,8 @@ class ArtifactOffsetIndexes:
         if not suffix or cursor != version:
             return None
         projected = _OffsetTable(
-            version, array("Q", table.rows), array("I", table.lengths), bytearray(table.digests),
-            [array("Q", bucket) for bucket in table.buckets], table.cost,
+            version, array("I", table.rows), array("I", table.lengths), bytearray(table.digests),
+            [bucket.copy() for bucket in table.buckets], table.cost,
         )
         offset = table.generation[2]
         handle.seek(offset)
@@ -195,6 +278,7 @@ class ArtifactOffsetIndexes:
             raise _Unindexable("source size exceeds projection budget")
         table = _OffsetTable(version)
         cursor = 0
+        next_measurement = 4 * 1024 * 1024
         while cursor < end:
             raw = handle.readline(min(end - cursor, ARTIFACT_OFFSET_MAX_LINE_BYTES + 1))
             if not raw or len(raw) > ARTIFACT_OFFSET_MAX_LINE_BYTES:
@@ -202,8 +286,14 @@ class ArtifactOffsetIndexes:
             self._index_line(table, raw, cursor)
             table.aligned_end = raw.endswith(b"\n")
             cursor += len(raw)
-        for index, bucket in enumerate(table.buckets):
-            table.buckets[index] = array("Q", sorted(bucket))
+            if cursor >= next_measurement:
+                if table.allocated_bytes() > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
+                    raise _Unindexable("allocated projection exceeds per-table byte budget")
+                next_measurement = cursor + 4 * 1024 * 1024
+        if table.allocated_bytes() > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
+            raise _Unindexable("allocated projection exceeds per-table byte budget")
+        for bucket in table.buckets:
+            bucket.sort()
         return table
 
     def _index_line(self, table: _OffsetTable, raw: bytes, offset: int, *, sorted_buckets: bool = False) -> None:
@@ -216,7 +306,7 @@ class ArtifactOffsetIndexes:
         refs = self._references(row)
         if not refs:
             return
-        table.cost += 12 + _DIGEST_SIZE + 8 * len(refs)
+        table.cost += _ROW_PAYLOAD_BYTES + _DIGEST_SIZE + _REFERENCE_PAYLOAD_BYTES * len(refs)
         if table.cost > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
             raise _Unindexable("projection byte budget exceeded")
         number = len(table.rows)
@@ -225,12 +315,7 @@ class ArtifactOffsetIndexes:
         table.digests.extend(hashlib.sha256(raw).digest())
         for ref in refs:
             digest = _ref_hash(ref)
-            bucket = table.buckets[digest >> 24]
-            item = (digest << 32) | number
-            if sorted_buckets:
-                bisect.insort(bucket, item)
-            else:
-                bucket.append(item)
+            table.buckets[digest >> 24].add(digest & _BUCKET_HASH_MASK, number, ordered=sorted_buckets)
 
     def _references(self, row: dict) -> set[str]:
         return ({str(row.get(name) or "") for name in self.fields}
@@ -239,13 +324,12 @@ class ArtifactOffsetIndexes:
     def _read_hits(self, table: _OffsetTable, handle, literal_ref: str, floor: int) -> list[dict]:
         digest = _ref_hash(literal_ref)
         bucket = table.buckets[digest >> 24]
-        low = digest << 32
-        start = bisect.bisect_left(bucket, low)
-        end = bisect.bisect_right(bucket, low | _ROW_MASK)
+        key = digest & _BUCKET_HASH_MASK
+        start = bisect.bisect_left(bucket.hashes, key)
+        end = bisect.bisect_right(bucket.hashes, key)
         if end - start > ARTIFACT_OFFSET_MAX_CANDIDATES:
             raise _LookupBudgetExceeded
-        numbers = sorted({item & _ROW_MASK for item in bucket[start:end]
-                          if table.rows[item & _ROW_MASK] >= floor})
+        numbers = sorted({number for number in bucket.numbers[start:end] if table.rows[number] >= floor})
         if sum(table.lengths[number] for number in numbers) > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
             raise _LookupBudgetExceeded
         rows = []
