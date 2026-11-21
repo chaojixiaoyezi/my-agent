@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
+import time
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
@@ -400,11 +402,31 @@ class MemoryGenerationStore:
                     or item["path"] in names):
                 raise ValueError("MEMORY_GENERATION_UNREADABLE")
             names.add(item["path"])
+            previous_keys = item.get("index_previous_keys", [])
+            if (not isinstance(previous_keys, list) or len(previous_keys) > 64
+                    or any(not isinstance(key, str) or not key or len(key) > 256 for key in previous_keys)):
+                raise ValueError("MEMORY_READ_INDEX_LINEAGE_INVALID")
+            if "index_delta" in item:
+                delta = item["index_delta"]
+                if (not isinstance(delta, dict) or not isinstance(delta.get("operation_id"), str)
+                        or re.fullmatch(r"[0-9a-f]{32}", delta["operation_id"]) is None
+                        or type(delta.get("offset")) is not int or not 0 <= delta["offset"] < item["count"]
+                        or not isinstance(delta.get("entry_id"), str) or not delta["entry_id"]):
+                    raise ValueError("MEMORY_READ_INDEX_DELTA_INVALID")
+            if "access_path" in item:
+                relative = item["access_path"]
+                parts = Path(relative).parts if isinstance(relative, str) else ()
+                if (len(parts) != 3 or parts[0] != self.directory.name or re.fullmatch(r"[0-9a-f]{32}", parts[1]) is None
+                        or re.fullmatch(r"access-[0-9]{6,}\.jsonl", parts[2]) is None or relative in names
+                        or not isinstance(item.get("access_sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", item["access_sha256"]) is None):
+                    raise ValueError("MEMORY_ACCESS_DELTA_UNREADABLE")
+                names.add(relative)
         return root
 
     # LLM: 每个分片最多1000条；校验整个分片hash后才反序列化，未发表分片从不进入读取；引用快照内解析字节须等于读前观察。
     # 函数用途: 读取并验证根清单精确引用的一个分片。
-    def segment_rows(self, segment):
+    def segment_rows(self, segment, *, _access=None):
         body = read_bytes_beneath(self.path.parent, tuple(Path(segment["path"]).parts))
         record_parsed_pin_bytes(self.path.parent / segment["path"], body)
         raw = body.decode("utf-8") if body is not None else None
@@ -413,7 +435,28 @@ class MemoryGenerationStore:
         rows = [json.loads(line) for line in raw.split("\n") if line]
         if len(rows) != segment["count"]:
             raise ValueError("MEMORY_GENERATION_UNREADABLE")
+        access = self.segment_access(segment) if _access is None else _access
+        for row in rows:
+            _merge_access_stamp(row, access)
         return rows
+
+    def segment_access(self, segment, *, read=None):
+        relative = segment.get("access_path")
+        if relative is None:
+            return {}
+        path = self.path.parent / relative
+        body = (read(path) if read is not None else
+                read_bytes_beneath(self.path.parent, Path(relative).parts))
+        record_parsed_pin_bytes(path, body)
+        if body is None or hashlib.sha256(body).hexdigest() != segment["access_sha256"]:
+            raise ValueError("MEMORY_ACCESS_DELTA_UNREADABLE")
+        raw = json.loads(body)
+        if (not isinstance(raw, dict) or len(raw) > segment["count"]
+                or any(not isinstance(value, list) or len(value) != 2 or type(value[0]) is not int
+                       or type(value[1]) not in (float, int) or not math.isfinite(value[1]) or value[1] <= 0
+                       for value in raw.values())):
+            raise ValueError("MEMORY_ACCESS_DELTA_UNREADABLE")
+        return raw
 
     # LLM: 旧根遇合法发表/GC才最多重读两次；根未变的损坏保持原异常，绝不吞完整性错误。
     # 函数用途: 还原完整冷热事件快照并应用永久删除屏障。
@@ -474,9 +517,13 @@ class MemoryGenerationStore:
             expected_tombstones = snapshot.revision
         visible_before = set()
         old_cold = set()
+        old_index_keys = {}
         if old is not None:
             for segment in old["segments"]:
                 ids = {row["entry_id"] for row in self.segment_rows(segment)}
+                key = segment.get("index_key", segment["path"])
+                for entry_id in ids:
+                    old_index_keys[entry_id] = (*segment.get("index_previous_keys", ()), key)
                 visible_before.update(ids - self.tombstones.blocked((entry_id, "") for entry_id in ids))
                 if segment["tier"] == "cold":
                     old_cold.update(ids)
@@ -535,10 +582,19 @@ class MemoryGenerationStore:
                     segment = {"path": relative, "tier": tier, "count": len(batch), "sha256": digest}
                 if all(r.expires_at for r in batch):
                     segment = {**segment, "expires_before": max(r.expires_at for r in batch)}
-                segments.append(segment)
                 from ..retrieval.text_vector_cache import index_text
 
-                index_material.append([(r.entry_id, r.version, _content_hash(r.content), index_text(r.content, r.attributes), r.expires_at) for r in batch])
+                index_rows = [(r.entry_id, r.version, _content_hash(r.content), index_text(r.content, r.attributes),
+                               r.expires_at, r.attributes) for r in batch]
+                index_material.append(index_rows)
+                index_key = segment.get("index_key")
+                if index_key is None:
+                    index_key = hashlib.sha256(json.dumps(index_rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+                previous = list(dict.fromkeys(key for record in batch for key in old_index_keys.get(record.entry_id, ())
+                                              if key != index_key))
+                if len(previous) > 64:
+                    previous = previous[:32] + previous[-32:]
+                segments.append({**segment, "index_key": index_key, "index_previous_keys": previous})
         root = {"schema_version": GENERATION_SCHEMA, "owner": self.tombstones.owner,
                 "generation": 1 if old is None else old["generation"] + 1,
                 "operation_id": operation, "segments": segments, "tombstone_file": self.tombstones.path.name,
@@ -561,6 +617,194 @@ class MemoryGenerationStore:
                 "expected_tombstones": expected_tombstones,
                 "newly_removed": visible_before.intersection(removed)}
 
+    def publish_fixed_row(self, root, segment, offset, rows, replacement, *, max_chars, write, admission=None, commit=None):
+        """同一分片内变更一行，根变更与检索补做点位一起发表。"""
+        from .jsonl import _record_payload
+
+        old = rows[offset]
+        if old["entry_id"] != replacement.entry_id or old["version"] + 1 != replacement.version:
+            raise ValueError("MEMORY_GENERATION_CONFLICT")
+        if self.manifest() != root:
+            raise ValueError("MEMORY_GENERATION_CONFLICT")
+        rows[offset] = _record_payload(replacement)
+        operation = uuid.uuid4().hex
+        text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        segments = list(root["segments"])
+        segment_no = segments.index(segment)
+        tier = segment["tier"]
+        relative = f"{self.directory.name}/{operation}/{tier}-{segment_no:06d}.jsonl"
+        segments[segment_no] = {
+            **segment, "path": relative, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "index_key": segment.get("index_key", segment["path"]),
+            "index_delta": {"operation_id": operation, "offset": offset, "entry_id": replacement.entry_id},
+        }
+        new_root = {**root, "operation_id": operation, "generation": root["generation"] + 1, "segments": segments,
+                    "active_budget_chars": max_chars,
+                    f"{tier}_chars": root[f"{tier}_chars"] - len(old["content"]) + len(replacement.content)}
+        new_root["pinned_overflow_chars"] = max(0, new_root["active_chars"] - max_chars)
+        self._publish_segment_change(new_root, {self.path.parent / relative: text},
+                                     write=write, admission=admission, commit=commit)
+        self._discard_unreferenced_segment(segment["path"], admission=admission, commit=commit)
+
+    def publish_row_layout(self, root, affected, active, cold, *, max_chars, write, admission=None, commit=None):
+        """只重排受影响的分片，沿当前代保存旧索引候选的来源坐标。"""
+        from .jsonl import _memory_events_text
+
+        if self.manifest() != root:
+            raise ValueError("MEMORY_GENERATION_CONFLICT")
+        operation = uuid.uuid4().hex
+        chosen = {segment["path"]: (segment, rows) for segment, rows in affected}
+        prev_keys, files, segments = {}, {}, []
+        for segment, records in affected:
+            for record in records:
+                prev_keys[record.entry_id] = (segment.get("index_key", segment["path"]),)
+        reusable = {(segment["tier"], segment["sha256"], segment["count"]): segment
+                    for segment, _rows in affected}
+        now = time.time()
+        for tier, local in (("active", active), ("cold", cold)):
+            segments.extend(segment for segment in root["segments"]
+                            if segment["tier"] == tier and segment["path"] not in chosen)
+            groups = {}
+            for record in local:
+                expiry = record.expires_at
+                bucket = -1 if 0 < expiry <= now else expiry
+                groups.setdefault(bucket, []).append(record)
+            for group in groups.values():
+                for batch in _generation_batches(group):
+                    raw = _memory_events_text(batch)
+                    digest = hashlib.sha256(raw.encode()).hexdigest()
+                    segment = reusable.get((tier, digest, len(batch)))
+                    if segment is None:
+                        relative = f"{self.directory.name}/{operation}/{tier}-{len(segments):06d}.jsonl"
+                        key = digest
+                        segment = {"path": relative, "tier": tier, "count": len(batch), "sha256": digest,
+                                   "index_key": key,
+                                   "index_previous_keys": list(dict.fromkeys(key for record in batch for key in prev_keys.get(record.entry_id, ())))[:64]}
+                        if all(record.expires_at for record in batch):
+                            segment["expires_before"] = max(record.expires_at for record in batch)
+                        files[self.path.parent / relative] = raw
+                    segments.append(segment)
+        before_active = [r for segment, rows in affected if segment["tier"] == "active" for r in rows]
+        before_cold = [r for segment, rows in affected if segment["tier"] == "cold" for r in rows]
+        current = {**root, "operation_id": operation, "generation": root["generation"] + 1, "segments": segments,
+                   "active_budget_chars": max_chars}
+        for tier, old, new in (("active", before_active, active), ("cold", before_cold, cold)):
+            current[f"{tier}_total"] += len(new) - len(old)
+            current[f"{tier}_chars"] += sum(len(r.content) for r in new) - sum(len(r.content) for r in old)
+        current["total_records"] = current["active_total"] + current["cold_total"]
+        current["pinned_overflow_chars"] = max(0, current["active_chars"] - max_chars)
+        self._publish_segment_change(current, files, write=write, admission=admission, commit=commit)
+        retained = {name for segment in segments for name in (segment["path"], segment.get("access_path"))}
+        for segment, _rows in affected:
+            for name in (segment["path"], segment.get("access_path")):
+                if name and name not in retained:
+                    self._discard_unreferenced_segment(name, admission=admission, commit=commit)
+
+    def publish_access_delta(self, root, locations, pending, *, write, admission=None, commit=None):
+        """独立发表分片访问上界，正式正文及索引坐标保持原位。"""
+        changed, loaded, access = {}, {}, {}
+        now = time.time()
+        with self.tombstones.snapshot() as barrier:
+            visible = set(locations) - barrier.blocked((key, loc[3]) for key, loc in locations.items())
+        updated = 0
+        for entry_id in visible:
+            segment, offset, version, digest = locations[entry_id]
+            name = segment["path"]
+            if name not in loaded:
+                access[name] = self.segment_access(segment)
+                loaded[name] = self.segment_rows(segment, _access=access[name])
+            row = loaded[name][offset]
+            if (row["entry_id"], row["version"], _content_hash(row["content"])) != (entry_id, version, digest):
+                raise ValueError("MEMORY_ACCESS_LOCATOR_CONFLICT")
+            if row.get("expires_at") and row["expires_at"] <= now:
+                continue
+            updated += 1
+            stamp = pending[entry_id]
+            if stamp > row.get("last_accessed_at", 0):
+                access[name][entry_id] = [version, stamp]
+                changed[name] = access[name]
+        if not changed:
+            return updated
+        if self.manifest() != root:
+            raise ValueError("MEMORY_GENERATION_CONFLICT")
+        operation = uuid.uuid4().hex
+        segments = list(root["segments"])
+        files, replaced = {}, []
+        for offset, segment in enumerate(segments):
+            old = segment["path"]
+            if old not in changed:
+                continue
+            text = json.dumps(changed[old], ensure_ascii=False, sort_keys=True)
+            relative = f"{self.directory.name}/{operation}/access-{offset:06d}.jsonl"
+            files[self.path.parent / relative] = text
+            if "access_path" in segment:
+                replaced.append(segment["access_path"])
+            segments[offset] = {**segment, "access_path": relative, "access_sha256": hashlib.sha256(text.encode()).hexdigest()}
+        current = {**root, "operation_id": operation, "generation": root["generation"] + 1, "segments": segments}
+        self._publish_segment_change(current, files, write=write, admission=admission, commit=commit)
+        for name in replaced:
+            self._discard_unreferenced_segment(name, admission=admission, commit=commit)
+        return updated
+
+    def _publish_segment_change(self, root, files, *, write, admission, commit):
+        from ..user_space.owner_quota import OwnerQuotaChange
+
+        root_text = json.dumps(root, ensure_ascii=False, sort_keys=True)
+        if admission is not None:
+            changes = [OwnerQuotaChange(path, len(text.encode())) for path, text in files.items()]
+            changes += [OwnerQuotaChange(self.manifest_path, len(root_text.encode()))]
+            admission.check(changes, staging_bytes=sum(change.final_size for change in changes))
+        if files:
+            parent = next(iter(files)).parent
+            if commit is None:
+                ensure_private_dir(parent)
+            else:
+                commit(lambda: ensure_private_dir(parent))
+        for path, text in files.items():
+            write(path, text)
+        write(self.manifest_path, root_text)
+
+    def _discard_unreferenced_segment(self, relative, *, admission, commit):
+        from ..user_space.owner_quota import OwnerQuotaChange
+
+        parts = Path(relative).parts
+        descriptor = open_directory_beneath(self.path.parent, parts[:-1], require_dir_fd=True)
+        try:
+            path = self.path.parent / relative
+            info = os.stat(parts[-1], dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("MEMORY_GENERATION_UNREADABLE")
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+            try:
+                opened = os.fstat(leaf)
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
+                    raise ValueError("MEMORY_GENERATION_UNREADABLE")
+            finally:
+                os.close(leaf)
+            if admission is not None:
+                admission.check([OwnerQuotaChange(path, None)])
+            if commit is None:
+                os.unlink(parts[-1], dir_fd=descriptor)
+            else:
+                commit(lambda: os.unlink(parts[-1], dir_fd=descriptor))
+        finally:
+            os.close(descriptor)
+        parent = open_directory_beneath(self.path.parent, parts[:-2], require_dir_fd=True)
+        try:
+            try:
+                if commit is None:
+                    os.rmdir(parts[-2], dir_fd=parent)
+                else:
+                    commit(lambda: os.rmdir(parts[-2], dir_fd=parent))
+            except OSError as exc:
+                import errno
+
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+        finally:
+            os.close(parent)
+
     # LLM: 原锁内双CAS根/墓碑再核峰值；永久账字节未变则不重写其身份，屏障先行失败保准确partial且不回滚。
     # 函数用途: 提交准备好的同代字节；中断留下的未引用分片不可见，删除屏障失败关闭。
     def publish(self, plan, *, write, admission=None, commit=None, redact=None):
@@ -575,9 +819,19 @@ class MemoryGenerationStore:
             changes[self.tombstones.path] = plan["tombstone_text"]
         # 所有新分片均为额外峰值，不以未来回收的净差额抵扣临时空间。
         if admission is not None:
-            admission.check([*[OwnerQuotaChange(path, len(text.encode("utf-8")) + 256) for path, text in changes.items()],
-                OwnerQuotaChange(self.tombstones.index.path, self.tombstones.index.path.stat().st_size + 65536
-                    + sum(len(r.to_json().encode()) * 3 for r in plan["barrier_records"]))])
+            files = [OwnerQuotaChange(path, len(text.encode("utf-8")) + 256) for path, text in changes.items()]
+            tombstone_db = self.tombstones.index.path
+            size = tombstone_db.stat().st_size
+            growth = 65536 + sum(len(r.to_json().encode()) * 3 for r in plan["barrier_records"])
+            writes = [*files, OwnerQuotaChange(tombstone_db, size + growth)]
+            options = {}
+            if getattr(admission, "enabled", False):
+                peak = sum(change.final_size for change in files)
+                if plan["barrier_records"]:
+                    peak += growth + size * 2 + 65536
+                    writes.append(OwnerQuotaChange(tombstone_db.with_name(tombstone_db.name + "-journal"), None))
+                options["staging_bytes"] = peak
+            admission.check(writes, **options)
         if redact is not None:
             redact()
         for path, raw in plan["files"].items():
@@ -629,6 +883,7 @@ class MemoryGenerationStore:
         from ..user_space.owner_quota import OwnerQuotaChange
 
         retained = {item["path"] for item in root["segments"]}
+        retained.update(item["access_path"] for item in root["segments"] if "access_path" in item)
         if root.get("legacy_quarantine"):
             retained.add(root["legacy_quarantine"]["path"])
         try:
@@ -645,7 +900,7 @@ class MemoryGenerationStore:
                 for name in os.listdir(fd):
                     relative = f"{self.directory.name}/{directory.name}/{name}"
                     temporary = re.fullmatch(
-                        r"\.(?:(?:active|cold)-[0-9]{6,}|legacy-quarantine)\.jsonl\.[0-9a-f]{32}\.tmp", name)
+                        r"\.(?:(?:active|cold|access)-[0-9]{6,}|legacy-quarantine)\.jsonl\.[0-9a-f]{32}\.tmp", name)
                     if relative in retained or not (name.endswith(".jsonl") or temporary):
                         continue
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -686,3 +941,10 @@ def _content_hash(content):
     from .operations import memory_content_hash
 
     return memory_content_hash(content)
+
+
+def _merge_access_stamp(row, access):
+    if not access or not isinstance(row, dict):
+        return
+    if (stamp := access.get(row.get("entry_id"))) is not None and stamp[0] == row.get("version"):
+        row["last_accessed_at"] = max(row.get("last_accessed_at", 0.0), stamp[1])

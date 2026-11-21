@@ -145,7 +145,7 @@ class HandoffBoardService:
             raise ValueError("invalid collaboration case_id: empty or non-string")
         if "/" in case_id or "\\" in case_id or ".." in case_id:
             raise ValueError(f"invalid collaboration case_id: {case_id}")
-        return self.store.load_case(case_id)
+        return self.store.read_case_snapshot(case_id)
 
     # LLM: 发布交接项到指定 case；检查重叠写入集并计算载荷摘要；支持幂等去重。
     # 函数用途: 在交接板上发布新交接项，状态进入 published。
@@ -199,9 +199,7 @@ class HandoffBoardService:
                             "exclusive_write_set": list(existing.exclusive_write_set),
                         })
                     if existing_digest == current_digest:
-                        # 刷新非 closed 幂等项的活跃索引成员，修复可能遗漏的历史索引记录（保持原 item_id）。
-                        if existing.state != "closed":
-                            self.store._update_active_cases_index(case_id, is_active=True)
+                        self.store._sync_handoff_projection(case_id)
                         return existing
                     raise IdempotencyConflictError(
                         f"IDEMPOTENCY_CONFLICT: Item {actual_item_id} (key={stable_key}) already exists with conflicting payload",
@@ -668,44 +666,24 @@ class HandoffBoardService:
         cursor: str | None = None,
     ) -> dict[str, Any]:
         bounded_limit = max(1, min(limit, 200))
-        offset = 0
+        after = ("", 0)
         if cursor:
             try:
-                decoded = base64.b64decode(cursor.encode("ascii")).decode("utf-8")
-                offset = int(decoded)
-            except Exception:
-                offset = 0
-
-        raw_items: list[HandoffBoardItem] = []
+                scope, current_case, seq = json.loads(base64.b64decode(cursor, validate=True))
+                if scope == [case_id, state, responsible_actor] and isinstance(current_case, str) and type(seq) is int:
+                    after = (current_case, seq)
+            except (ValueError, TypeError):
+                pass
         if case_id:
             self._require_existing_case(case_id)
-            raw_items = self.store.case_handoff_items(case_id)
-        else:
-            raw_items = self.store.list_all_handoff_items(
-                state=state,
-                responsible_actor=responsible_actor,
-            )
-
-        filtered: list[HandoffBoardItem] = []
-        for item in raw_items:
-            if state is not None and item.state != state:
-                continue
-            if responsible_actor is not None and item.responsible_actor != responsible_actor:
-                continue
-            filtered.append(item)
-
-        total_scanned = len(filtered)
-        page_items = filtered[offset : offset + bounded_limit]
-        next_offset = offset + len(page_items)
+        items, count, next_key = self.store.history_index.handoff_page(
+            case_id=case_id, state=state, actor=responsible_actor, after=after, limit=bounded_limit,
+        )
         next_cursor = None
-        if next_offset < total_scanned:
-            next_cursor = base64.b64encode(str(next_offset).encode("utf-8")).decode("ascii")
-
-        return {
-            "items": [item.to_dict() for item in page_items],
-            "total_count": total_scanned,
-            "next_cursor": next_cursor,
-        }
+        if next_key is not None:
+            payload = [[case_id, state, responsible_actor], *next_key]
+            next_cursor = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+        return {"items": items, "total_count": count, "next_cursor": next_cursor}
 
     # LLM: 将已 closed 或 accepted 的陈旧交接项归档到按 YYYY-MM-DD/ 分桶的目录中。
     # 函数用途: 定期归档终态交接项，保持主活跃账本紧凑。
@@ -760,9 +738,16 @@ class HandoffBoardService:
 
     def read_case_entries(self, case_id: str) -> list[HandoffBoardItem]:
         self._require_existing_case(case_id)
-        with self.store.handoff_case_lock(case_id):
-            self.store.load_case(case_id)
-            return self.store.case_handoff_items(case_id)
+        items = []
+        after = ("", 0)
+        while True:
+            page, _, next_key = self.store.history_index.handoff_page(
+                case_id=case_id, state=None, actor=None, after=after, limit=200,
+            )
+            items.extend(HandoffBoardItem.from_dict(row) for row in page)
+            if next_key is None:
+                return items
+            after = next_key
 
     def block(
         self,

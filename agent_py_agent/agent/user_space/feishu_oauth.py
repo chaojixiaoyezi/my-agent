@@ -275,6 +275,7 @@ def request_oauth(agent, *, invocation_mode=None):
                "channel": "feishu", "actor_id": actor, "expires_at": expires, "input_id": nonce}
     state = sign_interaction_reference(agent.home_paths.owner_home_dir, payload)
     row = {**payload, **facts, "schema_version": "feishu_oauth.v1", "state": state, "status": "pending",
+           "thread_id": scope.thread_id,
            "ciphertext": _cipher(agent.home_paths.owner_home_dir).encrypt(verifier.encode()).decode()}
     with _credential_mutation(agent, oauth_path(agent, actor)) as admission:
         previous = read_json_object_report(oauth_path(agent, actor), context="oauth.request").payload
@@ -576,7 +577,8 @@ def cancel_oauth_card_for_owner(home, owner, inputs, payload, body, *, actor_id,
                 facts=row['cancelled_by']
             elif row.get('status') in {'pending','exchanging'}:
                 facts=audit(actor)
-                _save_credential_row(admission,path,{**row,'status':'cancelled','ciphertext':'','cancelled_by':facts})
+                _save_credential_row(admission,path,{**row,'status':'cancelled','ciphertext':'','cancelled_by':facts},
+                                     blocking=inputs.blocking)
             else:
                 return {'ok':False,'error_code':'IM_INTERACTION_ALREADY_HANDLED',
                         'message':'原卡已处理，取消没有撤销或修改已完成的操作。'}

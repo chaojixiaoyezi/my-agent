@@ -52,6 +52,8 @@ class FeishuWebhookDecodeRequest:
     timestamp_tolerance_seconds: int = 300
     now: float | None = None
     replay_guard: object | None = None
+    defer_replay_commit: bool = False
+    allow_known_replay: bool = False
 
 
 def compute_signature(parts: FeishuSignParts) -> str:
@@ -67,16 +69,15 @@ def verify_signature(parts: FeishuSignParts, signature: str) -> bool:
 
 # LLM: 只记录固定诊断码；不得泄露签名、nonce、密钥和原始事件。
 # 函数用途: 记录安全拒绝原因并返回False。
-def _reject_webhook(code: str) -> bool:
+def _reject_webhook(code: str) -> None:
     import logging
 
     logging.getLogger(__name__).warning('%s', code, extra={'diagnostic_code': code})
-    return False
 
 
 # LLM: 仅在验签成功后调用；None guard保持旧的无缓存行为，生产入口显式传入实例级guard。
 # 函数用途: 校验签名事件的闭区间时间窗，并原子防止窗口内重放。
-def _signed_request_fresh(request: FeishuWebhookDecodeRequest) -> bool:
+def _signed_replay_is_fresh(request: FeishuWebhookDecodeRequest, *, record: bool) -> bool | None:
     import math
     import time
 
@@ -104,12 +105,43 @@ def _signed_request_fresh(request: FeishuWebhookDecodeRequest) -> bool:
         return _reject_webhook('FEISHU_REPLAY_GUARD_INVALID')
     try:
         accepted = request.replay_guard.check_and_record(request.timestamp, request.nonce,
-            request.signature, now=now, valid_until=timestamp + tolerance)
+            request.signature, now=now, valid_until=timestamp + tolerance, record=record)
     except FeishuReplayClockRollbackError:
         return _reject_webhook('FEISHU_CLOCK_ROLLBACK')
     except (TypeError, ValueError, OverflowError):
         return _reject_webhook('FEISHU_REPLAY_GUARD_INVALID')
-    return accepted or _reject_webhook('FEISHU_REPLAY_DETECTED')
+    return accepted
+
+
+def _signed_request_fresh(request: FeishuWebhookDecodeRequest, *, record: bool, allow_committed: bool = False) -> bool:
+    fresh = _signed_replay_is_fresh(request, record=record)
+    if fresh is False and not allow_committed:
+        _reject_webhook('FEISHU_REPLAY_DETECTED')
+    return fresh is True or (fresh is False and allow_committed)
+
+
+def _signature_matches(request: FeishuWebhookDecodeRequest) -> bool:
+    return verify_signature(
+        FeishuSignParts(request.timestamp, request.nonce, request.encrypt_key, request.raw_body),
+        request.signature,
+    )
+
+
+def commit_webhook_replay(request: FeishuWebhookDecodeRequest) -> bool:
+    """认证后的事件持久受理才提交签名回执，拒绝或限流时保留重试机会。"""
+    if not request.encrypt_key:
+        return bool(request.verification_token)
+    return _signature_matches(request) and _signed_request_fresh(request, record=True)
+
+
+def is_committed_webhook_replay(request: FeishuWebhookDecodeRequest) -> bool | None:
+    """已提交为 True，未提交为 False，签名或时间权威失效时为 None。"""
+    if not request.encrypt_key:
+        return False
+    if not _signature_matches(request):
+        return None
+    fresh = _signed_replay_is_fresh(request, record=False)
+    return None if fresh is None else not fresh
 
 
 # LLM: 单参公共入口兼容旧调用；token-only没有签名时间戳，防重放沿已有event_id准入而非伪造时间窗。
@@ -118,17 +150,10 @@ def verify_and_decode_webhook(request: FeishuWebhookDecodeRequest) -> dict | Non
     """飞书 webhook 的唯一验真/解密入口；任一步失败都返回 None。"""
     if not request.encrypt_key and not request.verification_token:
         return None
-    if request.encrypt_key and not verify_signature(
-        FeishuSignParts(
-            request.timestamp,
-            request.nonce,
-            request.encrypt_key,
-            request.raw_body,
-        ),
-        request.signature,
+    if request.encrypt_key and (
+        not _signature_matches(request) or not _signed_request_fresh(
+            request, record=False, allow_committed=request.defer_replay_commit and request.allow_known_replay)
     ):
-        return None
-    if request.encrypt_key and not _signed_request_fresh(request):
         return None
     try:
         outer = json.loads(request.raw_body.decode("utf-8"))
@@ -141,15 +166,19 @@ def verify_and_decode_webhook(request: FeishuWebhookDecodeRequest) -> dict | Non
         request.verification_token,
     ):
         return None
-    if "encrypt" not in outer:
-        return outer
-    if not request.encrypt_key:
+    inner = outer
+    if "encrypt" in outer:
+        if not request.encrypt_key:
+            return None
+        try:
+            inner = json.loads(decrypt_event(request.encrypt_key, str(outer["encrypt"])))
+        except Exception:
+            return None
+    if not isinstance(inner, dict):
         return None
-    try:
-        inner = json.loads(decrypt_event(request.encrypt_key, str(outer["encrypt"])))
-    except Exception:
+    if request.encrypt_key and not request.defer_replay_commit and not _signed_request_fresh(request, record=True):
         return None
-    return inner if isinstance(inner, dict) else None
+    return inner
 
 
 def _verification_token_matches(payload: dict, expected: str) -> bool:

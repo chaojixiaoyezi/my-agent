@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -38,7 +39,8 @@ except ImportError:
     _HAS_SQLALCHEMY = False
 
 # 迁移串行化用的 PG 事务级 advisory lock key（固定常量）；保证多进程迁移互斥（无物理单位）。
-_ADVISORY_LOCK_KEY = 7242319002  # 迁移串行用的 PG 事务级 advisory lock key(固定常量)
+_ADVISORY_LOCK_KEY = 7242319002  # 迁移串行用的 PG advisory lock key
+_ONLINE_LOCK_WAIT_SECONDS = 300
 
 
 class MigrationError(Exception):
@@ -123,10 +125,10 @@ class MigrationRunner:
 
     def apply_pending(self) -> list[Migration]:
         """单事务应用所有未应用迁移;失败整批回滚。返回本次实际应用的迁移。"""
-        if not self.pending():
-            return []  # 无锁快速路径:已最新(常态),不进写锁
         if self._backend.is_postgres and any(not item.transactional for item in self._migrations):
             return self._apply_postgres_online()
+        if not self.pending():
+            return []  # 无锁快速路径:已最新(常态),不进写锁
         with self._backend.begin() as conn:  # SQLite=BEGIN IMMEDIATE 串行
             if self._backend.is_postgres:
                 conn.execute(text(f"SELECT pg_advisory_xact_lock({_ADVISORY_LOCK_KEY})"))  # 多实例串行
@@ -139,55 +141,71 @@ class MigrationRunner:
         非事务迁移必须自身幂等；若进程在 DDL 成功、版本落账前退出，重跑仍安全。
         """
         done: list[Migration] = []
-        lock_conn = self._backend.engine.connect()
-        try:
-            lock_conn.execute(text(f"SELECT pg_advisory_lock({_ADVISORY_LOCK_KEY})"))
-            lock_conn.commit()
-            with self._backend.begin() as conn:
-                self._ensure_version_table(conn)
-            applied = set(self.applied_versions())
-            self._apply_online_migrations(applied, done)
-        finally:
-            self._release_online_lock(lock_conn)
+        with self._backend.connect() as conn:
+            try:
+                self._acquire_online_lock(conn)
+                with conn.begin():
+                    self._ensure_version_table(conn)
+                    applied = {int(row[0]) for row in conn.execute(select(self._table.c.version))}
+                for migration in self._migrations:
+                    if migration.version not in applied:
+                        self._apply_online_one(conn, migration)
+                        done.append(migration)
+            finally:
+                self._release_online_lock(conn)
         return done
 
-    def _apply_online_migrations(self, applied: set[int], done: list[Migration]) -> None:
-        for migration in self._migrations:
-            if migration.version in applied:
-                continue
-            self._apply_online_one(migration)
-            done.append(migration)
-            applied.add(migration.version)
+    @staticmethod
+    def _acquire_online_lock(conn: Connection) -> None:
+        deadline = time.monotonic() + _ONLINE_LOCK_WAIT_SECONDS
+        while True:
+            with conn.begin():
+                acquired = conn.execute(text(f"SELECT pg_try_advisory_lock({_ADVISORY_LOCK_KEY})")).scalar_one()
+            if acquired:
+                return
+            # 等候期间不留 VXID，否则持锁方的 CREATE INDEX CONCURRENTLY 会等回本会话。
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MigrationError(
+                    "MIGRATION_LOCK_TIMEOUT: 未开始迁移，请检查当前迁移 Job 后重试",
+                    detail={"lock_wait_seconds": _ONLINE_LOCK_WAIT_SECONDS, "side_effect": "not_started"},
+                )
+            time.sleep(min(remaining, random.uniform(0.04, 0.08)))
 
     @staticmethod
-    def _release_online_lock(lock_conn: Connection) -> None:
+    def _release_online_lock(conn: Connection) -> None:
+        if conn.invalidated:
+            return  # 失去物理连接时，服务器会释放原会话锁。
         try:
-            lock_conn.execute(text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
-            lock_conn.commit()
-        finally:
-            lock_conn.close()
+            conn.rollback()
+            with conn.begin():
+                conn.execute(text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
+        except BaseException:
+            # 解锁未获确认时丢弃这个物理会话，避免将持锁连接归还池。
+            conn.invalidate()
+            raise
 
-    def _apply_online_one(self, migration: Migration) -> None:
+    def _apply_online_one(self, conn: Connection, migration: Migration) -> None:
         if migration.transactional:
-            with self._backend.begin() as conn:
+            with conn.begin():
                 self._apply_one(conn, migration)
             return
+        isolation = conn.get_isolation_level()
         try:
-            with self._backend.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execution_options(isolation_level="AUTOCOMMIT")
+            try:
                 migration.apply(conn)
+            finally:
+                conn.rollback()  # 结束 SQLAlchemy 的隐式事务状态，再切回原隔离级别。
+                if not conn.invalidated:
+                    conn.execution_options(isolation_level=isolation)
         except Exception as exc:
             raise MigrationError(
-                f"迁移 {migration.version} ({migration.name}) 失败",
+                f"迁移 {migration.version} ({migration.name}) 失败；未登记版本，已提交 DDL 可能保留，请修正原因后重试",
                 detail={"version": migration.version, "reason": str(exc)[:200]},
             ) from exc
-        with self._backend.begin() as conn:
-            conn.execute(
-                insert(self._table).values(
-                    version=migration.version,
-                    name=migration.name,
-                    applied_at=time.time(),
-                )
-            )
+        with conn.begin():
+            self._record_version(conn, migration)
 
     def _apply_unapplied(self, conn: Connection) -> list[Migration]:
         applied = {int(r[0]) for r in conn.execute(select(self._table.c.version)).all()}  # 拿锁后重读
@@ -206,6 +224,9 @@ class MigrationRunner:
                 f"迁移 {migration.version} ({migration.name}) 失败",
                 detail={"version": migration.version, "reason": str(exc)[:200]},
             ) from exc
-        conn.execute(
-            insert(self._table).values(version=migration.version, name=migration.name, applied_at=time.time())
-        )
+        self._record_version(conn, migration)
+
+    def _record_version(self, conn: Connection, migration: Migration) -> None:
+        conn.execute(insert(self._table).values(
+            version=migration.version, name=migration.name, applied_at=time.time(),
+        ))

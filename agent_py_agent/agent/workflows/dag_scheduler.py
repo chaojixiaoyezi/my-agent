@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
-from concurrent.futures import wait
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from heapq import heapify, heappop, heappush
 from itertools import count
@@ -24,9 +24,13 @@ from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..concurrency.interrupt import is_interrupted
 from .batching import (
     BatchContinuation,
+    check_workflow_deadline,
     dispatch_batches,
+    drain_workflow_futures,
     resolved_max_parallel,
     submit_workflow_step,
+    wait_for_workflow_work,
+    workflow_drain_deadline,
 )
 from .conditions import ConditionIndeterminate, evaluate_condition, mark_condition_indeterminate
 from .models import StepExecutionRecord, payload
@@ -37,7 +41,6 @@ from .step_retry import (
     pending_retry,
     start_retry,
     wait_for_retry,
-    wait_for_workflow_completion,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -67,6 +70,7 @@ def _pending_step(spec: dict[str, Any]) -> StepExecutionRecord:
 # 函数用途: 检查当前任务或线程是否已被取消或中断。
 def _check_stop() -> None:
     raise_if_cancelled()
+    check_workflow_deadline()
     if is_interrupted():
         raise InterruptedError('workflow interrupted')
 
@@ -243,11 +247,115 @@ def _run_effect_observed(record):
 
 
 def _settle_worker_effect(engine, run_id, step, *, interrupted=False):
+    if step.escalation_result.get('cleanup_pending'):
+        settle_step_effect(step, marker=None, drain_failed=True)
+        return
     try:
         marker = engine.store.reservation_effect_marker(run_id, step)
     except (OSError, ValueError):
         marker = None
     settle_step_effect(step, marker=marker, interrupted=interrupted)
+
+
+# 只登记仍未退出的本机执行体；退出回调移除自己的观察键，不写账本。
+_EXIT_GUARD = Lock()
+_EXIT_PENDING = set()
+_EXIT_EPOCH = uuid.uuid4().hex
+
+
+def _reset_exit_watch():
+    global _EXIT_GUARD
+    _EXIT_GUARD = Lock()
+    _EXIT_PENDING.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_exit_watch)
+
+
+def _exit_key(owner_home, obligation, batch_attempt_id):
+    return (str(owner_home), obligation['workflow_run_id'], obligation['step_id'],
+            obligation['attempt_id'], obligation['effect_reservation_id'], batch_attempt_id)
+
+
+def retain_unresolved_step(engine, run_id, step, future, *, batch_attempt_id=None):
+    """Publish an exact unresolved reservation; a late future cannot publish a result."""
+    from .concurrency_policy import _self_identity
+    from .orphan_maintenance import mark_effect_cleanup_pending, stage_effect_cleanup_receipt
+
+    facts = step.escalation_result
+    obligation = facts.setdefault('cleanup_pending', {
+        'workflow_run_id': run_id,
+        'step_id': step.step_id,
+        'attempt_id': facts.get('attempt_id'),
+        'effect_reservation_id': facts.get('effect_reservation_id'),
+        'batch_attempt_ids': [],
+        'observer_pid': os.getpid(),
+        'observer_epoch': _EXIT_EPOCH,
+        'executor_identity': _self_identity(),
+    })
+    if batch_attempt_id is not None:
+        obligation['batch_attempt_ids'].append(batch_attempt_id)
+    key = _exit_key(engine.owner_home, obligation, batch_attempt_id)
+    with _EXIT_GUARD:
+        _EXIT_PENDING.add(key)
+
+    def observe_exit(completed):
+        try:
+            if batch_attempt_id is None and step.mode == 'tool_call' and not completed.cancelled():
+                result, _ = completed.result()
+                stage_effect_cleanup_receipt(engine.owner_home, obligation, result)
+        except (OSError, ValueError, RuntimeError) as error:
+            _LOG.warning('workflow cleanup receipt not staged', extra={
+                'workflow_run_id': run_id, 'step_id': step.step_id, 'error_type': type(error).__name__,
+            })
+        finally:
+            with _EXIT_GUARD:
+                _EXIT_PENDING.discard(key)
+
+    future.add_done_callback(observe_exit)
+    try:
+        mark_effect_cleanup_pending(engine.owner_home)
+    except (OSError, ValueError, RuntimeError) as error:
+        _LOG.warning('workflow cleanup maintenance marker unavailable', extra={
+            'workflow_run_id': run_id, 'step_id': step.step_id, 'error_type': type(error).__name__,
+        })
+    settle_step_effect(step, marker=None, drain_failed=True)
+
+
+def cleanup_worker_exited(engine, run_id, step):
+    """只接受确切本机 Future 或同源进程出生身份的退出证明。"""
+    from .concurrency_policy import _identity_live
+
+    facts = step.escalation_result
+    proof = facts.get('cleanup_pending')
+    if (not isinstance(proof, dict) or proof.get('workflow_run_id') != run_id
+            or proof.get('step_id') != step.step_id or not proof.get('attempt_id')
+            or proof.get('attempt_id') != facts.get('attempt_id')
+            or not proof.get('effect_reservation_id')
+            or proof.get('effect_reservation_id') != facts.get('effect_reservation_id')):
+        return False
+    batches = proof.get('batch_attempt_ids')
+    if not isinstance(batches, list) or not all(type(item) is str and item for item in batches):
+        return False
+    if proof.get('exit_proof') == 'verified_operation_receipt':
+        return True
+    if proof.get('observer_pid') == os.getpid() and proof.get('observer_epoch') == _EXIT_EPOCH:
+        with _EXIT_GUARD:
+            if any(_exit_key(engine.owner_home, proof, batch) in _EXIT_PENDING for batch in batches or (None,)):
+                return False
+    elif _identity_live(proof.get('executor_identity')) is not False:
+        return False
+    return True
+
+
+def cleanup_proves_not_started(engine, run_id, step):
+    if not cleanup_worker_exited(engine, run_id, step):
+        return False
+    try:
+        return engine.store.reservation_effect_marker(run_id, step) is False
+    except (OSError, ValueError):
+        return False
 
 
 def _worker_with_effect_admission(engine, run_id, step):
@@ -428,7 +536,7 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
             ),
         )
         state.update(record=record, phase='step_publish')
-        record = engine.store.save_step_result(record.workflow_run_id, step)
+        record = engine.store.save_step_result(record.workflow_run_id, step, known_run=record)
         engine._step_progress(record, step, progress)
         state.update(record=record)
         step_status[sid] = 'skipped'
@@ -461,7 +569,7 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
         if exc is not None:
             # 中断回执先沿原步骤提交；外层暂停以同一 durable step 快照聚合。
             state.update(record=record, phase='step_publish')
-            record = engine.store.save_step_result(record.workflow_run_id, completed_step)
+            record = engine.store.save_step_result(record.workflow_run_id, completed_step, known_run=record)
             state['record'] = record
             if halt_reason['type'] != 'cancel':
                 halt_reason['type'] = 'cancel'
@@ -472,7 +580,7 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
         state.update(record=record, phase='step_publish')
         if completed_step.status in ('succeeded', 'escalated_recovered'):
             engine._publish_step_watermark(completed_step, step_specs[sid], outputs, record)
-        record = engine.store.save_step_result(record.workflow_run_id, completed_step)
+        record = engine.store.save_step_result(record.workflow_run_id, completed_step, known_run=record)
         engine._step_progress(record, completed_step, progress)
         state.update(record=record)
 
@@ -495,13 +603,38 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                 outputs[sid] = payload(completed_step.output_snapshot)
 
     ready = readiness.ready
-    active_futures: dict[Any, tuple[str, dict[str, Any]]] = {}
+    active_futures: dict[Any, StepExecutionRecord] = {}
+    drain_deadline = None
+
+    def begin_drain(*, cancel):
+        nonlocal drain_deadline
+        if drain_deadline is None:
+            drain_deadline = workflow_drain_deadline()
+        if cancel:
+            for future in active_futures:
+                future.cancel()
+            for work in active_batches.values():
+                work.dispatch.stop()
+        return drain_deadline
+
+    def retain_futures():
+        nonlocal record
+        for future, original in tuple(active_futures.items()):
+            step = deepcopy(original)
+            if future.cancelled():
+                settle_step_effect(step, marker=False, interrupted=True)
+            else:
+                retain_unresolved_step(engine, record.workflow_run_id, step, future)
+            record = engine.store.save_step_result(record.workflow_run_id, step, known_run=record)
+            state.update(record=record, started=_run_effect_observed(record))
+            active_futures.pop(future)
     try:
         while (ready or delayed or active_futures or active_batches) and not halt_event:
             now = time.time()
             while delayed and delayed[0][0] <= now:
                 readiness.enqueue(heappop(delayed)[1])
             while ready and len(active_futures) + len(active_batches) < max_parallel and not halt_event:
+                _check_stop()
                 _, sid = heappop(ready)
                 spec = step_specs[sid]
                 prev = previous_steps.get(sid)
@@ -565,7 +698,7 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                         raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
                     record = current
                 else:
-                    record = engine.store.save_step_result(record.workflow_run_id, step)
+                    record = engine.store.save_step_result(record.workflow_run_id, step, known_run=record)
                 engine._step_progress(record, step, progress)
                 state.update(record=record, phase='started', started=True)
 
@@ -586,10 +719,10 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                 local_record._defer_step_retry = True
                 local_record._defer_foreach = True
                 fut = submit_workflow_step(engine, local_record, _run_step_worker,
-                    engine, step, spec, dict(outputs), definition, local_record,
+                    engine, deepcopy(step), spec, dict(outputs), definition, local_record,
                     coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
                 )
-                active_futures[fut] = (sid, spec)
+                active_futures[fut] = step
 
             if halt_event:
                 break
@@ -598,7 +731,8 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                 try:
                     complete = work.dispatch.advance()
                 except (Exception, KeyboardInterrupt, SystemExit) as error:
-                    work.dispatch.drain(cancel_queued=True)
+                    deadline = begin_drain(cancel=True)
+                    work.dispatch.drain(deadline=deadline, cancel_queued=True)
                     active_batches.pop(sid)
                     _process_completed_step(sid, *work.settle_step(error))
                 else:
@@ -617,34 +751,39 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                 has_slot = len(active_futures) + len(active_batches) < max_parallel
                 timeout = max(0.0, delayed[0][0] - time.time()) if delayed and has_slot else None
                 try:
-                    done = wait_for_workflow_completion(futures, timeout=timeout)
+                    done = wait_for_workflow_work(futures, timeout=timeout)
                 except (KeyboardInterrupt, SystemExit, ToolCancelled, InterruptedError) as error:
                     halt_reason.update(type='cancel', exc=error)
-                    for future in active_futures:
-                        future.cancel()
-                    for work in active_batches.values():
-                        work.dispatch.drain(cancel_queued=True)
+                    begin_drain(cancel=True)
                     break
                 for fut in done & active_futures.keys():
-                    done_sid, _ = active_futures.pop(fut)
+                    done_sid = active_futures[fut].step_id
                     c_step, c_exc = fut.result()
                     _process_completed_step(done_sid, c_step, c_exc)
+                    active_futures.pop(fut)
             elif delayed and not ready:
                 state['started'] = _run_effect_observed(record)
                 wait_for_retry(engine, delayed[0][0])
 
+        deadline = begin_drain(cancel=halt_reason['type'] == 'cancel')
         if active_futures:
-            wait(future for future in active_futures if not future.cancelled())
-            for fut in list(active_futures.keys()):
-                done_sid, _ = active_futures.pop(fut)
+            drain_workflow_futures(active_futures, deadline=deadline, cancel_queued=False)
+            for fut, original in tuple(active_futures.items()):
+                done_sid = original.step_id
                 try:
-                    if fut.cancelled():
-                        c_step = next(item for item in record.steps if item.step_id == done_sid)
-                        settle_step_effect(c_step, marker=False, interrupted=True)
+                    if not fut.done() or fut.cancelled():
+                        c_step = deepcopy(original)
+                        if fut.cancelled():
+                            settle_step_effect(c_step, marker=False, interrupted=True)
+                        else:
+                            retain_unresolved_step(engine, record.workflow_run_id, c_step, fut)
+                            c_step.status, c_step.needs_repair = 'paused_for_resume', True
+                            c_step.error_code = 'WORKFLOW_EFFECT_CLEANUP_PENDING'
                         c_exc = halt_reason['exc']
                     else:
                         c_step, c_exc = fut.result()
                     _process_completed_step(done_sid, c_step, c_exc)
+                    active_futures.pop(fut)
                 except Exception as exc:
                     # 排空错误可能晚于外部效果，保留现有步骤与实际已发表的同伴回执。
                     current = engine.store.load_run(record.workflow_run_id)
@@ -661,21 +800,24 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                     }
                     settle_step_effect(step, marker=None, drain_failed=True)
                     _process_completed_step(done_sid, step, None)
-            active_futures.clear()
+                    active_futures.pop(fut)
         for sid, work in tuple(active_batches.items()):
-            if halt_reason['type'] == 'cancel':
-                work.dispatch.drain(cancel_queued=True)
-                completed = work.settle_step(halt_reason['exc'])
-            else:
-                completed = settle_batch_work(work)
+            incomplete = not work.dispatch.drain(deadline=deadline, cancel_queued=True)
+            error = halt_reason['exc']
+            if error is None and incomplete:
+                error = RuntimeError('WORKFLOW_BATCH_DRAIN_STOPPED: 批处理因同一工作流停止而未完成')
+            _process_completed_step(sid, *work.settle_step(error))
             active_batches.pop(sid)
-            _process_completed_step(sid, *completed)
     finally:
-        for future in active_futures:
-            future.cancel()
-        wait(future for future in active_futures if not future.cancelled())
-        for work in active_batches.values():
-            work.dispatch.drain(cancel_queued=True)
+        if active_futures or active_batches:
+            deadline = begin_drain(cancel=True)
+            drain_workflow_futures(active_futures, deadline=deadline, cancel_queued=False)
+            retain_futures()
+            for sid, work in active_batches.items():
+                work.dispatch.drain(deadline=deadline, cancel_queued=True)
+                step, _ = work.settle_step(ToolCancelled('工作流协调退出'))
+                record = engine.store.save_step_result(record.workflow_run_id, step, known_run=record)
+                state.update(record=record, started=_run_effect_observed(record))
 
     if halt_reason['type'] == 'cancel':
         state['started'] = _run_effect_observed(record)

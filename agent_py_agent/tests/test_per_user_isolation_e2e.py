@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
+from agent_py_agent.agent.agent_core.model.llm_metrics import cost_ledger_for_agent, record_run_cost
 from agent_py_agent.agent.agent_core.tool_model_generation import _record_run_cost
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
@@ -77,12 +79,34 @@ def test_cost_attributed_per_feishu_user(tmp_path) -> None:
     bob = _resolve_request_agent(base, _req("bob"))
     # 作用域 agent 的 config owner = 各自飞书用户 → 既有 #2 成本/ #13 审计自动按用户分
     assert alice.config.my_agent_owner_id == "alice" and bob.config.my_agent_owner_id == "bob"
+    config_wired = hasattr(base.config, "local_cost_persistence")
+    if config_wired:
+        assert alice.config.local_cost_persistence == bob.config.local_cost_persistence == "daily"
+    alice.config.local_cost_persistence = bob.config.local_cost_persistence = "memory"
     resp = SimpleNamespace(usage={"input_tokens": 1_000_000, "output_tokens": 0})
     _record_run_cost(SimpleNamespace(agent=alice, params=SimpleNamespace(run_id="run-a")), resp)
-    _record_run_cost(SimpleNamespace(agent=bob, params=SimpleNamespace(run_id="run-b")), resp)
     ledger = global_cost_ledger()
-    assert ledger.tenant_cost("alice") > 0 and ledger.tenant_cost("bob") > 0  # 各自记到名下
+    assert ledger.tenant_cost("alice") > 0 and ledger.tenant_cost("bob") == 0
+    _record_run_cost(SimpleNamespace(agent=bob, params=SimpleNamespace(run_id="run-b")), resp)
+    assert ledger.tenant_cost("alice") == ledger.tenant_cost("bob") == 15
     assert ledger.run_cost("run-a") > 0 and ledger.run_cost("run-b") > 0
+
+    alice.config.local_cost_persistence = bob.config.local_cost_persistence = "daily"
+    daily = cost_ledger_for_agent(alice)
+    assert daily is cost_ledger_for_agent(bob) and daily is not ledger
+    day = datetime.now(timezone.utc).date()
+    for agent, run_id, input_tokens in ((alice, "daily-a", 1_000_000), (bob, "daily-b", 2_000_000)):
+        response = SimpleNamespace(usage={"input_tokens": input_tokens, "output_tokens": 0})
+        if config_wired:
+            _record_run_cost(SimpleNamespace(agent=agent, params=SimpleNamespace(run_id=run_id)), response)
+        else:
+            # 独立切片只提供账本接缝；集成配置存在后必须经实际的模型回执入口。
+            record_run_cost(agent.config.my_agent_owner_id, run_id, agent.config.model_name, response,
+                            ledger=cost_ledger_for_agent(agent))
+        assert daily.flush(timeout=5)
+        assert daily.tenant_day_cost("alice", day) == 15
+        assert daily.tenant_day_cost("bob", day) == (0 if agent is alice else 30)
+    assert daily.total_cost() == 45
 
 
 def test_scoping_off_shares_single_agent(tmp_path) -> None:

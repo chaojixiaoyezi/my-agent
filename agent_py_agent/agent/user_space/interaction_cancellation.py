@@ -2,10 +2,6 @@
 # 模块用途: 保存原卡取消终态与安全操作者回执，为原toast/就地更新共用同一事实。
 from __future__ import annotations
 
-import json
-
-from ..common.json_io import write_private_text_file_atomic_unlocked
-
 
 # LLM: audit来自宿主身份索引与时间，不复制表单字段；群重复点击只展示第一个获锁者，不覆盖原决定。
 # 函数用途: 将已记录取消者的安全字段变成中文用户回执。
@@ -37,7 +33,9 @@ def cancel_model_interaction(agent,path,row,payload,actor,*,blocking=True):
     audit = record_interaction_actor(audit_host,payload,decision='cancel',actor=actor,**({} if blocking else {'blocking':False}))
     result = cancellation_result(audit,'模型卡')
     row.update(status='cancelled',decision='cancel',cancelled_by=audit,result=result)
-    write_private_text_file_atomic_unlocked(path,json.dumps(row,ensure_ascii=False))
+    from ..gateway_parts.model_control_cards import _write_model_control_record
+
+    _write_model_control_record(path, row, blocking=blocking)
     return result
 
 

@@ -120,13 +120,14 @@ def test_single_release_error_must_not_leave_live_process_claim(native, monkeypa
     assert errors == ["claim.json"] and native.calls == ["prefix", "prefix"]
 
 
-def test_accepted_queued_run_not_abandoned_after_one_poll_error(native, monkeypatch):
+def test_accepted_queued_run_not_abandoned_after_one_head_read_error(native, monkeypatch):
     entered, release, read_error, queued_finished = (threading.Event() for _ in range(4))
     original_queue = policy._queue
     order = []
 
     def queue(scope, parent):
-        if threading.current_thread().name.startswith("workflow-queue-") and not read_error.is_set():
+        if (scope.root == native.home and threading.current_thread() is policy._QUEUE_ARBITER._thread
+                and not read_error.is_set()):
             read_error.set()
             raise OSError(errno.EIO, "one queue read error")
         return original_queue(scope, parent)
@@ -149,10 +150,12 @@ def test_accepted_queued_run_not_abandoned_after_one_poll_error(native, monkeypa
             assert entered.wait(5)
             receipt = native.engine.run_workflow(_definition(delegated=False), {"label": "queued"},
                                                  workflow_run_id="accepted", concurrency_policy="queue")
-            assert receipt["status"] == "queued" and read_error.wait(5)
+            assert receipt["status"] == "queued"
+            assert not read_error.is_set() and order == ["first"]
             release.set()
-            assert holder.result(5).status == "succeeded"
-            assert queued_finished.wait(3), "accepted original workflow lost its queue worker"
+            assert holder.result(10).status == "succeeded"
+            assert read_error.wait(10), "shared arbiter did not observe the released queue head"
+            assert queued_finished.wait(10), "accepted original workflow was not retried after the head read error"
             with native.engine.store._lock("accepted"):
                 assert native.engine.store.load_run("accepted").status == "succeeded"
             assert order == ["first", "queued"]
@@ -214,8 +217,21 @@ def test_binding_write_error_releases_exact_unstarted_claim(native, monkeypatch,
 @pytest.mark.parametrize("published", [False, True], ids=["before-publication", "after-publication"])
 def test_queued_binding_error_retries_original_ticket_without_overlap(native, monkeypatch, published):
     assert _start(native, "warm-queue", delegated=False).status == "succeeded"
-    entered, release, queued_finished = (threading.Event() for _ in range(3))
+    entered, release, queued_finished, worker_finished = (threading.Event() for _ in range(4))
     errors = _one_bind_error(monkeypatch, "queued-bind", published=published)
+    worker_body = policy._queue_worker
+    workers = []
+
+    def observe_worker(scope, lease, callback):
+        if lease.record["run_id"] != "queued-bind":
+            return worker_body(scope, lease, callback)
+        workers.append((threading.current_thread(), lease.record["nonce"]))
+        try:
+            return worker_body(scope, lease, callback)
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(policy, "_queue_worker", observe_worker)
     active, maximum, order = 0, 0, []
     lock = threading.Lock()
 
@@ -247,12 +263,17 @@ def test_queued_binding_error_retries_original_ticket_without_overlap(native, mo
             scope = policy._scope(native.home, "workflow", "lifecycle-flow", "queued-bind")
             with policy._gate(scope) as parent:
                 ticket = policy._queue(scope, parent)[0]
-            worker = next(item for item in threading.enumerate() if item.name == "workflow-queue-" + ticket["nonce"])
+            assert not any(thread.name == "workflow-queue-" + ticket["nonce"] for thread in threading.enumerate())
+            assert not errors and not workers
             release.set()
-            assert holder.result(5).status == "succeeded"
-            assert queued_finished.wait(3), "binding error stranded an already accepted queue ticket"
-            worker.join(5)
+            assert holder.result(10).status == "succeeded"
+            assert queued_finished.wait(10), "binding error stranded an already accepted queue ticket"
+            assert worker_finished.wait(10), "recovered callback did not release its worker"
+            assert len(workers) == 1
+            worker, acquired_nonce = workers[0]
+            worker.join(10)
             assert not worker.is_alive()
+            assert acquired_nonce == ticket["nonce"] and errors == [ticket["nonce"]]
             assert native.engine.store.load_run("queued-bind").status == "succeeded"
             assert native.engine.store.load_run("queue-holder").status == "succeeded"
             assert order == ["holder", "queued"] and maximum == 1 and active == 0 and len(errors) == 1

@@ -2,13 +2,22 @@
 
 import json
 import keyword
+import math
 import re
 from collections import OrderedDict
 from concurrent.futures import Future, wait
-from contextvars import copy_context
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from functools import partial
 from threading import Lock
+from time import monotonic
 
+from ..common.cancellation import (
+    CancellationToken,
+    ToolCancelled,
+    bind_cancellation_token,
+    current_cancellation_token,
+)
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import set_interrupt
 from ..concurrency.work_item_pool import TOOL_WAIT_POOL
@@ -375,24 +384,107 @@ def submit_workflow_step(engine, run, fn, *args, coordinator=False):
     return future
 
 
+_WORKFLOW_DRAIN_GRACE_SECONDS = 0.5
+_WORKFLOW_DEADLINE = ContextVar('workflow_monotonic_deadline', default=None)
+
+
+def current_workflow_deadline():
+    return _WORKFLOW_DEADLINE.get()
+
+
+@contextmanager
+def workflow_cancellation(parent=None):
+    """工具执行器和原脚本轮询同一执行期限，外层停止仍沿原令牌传播。"""
+    outer = current_cancellation_token()
+    source = parent if isinstance(parent, CancellationToken) else outer
+    deadline = current_workflow_deadline()
+    if deadline is None:
+        yield source
+        return
+    def expired():
+        return monotonic() >= deadline or bool(source and source.cancelled)
+    token = CancellationToken(_external_check=expired)
+    with bind_cancellation_token(token):
+        if source is None:
+            yield token
+        else:
+            with source.register_callback(lambda: token.cancel(source.reason)):
+                yield token
+
+
+@contextmanager
+def bind_workflow_deadline(deadline):
+    """宿主传入绝对单调截止时间；子运行只能继承或缩短该预算。"""
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError('workflow deadline 必须是有限的 monotonic 时间')
+    inherited = current_workflow_deadline()
+    token = _WORKFLOW_DEADLINE.set(deadline if inherited is None else min(inherited, deadline))
+    try:
+        with workflow_cancellation():
+            yield
+    finally:
+        _WORKFLOW_DEADLINE.reset(token)
+
+
+def check_workflow_deadline():
+    deadline = _WORKFLOW_DEADLINE.get()
+    if deadline is not None and monotonic() >= deadline:
+        error = ToolCancelled('WORKFLOW_DEADLINE_EXCEEDED: 工作流执行期限已到，核对原尝试的效果记录')
+        error.error_code = 'WORKFLOW_DEADLINE_EXCEEDED'
+        raise error
+
+
+def wait_for_workflow_work(futures, *, timeout=None):
+    from .step_retry import wait_for_workflow_completion
+
+    deadline = _WORKFLOW_DEADLINE.get()
+    if deadline is not None:
+        remaining = max(0.0, deadline - monotonic())
+        timeout = remaining if timeout is None else min(timeout, remaining)
+    try:
+        done = wait_for_workflow_completion(futures, timeout=timeout)
+    except ToolCancelled:
+        check_workflow_deadline()
+        raise
+    check_workflow_deadline()
+    return done
+
+
+def workflow_drain_deadline():
+    now = monotonic()
+    deadline = _WORKFLOW_DEADLINE.get()
+    return (now if deadline is None else min(now, deadline)) + _WORKFLOW_DRAIN_GRACE_SECONDS
+
+
+def drain_workflow_futures(futures, *, deadline, cancel_queued):
+    """Let in-flight work settle until the coordinator's shared monotonic deadline."""
+    if cancel_queued:
+        for future in futures:
+            future.cancel()
+    # A cancelled plain Future may never enter CANCELLED_AND_NOTIFIED.
+    wait((future for future in futures if not future.done()), timeout=max(0.0, deadline - monotonic()))
+
+
 class BatchDispatch:
     """Advance a foreach fan-in on the run coordinator as batch futures settle."""
 
-    def __init__(self, indices, execute, publish, *, submit, prepare, max_parallel, fail_fast, release_unstarted=None):
+    def __init__(self, indices, execute, publish, *, submit, prepare, max_parallel, fail_fast, release_unstarted=None, retain_unresolved=None):
         self._remaining = iter(indices)
         self._execute, self._publish = execute, publish
         self._submit, self._prepare = submit, prepare
         self._max_parallel, self._fail_fast = max_parallel, fail_fast
         self._release_unstarted = release_unstarted
+        self._retain_unresolved = retain_unresolved
         self.active = {}
         self._stopped = False
 
     def advance(self):
         completed = sorted((future for future in self.active if future.done()), key=self.active.__getitem__)
         for future in completed:
-            index = self.active.pop(future)
+            index = self.active[future]
             if self._publish(index, future.result()) and self._fail_fast:
                 self._stopped = True
+            del self.active[future]
         while not self._stopped and len(self.active) < self._max_parallel:
             index = next(self._remaining, None)
             if index is None:
@@ -403,19 +495,29 @@ class BatchDispatch:
             self.active[self._submit(self._execute, index)] = index
         return self._stopped and not self.active
 
-    def drain(self, *, cancel_queued=False):
+    def stop(self):
         self._stopped = True
-        if cancel_queued:
-            for future in self.active:
-                future.cancel()
-        wait(future for future in self.active if not future.cancelled())
+        for future in self.active:
+            future.cancel()
+
+    def drain(self, *, deadline, cancel_queued=False):
+        # advance() 不会在已有尚未发表的结果时宣告全部派发完成。
+        completed = self._stopped
+        self._stopped = True
+        drain_workflow_futures(self.active, deadline=deadline, cancel_queued=cancel_queued)
         for future in sorted(self.active, key=self.active.__getitem__):
             index = self.active.pop(future)
             if future.cancelled():
+                completed = False
                 if self._release_unstarted is not None:
                     self._release_unstarted(index)
-            elif future.exception() is None:
+            elif future.done() and future.exception() is None:
                 self._publish(index, future.result())
+            else:
+                completed = False
+                if self._retain_unresolved is not None:
+                    self._retain_unresolved(index, future)
+        return completed
 
 
 class BatchContinuation(Exception):
@@ -428,11 +530,9 @@ class BatchContinuation(Exception):
 
 
 def dispatch_batches(dispatch):
-    from .step_retry import wait_for_workflow_completion
-
     try:
         while not dispatch.advance():
-            wait_for_workflow_completion(dispatch.active)
+            wait_for_workflow_work(dispatch.active)
     finally:
         if dispatch.active:
-            dispatch.drain(cancel_queued=True)
+            dispatch.drain(deadline=workflow_drain_deadline(), cancel_queued=True)

@@ -3,6 +3,8 @@
 # 模块用途: 驱动普通聊天输入、直接复用slash_commands与原队列。
 from __future__ import annotations
 
+from queue import Full
+
 from ...agent.conversation.control_commands import parse_conversation_task_command
 from ...agent.conversation.models import new_id
 from .control_runtime import ChatControlExecution, ChatControlState, execute_chat_control
@@ -90,8 +92,8 @@ def _plain_enqueue_job(params: PlainEnqueueParams) -> ChatJob:
         original_prompt=original_prompt,
     )
     with params.state_lock:
+        params.jobs.put_nowait(job)
         params.pending_jobs_ref[0] += 1
-    params.jobs.put(job)
     return job
 
 
@@ -183,7 +185,10 @@ def _handle_plain_message(
     exit_result = _plain_handle_user_input(cfg, user, refs)
     if exit_result is not None:
         return exit_result
-    _plain_enqueue_job(_enqueue_params(cfg, user, refs))
+    try:
+        _plain_enqueue_job(_enqueue_params(cfg, user, refs))
+    except Full as error:
+        print(str(error) or "CHAT_QUEUE_FULL：本条消息未入队，请等一条任务开始后重新发送。")
     _render_user_entry(user)
     return False
 

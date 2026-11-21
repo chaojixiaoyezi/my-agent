@@ -192,17 +192,25 @@ class InteractionAdapter:
         context = context_for(self.services, authorized)
         require_thread(context, authorized, payload["thread_id"])
         approvals = authorized.call.action == "interactions.pending_approvals.list"
-        rows = []
-        for row in self.backend.pending(authorized, payload["thread_id"]):
+        def visible(row):
             if row["thread_id"] != payload["thread_id"]:
-                continue
+                return None
             if row["run_id"] and not context.allows(authorized, "task", row["run_id"]):
-                continue
+                return None
             if row["expires_at"] <= self.tickets.clock():
-                continue
-            if (public_kind(row["kind"]) == "tool_approval") == approvals:
-                rows.append(project_interaction(row))
-        return finish(self.services, authorized, 200, self.services.page(authorized, rows))
+                return None
+            if (public_kind(row["kind"]) == "tool_approval") != approvals:
+                return None
+            return project_interaction(row)
+
+        pending_page = getattr(self.backend, "pending_page", None)
+        if pending_page is not None:
+            page = pending_page(authorized, payload, visible=visible)
+        else:
+            rows = [item for row in self.backend.pending(authorized, payload["thread_id"])
+                    if (item := visible(row)) is not None]
+            page = self.services.page(authorized, rows)
+        return finish(self.services, authorized, 200, page)
 
     # LLM: receipt重放与首次执行分别标记，结果状态来自原服务而不是是否调用过工具。
     # 函数用途: 在宿主幂等边界内消费人工票据。

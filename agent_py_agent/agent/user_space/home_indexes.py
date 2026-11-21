@@ -471,11 +471,6 @@ def _agent_payload(ref: AgentIndexRef) -> dict[str, Any]:
 
 
 # LLM: This process-local fingerprint cache is bounded and excludes timestamps.
-# The file append happens while holding the cache lock so concurrent identical
-# updates cannot race into duplicate rows; failures never poison the cache.
-#   索引文件本身带任务/代理/运行标识与标题，必须与锁同口径私有：走原私有JSONL追加叶
-#   （文件 0600、目录 0700、已有 0644 下次追加即收紧），不再用跟随 umask 的 append_jsonl。
-# 函数用途: 只有索引里的实际字段发生变化时才追加一行，并限制去重缓存自身的大小。
 def _append_changed_index_record(
     path: Path,
     payload: dict[str, Any],
@@ -484,21 +479,31 @@ def _append_changed_index_record(
 ) -> bool:
     cache_key = _index_cache_key(path, payload, key_fields)
     fingerprint = _index_fingerprint(payload)
-    with _INDEX_WRITE_LOCK:
-        generation = _index_file_generation(cache_key[0])
-        cached = _INDEX_WRITE_CACHE.get(cache_key)
-        if cached is not None and cached[0] is generation and cached[1] == fingerprint:
-            _INDEX_WRITE_CACHE.move_to_end(cache_key)
+    if _index_record_cached(cache_key, fingerprint):
+        return False
+    ensure_private_dir(path.parent)
+    with locked_json_path(path):
+        # 等待期间同路径可能已追加相同记录，或被其它进程替换。
+        if _index_record_cached(cache_key, fingerprint):
             return False
-        ensure_private_dir(path.parent)
-        with locked_json_path(path):
-            # 锁外指纹只用于快速去重。等待原文件锁时其它写者可能替换/截断，
-            # 必须在同一临界区重新绑定代次，再追加并签收本次水位。
-            generation = _index_file_generation(cache_key[0])
-            append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
-            _remember_index_fingerprint(cache_key, fingerprint, generation=generation)
+        generation = _index_file_generation(cache_key[0])
+        append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
+        stamp = _index_file_stamp(cache_key[0])
+        with _INDEX_WRITE_LOCK:
+            _remember_index_generation(cache_key[0], stamp, generation)
+            _remember_index_fingerprint(cache_key, fingerprint, generation)
     return True
 
+
+def _index_record_cached(cache_key: tuple[str, ...], fingerprint: str) -> bool:
+    stamp = _index_file_stamp(cache_key[0])
+    with _INDEX_WRITE_LOCK:
+        generation = _INDEX_WRITE_FILES.get(cache_key[0])
+        cached = _INDEX_WRITE_CACHE.get(cache_key)
+        if generation is None or generation[0] != stamp or cached != (generation[1], fingerprint):
+            return False
+        _INDEX_WRITE_CACHE.move_to_end(cache_key)
+        return True
 
 # LLM: A rebuild is a projection compaction, not an event append. Each file is
 # replaced atomically under the same sidecar lock used by appenders, then the
@@ -543,8 +548,8 @@ def replace_home_index_snapshots(
 
     from .home_index_rebuild import _index_source_stamp
 
-    with _INDEX_WRITE_LOCK, ExitStack() as locks:
-        for path, _records, _fields in snapshots:
+    with ExitStack() as locks:
+        for path, _records, _fields in sorted(snapshots, key=lambda item: str(item[0].resolve())):
             locks.enter_context(locked_json_path(path))
         if expected_source_stamps is not None:
             for path, _records, _fields in snapshots:
@@ -556,12 +561,19 @@ def replace_home_index_snapshots(
                 for record in records
             )
             write_private_text_file_atomic_unlocked(path, content)
-            _forget_index_path(path)
-            for record in records:
-                _remember_index_fingerprint(
-                    _index_cache_key(path, record, key_fields),
-                    _index_fingerprint(record),
-                )
+            key = str(path.resolve())
+            stamp = _index_file_stamp(key)
+            generation = object()
+            for start in range(0, len(records), 128):
+                fingerprints = [
+                    ((key, *(str(record.get(field) or "") for field in key_fields)), _index_fingerprint(record))
+                    for record in records[start:start + 128]
+                ]
+                with _INDEX_WRITE_LOCK:
+                    for cache_key, fingerprint in fingerprints:
+                        _remember_index_fingerprint(cache_key, fingerprint, generation)
+            with _INDEX_WRITE_LOCK:
+                _remember_index_generation(key, stamp, generation)
 
 
 # LLM: Cache identity includes the resolved projection path and the schema's
@@ -587,17 +599,19 @@ def _index_fingerprint(payload: dict[str, Any]) -> str:
 # cause one harmless extra append, never loss of canonical task data.
 # 函数用途: 记住最近写入指纹，并限制去重缓存的内存占用。
 def _remember_index_fingerprint(
-    cache_key: tuple[str, ...], fingerprint: str, *, generation: object | None = None,
+    cache_key: tuple[str, ...], fingerprint: str, generation: object,
 ) -> None:
-    if generation is None:
-        generation = _index_file_generation(cache_key[0])
-    # 本进程追加只推进文件水位，不能让同文件其它实体的指纹一起失效。
-    _INDEX_WRITE_FILES[cache_key[0]] = (_index_file_stamp(cache_key[0]), generation)
     _INDEX_WRITE_CACHE[cache_key] = (generation, fingerprint)
     _INDEX_WRITE_CACHE.move_to_end(cache_key)
     while len(_INDEX_WRITE_CACHE) > _INDEX_WRITE_CACHE_CAPACITY_COUNT:
         _INDEX_WRITE_CACHE.popitem(last=False)
 
+
+def _remember_index_generation(path: str, stamp: tuple[int, ...] | None, generation: object) -> None:
+    _INDEX_WRITE_FILES[path] = (stamp, generation)
+    _INDEX_WRITE_FILES.move_to_end(path)
+    while len(_INDEX_WRITE_FILES) > _INDEX_WRITE_CACHE_CAPACITY_COUNT:
+        _INDEX_WRITE_FILES.popitem(last=False)
 
 def _index_file_stamp(path: str) -> tuple[int, ...] | None:
     try:
@@ -610,20 +624,9 @@ def _index_file_stamp(path: str) -> tuple[int, ...] | None:
 def _index_file_generation(path: str) -> object:
     """外部替换/改写使整份投影换代；旧实体通过代次比较失效，不扫描全局缓存。"""
     stamp = _index_file_stamp(path)
-    cached = _INDEX_WRITE_FILES.get(path)
-    generation = cached[1] if cached is not None and cached[0] == stamp else object()
-    _INDEX_WRITE_FILES[path] = (stamp, generation)
-    _INDEX_WRITE_FILES.move_to_end(path)
-    while len(_INDEX_WRITE_FILES) > _INDEX_WRITE_CACHE_CAPACITY_COUNT:
-        _INDEX_WRITE_FILES.popitem(last=False)
-    return generation
-
-
-# LLM: Snapshot replacement invalidates all cached fingerprints for that exact
-# projection before reseeding them from the compacted records.
-# 函数用途: 清掉某份索引文件对应的旧去重记录。
-def _forget_index_path(path: Path) -> None:
-    _INDEX_WRITE_FILES.pop(str(path.resolve()), None)
+    with _INDEX_WRITE_LOCK:
+        cached = _INDEX_WRITE_FILES.get(path)
+        return cached[1] if cached is not None and cached[0] == stamp else object()
 
 
 def latest_owner_refs(home: MyAgentHomePaths, *, limit: int = 20) -> list[dict[str, Any]]:

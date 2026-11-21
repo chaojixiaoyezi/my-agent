@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import logging
+import random
+import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 
+from agent_py_agent.agent import ingress_queue
 from agent_py_agent.agent.ingress_queue import ClaimedMessage, IngressQueue
 
 Handler = Callable[[dict], None]
 _LOGGER = logging.getLogger(__name__)
+_CLAIM_CONTENTION = getattr(ingress_queue, "QueueClaimContended", ())
+
+
+def _safe_lease_seconds(lease: int) -> float:
+    # 以请求发出时间计时，保留余量并丢弃迟到确认。
+    return lease - min(1.0, lease / 10)
 
 
 # LLM: 只投影实际alive线程及同一monotonic截止时刻，不把停止请求视为持久任务完成。
@@ -31,42 +42,118 @@ class DrainReport:
                 'deadline_monotonic': self.deadline_monotonic, 'in_flight': list(self.in_flight)}
 
 
-# LLM: 每条claim维持独立心跳直到handler及队列提交完成；stop事件不能覆盖Thread内部_stop方法。
-# 类用途: 防止长任务在排空期间丢租约被重复领取。
+class DeliveryAck(Enum):
+    """只有已持久记录待人工对账的结果，才能以 RECONCILE 结束入站重试。"""
+
+    CONFIRMED = 'confirmed'
+    RETRY = 'retry'
+    UNKNOWN = 'unknown'
+    RECONCILE = 'reconcile'
+
+
+@dataclass(frozen=True)
+class DeliveryDefer:
+    """确认未启动业务效果时，请求在指定 UTC 毫秒前保持待领。"""
+
+    not_before_ms: int
+    reason_code: str = 'capacity_wait'
+
+    def __post_init__(self) -> None:
+        if type(self.not_before_ms) is not int or not 0 < self.not_before_ms <= 2**63 - 1:
+            raise ValueError('DELIVERY_DEFER_TIME_INVALID: not_before_ms 须为正的 Unix 毫秒整数，未写入队列')
+        if not isinstance(self.reason_code, str) or not re.fullmatch(r'[a-z0-9_]{1,64}', self.reason_code):
+            raise ValueError('DELIVERY_DEFER_REASON_INVALID: reason_code 须为短 ASCII 标识符，未写入队列')
+
+
+class LostDeliveryLease(RuntimeError):
+    """本代领取已经失权，不能启动新的副作用。"""
+
+
+class DeliveryContext:
+    def __init__(self, message: ClaimedMessage, safe_until_monotonic: float) -> None:
+        self.claim_epoch = message.claim_token
+        self.message_id = message.id
+        self.attempt = message.attempts
+        self._safe_until = safe_until_monotonic
+        self._revoked = False
+        self._lock = threading.Lock()
+
+    @property
+    def safe_until_monotonic(self) -> float:
+        with self._lock:
+            return self._safe_until
+
+    def is_active(self) -> bool:
+        with self._lock:
+            if time.monotonic() >= self._safe_until:
+                self._revoked = True
+            return not self._revoked
+
+    def require_active(self) -> None:
+        if not self.is_active():
+            raise LostDeliveryLease('DELIVERY_LEASE_LOST: 新效果未启动，已发效果按持久投递账对账')
+
+    def _renew(self, safe_until: float) -> bool:
+        with self._lock:
+            # 晚到的成功回执不能复活已到期的本地执行体。
+            if self._revoked or time.monotonic() >= self._safe_until:
+                self._revoked = True
+                return False
+            self._safe_until = safe_until
+            return True
+
+    def _revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
+
+
 class _Heartbeat(threading.Thread):
-    # LLM: 构造不发请求，run才沿原队列租约续租。
-    # 函数用途: 绑定本条消息的claim token及租约周期。
-    def __init__(self, queue: IngressQueue, claim_token: str, lease_seconds: int) -> None:
+    def __init__(self, queue: IngressQueue, delivery: DeliveryContext, lease_seconds: int) -> None:
         super().__init__(daemon=True)
         self._queue = queue
-        self._token = claim_token
+        self._delivery = delivery
         self._lease = lease_seconds
         self._stop_event = threading.Event()
 
-    # LLM: 瞬时续租异常仍沿原重试节拍，不宣称租约成功，也不停止handler。
-    # 函数用途: 在任务执行期间周期续租。
     def run(self) -> None:
-        interval = max(1.0, self._lease / 2)
+        interval = self._lease / 3
         while not self._stop_event.wait(interval):
+            if not self._delivery.is_active():
+                return
+            started = time.monotonic()
             try:
-                self._queue.heartbeat(self._token, lease_seconds=self._lease)
-            except Exception:
-                pass
+                renewed = self._queue.heartbeat(self._delivery.claim_epoch, lease_seconds=self._lease)
+            except Exception as exc:
+                # 传输错误只保留上次确证的期限，超过期限的调用方自行失权。
+                _LOGGER.warning('queue_heartbeat_unconfirmed', extra={
+                    'event': 'queue_heartbeat_unconfirmed', 'message_id': self._delivery.message_id,
+                    'error_type': type(exc).__name__, 'action': 'retry_before_confirmed_expiry',
+                })
+                continue
+            if renewed is not True:
+                self._delivery._revoke()
+                _LOGGER.warning('queue_heartbeat_rejected', extra={
+                    'event': 'queue_heartbeat_rejected', 'message_id': self._delivery.message_id,
+                    'action': 'stop_new_effects_and_reconcile_started_delivery',
+                })
+                return
+            if not self._delivery._renew(started + _safe_lease_seconds(self._lease)):
+                return
 
-    # LLM: 只中断心跳等待，调用方仍可join核验物理退出。
-    # 函数用途: 在任务完成或失败提交后结束心跳。
     def stop(self) -> None:
         self._stop_event.set()
 
 
-# LLM: 原领取、业务执行和持久完成/失败顺序不变，stop不取消在途handler。
-# 类用途: 处理一条消息并在退出请求后停止领取新消息。
 class QueueWorker:
     # LLM: 只保存依赖，启动仍由run_forever或run_once显式进行。
     # 函数用途: 准备一个队列消费者。
     def __init__(self, queue: IngressQueue, handler: Handler, *, lease_seconds: int = 120, poll_interval: float = 0.5) -> None:
         self._queue = queue
         self._handler = handler
+        self._fenced_handler = getattr(handler, 'handle_fenced', None)
+        self._reconcile_claim = getattr(queue, 'reconcile_claim', None)
+        if lease_seconds <= 0:
+            raise ValueError('WORKER_LEASE_INVALID: lease_seconds 必须大于 0，尚未启动消费者')
         self._lease = lease_seconds
         self._poll = poll_interval
         self._stop = threading.Event()
@@ -75,6 +162,9 @@ class QueueWorker:
         self._executing = False
         self._deadline: float | None = None
         self._heartbeat: _Heartbeat | None = None
+        self._claim_attempt: tuple[str, float] | None = None
+        self._claim_errors = 0
+        self._last_claim_at: float | None = None
 
     # LLM: 只复制本消费者从原队列取得的消息ID/attempt及阶段，不把payload或claim token放进日志。
     # 函数用途: 让停止报告看到尚未确认落账的责任。
@@ -101,36 +191,75 @@ class QueueWorker:
         with self._gate:
             return self._executing
 
-    # LLM: 成功领取后必须沿_process执行原完成/失败写入，空队列不产生任务状态；未知结果立即脱敏日志，不等stop/wait。
-    # 函数用途: 领取并处理最多一条消息。
+    @property
+    def ready(self) -> bool:
+        with self._gate:
+            return not self._stop.is_set() and self._claim_errors == 0
+
+    @property
+    def last_claim_at(self) -> float | None:
+        with self._gate:
+            return self._last_claim_at
+
     def run_once(self) -> bool:
         with self._gate:
-            if self._stop.is_set() or self._pending is not None:
+            if self._stop.is_set() or self._executing:
                 return False
-            self._pending = {'message_id': None, 'phase': 'claiming'}
+            attempt = self._claim_attempt
+            if self._pending is not None and attempt is None:
+                return False
+            if attempt is None:
+                self._pending = {'message_id': None, 'phase': 'claiming'}
             self._executing = True
-        # claim准入在同一短门内先于stop线性化；已准入但尚未返回的DB调用属于在途，不持门做IO。
         try:
-            msg = self._queue.claim(lease_seconds=self._lease)
-            if msg is None:
-                with self._gate:
-                    self._pending = None
-                return False
+            msg, started = self._claim(attempt)
             with self._gate:
-                self._pending = {'message_id': msg.id, 'attempt': msg.attempts, 'phase': 'processing'}
-            self._process(msg)
+                self._claim_attempt = None
+                self._claim_errors = 0
+                self._pending = None if msg is None else {
+                    'message_id': msg.id, 'attempt': msg.attempts, 'phase': 'processing'}
+                if msg is not None:
+                    self._last_claim_at = time.time()
+            if msg is None:
+                return False
+            self._process(msg, started)
             if self.in_flight is not None:
                 self._log_pending('UnconfirmedAcknowledgment')
             return True
         except Exception as exc:
             with self._gate:
-                self._pending = {**(self._pending or {}), 'phase': 'settlement_unknown', 'error_type': type(exc).__name__}
-                self._stop.set()
+                self._pending = {**(self._pending or {}), 'phase': 'settlement_unknown',
+                                 'error_type': type(exc).__name__}
+                if self._claim_attempt is None:
+                    self._stop.set()
+                else:
+                    self._claim_errors += 1
             self._log_pending(type(exc).__name__)
             return True
         finally:
             with self._gate:
                 self._executing = False
+
+    def _claim(self, attempt: tuple[str, float] | None) -> tuple[ClaimedMessage | None, float]:
+        if attempt is not None:
+            token, started = attempt
+            msg = self._reconcile_claim(token)
+        else:
+            started = time.monotonic()
+            if not callable(self._reconcile_claim):
+                # 原队列/测试替身没有按 token 回读能力，错误时保留未决责任。
+                return self._queue.claim(lease_seconds=self._lease), started
+            token = uuid.uuid4().hex
+            with self._gate:
+                self._claim_attempt = (token, started)
+            try:
+                msg = self._queue.claim(lease_seconds=self._lease, claim_token=token)
+            except _CLAIM_CONTENTION:
+                # 队列已证明无提交，调度器按空轮的有界间隔让出争用。
+                return None, started
+        if msg is not None and msg.claim_token != token:
+            raise RuntimeError('QUEUE_CLAIM_EPOCH_MISMATCH: 本次领取未交给 handler，需按原 token 核查')
+        return msg, started
 
     # LLM: 只记录类型/阶段/消息ID与attempt；不含payload、claim token、异常正文或traceback，不改变持久确认事实。
     # 函数用途: 在无人等待的后台消费者退出前输出机器可读故障诊断。
@@ -139,39 +268,97 @@ class QueueWorker:
         _LOGGER.error('queue_worker_settlement_unknown', extra={
             'event': 'queue_worker_settlement_unknown', 'phase': pending.get('phase'),
             'message_id': pending.get('message_id'), 'attempt': pending.get('attempt'),
-            'error_type': error_type})
+            'error_type': error_type, 'action': (
+                'reconcile_claim_before_dispatch' if self._claim_attempt is not None
+                else 'inspect_settlement_before_replay'),
+        })
 
-    # LLM: 心跳覆盖handler与complete/fail；finally等待心跳真正退出，池的alive判断包含这段清理。
-    # 函数用途: 执行一条消息并提交原队列结果。
-    def _process(self, msg: ClaimedMessage) -> None:
-        hb = _Heartbeat(self._queue, msg.claim_token, self._lease)
-        self._heartbeat = hb
-        confirmed = False
+    def _record_deferred_delivery(self, msg: ClaimedMessage, reason: str, error: Exception | None = None) -> None:
+        _LOGGER.warning('queue_delivery_deferred', extra={
+            'event': 'queue_delivery_deferred', 'message_id': msg.id, 'attempt': msg.attempts,
+            'reason': reason, 'error_type': type(error).__name__ if error is not None else None,
+            'action': 'reconcile_persisted_delivery_after_lease_expiry',
+        })
+
+    def _process_fenced(self, msg: ClaimedMessage, delivery: DeliveryContext) -> None:
         try:
-            hb.start()
-            try:
-                self._handler(msg.payload)
-            except Exception as exc:
-                confirmed = self._queue.fail(msg.claim_token, error=f'{type(exc).__name__}: {exc}') is True
+            ack = self._fenced_handler(msg.payload, delivery)
+        except LostDeliveryLease:
+            if delivery.is_active():
+                raise
+            self._record_deferred_delivery(msg, 'lease_revoked')
+            return
+        if ack is DeliveryAck.UNKNOWN or not delivery.is_active():
+            # 持久出站账负责对账，立即 fail 会把不确定的发送视为可盲重试。
+            self._record_deferred_delivery(msg, 'delivery_unknown' if ack is DeliveryAck.UNKNOWN else 'lease_revoked')
+            return
+        if not isinstance(ack, (DeliveryAck, DeliveryDefer)):
+            raise ValueError('DELIVERY_ACK_INVALID: handler 必须返回 DeliveryAck 或 DeliveryDefer，确认未提交')
+        try:
+            if ack is DeliveryAck.CONFIRMED:
+                settled = self._queue.complete(msg.claim_token)
+            elif ack is DeliveryAck.RECONCILE:
+                settled = self._queue.fail(
+                    msg.claim_token, retryable=False, error='DELIVERY_RECONCILIATION_REQUIRED')
+            elif isinstance(ack, DeliveryDefer):
+                settled = self._queue.defer_capacity(
+                    msg.claim_token, not_before_ms=ack.not_before_ms, reason_code=ack.reason_code)
             else:
-                # 完成确认失败是未知结果，绝不将已成功的handler重新归为业务失败。
-                confirmed = self._queue.complete(msg.claim_token) is True
+                settled = self._queue.fail(msg.claim_token, error='DELIVERY_RETRY')
+        except Exception as exc:
+            # 已落账的发送或明确无效果可以交回持久恢复，当前槽不用永久退出。
+            self._record_deferred_delivery(msg, 'queue_ack_unconfirmed', exc)
+        else:
+            if settled is not True:
+                self._record_deferred_delivery(msg, 'queue_ack_not_applied')
+
+    def _process(self, msg: ClaimedMessage, started: float) -> None:
+        delivery = DeliveryContext(msg, started + _safe_lease_seconds(self._lease))
+        hb = _Heartbeat(self._queue, delivery, self._lease)
+        with self._gate:
+            self._heartbeat = hb
+        resolved = False
+        try:
+            if not delivery.is_active():
+                # 对账返回时保守执行期限已过，交由原过期恢复，无业务副作用。
+                resolved = True
+                return
+            hb.start()
+            if callable(self._fenced_handler):
+                self._process_fenced(msg, delivery)
+                resolved = True
+            else:
+                try:
+                    self._handler(msg.payload)
+                except Exception as exc:
+                    if delivery.is_active():
+                        resolved = self._queue.fail(
+                            msg.claim_token, error=f'HANDLER_RAISED: {type(exc).__name__}，按队列退避重试或检查死信') is True
+                else:
+                    if delivery.is_active():
+                        resolved = self._queue.complete(msg.claim_token) is True
         finally:
+            delivery._revoke()
             hb.stop()
-            if hb.ident is not None:
-                hb.join(timeout=None if self._deadline is None else max(0.0, self._deadline - time.monotonic()))
             with self._gate:
-                if confirmed and not hb.is_alive():
+                deadline = self._deadline
+            if hb.ident is not None:
+                hb.join(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+            with self._gate:
+                if resolved and not hb.is_alive():
                     self._pending = None
                 else:
-                    self._pending = {**(self._pending or {}), 'phase': 'heartbeat_unfinished' if confirmed else 'settlement_unknown'}
+                    self._pending = {**(self._pending or {}), 'phase': 'heartbeat_unfinished' if resolved else 'settlement_unknown'}
                     self._stop.set()
 
-    # LLM: stop只在两次领取之间生效；当前handler仍由心跳保护直到持久提交。
-    # 函数用途: 持续处理消息，空闲时可立即被停止事件唤醒。
     def run_forever(self) -> None:
         while not self._stop.is_set():
-            if not self.run_once():
+            worked = self.run_once()
+            if self._claim_errors:
+                # 一个槽只对账同一次领取，故障期间不换 token 盲派新活。
+                delay = min(10.0, self._poll * 2 ** min(self._claim_errors, 5))
+                self._stop.wait(delay * random.uniform(0.75, 1.0))
+            elif not worked:
                 self._stop.wait(self._poll)
 
     # LLM: 不写complete或fail，不丢弃在途claim。
@@ -204,12 +391,22 @@ class WorkerPool:
             self._threads.append(thread)
             self._worker_threads[worker] = thread
 
+    def health(self) -> dict:
+        live = [worker for worker, thread in self._worker_threads.items() if thread.is_alive()]
+        last_claims = (worker.last_claim_at for worker in self._pool)
+        return {'desired_consumers': len(self._pool), 'live_consumers': len(live),
+                'ready_consumers': sum(worker.ready for worker in live),
+                'last_claim_at': max((claim for claim in last_claims if claim is not None), default=None)}
+
+    def request_stop(self, *, deadline: float) -> None:
+        for worker in self._pool:
+            worker.stop(deadline=deadline)
+
     # LLM: deadline可由进程层传入以共享总预算；超时不取消handler、不停其心跳、不清空活线程。
     # 函数用途: 请求停止领取，并在一份总预算内等待所有消费者。
     def stop(self, timeout: float = 5.0, *, deadline: float | None = None) -> DrainReport:
         until = time.monotonic() + max(0.0, timeout) if deadline is None else deadline
-        for worker in self._pool:
-            worker.stop(deadline=until)
+        self.request_stop(deadline=until)
         for thread in self._threads:
             thread.join(timeout=max(0.0, until - time.monotonic()))
         for worker in self._pool:
@@ -221,46 +418,99 @@ class WorkerPool:
         return DrainReport(unfinished == 0, unfinished, until, tuple(value for worker, value in pending))
 
 
-# LLM: 周期回收仍沿原recover_stale/purge_old，退出事件不冒充任务终态，也不与Thread内部方法重名。
-# 类用途: 回收过期租约与到期终态队列行。
 class StaleReaper(threading.Thread):
-    # LLM: 不做队列IO，启动后按原周期执行维护。
-    # 函数用途: 准备租约回收及保留期参数。
-    def __init__(self, queue: IngressQueue, *, interval: float = 30.0, purge_interval: float = 3600.0, retention_days: float = 7.0) -> None:
+    """按过期水位分批维护，由队列的持久围栏裁决每一行。"""
+
+    def __init__(
+        self, queue: IngressQueue, *, interval: float = 30.0, purge_interval: float = 3600.0,
+        retention_days: float = 7.0, batch_size: int = 500, round_budget: float = 2.0,
+    ) -> None:
         super().__init__(daemon=True)
+        if min(interval, purge_interval, batch_size, round_budget) <= 0:
+            raise ValueError('QUEUE_MAINTENANCE_INVALID: 周期、批量和时限必须大于 0，维护尚未启动')
         self._queue = queue
         self._interval = interval
-        self._purge_every = max(1, round(purge_interval / max(1.0, interval)))
+        self._purge_interval = purge_interval
         self._retention_ms = int(retention_days * 86_400_000)
+        self._batch_size = batch_size
+        self._round_budget = round_budget
         self._stop_event = threading.Event()
-        self._tick = 0
+        self._state_lock = threading.Lock()
+        self._state: dict = {'oldest_expired_ms': None, 'oldest_purgeable_ms': None,
+                             'recover_error': None, 'purge_error': None}
 
-    # LLM: 维护错误不杀死本线程，下一节拍继续；不隐式更改原队列状态机。
-    # 函数用途: 周期运行队列维护直到明确停止。
+    def health(self) -> dict:
+        with self._state_lock:
+            return {'reaper_alive': self.is_alive(), **self._state}
+
     def run(self) -> None:
-        while not self._stop_event.wait(self._interval):
-            self._tick += 1
-            self._safe_recover()
-            if self._tick % self._purge_every == 0:
-                self._safe_purge()
+        next_purge = time.monotonic() + self._purge_interval
+        delay = self._interval
+        while not self._stop_event.wait(delay * random.uniform(0.8, 1.0)):
+            recover_more = self._safe_recover()
+            if self._retention_ms > 0 and time.monotonic() >= next_purge and not self._stop_event.is_set():
+                purge_more = self._safe_purge()
+                next_purge = time.monotonic() + (self._interval if purge_more else self._purge_interval)
+            delay = min(self._interval, 1.0) if recover_more else self._interval
 
-    # LLM: 只调用原恢复方法，瞬时异常留待下一拍，不报告恢复成功。
-    # 函数用途: 安全尝试一次过期租约回收。
-    def _safe_recover(self) -> None:
+    def _safe_recover(self) -> bool:
         try:
-            self._queue.recover_stale()
-        except Exception:
-            pass
+            read_age = getattr(self._queue, 'oldest_expired_age_ms', None)
+            if callable(read_age):
+                age = read_age()
+                more = self._drain_batches(self._queue.recover_stale, limit=self._limit_for_age(age))
+                with self._state_lock:
+                    self._state['oldest_expired_ms'] = age
+            else:
+                self._queue.recover_stale()
+                more = False
+        except Exception as exc:
+            self._record_error('recover', exc)
+            return False
+        with self._state_lock:
+            self._state['recover_error'] = None
+        return more
 
-    # LLM: 原保留期限与删除权威不变，失败不伪造已清理数量。
-    # 函数用途: 安全尝试一次过期终态清理。
-    def _safe_purge(self) -> None:
+    def _safe_purge(self) -> bool:
         try:
-            self._queue.purge_old(retention_ms=self._retention_ms)
-        except Exception:
-            pass
+            read_age = getattr(self._queue, 'oldest_purgeable_age_ms', None)
+            age = read_age(retention_ms=self._retention_ms) if callable(read_age) else None
+            more = self._drain_batches(self._queue.purge_old, limit=self._limit_for_age(age),
+                                       retention_ms=self._retention_ms)
+            with self._state_lock:
+                self._state['oldest_purgeable_ms'] = age
+        except Exception as exc:
+            self._record_error('purge', exc)
+            return False
+        with self._state_lock:
+            self._state['purge_error'] = None
+        return more
 
-    # LLM: 仅设置线程退出事件，调用方必须join判断是否结束。
-    # 函数用途: 停止后续维护节拍。
+    def _limit_for_age(self, age: int | None) -> int:
+        interval_ms = max(1, int(self._interval * 1000))
+        return self._batch_size * min(4, 1 + (age or 0) // interval_ms)
+
+    def _drain_batches(self, operation: Callable[..., int], *, limit: int, **kwargs: int) -> bool:
+        deadline = time.monotonic() + self._round_budget
+        for _ in range(8):
+            if self._stop_event.is_set():
+                return False
+            if operation(limit=limit, **kwargs) < limit:
+                return False
+            if time.monotonic() >= deadline:
+                break
+        return True
+
+    def _record_error(self, operation: str, error: Exception) -> None:
+        kind = type(error).__name__
+        with self._state_lock:
+            self._state[f'{operation}_error'] = kind
+            watermark = 'oldest_expired_ms' if operation == 'recover' else 'oldest_purgeable_ms'
+            self._state[watermark] = None
+        _LOGGER.error('queue_maintenance_failed', extra={
+            'event': 'queue_maintenance_failed', 'operation': operation, 'error_type': kind,
+            'action': 'check_database_then_resume_on_next_tick',
+        })
+
     def stop(self) -> None:
         self._stop_event.set()

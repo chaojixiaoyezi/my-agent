@@ -1,51 +1,228 @@
-"""USD 成本台账(审计 #19):按 run/tenant 累计真实花费,支撑"公司 X 本月花多少钱"审计/计费。
-
-纯观测累加(不挡请求),与 UsdBudget(窗口熔断)互补:一个回答"花了多少",一个"别超额"。线程安全。
-tenant 维度由客户数天然有界;run 维度按 FIFO 上界逐出最旧(防长跑无界,与审计 #16 同律)。
-在途内存累加 + 查询;落库做长期计费报表是更大的集成,留专项(本类提供累加核心 + 查询)。
-"""
+"""本地估算成本观测。租户/UTC 日聚合可以持久化，run 明细仅保留近期数据。"""
 
 from __future__ import annotations
 
+import math
+import sqlite3
 import threading
+import time
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 
-# 成本账本最多保留的 run 维度记录条数；超出逐出最旧（运行级成本是短期观测）。
-_MAX_RUN_COUNT = 10000  # run 维度水位:超过逐出最旧(运行级成本是短期观测,不长期留)
+from ..observability.metrics import record_cost_accounting_issue
+
+_MAX_RUN_COUNT = 10_000
+_MAX_TENANT_COUNT = 5_000
+_MAX_PENDING_DAYS = 5_000
+_BATCH_READY_DAYS = 256
+_BATCH_DELAY_SECONDS = 0.015
 
 
 class CostLedger:
-    def __init__(self, *, max_runs: int = _MAX_RUN_COUNT) -> None:
-        self._tenant_usd: dict[str, float] = {}
+    def __init__(self, *, max_runs: int = _MAX_RUN_COUNT, max_tenants: int = _MAX_TENANT_COUNT,
+                 database: Path | None = None) -> None:
+        self._tenant_usd: OrderedDict[str, float] = OrderedDict()
         self._run_usd: dict[str, float] = {}
         self._max_runs = max(1, int(max_runs))
+        self._max_tenants = max(1, int(max_tenants))
+        self._database = database.absolute() if database is not None else None
+        self._total = 0.0
+        self._tenant_evicted = False
+        self._run_evicted = False
+        self._persistence_errors = 0
+        self._persistence_error = ""
+        self._pending: dict[tuple[str, str], float] = {}
+        self._pending_records = 0
+        self._inflight_records = 0
+        self._writer = None
+        self._flush_requested = False
+        self._started_at = time.time()
         self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+
+    @contextmanager
+    def _connect(self):
+        from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
+
+        path = self._database
+        with _projection_directory(path) as (_, verify):
+            identity = _regular_identity(path, require_owner=True)
+            _verify_sidefiles(path)
+            connection = sqlite3.connect(path, timeout=0.025)
+            try:
+                verify()
+                if identity is not None and _regular_identity(path, require_owner=True) != identity:
+                    raise ValueError("cost ledger database changed before write")
+                _verify_sidefiles(path)
+                connection.execute("PRAGMA journal_size_limit=4194304")
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        connection.execute("CREATE TABLE IF NOT EXISTS cost_totals "
+                                           "(tenant TEXT, day TEXT, usd REAL NOT NULL, PRIMARY KEY (tenant, day)) "
+                                           "WITHOUT ROWID")
+                        connection.execute("PRAGMA user_version=1")
+                elif version != 1:
+                    raise ValueError("unsupported local cost ledger schema version")
+                yield connection
+            finally:
+                connection.close()
+
+    def _persist(self, batch: dict[tuple[str, str], float]) -> None:
+        tenants: dict[str, float] = {}
+        for (tenant, _day), cost_usd in batch.items():
+            tenants[tenant] = tenants.get(tenant, 0.0) + cost_usd
+        rows = [(tenant, day, cost) for (tenant, day), cost in batch.items()]
+        rows.extend((tenant, "", cost) for tenant, cost in tenants.items())
+        rows.append(("", "", sum(tenants.values())))
+        with self._connect() as connection, connection:
+            # 空日期是租户生命周期累计，空租户/日期是账本总计。所有明细和汇总随同一事务提交。
+            connection.executemany(
+                "INSERT INTO cost_totals (tenant, day, usd) VALUES (?, ?, ?) "
+                "ON CONFLICT (tenant, day) DO UPDATE SET usd=usd+excluded.usd", rows,
+            )
+
+    def _write_pending(self) -> None:
+        while True:
+            with self._condition:
+                if not self._pending:
+                    self._writer = None
+                    self._condition.notify_all()
+                    return
+                self._condition.wait_for(
+                    lambda: self._flush_requested or len(self._pending) >= _BATCH_READY_DAYS,
+                    timeout=_BATCH_DELAY_SECONDS,
+                )
+                batch, self._pending = self._pending, {}
+                self._inflight_records, self._pending_records = self._pending_records, 0
+                self._flush_requested = False
+            error_code = ""
+            try:
+                self._persist(batch)
+            except Exception as error:  # noqa: BLE001 - 后台观测写失败按批次留结构化覆盖
+                error_code = getattr(error, "sqlite_errorname", None) or type(error).__name__
+            finally:
+                with self._condition:
+                    affected = self._inflight_records
+                    if error_code:
+                        self._persistence_errors += affected
+                        self._persistence_error = error_code
+                    self._inflight_records = 0
+                    self._condition.notify_all()
+                if error_code:
+                    record_cost_accounting_issue("write_error", affected)
+
+    def _enqueue_cost_locked(self, key: tuple[str, str], cost_usd: float) -> None:
+        if key not in self._pending and len(self._pending) >= _MAX_PENDING_DAYS:
+            self._persistence_errors += 1
+            self._persistence_error = "COST_BATCH_CAPACITY"
+            record_cost_accounting_issue("batch_capacity")
+            return
+        self._pending[key] = self._pending.get(key, 0.0) + cost_usd
+        self._pending_records += 1
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._write_pending, name="local-cost-ledger", daemon=False)
+            try:
+                self._writer.start()
+            except RuntimeError:
+                self._writer = None
+                self._persistence_errors += self._pending_records
+                self._persistence_error = "COST_WRITER_START_FAILED"
+                record_cost_accounting_issue("writer_start_failed", self._pending_records)
+                self._pending.clear()
+                self._pending_records = 0
+        if len(self._pending) >= _BATCH_READY_DAYS:
+            self._condition.notify_all()
 
     def record(self, cost_usd: float, *, tenant: str = "", run_id: str = "") -> None:
-        """累加一次调用的 USD 成本到 tenant / run(任一为空则该维度不计)。非正成本忽略。"""
-        if cost_usd <= 0:
+        """忽略非正或非有限成本。运行内存与持久观测各自保留可核实的覆盖范围。"""
+        if not math.isfinite(cost_usd) or cost_usd <= 0:
             return
-        with self._lock:
+        day = datetime.now(timezone.utc).date().isoformat() if self._database is not None and tenant else None
+        with self._condition:
             if tenant:
-                self._tenant_usd[tenant] = self._tenant_usd.get(tenant, 0.0) + cost_usd
+                self._total += cost_usd
+                if self._database is None:
+                    self._tenant_usd[tenant] = self._tenant_usd.get(tenant, 0.0) + cost_usd
+                    self._tenant_usd.move_to_end(tenant)
+                    if len(self._tenant_usd) > self._max_tenants:
+                        self._tenant_usd.popitem(last=False)
+                        self._tenant_evicted = True
+                else:
+                    self._enqueue_cost_locked((tenant, day), cost_usd)
             if run_id:
                 self._record_run_locked(run_id, cost_usd)
 
+    def flush(self, *, timeout: float = 0.5) -> bool:
+        """有界等待已排队的写入结算。成功只表示队列清空，失败批次另见 coverage。"""
+        with self._condition:
+            if self._pending:
+                self._flush_requested = True
+                self._condition.notify_all()
+            return self._condition.wait_for(
+                lambda: not self._pending_records and not self._inflight_records, timeout=timeout)
+
     def _record_run_locked(self, run_id: str, cost_usd: float) -> None:
         if run_id not in self._run_usd and len(self._run_usd) >= self._max_runs:
-            self._run_usd.pop(next(iter(self._run_usd)))  # FIFO 逐出最旧 run(防无界)
+            self._run_usd.pop(next(iter(self._run_usd)))
+            self._run_evicted = True
         self._run_usd[run_id] = self._run_usd.get(run_id, 0.0) + cost_usd
 
+    def _persisted_cost(self, tenant: str, day: str) -> float:
+        from ..io.readonly_sqlite import readonly_sqlite_connection
+
+        if not self.flush():
+            raise TimeoutError("local cost ledger still has pending records; inspect coverage and retry the read")
+        if not self._database.exists():
+            return 0.0
+        with readonly_sqlite_connection(self._database, timeout=0.025) as connection:
+            row = connection.execute(
+                "SELECT usd FROM cost_totals WHERE tenant=? AND day=?", (tenant, day)).fetchone()
+        return row[0] if row else 0.0
+
     def tenant_cost(self, tenant: str) -> float:
+        if self._database is not None:
+            return self._persisted_cost(tenant, "") if tenant else 0.0
         with self._lock:
             return self._tenant_usd.get(tenant, 0.0)
+
+    def tenant_day_cost(self, tenant: str, day: date) -> float | None:
+        if self._database is None or not tenant:
+            return None
+        return self._persisted_cost(tenant, day.isoformat())
 
     def run_cost(self, run_id: str) -> float:
         with self._lock:
             return self._run_usd.get(run_id, 0.0)
 
     def total_cost(self) -> float:
+        if self._database is not None:
+            return self._persisted_cost("", "")
         with self._lock:
-            return sum(self._tenant_usd.values())
+            return self._total
+
+    def coverage(self) -> dict:
+        """进程内覆盖标识。按 run 的历史在新进程开始或淘汰后可能缺失。"""
+        with self._lock:
+            pending_records = self._pending_records + self._inflight_records
+            return {
+                "process_started_at": self._started_at,
+                "run_scope": "process",
+                "run_evicted": self._run_evicted,
+                "tenant_scope": "persisted" if self._database is not None else "process",
+                "tenant_evicted": self._tenant_evicted,
+                "process_status": "partial" if pending_records or self._persistence_errors or self._tenant_evicted
+                or self._run_evicted else "complete",
+                "process_persistence_errors": self._persistence_errors,
+                "last_persistence_error_code": self._persistence_error or None,
+                "pending_records": pending_records,
+            }
 
 
 _GLOBAL_LEDGER: CostLedger | None = None
@@ -53,8 +230,7 @@ _GLOBAL_LOCK = threading.Lock()
 
 
 def global_cost_ledger() -> CostLedger:
-    """进程级全局成本台账(审计 #19/#2):agent_core 热路径与 worker 平面都往它记真实 USD 成本,
-    统一回答"某租户/run 花了多少钱"。懒创建,线程安全。"""
+    """进程级全局成本账本。"""
     global _GLOBAL_LEDGER
     with _GLOBAL_LOCK:
         if _GLOBAL_LEDGER is None:
@@ -62,8 +238,19 @@ def global_cost_ledger() -> CostLedger:
         return _GLOBAL_LEDGER
 
 
+def local_cost_ledger(metrics_dir: Path) -> CostLedger:
+    """调用者只传部署已解析的宿主指标目录，不从 owner 名或请求文本重建路径。"""
+    with _GLOBAL_LOCK:
+        return _local_cost_ledger(metrics_dir)
+
+
+@lru_cache(maxsize=8)
+def _local_cost_ledger(metrics_dir: Path) -> CostLedger:
+    return CostLedger(database=metrics_dir / "local-model-cost.sqlite3")
+
+
 def reset_global_cost_ledger_for_test() -> None:
-    """测试钩子:清空全局成本台账。"""
+    """测试独占进程级观测，不混入宿主持久化账本。"""
     global _GLOBAL_LEDGER
     with _GLOBAL_LOCK:
-        _GLOBAL_LEDGER = None
+        _GLOBAL_LEDGER = CostLedger()

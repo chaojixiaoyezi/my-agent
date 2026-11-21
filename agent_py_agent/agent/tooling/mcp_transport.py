@@ -65,6 +65,9 @@ class MCPTransport:
         self.server_info: dict[str, Any] = {}
         self.capabilities: dict[str, Any] = {}
         self.request_lock = threading.Lock()
+        self.request_condition = threading.Condition()
+        self._parallel_requests = 0
+        self._serial_reserved = False
         self.write_lock = threading.Lock()
         self.admission_lock = threading.Lock()
         self.cleanup_lock = threading.Lock()
@@ -125,31 +128,61 @@ class MCPTransport:
         close_finished_streams(self)
         return receipt
 
-    # LLM: 请求排队失败尚未发送；send 的部分写入未知不得降级，发出后丢响应仍未知；权限只沿同次请求传递。
-    # 函数用途: 发送带 ID 的请求，保存真实发送边界并清理在途状态，避免停用旧连接留下虚假的未知操作。
+    @contextmanager
+    def _request_lane(self, deadline: float, *, parallel_safe: bool):
+        """独立查询可并行，有状态请求保留独占响应顺序。"""
+        lock = (nullcontext() if parallel_safe else
+                bounded_mcp_lock(self.request_lock, deadline, closed=self.inbox.closed))
+        with lock:
+            with self.request_condition:
+                if not parallel_safe:
+                    self._serial_reserved = True
+                try:
+                    while (self._serial_reserved if parallel_safe else self._parallel_requests > 0):
+                        require_mcp_wait(deadline, self.inbox.closed)
+                        self.request_condition.wait(min(0.05, max(0, deadline - time.monotonic())))
+                    require_mcp_wait(deadline, self.inbox.closed)
+                except BaseException:
+                    if not parallel_safe:
+                        self._serial_reserved = False
+                        self.request_condition.notify_all()
+                    raise
+                if parallel_safe:
+                    self._parallel_requests += 1
+            try:
+                yield
+            finally:
+                with self.request_condition:
+                    if parallel_safe:
+                        self._parallel_requests -= 1
+                        if not self._parallel_requests:
+                            self.request_condition.notify_all()
+                    else:
+                        self._serial_reserved = False
+                        self.request_condition.notify_all()
+
     def request(self, method: str, params: dict[str, Any], *, timeout: float,
-                authority_check: Callable[[], None] | None = None) -> Any:
+                authority_check: Callable[[], None] | None = None, parallel_safe: bool = False) -> Any:
         deadline = time.monotonic() + max(0.01, timeout)
         sent = False
         try:
-            with bounded_mcp_lock(self.request_lock, deadline, closed=self.inbox.closed):
-                req_id = self._next_id
-                self._next_id += 1
+            with self._request_lane(deadline, parallel_safe=parallel_safe):
                 with self.inbox.condition:
-                    self.inbox.pending.add(req_id)
+                    req_id = self._next_id
+                    self._next_id += 1
+                    pending = self.inbox.register(req_id, deadline)
                 try:
                     self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
                               deadline=deadline, authority_check=authority_check)
                     sent = True
-                    return self.inbox.await_response(req_id, method, deadline)
+                    return self.inbox.await_response(req_id, pending, method)
                 except MCPError as exc:
                     if sent and method != "initialize" and exc.code in {"MCP_CANCELLED", "MCP_TIMEOUT"}:
+                        self.inbox.discard(req_id)
                         self.cancel_request(req_id, exc.code)
                     raise
                 finally:
-                    with self.inbox.condition:
-                        self.inbox.pending.discard(req_id)
-                        self.inbox.responses.pop(req_id, None)
+                    self.inbox.discard(req_id)
         except MCPError as exc:
             if not exc.effect_outcome:
                 exc.effect_outcome = "unknown" if sent else "not_started"
@@ -169,7 +202,7 @@ class MCPTransport:
     # 函数用途: 在连接期限内发出无需等待响应的协议通知。
     def notify(self, method: str, params: dict[str, Any]) -> None:
         deadline = time.monotonic() + self.connect_timeout
-        with bounded_mcp_lock(self.request_lock, deadline, closed=self.inbox.closed):
+        with self._request_lane(deadline, parallel_safe=False):
             self.send({"jsonrpc": "2.0", "method": method, "params": params}, deadline=deadline)
 
     # LLM: 排队后在原资源/本连接短锁内检查同一代；尚未发送的拒绝只结束调用，已创建 writer 的失败须清理原连接。
@@ -191,7 +224,8 @@ class MCPTransport:
                         raise OSError("MCP stdin 不可用")
                     writer = MCPFrameWriter(os.dup(stream.fileno()), payload, self.inbox.name)
                     writer.start()
-                writer.wait(until, self.inbox.closed, allow_cancelled=allow_cancelled)
+                # 一旦开始发帧，先完成原帧；单调用取消不能截断共享流。
+                writer.wait(until, self.inbox.closed, allow_cancelled=True)
             except MCPError as exc:
                 exc.effect_outcome = "not_started" if writer is None else "unknown"
                 if writer is not None:

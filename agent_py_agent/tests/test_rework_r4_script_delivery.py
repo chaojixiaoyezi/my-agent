@@ -56,10 +56,10 @@ class _FeishuIO:
         self.sends.append((path, dict(body)))
         return self.responses.get(body.get('msg_type'), {'code': 0, 'data': {'message_id': f'om_{len(self.sends)}'}})
 
-    # LLM: 签名与 _upload_feishu_bytes 一致；只记录生产代码交来的冻结字节。
+    # LLM: 签名与 _upload_feishu_snapshot 一致；只记录生产代码交来的冻结字节。
     # 函数用途: 记录一次上传并返回合成 file_key。
-    def upload(self, blob, name, *_args):
-        self.uploads.append((name, blob))
+    def upload(self, snapshot, name, *_args):
+        self.uploads.append((name, b''.join(snapshot.iter_chunks())))
         return 'file-key-' + name
 
 
@@ -77,7 +77,7 @@ def _agent(tmp_path, monkeypatch, io, *, provider='feishu'):
         registry = agent.channel_registry
         registry.register_adapter('feishu', adapter, capabilities=registry.capabilities_for('feishu'))
         monkeypatch.setattr(feishu, '_feishu_msg_api_with_retry', io.api)
-        monkeypatch.setattr(feishu, '_upload_feishu_bytes', io.upload)
+        monkeypatch.setattr(feishu, '_upload_feishu_snapshot', io.upload)
     return agent
 
 

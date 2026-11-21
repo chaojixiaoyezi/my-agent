@@ -521,9 +521,10 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
         _submit_media_draft(event, params, text, draft, media)
         return
     _repin_transcript_after_submit(params)
-    _remember_input(params.input_area, text)
-    _reset_input_after_submit(params)
-    _reset_exit_arms(params)
+    if active_agent_id or text.startswith("/"):
+        _remember_input(params.input_area, text)
+        _reset_input_after_submit(params)
+        _reset_exit_arms(params)
     if active_agent_id and text == "/stop":
         _dispatch_agent_interrupt(event, params, active_agent_id)
         _restore_stash_after_submit(params)
@@ -551,12 +552,20 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
         return
     if _dispatch_tui_slash_input(event, params, text):
         return
-    if _tui_submit_active_turn_input(params, text, display_text=display_text):
-        _restore_stash_after_submit(params)
-        event.app.invalidate()
-        return
-    _tui_enqueue_job(params, text, display_text=display_text)
+    sent_active = _tui_submit_active_turn_input(params, text, display_text=display_text)
+    if not sent_active:
+        if _tui_enqueue_job(params, text, display_text=display_text) is False:
+            if text.startswith("/"):
+                _set_input_draft(params, draft)
+            event.app.invalidate()
+            return
+    if not text.startswith("/"):
+        _remember_input(params.input_area, text)
+        _reset_input_after_submit(params)
+        _reset_exit_arms(params)
     _restore_stash_after_submit(params)
+    if sent_active:
+        event.app.invalidate()
 
 
 # LLM: 同一媒体选项先持久投递当前回合；只有无活动目标才排新任务，outbox失败保草稿，不另造消息。
@@ -567,7 +576,11 @@ def _submit_media_draft(event, params, text, draft, media):
     options = replace(_tui_execution_options(params, include_chat_style=True), input_media=media)
     try:
         if not _tui_submit_active_turn_input(params, text, display_text=draft.text.strip(), execution_options=options):
-            _tui_enqueue_job(params, text, display_text=draft.text.strip(), execution_options=options, inject_complete=True)
+            if _tui_enqueue_job(
+                params, text, display_text=draft.text.strip(), execution_options=options, inject_complete=True,
+            ) is False:
+                event.app.invalidate()
+                return
     except Exception:
         _required_tui_runtime(params).set_notice("附件消息无法保存，未发送；正文和附件草稿已保留。", duration_seconds=4)
         event.app.invalidate()

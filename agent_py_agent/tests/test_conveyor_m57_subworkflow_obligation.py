@@ -132,7 +132,9 @@ def test_missing_child_is_unknown(workflow_chain, missing_id):
         step.subworkflow_run_id = ''
         engine.store.save_step_result(parent.workflow_run_id, step)
     else:
-        (engine.store.run_dir(child.workflow_run_id) / 'run.json').unlink()
+        folder = engine.store.run_dir(child.workflow_run_id)
+        (folder / 'publication.sqlite3').unlink()
+        (folder / 'run.json').unlink()
     result = engine.resume_workflow_run(parent.workflow_run_id)
     assert result.status == 'failed' and result.effect_outcome == 'unknown'
     assert result.steps[0].error_code == 'WORKFLOW_SUBWORKFLOW_CHILD_MISSING'

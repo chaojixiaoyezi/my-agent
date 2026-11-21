@@ -28,7 +28,7 @@ from ..assets.workflow_store import (
     normalize_workflow_asset_id,
 )
 from ..common.cache_freshness import cache_entry_trustworthy
-from ..common.nofollow_fs import _supports_dir_fd, read_bytes_beneath, read_text_beneath
+from ..common.nofollow_fs import read_bytes_beneath, read_text_beneath
 from ..conversation.business_spaces import BusinessSpaceService
 from .business_scope import (
     WorkflowPolicyRefusal,
@@ -664,6 +664,7 @@ class WorkflowReferenceReader:
         complete = True
         try:
             if self.owner_home is not None:
+                runs = WorkflowRunStore(self.owner_home)
                 runs_root = self.owner_home / "data" / "workflow_runs"
                 index_path = self.owner_home / "data" / "workflow_run_index.sqlite3"
                 found_run_ids: set[str] = set()
@@ -677,12 +678,11 @@ class WorkflowReferenceReader:
                             target_id, active_statuses=_active_run_statuses, limit=_max_blockers_page
                         )
                         if _needs_open_ref_backfill(probe):
-                            backfill_store = WorkflowRunStore(self.owner_home)
                             for _ in range(_max_open_ref_backfill_batches):
                                 if not _needs_open_ref_backfill(probe):
                                     break
                                 # 只运行无锁 backfill（推进 open_ref_scan 与 legacy），绝不在读口/资产锁内 replay(pending) 抢 run_store._lock。
-                                idx.backfill(backfill_store)
+                                idx.backfill(runs)
                                 next_probe = idx.open_reference_probe(
                                     target_id, active_statuses=_active_run_statuses, limit=_max_blockers_page
                                 )
@@ -704,16 +704,13 @@ class WorkflowReferenceReader:
                             and not probe["truncated"]
                         )
                         candidates = list(dict.fromkeys([*probe["candidate_ids"], *pending_ids, *legacy_ids]))
-                        retries = 2 if _supports_dir_fd() else 0
                         for r_id in candidates[: _max_blockers_page * 2]:
-                            raw_bytes = read_bytes_beneath(
-                                self.owner_home, ("data", "workflow_runs", r_id, "run.json"), snapshot_retries=retries
-                            )
-                            if raw_bytes is None:
+                            try:
+                                data = runs._read(r_id, "run.json", concurrent_publication=True)
+                            except FileNotFoundError:
                                 if r_id in pending_ids:
                                     complete = False
                                 continue
-                            data = json.loads(raw_bytes.decode("utf-8"))
                             record = _decode_run(data)
                             if record.workflow_run_id != r_id:
                                 complete = False
@@ -727,7 +724,6 @@ class WorkflowReferenceReader:
                 if not index_queried_ok and runs_root.exists() and runs_root.is_dir():
                     scanned = 0
                     max_scan = _max_blockers_page
-                    retries = 2 if _supports_dir_fd() else 0
                     for entry in runs_root.iterdir():
                         if scanned >= max_scan:
                             complete = False
@@ -737,13 +733,11 @@ class WorkflowReferenceReader:
                             continue
                         if entry.name in found_run_ids:
                             continue
-                        raw_bytes = read_bytes_beneath(
-                            self.owner_home, ("data", "workflow_runs", entry.name, "run.json"), snapshot_retries=retries
-                        )
-                        if raw_bytes is None:
+                        try:
+                            data = runs._read(entry.name, "run.json", concurrent_publication=True)
+                        except FileNotFoundError:
                             complete = False
                             continue
-                        data = json.loads(raw_bytes.decode("utf-8"))
                         record = _decode_run(data)
                         if record.workflow_run_id != entry.name:
                             complete = False

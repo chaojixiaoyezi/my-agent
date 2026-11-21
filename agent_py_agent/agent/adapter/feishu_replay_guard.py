@@ -33,7 +33,7 @@ class FeishuReplayGuard:
 
     # LLM: 调用方先验签和验时间；锁内原子去重，期限包含端点且覆盖未来时间戳的整个有效期。
     # 函数用途: 首次记录返回True，重复返回False；回拨到已清理的窗口时保守拒绝。
-    def check_and_record(self, timestamp, nonce, signature, *, now, valid_until):
+    def check_and_record(self, timestamp, nonce, signature, *, now, valid_until, record=True):
         now, valid_until = float(now), float(valid_until)
         expires = max(now + self._window_seconds, valid_until)
         if not all(math.isfinite(value) for value in (now, valid_until, expires)) or valid_until < now:
@@ -47,8 +47,11 @@ class FeishuReplayGuard:
                 deadline = self._entries.pop(old)
                 self._retired_until = max(self._retired_until or deadline, deadline)
             if key in self._entries:
-                self._entries.move_to_end(key)
+                if record:
+                    self._entries.move_to_end(key)
                 return False
+            if not record:
+                return True
             self._entries[key] = expires
             if len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)

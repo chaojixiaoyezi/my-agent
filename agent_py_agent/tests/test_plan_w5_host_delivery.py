@@ -46,8 +46,8 @@ def host_case(tmp_path, monkeypatch):
     case.context = DeliveryContext('feishu', 'oc_original', mode='reply', reply_to='om_original',
         request_id='request-original', idempotency_key='original-key', conversation_id='oc_original')
 
-    def upload(blob, name, *_args):
-        case.uploads.append((name, blob))
+    def upload(snapshot, name, *_args):
+        case.uploads.append((name, b''.join(snapshot.iter_chunks())))
         case.now += 20  # 上传耗时不得进入消息去重窗口。
         return 'upload-' + name
 
@@ -64,7 +64,7 @@ def host_case(tmp_path, monkeypatch):
             raise LostReceipt()
         return {'code': 0, 'data': {'message_id': f'om_out_{len(case.sends)}'}}
 
-    monkeypatch.setattr(feishu, '_upload_feishu_bytes', upload)
+    monkeypatch.setattr(feishu, '_upload_feishu_snapshot', upload)
     monkeypatch.setattr(feishu, '_feishu_msg_api_with_retry', api)
     return case
 

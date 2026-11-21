@@ -206,20 +206,20 @@ def test_cache_lives_in_its_own_file_and_never_rewrites_plaintext_store(tmp_path
     mem = JsonlMemory(tmp_path / "mem.jsonl", embedder=LocalHashingEmbedder(dim=128))
     _seed(mem, ["支付系统迁移计划下季度启动"])
     vectors = tmp_path / VECTOR_FILE
-    before = vectors.read_text(encoding="utf-8") if vectors.exists() else None
+    before = vectors.read_bytes()
+    assert before
 
     mem.search_scoped("支付系统迁移", top_k=3, predicate=_all)
 
     assert (tmp_path / TEXT_CACHE_FILE).exists()
     assert _cache(mem).keys()
     # 检索路径不写含明文的权威向量库：内容与检索前完全一致（写入路径才维护它）。
-    after = vectors.read_text(encoding="utf-8") if vectors.exists() else None
+    after = vectors.read_bytes()
     assert after == before
     # 缓存文件里不含任何明文字段（只存键与向量）。
     assert "支付系统迁移" not in (tmp_path / TEXT_CACHE_FILE).read_text(encoding="utf-8")
-    # 缓存键不进权威向量库的键空间（P14 起条目在快照的 items 里）。
-    if after:
-        assert not [k for k in json.loads(after)["items"] if k.startswith("textcache")]
+    # 通过正常解码验证键空间，无需假定向量快照的物理编码。
+    assert set(VectorStore(vectors).ids()) == {record.entry_id for record in mem.all()}
 
 
 def test_cache_key_binds_fingerprint_and_hides_plaintext(tmp_path) -> None:
@@ -532,17 +532,16 @@ def test_p6_search_only_instance_never_rewrites_plaintext_store(tmp_path) -> Non
 
     writer.remove(victim.entry_id)
     vectors = tmp_path / VECTOR_FILE
-    if vectors.exists():
-        assert victim.entry_id not in json.loads(vectors.read_text(encoding="utf-8"))["items"]
+    assert victim.entry_id not in VectorStore(vectors).ids()
 
     writer.add("user", "客户预算大约五十万元")  # reader 下次检索要现嵌这条 → 触发缓存回写
+    before_recall = vectors.read_bytes()
     reader.search_scoped("团建", top_k=3, predicate=_all)
 
     # 修复点：只做检索的实例只写自己的缓存文件，绝不整文件回写权威向量库。
-    if vectors.exists():
-        data = json.loads(vectors.read_text(encoding="utf-8"))["items"]
-        assert not (victim.entry_id in data and data[victim.entry_id].get("text") == victim.content)
-        assert victim.content not in vectors.read_text(encoding="utf-8")
+    assert vectors.read_bytes() == before_recall
+    assert victim.entry_id not in VectorStore(vectors).ids()
+    assert victim.content.encode() not in before_recall
 
 
 # ---------------------------------------------------------------- H1：健康状态恢复

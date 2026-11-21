@@ -28,6 +28,7 @@ from ..common.request_execution_ports import (
 )
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..concurrency.interrupt import register_interrupt_callback
+from ..llm_scale.admission import ExecutionAuthorityLost, require_execution_authority
 from ..path_access_policy import (
     PathAccessPolicy,
     business_aggregate_paths_from_boundary,
@@ -998,6 +999,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
             interrupt_callback
         ):
             if request.tool_name == "controlled_exec":
+                require_execution_authority()
                 handler_started = True
                 _notify_handler_started(request)
                 result = execute_controlled_exec_tool(
@@ -1010,6 +1012,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
                 )
             else:
                 params = _tool_params_with_runtime_boundary(request)
+                require_execution_authority()
                 handler_started = True
                 _notify_handler_started(request)
                 result = request.tool.execute_scoped(params, invocation_context)
@@ -1036,6 +1039,14 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
                     error_code="TOOL_RUNTIME_ERROR",
                     effect_outcome="unknown" if handler_started else "not_started",
                 )
+    except ExecutionAuthorityLost as exc:
+        result = structured_tool_error(
+            request.tool_name, str(exc),
+            "本次工具未执行。等待当前领取者核对既有动作后再恢复。",
+            error_code="TOOL_EXECUTION_DENIED",
+        )
+        result.reported_error_code = "DELIVERY_EXECUTION_AUTHORITY_LOST"
+        result.effect_outcome = "not_started"
     except ToolCancelled as exc:
         raise_if_transport_uncertain(exc)
         if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):

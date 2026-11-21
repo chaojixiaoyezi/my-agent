@@ -101,20 +101,22 @@ class JsonlMemoryIndexMixin:
         from .read_index import MemoryReadIndex, MemoryReadIndexGenerationConflict
 
         index = MemoryReadIndex(self.path)
-        try:
-            options = {"scopes": scopes} if scopes is not None else {}
-            if include_semantic:
-                options["include_semantic"] = True
-            candidates, coverage = index.query(query, limit=min(1000, max(1, top_k)), **options)
-            if coverage["status"] != "complete":
-                return None, coverage
-            return index.resolve(candidates, operation_id=coverage["operation_id"]), coverage
-        except MemoryReadIndexGenerationConflict:
-            return None, {"status": "stale", "reason_code": "MEMORY_READ_INDEX_GENERATION_CONFLICT"}
-        except Exception as exc:
-            if getattr(self, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
-            return None, {"status": "unavailable", "reason_code": type(exc).__name__}
+        options = {"scopes": scopes} if scopes is not None else {}
+        if include_semantic:
+            options["include_semantic"] = True
+        for _attempt in range(2):
+            try:
+                candidates, coverage = index.query(query, limit=min(1000, max(1, top_k)), **options)
+                if coverage["status"] not in ("complete", "partial"):
+                    return None, coverage
+                return index.resolve(candidates, operation_id=coverage["operation_id"]), coverage
+            except MemoryReadIndexGenerationConflict:
+                continue
+            except Exception as exc:
+                if getattr(self, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
+                    raise
+                return None, {"status": "unavailable", "reason_code": type(exc).__name__}
+        return None, {"status": "stale", "reason_code": "MEMORY_READ_INDEX_GENERATION_CONFLICT"}
 
     # LLM: 路径键只给后台向量任务隔离owner，不作为旧LocalStore memory命中转换依据。
     # 函数用途: 返回本库向量补齐任务的稳定身份键。
@@ -133,22 +135,8 @@ class JsonlMemoryIndexMixin:
                 _purge_removed_indexes(self, removed, admission=_admission)
             except RemovalCleanupError as exc:
                 raise RemovalCleanupError("REMOVE_CLEANUP_PENDING", formal_memory_changed=True) from exc
-        active = _active_vector_batch(self)
-        if active is not None:
-            for record in records:
-                if record.action == "remove":
-                    active.records.pop(record.entry_id, None)
-                    continue
-                active.records[record.entry_id] = record
-                if len(active.records) >= 32:
-                    self._index_vectors(list(active.records.values()))
-                    active.records.clear()
-        else:
-            pending = [record for record in records if record.action != "remove"]
-            if len(pending) == 1:
-                self._index_vector(pending[0])
-            else:
-                self._index_vectors(pending)
+        if _admission is None or not _admission.enabled:
+            self._project_committed_vectors(records)
         if records and not removed:
             try:
                 self.rebuild_read_index(**({} if _admission is None else {"_admission": _admission}))
@@ -157,6 +145,24 @@ class JsonlMemoryIndexMixin:
                     raise
                 # 可重建投影失败不撤销已提交事实，下次正常写入继续按水位推进。
 
+    def _project_committed_vectors(self, records: list[MemoryRecord]) -> None:
+        """用已提交事实的身份派生向量，调用方须先释放有限配额准入。"""
+        active = _active_vector_batch(self)
+        if active is not None:
+            for record in records:
+                if record.action == "remove":
+                    active.records.pop(record.entry_id, None)
+                    continue
+                active.records[record.entry_id] = record
+                if len(active.records) >= 32 and not getattr(self.quota_enforcer, 'max_bytes', 0):
+                    self._index_vectors(list(active.records.values()))
+                    active.records.clear()
+        else:
+            pending = [record for record in records if record.action != "remove"]
+            if len(pending) == 1:
+                self._index_vector(pending[0])
+            else:
+                self._index_vectors(pending)
     # LLM: 删除与恢复共用，外层quota活准入显式复用；禁用embedding仍须清理，失败可重试。
     # 函数用途: 严格清理当前owner精确记忆身份的派生正文。
     def purge_removed_indexes(self, entry_id: str, *, _admission=None) -> None:
@@ -174,11 +180,12 @@ class JsonlMemoryIndexMixin:
 
 # LLM: 同一正式锁下计算完整冷热有效文本，保留所有模型指纹及其它仍引用的同文缓存键。
 # 函数用途: 严格回收孤儿文本向量并保留native失败。
-def _purge_text_vector_orphans(memory) -> int:
+def _purge_text_vector_orphans(memory, *, admission=None) -> int:
     from ..common.json_io import locked_json_path
+    from .jsonl import _quota_admission
 
-    with locked_json_path(memory.path, **({} if not getattr(memory, "coordinator_io", False) else {"birth_commit": _coordinator_index_write})):
-        dropped, error = memory.reclaim_text_cache_orphans()
+    with _quota_admission(memory.quota_enforcer, admission) as admission, locked_json_path(memory.path, **({} if not getattr(memory, "coordinator_io", False) else {"birth_commit": _coordinator_index_write})):
+        dropped, error = memory.reclaim_text_cache_orphans(**({} if admission is None else {"_admission": admission}))
         if error:
             raise RemovalCleanupError("REMOVE_CLEANUP_PENDING")
         return dropped
@@ -188,36 +195,45 @@ def _purge_text_vector_orphans(memory) -> int:
 # 函数用途: 清除冷热历史、SQLite、向量与外置正文，失败保待清理责任。
 def _purge_removed_indexes(memory, entry_id: str | set[str], *, admission=None) -> None:
     from ..retrieval.vector_store import VectorStore
+    from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
+    from .jsonl import _quota_admission
 
     try:
-        from ._jsonl_maintenance import purge_tier_copies
+        with _quota_admission(memory.quota_enforcer, admission) as admission:
+            from ._jsonl_maintenance import purge_tier_copies
 
-        purge_tier_copies(memory, admission=admission)
-        store = memory._vector_store()
-        if store is None:
-            if getattr(memory, "coordinator_io", False):
-                store = memory._vector_store_cache
-                if store is None:
-                    store = VectorStore(memory._vector_store_path(), coordinator_io=True)
-                    memory._vector_store_cache = store
-            else:
-                store = VectorStore(memory._vector_store_path())
-        removed_ids = {entry_id} if isinstance(entry_id, str) else set(entry_id)
-        from .jsonl import _materialize_memory_events, _strict_memory_events
+            removed_ids = {entry_id} if isinstance(entry_id, str) else set(entry_id)
+            purge_tier_copies(memory, admission=admission, entry_ids=removed_ids)
+            store = memory._vector_store()
+            if store is None:
+                if getattr(memory, "coordinator_io", False):
+                    store = memory._vector_store_cache
+                    if store is None:
+                        store = VectorStore(memory._vector_store_path(), coordinator_io=True)
+                        memory._vector_store_cache = store
+                else:
+                    store = VectorStore(memory._vector_store_path())
+            from .jsonl import _materialize_memory_events, _projection_quota, _strict_memory_events
 
-        # 永久正文hash屏障可能同时遮蔽另一个ID；同formal锁内核全库（含过期事实），只清确已无权威引用的向量。
-        with memory._locked_memory():
-            live = {row.entry_id for row in _materialize_memory_events(
-                _strict_memory_events(memory.path), include_expired=True)}
-            removed_ids.update(set(store.ids()) - live)
-            if len(removed_ids) == 1:
-                store.remove(next(iter(removed_ids)))
-            else:
-                store.remove_many(removed_ids, purge=True)
-            if memory.local_store is not None:
-                for removed_id in removed_ids:
-                    memory.local_store.delete_record(memory.local_store.make_record_id("memory", removed_id))
-        _purge_text_vector_orphans(memory)
+            # 永久正文hash屏障可能同时遮蔽另一个ID；同formal锁内核全库（含过期事实），只清确已无权威引用的向量。
+            with memory._locked_memory():
+                live = {row.entry_id for row in _materialize_memory_events(
+                    _strict_memory_events(memory.path), include_expired=True)}
+                removed_ids.update(set(store.ids()) - live)
+                options = _projection_quota(admission)
+                try:
+                    if len(removed_ids) == 1:
+                        store.remove(next(iter(removed_ids)), **options)
+                    else:
+                        store.remove_many(removed_ids, purge=True, **options)
+                except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
+                    if not options:
+                        raise
+                    store.discard(**options)
+                if memory.local_store is not None:
+                    for removed_id in removed_ids:
+                        memory.local_store.delete_record(memory.local_store.make_record_id("memory", removed_id))
+            _purge_text_vector_orphans(memory, admission=admission)
     except Exception as exc:
         if getattr(memory, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
             raise
@@ -277,7 +293,7 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
 
     from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
     from ._jsonl_maintenance import require_maintenance_event
-    from .generation_manifest import MemoryGenerationStore
+    from .generation_manifest import MemoryGenerationStore, _merge_access_stamp
     from .jsonl import (
         _materialize_memory_events,
         _memory_record_from_obj,
@@ -350,6 +366,7 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
                         lines = [line for line in (body or b"").splitlines() if line.strip()]
                         if root and len(lines) != segment["count"]:
                             raise ValueError("MEMORY_GENERATION_UNREADABLE")
+                        access = store.segment_access(segment, read=read) if root else {}
                         for offset, line in enumerate(lines):
                             if resuming and number == resume_seg and offset < resume_off:
                                 continue
@@ -357,7 +374,9 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
                             if examined >= max_records:
                                 raise _AuthorityScanLimit()
                             examined += 1
-                            record = _memory_record_from_obj(json.loads(line))
+                            payload = json.loads(line)
+                            _merge_access_stamp(payload, access)
+                            record = _memory_record_from_obj(payload)
                             require_maintenance_event(record)
                             if root and record.expires_at and record.expires_at <= time.time():
                                 continue

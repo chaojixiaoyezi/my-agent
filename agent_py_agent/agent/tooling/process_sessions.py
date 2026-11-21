@@ -31,7 +31,7 @@ from .process_network_status import managed_process_network_status
 from .process_registry import ProcessSessionAuthorityError, process_registry
 from .process_scope import ProcessExecutionScope, process_access_scope
 from .process_session_cleanup import ProcessSessionCleanupError
-from .process_session_store import process_session_store_root
+from .process_session_store import PROCESS_SESSION_PAGE_MAX, process_session_store_root
 
 # 进程会话默认等待 30 秒：给命令足够完成时间，又不无限等。
 _DEFAULT_WAIT_SECONDS = 30.0
@@ -76,6 +76,17 @@ class ProcessSessionTool(BaseTool):
                         "status/wait/network_status/stop 所需的后台 session id；"
                         "不要猜测或传操作系统 PID。"
                     ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": PROCESS_SESSION_PAGE_MAX,
+                    "description": "list 每页上限，默认 50。达到上限时复制 next_cursor 继续读取。",
+                },
+                "cursor": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "list 下一页的 next_cursor。若返回 cursor_generation_changed，从第一页重启读取。",
                 },
                 "timeout_seconds": {
                     "type": "number",
@@ -252,9 +263,16 @@ class ProcessSessionTool(BaseTool):
         )
         action = str(params.get("action") or "").strip().lower()
         if action == "list":
-            processes, load_errors = process_registry.list_report(scope, store_root)
+            limit, cursor = params.get("limit", 50), params.get("cursor", "")
+            if (type(limit) is not int or not 1 <= limit <= PROCESS_SESSION_PAGE_MAX
+                    or not isinstance(cursor, str) or len(cursor) > 256):
+                return self._error("TOOL_INVALID_ARGUMENTS", "list 的 limit 必须为 1 到 100 的整数，cursor 必须复制自 next_cursor。")
+            processes, load_errors, next_cursor = process_registry.list_page(scope, store_root, limit=limit, cursor=cursor)
             payload: dict[str, Any] = {"processes": processes}
+            if next_cursor:
+                payload["next_cursor"] = next_cursor
             if load_errors:
+                payload["coverage"] = "partial"
                 payload["load_errors"] = load_errors
             return self._ok(payload)
         if action not in {"status", "wait", "network_status", "stop"}:

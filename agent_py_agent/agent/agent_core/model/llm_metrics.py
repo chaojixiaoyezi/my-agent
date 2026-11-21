@@ -5,15 +5,21 @@
 LLM 调用 seam 发 calls/duration/tokens 指标到 default_registry(),/metrics 即可被告警消费。
 
 铁律:埋点全程异常隔离——发指标出错绝不冒泡、绝不影响 LLM 调用本身(热路径稳定性第一)。
-指标实例一次创建复用(MetricsRegistry.counter 每次调用都新建实例,不能在热路径反复调)。
+指标实例一次创建复用，热路径只更新已注册指标。
 """
 
 from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 
+from ...observability.metrics import record_cost_accounting_issue
 from .usage import input_token_usage, normalize_usage, output_token_usage
+
+if TYPE_CHECKING:
+    from ...llm_scale.cost_ledger import CostLedger
 
 
 @dataclass(frozen=True)
@@ -69,22 +75,43 @@ def _record_tokens(metrics: _LlmMetrics, labels: dict, response: object) -> None
         metrics.output_tokens.inc(out, labels=labels)
 
 
-def record_run_cost(owner: str, run_id: str, model: str, response: object) -> None:
+def cost_ledger_for_agent(agent: object) -> CostLedger:
+    """普通和辅助模型调用共用宿主解析结果。只有具备配置和归属的 Agent 才能持久化。"""
+    from ...llm_scale.cost_ledger import global_cost_ledger, local_cost_ledger
+
+    config = getattr(agent, "config", None)
+    if getattr(config, "local_cost_persistence", "memory") != "daily":
+        return global_cost_ledger()
+    owner = getattr(config, "my_agent_owner_id", "")
+    if not isinstance(owner, str) or not owner.strip():
+        record_cost_accounting_issue("owner_missing")
+        return global_cost_ledger()
+    metrics_dir = getattr(getattr(agent, "home_paths", None), "system_metrics_dir", None)
+    if not isinstance(metrics_dir, Path) or not metrics_dir.is_absolute():
+        record_cost_accounting_issue("runtime_path_missing")
+        return global_cost_ledger()
+    return local_cost_ledger(metrics_dir)
+
+
+def record_run_cost(owner: str, run_id: str, model: str, response: object, *, ledger: CostLedger | None = None) -> None:
     """按真实 token 算成本,累计到全局台账的 tenant(owner)/run 维度(审计 #19/#2:成本接到 run 层)。
 
     在 generate_model_response 层调用——那里有 owner(config)+run_id(params)+model(backend),
-    无需把上下文穿透到 worker 线程里的深层 seam。异常隔离:埋点失败只吞不冒泡。
+    宿主可传入已选定的持久账本；默认仍在进程中记录。异常隔离:埋点失败只吞不冒泡。
     """
     if not model or response is None:
         return
     try:
         from ...llm_scale.cost_ledger import global_cost_ledger
 
-        cost, _partial = usage_cost_usd(model, response)
+        cost, partial = usage_cost_usd(model, response)
+        if partial:
+            record_cost_accounting_issue("partial_pricing")
         if cost > 0:
-            global_cost_ledger().record(cost, tenant=owner or "", run_id=run_id or "")
+            selected = global_cost_ledger() if ledger is None else ledger
+            selected.record(cost, tenant=owner or "", run_id=run_id or "")
     except Exception:
-        pass  # 成本记账绝不影响 LLM 调用
+        record_cost_accounting_issue("record_error")
 
 
 def record_llm_cost(model: str, response: object) -> None:

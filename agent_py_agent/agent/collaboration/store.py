@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -22,7 +23,6 @@ from typing import Any
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
-    write_json_file_atomic_unlocked,
     write_private_jsonl_records,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
@@ -136,6 +136,7 @@ class CollaborationBaseStore:
         self._history_worker = None
         self._history_maintenance_report = {}
         self._start_history_maintenance()
+        self._start_handoff_maintenance()
 
     def _ensure_dirs(self) -> None:
         for path in (
@@ -509,6 +510,18 @@ class CollaborationCaseStore(CollaborationCapabilityStore):
         if not data:
             raise KeyError(f"unknown collaboration case: {case_id}")
         return CollaborationCase.from_dict(data)
+
+    def read_case_snapshot(self, case_id: str) -> CollaborationCase:
+        """原 case 由原子替换提交，可在不创建锁侧车的情况下验证其存在。"""
+        case_id = validate_opaque_id(case_id, kind="case_id")
+        raw = read_bytes_beneath(self.root, ("cases", f"{case_id}.json"), max_bytes=16 * 1024 * 1024,
+                                 snapshot_retries=2)
+        if raw is None:
+            raise KeyError(f"unknown collaboration case: {case_id}")
+        case = CollaborationCase.from_dict(json.loads(raw))
+        if case.case_id != case_id:
+            raise ValueError("collaboration case identity mismatch")
+        return case
 
     def list_cases(self, *, status: str | None = None) -> list[CollaborationCase]:
         cases = [case for case in self._all_cases() if status is None or case.status == status]
@@ -1212,99 +1225,84 @@ class CollaborationStore(CollaborationPendingRequestStore):
             raise ValueError("invalid collaboration case_id")
         clean_case_id = validate_opaque_id(case_id, kind="case_id")
         ensure_private_dir(self.handoff_items_dir)
-        lock_path = self.handoff_items_dir / f"{clean_case_id}.lock"
-        with locked_json_path(lock_path):
+        # 原版本从此逻辑名派生 case.lock.lock。只要旧写者可能存在，
+        # 就保留这一目录项和 inode，不能以改名或删除侧车切换锁域。
+        legacy_lock_target = self.handoff_items_dir / f"{clean_case_id}.lock"
+        with locked_json_path(legacy_lock_target):
             yield
 
-    # LLM: 只能在调用方已持有 locked_json_path(idx_path) 锁时读取或保守重建活跃索引；
-    #   绝不嵌套获取 handoff_case_lock，避免跨文件锁序反转或自锁死。
-    # 函数用途: 验证并加载活跃 case 索引；损坏或缺失时按 JSONL 保守重建并原子落盘。
-    def _active_case_ids_locked(self, idx_path: Path) -> set[str]:
-        if idx_path.exists():
-            try:
-                data = json.loads(idx_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    raw_ids = data.get("active_cases")
-                elif isinstance(data, list):
-                    raw_ids = data
-                else:
-                    raise ValueError("invalid active cases index container")
-                if not isinstance(raw_ids, list):
-                    raise ValueError("invalid active_cases list")
-                validated: set[str] = set()
-                for entry in raw_ids:
-                    if not isinstance(entry, str):
-                        raise ValueError("invalid active_cases entry type")
-                    validated.add(validate_opaque_id(entry, kind="case_id"))
-                return validated
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                logging.getLogger(__name__).warning(
-                    "Reconstructing active handoff cases index %s after read/validation error: %s",
-                    idx_path,
-                    type(exc).__name__,
-                )
+    def _start_handoff_maintenance(self):
+        complete, dirty = self.history_index.handoff_coverage()
+        if not complete or dirty:
+            self._handoff_worker = threading.Thread(
+                target=self.repair_handoff_projection, name="collaboration-handoffs", daemon=True,
+            )
+            self._handoff_worker.start()
 
-        rebuilt: set[str] = set()
-        for path in sorted(self.handoff_items_dir.glob("*.jsonl")):
-            try:
-                cid = validate_opaque_id(path.stem, kind="case_id")
-            except ValueError:
-                continue
-            try:
-                items, load_errors = self.case_handoff_items_report(cid)
-                if load_errors or any(it.state != "closed" for it in items):
-                    rebuilt.add(cid)
-            except Exception:  # noqa: BLE001
-                rebuilt.add(cid)
-        write_json_file_atomic_unlocked(idx_path, {"active_cases": sorted(rebuilt)})
-        return rebuilt
+    def repair_handoff_projection(self):
+        """在写侧恢复被中断的提交及旧账本，按原 case 写锁核对规范来源。"""
+        try:
+            complete, dirty = self.history_index.handoff_coverage()
+            for case_id in dirty:
+                with self.handoff_case_lock(case_id):
+                    self._sync_handoff_projection(case_id)
+            if not complete:
+                try:
+                    entries = os.scandir(self.handoff_items_dir)
+                except FileNotFoundError:
+                    entries = None
+                if entries is not None:
+                    with entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".jsonl"):
+                                continue
+                            case_id = validate_opaque_id(entry.name[:-6], kind="case_id")
+                            with self.handoff_case_lock(case_id):
+                                self._sync_handoff_projection(case_id)
+                self.history_index.complete_handoffs()
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "交接板索引覆盖未提交，等待写侧恢复: %s", type(exc).__name__,
+            )
 
-    # LLM: 维护活跃（含非 closed 状态）case 索引集合 .active_cases.json。
-    # 函数用途: 在文件锁保护下原子更新活跃 case 索引表。
-    def _update_active_cases_index(self, case_id: str, *, is_active: bool) -> None:
-        clean_case_id = validate_opaque_id(case_id, kind="case_id")
-        ensure_private_dir(self.handoff_items_dir)
-        idx_path = self.handoff_items_dir / ".active_cases.json"
-        with locked_json_path(idx_path):
-            active_set = self._active_case_ids_locked(idx_path)
-            if is_active:
-                active_set.add(clean_case_id)
-            else:
-                active_set.discard(clean_case_id)
-            write_json_file_atomic_unlocked(idx_path, {"active_cases": sorted(active_set)})
+    def _sync_handoff_projection(self, case_id):
+        previous = self.history_index.mark_handoff_dirty(case_id)
+        path = self._handoff_items_path(case_id)
+        current = file_signature(path)
+        items, errors = self.case_handoff_items_report(case_id)
+        if errors or current != file_signature(path):
+            raise OSError("交接账本无法完整回放或版本已变化")
+        self.history_index.publish_handoffs(case_id, current, items, replace_case=previous != current)
 
-    # LLM: 交接项状态变更是只追加 JSONL（同 item_id 取最后一行）；写入由 locked_json_path / append_private_jsonl_records 串行。
-    #   非 closed 项先登记活跃索引再追加规范 JSONL，避免索引写入故障留下已发布却不可发现的交接项；
-    #   closed 项先落盘，再在成功确认无剩余非 closed 项后移除活跃索引。
-    # 函数用途: 将交接项的最新状态快照追加到所属 case 的交接账本并更新活跃索引。
     def append_handoff_item(self, item: HandoffBoardItem) -> None:
         ensure_private_dir(self.handoff_items_dir)
         path = self._handoff_items_path(item.case_id)
-        if item.state != "closed":
-            self._update_active_cases_index(item.case_id, is_active=True)
-            append_private_jsonl_records(path, [item.to_dict()], sort_keys=True)
+        current = file_signature(path)
+        previous = self.history_index.mark_handoff_dirty(item.case_id)
+        # 缺旧指纹也可能是中断恢复，整 case 投影必须以原账本重建。
+        rebuild = previous != current
+        if rebuild:
+            items, errors = self.case_handoff_items_report(item.case_id)
+            if errors:
+                raise OSError("交接账本无法完整回放")
+        append_private_jsonl_records(path, [item.to_dict()], sort_keys=True)
+        if rebuild:
+            by_id = {stored.item_id: stored for stored in items}
+            by_id[item.item_id] = item
+            published = by_id.values()
         else:
-            append_private_jsonl_records(path, [item.to_dict()], sort_keys=True)
-            items = self.case_handoff_items(item.case_id)
-            has_active = any(it.state != "closed" for it in items)
-            self._update_active_cases_index(item.case_id, is_active=has_active)
+            published = [item]
+        self.history_index.publish_handoffs(item.case_id, file_signature(path), published, replace_case=rebuild)
 
-    # LLM: 原子重写指定 case 的交接项账本（归档清理时只保留非 closed 项，空则删除文件）。
-    # 函数用途: 重写 case 交接账本并同步更新活跃索引。
     def rewrite_case_handoff_items(self, case_id: str, items: list[HandoffBoardItem]) -> None:
         path = self._handoff_items_path(case_id)
+        self.history_index.mark_handoff_dirty(case_id)
         if not items:
-            if path.exists():
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+            path.unlink(missing_ok=True)
         else:
             ensure_private_dir(self.handoff_items_dir)
-            records = [item.to_dict() for item in items]
-            write_private_jsonl_records(path, records, sort_keys=True)
-        has_active = any(it.state != "closed" for it in items)
-        self._update_active_cases_index(case_id, is_active=has_active)
+            write_private_jsonl_records(path, [item.to_dict() for item in items], sort_keys=True)
+        self.history_index.publish_handoffs(case_id, file_signature(path), items, replace_case=True)
 
     # LLM: 读 case 的交接项快照；同 item_id 只保留最后一条，保持插入次序。
     #   若存在结构化 I/O 读取故障（category == "io"）则直接上抛 OSError，避免把不可读账本误判为空。
@@ -1342,8 +1340,6 @@ class CollaborationStore(CollaborationPendingRequestStore):
                 return item
         return None
 
-    # LLM: 遍历所有 case 的交接项，支持按 state 和 responsible_actor 过滤及早期上限截止。
-    # 函数用途: 跨 case 检索交接项列表，非 closed 状态优先使用活跃索引。
     def list_all_handoff_items(
         self,
         *,
@@ -1351,40 +1347,14 @@ class CollaborationStore(CollaborationPendingRequestStore):
         responsible_actor: str | None = None,
         limit: int | None = None,
     ) -> list[HandoffBoardItem]:
-        results: list[HandoffBoardItem] = []
-        if not self.handoff_items_dir.exists():
-            return results
-
-        idx_path = self.handoff_items_dir / ".active_cases.json"
-        is_non_closed_query = state is not None and state != "closed"
-
-        case_ids: list[str] | None = None
-        if is_non_closed_query:
-            with locked_json_path(idx_path):
-                case_ids = sorted(self._active_case_ids_locked(idx_path))
-
-        if case_ids is not None:
-            for case_id in case_ids:
-                items = self.case_handoff_items(case_id)
-                for item in items:
-                    if state is not None and item.state != state:
-                        continue
-                    if responsible_actor is not None and item.responsible_actor != responsible_actor:
-                        continue
-                    results.append(item)
-                    if limit is not None and len(results) >= limit:
-                        return results
-            return results
-
-        for path in sorted(self.handoff_items_dir.glob("*.jsonl")):
-            case_id = path.stem
-            items = self.case_handoff_items(case_id)
-            for item in items:
-                if state is not None and item.state != state:
-                    continue
-                if responsible_actor is not None and item.responsible_actor != responsible_actor:
-                    continue
-                results.append(item)
-                if limit is not None and len(results) >= limit:
-                    return results
-        return results
+        results = []
+        after = ("", 0)
+        while True:
+            remaining = 200 if limit is None else min(max(1, limit - len(results)), 200)
+            page, _, next_key = self.history_index.handoff_page(
+                case_id=None, state=state, actor=responsible_actor, after=after, limit=remaining,
+            )
+            results.extend(HandoffBoardItem.from_dict(row) for row in page)
+            if next_key is None or limit is not None and len(results) >= limit:
+                return results
+            after = next_key

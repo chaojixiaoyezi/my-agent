@@ -210,6 +210,23 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
     if exec_request.apply and plan.allowed and plan.action == "execute_shell":
         execution = execute_shell_command(shell_request_from_controlled_exec(exec_request),
                                           host_credential_env_names=request.host_credential_env_names)
+        if execution.cleanup_required:
+            return ToolHandlerOutcome(
+                "controlled_exec",
+                False,
+                _execution_payload(execution, grant.id),
+                error_code="TOOL_OPERATION_OUTCOME_UNKNOWN",
+                effect_outcome="unknown",
+                effect_source_ref=execution.audit_ref,
+                next_action="先按本次审计回执核对进程出生身份、后代退出和命令副作用。确认前禁止原样重试。",
+            )
+        if execution.error_type:
+            return ToolHandlerOutcome(
+                "controlled_exec", False, _execution_payload(execution, grant.id),
+                error_code="TOOL_EXECUTION_FAILED",
+                effect_outcome="unknown" if execution.executed else "not_started",
+                next_action="检查审计中的异常类型、工作目录和可执行文件，再核对本次命令副作用。",
+            )
         if execution.cancelled:
             return ToolHandlerOutcome(
                 "controlled_exec",
@@ -326,6 +343,10 @@ def _execution_payload(execution, grant_id: str) -> str:
     decision = payload.get("decision")
     if isinstance(decision, dict):
         decision.pop("argv", None)
+    termination = payload.get("termination")
+    if isinstance(termination, dict):
+        for key in ("root_instance", "unresolved_instances", "unresolved_pids"):
+            termination.pop(key, None)
     return json.dumps(
         {
             "mode": "execute",

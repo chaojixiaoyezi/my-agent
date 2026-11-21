@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 from collections.abc import Iterator
@@ -11,10 +12,40 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from agent_py_agent.agent.llm_scale.admission import LLMAdmission
+from agent_py_agent.agent.llm_scale.admission import (
+    AdmissionResult,
+    LLMAdmission,
+    ReservationKey,
+    SettlementOutcome,
+    validate_usage,
+)
 from agent_py_agent.agent.llm_scale.concurrency import ConcurrencyTimeout
 
 RedisClient = Any  # redis-py 的 eval 是动态 Lua 参数面；调用点仍逐项显式传参，不暴露服务 varargs 接口。
+logger = logging.getLogger(__name__)
+
+
+class RedisAdmissionUnavailable(RuntimeError):
+    """Redis 网络 I/O 未确认，调用者按实际发送阶段处理。"""
+
+
+@contextmanager
+def _redis_io(phase: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        try:
+            from redis.exceptions import ConnectionError as RedisConnectionError
+            from redis.exceptions import TimeoutError as RedisTimeoutError
+        except ImportError:
+            raise exc from None
+
+        if not isinstance(exc, (RedisConnectionError, RedisTimeoutError)):
+            raise
+        raise RedisAdmissionUnavailable(
+            f"REDIS_ADMISSION_IO_UNCONFIRMED: phase={phase} error_type={type(exc).__name__}；"
+            "未获确认，核对当前请求尝试的预算记录",
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -88,7 +119,83 @@ local values = redis.call('HMGET', KEYS[1], 'spent', 'window_start_ms')
 local spent = tonumber(values[1]) or 0
 local started = tonumber(values[2]) or now_ms
 if now_ms - started >= window_ms then spent = 0 end
+if ARGV[3] == 'spent' then return tostring(spent) end
 return tostring(limit <= 0 and -1 or math.max(0, limit - spent))
+"""
+
+_RESERVE_SCRIPT = """
+local ts = redis.call('TIME')
+local now = (tonumber(ts[1]) * 1000) + math.floor(tonumber(ts[2]) / 1000)
+local window = tonumber(ARGV[1])
+local token_limit = tonumber(ARGV[2])
+local usd_limit = tonumber(ARGV[3])
+local token_estimate = tonumber(ARGV[4])
+local usd_estimate = tonumber(ARGV[5])
+local function read_budget(key)
+    local row = redis.call('HMGET', key, 'spent', 'window_start_ms')
+    local start = tonumber(row[2])
+    if not start or now - start >= window then return 0, now end
+    return tonumber(row[1]), start
+end
+local token_spent, token_start = read_budget(KEYS[1])
+local usd_spent, usd_start = read_budget(KEYS[2])
+if redis.call('EXISTS', KEYS[3]) == 1 then return {'reservation_exists', 0} end
+if token_spent + token_estimate > token_limit then
+    return {'budget_exceeded', 0, token_estimate > token_limit and -1 or token_start + window - now}
+end
+if usd_limit > 0 and usd_spent + usd_estimate > usd_limit then
+    return {'usd_budget_exceeded', 0, usd_estimate > usd_limit and -1 or usd_start + window - now}
+end
+local function charge(key, spent, start)
+    redis.call('HSET', key, 'spent', tostring(spent), 'window_start_ms', start)
+    redis.call('PEXPIRE', key, math.max(1000, window * 2))
+end
+charge(KEYS[1], token_spent + token_estimate, token_start)
+if usd_limit > 0 then charge(KEYS[2], usd_spent + usd_estimate, usd_start) end
+redis.call('HSET', KEYS[3], 'state', 'started', 'token_start', token_start,
+    'usd_start', usd_limit > 0 and usd_start or -1, 'token_estimate', ARGV[4], 'usd_estimate', ARGV[5])
+redis.call('PEXPIRE', KEYS[3], math.max(3600000, window * 2))
+return {'ok', tostring(token_limit - token_spent - token_estimate)}
+"""
+
+_SETTLE_RESERVATION_SCRIPT = """
+local row = redis.call('HMGET', KEYS[3], 'state', 'token_start', 'usd_start', 'token_estimate', 'usd_estimate',
+    'actual_tokens', 'actual_usd')
+if not row[1] then return 0 end
+if (row[6] and tonumber(row[6]) ~= tonumber(ARGV[2]))
+    or (row[7] and ARGV[3] ~= '' and tonumber(row[7]) ~= tonumber(ARGV[3])) then return 3 end
+if row[1] == 'settled' or (row[6] and ARGV[3] == '') then return 2 end
+if row[1] ~= 'started' and row[1] ~= 'unknown' then return 3 end
+local ts = redis.call('TIME')
+local now = (tonumber(ts[1]) * 1000) + math.floor(tonumber(ts[2]) / 1000)
+local window = tonumber(ARGV[1])
+local function settle(key, original, delta)
+    local budget = redis.call('HMGET', key, 'spent', 'window_start_ms')
+    local start = tonumber(budget[2])
+    if start and start == tonumber(original) and now - start < window then
+        redis.call('HSET', key, 'spent', tostring(math.max(0, tonumber(budget[1]) + delta)))
+    end
+end
+if not row[6] then
+    settle(KEYS[1], row[2], tonumber(ARGV[2]) - tonumber(row[4]))
+    redis.call('HSET', KEYS[3], 'actual_tokens', ARGV[2])
+end
+if ARGV[3] ~= '' then
+    settle(KEYS[2], row[3], tonumber(ARGV[3]) - tonumber(row[5]))
+    redis.call('HSET', KEYS[3], 'state', 'settled', 'actual_usd', ARGV[3])
+elseif tonumber(row[3]) < 0 then
+    redis.call('HSET', KEYS[3], 'state', 'settled')
+else
+    redis.call('HSET', KEYS[3], 'state', 'unknown')
+end
+return 1
+"""
+
+_MARK_RESERVATION_UNKNOWN_SCRIPT = """
+if redis.call('HGET', KEYS[1], 'state') == 'started' then
+    redis.call('HSET', KEYS[1], 'state', 'unknown')
+end
+return 0
 """
 
 _ACQUIRE_SCRIPT = """
@@ -104,10 +211,16 @@ return 1
 _RENEW_SCRIPT = """
 local now = redis.call('TIME')
 local now_ms = (tonumber(now[1]) * 1000) + math.floor(tonumber(now[2]) / 1000)
-if redis.call('ZSCORE', KEYS[1], ARGV[2]) == false then return 0 end
-redis.call('ZADD', KEYS[1], now_ms + tonumber(ARGV[1]), ARGV[2])
-redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]) * 2)
-return 1
+local renewed = {}
+for i = 2, #ARGV do
+    local expires = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[i]))
+    if expires and expires > now_ms then
+        redis.call('ZADD', KEYS[1], 'XX', now_ms + tonumber(ARGV[1]), ARGV[i])
+        renewed[#renewed + 1] = ARGV[i]
+    end
+end
+if #renewed > 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]) * 2) end
+return renewed
 """
 
 _RELEASE_SCRIPT = "return redis.call('ZREM', KEYS[1], ARGV[1])"
@@ -151,6 +264,11 @@ class RedisTenantRateLimiter:
             0,
         )
         return _number(result[1])
+
+    def retry_after(self, tenant: str, tokens: float = 1.0) -> float | None:
+        if self._rps <= 0 or tokens > self._burst:
+            return None
+        return max(0.001, (tokens - self.available(tenant)) / self._rps)
 
 
 class RedisBudget:
@@ -198,8 +316,10 @@ class RedisBudget:
         return float("inf") if remaining < 0 else remaining
 
     def spent(self, tenant: str) -> float:
-        remaining = self.remaining(tenant)
-        return 0.0 if remaining == float("inf") else max(0.0, self._limit - remaining)
+        return _number(self._client.eval(
+            _BUDGET_READ_SCRIPT, 1, _tenant_key(self._prefix, tenant),
+            self._limit, self._window_ms, "spent",
+        ))
 
 
 class RedisTokenBudget(RedisBudget):
@@ -218,6 +338,41 @@ class RedisUsdBudget(RedisBudget):
         super().__init__(client, limit_usd, window_seconds, prefix="usd-budget")
 
 
+class LostAdmissionLease(RuntimeError):
+    """当前并发许可已失效，禁止启动新效果。"""
+
+
+class RedisSlotLease:
+    def __init__(self, epoch: str, safe_until: float) -> None:
+        self.epoch = epoch
+        self._safe_until = safe_until
+        self._lock = threading.Lock()
+
+    @property
+    def safe_until_monotonic(self) -> float:
+        with self._lock:
+            return self._safe_until
+
+    def require_active(self) -> None:
+        with self._lock:
+            if time.monotonic() < self._safe_until:
+                return
+            self._safe_until = 0
+        raise LostAdmissionLease("LLM_SLOT_LEASE_LOST: 并发许可已失效，禁止启动新效果；已发请求需核对回执")
+
+    def renew(self, safe_until: float) -> bool:
+        with self._lock:
+            if time.monotonic() >= self._safe_until:
+                self._safe_until = 0
+                return False
+            self._safe_until = safe_until
+            return True
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._safe_until = 0
+
+
 class RedisConcurrencyLimiter:
     def __init__(
         self,
@@ -234,43 +389,87 @@ class RedisConcurrencyLimiter:
         self._lease_ms = max(3000, int(lease_seconds * 1000))
         self._poll = max(0.01, float(poll_seconds))
         self._key = "my-agent:llm-concurrency"
+        self._lock = threading.Lock()
+        self._active: dict[str, RedisSlotLease] = {}
+        self._renewer: threading.Thread | None = None
+        self._idle = threading.Event()
 
     @contextmanager
-    def slot(self, timeout: float | None = None) -> Iterator[None]:
+    def slot(self, timeout: float | None = None) -> Iterator[RedisSlotLease]:
         token = uuid4().hex
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
-        while not self._acquire(token):
-            if deadline is not None and time.monotonic() >= deadline:
+        while True:
+            started = time.monotonic()
+            with _redis_io("slot_acquire"):
+                if self._acquire(token):
+                    break
+            if deadline is not None and started >= deadline:
                 raise ConcurrencyTimeout(f"等不到 Redis 全局并发槽(上限 {self._max})")
-            time.sleep(self._poll)
-        stop = threading.Event()
-        renewer = threading.Thread(target=self._renew_loop, args=(token, stop), daemon=True)
-        renewer.start()
+            remaining = self._poll if deadline is None else max(0, deadline - time.monotonic())
+            time.sleep(min(self._poll, remaining))
+        lease = RedisSlotLease(token, started + self._safe_lease_seconds)
         try:
-            yield
+            lease.require_active()
+            with self._lock:
+                self._idle.clear()
+                self._active[token] = lease
+                if self._renewer is None:
+                    self._renewer = threading.Thread(target=self._renew_loop, daemon=True)
+                    self._renewer.start()
+            yield lease
         finally:
-            stop.set()
-            renewer.join(timeout=min(1.0, self._lease_ms / 3000))
-            self._client.eval(_RELEASE_SCRIPT, 1, self._key, token)
+            lease.invalidate()
+            with self._lock:
+                self._active.pop(token, None)
+                if not self._active:
+                    self._idle.set()
+            try:
+                self._client.eval(_RELEASE_SCRIPT, 1, self._key, token)
+            except Exception as exc:
+                logger.warning("LLM_SLOT_RELEASE_UNCONFIRMED: %s，许可已在本地失效，Redis 到期回收", type(exc).__name__)
+
+    @property
+    def _safe_lease_seconds(self) -> float:
+        # 从发起 Redis 调用前计时，扣掉服务端毫秒取整误差。
+        return (self._lease_ms - 1) / 1000
 
     def _acquire(self, token: str) -> bool:
         return bool(
             int(self._client.eval(_ACQUIRE_SCRIPT, 1, self._key, self._max, self._lease_ms, token))
         )
 
-    def _renew_loop(self, token: str, stop: threading.Event) -> None:
-        interval = max(1.0, self._lease_ms / 3000)
-        while not stop.wait(interval):
-            if not self._renew_once(token):
-                return
+    def _renew_loop(self) -> None:
+        interval = self._lease_ms / 3000
+        while True:
+            self._idle.wait(interval)
+            with self._lock:
+                now = time.monotonic()
+                self._active = {
+                    epoch: lease for epoch, lease in self._active.items()
+                    if lease.safe_until_monotonic > now
+                }
+                if not self._active:
+                    self._renewer = None
+                    return
+                leases = tuple(self._active.values())
+            self._renew_batch(leases)
 
-    def _renew_once(self, token: str) -> bool:
+    def _renew_batch(self, leases: tuple[RedisSlotLease, ...]) -> None:
+        started = time.monotonic()
+        active = [lease for lease in leases if lease.safe_until_monotonic > started]
+        if not active:
+            return
         try:
-            alive = self._client.eval(_RENEW_SCRIPT, 1, self._key, self._lease_ms, token)
-            return bool(int(alive))
+            result = self._client.eval(_RENEW_SCRIPT, 1, self._key, self._lease_ms, *(lease.epoch for lease in active))
         except Exception:
-            # Redis 短抖动时租约仍在；下一拍重试。持续故障最终由租约自动释放，避免死槽。
-            return True
+            # 无续租确认就维持原安全期限，过期由调用者的效果门立即拒绝。
+            return
+        renewed = {value.decode("ascii") if isinstance(value, bytes) else value for value in result}
+        for lease in active:
+            if lease.epoch in renewed:
+                lease.renew(started + self._safe_lease_seconds)
+            else:
+                lease.invalidate()
 
 
 def redis_client_from_url(url: str) -> RedisClient:
@@ -283,20 +482,63 @@ def redis_client_from_url(url: str) -> RedisClient:
     return client
 
 
+class RedisLLMAdmission(LLMAdmission):
+    def __init__(self, client: RedisClient, config: RedisAdmissionConfig) -> None:
+        super().__init__(
+            RedisTenantRateLimiter(client, config.rps, config.burst),  # type: ignore[arg-type]
+            RedisTokenBudget(client, config.token_limit, config.window_seconds),  # type: ignore[arg-type]
+            RedisConcurrencyLimiter(client, config.max_in_flight, lease_seconds=config.lease_seconds),  # type: ignore[arg-type]
+            usd_budget=RedisUsdBudget(client, config.usd_limit, config.window_seconds),  # type: ignore[arg-type]
+        )
+        self._client = client
+        self._config = config
+        self._window_ms = max(1000, int(config.window_seconds * 1000))
+
+    @staticmethod
+    def _keys(key: ReservationKey) -> tuple[str, str, str]:
+        request_hash = hashlib.sha256(key.request_id.encode()).hexdigest()
+        epoch_hash = hashlib.sha256(key.claim_epoch.encode()).hexdigest() if key.claim_epoch else ""
+        return (
+            _tenant_key("token-budget", key.tenant),
+            _tenant_key("usd-budget", key.tenant),
+            f"{_tenant_key('budget-reservation', key.tenant)}:{request_hash}:{key.attempt}:{epoch_hash}",
+        )
+
+    def precheck(self, tenant: str, estimated_tokens: int = 1, *, estimated_cost_usd: float = 0.0) -> AdmissionResult:
+        return self.reserve(ReservationKey(tenant, uuid4().hex, 0), estimated_tokens, estimated_cost_usd)
+
+    def reserve(self, key: ReservationKey, estimated_tokens: int, estimated_cost_usd: float) -> AdmissionResult:
+        validate_usage(estimated_tokens, estimated_cost_usd)
+        with _redis_io("reserve"):
+            if not self._rate.allow(key.tenant):
+                return AdmissionResult(False, "rate_limited", retry_after_seconds=self._rate.retry_after(key.tenant))
+            result = self._client.eval(
+                _RESERVE_SCRIPT, 3, *self._keys(key),
+                self._window_ms, self._config.token_limit, self._config.usd_limit, estimated_tokens, estimated_cost_usd,
+            )
+        reason = result[0].decode("ascii") if isinstance(result[0], bytes) else result[0]
+        delay = max(0.001, int(result[2]) / 1000) if len(result) == 3 and int(result[2]) >= 0 else None
+        return AdmissionResult(reason == "ok", reason, int(_number(result[1])), delay)
+
+    def reconcile_reservation(
+        self, key: ReservationKey, actual_tokens: int, actual_usd: float | None,
+    ) -> SettlementOutcome:
+        validate_usage(actual_tokens, 0 if actual_usd is None else actual_usd)
+        with _redis_io("settle"):
+            return SettlementOutcome(int(self._client.eval(
+                _SETTLE_RESERVATION_SCRIPT, 3, *self._keys(key), self._window_ms, actual_tokens,
+                "" if actual_usd is None else actual_usd,
+            )))
+
+    def mark_reservation_unknown(self, key: ReservationKey) -> None:
+        self._client.eval(_MARK_RESERVATION_UNKNOWN_SCRIPT, 1, self._keys(key)[2])
+
+
 def build_redis_admission(
     client: RedisClient,
     config: RedisAdmissionConfig,
 ) -> LLMAdmission:
-    return LLMAdmission(
-        RedisTenantRateLimiter(client, config.rps, config.burst),  # type: ignore[arg-type]
-        RedisTokenBudget(client, config.token_limit, config.window_seconds),  # type: ignore[arg-type]
-        RedisConcurrencyLimiter(
-            client,
-            config.max_in_flight,
-            lease_seconds=config.lease_seconds,
-        ),  # type: ignore[arg-type]
-        usd_budget=RedisUsdBudget(client, config.usd_limit, config.window_seconds),  # type: ignore[arg-type]
-    )
+    return RedisLLMAdmission(client, config)
 
 
 __all__ = [

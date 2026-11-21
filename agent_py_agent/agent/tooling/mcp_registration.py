@@ -67,6 +67,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    tool_effect_for_runtime_policy,
 )
 from .observation_binding import ObservationBinding
 from .process_session_cleanup import ProcessSessionCleanupError
@@ -275,6 +276,11 @@ class MCPProxyTool(BaseTool):
                 options["transport"] = self.transport
             if context is not None and context.execution_authority_check is not None:
                 options["authority_check"] = context.execution_authority_check
+            if isinstance(self.client, MCPStdioClient):
+                options["parallel_safe"] = (
+                    self.runtime_policy.concurrency_policy.mode == "parallel_safe"
+                    and tool_effect_for_runtime_policy(self.runtime_policy, arguments) == "read_only"
+                )
             request_meta = self._request_meta(context)
             if extra_meta:
                 request_meta = {**(request_meta or {}), **extra_meta}

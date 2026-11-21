@@ -9,17 +9,25 @@ from __future__ import annotations
 审计 JSONL 落盘走 append_private_text（pw2）：0600 文件、0700 目录；命令产物仍按原路径写。
 """
 
+import contextlib
 import json
 import os
+import selectors
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
-from ..tooling.process_registry import terminate_process_tree
+from ..tooling.process_registry import (
+    capture_owned_process_birth,
+    observe_owned_posix_root,
+    process_registry,
+    serialize_cleanup_receipt,
+    settle_owned_posix_orphan_group,
+    terminate_process_tree,
+)
 from .shell_gateway import (
     ShellGatewayDecision,
     ShellGatewayRequest,
@@ -45,6 +53,10 @@ class ShellGatewayExecutionResult:
     stderr_bytes: int = 0
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+    streams_eof: tuple[str, ...] = ()
+    cleanup_required: bool = False
+    termination: dict[str, object] | None = None
+    error_type: str = ""
 
 
 @dataclass
@@ -56,6 +68,11 @@ class _ExecutionCapture:
     stderr_total: int = 0
     timed_out: bool = False
     cancelled: bool = False
+    streams_eof: tuple[str, ...] = ()
+    cleanup_required: bool = False
+    termination: dict[str, object] | None = None
+    error_type: str = ""
+    started: bool = True
 
 
 # LLM: 计划只认原 grant；凭据来源仅是宿主 keyword 输入，不进入请求正文、决策审计或模型可覆写字段。
@@ -77,9 +94,8 @@ def execute_shell_command(
             int(budget["timeout_seconds"]),
             host_credential_env_names=host_credential_env_names,
         )
-    except Exception as exc:  # pragma: no cover - platform-specific subprocess failures.
-        text = str(exc).encode()
-        capture = _ExecutionCapture(exit_code=None, stderr=text, stderr_total=len(text))
+    except OSError as exc:
+        capture = _ExecutionCapture(exit_code=None, error_type=type(exc).__name__, started=False)
     output_dir = _resolve_artifact_dir(request, Path(decision.audit["workspace_root"]))
     return _execution_result_from_capture(result, capture, output_dir, start)
 
@@ -95,6 +111,7 @@ def _run_subprocess_with_budget(
 ) -> _ExecutionCapture:
     from ..tooling._subprocess_env_scrub import scrub_subprocess_env
 
+    deadline = time.monotonic() + max(0, timeout_seconds)
     process = subprocess.Popen(
         decision.argv,
         cwd=decision.cwd,
@@ -110,58 +127,150 @@ def _run_subprocess_with_budget(
             else 0
         ),
     )
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        stdout_future = pool.submit(_read_limited, process.stdout, stdout_limit)
-        stderr_future = pool.submit(_read_limited, process.stderr, stderr_limit)
-        timed_out = False
-        cancelled = False
-        deadline = time.monotonic() + max(0, timeout_seconds)
-        while True:
-            if cancellation_requested():
-                cancelled = True
-                terminate_process_tree(process.pid, process)
-                exit_code = process.wait()
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                terminate_process_tree(process.pid, process)
-                exit_code = process.wait()
-                break
-            try:
-                exit_code = process.wait(timeout=min(0.2, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        stdout, stdout_total = stdout_future.result()
-        stderr, stderr_total = stderr_future.result()
-    return _ExecutionCapture(
-        exit_code,
-        stdout,
-        stderr,
-        stdout_total,
-        stderr_total,
-        timed_out,
-        cancelled,
-    )
+    return capture_process_until(process, stdout_limit, stderr_limit, deadline=deadline)
 
 
-def _read_limited(stream, limit: int) -> tuple[bytes, int]:
-    if stream is None:
-        return b"", 0
-    chunks: list[bytes] = []
-    total = 0
-    stored = 0
-    while True:
-        data = stream.read(8192)
+def capture_process_until(
+    process: subprocess.Popen, stdout_limit: int, stderr_limit: int, *, deadline: float
+) -> _ExecutionCapture:
+    """接管独立进程组的直接子进程和两条原始输出流，共用单一墙钟截止。"""
+    capture = _ExecutionCapture(exit_code=None)
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    totals = {"stdout": 0, "stderr": 0}
+    limits = {"stdout": stdout_limit, "stderr": stderr_limit}
+    eof = set()
+    birth = ""
+    try:
+        birth = capture_owned_process_birth(process.pid)
+        with contextlib.ExitStack() as resources:
+            streams = {
+                name: resources.enter_context(stream)
+                for name in buffers if (stream := getattr(process, name)) is not None
+            }
+            eof.update(buffers.keys() - streams.keys())
+            selector = resources.enter_context(selectors.DefaultSelector()) if os.name == "posix" else None
+            for name, stream in streams.items():
+                if selector is not None:
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_READ, name)
+            # 给确认退出及最后一次排空留出同一预算的一部分。
+            cutoff = deadline - min(.25, max(0, deadline - time.monotonic()) / 4)
+            while True:
+                capture.cancelled = cancellation_requested()
+                if capture.cancelled:
+                    break
+                remaining = cutoff - time.monotonic()
+                if remaining <= 0:
+                    capture.timed_out = True
+                    break
+                if len(eof) == 2:
+                    exited = observe_owned_posix_root(process) if os.name == "posix" else process.poll() is not None
+                    if exited:
+                        break
+                _drain_once(selector, streams, buffers, totals, limits, eof,
+                            min(.025, remaining), process if os.name == "nt" else None)
+            _settle_capture(process, birth, capture, deadline)
+            while len(eof) < 2 and (remaining := deadline - time.monotonic()) > 0:
+                _drain_once(selector, streams, buffers, totals, limits, eof,
+                            min(.025, remaining), process if os.name == "nt" else None)
+            if len(eof) < 2:
+                _drain_once(selector, streams, buffers, totals, limits, eof, 0,
+                            process if os.name == "nt" else None)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        capture.error_type = type(exc).__name__
+        if capture.termination is None:
+            _settle_capture(process, birth, capture, deadline)
+    finally:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+    capture.streams_eof = tuple(sorted(eof))
+    if len(eof) != 2:
+        capture.cleanup_required = True
+        if capture.termination is not None:
+            capture.termination["observed_exit_confirmed"] = capture.termination["confirmed"]
+            capture.termination["confirmed"] = False
+            capture.termination["coverage"] = "partial_pipe_eof"
+    capture.stdout, capture.stderr = bytes(buffers["stdout"]), bytes(buffers["stderr"])
+    capture.stdout_total, capture.stderr_total = totals["stdout"], totals["stderr"]
+    return capture
+
+
+def _settle_capture(process, birth: str, capture: _ExecutionCapture, deadline: float) -> None:
+    if os.name != "nt" or capture.cancelled or capture.timed_out or capture.error_type:
+        try:
+            if os.name == "posix" and observe_owned_posix_root(process) is True:
+                confirmed, descendants = settle_owned_posix_orphan_group(process, deadline)
+                capture.termination = {
+                    "method": "pinned_process_group",
+                    "confirmed": confirmed,
+                    "return_code": process.returncode,
+                    "observed_live_descendants": descendants,
+                }
+            else:
+                receipt = terminate_process_tree(process.pid, process, expected_birth_token=birth, deadline=deadline)
+                capture.termination = serialize_cleanup_receipt(receipt)
+            capture.cleanup_required = not capture.termination["confirmed"]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            capture.cleanup_required = True
+            capture.termination = {"confirmed": False, "error_type": type(exc).__name__}
+        capture.termination["root_instance"] = {"pid": process.pid, "birth_token": birth}
+    # 实际回收只归原句柄；观察到根退出不意味着已确认后代。
+    try:
+        capture.exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        capture.cleanup_required = True
+        try:
+            process_registry.retain_child_reap(process)
+        except RuntimeError:
+            capture.error_type = "ForegroundReapCapacityExhausted"
+
+
+def _drain_once(selector, streams, buffers, totals, limits, eof, wait_seconds, windows_process) -> None:
+    if selector is not None and selector.get_map():
+        ready = [(key.data, key.fileobj, 65536) for key, _ in selector.select(wait_seconds)]
+    elif windows_process is not None:
+        ready = [(name, stream, available) for name, stream in streams.items() if name not in eof
+                 if (available := _windows_pipe_available(stream)) is not None]
+        if not ready:
+            # Popen.wait uses the actual process handle on Windows, even when the PID is reused.
+            if windows_process.returncode is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    windows_process.wait(timeout=wait_seconds)
+            else:
+                time.sleep(wait_seconds)
+    else:
+        time.sleep(wait_seconds)
+        ready = []
+    for name, stream, available in ready:
+        try:
+            data = os.read(stream.fileno(), min(65536, available)) if available else b""
+        except BlockingIOError:
+            continue
         if not data:
-            break
-        total += len(data)
-        if stored < limit:
-            chunk = data[: limit - stored]
-            chunks.append(chunk)
-            stored += len(chunk)
-    return b"".join(chunks), total
+            eof.add(name)
+            if selector is not None:
+                selector.unregister(stream)
+            continue
+        totals[name] += len(data)
+        buffers[name].extend(data[:max(0, limits[name] - len(buffers[name]))])
+
+
+def _windows_pipe_available(stream) -> int | None:
+    # PeekNamedPipe 同时兼容 3.11 和 3.12+，不需要启动阻塞 reader 或跨线程关闭文件。
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    available = wintypes.DWORD()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if kernel.PeekNamedPipe(wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno())),
+                           None, 0, None, ctypes.byref(available), None):
+        return available.value or None
+    error = ctypes.get_last_error()
+    if error in (109, 232):  # ERROR_BROKEN_PIPE / ERROR_NO_DATA
+        return 0
+    raise ctypes.WinError(error)
 
 
 def _execution_result_from_capture(
@@ -174,10 +283,14 @@ def _execution_result_from_capture(
     token = _artifact_token(result.decision)
     result.stdout_ref = _write_output(output_dir / f"{token}.stdout.txt", capture.stdout)
     result.stderr_ref = _write_output(output_dir / f"{token}.stderr.txt", capture.stderr)
-    result.executed = True
+    result.executed = capture.started
     result.exit_code = capture.exit_code
     result.timed_out = capture.timed_out
     result.cancelled = capture.cancelled
+    result.streams_eof = capture.streams_eof
+    result.cleanup_required = capture.cleanup_required
+    result.termination = capture.termination
+    result.error_type = capture.error_type
     result.duration_seconds = round(time.monotonic() - start, 4)
     result.stdout_preview = _decode_preview(capture.stdout)
     result.stderr_preview = _decode_preview(capture.stderr)

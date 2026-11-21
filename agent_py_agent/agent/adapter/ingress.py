@@ -9,21 +9,27 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import stat
 import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.recovery_pending_index import directory_page
-from .delivery import GatewayClaimLeaseConfig, GatewayReplyDeliveryWorker
+from .delivery import (
+    GatewayClaimLeaseConfig,
+    GatewayReplyDeliveryWorker,
+    _maintain_delivery_projection,
+)
 from .inbound_images import InboundMediaInputError
-from .ingress_index import IngressIndex
+from .ingress_index import IngressIndex, ingress_due_at, ingress_lane
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
@@ -270,6 +276,7 @@ class GatewayIngressStore:
         self._volatile_quarantine: list[dict[str, object]] = []
         self._lock = threading.RLock()
         self._index: IngressIndex | None = None
+        self._index_storage_due_at = time.monotonic() + random.uniform(60.0, 75.0)
         self._scans: dict[str, object] = {}
         self._scan_stamps: dict[str, str] = {}
 
@@ -482,13 +489,51 @@ class GatewayIngressStore:
 
     # LLM: 非完成态合同不含退避判断；只核一批索引候选，绝不调用全量诊断 records。
     # 函数用途: 返回按创建时间排序的有界未完成规范记录。
-    def pending(self) -> list[GatewayIngressRecord]:
-        return self._candidates("pending")
+    def pending(
+        self, *, limit: int = 128, after: tuple[float, str] | None = None,
+    ) -> list[GatewayIngressRecord]:
+        return self.pending_page(limit=limit, after=after)[0]
+
+    def pending_page(
+        self, *, limit: int = 128, after: tuple[float, str] | None = None,
+    ) -> tuple[list[GatewayIngressRecord], tuple[float, str] | None]:
+        if not 1 <= limit <= 128:
+            raise ValueError("ingress pending limit must be between 1 and 128")
+        if self.root is None:
+            with self._lock:
+                rows = sorted((r for r in self._volatile_records.values() if r.state != "completed"
+                               and (after is None or (r.created_at, r.ingress_id) > after)),
+                              key=lambda r: (r.created_at, r.ingress_id))[:limit]
+                return rows, (rows[-1].created_at, rows[-1].ingress_id) if len(rows) == limit else None
+        keys = IngressIndex.pending_keys(self.root / "ingress" / "index.sqlite3", limit=limit, after=after)
+        records = (self._read_record(self._record_path(key)) for _, key in keys)
+        page = [record for record in records if record is not None and record.state != "completed"]
+        return page, keys[-1] if len(keys) == limit else None
 
     # LLM: 调度使用独立 due 部分索引，前一批退避或有效租约不能饿死后面的活跃行。
     # 函数用途: 返回当前可尝试推进的有界候选，执行前仍走原 claim CAS。
     def due(self, now: float) -> list[GatewayIngressRecord]:
         return self._candidates("due", now=now)
+
+    def due_lane_heads(self, now: float, *, urgent: bool, limit: int) -> list[GatewayIngressRecord]:
+        if self.root is None:
+            with self._lock:
+                heads = {}
+                rows = sorted(self._volatile_records.values(), key=lambda row: (row.created_at, row.ingress_id))
+                for row in rows:
+                    if row.state != "completed":
+                        scope, priority = ingress_lane(row)
+                        if priority == urgent:
+                            heads.setdefault(scope, row)
+                return sorted((item for item in heads.values() if ingress_due_at(item) <= now),
+                              key=lambda item: (ingress_due_at(item), item.ingress_id))[:limit]
+        with self._lock:
+            self._ensure_dirs()
+            assert self._index is not None
+            keys = self._index.lane_heads(now=now, urgent=urgent, limit=limit)
+        rows = (self._read_record(self._record_path(key)) for key in keys)
+        return [row for row in rows if row is not None and row.state != "completed"
+                and ingress_due_at(row) <= now and ingress_lane(row)[1] == urgent]
 
     # LLM: 每条候选重新核读规范 JSON；索引过时只能降低本轮数量，不能授权外部 IO。
     # 函数用途: 从部分索引查询并核验活跃状态。
@@ -502,13 +547,10 @@ class GatewayIngressStore:
                             and (not r.claim_owner or r.claim_expires_at <= now)]
                 return rows[:128]
             self._ensure_dirs()
-            self._repair_intents()
             assert self._index is not None
-            if self._index.get("legacy") == "1":
-                self._scan_batch("records")
             result = []
             for ingress_id in self._index.candidates(kind, now=now):
-                record = self._project_id(ingress_id)
+                record = self._read_record(self._record_path(ingress_id))
                 if record is not None and record.state != "completed":
                     if kind != "due" or (record.next_attempt_at <= now
                             and (not record.claim_owner or record.claim_expires_at <= now)):
@@ -600,6 +642,12 @@ class GatewayIngressStore:
             except BaseException:
                 self.close()
                 raise
+            now = time.monotonic()
+            if now < self._index_storage_due_at:
+                return
+            self._index_storage_due_at = now + random.uniform(60.0, 75.0)
+            path = self._index.path
+        _maintain_delivery_projection(path)
 
     # LLM: 原生发现每页已经关闭；兼容旧调用方的close不清持久cookie或恢复责任。
     # 函数用途: 清理无文件句柄的运行态提示，重启仍从持久位置继续。
@@ -757,10 +805,7 @@ class GatewayIngressStore:
         return self.root / "ingress" / "records" / f"{ingress_id}.json"
 
 
-# LLM: This is the only adapter background thread. It advances ingress IO and then reuses the
-# existing PendingGatewayReply state machine in the same loop; the reply worker must not be started
-# separately by ChannelManager.
-# 类用途: 用一个线程依次恢复入站提交、输入三态、结果轮询、占位清理和最终回复。
+# 类用途: 管理有限入站阶段并发和独立回送 worker，继续使用原规范行与租约。
 class GatewayAdapterDeliveryWorker:
     def __init__(
         self,
@@ -803,16 +848,13 @@ class GatewayAdapterDeliveryWorker:
         self._wake.set()
         return result
 
-    # LLM: Startup resumes both pre-POST ingress rows and existing post-POST reply watchers in one
-    # thread, after pruning only expired terminal receipts.
-    # 函数用途: 启动或唤醒唯一 adapter 投递线程。
+    # 函数用途: 启动单个入站调度器及独立回送循环。
     def start(self) -> None:
         with self._state_lock:
             if self._thread is not None and self._thread.is_alive():
                 self._wake.set()
                 return
-            self.store.prune_terminal_records()
-            self.reply_worker.store.prune_sent_receipts()
+            self.reply_worker.start()
             self._stop.clear()
             self._thread = threading.Thread(
                 target=self._run,
@@ -824,12 +866,14 @@ class GatewayAdapterDeliveryWorker:
     # LLM: 停机不删除未完责任；线程确已结束后显式释放流式迁移游标。
     # 函数用途: 停止后台线程并保留所有未完成状态。
     def stop(self, timeout: float = 6.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
         self._stop.set()
         self._wake.set()
+        self.reply_worker.stop(timeout=max(0.0, deadline - time.monotonic()))
         with self._state_lock:
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, timeout))
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if thread is None or not thread.is_alive():
             self.store.close()
 
@@ -852,11 +896,13 @@ class GatewayAdapterDeliveryWorker:
     # LLM: A record may cross all successful stages in one wakeup. Each external call precedes a
     # CAS, so response loss leaves the prior durable stage available for exact-body replay.
     # 函数用途: 按状态推进单条记录；失败只退避，不把瞬时错误写成用户最终消息。
-    def _process_record(self, record: GatewayIngressRecord, now: float) -> int:
+    def _process_record(self, record: GatewayIngressRecord, now: float, *, steps: int = 5) -> int:
         if self._stop.is_set() or record.next_attempt_at > now:
             return 0
         current = record
-        for _step in range(5):
+        for _step in range(steps):
+            if self._stop.is_set():
+                return 0
             claimed = self.store.claim(
                 current,
                 owner=self._claim_owner,
@@ -869,10 +915,10 @@ class GatewayAdapterDeliveryWorker:
                 replacement = self._next_record(claimed)
             except Exception as exc:
                 _LOGGER.warning(
-                    "gateway ingress stage failed ingress_id=%s state=%s error=%s",
+                    "gateway ingress stage failed ingress_id=%s state=%s error_type=%s",
                     claimed.ingress_id,
                     claimed.state,
-                    exc,
+                    type(exc).__name__,
                 )
                 self.store.defer_claimed(
                     claimed,
@@ -951,17 +997,48 @@ class GatewayAdapterDeliveryWorker:
             return None
         raise ValueError(f"unsupported gateway ingress state: {record.state}")
 
-    # LLM: 普通 IO 错误只结束本轮，未过期租约保护未知效果；任何线程退出都释放旧目录流。
-    # 函数用途: 持续运行单次推进，直到生命周期请求停止；单次队列 IO 失败后在原可中断等待后重试。
     def _run(self) -> None:
+        # 固定容量限住外部 I/O，停止操作专用槽不被普通会话占用。
         try:
-            while not self._stop.is_set():
-                try:
-                    self.run_once()
-                except OSError as exc:
-                    _LOGGER.warning("gateway adapter delivery pass failed; retrying error=%s", exc)
-                self._wake.wait(self._poll_interval)
-                self._wake.clear()
+            with (
+                ThreadPoolExecutor(max_workers=4, thread_name_prefix="gateway-im-stage") as ordinary,
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-im-control") as control,
+            ):
+                pools = ((False, ordinary, 4), (True, control, 1))
+                active = {False: {}, True: {}}
+                maintenance_at = 0.0
+                while not self._stop.is_set():
+                    try:
+                        now = time.time()
+                        if now >= maintenance_at:
+                            maintenance_at = now + self._poll_interval
+                            self.store.maintenance()
+                            self.store.prune_terminal_records(now=now)
+                        for urgent, executor, capacity in pools:
+                            running = active[urgent]
+                            for key, future in tuple(running.items()):
+                                if not future.done():
+                                    continue
+                                del running[key]
+                                if (error := future.exception()) is not None:
+                                    _LOGGER.warning("gateway ingress stage failed error_type=%s", type(error).__name__)
+                            free = capacity - len(running)
+                            if not free:
+                                continue
+                            for record in self.store.due_lane_heads(now, urgent=urgent, limit=capacity):
+                                key, _ = ingress_lane(record)
+                                if key in running:
+                                    continue
+                                future = executor.submit(self._process_record, record, now, steps=1)
+                                running[key] = future
+                                future.add_done_callback(lambda _: self._wake.set())
+                                free -= 1
+                                if not free:
+                                    break
+                    except OSError as exc:
+                        _LOGGER.warning("gateway adapter delivery pass failed error_type=%s", type(exc).__name__)
+                    self._wake.wait(self._poll_interval)
+                    self._wake.clear()
         finally:
             self.store.close()
 

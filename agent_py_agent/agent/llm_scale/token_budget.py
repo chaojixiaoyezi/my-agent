@@ -1,16 +1,9 @@
-"""每租户 token 预算(Tier 3 成本闸):窗口内累计消耗封顶——直接挡住"一个租户烧光预算"。
-
-资源预计结论:LLM API 成本是 10k-100k 并发的绑定约束(~$100k-$1M+/月)。所以预算闸是 Tier 3
-最该有的东西:每租户每窗口(如每天/每月)给 limit_tokens,累计超了 try_charge 返回 False → 上层拒
-绝或降级。窗口滚动重置(到点新窗口从 0 计)。注入时钟做确定性测试。线程安全。
-
-预留-结算模型:调用前按"预估 token"try_charge(预扣),调用后 settle 用真实 token 校正差额——
-防止预估不准导致预算漂移(LLM 实际 token 常与预估有出入)。
-"""
+"""按租户与原计费窗口预扣、结算预算。"""
 
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -19,49 +12,123 @@ from agent_py_agent.agent.llm_scale.rate_limiter import _now_ms
 
 @dataclass
 class _WindowState:
-    spent: int
+    spent: float
     window_start_ms: int
 
 
-class TokenBudget:
-    """每租户 token 预算:窗口 window_seconds 内累计 ≤ limit_tokens。滚动窗口,到点重置。"""
-
-    def __init__(self, limit_tokens: int, window_seconds: float, *, clock: Callable[[], int] | None = None) -> None:
-        self._limit = int(limit_tokens)
-        self._window_ms = int(window_seconds * 1000)
+class _WindowBudget:
+    def __init__(
+        self, limit: float, window_seconds: float, *, clock: Callable[[], int] | None,
+        max_tenants: int, unlimited: bool = False,
+    ) -> None:
+        self._limit = limit
+        self._window_ms = max(1, int(window_seconds * 1000))
         self._clock = clock or _now_ms
+        self._max_tenants = max(1, int(max_tenants))
         self._states: dict[str, _WindowState] = {}
-        self._lock = threading.Lock()
+        self._expiry: OrderedDict[str, int] = OrderedDict()
+        self._pins: dict[str, int] = {}
+        self._lock = threading.RLock()
+        self._unlimited = unlimited
+
+    def _current(self, tenant: str, now: int) -> _WindowState | None:
+        state = self._states.get(tenant)
+        if state is not None and now - state.window_start_ms < self._window_ms:
+            return state
+        return None
+
+    def _reserve(self, tenant: str, amount: float) -> tuple[str, int | None]:
+        with self._lock:
+            now = self._clock()
+            if self._unlimited:
+                return "ok", None
+            if amount > self._limit:
+                return "budget_exceeded", None
+            for _ in range(16):
+                if not self._expiry or next(iter(self._expiry.values())) > now:
+                    break
+                expired, _ = self._expiry.popitem(last=False)
+                if expired not in self._pins:
+                    self._states.pop(expired)
+            state = self._current(tenant, now)
+            if state is None:
+                if tenant not in self._states and len(self._states) >= self._max_tenants:
+                    return "budget_tenant_capacity", None
+                state = _WindowState(0, now)
+                self._states[tenant] = state
+                self._expiry[tenant] = now + self._window_ms
+                self._expiry.move_to_end(tenant)
+            if state.spent + amount > self._limit:
+                return "budget_exceeded", None
+            state.spent += amount
+            return "ok", state.window_start_ms
+
+    def _pin(self, tenant: str, window: int | None) -> None:
+        if window is None:
+            return
+        with self._lock:
+            self._pins[tenant] = self._pins.get(tenant, 0) + 1
+
+    def _unpin(self, tenant: str, window: int | None) -> None:
+        if window is None:
+            return
+        with self._lock:
+            remaining = self._pins[tenant] - 1
+            if remaining:
+                self._pins[tenant] = remaining
+                return
+            del self._pins[tenant]
+            if self._current(tenant, self._clock()) is None:
+                self._states.pop(tenant, None)
+                self._expiry.pop(tenant, None)
+
+    def _adjust(self, tenant: str, window: int | None, delta: float) -> None:
+        if window is None:
+            return
+        with self._lock:
+            state = self._current(tenant, self._clock())
+            if state is not None and state.window_start_ms == window:
+                state.spent = max(0, state.spent + delta)
+
+    def try_charge(self, tenant: str, amount: float) -> bool:
+        return self._reserve(tenant, amount)[0] == "ok"
+
+    def settle(self, tenant: str, estimated: float, actual: float) -> None:
+        """旧入口仅用于同步窗口；跨窗或重放由预留句柄结算。"""
+        with self._lock:
+            state = self._current(tenant, self._clock())
+            if state is not None:
+                self._adjust(tenant, state.window_start_ms, actual - estimated)
+
+    def spent(self, tenant: str) -> float:
+        with self._lock:
+            state = self._current(tenant, self._clock())
+            return state.spent if state is not None else 0
+
+    def remaining(self, tenant: str) -> float:
+        return float("inf") if self._unlimited else max(0, self._limit - self.spent(tenant))
+
+    def retry_after(self, tenant: str, amount: float) -> float | None:
+        if amount > self._limit:
+            return None
+        with self._lock:
+            now = self._clock()
+            state = self._current(tenant, now)
+            return 1.0 if state is None else max(0.001, (state.window_start_ms + self._window_ms - now) / 1000)
+
+
+class TokenBudget(_WindowBudget):
+    def __init__(
+        self, limit_tokens: int, window_seconds: float, *, clock: Callable[[], int] | None = None,
+        max_tenants: int = 50_000,
+    ) -> None:
+        super().__init__(int(limit_tokens), window_seconds, clock=clock, max_tenants=max_tenants)
 
     def try_charge(self, tenant: str, tokens: int) -> bool:
-        """预扣 tokens 个。当前窗口累计仍 ≤ limit 则扣下并返回 True;否则不扣返回 False。"""
-        with self._lock:
-            state = self._roll_locked(tenant)
-            if state.spent + tokens > self._limit:
-                return False
-            state.spent += tokens
-            return True
-
-    def settle(self, tenant: str, estimated: int, actual: int) -> None:
-        """调用后用真实 token 校正:把预扣的 estimated 调成 actual(差额加到当前窗口)。"""
-        delta = actual - estimated
-        with self._lock:
-            state = self._roll_locked(tenant)
-            state.spent = max(0, state.spent + delta)
-
-    def remaining(self, tenant: str) -> int:
-        with self._lock:
-            state = self._roll_locked(tenant)
-            return max(0, self._limit - state.spent)
+        return super().try_charge(tenant, tokens)
 
     def spent(self, tenant: str) -> int:
-        with self._lock:
-            return self._roll_locked(tenant).spent
+        return int(super().spent(tenant))
 
-    def _roll_locked(self, tenant: str) -> _WindowState:
-        now = self._clock()
-        state = self._states.get(tenant)
-        if state is None or now - state.window_start_ms >= self._window_ms:
-            state = _WindowState(spent=0, window_start_ms=now)  # 新租户或窗口到期 → 重置
-            self._states[tenant] = state
-        return state
+    def remaining(self, tenant: str) -> int:
+        return int(super().remaining(tenant))

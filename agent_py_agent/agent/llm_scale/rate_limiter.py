@@ -9,13 +9,11 @@ token 扣权重),够则放行。注入时钟 → 确定性测试(不靠真实 sl
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-
-logger = logging.getLogger(__name__)
 
 # 租户桶字典水位:超过即先回收"已回满令牌"的惰性桶(重建状态完全等价,绝不放宽在途限流),
 # 防长跑进程随历史租户数无界增长(审计 #16)。真·活跃且在限流中的租户是工作集不是泄漏,保留。
@@ -72,58 +70,82 @@ class TokenBucket:
         self._state.last_refill_ms = now
 
 
+@dataclass
+class _TenantShard:
+    capacity: int
+    lock: threading.Lock
+    buckets: OrderedDict[str, tuple[TokenBucket, float]]
+
+
 class TenantRateLimiter:
-    """每租户一个独立令牌桶:租户隔离限流。首见租户惰性建桶(共享 rps/burst 配置)。"""
+    """每租户令牌桶；分片内只从到期索引头部回收，满额时返回结构化退避原因。"""
 
     def __init__(
         self, rps: float, burst: float, *, clock: Callable[[], int] | None = None, max_tenants: int = _MAX_TENANT_COUNT
     ) -> None:
         self._rps = float(rps)
         self._burst = float(burst)
-        self._clock = clock
-        self._buckets: dict[str, TokenBucket] = {}
-        self._max_tenants = max(1, int(max_tenants))
-        self._lock = threading.Lock()
+        self._clock = clock or _now_ms
+        capacity = max(1, int(max_tenants))
+        count = min(16, max(1, capacity // 16))
+        self._shards = [
+            _TenantShard(capacity // count + (index < capacity % count), threading.Lock(), OrderedDict())
+            for index in range(count)
+        ]
+        self._refill_ms = self._burst / self._rps * 1000 if self._rps > 0 else float("inf")
+
+    def _shard_for(self, tenant: str) -> _TenantShard:
+        return self._shards[hash(tenant) % len(self._shards)]
+
+    def check(self, tenant: str, tokens: float = 1.0) -> str:
+        if tokens < 0:
+            raise ValueError("限流权重不能为负数")
+        shard = self._shard_for(tenant)
+        with shard.lock:
+            now = self._clock()
+            for _ in range(16):
+                if not shard.buckets or next(iter(shard.buckets.values()))[1] > now:
+                    break
+                shard.buckets.popitem(last=False)
+            item = shard.buckets.get(tenant)
+            if item is None:
+                if len(shard.buckets) >= shard.capacity:
+                    return "rate_tenant_capacity"
+                if tokens > self._burst:
+                    return "rate_limited"
+                if tokens == 0:
+                    return "ok"
+                item = (TokenBucket(self._burst, self._rps, clock=self._clock), 0)
+            bucket, _ = item
+            if not bucket.try_consume(tokens):
+                return "rate_limited"
+            if tokens > 0:
+                shard.buckets[tenant] = (bucket, self._clock() + self._refill_ms)
+                shard.buckets.move_to_end(tenant)
+            return "ok"
 
     def allow(self, tenant: str, tokens: float = 1.0) -> bool:
-        """租户 tenant 此刻是否放行(扣 tokens 个令牌)。超限返回 False。"""
-        return self._bucket_for(tenant).try_consume(tokens)
+        return self.check(tenant, tokens) == "ok"
+
+    def retry_after(self, tenant: str, tokens: float = 1.0) -> float | None:
+        if self._rps <= 0 or tokens > self._burst:
+            return None
+        return max(0.001, (tokens - self.available(tenant)) / self._rps)
 
     def available(self, tenant: str) -> float:
-        return self._bucket_for(tenant).available()
+        shard = self._shard_for(tenant)
+        with shard.lock:
+            item = shard.buckets.get(tenant)
+            return self._burst if item is None else item[0].available()
 
-    # LLM: 只在既有映射锁下丢弃目标桶，不扫描或清空其它租户，也不重置并发准入。
-    # 函数用途: 让管理员显式恢复一个租户的突发令牌预算；下次访问按原容量惰性建桶。
     def reset(self, tenant: str) -> None:
-        with self._lock:
-            self._buckets.pop(tenant, None)
+        shard = self._shard_for(tenant)
+        with shard.lock:
+            shard.buckets.pop(tenant, None)
 
     def tenant_count(self) -> int:
-        with self._lock:
-            return len(self._buckets)
-
-    def _bucket_for(self, tenant: str) -> TokenBucket:
-        with self._lock:
-            bucket = self._buckets.get(tenant)
-            if bucket is None:
-                bucket = self._make_bucket_locked(tenant)  # 提取建桶路径,扁平化嵌套(体量闸)
-            return bucket
-
-    def _make_bucket_locked(self, tenant: str) -> TokenBucket:
-        """惰性建桶(持 self._lock 调用):到水位先回收惰性桶,再建新桶登记。"""
-        if len(self._buckets) >= self._max_tenants:
-            self._evict_full_locked()
-        bucket = TokenBucket(self._burst, self._rps, clock=self._clock)
-        self._buckets[tenant] = bucket
-        return bucket
-
-    def _evict_full_locked(self) -> None:
-        """水位到顶:逐出已回满令牌的惰性桶(重建等价,不放宽在途限流)。持 self._lock 调用。
-
-        全是活跃在限流的桶时无可回收(那是真实工作集),此时放行增长但告警一次,不静默撑爆。
-        """
-        idle = [name for name, bucket in list(self._buckets.items()) if bucket.is_full()]
-        for name in idle:
-            del self._buckets[name]
-        if not idle:
-            logger.warning("限流器租户桶达水位 %d 且全部在途限流,无可回收(真实活跃工作集)", self._max_tenants)
+        total = 0
+        for shard in self._shards:
+            with shard.lock:
+                total += len(shard.buckets)
+        return total

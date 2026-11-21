@@ -186,11 +186,18 @@ def test_native_queue_child_publishes_after_root_handoff_closes(tmp_path, monkey
     assert workflow_state(api._get('late-clock'))['last_run_at'] == child.ended_at
 
 
+def _tamper_published_run(store, run_id, raw):
+    """只破坏指定测试运行已发表的代次，索引与其他运行的事实保持原样。"""
+    steps = raw.pop('steps')
+    raw.pop('confirmed_step_refs', None)
+    with store._lock(run_id), store._publication_writer(run_id) as conn:
+        store._replace_published_steps(conn, steps)
+        store._put_published_header(conn, raw)
+
+
 @pytest.mark.parametrize('fault', ['owner', 'parent', 'identity', 'workflow', 'step_ref', 'receipt_ref', 'revoked',
                                   'snapshot_identity', 'snapshot_owner', 'snapshot_source'])
 def test_same_key_recovery_validates_all_links_before_any_clock_write(tmp_path, monkeypatch, fault):
-    import json
-
     calls = []
     api, actor, tool = business_tree(tmp_path, 2,
         lambda spec, context, skills: calls.append(spec['step_id']) or {'done': True})
@@ -211,8 +218,7 @@ def test_same_key_recovery_validates_all_links_before_any_clock_write(tmp_path, 
         api.authorize = lambda current, action, ref: current is actor and ref != child.workflow_id
     else:
         target = parent if fault in ('step_ref', 'receipt_ref') else child
-        path = store.root / target.workflow_run_id / 'run.json'
-        raw = json.loads(path.read_text())
+        raw = store._read(target.workflow_run_id, 'run.json')
         if fault == 'step_ref':
             raw['steps'][-1]['subworkflow_run_id'] = parent.steps[0].subworkflow_run_id
         elif fault == 'receipt_ref':
@@ -225,7 +231,7 @@ def test_same_key_recovery_validates_all_links_before_any_clock_write(tmp_path, 
             field = {'owner': 'owner_id', 'parent': 'parent_workflow_run_id',
                      'identity': 'workflow_run_id', 'workflow': 'workflow_id'}[fault]
             raw[field] = 'unrelated'
-        path.write_text(json.dumps(raw, ensure_ascii=False))
+        _tamper_published_run(store, target.workflow_run_id, raw)
     writes = []
 
     def observed(store, record, snapshot):
@@ -233,7 +239,7 @@ def test_same_key_recovery_validates_all_links_before_any_clock_write(tmp_path, 
         return original(store, record, snapshot)
 
     monkeypatch.setattr(WorkflowStore, '_record_completed_run', observed)
-    before = {path: path.read_bytes() for path in store.root.glob('*/run.json')}
+    before = {path: path.read_bytes() for path in store.root.glob('*/publication.sqlite3')}
     result = tool.execute(params)
     assert not result.ok, 'broken or revoked child association must not report repaired'
     assert writes == [], 'validate every descendant before publishing even the first clock'
@@ -444,11 +450,11 @@ def test_unexecuted_subworkflow_without_target_replays_successfully(tmp_path):
     run = api._run_store().load_run(first.result_envelope['workflow_run_id'])
     assert run.status == 'succeeded' and run.steps[0].status == 'skipped'
     assert not run.steps[0].subworkflow_run_id and not run.steps[0].escalation_result.get('effect_started')
-    before = (api._run_store().root / run.workflow_run_id / 'run.json').read_bytes()
+    before = api._run_store()._read(run.workflow_run_id, 'run.json')
     replay = tool.execute(params)
     assert replay.ok and replay.result_envelope == first.result_envelope
     assert calls == [] and api._run_store().list_runs(limit=10) == [run]
-    assert (api._run_store().root / run.workflow_run_id / 'run.json').read_bytes() == before
+    assert api._run_store()._read(run.workflow_run_id, 'run.json') == before
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -594,8 +600,6 @@ def test_recovery_accepts_legitimate_nonbusiness_child_source(tmp_path, monkeypa
 
 @pytest.mark.parametrize('fault', ['source_scope', 'scope_layer', 'owner_id', 'empty_owner', 'matching_owner'])
 def test_nonbusiness_frozen_source_recovery_validates_before_parent_clock(tmp_path, monkeypatch, fault):
-    import json
-
     from agent_py_agent.agent.assets.workflow_store import BUSINESS_WORKFLOW_METADATA
 
     calls, writes = [], []
@@ -623,16 +627,15 @@ def test_nonbusiness_frozen_source_recovery_validates_before_parent_clock(tmp_pa
     assert parent.status == child.status == 'succeeded' and calls == ['leaf']
     assert workflow_state(api._get('completion-clock'))['last_run_at'] is None
     assert workflow_state(api._get('plain-child'))['last_run_at'] is None
-    path = store.root / child.workflow_run_id / 'run.json'
-    raw = json.loads(path.read_text())
+    raw = store._read(child.workflow_run_id, 'run.json')
     source = raw['workflow_snapshot']['descriptor']
     assert BUSINESS_WORKFLOW_METADATA not in source['metadata']
     assert source['owner_id'] == plain['descriptor']['owner_id']
     broken = fault in ('source_scope', 'scope_layer', 'owner_id')
     if broken:
         source[fault] = 'another-owner' if fault == 'owner_id' else 'unrelated'
-        path.write_text(json.dumps(raw, ensure_ascii=False))
-    before = {item: item.read_bytes() for item in store.root.glob('*/run.json')}
+        _tamper_published_run(store, child.workflow_run_id, raw)
+    before = {item: item.read_bytes() for item in store.root.glob('*/publication.sqlite3')}
     assert len(before) == 2
 
     def observed(asset_store, record, snapshot):

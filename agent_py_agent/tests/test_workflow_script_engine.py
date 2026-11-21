@@ -108,10 +108,10 @@ def test_script_only_workflow_and_input_mapping(tmp_path):
     assert run.status == 'succeeded' and run.final_output == {'value': 3}
     assert [s.status for s in run.steps] == ['succeeded', 'succeeded']
     assert not any(s.llm_involved for s in run.steps)
-    root = tmp_path / 'data' / 'workflow_runs' / run.workflow_run_id
-    assert json.loads((root / 'run.json').read_text())['status'] == 'succeeded'
-    assert json.loads((root / 'steps' / 'collect.json').read_text())['output_snapshot'] == {'value': 2}
-    assert WorkflowRunStore(tmp_path).load_run(run.workflow_run_id) == run
+    saved = WorkflowRunStore(tmp_path).load_run(run.workflow_run_id)
+    assert saved.status == 'succeeded'
+    assert saved.steps[0].output_snapshot == {'value': 2}
+    assert saved == run
 
 
 # LLM: 条件仅来自结构化输出，不能求值自然语言或执行表达式。
@@ -430,10 +430,8 @@ def test_resume_cannot_skip_failure_and_run_lock_is_exclusive(tmp_path):
         engine.resume_workflow_run(run.workflow_run_id)
 
 
-# LLM: 单步快照已发表但 run.json 尚未更新的崩溃窗口，仍要读取成功快照。
-# 函数用途: 验证独立步骤快照的恢复优先级与原子写失败清理。
 def test_store_uses_step_snapshot_and_atomic_failure_preserves_old(tmp_path, monkeypatch):
-    import agent_py_agent.agent.workflows.run_store as module
+    """迁移保留原步骤事实；事务中途失败后仍可读取原完整代次。"""
     store = WorkflowRunStore(tmp_path)
     record = WorkflowRunRecord('crash', 'w', 'a', 'manual', 'running', 0, 0, 0,
                                steps=(StepExecutionRecord('one', 'one', 'deterministic_script', 'running', 0, 0, 0, False),))
@@ -441,17 +439,23 @@ def test_store_uses_step_snapshot_and_atomic_failure_preserves_old(tmp_path, mon
     folder = tmp_path / 'data' / 'workflow_runs' / 'crash'
     snapshot = asdict(replace(record.steps[0], status='succeeded', output_snapshot={'value': 1}))
     (folder / 'steps' / 'one.json').write_text(json.dumps(snapshot))
-    assert store.load_run('crash').steps[0].output_snapshot == {'value': 1}
-    before = (folder / 'run.json').read_bytes()
-    # LLM: 仅打断本次原子替换，不修改既存字节。
-    # 函数用途: 模拟磁盘写入失败。
-    def fail_replace(*args):
+    before = store.load_run('crash')
+    assert before.steps[0].output_snapshot == {'value': 1}
+    original = store._put_published_header
+
+    def fail_before_commit(conn, data):
+        original(conn, data)
         raise OSError('simulated disk failure')
-    monkeypatch.setattr(module, 'write_text_atomic_beneath', fail_replace)
-    with pytest.raises(OSError):
-        store.save_run(replace(record, status='failed'))
-    assert (folder / 'run.json').read_bytes() == before
-    assert not list(folder.rglob('workflow-*.tmp'))
+
+    with monkeypatch.context() as failure:
+        failure.setattr(store, '_put_published_header', fail_before_commit)
+        with pytest.raises(OSError):
+            store.save_run(replace(record, status='failed'))
+    assert store.load_run('crash') == before
+    migrated = store.save_step_result('crash', before.steps[0])
+    assert migrated.revision == before.revision + 1
+    assert migrated.steps == before.steps
+    assert WorkflowRunStore(tmp_path).load_run('crash') == migrated
 
 
 # LLM: 模拟在后缀首步 running 发表后进程被打断，不能仅在内存保留跳过标记。
@@ -832,10 +836,10 @@ def test_invalid_repair_does_not_change_run(tmp_path, options):
     script(tmp_path, 'raise SystemExit(4)')
     engine = WorkflowEngine(tmp_path)
     run = engine.run_workflow(workflow(step()))
-    before = (engine.store.run_dir(run.workflow_run_id) / 'run.json').read_bytes()
+    before = engine.store.load_run(run.workflow_run_id)
     with pytest.raises(ValueError):
         engine.resume_workflow_run(run.workflow_run_id, **options)
-    assert (engine.store.run_dir(run.workflow_run_id) / 'run.json').read_bytes() == before
+    assert engine.store.load_run(run.workflow_run_id) == before
     assert not (engine.store.run_dir(run.workflow_run_id) / 'workflow_snapshot.json').exists()
 
 

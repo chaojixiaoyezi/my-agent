@@ -639,7 +639,8 @@ class MCPStdioClient:
     # 函数用途: 调用固定 MCP 工具并传递本次可选元数据，规范化完整结果。
     def call_tool(self, tool_name: str, arguments: dict[str, Any], *, transport: MCPTransport | None = None,
                   authority_check: Callable[[], None] | None = None,
-                  request_meta: dict[str, object] | None = None) -> dict[str, Any]:
+                  request_meta: dict[str, object] | None = None,
+                  parallel_safe: bool | None = None) -> dict[str, Any]:
         reconnected = False
         is_standalone = self._activation is None and transport is None
         try:
@@ -676,13 +677,16 @@ class MCPStdioClient:
             exc.effect_outcome = "not_started"
             raise
 
+        options = {"authority_check": authority_check}
+        if parallel_safe is True or (parallel_safe is None and self.config.effect_for_tool(tool_name) == "read_only"):
+            options["parallel_safe"] = True
         params = {"name": tool_name, "arguments": arguments or {}}
         if request_meta is not None:
             params["_meta"] = request_meta
 
         try:
             result = selected.request("tools/call", params,
-                                      timeout=self.config.timeout, authority_check=authority_check)
+                                      timeout=self.config.timeout, **options)
         except MCPError as exc:
             if is_standalone and not self._closed.is_set() and exc.code == "MCP_CONNECTION_CLOSED" and exc.effect_outcome == "not_started":
                 try:
@@ -695,7 +699,7 @@ class MCPStdioClient:
                     selected = self.reconnect()
                     reconnected = True
                     result = selected.request("tools/call", params,
-                                              timeout=self.config.timeout, authority_check=authority_check)
+                                              timeout=self.config.timeout, **options)
                 except MCPError as retry_exc:
                     if not retry_exc.effect_outcome:
                         retry_exc.effect_outcome = "not_started"

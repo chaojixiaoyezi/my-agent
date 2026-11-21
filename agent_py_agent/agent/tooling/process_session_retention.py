@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
     open_directory_beneath,
@@ -30,6 +31,7 @@ from ..user_space.storage_lanes import (
 )
 from .process_registry import _process_instance_terminated
 from .process_session_cleanup import _extract_prior_obligations
+from .process_session_commit import process_list_upkeep_candidate, vacuum_process_list
 from .process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
     PROCESS_TERMINAL_STATUSES,
@@ -40,7 +42,6 @@ from .process_session_store import (
     PROCESS_LOST_REASON,
     ProcessSessionStore,
     _activation_exit_confirmed,
-    _archive_session_if_unchanged,
     _completion_obligation_finished,
     _record_ttl_expired,
     _unlink_session_if_unchanged,
@@ -55,6 +56,8 @@ BACKGROUND_LOG_RETIREMENT_COMPACT_BYTES = 1 * 1024 * 1024
 _PROCESS_SESSION_LANE_PRUNE_INTERVAL_SECONDS = 3600
 # 等待原进程目录锁的最长毫秒数，超时按锁忙留待下一片。
 _PROCESS_SESSION_LANE_LOCK_WAIT_MS = 20
+# 索引每次只使用本片剩余预算，最多留 20ms 给独立回收。
+_PROCESS_LIST_UPKEEP_MAX_MS = 20
 
 
 # LLM: 回调只约束原锁准入，不打断已经开始的原子提交。
@@ -306,7 +309,7 @@ def _commit_lost_host(p, record):
             if changes is not None:
                 current = transaction.write({**current, **changes})
             if _lost_record_can_archive(current) and (p.root / (current["session_id"] + ".json")).is_file():
-                _archive_session_if_unchanged(p.root, current)
+                transaction.archive_session(current)
 
     p.request.run_write(operation)
 
@@ -439,12 +442,16 @@ def _locks(p, directory):
         count = _orphan_candidates(directory, p.request.now)
     except FileNotFoundError:
         return True
-    if not count:
+    needs_list_publication = directory == p.root and not ProcessSessionStore(p.root).list_projection_current()
+    if not count and not needs_list_publication:
         return True
     p.result["backlog"] += count  # 首轮遗留积压在清扫前计量，不把它误报为稳态单条工作。
     # 与 prune 一样只在阶段入口检查预算，首轮旧积压按规格作为一个原子维护批次。
     def operation():
-        with p.transaction():
+        with p.transaction() as transaction:
+            transaction.list_maintenance = directory == p.root
+            if not count:
+                return 0
             if not _real_directories(directory):
                 raise OSError("process_session_lock_directory_unsafe")
             if os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd:
@@ -689,6 +696,35 @@ def _compact(p):
     return True
 
 
+def _maintain_list_projection(p):
+    if not p.available():
+        p.skip("list_projection_deadline")
+        return
+    state, identity = process_list_upkeep_candidate(p.root)
+    if state != "ready":
+        p.skip(f"list_projection_{state}")
+        return
+    now = time.monotonic()
+    deadline = min(p.budget.deadline, now + _PROCESS_LIST_UPKEEP_MAX_MS / 1000)
+    if now >= deadline:
+        p.skip("list_projection_deadline")
+        return
+
+    def operation():
+        # 独立拿原目录锁防止发布替换数据库，不进入业务事务或恢复 redo。
+        with locked_private_directory(p.root, lock_name=".process-sessions.lock", wait_check=_bounded_wait(deadline)):
+            return vacuum_process_list(p.root, identity, deadline=deadline)
+
+    try:
+        state, freed_bytes = p.request.run_write(operation)
+    except BlockingIOError:
+        state, freed_bytes = "busy", 0
+    if state == "vacuumed":
+        p.result["freed_bytes"] += freed_bytes
+    else:
+        p.skip(f"list_projection_{state}")
+
+
 # LLM: 只有原 owner 进程目录和台账授权的外部 workspace 日志参与；空 owner、legal_hold、无候选不调用写门。
 # 函数用途: 依次推进 TTL、锁侧车、日志退休和台账压缩，并返回可验证的维护回执。
 def maintain_process_sessions_lane(request: StorageLaneRequest) -> dict:
@@ -717,7 +753,8 @@ def maintain_process_sessions_lane(request: StorageLaneRequest) -> dict:
             if due:
                 # Give the active directory a turn even when the archive's page is unfinished.
                 try:
-                    _prune(p)
+                    if _prune(p):
+                        _maintain_list_projection(p)
                 except BlockingIOError:
                     p.skip("lock_busy")
                 except (OSError, TypeError, ValueError):

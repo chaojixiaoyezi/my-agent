@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sqlite3
+import stat
+import tempfile
+import time
 import uuid
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.json_io import write_json_file_atomic_unlocked
 from .process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
+    PROCESS_TERMINAL_STATUSES,
     merge_process_record,
     validate_process_record,
     validate_session_id,
@@ -173,3 +180,215 @@ def commit_process_records(
         )
         raise ProcessSessionCommitPendingError(receipt) from exc
     return _install_redo(root, redo)
+
+
+# 摘要只保存索引顺序及摘要签名，正文、出生身份和退出证明继续由原记录负责。
+_PROCESS_LIST_DIR = "finished/.list-projection"
+_PROCESS_LIST_DB = "sessions-v1.sqlite3"
+_PROCESS_LIST_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS publication (generation TEXT NOT NULL, stamp TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS sessions (
+       session_id TEXT PRIMARY KEY, scope TEXT NOT NULL, terminal INTEGER NOT NULL,
+       started_desc REAL NOT NULL, digest TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS sessions_page
+       ON sessions (scope, terminal, started_desc, session_id)""",
+)
+
+
+def process_list_scope_key(access_scope: dict[str, object]) -> str:
+    return hashlib.sha256(json.dumps([
+        access_scope.get(key, "") for key in ("owner_id", "conversation_id", "owner_home")
+    ], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _process_list_path(root: Path) -> Path:
+    return root / _PROCESS_LIST_DIR / _PROCESS_LIST_DB
+
+
+def _checked_process_list_path(root: Path) -> tuple[Path, tuple[int, int]]:
+    path = _process_list_path(root)
+    info = path.lstat()
+    if (not stat.S_ISDIR(path.parent.parent.lstat().st_mode)
+            or not stat.S_ISDIR(path.parent.lstat().st_mode)
+            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise OSError("process list projection is not a private regular file")
+    return path, (info.st_dev, info.st_ino)
+
+
+@contextmanager
+def _read_process_list_db(root: Path):
+    # rollback journal 的只读连接不能创建 WAL、SHM 或修复待安装事务。
+    path, _identity = _checked_process_list_path(root)
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        yield connection
+
+
+def process_list_publication(root: Path) -> tuple[str, str] | None:
+    try:
+        with _read_process_list_db(root) as connection:
+            return connection.execute("SELECT generation, stamp FROM publication LIMIT 1").fetchone()
+    except FileNotFoundError:
+        return None
+
+
+def read_process_list_page(
+    root: Path, scope_key: str, stamp: str, cursor: str, limit: int,
+) -> tuple[list[tuple[str, str]], str]:
+    with _read_process_list_db(root) as connection:
+        connection.execute("BEGIN")
+        published = connection.execute("SELECT generation, stamp FROM publication LIMIT 1").fetchone()
+        if published is None or published[1] != stamp:
+            raise ProcessListProjectionUnavailable("projection_stale")
+        generation = published[0]
+        if cursor:
+            cursor_generation, separator, anchor = cursor.partition(":")
+            if not separator or generation != cursor_generation:
+                raise ProcessListProjectionUnavailable("cursor_generation_changed")
+            boundary = connection.execute(
+                "SELECT terminal, started_desc, session_id FROM sessions WHERE session_id=? AND scope=?",
+                (validate_session_id(anchor), scope_key),
+            ).fetchone()
+            if boundary is None:
+                raise ProcessListProjectionUnavailable("cursor_scope_mismatch")
+            where = "AND (terminal, started_desc, session_id) > (?, ?, ?)"
+        else:
+            boundary, where = (), ""
+        rows = connection.execute(
+            "SELECT session_id, digest FROM sessions WHERE scope=? " + where
+            + " ORDER BY terminal, started_desc, session_id LIMIT ?",
+            (scope_key, *boundary, limit + 1),
+        ).fetchall()
+        next_cursor = f"{generation}:{rows[limit - 1][0]}" if len(rows) > limit else ""
+        return rows[:limit], next_cursor
+
+
+class ProcessListProjectionUnavailable(RuntimeError):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+def publish_process_list(
+    root: Path,
+    stamp: str,
+    changes: dict[str, dict[str, object] | None],
+    *,
+    rebuild: bool,
+) -> None:
+    """写事务锁内按变更更新摘要，旧目录仅在确认完整迁移后发布。"""
+    path = _process_list_path(root)
+    if rebuild:
+        # 先写同目录的独立数据库。重建中断仍可读旧投影或明确报告其过期。
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".sessions-", suffix=".sqlite3")
+        os.close(fd)
+        destination = Path(name)
+    else:
+        destination = path
+    try:
+        with closing(sqlite3.connect(destination, timeout=.02)) as connection, connection:
+            connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            connection.execute("PRAGMA journal_size_limit=1048576")
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in _PROCESS_LIST_SCHEMA:
+                connection.execute(statement)
+            deleted = [(sid,) for sid, record in changes.items()
+                       if record is None or record.get("activation_scope") is not None]
+            rows = [
+                (sid, process_list_scope_key(record["access_scope"]),
+                 int(record["status"] in PROCESS_TERMINAL_STATUSES), -float(record["started_at"]),
+                 _record_digest(record))
+                for sid, record in changes.items()
+                if record is not None and record.get("activation_scope") is None
+            ]
+            connection.executemany("DELETE FROM sessions WHERE session_id=?", deleted)
+            connection.executemany(
+                """INSERT INTO sessions VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET scope=excluded.scope, terminal=excluded.terminal,
+                   started_desc=excluded.started_desc, digest=excluded.digest""",
+                rows,
+            )
+            connection.execute("DELETE FROM publication")
+            connection.execute("INSERT INTO publication VALUES (?, ?)", (uuid.uuid4().hex, stamp))
+        if rebuild:
+            try:
+                path_info = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(path_info.st_mode) or path_info.st_nlink != 1:
+                    raise OSError("process list projection replacement is unsafe")
+            os.replace(destination, path)
+    finally:
+        if rebuild:
+            destination.unlink(missing_ok=True)
+
+
+# 后台回收只处理已存在的 rollback-journal 投影，旧格式由正常发布路径重建。
+def process_list_upkeep_candidate(root: Path) -> tuple[str, tuple[int, int] | None]:
+    try:
+        _path, identity = _checked_process_list_path(root)
+        with _read_process_list_db(root) as db:
+            return _process_list_upkeep_state(db), identity
+    except FileNotFoundError:
+        return "missing", None
+    except sqlite3.Error as exc:
+        return _upkeep_sqlite_reason(exc), None
+    except OSError:
+        return "unsafe_path", None
+
+
+def _process_list_upkeep_state(db: sqlite3.Connection) -> str:
+    if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+        return "legacy_auto_vacuum"
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+        return "unsupported_journal"
+    return "ready" if db.execute("PRAGMA freelist_count").fetchone()[0] else "no_free_pages"
+
+
+def _upkeep_sqlite_reason(exc: sqlite3.Error) -> str:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+    if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        return "busy"
+    if code == sqlite3.SQLITE_INTERRUPT:
+        return "deadline"
+    return "sqlite_" + type(exc).__name__
+
+
+def vacuum_process_list(
+    root: Path, identity: tuple[int, int], *, deadline: float, max_pages: int = 16,
+) -> tuple[str, int]:
+    """在原目录锁内独立执行一个 SQLite 回收批次，保留原发表代次。"""
+    if type(max_pages) is not int or not 1 <= max_pages <= 16:
+        raise ValueError("process list upkeep page limit must be 1 to 16")
+    if time.monotonic() >= deadline:
+        return "deadline", 0
+    try:
+        path, current = _checked_process_list_path(root)
+        if current != identity:
+            return "changed", 0
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=0)) as db, db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 16)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                state = _process_list_upkeep_state(db)
+                if state != "ready":
+                    return state, 0
+                before = db.execute("PRAGMA page_count").fetchone()[0]
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                db.execute(f"PRAGMA incremental_vacuum({max_pages})").fetchall()
+                after = db.execute("PRAGMA page_count").fetchone()[0]
+            finally:
+                # 提交或回滚一旦开始由 SQLite 原子收尾，不能被本轮进度回调打断。
+                db.set_progress_handler(None, 0)
+            if time.monotonic() >= deadline:
+                db.rollback()
+                return "deadline", 0
+        return "vacuumed", (before - after) * page_size
+    except FileNotFoundError:
+        return "missing", 0
+    except sqlite3.Error as exc:
+        return _upkeep_sqlite_reason(exc), 0
+    except OSError:
+        return "unsafe_path", 0
