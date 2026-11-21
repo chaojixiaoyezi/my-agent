@@ -512,14 +512,15 @@ def _publish_receipt_segment(paths, bundles):
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
 # 函数用途: 安全移除已确认落入段的松散文件，并将旁车留给带宽限的既有维护扫描。
 def _remove_sealed_bundle(paths, bundle):
-    if any(relative.endswith(".chunks.jsonl") for relative, _ in bundle):
-        return False  # 旧流读取方仍通过松散文件按 offset 拉取。
     for relative, before in bundle:
         parts = Path(relative).parts
         current = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
         if current != before or lookup_sealed_receipt(paths, relative) != before:
             return False
     for relative, before in bundle:
+        # 旧 CLI/TUI 可能继续按松散路径拉取；支持封存读取的调用者也可读已核验段。
+        if relative.endswith(".chunks.jsonl"):
+            continue
         parts = Path(relative).parts
         directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         try:
@@ -612,7 +613,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                         'path': str(Path(entry.path).relative_to(paths.root)),
                         'reason': 'chunk_reader_drain_unconfirmed',
                     })
-                if (not remove_loose or keep_chunks) and all(
+                if not remove_loose and all(
                     lookup_sealed_receipt(paths, relative) == raw for relative, raw in bundle[1]
                 ):
                     continue
