@@ -18,6 +18,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager, nullcontext
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,7 +53,7 @@ from .runtime.loop_models import (
     RuntimeLoopResult,
 )
 from .runtime.loop_support import (
-    _execute_runtime_loop,
+    _execute_runtime_loop_steps,
     _prepare_runtime_context,
     _runtime_loop_params,
 )
@@ -224,17 +225,20 @@ class SimpleAgentRuntimeMixin:
             on_chunk=on_chunk,
             context_scope=context_scope,
         )
-        from ..backends.provider_headers import provider_runtime_scope
-        from ..backends.request_scope import foreground_model_scope
-        from ..settings.model_scope import selected_model_scope
+        from .tool_model_generation import drive_model_steps
 
-        attrs = params.task_attributes or {}
-        with provider_runtime_scope(self, params), selected_model_scope(
-            self, inherited=params.context_scope == "task_local",
-            thread_id=str(attrs.get("conversation_thread_id") or ""),
-        ):
-            with foreground_model_scope(self.backend):
-                return _run_with_params(self, user_prompt, params)
+        return drive_model_steps(_run_scoped_steps(self, user_prompt, params, park=False))
+
+    def run_steps(self, user_prompt: str, *, params: RunParams | None = None):
+        """为宿主创建逐步运行入口。等待完成后串行 send/throw，放弃时 close。"""
+        from ..runtime_context import RuntimeStepScope
+
+        resolved = run_params_from_values(params)
+        return _RuntimeSteps(
+            _run_scoped_steps(self, user_prompt, resolved, park=True),
+            copy_context(),
+            RuntimeStepScope(self),
+        )
 
     # LLM: 直接消费原run/准备/循环结果，身份不从response猜补；active inputs/证据/native仅沿原时点浅复制。
     # 函数用途: 一次构造冻结收口上下文，保留save默认解析、原引用和回调，不再逐字段包装再展开。
@@ -980,7 +984,56 @@ def _bind_main_agent_turn_params(
 # 宿主实验授权钩子只在首个执行片绑定 run/attempt 之后、首次模型调用之前触发一次；Compact 续接不再授权。
 # 核实提示只在成功模型回合保存后确认交接；提前失败保留原恢复审计，不能丢掉下一轮核实要求。
 # 函数用途: 执行完整请求及Compact续接，真正结束并保存后收尾工作区与核实提示交接。
-def _run_with_params(agent, user_prompt: str, params: RunParams):
+class _RuntimeSteps:
+    """每次恢复仅在当前调用线程激活本轮身份，离开后归还原线程作用域。"""
+
+    def __init__(self, steps, context, scope):
+        self._steps = steps
+        self._context = context
+        self._scope = scope
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return self.send(None)
+
+    def send(self, value):
+        return self._context.run(self._invoke, self._steps.send, value)
+
+    def throw(self, *args):
+        return self._context.run(self._invoke, self._steps.throw, *args)
+
+    def close(self):
+        return self._context.run(self._invoke, self._steps.close)
+
+    def _invoke(self, callback, *args):
+        if self._scope is None:
+            return callback(*args)
+        try:
+            with self._scope.activate():
+                return callback(*args)
+        finally:
+            if self._steps.gi_frame is None:
+                self._scope = None
+                self._context = Context()
+
+
+def _run_scoped_steps(agent, user_prompt: str, params: RunParams, *, park: bool):
+    from ..backends.provider_headers import provider_runtime_scope
+    from ..backends.request_scope import foreground_model_scope
+    from ..settings.model_scope import selected_model_scope
+
+    attrs = params.task_attributes or {}
+    with provider_runtime_scope(agent, params), selected_model_scope(
+        agent, inherited=params.context_scope == "task_local",
+        thread_id=str(attrs.get("conversation_thread_id") or ""),
+    ):
+        with foreground_model_scope(agent.backend):
+            return (yield from _run_with_params(agent, user_prompt, params, park=park))
+
+
+def _run_with_params(agent, user_prompt: str, params: RunParams, *, park: bool):
     current_params = run_params_with_request_id(params)
     if not current_params.root_user_prompt:
         current_params = replace(current_params, root_user_prompt=user_prompt)
@@ -991,11 +1044,11 @@ def _run_with_params(agent, user_prompt: str, params: RunParams):
     from ..tooling.host_output_redaction import hold_turn_output
 
     with hold_turn_output(agent, current_params):
-        return _run_bound_turn(agent, user_prompt, current_params)
+        return (yield from _run_bound_turn(agent, user_prompt, current_params, park=park))
 
 
-def _run_bound_turn(agent, user_prompt: str, current_params: RunParams):
-    result = _run_once_with_params(agent, user_prompt, current_params)
+def _run_bound_turn(agent, user_prompt: str, current_params: RunParams, *, park: bool):
+    result = yield from _run_once_with_params(agent, user_prompt, current_params, park=park)
     while True:
         decision = compact_auto_continuation_decision(
             result,
@@ -1017,7 +1070,7 @@ def _run_bound_turn(agent, user_prompt: str, current_params: RunParams):
                 decision.user_prompt,
                 next_params,
             )
-            continued = _run_once_with_params(agent, decision.user_prompt, next_params)
+            continued = yield from _run_once_with_params(agent, decision.user_prompt, next_params, park=park)
             result = mark_compact_auto_continued(
                 continued, result, depth=next_params.compact_auto_continue_depth
             )
@@ -1066,7 +1119,7 @@ def _log_run_stage(
 # LLM: 原审批退休native义务保同异常到原请求Future，用量照实结算而不写ordinary终态；普通错误/容量与现资源未知规则不扩。
 # LLM: 开关刷新后只同步同一 typed 守卫对象到执行副本；旧配置替身缺字段时保持原副本，不跳过刷新或改变局部收窄规则。
 # 函数用途: 同步本轮执行守卫并执行原循环与收尾，准确未结不冒充failed或完成，原Params按词法范围恢复。
-def _run_once_with_params(agent, user_prompt: str, params: RunParams):
+def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: bool):
     _run_stage_started = time.monotonic()
     _log_run_stage("run_started", params)
     # ``_run_with_params`` has already replaced any Gateway/CLI transport attempt
@@ -1116,9 +1169,10 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams):
             _log_run_stage("context_ready", params, started_mono=_run_stage_started)
             # 账本随已绑定的尝试生存，跨本尝试内的 Compact 参数替换共用。
             with mutation_book_scope(MutationBook(params.run_id, params.attempt_id, [])):
-                loop_result = _execute_runtime_loop(
+                loop_result = yield from _execute_runtime_loop_steps(
                     agent,
                     _runtime_loop_params(user_prompt, prepared, params),
+                    park=park,
                 )
                 _log_run_stage("loop_done", params, started_mono=_run_stage_started)
                 ctx = agent._build_finalize_context(root_user_prompt, prepared, loop_result, params)

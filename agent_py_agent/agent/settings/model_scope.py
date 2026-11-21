@@ -255,14 +255,17 @@ class _ModelDependencyLifetime:
     agent: object
     thread_id: int
     stack: ExitStack
+    step_scope: object | None
 
 
 # LLM: 放在 selected_model_scope 内、真实执行/收口外；不选模型、不读取目录、不写持久状态，异常也按嵌套次序恢复。
 # 函数用途: 为同一执行片中经宿主验证的模型依赖保留一个清理边界。
 @contextmanager
 def model_dependency_lifetime(agent: object):
+    from ..runtime_context import active_runtime_step_scope
+
     with ExitStack() as stack:
-        lifetime = _ModelDependencyLifetime(agent, threading.get_ident(), stack)
+        lifetime = _ModelDependencyLifetime(agent, threading.get_ident(), stack, active_runtime_step_scope(agent))
         token = _LIFETIMES.set((*_LIFETIMES.get(), lifetime))
         try:
             yield
@@ -275,8 +278,18 @@ def model_dependency_lifetime(agent: object):
 
 # LLM: 只有当前线程的原执行范围可以接纳依赖；这只证明绑定位置可用，不证明候选授权、首请求资格或 CAS 成功。
 # 函数用途: 在持久采用前检查本片能否继续使用同一批冻结依赖。
+def _owns_lifetime(row: _ModelDependencyLifetime, agent: object) -> bool:
+    from ..runtime_context import owns_runtime_step_context
+
+    if row.agent is not agent:
+        return False
+    if row.step_scope is not None:
+        return owns_runtime_step_context(row.step_scope)
+    return row.thread_id == threading.get_ident()
+
+
 def model_dependency_lifetime_active(agent: object) -> bool:
-    return any(row.agent is agent and row.thread_id == threading.get_ident() for row in reversed(_LIFETIMES.get()))
+    return any(_owns_lifetime(row, agent) for row in reversed(_LIFETIMES.get()))
 
 
 # LLM: 调用者必须完成原线程 CAS；此入口只绑定准备对象，不写选择、不探针，失败不能伪称候选已经执行。
@@ -285,7 +298,7 @@ def activate_model_dependencies(agent: object, dependencies: ModelScopeDependenc
     from ..backends.request_scope import foreground_model_scope
 
     lifetime = next((row for row in reversed(_LIFETIMES.get())
-                     if row.agent is agent and row.thread_id == threading.get_ident()), None)
+                     if _owns_lifetime(row, agent)), None)
     if lifetime is None:
         raise RuntimeError("当前执行片没有可绑定的模型依赖范围。")
     lifetime.stack.enter_context(model_dependencies_scope(agent, dependencies, thread_id=thread_id, active=True))
