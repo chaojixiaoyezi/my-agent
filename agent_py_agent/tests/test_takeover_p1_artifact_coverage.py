@@ -16,6 +16,7 @@ from agent_py_agent.agent.memory_archive.artifact.offset_index import (
     ArtifactOffsetIndexes,
     tolerant_json,
 )
+from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
 
 
 def _fixture(tmp_path, monkeypatch):
@@ -322,3 +323,27 @@ def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, m
     finally:
         release.set()
     assert _read(tmp_path, "current-run:first")["ok"]
+
+
+
+def test_public_read_artifact_serializes_deferred_source_without_identity_or_budget(tmp_path, monkeypatch):
+    indexes, _source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    monkeypatch.setattr(indexes, "lookup", lambda *_args, **_kwargs: None)
+    tool = ReadArtifactTool(tmp_path, artifact_read_budget_max_chars=30, default_read_chars=15)
+    params = {
+        "artifact_ref": first["scoped_call_id"], "run_id": "current-run",
+        "request_id": "original-request", "__artifact_read_scope_mode": "current_run", "max_chars": 15,
+    }
+    outcome = tool.execute(params)
+    payload = json.loads(outcome.output)
+    assert outcome.error_code == "ARTIFACT_UNREADABLE"
+    assert payload["index_state"] == "initializing"
+    assert payload["retry_after_ms"] == 250
+    assert payload["artifact_ref"] == first["scoped_call_id"]
+    assert payload["reads_artifact_body"] is False
+    assert "未消耗正文字符额度" in payload["message"]
+    assert "原 artifact_ref" in payload["message"]
+    assert "run_id" not in payload and "request_id" not in payload and "artifact_path" not in payload
+    assert str(tmp_path) not in outcome.output
+    assert not tool.read_budget._used_by_run and not tool.read_budget._pending

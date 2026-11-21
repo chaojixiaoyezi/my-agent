@@ -303,6 +303,8 @@ def _model_visible_read_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "content",
         "error_code",
         "message",
+        "index_state",
+        "retry_after_ms",
     )
     projected = {key: payload[key] for key in allowed if key in payload}
     logical_ref = str(

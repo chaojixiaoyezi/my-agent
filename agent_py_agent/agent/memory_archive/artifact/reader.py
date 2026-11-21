@@ -153,7 +153,7 @@ class _ArtifactIndexDeferred(Exception):
             if self.retry_after_ms is not None
             else "使用原始完整逻辑 artifact_ref 或直接读取已授权的原始来源，勿原样盲重试。"
         )
-        super().__init__(f"工具产物索引覆盖未确认（{state}，{reason}），本次未读取正文。{action}")
+        super().__init__(f"工具产物索引覆盖未确认（{state}，{reason}），本次未读取正文，未消耗正文字符额度。{action}")
 
 
 @dataclass(frozen=True)
