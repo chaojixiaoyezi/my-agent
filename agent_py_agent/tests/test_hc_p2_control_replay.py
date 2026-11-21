@@ -14,7 +14,7 @@ from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
 )
 
 
-def _control(client, owner, command, message_id, *, expected_turn_id=None):
+def _control(client, owner, command, message_id, *, expected_turn_id=None, expect_ok=True):
     start = monotonic()
     metadata = {"message_id": message_id}
     if expected_turn_id:
@@ -36,7 +36,7 @@ def _control(client, owner, command, message_id, *, expected_turn_id=None):
     elapsed = monotonic() - start
     print(json.dumps({"stage": message_id, "seconds": elapsed, "http": code}))
     assert elapsed <= 18
-    assert code in (200, 202) and result["ok"], (code, result)
+    assert code in (200, 202) and result["ok"] is expect_ok, (code, result)
     return result
 
 def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypatch):
@@ -68,7 +68,15 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         new = _control(client, owner, "/new", "p2-new")
         assert new["details"]["binding_confirmed"], new
         assert new["details"]["thread_id"] != thread, new
+        backend.entered.clear()
+        backend.release.clear()
+        backend.allow_followup.clear()
         next_turn = client.ask(owner, _FREE, timeout=18)
+        assert backend.entered.wait(_START_SECONDS)
+        late = _control(client, owner, "/stop", "p2-late-stop", expected_turn_id=turn, expect_ok=False)
+        assert late["error_code"] == "EXECUTION_TARGET_CHANGED", late
+        assert not client.processing(next_turn).get("cancel_requested")
+        backend.release_endpoint("p2-late-stop-rejected")
         assert client.wait_result(owner, next_turn)["ok"]
         next_record = json.loads((client.paths.terminal / f"{next_turn}.json").read_bytes())
         assert next_record["conversation_claim"]["thread_id"] == new["details"]["thread_id"]
