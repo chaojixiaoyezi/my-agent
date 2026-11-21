@@ -32,6 +32,7 @@ from ..common.request_execution_ports import (
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError
+from .request_client import supports_sealed_chunk_replay
 
 # 终态回执归档单个源文件允许读取的最大字节数。
 _RECEIPT_MAX_FILE_BYTES = 1_048_576
@@ -372,11 +373,6 @@ def gateway_terminal_exists(paths, name: str) -> bool:
     return sealed_receipt_exists(paths, str((paths.terminal / name).relative_to(paths.root)))
 
 
-def _sealed_chunk_client(row: dict) -> bool:
-    capabilities = row.get('client_capabilities')
-    return isinstance(capabilities, dict) and capabilities.get('chunk_replay_protocol') == 'sealed_v1'
-
-
 def _loose_terminal_chunks(paths, request_id):
     return (folder / f'{request_id}.chunks.jsonl' for folder in (paths.done, paths.failed, paths.responses))
 
@@ -384,7 +380,7 @@ def _loose_terminal_chunks(paths, request_id):
 def _remove_reconciled_archived_chunks(paths, request_id, row, chunks):
     from .io import gateway_terminal_references_drained
 
-    if not _sealed_chunk_client(row) or not gateway_terminal_references_drained(paths, request_id, row):
+    if not supports_sealed_chunk_replay(row) or not gateway_terminal_references_drained(paths, request_id, row):
         return 0
     removed = 0
     for candidate in chunks:
@@ -449,7 +445,7 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
                 continue
             raw = lookup_sealed_receipt(paths, relative, no_repair=True)
             row = json.loads(raw) if raw is not None else None
-            if not _aged_archived_terminal(row, request_id, before) or not _sealed_chunk_client(row):
+            if not _aged_archived_terminal(row, request_id, before) or not supports_sealed_chunk_replay(row):
                 continue
             # 已从归档验证终态才打开回放门；T已退役时只使用固定回放门。
             with try_gateway_turn_transition(paths, request_id) as acquired:
@@ -695,7 +691,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                         terminal_relative = (paths.terminal / f'{key}.json').relative_to(paths.root).as_posix()
                         row = json.loads(dict(bundle)[terminal_relative])
                         has_chunks = any(relative.endswith('.chunks.jsonl') for relative, _ in bundle)
-                        remove_chunks = (has_chunks and _sealed_chunk_client(row)
+                        remove_chunks = (has_chunks and supports_sealed_chunk_replay(row)
                                          and gateway_terminal_references_drained(paths, key, row))
                         if _remove_sealed_bundle(paths, bundle, remove_chunks=remove_chunks):
                             result['sealed_requests'] += 1
@@ -704,7 +700,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                             if has_chunks and not remove_chunks:
                                 result['deferred_requests'].append({
                                     'request_id': key, 'entry': f'{key}.json', 'path': terminal_relative,
-                                    'reason': ('chunk_live_reference' if _sealed_chunk_client(row)
+                                    'reason': ('chunk_live_reference' if supports_sealed_chunk_replay(row)
                                                else 'chunk_reader_drain_unconfirmed'),
                                 })
                 result['bytes'] = size

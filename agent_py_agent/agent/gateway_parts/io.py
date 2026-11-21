@@ -1042,6 +1042,8 @@ def _open_lock_handle(path: Path):
             return _open_existing_lock_handle(lock_path)
         except FileNotFoundError:
             with _turn_birth_gate(path):
+                if not gateway_lock_writers_drained(turn[0]):
+                    raise BlockingIOError("gateway_turn_lock_retirement_authority_changed") from None
                 try:
                     return _open_existing_lock_handle(lock_path)
                 except FileNotFoundError:
