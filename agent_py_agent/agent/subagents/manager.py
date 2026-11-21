@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .coordination import subagent_creation_guard
+from .coordination import subagent_creation_guard, subagent_root_creation_guard
 from .kernel import SubagentKernelMixin
 from .manager_work_orders import (
     build_work_order_paths,
@@ -111,6 +111,9 @@ class SubAgentManager(SubagentKernelMixin):
     # 函数用途: 返回子代理短事务边界，避免旧停止覆盖新执行轮或漏掉正在落盘的孩子。
     def creation_guard(self, *, blocking: bool = True):
         return subagent_creation_guard(self.workspace, blocking=blocking)
+
+    def root_creation_guard(self, root_id: str, *, blocking: bool = True):
+        return subagent_root_creation_guard(self.workspace, root_id, blocking=blocking)
 
     def log_local_record(
         self,

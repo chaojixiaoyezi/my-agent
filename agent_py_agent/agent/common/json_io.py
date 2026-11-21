@@ -887,8 +887,25 @@ def _file_lock_after_busy_hook(path: Path, blocking: bool, options: dict, deadli
 
 
 @contextmanager
+def shared_json_file_lock(path: Path, *, blocking: bool = True, category=None, deadline_s: float | None = None):
+    """共享同一个已核验 inode，保留原排他写者的文件屏障。"""
+    from ..concurrency.lock_order import check_order, note_acquired, note_released
+
+    lock_identity = object()
+    lock_id = id(lock_identity)
+    try_acquire = not blocking and deadline_s is None
+    check_order(category, lock_id, try_acquire=try_acquire)
+    with _locked_file_path(path, blocking=blocking, category=category, deadline_s=deadline_s, shared=True):
+        note_acquired(category, lock_id, try_acquire=try_acquire)
+        try:
+            yield
+        finally:
+            note_released(lock_id)
+
+
+@contextmanager
 def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
-                      deadline_s: float | None = None, category=None):
+                      deadline_s: float | None = None, category=None, shared: bool = False):
     options = {} if birth_commit is None else {"birth_commit": birth_commit}
     if deadline_s is not None:
         options["deadline_s"] = deadline_s
@@ -896,7 +913,7 @@ def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callab
     started_at = lock_wait_start("file")
     acquired_at = None
     try:
-        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
+        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, shared=shared, **options)
         acquired_at = time.monotonic_ns() if started_at is not None else None
         try:
             yield descriptor
@@ -935,9 +952,10 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
 # LLM: 每轮重开都重新调用原birth_commit；不扩大原5次身份重试、不在callback内flock或校验。
 # 函数用途: 在原最多五轮中取得同路径真实锁FD，出生来源每次重新核。
 def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
-                                      deadline_s: float | None = None) -> int:
+                                      deadline_s: float | None = None, shared: bool = False) -> int:
     lock_path = path.with_name(path.name + ".lock")
     attempts = 0
+    flock = _flock_shared_descriptor if shared else _flock_descriptor
     while deadline_s is not None or attempts < _JSON_LOCK_IDENTITY_RETRY_COUNT:
         check_io_deadline(deadline_s)
         attempts += 1
@@ -945,9 +963,9 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
                       else birth_commit(lambda: _open_private_lock_descriptor(lock_path)))
         try:
             if deadline_s is None:
-                _flock_descriptor(descriptor, blocking=blocking)
+                flock(descriptor, blocking=blocking)
             else:
-                _flock_until(descriptor, deadline_s)
+                _flock_until(descriptor, deadline_s, acquire=flock)
                 check_io_deadline(deadline_s)
         except BaseException:
             os.close(descriptor)
@@ -958,13 +976,14 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
     raise BlockingIOError("锁文件身份反复变化，放弃取锁")
 
 
-def _flock_until(descriptor: int, deadline_s: float) -> None:
+def _flock_until(descriptor: int, deadline_s: float, *, acquire=None) -> None:
     # 两层锁共用同一预算，文件锁从 1ms 退避至 16ms。
     delay_ms = 1
+    acquire = acquire or _flock_descriptor
     while True:
         check_io_deadline(deadline_s)
         try:
-            _flock_descriptor(descriptor, blocking=False)
+            acquire(descriptor, blocking=False)
             return
         except BlockingIOError:
             remaining = deadline_s - time.monotonic()
@@ -1026,11 +1045,11 @@ def _flock_descriptor(descriptor: int, *, blocking: bool = True) -> None:
 
 # LLM: 只读快照只需与写者互斥，读者之间共享同一锁文件；Windows/无OS锁平台沿原排他协议，解锁仍走 _funlock_descriptor。
 # 函数用途: 在同一锁文件FD上取得POSIX共享锁。
-def _flock_shared_descriptor(descriptor: int) -> None:
+def _flock_shared_descriptor(descriptor: int, *, blocking: bool = True) -> None:
     if fcntl is not None:
-        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        fcntl.flock(descriptor, fcntl.LOCK_SH | (0 if blocking else fcntl.LOCK_NB))
     else:
-        _flock_descriptor(descriptor)
+        _flock_descriptor(descriptor, blocking=blocking)
 
 
 # LLM: 并发 + 非阻塞模式下阻塞取锁会把调用方的“立即返回”语义变成挂起，故只在非阻塞失败时抛原竞争错误。

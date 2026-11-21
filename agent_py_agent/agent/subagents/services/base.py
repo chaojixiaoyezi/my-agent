@@ -492,7 +492,7 @@ class SubAgentBaseService:
         prepared: PreparedSubagentRun | None = None,
     ) -> SubAgentTask:
         """Create one explicit subagent task record."""
-        with self.manager.creation_guard():
+        with self._creation_guard_for(params):
             with gateway_short_transaction('child_create_run_commit'):
                 prepared = (
                     self.prepare_run(params=params)
@@ -522,7 +522,7 @@ class SubAgentBaseService:
     # LLM: 沿原算法重算但保留未发布 task 身份；参数/有效权限变化丢弃 init-only 建议，单纯父 revision 变化可保留，不重新授权。
     # 函数用途: 重新冻结原对象，拒绝已发布或身份漂移，让建议始终关联同一份创建事实。
     def refreeze_run(self, *, params: CreateRunParams, prepared: PreparedSubagentRun) -> PreparedSubagentRun:
-        with self.manager.creation_guard():
+        with self._creation_guard_for(params):
             self._require_unpublished_preparation(prepared)
             normalized = self._normalized_create_params(params)
             seed = self._prepare_run(normalized, run_id=prepared.run_id, created_at=prepared.created_at)
@@ -543,6 +543,16 @@ class SubAgentBaseService:
 
     # LLM: 角色归一和权限收缩只复用原合同，返回独立数据副本；没有保存、网络或新授权。
     # 函数用途: 在准备和提交复核时使用相同的角色规则，保留外部传入参数不被改动。
+    def _creation_guard_for(self, params: CreateRunParams):
+        from ..coordination import active_creation_root
+
+        root = active_creation_root(self.manager.workspace)
+        if not root:
+            return self.manager.creation_guard()
+        if params.root_id != root:
+            raise ValueError("子代理物化范围与当前根级执行许可不一致")
+        return self.manager.root_creation_guard(root)
+
     def _normalized_create_params(self, params: CreateRunParams) -> CreateRunParams:
         from ..role_contracts import apply_role_contract_to_create_params
 
