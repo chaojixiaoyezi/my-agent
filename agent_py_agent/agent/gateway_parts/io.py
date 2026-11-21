@@ -766,14 +766,16 @@ class _RetiredTurnSidecar(RuntimeError):
 def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
     """复用原启动锁和上代完整停机事实，限定进程内清退权限的存活窗口。"""
     from .daemon_metadata import process_identity_is_live
+    from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
+    from .standalone_lifecycle import StandaloneLifecycle
     from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
     root = Path(os.path.abspath(paths.root))
+    if type(lifecycle) is not StandaloneLifecycle:
+        raise ValueError("gateway_lock_retirement_requires_original_standalone_lifecycle")
     lifecycle.require_held()
     if lifecycle.path != root / "coordinator.lock":
         raise ValueError("gateway_lock_retirement_scope_mismatch")
-    from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
-
     def read_state():
         return nofollow_fs.read_bytes_snapshot_beneath(
             root, (paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES, require_dir_fd=True)
