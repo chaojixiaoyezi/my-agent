@@ -24,6 +24,7 @@ from typing import Any
 from ...artifacts.registry_projection_cache import _retained_tree_bytes
 from ...common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ...common.tool_index_stream import (
+    _verified_mark_offset,
     iter_decoded_tool_index_objects,
     tool_index_prescreen_pattern,
 )
@@ -92,7 +93,10 @@ _INLINE_ARTIFACT_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
 _BLOB_INDEX_CACHE = _VerifiedArtifactCache(8 * 1024 * 1024)
 _ARTIFACT_INDEX_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
 _INDEX_LITERAL_FIELDS = ("path", "sha256", "scoped_call_id", "call_id", "artifact_id", "file_path", "archive_path", "source_ref", "uri")
-_ARTIFACT_OFFSETS = ArtifactOffsetIndexes(_INDEX_LITERAL_FIELDS, tolerant_json)
+_ARTIFACT_OFFSETS = ArtifactOffsetIndexes(
+    _INDEX_LITERAL_FIELDS, tolerant_json,
+    scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
+)
 # 外置blob流式解码字符偏移检查点的间隔字符数
 _BLOB_CHECKPOINT_CHARS = 4096
 
@@ -1011,6 +1015,33 @@ class _HashedArtifactIndexRead:
         return block
 
 
+def _verified_scope_index_rows(
+    workspace: Path, path: Path, literal: str, mark: list[int] | None = None,
+) -> tuple[dict[str, Any], ...] | None:
+    """复用原索引代次验证，仅给结构化 scope 查询提供候选。"""
+    anchor = workspace.expanduser().resolve(strict=False)
+    try:
+        relative = path.relative_to(anchor).parts
+    except ValueError:
+        return None
+    source = _ArtifactIndexSource(workspace.expanduser(), path, relative)
+    try:
+        with source.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
+                return None
+            floor = _verified_mark_offset(handle, mark) if mark is not None else 0
+            if mark and mark[-1] and not floor:
+                return None
+            fast = _ARTIFACT_OFFSETS.lookup(
+                (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
+                source.open_append_witness, offset=floor,
+            )
+            return fast[0] if fast is not None else None
+    except FileNotFoundError:
+        return None
+
+
+
 # LLM: 原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
 # 函数用途: 建立字面引用查找表并保留真正热索引，避免历史噪声撑大驻留内存或驱逐命中。
 def _parsed_artifact_index(source, *, literal_ref: str | None = None):
@@ -1025,7 +1056,10 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None):
                 getattr(source, "open_append_witness", None),
             )
             if fast is not None:
-                return fast
+                rows = tuple(row for row in fast[0] if any(
+                    str(row.get(name) or "") == literal_ref for name in _INDEX_LITERAL_FIELDS
+                ))
+                return rows, ({literal_ref: list(rows)} if rows else {})
             handle.seek(0)
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None

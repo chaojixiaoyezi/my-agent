@@ -23,6 +23,7 @@ ARTIFACT_OFFSET_MAX_ENTRIES = 8
 ARTIFACT_OFFSET_BUILD_WORKERS = 2
 ARTIFACT_OFFSET_BUILD_QUEUE = 8
 ARTIFACT_OFFSET_MAX_CANDIDATES = 512
+ARTIFACT_OFFSET_MAX_LOOKUP_BYTES = 8 * 1024 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT = 32
 ARTIFACT_OFFSET_APPEND_WITNESS_BYTES = 16 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_FILE = ".index-append-generation.json"
@@ -33,6 +34,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class _Unindexable(Exception):
+    pass
+
+
+class _LookupBudgetExceeded(Exception):
     pass
 
 
@@ -57,8 +62,10 @@ class _OffsetTable:
 
 
 class ArtifactOffsetIndexes:
-    def __init__(self, fields: tuple[str, ...], decode: Callable[[str], Any]) -> None:
+    def __init__(self, fields: tuple[str, ...], decode: Callable[[str], Any], *,
+                 scope_fields: tuple[str, ...] = ()) -> None:
         self.fields = fields
+        self.scope_fields = scope_fields
         self.decode = decode
         self._lock = threading.Lock()
         self._tables: OrderedDict[tuple, _OffsetTable] = OrderedDict()
@@ -69,7 +76,7 @@ class ArtifactOffsetIndexes:
                                         thread_name_prefix="artifact-offset-index")
 
     def lookup(self, key: tuple, handle, literal_ref: str, open_again: Callable[[], Any],
-               open_witness: Callable[[], Any] | None = None):
+               open_witness: Callable[[], Any] | None = None, *, offset: int = 0):
         version = index_generation(os.fstat(handle.fileno()))
         with self._lock:
             previous = self._tables.get(key)
@@ -82,9 +89,11 @@ class ArtifactOffsetIndexes:
             self._schedule(key, version, open_again, open_witness, previous)
             return None
         try:
-            rows = self._read_hits(table, handle, literal_ref)
+            rows = self._read_hits(table, handle, literal_ref, offset)
             if index_generation(os.fstat(handle.fileno())) != version:
                 return None
+        except _LookupBudgetExceeded:
+            return None
         except _Unindexable:
             # 错误代次不能当成缺失；同一个已认证 FD 的旧读取合同由调用方继续。
             with self._lock:
@@ -204,7 +213,7 @@ class ArtifactOffsetIndexes:
         row = self.decode(body.decode("utf-8"))
         if not isinstance(row, dict):
             return
-        refs = {str(row.get(name, "") or "") for name in self.fields} - {""}
+        refs = self._references(row)
         if not refs:
             return
         table.cost += 12 + _DIGEST_SIZE + 8 * len(refs)
@@ -223,24 +232,32 @@ class ArtifactOffsetIndexes:
             else:
                 bucket.append(item)
 
-    def _read_hits(self, table: _OffsetTable, handle, literal_ref: str) -> list[dict]:
+    def _references(self, row: dict) -> set[str]:
+        return ({str(row.get(name) or "") for name in self.fields}
+                | {str(row.get(name) or "").strip() for name in self.scope_fields}) - {""}
+
+    def _read_hits(self, table: _OffsetTable, handle, literal_ref: str, floor: int) -> list[dict]:
         digest = _ref_hash(literal_ref)
         bucket = table.buckets[digest >> 24]
         low = digest << 32
         start = bisect.bisect_left(bucket, low)
         end = bisect.bisect_right(bucket, low | _ROW_MASK)
         if end - start > ARTIFACT_OFFSET_MAX_CANDIDATES:
-            raise _Unindexable("candidate budget exceeded")
+            raise _LookupBudgetExceeded
+        numbers = sorted({item & _ROW_MASK for item in bucket[start:end]
+                          if table.rows[item & _ROW_MASK] >= floor})
+        if sum(table.lengths[number] for number in numbers) > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
+            raise _LookupBudgetExceeded
         rows = []
         # 同一个候选可能登记多个同摘要字段。按行号去重保留原 JSONL 顺序。
-        for number in sorted({item & _ROW_MASK for item in bucket[start:end]}):
+        for number in numbers:
             handle.seek(table.rows[number])
             raw = handle.read(table.lengths[number])
             offset = number * _DIGEST_SIZE
             if hashlib.sha256(raw).digest() != table.digests[offset:offset + _DIGEST_SIZE]:
                 raise _Unindexable("index row digest mismatch")
             row = self.decode(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"))
-            if isinstance(row, dict) and any(str(row.get(name, "") or "") == literal_ref for name in self.fields):
+            if isinstance(row, dict) and literal_ref in self._references(row):
                 rows.append(row)
         return rows
 

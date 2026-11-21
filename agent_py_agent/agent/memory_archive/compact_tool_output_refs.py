@@ -17,6 +17,7 @@ from ..common.tool_index_stream import (
 )
 from ..common.tool_output_paths import tool_output_index_paths_for_lookup, tool_output_root
 from ..tooling.runtime_facts import project_process_runtime_facts
+from .artifact.reader import _verified_scope_index_rows
 from .tool_output_externalizer import model_visible_tool_parameters
 
 _INTERNAL_LEDGER_TOOLS = {"task_progress"}
@@ -114,6 +115,11 @@ def _carried_record_key(row: dict[str, Any], record: dict[str, Any]) -> tuple[st
 # 函数用途: 流式读出一个索引里可能属于指定请求的行，避免把整份 owner 索引读进内存。
 def _stream_index_rows(root: Path, wanted: tuple[str, ...]) -> Iterator[dict[str, Any]]:
     path = tool_output_root(root) / "index.jsonl"
+    if len(wanted) == 1:
+        verified = _verified_scope_index_rows(root, path, wanted[0])
+        if verified is not None:
+            yield from verified
+            return
     needles = tuple(item.encode("utf-8") for item in wanted)
     try:
         handle = path.open("rb")
@@ -210,10 +216,24 @@ def _scoped_tool_index_rows(
             raise FileNotFoundError(path)
         if mark is None and _unchanged_since(path, modified_since_ns):
             continue
-        yield from (
-            row for _, text in iter_prescreened_tool_index_lines(path, prescreen, universal_newlines=True, mark=mark)
-            if (row := _json_line(text)) and _matches_scope(row, scope)
-        )
+        literal = _single_scope_literal(scope)
+        verified = _verified_scope_index_rows(workspace, path, literal, mark) if literal else None
+        if verified is not None:
+            yield from (row for row in verified if _matches_scope(row, scope))
+        else:
+            yield from (
+                row for _, text in iter_prescreened_tool_index_lines(path, prescreen, universal_newlines=True, mark=mark)
+                if (row := _json_line(text)) and _matches_scope(row, scope)
+            )
+
+
+def _single_scope_literal(scope: dict[str, Any]) -> str:
+    for field in ("conversation_request_id", "request_id", "run_id", "task_id"):
+        values = _scope_expected_values(scope.get(field))
+        if len(values) == 1:
+            return values[0]
+    return ""
+
 
 
 # LLM: 收尾传入本回合上下文包首写时刻（同盘同一内核时钟）；未打标记的索引 mtime 严格更早说明本回合从未追加，跳过不读。
