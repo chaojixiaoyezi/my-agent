@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-import subprocess
-import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -99,37 +97,44 @@ def test_memory_queue_overflow_keeps_authoritative_facts_and_replays(tmp_path, m
     assert usage.summary(thread_id)["event_count"] == 4
 
 
+def _process_with_unfinished_projection(root, acknowledgement):
+    usage, thread_id = new_owner(root)
+    worker_entered = threading.Event()
+
+    def stall(*args, **kwargs):
+        worker_entered.set()
+        threading.Event().wait(20)
+
+    usage._usage_source_snapshot = stall
+    append(usage, thread_id, "durable")
+    assert worker_entered.wait(15)
+    assert list(usage._source_index().pending_directory.glob("*.json"))
+    acknowledgement.send(thread_id)
+    acknowledgement.close()
+    os._exit(0)
+
+
 def test_exit_with_unfinished_projection_is_replayed_from_durable_source(tmp_path):
     root = tmp_path / "shared"
-    script = """
-import os
-import sys
-from pathlib import Path
-from threading import Event
-from agent_py_agent.agent.conversation.store import ConversationStore
-
-root = Path(sys.argv[1])
-store = ConversationStore(root)
-thread = store.threads.get_or_create({'canonical_user_id': 'owner', 'channel': 'internal'})
-usage = store.model_usage
-worker_entered = Event()
-def stall(*args, **kwargs):
-    worker_entered.set()
-    Event().wait(15)
-usage._usage_source_snapshot = stall
-usage.append_once({'event_id': 'durable', 'thread_id': thread.thread_id,
-                   'request_id': 'durable', 'now': 1000,
-                   'model_calls': {'schema': 'model_call_summary.v1', 'total_tokens': 3, 'cost_usd': 0.125}})
-assert worker_entered.wait(10)
-assert list(usage._source_index().pending_directory.glob('*.json'))
-print(thread.thread_id, flush=True)
-os._exit(0)
-"""
-    child = subprocess.run(
-        [sys.executable, "-c", script, str(root)], check=True, capture_output=True, text=True, timeout=20,
-    )
+    context = multiprocessing.get_context("fork" if hasattr(os, "fork") else "spawn")
+    wait_until(lambda: counts("usage-source-drain") == counts("usage-source-retry") == 0)
+    reply, acknowledgement = context.Pipe(duplex=False)
+    with reply, acknowledgement:
+        child = context.Process(target=_process_with_unfinished_projection, args=(root, acknowledgement))
+        child.start()
+        acknowledgement.close()
+        try:
+            assert reply.poll(30), "child did not enter the actual projection worker"
+            confirmed_thread = reply.recv()
+            child.join(10)
+            assert child.exitcode == 0
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+            child.close()
     usage, thread_id = new_owner(root)
-    assert child.stdout.strip() == thread_id
+    assert confirmed_thread == thread_id
     assert list(usage._source_index().pending_directory.glob("*.json"))
     finish(usage)
     assert [row[0] for row in usage.window_source_plan().rows()] == [thread_id]
