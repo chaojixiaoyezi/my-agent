@@ -218,6 +218,11 @@ def test_cold_coordinator_refreshes_old_snapshot_after_external_worker_stop(cold
 
     case = cold
     scope = {"conversation_id": "control-session"}
+    paths = case.server.paths
+    child_ready = paths.root.parent / "stop-worker-imported"
+    args = [str(paths.root), str(case.agent.home_paths.root), str(case.agent.root),
+            str(case.seeded.conversation_store.storage.root), case.controller.c_run_id,
+            str(case.server.server.server_address[1]), str(child_ready)]
     blocked, release = Event(), Event()
     build = status_view.build_gateway_status_snapshot
 
@@ -242,48 +247,53 @@ def test_cold_coordinator_refreshes_old_snapshot_after_external_worker_stop(cold
             assert time.monotonic() < deadline, payload
             time.sleep(0.02)
 
-    try:
-        before = wait_for_status()
-        assert before["task_status"]["state"] == "running"
-        blocked.set()
-        paths = case.server.paths
-        target = read_gateway_execution_target(paths, case.seeded.conversation_store, case.thread.thread_id)
-        assert target is not None and target.task_id == case.task.task_id
-        code, submitted = _wire(case, "POST", "/control", {
-            **scope, "command": "/stop", "metadata": {
-                "message_id": "worker-stop-other-process",
-                "expected_turn_id": target.turn_id, "expected_execution": target.to_dict(),
-            },
-        })
-        assert code == 202 and submitted["control_state"] == "prepared", submitted
-        operation_id = submitted["operation_id"]
-        prepared = query()
-        assert prepared["read_view"]["applied_seq"] == before["read_view"]["applied_seq"]
-        args = [str(paths.root), str(case.agent.home_paths.root), str(case.agent.root),
-                str(case.seeded.conversation_store.storage.root), case.controller.c_run_id,
-                str(case.server.server.server_address[1]), operation_id]
-        child = subprocess.run(
-            [sys.executable, "-c", _EXTERNAL_STOP_WORKER, *args],
-            capture_output=True, text=True, timeout=90, check=False,
-        )
-        assert child.returncode == 0, child.stderr
-        result = json.loads(child.stdout.splitlines()[-1])
-        assert result["worker_pid"] != result["parent_pid"] and result["task_status"] == "interrupted"
-        receipt_path = operations.gateway_control_operation_path(paths, operation_id)
-        durable = receipt_path.read_bytes()
-        code, completed = _wire(case, "GET", f"/control-status/{operation_id}")
-        assert code == 200 and completed["control_state"] == "completed" and completed["ok"]
-        stale = query()
-        assert not stale["ok"] and stale["error_code"] == "CONVERSATION_STATUS_WRITE_PENDING"
-        # 复读已完成回执不得重新写文件或推进同一停止的序号。
-        assert _wire(case, "GET", f"/control-status/{operation_id}") == (code, completed)
-        assert receipt_path.read_bytes() == durable
-        release.set()
-        after = wait_for_status()
-        assert after["task_status"]["state"] in {"idle", "stopping"}
-        assert after["read_view"]["applied_seq"] == before["read_view"]["applied_seq"] + 1
-    finally:
-        release.set()
+    with subprocess.Popen(
+        [sys.executable, "-c", _EXTERNAL_STOP_WORKER, *args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            # 将繁重的子解释器首次导入与停止协议的有界观测拆开。
+            deadline = time.monotonic() + 360
+            while not child_ready.exists():
+                assert child.poll() is None, child.stderr.read() if child.poll() is not None else ""
+                assert time.monotonic() < deadline, "独立 Worker 未完成首次导入"
+                time.sleep(0.1)
+            before = wait_for_status()
+            assert before["task_status"]["state"] == "running"
+            blocked.set()
+            target = read_gateway_execution_target(paths, case.seeded.conversation_store, case.thread.thread_id)
+            assert target is not None and target.task_id == case.task.task_id
+            code, submitted = _wire(case, "POST", "/control", {
+                **scope, "command": "/stop", "metadata": {
+                    "message_id": "worker-stop-other-process",
+                    "expected_turn_id": target.turn_id, "expected_execution": target.to_dict(),
+                },
+            })
+            assert code == 202 and submitted["control_state"] == "prepared", submitted
+            operation_id = submitted["operation_id"]
+            prepared = query()
+            assert prepared["read_view"]["applied_seq"] == before["read_view"]["applied_seq"]
+            stdout, stderr = child.communicate(operation_id + "\n", timeout=90)
+            assert child.returncode == 0, stderr
+            result = json.loads(stdout.splitlines()[-1])
+            assert result["worker_pid"] != result["parent_pid"] and result["task_status"] == "interrupted"
+            receipt_path = operations.gateway_control_operation_path(paths, operation_id)
+            durable = receipt_path.read_bytes()
+            code, completed = _wire(case, "GET", f"/control-status/{operation_id}")
+            assert code == 200 and completed["control_state"] == "completed" and completed["ok"]
+            stale = query()
+            assert not stale["ok"] and stale["error_code"] == "CONVERSATION_STATUS_WRITE_PENDING"
+            # 复读已完成回执不得重新写文件或推进同一停止的序号。
+            assert _wire(case, "GET", f"/control-status/{operation_id}") == (code, completed)
+            assert receipt_path.read_bytes() == durable
+            release.set()
+            after = wait_for_status()
+            assert after["task_status"]["state"] in {"idle", "stopping"}
+            assert after["read_view"]["applied_seq"] == before["read_view"]["applied_seq"] + 1
+        finally:
+            release.set()
+            if child.poll() is None:
+                child.kill()
 
 
 _EXTERNAL_STOP_WORKER = r"""
@@ -299,7 +309,10 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_coordinator_control_forward import consume, worker
 
-gateway, home, workspace, store, generation, port, operation = sys.argv[1:]
+gateway, home, workspace, store, generation, port, ready = sys.argv[1:]
+Path(ready).touch()
+operation = sys.stdin.readline().strip()
+assert operation
 case = NS(
     server=NS(paths=gateway_paths_from_root(Path(gateway)),
               server=NS(server_address=("127.0.0.1", int(port)))),
