@@ -180,7 +180,7 @@ _ASSET_READ_GATES_LOCK = threading.Lock()
 
 try:
     import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows 无 fcntl，有界读锁退回原阻塞取锁
+except ImportError:  # pragma: no cover - Windows 沿原首字节锁协议
     _fcntl = None
 
 
@@ -521,7 +521,7 @@ class _AssetStore:
                 self._check_readonly_lock(None)
             return
         try:
-            _flock_shared_descriptor(descriptor)
+            flock_shared_bounded(descriptor)
             try:
                 self._check_readonly_lock(descriptor)
                 yield
