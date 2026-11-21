@@ -718,6 +718,10 @@ class NetworkGatewayObserver:
                         for kind, data, cursor in self._frames(response):
                             if callable(request.is_wait_cancelled) and request.is_wait_cancelled():
                                 return {}
+                            if cursor.startswith(f"v1:{request_id}:") and "\x00" not in cursor:
+                                parts = cursor.split(":")
+                                if len(parts) == 5 and parts[3].isdecimal() and parts[4].isdecimal():
+                                    self.cursor, self.line_cursor = cursor, int(parts[3])
                             if kind == "progress" and isinstance(data, dict) and isinstance(data.get("event"), dict):
                                 self._emit(request, data["event"])
                                 refresh_inactivity_deadline()
@@ -728,10 +732,6 @@ class NetworkGatewayObserver:
                                 refresh_inactivity_deadline()
                             elif kind == "terminal" and isinstance(data, dict) and isinstance(data.get("result"), dict):
                                 return data["result"]
-                            if cursor.startswith(f"v1:{request_id}:") and "\x00" not in cursor:
-                                parts = cursor.split(":")
-                                if len(parts) == 5 and parts[3].isdecimal() and parts[4].isdecimal():
-                                    self.cursor, self.line_cursor = cursor, int(parts[3])
                             if time.monotonic() >= min(hard_mono_deadline, rolling_deadline):
                                 wait_window_expired = True
                                 break
