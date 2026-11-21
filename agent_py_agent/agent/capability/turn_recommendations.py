@@ -374,7 +374,7 @@ def authorized_asset_tools(snapshot, allowed_tools=None):
         runtime = runtime_for(name) if callable(runtime_for) else None
         if runtime is None or not runtime.availability.available or not runtime.exposure.model_visible:
             continue
-        schema = runtime.model_spec.input_schema
+        schema = getattr(getattr(runtime, 'model_spec', None), 'input_schema', {})
         actions = schema.get('properties', {}).get('action', {}).get('enum', ())
         if 'get' in actions:
             result.append(name)
@@ -426,13 +426,15 @@ def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve
 
     paths = getattr(agent, 'home_paths', None)
     home = getattr(paths, 'owner_home_dir', None)
+    if home is None or not _fixed_inventory_allowed(agent):
+        return [], [], home
     names = current_asset_tools(agent, runtime_snapshot, allowed_tools)
     snapshot = _snapshot_for(agent)
-    if (home is None or not names or not _fixed_inventory_allowed(agent)
-            or snapshot is None or not getattr(paths, 'owner_id', None)
+    if (not names or snapshot is None or not getattr(paths, 'owner_id', None)
             or paths.owner_id != snapshot.owner_id):
         return [], [], home
-    overlay = WorkspaceAssetOverlay(current_asset_workspace(agent, snapshot), owner_home=home)
+    workspace = current_asset_workspace(agent, snapshot)
+    overlay = WorkspaceAssetOverlay(workspace, owner_home=home)
     rows = []
     try:
         for name in names:
@@ -446,7 +448,7 @@ def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve
     snapshot_factory = getattr(agent, 'current_skill_snapshot', None)
     if callable(snapshot_factory) and (allowed_tools is None or 'skill_search' in allowed_tools):
         for entry in snapshot.enabled_entries():
-            if not getattr(entry, 'recommended', True):
+            if not getattr(entry, 'recommended', True) or (entry.source == 'workspace' and workspace is None):
                 continue
             descriptor = AssetDescriptor(entry.stable_id.rsplit(':', 1)[-1] if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', entry.stable_id.rsplit(':', 1)[-1]) else
                 'skill-' + hashlib.sha256(entry.stable_id.encode()).hexdigest()[:24], 'skill', entry.name,

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
+    _supports_dir_fd,
     list_names_beneath,
     open_readonly_file_beneath,
     read_bytes_beneath,
@@ -27,7 +28,15 @@ from .revision_history import get_version, latest_version
 # LLM: 根由调用方授权，不resolve链接；有界nofollow读，缺失与损坏严格区分，不创建目录。
 # 函数用途: 读取本Owner一份JSON对象，供绑定和Scheduler视图使用。
 def _read_object(home, parts):
-    raw = read_bytes_beneath(home, parts, max_bytes=4 * 1024 * 1024)
+    if _supports_dir_fd():
+        try:
+            _verify_directory_beneath(home, parts[:-1])
+        except FileNotFoundError:
+            return None
+        # 无根锁的监控投影可能撞上原子发表，只在固定父链内对合法叶换代重读。
+        raw = read_bytes_beneath(home, parts, max_bytes=4 * 1024 * 1024, snapshot_retries=2)
+    else:
+        raw = read_bytes_beneath(home, parts, max_bytes=4 * 1024 * 1024)
     if raw is None:
         return None
     value = json.loads(raw)

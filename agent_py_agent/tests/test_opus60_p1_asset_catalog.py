@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -167,3 +168,80 @@ def test_external_process_commit_invalidates_hot_snapshot(tmp_path):
     )
     assert overlay.catalog_assets("script")[0]["enabled"] is False
     assert overlay.list_assets("script")[0]["enabled"] is False
+
+
+def test_expired_snapshot_observes_manually_removed_leaf(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    assert overlay.catalog_assets("script")[0]["id"] == "collect"
+    (home / "scripts" / "collect" / "script.json").unlink()
+    monkeypatch.setattr(wa, "_CATALOG_REVALIDATE_SECONDS", 0.0)
+    assert overlay.list_assets("script") == []
+
+@pytest.mark.skipif(os.name == "nt", reason="严格 dir_fd 替换时序仅在 POSIX 执行")
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_full_list_monitor_snapshot_retries_only_safe_atomic_replacement(tmp_path, monkeypatch, unsafe):
+    from agent_py_agent.agent.common import nofollow_fs
+
+    home = _home(tmp_path)
+    scheduler = home / "data" / "scheduler"
+    scheduler.mkdir(exist_ok=True)
+    target = scheduler / "store.json"
+    target.write_text('{"jobs": {}}')
+    replacement = scheduler / "replacement.json"
+    if unsafe:
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"jobs": {}}')
+        replacement.symlink_to(outside)
+    else:
+        replacement.write_text('{"jobs": {},"new": true}')
+    opens = []
+    original = os.open
+
+    def open_during_publish(name, flags, mode=0o777, **kwargs):
+        if name == "store.json":
+            opens.append(name)
+            if len(opens) == 1:
+                os.replace(replacement, target)
+        return original(name, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {open_during_publish})
+    monkeypatch.setattr(os, "open", open_during_publish)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    if unsafe:
+        with pytest.raises((nofollow_fs.NoFollowPathError, OSError)):
+            overlay.list_assets()
+        assert len(opens) == 1
+    else:
+        assert [row["id"] for row in overlay.list_assets()] == ["collect"]
+        assert len(opens) == 2
+
+
+def test_active_writer_keeps_only_old_committed_view_until_exit(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    entered, release = threading.Event(), threading.Event()
+    calls = _root_reads(monkeypatch)
+    original = ScriptStore._put
+
+    def staged(self, asset_id, filename, content):
+        original(self, asset_id, filename, content)
+        if asset_id == "next" and filename == self.filename:
+            entered.set()
+            assert release.wait(10)
+
+    monkeypatch.setattr(ScriptStore, "_put", staged)
+    writer = threading.Thread(target=lambda: ScriptStore(home).save_script(
+        AssetDescriptor("next", "script", "next"), "pass"), daemon=True)
+    writer.start()
+    try:
+        assert entered.wait(10)
+        assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect"]
+        assert [row["id"] for row in overlay.list_assets("script")] == ["collect"]
+        assert calls == []
+    finally:
+        release.set()
+        writer.join(10)
+    assert not writer.is_alive()
+    assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect", "next"]
+    assert calls == []
