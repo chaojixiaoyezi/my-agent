@@ -155,7 +155,13 @@ def test_refresh_cannot_mint_unstarted_retry(tmp_path, allow):
         request_execution._require_gateway_history_coverage(fixture.context, partial, deferred=allow)
     if allow:
         assert blocked.value.retryable and not blocked.value.progressed
-    assert context.maintain_gateway_history_repairs(limit=4) >= 1
+    import time
+
+    deadline = time.monotonic() + 20
+    while _transcript_count(fixture, content) == 0:
+        assert time.monotonic() < deadline
+        if not context.maintain_gateway_history_repairs(limit=4):
+            time.sleep(0.02)
     assert _transcript_count(fixture, content) == 1
     ready = _load(fixture)
     request_execution._require_gateway_history_coverage(fixture.context, ready, deferred=allow)

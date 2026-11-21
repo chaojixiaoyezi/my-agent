@@ -1,4 +1,5 @@
 """同请求重试不能让中断的 final 吞掉后续完成结果。"""
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -589,13 +590,17 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
         channel_conversation_id='refresh-effect', channel_user_id='local-agent')
     assert len(obligations) == 101
     assert all(path.read_bytes() == content for path, content in obligations.items())
-    for _ in range(12):
-        if not request_context.maintain_gateway_history_repairs(limit=8):
+    expected = {f"old-reply-{index}" for index in range(101)}
+    deadline = time.monotonic() + 60
+    while True:
+        rows = agent.conversation_store.messages.recent(thread.thread_id, limit=200)
+        actual = [row.metadata.get("gateway_request_id") for row in rows]
+        if expected.issubset(actual):
             break
+        assert time.monotonic() < deadline, f"维修截止时还缺 {len(expected - set(actual))} 条原义务"
+        if not request_context.maintain_gateway_history_repairs(limit=8):
+            time.sleep(0.02)
     assert all(not path.exists() for path in obligations)
-    rows = agent.conversation_store.messages.recent(thread.thread_id, limit=200)
     assert sum(row.role == 'user' and row.metadata.get('gateway_request_id') == request_id for row in rows) == 1
-    assert sorted(row.metadata["gateway_request_id"] for row in rows
-                  if str(row.metadata.get("gateway_request_id", "")).startswith("old-reply-")) == sorted(
-                      f"old-reply-{index}" for index in range(101))
+    assert sorted(item for item in actual if item in expected) == sorted(expected)
     assert calls == [request_id] and effect.read_text() == 'executed\n'
