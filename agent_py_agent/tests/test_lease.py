@@ -13,6 +13,8 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import lease_service
 from agent_py_agent.agent.gateway_parts import lease_service as lease_module
+from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 # ── 测试夹具 ──────────────────────────────────────────────────────────────
 
@@ -29,6 +31,8 @@ def request_path(tmp_path):
     """创建临时请求文件路径。"""
     path = tmp_path / "processing" / "test_request.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    with gateway_turn_transition(gateway_paths_from_root(tmp_path), path.stem):
+        pass
     return path
 
 

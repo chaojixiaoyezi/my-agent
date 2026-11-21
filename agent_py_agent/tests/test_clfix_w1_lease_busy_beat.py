@@ -27,10 +27,11 @@ def _context(request_path: Path, request_id: str, attempt: str = "att-1") -> lea
 def _processing_request(tmp_path: Path, request_id: str, attempt: str = "att-1") -> Path:
     path = tmp_path / "requests" / "processing" / f"{request_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_file(path, {
-        "id": request_id, "status": "processing", "lease_owner": "w-1",
-        "execution_attempt_id": attempt, "lease_epoch": 1, "lease_heartbeat_at": 1.0,
-    })
+    with gateway_turn_transition(gateway_paths_from_root(tmp_path), request_id):
+        write_json_file(path, {
+            "id": request_id, "status": "processing", "lease_owner": "w-1",
+            "execution_attempt_id": attempt, "lease_epoch": 1, "lease_heartbeat_at": 1.0,
+        })
     return path
 
 

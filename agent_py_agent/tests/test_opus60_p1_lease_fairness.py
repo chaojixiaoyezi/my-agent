@@ -8,16 +8,22 @@ from types import SimpleNamespace
 
 from agent_py_agent.agent.concurrency import lease_scheduler
 from agent_py_agent.agent.gateway_parts import lease_service
-from agent_py_agent.agent.gateway_parts.io import locked_file_transition, write_json_file
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_turn_transition,
+    locked_file_transition,
+    write_json_file,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
 def _processing(root: Path, name: str) -> Path:
     path = root / "processing" / f"{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_file(path, {
-        "id": name, "status": "processing", "lease_owner": "test-owner",
-        "execution_attempt_id": "attempt", "lease_epoch": 1,
-    })
+    with gateway_turn_transition(gateway_paths_from_root(root), name):
+        write_json_file(path, {
+            "id": name, "status": "processing", "lease_owner": "test-owner",
+            "execution_attempt_id": "attempt", "lease_epoch": 1,
+        })
     return path
 
 
@@ -197,3 +203,39 @@ def test_claim_busy_keeps_original_lease_and_terminal_fence(tmp_path):
         release.set()
         heartbeat.stop()
         lock_holder.join(5)
+
+
+def test_live_legacy_record_without_turn_inode_remains_unknown_and_recovers(tmp_path):
+    path = tmp_path / "processing" / "legacy.json"
+    path.parent.mkdir()
+    write_json_file(path, {"id": path.stem, "status": "processing", "execution_attempt_id": "old", "lease_epoch": 1})
+    paths = gateway_paths_from_root(tmp_path)
+    touch = lease_service.refresh_processing_lease_report
+
+    original = path.read_bytes()
+    assert touch(path, request_id=path.stem, execution_attempt_id="old", lease_epoch=1).outcome == "busy_unknown"
+    assert not (paths.root / "turn_transitions").exists()
+    assert path.read_bytes() == original
+
+    # 原 T 的持有者可以合法恢复/重新接管，旧代次仍不可续租。
+    with gateway_turn_transition(paths, path.stem):
+        write_json_file(path, {"id": path.stem, "status": "processing", "execution_attempt_id": "new", "lease_epoch": 2})
+    replacement = path.read_bytes()
+    assert touch(path, request_id=path.stem, execution_attempt_id="old", lease_epoch=1).outcome == "fenced"
+    assert path.read_bytes() == replacement
+    assert touch(path, request_id=path.stem, execution_attempt_id="new", lease_epoch=2).outcome == "renewed"
+
+
+def test_late_renewal_does_not_create_missing_terminal_turn_lock(tmp_path):
+    paths = gateway_paths_from_root(tmp_path)
+    name = "retired"
+    terminal = paths.terminal / f"{name}.json"
+    terminal.parent.mkdir(parents=True)
+    write_json_file(terminal, {"id": name, "status": "done", "execution_attempt_id": "old", "lease_epoch": 1})
+    original = terminal.read_bytes()
+    report = lease_service.refresh_processing_lease_report(
+        paths.processing / terminal.name, request_id=name, execution_attempt_id="old", lease_epoch=1,
+    )
+    assert report.outcome == "fenced"
+    assert not (paths.root / "turn_transitions").exists()
+    assert terminal.read_bytes() == original

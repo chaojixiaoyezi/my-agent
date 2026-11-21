@@ -13,7 +13,12 @@ from types import SimpleNamespace
 from agent_py_agent.agent.concurrency import lease_scheduler
 from agent_py_agent.agent.conversation import run_claim
 from agent_py_agent.agent.gateway_parts import lease_service
-from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_turn_transition,
+    read_json_file,
+    write_json_file,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
 def _agent():
@@ -23,7 +28,8 @@ def _agent():
 def _request(tmp_path, index):
     path = Path(tmp_path) / "processing" / f"req-{index}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_file(path, {"id": f"req-{index}", "status": "processing", "lease_epoch": 0})
+    with gateway_turn_transition(gateway_paths_from_root(tmp_path), path.stem):
+        write_json_file(path, {"id": f"req-{index}", "status": "processing", "lease_epoch": 0})
     return path
 
 
