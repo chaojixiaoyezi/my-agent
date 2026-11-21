@@ -229,6 +229,43 @@ def read_gateway_terminal_envelope_report(
     return validate_gateway_terminal_envelope_report(report.payload, request_id=expected_id, context=context)
 
 
+_TERMINAL_PHASE_MESSAGES = {
+    "completed": "已完成",
+    "failed": "执行失败",
+    "interrupted": "已停止",
+}
+_TERMINAL_DISPLAY_FIELDS = ("status_phase", "status_message", "foreground_work")
+
+
+def project_gateway_terminal_display(payload: dict) -> dict:
+    """只从已建立的规范终态响应更新外层展示，不改原响应或后台账。"""
+    response = payload.get("terminal_response")
+    if not isinstance(response, dict):
+        return dict(payload)
+    projected = {key: value for key, value in payload.items() if key not in _TERMINAL_DISPLAY_FIELDS}
+    phase = response.get("status_phase")
+    message = response.get("status_message")
+    if not isinstance(phase, str) or phase not in _TERMINAL_PHASE_MESSAGES:
+        status = response.get("status")
+        if status in ("cancelled", "stopped", "interrupted"):
+            phase = "interrupted"
+        elif status == "failed" or (not status and response.get("ok") is False):
+            phase = "failed"
+        elif status in ("done", "completed") or (not status and response.get("ok") is True):
+            phase = "completed"
+        else:
+            phase = ""
+        message = ""
+    if phase:
+        projected["status_phase"] = phase
+        projected["status_message"] = message if isinstance(message, str) and message else _TERMINAL_PHASE_MESSAGES[phase]
+    # 此快照指向后台账在前台结束时仍有的义务；展示完成不会关闭它。
+    work = response.get("foreground_work")
+    if isinstance(work, dict):
+        projected["foreground_work"] = dict(work)
+    return projected
+
+
 def validate_gateway_terminal_envelope_report(
     payload: dict, *, request_id: str, context: str = "gateway.terminal.read",
 ) -> GatewayJsonReadReport:
@@ -258,6 +295,9 @@ def validate_gateway_terminal_envelope_report(
             {},
             runtime_error_report(exc, context=context),
         )
+    # 无任何展示字段的旧信封仍按既有读合同返回。新写和后台修复显式采用规范展示。
+    if any(key in payload or key in terminal_response for key in _TERMINAL_DISPLAY_FIELDS):
+        payload = project_gateway_terminal_display(payload)
     return GatewayJsonReadReport(dict(payload))
 
 
