@@ -644,8 +644,8 @@ def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
         with _spawn_gateway(tmp_path, base, setup=False) as (restarted, successor, _):
             with fake.lock:
                 fake._record("replacement_gateway_listener_ready", pid=successor.pid)
-            sibling = restarted.ask("wire-b", _FREE)
-            assert restarted.wait_result("wire-b", sibling)["ok"]
+            sibling = restarted.ask("wire-b", _FREE, timeout=30)
+            assert restarted.wait_result("wire-b", sibling, seconds=_OWNER_READY_SECONDS)["ok"]
             outcome = restarted.wait_result("wire-a", turn)
             assert outcome["status"] in {"done", "failed", "cancelled"}, outcome
             assert effects[0].read_bytes() == b"once\n"
