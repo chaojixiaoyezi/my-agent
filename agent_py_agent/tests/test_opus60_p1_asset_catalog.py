@@ -1,12 +1,10 @@
-"""60-TUI 1.5 回归：资产写提交时把脱敏目录发布进本进程快照表，组提示无锁读取；指纹失配/未提交批量时退回原锁读。
-
-现场：组提示每次都在各资产根取共享锁重读解析脚本/工作流，连续读者把调度写者饿死；调度每拍取根锁又让列表缓存反复失效。
-目录不在 owner 根落盘：根内派生文件会被配额计费且写在准入之外，破坏配额基线与前台扫描口径。
-"""
+"""已提交资产目录的脱敏、失效与覆盖行为。"""
 
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -25,8 +23,6 @@ def _clear_snapshots():
 @pytest.fixture(autouse=True)
 def _fresh_memo():
     _clear_snapshots()
-    with wa._LIST_CACHE_LOCK:
-        wa._LIST_CACHE.clear()
     yield
     _clear_snapshots()
 
@@ -52,10 +48,6 @@ def _root_reads(monkeypatch):
 
 def test_commit_publishes_redacted_catalog_and_reader_takes_no_lock(tmp_path, monkeypatch):
     home = _home(tmp_path)
-    fingerprint, rows = wa._catalog_entry(home, "script")
-    assert fingerprint == wa._collection_fingerprint(home, "script")
-    assert [row["id"] for row in rows] == ["collect"]
-    assert not {"code", "entrypoint_path", "steps", "body_markdown"} & set(rows[0])
     assert sorted(path.name for path in home.iterdir()) == [".asset-batch.lock", "data", "scripts"], \
         "目录只在进程内发布，owner 根不多出任何派生文件或闸门文件"
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
@@ -63,6 +55,7 @@ def test_commit_publishes_redacted_catalog_and_reader_takes_no_lock(tmp_path, mo
                 for row in overlay.list_assets("script")]
     calls = _root_reads(monkeypatch)
     served = overlay.catalog_assets("script")
+    assert not wa._CATALOG_HIDDEN_FIELDS.intersection(served[0])
     assert calls == [], "组提示读已发布目录时不能取资产锁"
     assert served == expected
     served[0]["tags"].append("mutated")
@@ -71,7 +64,7 @@ def test_commit_publishes_redacted_catalog_and_reader_takes_no_lock(tmp_path, mo
     assert [row["id"] for row in decision_candidates._stored_method_descriptors(home)] == ["collect"]
 
 
-def test_revocation_is_visible_at_the_next_commit(tmp_path, monkeypatch):
+def test_asset_disable_and_delete_are_visible_at_commit(tmp_path, monkeypatch):
     home = _home(tmp_path)
     store = ScriptStore(home)
     store.set_enabled("collect", False)
@@ -131,7 +124,46 @@ def test_pending_batch_never_served_from_catalog(tmp_path, monkeypatch):
     home = _home(tmp_path)
     (home / wa._BATCH_FILE).write_text("{}", encoding="utf-8")
     calls = _root_reads(monkeypatch)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="ASSET_BATCH_PENDING"):
         wa.WorkspaceAssetOverlay(owner_home=home).catalog_assets("script")
-    assert calls
+    assert calls == []
     os.unlink(home / wa._BATCH_FILE)
+
+
+def test_warm_calls_never_scan_collection_and_prompt_projection_is_bounded(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    for i in range(4):
+        ScriptStore(home).save_script(AssetDescriptor(f"entry-{i}", "script", "entry"), "pass")
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    monkeypatch.setattr(wa, "_CATALOG_PAGE_ROWS", 2)
+    calls = _root_reads(monkeypatch)
+    monkeypatch.setattr(wa.os, "scandir", lambda *_: pytest.fail("warm catalog scanned collection"))
+    assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect", "entry-0"]
+    assert len(overlay.list_assets("script")) == 5
+    assert calls == []
+
+
+def test_cold_large_prompt_is_explicit_and_full_list_can_materialize(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    ScriptStore(home).save_script(AssetDescriptor("entry", "script", "entry"), "pass")
+    _clear_snapshots()
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    monkeypatch.setattr(wa, "_CATALOG_PAGE_ROWS", 1)
+    with pytest.raises(wa.AssetCatalogInitializing, match="ASSET_CATALOG_INITIALIZING"):
+        overlay.catalog_assets("script")
+    assert [row["id"] for row in overlay.list_assets("script")] == ["collect", "entry"]
+    assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect"]
+
+
+def test_external_process_commit_invalidates_hot_snapshot(tmp_path):
+    home = _home(tmp_path)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    assert overlay.catalog_assets("script")[0]["enabled"] is True
+    subprocess.run(
+        [sys.executable, "-B", "-c",
+         "from agent_py_agent.agent.assets.script_store import ScriptStore; "
+         "import sys; ScriptStore(sys.argv[1]).set_enabled('collect', False)", str(home)],
+        check=True, timeout=20, capture_output=True,
+    )
+    assert overlay.catalog_assets("script")[0]["enabled"] is False
+    assert overlay.list_assets("script")[0]["enabled"] is False

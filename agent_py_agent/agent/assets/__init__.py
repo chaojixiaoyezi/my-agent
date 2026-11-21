@@ -153,11 +153,11 @@ _ASSET_TURNSTILE_PARTS = ('.asset-batch.turnstile.lock',)
 # 根锁文件同时充当跨进程资产代次标记：写者退出前刷新其时间戳，读者只 stat 不取锁。
 _ASSET_GENERATION_MARKER_PARTS = ('.asset-batch.lock',)
 _ASSET_GENERATION_LOCK = threading.Lock()
-# 进程内资产写代次：[全局单调序号, 已淘汰下限]；各（根, 集合）只在真实改动的成功提交后取下一个序号。
-_ASSET_GENERATION = [0, 0]
-# （根绝对路径, 集合名或 None=整根）-> 最近一次推进取得的序号；按最久未推进淘汰，淘汰的序号并入已淘汰下限。
+# 进程内单调序号只在真实提交时分配，淘汰不影响其它根的代次。
+_ASSET_GENERATION = 0
+# （根绝对路径, 集合名或 None=整根）-> 最近一次推进取得的序号；按最久未推进淘汰。
 _ASSET_ROOT_GENERATIONS: OrderedDict = OrderedDict()
-# 进程内最多跟踪的（根, 集合）代次条数；被淘汰的条目按已淘汰下限报代次，只会让缓存多失效一次，不会漏失效。
+# 进程内代次用于诊断，缓存以跨进程实际提交标记核对新旧。
 _ASSET_ROOT_GENERATION_MAX_ENTRIES = 4096
 # 读者在写者闸门上礼让的最长秒数：超过就不再等、直接去取根共享锁，避免跨根读写互等成环；调用链截止点更早时以截止点为准。
 _ASSET_TURNSTILE_PASS_MAX_SECONDS = 2.0
@@ -217,24 +217,28 @@ def flock_shared_bounded(descriptor):
 
 
 # LLM: 进程内代次按（根, 集合）分开推进，只在该根该集合真实改动的成功提交后变化；整根推进（未声明改动范围的写者）对该根
-#   所有集合生效；从未推进或已被淘汰的条目报已淘汰下限。默认根、失败与无改动的提交、无关的根都保持各自代次。
+#   所有集合生效；从未推进或已被淘汰的条目报0。
 #   跨进程写者靠根锁文件时间戳（asset_generation_marker）。
 # 函数用途: 返回本进程某资产根某集合的写代次，供列表缓存判定是否有真实改动提交过。
 def asset_root_generation(root, collection):
     key = str(Path(root).absolute())
     with _ASSET_GENERATION_LOCK:
-        floor = _ASSET_GENERATION[1]
-        return max(_ASSET_ROOT_GENERATIONS.get((key, None), floor),
-                   _ASSET_ROOT_GENERATIONS.get((key, collection), floor))
+        return max(_ASSET_ROOT_GENERATIONS.get((key, None), 0),
+                   _ASSET_ROOT_GENERATIONS.get((key, collection), 0))
 
 
 # LLM: 写者在持本根锁期间真的改了字节（写入、删除、恢复）时调用；collection 为改动所在集合，None 表示整根。
 #   只记在本线程当前持有的这个根上；未持锁时什么都不做。声明跟踪改动的提交据此决定推进哪些代次，没有记录就不推进。
 # 函数用途: 记录本次根锁事务确有改动及改动所在集合。
-def note_asset_root_changed(home, collection=None):
+def note_asset_root_changed(home, collection=None, asset_id=None):
     marks = getattr(_ASSET_LOCK_CONTEXT, 'changes', {}).get(str(Path(home).absolute()))
     if marks is not None:
-        marks.add(collection)
+        if collection not in marks:
+            marks[collection] = set() if asset_id is not None else None
+        if asset_id is None:
+            marks[collection] = None
+        elif marks[collection] is not None:
+            marks[collection].add(asset_id)
 
 
 # LLM: 只 lstat 不打开、不取锁、不创建；缺失记 None，出现/换 inode/时间戳变化都算新代次。
@@ -248,28 +252,30 @@ def asset_generation_marker(root):
 
 
 # 函数用途: 写提交时发布脱敏资产目录；失败只吞掉，不影响已完成的写入。
-def _publish_asset_catalog(home):
+def _publish_asset_catalog(home, previous_marker, changes):
     from .workspace_assets import publish_asset_catalog
 
     try:
-        publish_asset_catalog(home)
-    except Exception:  # noqa: BLE001 目录只是读优化，指纹不符时读者自动退回原锁读
-        return
+        publish_asset_catalog(home, previous_marker, changes)
+    except (OSError, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).warning('ASSET_CATALOG_PUBLISH_FAILED error=%s; canonical commit retained',
+                                            type(exc).__name__)
 
 
 # LLM: 只在仍持根锁、且本次提交成功并确有改动时调用：为改动的集合（None 为整根）各取下一个序号，再刷新根锁文件时间戳；
 #   平台不支持不跟随链接的 utime 时只靠进程内代次与缓存 TTL。
 # 函数用途: 宣告本根（或其中若干集合）已有真实写入，使所有进程的列表缓存失效。
 def _bump_asset_generation(home, collections=None):
+    global _ASSET_GENERATION
+
     key = str(Path(home).absolute())
     with _ASSET_GENERATION_LOCK:
         for collection in (None,) if collections is None else sorted(collections):
-            _ASSET_GENERATION[0] += 1
-            _ASSET_ROOT_GENERATIONS[(key, collection)] = _ASSET_GENERATION[0]
+            _ASSET_GENERATION += 1
+            _ASSET_ROOT_GENERATIONS[(key, collection)] = _ASSET_GENERATION
             _ASSET_ROOT_GENERATIONS.move_to_end((key, collection))
         while len(_ASSET_ROOT_GENERATIONS) > _ASSET_ROOT_GENERATION_MAX_ENTRIES:
-            _evicted, sequence = _ASSET_ROOT_GENERATIONS.popitem(last=False)
-            _ASSET_GENERATION[1] = max(_ASSET_GENERATION[1], sequence)
+            _ASSET_ROOT_GENERATIONS.popitem(last=False)
     try:
         os.utime(Path(home).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
     except (OSError, NotImplementedError):
@@ -357,11 +363,10 @@ def _enter_asset_root_locks(locks, home, options):
 
 # LLM: 普通写、Scheduler写和批量写共用根锁；恢复前标记当前线程，退出复原，保持根线程锁→闸门→根文件锁→canonical锁序。
 #   deadline_s（缺省取 bounded_asset_locks 的截止点）为单调钟绝对截止点，闸门与根锁共用，超时抛 AssetLockBusy 且不留任何锁。
-#   只在业务体正常结束（成功提交）时、仍持根锁推进代次：track_changes=True 的写者只按 note_asset_root_changed 记下的集合推进，
-#   没有记录（只读、无改动）就不推进；未声明跟踪的写者按整根保守推进。失败退出一律不推进，各根各集合保持自己的代次。
+#   只发布已提交且确有字节改动的集合，空转与回滚不推进代次。
 # 函数用途: 为一次可写资产操作取得跨进程事务协调权。
 @contextmanager
-def asset_root_lock(home, *, deadline_s=None, track_changes=False):
+def asset_root_lock(home, *, deadline_s=None):
     from .workspace_assets import _recover_batch
 
     _verify_directory_beneath(home, ())
@@ -381,22 +386,29 @@ def asset_root_lock(home, *, deadline_s=None, track_changes=False):
         if changes is None:
             changes = _ASSET_LOCK_CONTEXT.changes = {}
         outer_marks = changes.get(key)
-        marks = changes[key] = set()
+        marks = changes[key] = {}
+        previous_marker = asset_generation_marker(home)
+        recovered = {}
         committed = False
         try:
             _recover_batch(home)
+            recovered, marks = marks, {}
+            changes[key] = marks
             yield
             committed = True
+        except AssetPostCommitReadbackError:
+            committed = True
+            raise
         finally:
             try:
                 if outer_marks is None:
                     changes.pop(key, None)
                 else:
                     changes[key] = outer_marks | marks
-                if committed and (marks or not track_changes):
-                    _bump_asset_generation(home, marks if track_changes and None not in marks else None)
-                    # 1.5：只在确有改动的成功提交后、仍持根 EX 锁时发布脱敏目录；本线程已登记持有本根，嵌套只读不再穿写者闸门。
-                    _publish_asset_catalog(home)
+                published = recovered | marks if committed else recovered
+                if published:
+                    _bump_asset_generation(home, None if None in published else published)
+                    _publish_asset_catalog(home, previous_marker, published)
             finally:
                 _ASSET_LOCK_CONTEXT.roots = previous
 
@@ -520,7 +532,7 @@ class _AssetStore:
             return
         _verify_directory_beneath(self.owner_home, (self.collection,), create=True)
         # 存储的所有写入都经 _put 记下改动，只读与无改动的事务不推进代次。
-        with asset_root_lock(self.owner_home, track_changes=True):
+        with asset_root_lock(self.owner_home):
             with locked_json_path(self.owner_home / self.collection / ".assets"):
                 yield
 
@@ -603,7 +615,6 @@ class _AssetStore:
             unlink_file_beneath(self.owner_home, parts)
         else:
             write_text_atomic_beneath(self.owner_home, parts, content)
-        note_asset_root_changed(self.owner_home, self.collection)
 
     # LLM: root/canonical锁下先保护已提交前像并冻结候选证据，再写undo；提交后历史失败只保留发表债务。
     # 函数用途: 在根锁及集合锁下发布元数据和侧文件，失败或重启恢复一致旧版。
@@ -641,6 +652,8 @@ class _AssetStore:
         except BaseException:
             self._recover(asset_id)
             raise
+        if any(content != previous[name] for name, content in updates.items()):
+            note_asset_root_changed(self.owner_home, self.collection, asset_id)
         result = self._history_notify('save', payload=payload, previous=previous, updates=updates)
         from .version_hook import acknowledge_callback
         acknowledge_callback(self, result)
@@ -703,21 +716,25 @@ class _AssetStore:
             names = list_names_beneath(self.owner_home, parts)
         except FileNotFoundError:
             return False
-        for name in names:
-            self._text(asset_id, name)
+        previous = {name: self._text(asset_id, name) for name in names}
         from .version_hook import protect_preimage
         protect_preimage(self, self._read(asset_id))
-        for name in names:
-            self._put(asset_id, name, None)
-        if not _supports_dir_fd():
-            _verify_directory_beneath(self.owner_home, parts).rmdir()
-            self._history_notify('delete', asset_id=asset_id)
-            return True
-        parent = open_directory_beneath(self.owner_home, (self.collection,))
         try:
-            os.rmdir(asset_id, dir_fd=parent)
-        finally:
-            os.close(parent)
+            for name in names:
+                self._put(asset_id, name, None)
+            if _supports_dir_fd():
+                parent = open_directory_beneath(self.owner_home, (self.collection,))
+                try:
+                    os.rmdir(asset_id, dir_fd=parent)
+                finally:
+                    os.close(parent)
+            else:
+                _verify_directory_beneath(self.owner_home, parts).rmdir()
+        except BaseException:
+            for name, content in previous.items():
+                self._put(asset_id, name, content)
+            raise
+        note_asset_root_changed(self.owner_home, self.collection, asset_id)
         self._history_notify('delete', asset_id=asset_id)
         return True
 

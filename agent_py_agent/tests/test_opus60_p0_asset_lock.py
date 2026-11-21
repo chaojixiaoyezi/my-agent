@@ -29,12 +29,17 @@ from agent_py_agent.agent.scheduler import repository as scheduler_repository
 @pytest.fixture(autouse=True)
 def _clean_list_cache():
     with wa._LIST_CACHE_LOCK:
-        wa._LIST_CACHE.clear()
         wa._LIST_BUILD_LOCKS.clear()
+    _clear_catalog()
     yield
+    _clear_catalog()
     with wa._LIST_CACHE_LOCK:
-        wa._LIST_CACHE.clear()
         wa._LIST_BUILD_LOCKS.clear()
+
+
+def _clear_catalog():
+    with wa._CATALOG_LOCK:
+        wa._CATALOG_SNAPSHOTS.clear()
 
 
 def _owner_home(tmp_path):
@@ -61,78 +66,84 @@ def _count_root_reads(monkeypatch):
 
 def test_cache_hit_takes_no_asset_lock_and_returns_clones(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
+    _save_script(home, "warm")
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
     first = overlay.list_assets("script")
     calls = _count_root_reads(monkeypatch)
     for _ in range(5):
-        assert overlay.list_assets("workflow") == overlay.list_assets("workflow")
-    assert len(calls) == 1, "同 key 只应实读一次，命中不取任何资产锁"
+        assert overlay.list_assets("workflow") == []
     again = overlay.list_assets("script")
     assert again == first and again is not first
-    again.append({"id": "mutated"})
-    assert overlay.list_assets("script") == first, "调用方改返回值不能污染缓存"
-
-
-def test_root_lock_exit_invalidates_cache(tmp_path, monkeypatch):
-    home = _owner_home(tmp_path)
-    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    overlay.list_assets("script")
-    calls = _count_root_reads(monkeypatch)
-    overlay.list_assets("script")
+    again[0]["metadata"]["mutated"] = True
+    assert overlay.list_assets("script") == first
     assert calls == []
+
+
+def test_empty_root_lock_exit_preserves_cache_and_commit_publishes(tmp_path, monkeypatch):
+    home = _owner_home(tmp_path)
+    _save_script(home, "warm")
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    calls = _count_root_reads(monkeypatch)
     with asset_root_lock(home):
         pass
-    overlay.list_assets("script")
-    assert len(calls) == 1, "写者退出根锁后下一次列表必须实读"
+    assert [row["id"] for row in overlay.list_assets("script")] == ["warm"]
+    _save_script(home, "new")
+    assert [row["id"] for row in overlay.list_assets("script")] == ["new", "warm"]
+    assert calls == []
 
 
 def test_cross_process_marker_change_invalidates_cache(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
+    _save_script(home, "warm")
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    overlay.list_assets("workflow")
+    assert [row["id"] for row in overlay.list_assets("script")] == ["warm"]
     calls = _count_root_reads(monkeypatch)
     marker = home / ".asset-batch.lock"
     info = marker.stat()
-    # 模拟别的进程写者：只刷新根锁文件时间戳，不动本进程代次。
     os.utime(marker, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
-    overlay.list_assets("workflow")
+    assert [row["id"] for row in overlay.list_assets("script")] == ["warm"]
     assert len(calls) == 1
 
 
-def test_ttl_bounds_staleness_and_uncached_kinds_always_read(tmp_path, monkeypatch):
+def test_all_asset_list_reuses_committed_scripts_and_workflows(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
+    _save_script(home, "warm")
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    overlay.list_assets("script")
     calls = _count_root_reads(monkeypatch)
-    monkeypatch.setattr(wa, "_LIST_CACHE_TTL_SECONDS", 0.0)
-    overlay.list_assets("script")
-    assert len(calls) == 1
+    assert [row["id"] for row in overlay.list_assets()] == ["warm"]
+    assert calls == []
     overlay.list_assets("skill")
-    overlay.list_assets()
-    assert len(calls) == 3, "skill/全量列表不进缓存"
+    assert len(calls) == 1
 
 
 def test_concurrent_misses_build_once(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
+    _save_script(home, "cold")
+    _clear_catalog()
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
     builds = []
-    real = wa.WorkspaceAssetOverlay._list_assets_locked
-    gate = threading.Event()
+    real = wa._capture_store_texts
+    entered, release = threading.Event(), threading.Event()
 
-    def slow(self, kinds, stamps):
+    def slow(*args, **kwargs):
         builds.append(1)
-        gate.wait(2)
-        return real(self, kinds, stamps)
+        entered.set()
+        assert release.wait(5)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(wa.WorkspaceAssetOverlay, "_list_assets_locked", slow)
-    threads = [threading.Thread(target=overlay.list_assets, args=("script",)) for _ in range(8)]
+    monkeypatch.setattr(wa, "_capture_store_texts", slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(overlay.list_assets("script"))) for _ in range(8)]
     for thread in threads:
         thread.start()
-    time.sleep(0.2)
-    gate.set()
-    for thread in threads:
-        thread.join(5)
-    assert builds == [1], "并发未命中只允许一次实读"
+    try:
+        assert entered.wait(5)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(5)
+    assert len(results) == 8 and all(rows[0]["id"] == "cold" for rows in results)
+    assert builds == [1]
 
 
 def test_writer_is_not_starved_by_overlapping_readers(tmp_path):
@@ -313,7 +324,9 @@ def test_generation_marker_and_counter_advance_on_writer_exit(tmp_path):
     time.sleep(0.01)
     with asset_root_lock(home):
         pass
-    assert assets_pkg.asset_root_generation(home, "scripts") > before_counter, "未声明跟踪的写者成功退出按整根保守推进"
+    assert _generation_state(home) == (before_counter, before_marker)
+    _save_script(home, "commit")
+    assert assets_pkg.asset_root_generation(home, "scripts") > before_counter
     assert assets_pkg.asset_generation_marker(home) != before_marker
     # 无争用写一次非阻塞拿到根锁，不在根下多建闸门文件（小 owner 根的目录项数不变）。
     assert not (home / ".asset-batch.turnstile.lock").exists()
@@ -338,7 +351,7 @@ def test_no_change_and_failed_commits_keep_generation_and_cache(tmp_path, monkey
     before = _generation_state(home)
     assert ScriptStore(home).delete_script("missing-script") is False  # 跟踪改动的写事务：取了根锁但没写
     assert _generation_state(home) == before
-    with pytest.raises(RuntimeError), asset_root_lock(home, track_changes=True):
+    with pytest.raises(RuntimeError), asset_root_lock(home):
         assets_pkg.note_asset_root_changed(home, "scripts")
         raise RuntimeError("提交失败")
     with pytest.raises(RuntimeError), asset_root_lock(home):
@@ -395,6 +408,7 @@ def test_writer_a_commits_while_reader_b_lists(tmp_path):
 def test_decode_runs_outside_the_root_lock(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
     _save_script(home, "decoded")
+    _clear_catalog()
     held = []
     real = wa._decode_store_texts
 
@@ -410,6 +424,7 @@ def test_decode_runs_outside_the_root_lock(tmp_path, monkeypatch):
 def test_snapshot_miss_falls_back_to_the_locked_read(tmp_path, monkeypatch):
     home = _owner_home(tmp_path)
     _save_script(home, "fallback")
+    _clear_catalog()
 
     def miss(root, kind, names, texts):
         raise wa._SnapshotMiss("fallback", "extra.json")

@@ -632,19 +632,21 @@ def test_binding_privacy_absent_ids_historical_restricted_exempt_and_turn_omissi
     cooled_entry = by_name["cooled-skill"]
     assert cooled_entry.enabled is True and cooled_entry.recommended is False
 
-    from agent_py_agent.agent.assets import monitor_adapter, workspace_assets
+    from agent_py_agent.agent.assets import monitor_adapter
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
 
-    monkeypatch.setattr(
-        workspace_assets.WorkspaceAssetOverlay,
-        "list_assets",
-        lambda *args: [{"id": "s1", "kind": "script", "name": "entry", "enabled": True, "metadata": {}}],
-    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir(exist_ok=True)
+    ScriptStore(hp.owner_home_dir).save_script(AssetDescriptor('s1', 'script', 'entry'), 'pass')
     monkeypatch.setattr(monitor_adapter, "list_monitor_descriptors", lambda *args: [])
-    runtime = SimpleNamespace(availability=SimpleNamespace(available=True), exposure=SimpleNamespace(model_visible=True))
-    runtime_snap = SimpleNamespace(runtime=lambda name: runtime)
+    runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
+    runtime_snap = runtime_agent.tools.runtime_snapshot()
     fake_agent = SimpleNamespace(
         home_paths=hp,
-        tools=SimpleNamespace(workspace_root=tmp_path / "ws"),
+        tools=runtime_agent.tools,
         current_skill_snapshot=lambda: snap,
     )
     rows, _monitors, _home = turn_recommendations.inventory_for_agent(

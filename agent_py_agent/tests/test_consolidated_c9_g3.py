@@ -243,14 +243,21 @@ def test_typed_inventory_reuses_validation_but_rechecks_mutable_secret_fields(mo
 
 
 def test_inventory_preserves_same_call_skill_values_only_when_requested(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import monitor_adapter, workspace_assets
-    monkeypatch.setattr(workspace_assets.WorkspaceAssetOverlay, 'list_assets', lambda *args: [asset('script', 'entry')])
+    from agent_py_agent.agent.assets import monitor_adapter
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home')), workspace)
+    ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('entry', 'script', 'entry'), 'pass')
     monkeypatch.setattr(monitor_adapter, 'list_monitor_descriptors', lambda *args: [])
     entry = SimpleNamespace(stable_id='owner:skill:test', name='测试技能', description='公开名卡', source='owner')
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path), tools=SimpleNamespace(workspace_root=None),
-                            current_skill_snapshot=lambda: SimpleNamespace(enabled_entries=lambda: [entry]))
-    runtime = SimpleNamespace(availability=SimpleNamespace(available=True), exposure=SimpleNamespace(model_visible=True))
-    snapshot = SimpleNamespace(runtime=lambda name: runtime)
+    skill_snapshot = SimpleNamespace(owner_id=agent.home_paths.owner_id, workspace_root=str(workspace),
+                                     enabled_entries=lambda: [entry])
+    monkeypatch.setattr(agent, 'current_skill_snapshot', lambda: skill_snapshot)
+    snapshot = agent.tools.runtime_snapshot()
     ordinary, monitors, _ = module.inventory_for_agent(agent, runtime_snapshot=snapshot)
     typed, typed_monitors, _ = module.inventory_for_agent(agent, runtime_snapshot=snapshot, preserve_descriptors=True)
     assert all(isinstance(row, dict) for row in ordinary)
