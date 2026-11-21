@@ -22,6 +22,7 @@ READ_VIEW_WRITE_WAIT_SECONDS = 1.0
 # 每个视图导出目录最多保留的 scope 文件数，超过按最旧修改时间删除。
 READ_VIEW_EXPORT_MAX_FILES = 256
 READ_VIEW_EXPORT_MAX_BYTES = 32 * 1024 * 1024
+READ_VIEW_EXPORT_OWNER_MAX_BYTES = 4 * 1024 * 1024
 # 每个视图最多记住的写者序号条数（读己之写），超过按最久未写淘汰。
 READ_VIEW_WRITER_MAX_ENTRIES = 4096
 # 刷新线程空闲时的唤醒周期秒数；只影响空转检查，不影响读取。
@@ -40,6 +41,7 @@ _NEVER = float("-inf")
 @dataclass(frozen=True)
 class ViewSnapshot:
     encoded: bytes
+    owner: str
     generation: int
     applied_seq: int
     published_at: float
@@ -306,7 +308,7 @@ class ReadView:
                     self._generation += 1
                 generation = self._generation if changed else current.generation
                 current = entry.snapshot = ViewSnapshot(
-                    encoded=encoded, generation=generation, applied_seq=seq, published_at=time.time(),
+                    encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
                     built_monotonic=started, coverage=str(coverage or "complete"), stamp=stamp)
                 publish = changed and current.coverage == 'complete'
                 if self._defer_export and publish:
@@ -387,15 +389,20 @@ class ReadView:
                             self._dirty[key] = None
 
     # 函数用途: 计算某 scope 的导出文件路径。
-    def _export_path(self, scope: str) -> Path | None:
+    def _export_path(self, scope: str, *, owner: str = "") -> Path | None:
         if self.export_dir is None:
             return None
-        return self.export_dir / (hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24] + ".json")
+        scope_tag = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24]
+        filename = scope_tag + ".json"
+        if owner:
+            owner_tag = hashlib.sha256(owner.encode("utf-8")).hexdigest()[:24]
+            filename = f"{owner_tag}.{filename}"
+        return self.export_dir / filename
 
     # LLM: 导出只在后台刷新线程里做，绝不在请求线程里做；目录文件数有上限。失败只记日志，不影响内存快照。
     # 函数用途: 把一份快照原子替换写到导出目录。
     def _export(self, scope: str, snapshot: ViewSnapshot) -> bool:
-        path = self._export_path(scope)
+        path = self._export_path(scope, owner=snapshot.owner)
         if path is None:
             return True
         from .io import write_json_file_atomic
@@ -410,13 +417,21 @@ class ReadView:
                     if item.name.endswith(".json") and item.name != path.name and item.is_file(follow_symlinks=False):
                         info = item.stat(follow_symlinks=False)
                         others.append((info.st_mtime_ns, item.name, item.path, info.st_size))
-            remaining_files, remaining_bytes = len(others) + 1, sum(item[-1] for item in others) + path.stat().st_size
-            for _, _, archived, size in sorted(others):
-                if remaining_files <= READ_VIEW_EXPORT_MAX_FILES and remaining_bytes <= READ_VIEW_EXPORT_MAX_BYTES:
-                    break
-                os.unlink(archived)
-                remaining_files -= 1
-                remaining_bytes -= size
+            current_bytes = path.stat().st_size
+            owner_prefix = path.name.split(".", 1)[0] + "." if snapshot.owner else None
+            owner_bytes = current_bytes + (
+                sum(size for _, name, _, size in others if name.startswith(owner_prefix)) if owner_prefix else 0)
+            remaining_files = len(others) + 1
+            remaining_bytes = sum(item[-1] for item in others) + current_bytes
+            for _, name, archived, size in sorted(others):
+                same_owner = owner_prefix is not None and name.startswith(owner_prefix)
+                if (remaining_files > READ_VIEW_EXPORT_MAX_FILES or remaining_bytes > READ_VIEW_EXPORT_MAX_BYTES
+                        or same_owner and owner_bytes > READ_VIEW_EXPORT_OWNER_MAX_BYTES):
+                    os.unlink(archived)
+                    remaining_files -= 1
+                    remaining_bytes -= size
+                    if same_owner:
+                        owner_bytes -= size
             return True
         except (OSError, TypeError, ValueError) as exc:
             _LOGGER.debug("read view export failed view=%s error=%s", self.name, type(exc).__name__)
@@ -425,7 +440,7 @@ class ReadView:
     # LLM: 重启后的冷 scope 先用上次导出（无锁二进制读）播种，标为立即过期并踢重建；导出缺失、损坏或 scope 不符一律忽略。
     # 函数用途: 尝试用导出文件给冷 scope 播种一份旧快照。
     def _seed_from_export(self, entry: _Scope) -> None:
-        path = self._export_path(entry.key)
+        path = self._export_path(entry.key, owner=entry.owner)
         if path is None:
             return
         try:
@@ -445,7 +460,7 @@ class ReadView:
             if not self._reserve_snapshot_locked(entry, len(encoded)):
                 return
             entry.snapshot = ViewSnapshot(
-                encoded=encoded, generation=0, applied_seq=0,
+                encoded=encoded, owner=entry.owner, generation=0, applied_seq=0,
                 published_at=published_at, built_monotonic=_NEVER,
                 coverage=str(payload.get("coverage") or "complete"), stamp=None)
             self._published.notify_all()

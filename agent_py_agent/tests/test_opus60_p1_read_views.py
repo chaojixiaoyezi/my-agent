@@ -530,7 +530,7 @@ def test_business_cold_restart_keeps_export_stale_and_owner_deleted_is_explicit(
     business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
     view = services.host.business_read_view
     scope = next(iter(view._scopes))
-    exported = view._export_path(scope)
+    exported = view._export_path(scope, owner=services.owner_id)
     assert _wait_until(exported.exists)
 
     restarted = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
