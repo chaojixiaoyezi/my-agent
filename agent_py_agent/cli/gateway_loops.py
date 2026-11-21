@@ -137,6 +137,8 @@ _COLD_CURATOR_BUILDS_PER_TICK_COUNT = 2
 _COLD_OWNER_BUILDS_PER_TICK_COUNT = 2
 # 后台同步每拍等待冷 owner 预热的上限秒数：快构建本拍即接上调度器，慢构建留在预热池里不拖住整拍。
 _COLD_OWNER_WARMUP_WAIT_SECONDS = 0.5
+# 冷构建或孤儿检查完成后尽快退役空闲工位，在跑的任务仍占原容量。
+_OWNER_WORKER_IDLE_SECONDS = 0.25
 # 派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。
 _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
 _BACKGROUND_TICK_PHASES = ("seed", "collect", "retire", "sync", "watch", "curators", "submit")
@@ -3009,6 +3011,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             executor = self._owner_warmup_executor = DurableDaemonThreadPoolExecutor(
                 max_workers=_COLD_OWNER_BUILDS_PER_TICK_COUNT,
                 thread_name_prefix="owner-warmup",
+                idle_timeout_seconds=_OWNER_WORKER_IDLE_SECONDS,
             )
         return executor
 
@@ -4075,6 +4078,7 @@ class _GatewayOrphanReconciler:
         self._owner_executor = DurableDaemonThreadPoolExecutor(
             max_workers=self._owner_worker_limit,
             thread_name_prefix="orphan-owner",
+            idle_timeout_seconds=None if self._coordinator_requests else _OWNER_WORKER_IDLE_SECONDS,
         )
         poll_interval = min(1.0, max(0.1, self.interval / 10.0))
         try:
