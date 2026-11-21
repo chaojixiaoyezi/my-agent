@@ -186,9 +186,12 @@ def test_incomplete_wal_is_unavailable_without_recreating_missing_shm(tmp_path):
     assert reader.owner_capacity_snapshot(["present"]) == (1, {"present"})
 
 
-def test_last_writer_close_keeps_committed_snapshot_available(tmp_path):
+@pytest.mark.parametrize("persist_sidecars", [True, False])
+def test_last_writer_close_keeps_committed_snapshot_available(tmp_path, monkeypatch, persist_sidecars):
     from agent_py_agent.agent.io.sqlite_pool import invalidate
 
+    if not persist_sidecars:
+        monkeypatch.delattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", raising=False)
     writer = SubagentRunIndex(tmp_path)
     writer.upsert(task("present"))
     invalidate(writer.path)
