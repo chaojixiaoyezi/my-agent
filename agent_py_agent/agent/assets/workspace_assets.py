@@ -13,6 +13,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
+from heapq import nsmallest
 from itertools import islice
 from pathlib import Path
 
@@ -34,7 +35,6 @@ from ..tooling.input_schema import clone_json_value
 from . import (
     MAX_ASSET_BYTES,
     TRANSACTION_FILE,
-    AssetLockBusy,
     _open_readonly_lock_beneath,
     _verify_directory_beneath,
     asset_generation_marker,
@@ -65,6 +65,9 @@ _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
 _CATALOG_REVALIDATE_SECONDS = 5.0
 _CATALOG_SNAPSHOTS: OrderedDict = OrderedDict()
 _CATALOG_LOCK = threading.Lock()
+# 只记录排队或正在构建的根，单个短生命周期后台读取器负责冷启动。
+_CATALOG_REFRESH_PENDING = OrderedDict()
+_CATALOG_REFRESH_WORKER = None
 _BATCH_LIMIT = MAX_ASSET_BYTES * 16
 _DESCRIPTOR_FIELDS = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
 # 已提交集合的缓存上限。冷重建互斥锁表只保存持有者和等待者。
@@ -251,7 +254,7 @@ def _assert_no_pending_batch(root, *, dir_fd=None):
         os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
-    raise ValueError('ASSET_BATCH_PENDING: 资产批量事务未提交，读取没有写入；请查询原操作回执')
+    raise AssetCatalogPending()
 
 
 def _catalog_entry(root, kind):
@@ -270,10 +273,14 @@ def _catalog_is_current(root, entry, stamp):
             and saved[1][:2] == stamp[1][:2] and asset_writer_holds_generation(root, saved[2]))
 
 
-def _remember_catalog(root, kind, stamp, rows, *, verified_at=None):
+def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
     key = root, kind
     with _CATALOG_LOCK:
-        _CATALOG_SNAPSHOTS[key] = (stamp, rows, time.monotonic() if verified_at is None else verified_at)
+        existing = _CATALOG_SNAPSHOTS.get(key)
+        if (not complete and existing is not None and existing[3] and existing[0] == stamp
+                and time.monotonic() - existing[2] < _CATALOG_REVALIDATE_SECONDS):
+            return
+        _CATALOG_SNAPSHOTS[key] = (stamp, rows, time.monotonic() if verified_at is None else verified_at, complete)
         _CATALOG_SNAPSHOTS.move_to_end(key)
         while len(_CATALOG_SNAPSHOTS) > _LIST_CACHE_MAX_ENTRIES:
             _CATALOG_SNAPSHOTS.popitem(last=False)
@@ -290,7 +297,7 @@ def publish_asset_catalog(root, previous_marker, changes):
             if None in changes or modified is None:
                 continue
             verified_at = None
-            if entry is not None and entry[0][-1] == previous_marker and entry[0][0] == stamp[0]:
+            if entry is not None and entry[3] and entry[0][-1] == previous_marker and entry[0][0] == stamp[0]:
                 verified_at = entry[2]
                 rows = {row['id']: row for row in entry[1]}
                 if not modified and entry[0][1] != stamp[1]:
@@ -431,21 +438,21 @@ class WorkspaceAssetOverlay:
                 return sorted([*rows, *found.values()], key=lambda row: (row['kind'], row['id']))
         raise AssetCatalogChanged()
 
-    def _layer_catalog(self, root, kind, excluded, *, load, build_lock):
+    def _layer_catalog(self, root, kind, excluded):
         stamp = _catalog_stamp(root, kind)
         if stamp[1] is None:
             return ()
         entry = _catalog_entry(root, kind)
-        if _catalog_is_current(root, entry, stamp):
+        if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
             return entry[1]
-        with build_lock((root, kind)):
+        with _list_build_lock((root, kind)):
             stamp = _catalog_stamp(root, kind)
             if stamp[1] is None:
                 return ()
             entry = _catalog_entry(root, kind)
-            if _catalog_is_current(root, entry, stamp):
+            if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
                 return entry[1]
-            rows, observed = load(root, kind, excluded)
+            rows, observed = _load_complete_catalog(root, kind, excluded)
             if not excluded and _catalog_stamp(root, kind) == observed:
                 _remember_catalog(root, kind, observed, rows)
             return rows
@@ -453,7 +460,7 @@ class WorkspaceAssetOverlay:
     def _merged_catalog(self, layers, kind):
         found = {}
         for root, layer in layers:
-            rows = self._layer_catalog(root, kind, found, load=_load_complete_catalog, build_lock=_list_build_lock)
+            rows = self._layer_catalog(root, kind, found)
             for row in rows:
                 if row['id'] not in found:
                     found[row['id']] = _project(clone_json_value(row), layer, self.workspace_root)
@@ -482,21 +489,23 @@ class WorkspaceAssetOverlay:
         return _other_records(root, layer, kind, requested, excluded)
 
     def catalog_assets(self, asset_kind):
-        """读取一页脱敏目录，冷查询使用独立的条目、字节和锁预算。"""
+        """只读取一页已提交脱敏目录，冷态由独立有界后台读者初始化。"""
         if asset_kind not in _CATALOG_KINDS:
             raise ValueError('未知资产kind')
         found = {}
-        try:
-            for root, layer in self._layers():
-                rows = self._layer_catalog(root, asset_kind, found, load=_load_prompt_page,
-                                           build_lock=_prompt_build_lock)
-                for row in rows[:_CATALOG_PAGE_ROWS]:
-                    if row['id'] not in found:
-                        found[row['id']] = row, layer
-                if len(found) > _CATALOG_PAGE_ROWS:
-                    found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
-        except AssetLockBusy as exc:
-            raise AssetCatalogInitializing() from exc
+        for root, layer in self._layers():
+            stamp = _catalog_stamp(root, asset_kind)
+            if stamp[1] is None:
+                continue
+            entry = _catalog_entry(root, asset_kind)
+            if not _catalog_is_current(root, entry, stamp):
+                _request_catalog_refresh(root, asset_kind)
+                raise AssetCatalogInitializing()
+            for row in entry[1][:_CATALOG_PAGE_ROWS]:
+                if row['id'] not in found:
+                    found[row['id']] = row, layer
+            if len(found) > _CATALOG_PAGE_ROWS:
+                found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
         return [_project(_catalog_row(found[key][0]), found[key][1], self.workspace_root) for key in sorted(found)]
 
     # LLM: 规则合并按低到高顺序保留全部正文，项目根AGENTS及.agent/AGENTS均参与；正文不是文件权限。
@@ -524,13 +533,48 @@ class AssetCatalogInitializing(LookupError):
         super().__init__('ASSET_CATALOG_INITIALIZING: 当前快照尚未构建，读取没有写入；请从相应资产工具显式查询目录')
 
 
+class AssetCatalogPending(ValueError):
+    def __init__(self):
+        super().__init__('ASSET_BATCH_PENDING: 资产批量事务未提交，读取没有写入；请查询原操作回执')
+
+
 class AssetCatalogChanged(BlockingIOError):
     def __init__(self):
         super().__init__('ASSET_CATALOG_CHANGED: 完整目录读取期间发生提交，读取没有写入；请重试查询')
 
 
-def _prompt_build_lock(key):
-    return _list_build_lock(key, wait=False)
+def _request_catalog_refresh(root, kind):
+    global _CATALOG_REFRESH_WORKER
+
+    key = root, kind
+    with _CATALOG_LOCK:
+        if key in _CATALOG_REFRESH_PENDING or len(_CATALOG_REFRESH_PENDING) >= _LIST_CACHE_MAX_ENTRIES:
+            return
+        _CATALOG_REFRESH_PENDING[key] = None
+        if _CATALOG_REFRESH_WORKER is None:
+            _CATALOG_REFRESH_WORKER = threading.Thread(
+                target=_refresh_catalogs, name='asset-catalog-refresh', daemon=True)
+            _CATALOG_REFRESH_WORKER.start()
+
+
+def _refresh_catalogs():
+    global _CATALOG_REFRESH_WORKER
+
+    while True:
+        with _CATALOG_LOCK:
+            if not _CATALOG_REFRESH_PENDING:
+                _CATALOG_REFRESH_WORKER = None
+                return
+            root, kind = next(iter(_CATALOG_REFRESH_PENDING))
+        try:
+            rows, observed, complete = _read_background_catalog(root, kind)
+            if _catalog_stamp(root, kind) == observed:
+                _remember_catalog(root, kind, observed, rows, complete=complete)
+        except (OSError, ValueError, TypeError, AssetCatalogInitializing, _SnapshotMiss) as exc:
+            _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
+        finally:
+            with _CATALOG_LOCK:
+                _CATALOG_REFRESH_PENDING.pop((root, kind), None)
 
 
 def _capture_store_texts(view, names, *, read):
@@ -538,40 +582,38 @@ def _capture_store_texts(view, names, *, read):
             for name in names for filename in (TRANSACTION_FILE, view.filename)}
 
 
-def _load_prompt_page(root, kind, excluded):
+def _read_background_catalog(root, kind):
     view = _store_view(root, kind)
-    limit = _CATALOG_COLD_MAX_BYTES
+    remaining = _CATALOG_COLD_MAX_BYTES
 
     def read(name, filename):
-        nonlocal limit
+        nonlocal remaining
         try:
-            raw = read_bytes_beneath(root, (view.collection, name, filename), max_bytes=limit)
+            raw = read_bytes_beneath(root, (view.collection, name, filename), max_bytes=remaining)
         except ManagedFileReadLimitExceeded as exc:
             raise AssetCatalogInitializing() from exc
-        if raw is not None:
-            limit -= len(raw)
-            return raw.decode('utf-8')
-        return None
+        if raw is None:
+            return None
+        remaining -= len(raw)
+        return raw.decode('utf-8')
 
-    with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
-        observed = _catalog_stamp(root, kind)
-        if observed[1] is None:
-            return (), observed
-        with view._locked():
-            with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
-                entries = list(islice(entries, _CATALOG_PAGE_ROWS + 2))
-            # 原集合至多一个锁叶加一页资产，多余条目意味着冷态无法核实排序和遮蔽。
-            if len(entries) > _CATALOG_PAGE_ROWS + 1:
-                raise AssetCatalogInitializing()
-            names = sorted(safe_asset_id(entry.name) for entry in entries if not entry.name.startswith('.'))
-            if len(names) > _CATALOG_PAGE_ROWS:
-                raise AssetCatalogInitializing()
-            names = [name for name in names if name not in excluded]
-            texts = _capture_store_texts(view, names, read=read)
-    try:
-        return tuple(_decode_store_texts(root, kind, names, texts)), observed
-    except _SnapshotMiss as exc:
-        raise AssetCatalogInitializing() from exc
+    observed = _catalog_stamp(root, kind)
+    if observed[1] is None:
+        return (), observed, True
+    # 扫 ID 从不持根锁。只保留最先一页和是否存在后续页，内容分小批按原锁验证。
+    with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
+        names = nsmallest(_CATALOG_PAGE_ROWS + 1, (
+            safe_asset_id(entry.name) for entry in entries if not entry.name.startswith('.')))
+    rows = []
+    for start in range(0, min(len(names), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
+        page = names[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
+        with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+            if _catalog_stamp(root, kind) != observed:
+                raise AssetCatalogChanged()
+            with view._locked():
+                texts = _capture_store_texts(view, page, read=read)
+        rows.extend(_decode_store_texts(root, kind, page, texts))
+    return tuple(rows), observed, len(names) <= _CATALOG_PAGE_ROWS
 
 
 def _load_complete_catalog(root, kind, excluded):
