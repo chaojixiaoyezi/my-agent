@@ -53,6 +53,7 @@ from .runtime.loop_models import (
     RuntimeLoopResult,
 )
 from .runtime.loop_support import (
+    _execute_runtime_loop,
     _execute_runtime_loop_steps,
     _prepare_runtime_context,
     _runtime_loop_params,
@@ -1169,11 +1170,11 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
             _log_run_stage("context_ready", params, started_mono=_run_stage_started)
             # 账本随已绑定的尝试生存，跨本尝试内的 Compact 参数替换共用。
             with mutation_book_scope(MutationBook(params.run_id, params.attempt_id, [])):
-                loop_result = yield from _execute_runtime_loop_steps(
-                    agent,
-                    _runtime_loop_params(user_prompt, prepared, params),
-                    park=park,
-                )
+                loop_params = _runtime_loop_params(user_prompt, prepared, params)
+                if park:
+                    loop_result = yield from _execute_runtime_loop_steps(agent, loop_params, park=True)
+                else:
+                    loop_result = _execute_runtime_loop(agent, loop_params)
                 _log_run_stage("loop_done", params, started_mono=_run_stage_started)
                 ctx = agent._build_finalize_context(root_user_prompt, prepared, loop_result, params)
             result = agent._get_finalization_service().finalize(ctx)

@@ -25,12 +25,12 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
-from ..agent_core.continuation import finish_immediate_steps
 from ..agent_core.runtime_mixin import RunParams
 from ..backends.errors import ProviderTimeoutError, ProviderTransientError
 from ..backends.provider_backoff import current_provider_circuit_deadline, provider_retry_scope
 from ..backends.request_scope import provider_request_budget
 from ..command_catalog import system_slash_command_name
+from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.audit_lifecycle import (
     AuditLifecycleError,
@@ -1670,17 +1670,19 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
                     error.error_code = "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
                     raise error
                 with provider_request_budget(remaining) if remaining is not None else nullcontext():
-                    result = _run_gateway_ask(
-                        request_context.GatewayAskRunContext(
-                            context["agent"],
-                            context["request"],
-                            context["request_path"],
-                            context["response_path"],
-                            context["request_id"],
-                            on_chunk,
-                            context.get("stage_timings"),
-                        )
+                    ask_context = request_context.GatewayAskRunContext(
+                        context["agent"],
+                        context["request"],
+                        context["request_path"],
+                        context["response_path"],
+                        context["request_id"],
+                        on_chunk,
+                        context.get("stage_timings"),
                     )
+                    if park:
+                        result = yield from _run_gateway_ask_steps(ask_context)
+                    else:
+                        result = _run_gateway_ask(ask_context)
             finally:
                 context["provider_closeout_deadline_mono"] = current_provider_circuit_deadline()
                 context["provider_replay_allowed"] = getattr(retry, "replay_allowed", True)

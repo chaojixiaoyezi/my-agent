@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from inspect import Parameter, signature
 
 from ...backends import ModelResponse
+from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_frozen
 from ...settings.runtime_guard_config import RuntimeGuardPolicy
-from ..continuation import finish_immediate_steps
 from ..provider_transient_auto_resume import (
     ProviderTransientRetryCallbacks,
     run_with_provider_transient_auto_resume,

@@ -238,7 +238,10 @@ def test_export_is_atomic_bounded_and_seeds_a_cold_restart(tmp_path, monkeypatch
     monkeypatch.setattr(read_views, "READ_VIEW_EXPORT_MAX_FILES", 2)
     view = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
     for index in range(4):
-        view.read(f"scope-{index}", lambda index=index: ({"i": index}, "complete"))
+        assert _wait_until(lambda index=index: view.read(f"scope-{index}",
+            lambda: ({"i": index}, "complete"))[0] is not None)
+    assert not (tmp_path / "exp").exists()
+    view.maintain(limit=4)
     export_dir = tmp_path / "exp"
     last = view._export_path("scope-3")
     assert _wait_until(lambda: last.is_file() and len(list(export_dir.glob("*.json"))) == 2)
@@ -335,8 +338,7 @@ class _FakeService:
 
 def _roster(tmp_path):
     service = _FakeService(tmp_path / "store")
-    view = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway",
-                    defer_export=True)
+    view = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
     services = SimpleNamespace(owner_id="owner-1", host=SimpleNamespace(business_read_view=view))
     service.services = services
     actor = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-1")
@@ -585,7 +587,7 @@ def test_snapshot_data_cannot_be_mutated_by_reader(monkeypatch):
 
 
 def test_deferred_export_requires_explicit_maintenance(tmp_path):
-    view = ReadView("deferred", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+    view = ReadView("deferred", refresh_interval_seconds=60.0, export_dir=tmp_path)
     snapshot, meta = view.read("first", lambda: ({"state": 1}, "complete"))
     assert snapshot.data == {"state": 1} and meta["state"] == "ready"
     path = view._export_path("first")
@@ -598,7 +600,7 @@ def test_deferred_export_requires_explicit_maintenance(tmp_path):
 def test_view_export_busy_stays_dirty_for_next_maintenance(tmp_path, monkeypatch):
     from agent_py_agent.agent.common import json_io
 
-    view = ReadView("busy-export", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+    view = ReadView("busy-export", refresh_interval_seconds=60.0, export_dir=tmp_path)
     view.read("first", lambda: ({"state": 1}, "complete"))
 
     def busy(path, payload, *, replace_once):
@@ -644,7 +646,7 @@ def test_read_view_refresh_rotates_owners_when_one_has_backlog():
 
 def test_read_view_export_cannot_evict_another_owner_for_owner_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(read_views, "READ_VIEW_EXPORT_OWNER_MAX_BYTES", 300)
-    view = ReadView("owner-budget", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+    view = ReadView("owner-budget", refresh_interval_seconds=60.0, export_dir=tmp_path)
 
     for key, owner in (("b", "owner-b"), ("a-old", "owner-a"), ("a-latest", "owner-a")):
         def snapshot_present(key=key, owner=owner):

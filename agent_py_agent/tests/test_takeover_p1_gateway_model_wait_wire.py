@@ -44,6 +44,7 @@ _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
 _START_SECONDS = 45
 _PROBE_TOOL = "my_agent_capability_probe"
+_OWNER_A_MODEL = "wire-local-wire-a"
 
 
 def _until(check, label, *, seconds=_WAIT_SECONDS):
@@ -58,8 +59,10 @@ def _until(check, label, *, seconds=_WAIT_SECONDS):
 
 
 class _LoopbackProvider:
-    def __init__(self, *, late_tool=False):
+    def __init__(self, *, late_tool=False, tool_round=False):
         self.late_tool = late_tool
+        self.tool_round = tool_round
+        self.allow_followup = threading.Event()
         self.entered = threading.Event()
         self.release = threading.Event()
         self.finished = threading.Event()
@@ -88,9 +91,10 @@ class _LoopbackProvider:
                 body = json.dumps(user, ensure_ascii=False)
                 tools = {item["function"]["name"] for item in payload.get("tools", ())}
                 probe_request = tools == {_PROBE_TOOL}
-                tool_case = _TOOL in body
+                owner_a = payload["model"] == _OWNER_A_MODEL and not probe.allow_followup.is_set()
+                tool_case = owner_a and probe.tool_round
                 returned_tool = tool_case and any(msg.get("role") == "tool" for msg in payload["messages"])
-                held = _HELD in body or returned_tool
+                held = owner_a and (not tool_case or returned_tool)
                 if not probe_request and not probe.hold_response(held, payload):
                     self.send_error(503)
                     return
@@ -182,8 +186,8 @@ class _GatewayWire:
 
 
 @contextmanager
-def _provider(*, late_tool=False):
-    fake = _LoopbackProvider(late_tool=late_tool)
+def _provider(*, late_tool=False, tool_round=False):
+    fake = _LoopbackProvider(late_tool=late_tool, tool_round=tool_round)
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), fake.handler())
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
@@ -212,7 +216,7 @@ def _agent(tmp_path, base, *, short_deadline=False, setup_profiles=True, lease_t
         owner = resolve_owner_home(agent.home_paths.root, OwnerIdentity.provider_user("feishu", user))
         host = SimpleNamespace(config=agent.config, home_paths=home_paths_with_owner(agent.home_paths, owner))
         key = str(uuid4())
-        profile = {"model_backend": "openai_compatible", "model_name": "wire-local-test",
+        profile = {"model_backend": "openai_compatible", "model_name": f"wire-local-{user}",
                    "api_base": base, "api_key": "test-only-not-a-credential", "capability": "agentic"}
         assert execute_model_profile_operation(host, "add", {"profile_id": key, "profile": profile})["ok"]
         assert execute_model_profile_operation(host, "set_default", {"profile_id": key})["ok"]
@@ -261,7 +265,9 @@ def _pause_native_unwind(monkeypatch, fake):
         try:
             return original(self, prompt, *args, **kwargs)
         finally:
-            if _HELD in prompt:
+            options = kwargs.get("request_options")
+            if (self.model_name == _OWNER_A_MODEL and not fake.allow_followup.is_set()
+                    and not getattr(options, "is_probe", False)):
                 fake.unwind_entered.set()
                 fake.release_unwind.wait(35)
 
@@ -269,11 +275,11 @@ def _pause_native_unwind(monkeypatch, fake):
 
 
 @contextmanager
-def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pause_unwind=False):
+def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pause_unwind=False, tool_round=False):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
     _limit_physical_pool(monkeypatch)
-    with _provider(late_tool=late_tool) as (base, fake):
+    with _provider(late_tool=late_tool, tool_round=tool_round) as (base, fake):
         if pause_unwind:
             _pause_native_unwind(monkeypatch, fake)
         agent = _agent(tmp_path, base, short_deadline=short_deadline)
@@ -345,6 +351,7 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
         fake.release_unwind.set()
         result = client.wait_result("wire-a", turn)
         assert result.get("ok") is False and result["error_code"] in {"CANCELLED", "INTERRUPTED"}, result
+        fake.allow_followup.set()
         assert client.wait_result("wire-a", client.ask("wire-a", _FREE))["ok"]
         late_result = client.wait_result("wire-a", turn)
         assert late_result.get("ok") is False and _LATE not in str(late_result), late_result
@@ -354,7 +361,7 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
 
 
 def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
-    with _gateway(tmp_path, monkeypatch) as (client, fake):
+    with _gateway(tmp_path, monkeypatch, tool_round=True) as (client, fake):
         turn = client.ask("wire-a", _TOOL)
         assert fake.entered.wait(_START_SECONDS), "provider 未收到原 write_file 的工具结果"
         original = _fingerprint(client.processing(turn))
@@ -368,7 +375,7 @@ def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
         assert result["ok"] and _LATE in result["response"], result
         assert effects[0].read_bytes() == b"once\n"
         with fake.lock:
-            calls = [payload for _, payload in fake.prompts if _TOOL in json.dumps(payload)]
+            calls = [payload for _, payload in fake.prompts if payload["model"] == _OWNER_A_MODEL]
         assert len(calls) == 2
         messages = calls[1]["messages"]
         assert sum(message.get("role") == "tool" and message.get("tool_call_id") == "call_wire_write_file"
@@ -437,7 +444,7 @@ def _spawn_gateway(tmp_path, base, *, setup):
 
 
 def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
-    with _provider() as (base, fake):
+    with _provider(tool_round=True) as (base, fake):
         with _spawn_gateway(tmp_path, base, setup=True) as (client, original, landed):
             turn = client.ask("wire-a", _TOOL)
             assert landed.wait(_WAIT_SECONDS), "原真实文件副作用尚未到达结果未返回检查点"
@@ -458,8 +465,7 @@ def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
             with fake.lock:
                 reissued_tool = [
                     payload for _, payload in fake.prompts
-                    if any(message.get("role") == "user" and _TOOL in str(message)
-                           for message in payload["messages"])
+                    if payload["model"] == _OWNER_A_MODEL
                     and not any(message.get("role") == "tool" for message in payload["messages"])
                 ]
             assert len(reissued_tool) == 1, "恢复重新要求 provider 决定未确认的工具副作用"

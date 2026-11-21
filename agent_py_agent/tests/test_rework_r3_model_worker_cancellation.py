@@ -382,8 +382,8 @@ def test_wall_guard_can_park_one_physical_model_call(monkeypatch, ending):
     assert parked.results.empty() and len(calls) == 1
 
 
-@pytest.mark.parametrize("phase", ["stop", "timeout"])
-def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("phase,reject_resume", [("stop", False), ("timeout", False), ("stop", True)])
+def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch, phase, reject_resume):
     from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
@@ -424,16 +424,30 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
         with register_interruptible("original-request-name"):
             return (yield from generation._generate_through_wall_guard_steps(_guard_request(), state, force_park=True))
 
+    rejected = Event()
+    submissions = 0
+
     with ThreadPoolExecutor(max_workers=1) as executor:
-        continuations = GatewayRequestContinuations(executor)
+        def submit_fragment(*args):
+            nonlocal submissions
+            submissions += 1
+            if reject_resume and submissions == 2:
+                rejected.set()
+                raise RuntimeError("resuming pool temporarily refused work")
+            return executor.submit(*args)
+
+        continuations = GatewayRequestContinuations(SimpleNamespace(submit=submit_fragment))
         future = continuations.submit(claim, gateway_steps)
         try:
             assert entered.wait(5)
             parent_reused = executor.submit(lambda: current_thread().ident).result(5)
-            assert physical_calls == [physical_calls[0]] and physical_calls[0] != parent_reused
+            assert len(physical_calls) == 1 and physical_calls[0] != parent_reused
             assert not future.done() and _retentions(ledger, "guard-call")
             if phase == "stop":
                 assert interrupt_by_name("original-request-name")
+            if reject_resume:
+                assert rejected.wait(5)
+                assert not future.done() and _retentions(ledger, "guard-call")
             assert abandoned.wait(5)
             until = time.monotonic() + 5
             while True:
@@ -473,3 +487,34 @@ def test_rejected_gateway_model_executor_leaves_no_active_continuation(tmp_path)
         controller.submit(claim, steps)
     assert controller.drain().result(2) is None
     assert not states and not path.exists() and controller._observer is None
+
+
+def test_gateway_body_uses_parked_model_recovery_scope_without_running_it_synchronously(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_execution
+
+    original = {"id": "test-request"}
+    body = {
+        "response": {"kind": "ask"}, "agent": SimpleNamespace(config=AgentConfig()), "request": original,
+        "request_path": tmp_path / "processing.json", "response_path": tmp_path / "response.json",
+        "request_id": original["id"],
+    }
+    parked = object()
+    recorded = []
+
+    def run_steps(context):
+        assert context.request is original
+        response = yield parked
+        return response
+
+    def sync_run(_context):
+        pytest.fail("Parked Gateway body ran the synchronous model adapter")
+
+    monkeypatch.setattr(request_execution, "_run_gateway_ask_steps", run_steps)
+    monkeypatch.setattr(request_execution, "_run_gateway_ask", sync_run)
+    monkeypatch.setattr(request_execution, "_update_response_from_result",
+                        lambda response, result, source: recorded.append((response, result, source)))
+    steps = request_execution._execute_gateway_request_body_steps(body, None)
+    assert next(steps) is parked and not recorded
+    with pytest.raises(StopIteration):
+        steps.send("worker result")
+    assert recorded == [(body["response"], "worker result", original)]

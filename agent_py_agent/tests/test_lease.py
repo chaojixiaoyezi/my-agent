@@ -27,9 +27,9 @@ def mock_agent(tmp_path):
 
 
 @pytest.fixture
-def request_path(tmp_path):
+def request_path(tmp_path, request):
     """创建临时请求文件路径。"""
-    path = tmp_path / "processing" / "test_request.json"
+    path = tmp_path / "processing" / f"{request.node.name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     with gateway_turn_transition(gateway_paths_from_root(tmp_path), path.stem):
         pass
@@ -126,7 +126,7 @@ def testrefresh_processing_lease_success(request_path):
     """测试成功刷新租约。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-touch-request"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     result = lease_module.refresh_processing_lease(
@@ -140,7 +140,7 @@ def testrefresh_processing_lease_mismatched_id(request_path):
     """测试 request_id 不匹配时返回 False。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-mismatch"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": "different-id", "status": "processing"})
 
     result = lease_module.refresh_processing_lease(
@@ -163,7 +163,7 @@ def testrefresh_processing_lease_with_worker_id(request_path):
     """测试带 worker_id 的租约刷新。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-worker-request"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     result = lease_module.refresh_processing_lease(
@@ -177,7 +177,7 @@ def testrefresh_processing_lease_updates_timestamp(request_path):
     """测试租约刷新更新 timestamp。"""
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file
 
-    request_id = "test-timestamp"
+    request_id = request_path.stem
     before = time.time() - 100
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
@@ -189,7 +189,7 @@ def testrefresh_processing_lease_updates_timestamp(request_path):
 
 def test_refresh_processing_lease_report_bad_json(request_path):
     """坏 request JSON 不能伪装成普通心跳失败。"""
-    request_id = "test-bad-json-lease"
+    request_id = request_path.stem
     request_path.write_text("{bad json", encoding="utf-8")
 
     report = lease_service.refresh_processing_lease_report(
@@ -215,7 +215,7 @@ def test_start_heartbeat_thread_adds_to_active(mock_agent, request_path):
     """测试启动心跳线程添加到活跃集合。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-start-thread"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     stop_event, thread = lease_module.start_lease_heartbeat(
@@ -234,7 +234,7 @@ def test_start_heartbeat_thread_removes_on_stop(mock_agent, request_path):
     """测试停止心跳线程从活跃集合移除。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-stop-thread"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     stop_event, thread = lease_module.start_lease_heartbeat(
@@ -252,7 +252,7 @@ def test_start_heartbeat_thread_returns_event_and_thread(mock_agent, request_pat
     """测试返回正确的 Event 和 Thread 对象。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-return-values"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     stop_event, thread = lease_module.start_lease_heartbeat(
@@ -273,7 +273,7 @@ def test_start_heartbeat_thread_name(mock_agent, request_path):
     """测试心跳线程名称包含 request_id。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-thread-name-123"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     stop_event, thread = lease_module.start_lease_heartbeat(
@@ -311,7 +311,7 @@ def test_concurrent_heartbeat_requests():
 
 def test_touch_lease_read_error(mock_agent, request_path, monkeypatch):
     """测试读取请求文件失败时的行为。"""
-    request_id = "test-read-error"
+    request_id = request_path.stem
 
     def failing_read(path):
         raise OSError("Simulated read error")
@@ -332,7 +332,7 @@ def test_touch_lease_write_error(mock_agent, request_path, monkeypatch):
     """测试写入请求文件失败时的行为。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-write-error"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     def mock_write_fail(path, updater, **kwargs):
@@ -356,7 +356,7 @@ def test_heartbeat_thread_exception_handling(mock_agent, request_path, monkeypat
     """测试心跳线程内异常不会被抛出。"""
     from agent_py_agent.agent.gateway_parts.io import write_json_file
 
-    request_id = "test-exception-handling"
+    request_id = request_path.stem
     write_json_file(request_path, {"id": request_id, "status": "processing"})
 
     call_count = 0

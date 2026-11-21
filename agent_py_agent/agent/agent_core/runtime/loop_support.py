@@ -1020,6 +1020,12 @@ def _runtime_injections_with_bundle(
 # 回合触发类型原样交给推荐区与工具循环（当前回合开头、原生历史保存）。
 # 媒体推荐仅读canonical媒体元数据及显式OCR文本，不读附件正文；输出不增加执行权限。
 # 函数用途: 驱动工具循环，正常返回完整结果；溢出时释放未提交插话并冻结IR，异常也经宿主回调保存已发生的会话事实。
+def _execute_runtime_loop(agent, params: RuntimeLoopParams):
+    from ..tool_model_generation import drive_model_steps
+
+    return drive_model_steps(_execute_runtime_loop_steps(agent, params, park=False))
+
+
 def _execute_runtime_loop_steps(agent, params: RuntimeLoopParams, *, park: bool):
     write_runtime_fact_start_if_enabled(agent, params)
     audit_source_provision = _provision_audit_sources_before_model(agent, params)

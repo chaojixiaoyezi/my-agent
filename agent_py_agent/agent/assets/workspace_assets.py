@@ -13,11 +13,13 @@ import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
+from itertools import islice
 from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
 from ..common.json_io import _flock_shared_descriptor, _funlock_descriptor, locked_json_path
 from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
     NoFollowPathError,
     _supports_dir_fd,
     list_names_beneath,
@@ -57,6 +59,7 @@ _LOGGER = logging.getLogger(__name__)
 _CATALOG_KINDS = ('script', 'workflow')
 _CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
 _CATALOG_PAGE_ROWS = 256
+_ASSET_LIST_CHUNK_ROWS = 32
 _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
 # 手工更改叶文件可能不刷新集合目录，完整验证须定期重做。
 _CATALOG_REVALIDATE_SECONDS = 5.0
@@ -411,94 +414,59 @@ class WorkspaceAssetOverlay:
         if asset_kind is not None and asset_kind not in ASSET_KINDS:
             raise ValueError('未知资产kind')
         if asset_kind is not None and asset_kind not in _CATALOG_KINDS:
-            return self._list_assets_locked((asset_kind,), [])
+            return self._list_other_assets(asset_kind)
         layers = tuple(self._layers())
         if asset_kind is not None:
             return self._merged_catalog(layers, asset_kind)
-        initial = tuple(asset_generation_marker(root) for root, _layer in layers)
-        rows = [row for kind in _CATALOG_KINDS for row in self._merged_catalog(layers, kind)]
-        found = {}
-        for root, layer in layers:
-            for kind in ('skill', 'monitor'):
-                excluded = {identifier for key_kind, identifier in found if key_kind == kind}
-                for row in self._records(root, layer, kind, excluded=excluded):
-                    found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
-        if initial != tuple(asset_generation_marker(root) for root, _layer in layers):
-            return self._list_assets_locked(ASSET_KINDS, [])
-        return sorted([*rows, *found.values()], key=lambda row: (row['kind'], row['id']))
+        for _attempt in range(2):
+            initial = tuple(asset_generation_marker(root) for root, _layer in layers)
+            rows = [row for kind in _CATALOG_KINDS for row in self._merged_catalog(layers, kind)]
+            found = {}
+            for root, layer in layers:
+                for kind in ('skill', 'monitor'):
+                    excluded = {identifier for key_kind, identifier in found if key_kind == kind}
+                    for row in self._records(root, layer, kind, excluded=excluded):
+                        found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
+            if initial == tuple(asset_generation_marker(root) for root, _layer in layers):
+                return sorted([*rows, *found.values()], key=lambda row: (row['kind'], row['id']))
+        raise AssetCatalogChanged()
 
-    def _layer_catalog(self, root, layer, kind, excluded, *, bounded):
+    def _layer_catalog(self, root, kind, excluded, *, load, build_lock):
         stamp = _catalog_stamp(root, kind)
         if stamp[1] is None:
             return ()
         entry = _catalog_entry(root, kind)
         if _catalog_is_current(root, entry, stamp):
             return entry[1]
-        key = root, kind
-        # 仅正常显式列表等待冷重建。提示调用有较小锁预算，忙时不向下一层猜测。
-        with _list_build_lock(key, wait=not bounded):
+        with build_lock((root, kind)):
             stamp = _catalog_stamp(root, kind)
+            if stamp[1] is None:
+                return ()
             entry = _catalog_entry(root, kind)
             if _catalog_is_current(root, entry, stamp):
                 return entry[1]
-            options = bounded_asset_locks(time.monotonic() + 0.02) if bounded else nullcontext()
-            with options, _read_lock(root, ('.asset-batch.lock',)):
-                stamp = _catalog_stamp(root, kind)
-                decode = self._snapshot_records(root, layer, kind, excluded, bounded=bounded)
-            rows = tuple(decode())
-            if not excluded and _catalog_stamp(root, kind) == stamp:
-                _remember_catalog(root, kind, stamp, rows)
+            rows, observed = load(root, kind, excluded)
+            if not excluded and _catalog_stamp(root, kind) == observed:
+                _remember_catalog(root, kind, observed, rows)
             return rows
 
-    def _merged_catalog(self, layers, kind, *, limit=None):
+    def _merged_catalog(self, layers, kind):
         found = {}
         for root, layer in layers:
-            rows = self._layer_catalog(root, layer, kind, found, bounded=limit is not None)
-            if limit is not None:
-                rows = rows[:limit + len(found)]
+            rows = self._layer_catalog(root, kind, found, load=_load_complete_catalog, build_lock=_list_build_lock)
             for row in rows:
                 if row['id'] not in found:
-                    found[row['id']] = (_catalog_row(row) if limit is not None else clone_json_value(row), layer)
-        return [_project(*found[identifier], self.workspace_root)
-                for identifier in sorted(found)[:limit]]
+                    found[row['id']] = _project(clone_json_value(row), layer, self.workspace_root)
+        return [found[identifier] for identifier in sorted(found)]
 
-    # LLM: 原逐根共享锁读取语义不变，但脚本/工作流在锁内只拷原文（集合名单、事务标记与元数据文本），出锁后再按原 Store 严格
-    #   解码，共享锁只占拷贝的时间；技能/监控仍在锁内读完。stamps 在各根锁内取代次标记，写者只能在锁外改动，故不会漏掉锁后写入。
-    # 函数用途: 实读一类或四类去重资产描述符，顺带收集各来源根的代次标记。
-    def _list_assets_locked(self, kinds, stamps):
+    def _list_other_assets(self, kind):
         found = {}
         for root, layer in self._layers():
-            pending = []
             with _read_lock(root, ('.asset-batch.lock',)):
-                stamps.append(asset_generation_marker(root))
                 self._check_batch(root)
-                for kind in kinds:
-                    excluded = {identifier for key_kind, identifier in found if key_kind == kind}
-                    pending.append((kind, self._snapshot_records(root, layer, kind, excluded)))
-            for kind, decode in pending:
-                for row in decode():
-                    found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
-        return [found[key] for key in sorted(found)]
-
-    # LLM: 调用方已持该根共享锁。脚本/工作流在这里只拷原文，返回出锁后才执行的解码函数；解码读到快照外的文件（解码器将来多读
-    #   侧文件）就回到原根共享锁内实读，不猜。技能/监控沿原路径在锁内读完，解码函数只交回结果。
-    # 函数用途: 在根共享锁内拷出一类资产的原始记录，返回出锁后执行的解码函数。
-    def _snapshot_records(self, root, layer, kind, excluded, *, bounded=False):
-        if kind not in {'script', 'workflow'}:
-            rows = self._records(root, layer, kind, excluded=excluded)
-            return lambda: rows
-        names, texts = _capture_store_texts(root, kind, excluded, bounded=bounded)
-
-        def decode():
-            try:
-                return _decode_store_texts(root, kind, names, texts)
-            except _SnapshotMiss:
-                if bounded:
-                    raise AssetCatalogInitializing() from None
-                with _read_lock(root, ('.asset-batch.lock',)):
-                    self._check_batch(root)
-                    return self._records(root, layer, kind, excluded=excluded)
-        return decode
+                for row in self._records(root, layer, kind, excluded=found):
+                    found.setdefault(row['id'], _project(row, layer, self.workspace_root))
+        return [found[identifier] for identifier in sorted(found)]
 
     # LLM: 此入口绝不把读取变成恢复写；协调记录不是第二套canonical资产存储。
     # 函数用途: 拒绝进程中断留下的未提交批量。
@@ -514,13 +482,22 @@ class WorkspaceAssetOverlay:
         return _other_records(root, layer, kind, requested, excluded)
 
     def catalog_assets(self, asset_kind):
-        """只向提示返回首个有界目录页，记录端点仍读取完整列表。"""
+        """读取一页脱敏目录，冷查询使用独立的条目、字节和锁预算。"""
         if asset_kind not in _CATALOG_KINDS:
             raise ValueError('未知资产kind')
+        found = {}
         try:
-            return self._merged_catalog(self._layers(), asset_kind, limit=_CATALOG_PAGE_ROWS)
+            for root, layer in self._layers():
+                rows = self._layer_catalog(root, asset_kind, found, load=_load_prompt_page,
+                                           build_lock=_prompt_build_lock)
+                for row in rows[:_CATALOG_PAGE_ROWS]:
+                    if row['id'] not in found:
+                        found[row['id']] = row, layer
+                if len(found) > _CATALOG_PAGE_ROWS:
+                    found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
         except AssetLockBusy as exc:
             raise AssetCatalogInitializing() from exc
+        return [_project(_catalog_row(found[key][0]), found[key][1], self.workspace_root) for key in sorted(found)]
 
     # LLM: 规则合并按低到高顺序保留全部正文，项目根AGENTS及.agent/AGENTS均参与；正文不是文件权限。
     # 函数用途: 返回规则来源、有界正文与路径，供会话人格快照入口显式使用。
@@ -542,42 +519,99 @@ class _SnapshotMiss(LookupError):
     pass
 
 
-# LLM: 调用方已持该根共享锁；再取集合读锁，只拷名单与每个未遮蔽资产的事务标记、元数据文本（有界读），不解析、不建对象。
-# 函数用途: 在锁内拷出一个根一类资产列表解码所需的原文。
 class AssetCatalogInitializing(LookupError):
     def __init__(self):
         super().__init__('ASSET_CATALOG_INITIALIZING: 当前快照尚未构建，读取没有写入；请从相应资产工具显式查询目录')
 
 
-def _capture_store_texts(root, kind, excluded, *, bounded=False):
+class AssetCatalogChanged(BlockingIOError):
+    def __init__(self):
+        super().__init__('ASSET_CATALOG_CHANGED: 完整目录读取期间发生提交，读取没有写入；请重试查询')
+
+
+def _prompt_build_lock(key):
+    return _list_build_lock(key, wait=False)
+
+
+def _capture_store_texts(view, names, *, read):
+    return {(name, filename): read(name, filename)
+            for name in names for filename in (TRANSACTION_FILE, view.filename)}
+
+
+def _load_prompt_page(root, kind, excluded):
     view = _store_view(root, kind)
-    with view._locked():
-        if bounded:
+    limit = _CATALOG_COLD_MAX_BYTES
+
+    def read(name, filename):
+        nonlocal limit
+        try:
+            raw = read_bytes_beneath(root, (view.collection, name, filename), max_bytes=limit)
+        except ManagedFileReadLimitExceeded as exc:
+            raise AssetCatalogInitializing() from exc
+        if raw is not None:
+            limit -= len(raw)
+            return raw.decode('utf-8')
+        return None
+
+    with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+        observed = _catalog_stamp(root, kind)
+        if observed[1] is None:
+            return (), observed
+        with view._locked():
             with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
-                names = []
-                for entry in entries:
-                    if entry.name.startswith('.'):
-                        continue
-                    names.append(safe_asset_id(entry.name))
-                    if len(names) > _CATALOG_PAGE_ROWS:
-                        raise AssetCatalogInitializing()
-                names.sort()
-        else:
-            names = view._ids()
-        names = [name for name in names if name not in excluded]
-        texts = {}
-        size = 0
-        for name in names:
-            for filename in (TRANSACTION_FILE, view.filename):
-                if bounded:
-                    raw = read_bytes_beneath(root, (view.collection, name, filename),
-                                             max_bytes=_CATALOG_COLD_MAX_BYTES - size)
-                    size += 0 if raw is None else len(raw)
-                    value = None if raw is None else raw.decode('utf-8')
-                else:
-                    value = view._text(name, filename)
-                texts[name, filename] = value
-    return names, texts
+                entries = list(islice(entries, _CATALOG_PAGE_ROWS + 2))
+            # 原集合至多一个锁叶加一页资产，多余条目意味着冷态无法核实排序和遮蔽。
+            if len(entries) > _CATALOG_PAGE_ROWS + 1:
+                raise AssetCatalogInitializing()
+            names = sorted(safe_asset_id(entry.name) for entry in entries if not entry.name.startswith('.'))
+            if len(names) > _CATALOG_PAGE_ROWS:
+                raise AssetCatalogInitializing()
+            names = [name for name in names if name not in excluded]
+            texts = _capture_store_texts(view, names, read=read)
+    try:
+        return tuple(_decode_store_texts(root, kind, names, texts)), observed
+    except _SnapshotMiss as exc:
+        raise AssetCatalogInitializing() from exc
+
+
+def _load_complete_catalog(root, kind, excluded):
+    for _attempt in range(2):
+        try:
+            return _read_complete_catalog(root, kind, excluded)
+        except AssetCatalogChanged:
+            continue
+    raise AssetCatalogChanged()
+
+
+def _read_complete_catalog(root, kind, excluded):
+    # 显式完整结果保留 ID 名单，原文只在固定的小批次内存活，批次间释放根锁。
+    view = _store_view(root, kind)
+    with _read_lock(root, ('.asset-batch.lock',)):
+        observed = _catalog_stamp(root, kind)
+        with view._locked():
+            ids = iter(name for name in view._ids() if name not in excluded)
+            names = list(islice(ids, _ASSET_LIST_CHUNK_ROWS))
+            texts = _capture_store_texts(view, names, read=view._text)
+    rows = []
+    while names:
+        try:
+            rows.extend(_decode_store_texts(root, kind, names, texts))
+        except _SnapshotMiss:
+            # 旧格式新增读取叶时也仅重读本批，保留原集合锁和校验。
+            with _read_lock(root, ('.asset-batch.lock',)):
+                if _catalog_stamp(root, kind) != observed:
+                    raise AssetCatalogChanged() from None
+                with view._locked():
+                    rows.extend(_list_record(kind, value) for name in names
+                                if (value := view._list_entry(name)) is not None)
+        names = list(islice(ids, _ASSET_LIST_CHUNK_ROWS))
+        if names:
+            with _read_lock(root, ('.asset-batch.lock',)):
+                if _catalog_stamp(root, kind) != observed:
+                    raise AssetCatalogChanged()
+                with view._locked():
+                    texts = _capture_store_texts(view, names, read=view._text)
+    return tuple(rows), observed
 
 
 # LLM: 解码沿原 Store 的 _local_records/_list_entry 严格路径，只把 _ids/_text 两个读口换成锁内拷下的快照，结果与锁内实读同源；

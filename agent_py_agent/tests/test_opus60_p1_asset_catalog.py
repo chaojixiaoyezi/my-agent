@@ -245,3 +245,62 @@ def test_active_writer_keeps_only_old_committed_view_until_exit(tmp_path, monkey
     assert not writer.is_alive()
     assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect", "next"]
     assert calls == []
+
+
+def test_explicit_full_list_captures_multiple_pages_and_retries_changed_epoch(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    store = ScriptStore(home)
+    for index in range(4):
+        name = f"entry-{index}"
+        store.save_script(AssetDescriptor(name, "script", name), "pass")
+    _clear_snapshots()
+    monkeypatch.setattr(wa, "_ASSET_LIST_CHUNK_ROWS", 2)
+    captures = []
+    original = wa._decode_store_texts
+
+    def decode(root, kind, names, texts):
+        captures.append(tuple(names))
+        if len(captures) == 1:
+            store.set_enabled("collect", False)
+        return original(root, kind, names, texts)
+
+    monkeypatch.setattr(wa, "_decode_store_texts", decode)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    rows = overlay.list_assets("script")
+    assert [row["id"] for row in rows] == ["collect", "entry-0", "entry-1", "entry-2", "entry-3"]
+    assert rows[0]["enabled"] is False
+    assert [len(page) for page in captures] == [2, 2, 2, 1]
+    calls = _root_reads(monkeypatch)
+    assert overlay.list_assets("script") == rows
+    assert calls == []
+
+
+def test_cold_prompt_rejects_oversized_metadata_without_full_listing(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    _clear_snapshots()
+    monkeypatch.setattr(wa, "_CATALOG_COLD_MAX_BYTES", 1)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    with pytest.raises(wa.AssetCatalogInitializing, match="ASSET_CATALOG_INITIALIZING"):
+        overlay.catalog_assets("script")
+    assert [row["id"] for row in overlay.list_assets("script")] == ["collect"]
+
+
+def test_full_all_kinds_retries_generation_without_root_fallback(tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+    original = overlay._merged_catalog
+    seen = []
+
+    def merge(layers, kind):
+        rows = original(layers, kind)
+        if kind == "script":
+            seen.append([row["id"] for row in rows])
+            if len(seen) == 1:
+                ScriptStore(home).save_script(AssetDescriptor("new", "script", "new"), "pass")
+        return rows
+
+    monkeypatch.setattr(overlay, "_merged_catalog", merge)
+    calls = _root_reads(monkeypatch)
+    assert [row["id"] for row in overlay.list_assets()] == ["collect", "new"]
+    assert seen == [["collect"], ["collect", "new"]]
+    assert calls == []
