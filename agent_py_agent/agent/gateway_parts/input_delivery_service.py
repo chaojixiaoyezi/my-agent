@@ -611,7 +611,7 @@ def _steer_replay_queue() -> SteerReplayQueue:
 #   宿主owner仅从原guidance冻结字段经同一规范codec恢复，不从sender/路径/新绑定推断；旧Count0缺字段仍沿原显式迁移边界。
 #   gateway_input_transport与expected_turn_id同属旧turn派生定位，重排不携回旧fence/运输字段。
 # 函数用途: 把插话回执的 entry 转成可重放的 Gateway 排队请求。
-def _replay_request_payload(receipt: object, request_id: str, digest: str) -> dict[str, Any]:
+def _replay_request_payload(receipt: object, request_id: str, digest: str, *, legacy=False) -> dict[str, Any]:
     entry = getattr(receipt, "entry", None)
     metadata = getattr(entry, "metadata", None)
     metadata = dict(metadata) if isinstance(metadata, dict) else {}
@@ -634,7 +634,20 @@ def _replay_request_payload(receipt: object, request_id: str, digest: str) -> di
     owner = frozen_request_owner({REQUEST_OWNER_KEY: metadata.get(REQUEST_OWNER_KEY)})
     if owner is not None:
         payload[REQUEST_OWNER_KEY] = asdict(owner)
+        if not legacy and (replay := steer_replay_input(receipt)) is not None:
+            metadata["message_id"] = replay.client_message_id
+            payload["conversation"] = _steer_replay_conversation(replay)
     return payload
+
+
+def _steer_replay_conversation(replay) -> dict[str, str]:
+    return {
+        "thread_id": replay.thread_id,
+        "channel": replay.channel,
+        "channel_conversation_id": replay.conversation_id,
+        "channel_user_id": replay.user_id,
+        "canonical_user_id": replay.user_id,
+    }
 
 
 def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: object) -> dict:
@@ -655,10 +668,11 @@ def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: ob
                                                    replay.user_id, replay.client_message_id)):
         raise _steer_replay_invalid("缺少原 owner、会话或消息绑定")
     key, digest = replay.identity()
+    expected = _replay_request_payload(guidance, key, digest, legacy="conversation" not in receipt.prepared_request)
     if (key != request_id or digest != receipt.client_input_digest
             or guidance.status != "rejected"
             or guidance.migration.get("closeout_replay") not in {CLOSEOUT_REPLAY_PENDING, CLOSEOUT_REPLAY_QUEUED}
-            or not _prepared_input_matches(receipt, _replay_request_payload(guidance, key, digest))):
+            or not _prepared_input_matches(receipt, expected)):
         raise _steer_replay_invalid("原插话状态、宿主归属或回执绑定不匹配")
     source = guidance.entry.metadata.get("steer_closeout_source")
     if source is not None:
@@ -674,13 +688,7 @@ def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: ob
     return {
         **request,
         "metadata": {**request["metadata"], "message_id": replay.client_message_id},
-        "conversation": {
-            "thread_id": replay.thread_id,
-            "channel": replay.channel,
-            "channel_conversation_id": replay.conversation_id,
-            "channel_user_id": replay.user_id,
-            "canonical_user_id": replay.user_id,
-        },
+        "conversation": _steer_replay_conversation(replay),
     }
 
 
