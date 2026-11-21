@@ -9,10 +9,11 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from dataclasses import replace
 
 from ..gateway_parts.io import locked_file_transition
+from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..plugin_host.business_action_specs import business_action_spec
 from ..plugin_host.schemas import validate_object
 from ..runtime_errors import DataCorruptionError
@@ -281,7 +282,7 @@ class BackgroundAgentService:
                    "over_limit": None, "available_agents": None, "unassigned": None, "coverage": "unknown"}
         used = available = unassigned = 0
         try:
-            with closing(sqlite3.connect(f"{quota.path.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+            with readonly_sqlite_connection(quota.path, blocking=False) as conn:
                 ready = conn.execute("SELECT complete FROM bootstrap WHERE owner_id=?", (quota.owner_id,)).fetchone()
                 if not ready or not ready[0]:
                     return unknown

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -434,6 +435,8 @@ class ReadView:
                 return
             encoded = json.dumps(payload["data"], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             published_at = float(payload["published_at"])
+            if not math.isfinite(published_at) or published_at < 0:
+                return
         except (OSError, ValueError, KeyError, TypeError):
             return
         with self._published:

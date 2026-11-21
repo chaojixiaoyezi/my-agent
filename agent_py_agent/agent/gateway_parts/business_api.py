@@ -1516,11 +1516,15 @@ def _business_view_call(services, service, action, params, actor, call):
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_generation_changed_during_read'})
     result = snapshot.data if snapshot is not None else {'items': [], 'next_cursor': None, 'coverage': 'unknown'}
     if action == 'background_agents.list':
-        result['items'] = _current_roster_rows(service, actor, result['items'])
+        rows = result['items']
+        result['items'] = _current_roster_rows(service, actor, rows)
+        if len(result['items']) != len(rows):
+            result['coverage'] = 'partial'
+            meta = {**meta, 'state': 'stale', 'coverage': 'partial'}
         if not params.get('cursor') and meta['state'] != 'ready':
             _reflect_own_roster_creations(view, service, actor, owner, source, params, result)
         if result.get('next_cursor'):
-            generation = view.generation(first_scope) if params.get('cursor') else snapshot.generation
+            generation = generation if params.get('cursor') else snapshot.generation
             result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
     elif action == 'background_agents.get':
         cached = result['agent']

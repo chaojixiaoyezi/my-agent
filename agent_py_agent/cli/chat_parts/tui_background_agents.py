@@ -161,10 +161,13 @@ class TuiBackgroundAgents:
             if not isinstance(data, dict) or not isinstance(data.get('items'), list):
                 self._pages[key] = {'items': (), 'coverage': 'unknown', 'next_cursor': None}
                 return
+            state = (data.get('read_view') or {}).get('state')
+            if cursor and state == 'initializing':
+                self._pages[key] = {**previous, 'coverage': 'partial'}
+                return
             identifier = 'space_id' if action == 'spaces.list' else 'agent_id'
             items = {row[identifier]: dict(row) for row in previous.get('items', ())}
             coverage = data.get('coverage', 'unknown')
-            state = (data.get('read_view') or {}).get('state')
             if state in {'initializing', 'unavailable'}:
                 coverage = 'unknown'
             elif state == 'stale' or coverage not in ('complete', 'partial', 'unknown') or len(data['items']) > 50:
