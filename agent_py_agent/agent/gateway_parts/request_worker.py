@@ -34,8 +34,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..agent_core.continuation import finish_immediate_steps
 from ..common import cache_capacity, hot_json
+from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..concurrency.interrupt import register_interruptible
 from ..conversation.control_commands import (

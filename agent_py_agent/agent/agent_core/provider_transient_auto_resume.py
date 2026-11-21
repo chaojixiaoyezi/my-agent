@@ -81,7 +81,7 @@ def run_with_provider_transient_auto_resume(
     policy: RuntimeGuardPolicy | None = None,
     callbacks: ProviderTransientRetryCallbacks | None = None,
 ) -> _T:
-    from .continuation import finish_immediate_steps
+    from ..common.continuation import finish_immediate_steps
 
     return finish_immediate_steps(run_with_provider_transient_auto_resume_steps(
         operation, on_chunk=on_chunk, policy=policy, callbacks=callbacks, park=False,

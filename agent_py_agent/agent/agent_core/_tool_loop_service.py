@@ -23,6 +23,7 @@ from ..backends.errors import (
     ProviderResponseError,
     is_empty_provider_response_error,
 )
+from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.gates.tool_guardrail import (
     consecutive_same_failure_count,
@@ -57,7 +58,6 @@ from ..subagents.tool_failure_ledger import (
 from ..tooling.operation_verification import render_current_turn_execution_facts
 from ..tooling.registry_workspace import effective_registry_cwd
 from ._runtime_params import ToolLoopExecuteParams
-from .continuation import finish_immediate_steps
 from .delivery_contract_prompting import render_delivery_contract_section
 from .native_tool_protocol import native_tool_use_active
 from .readonly_stall_guard import is_readonly_stall_halt, record_readonly_stall
