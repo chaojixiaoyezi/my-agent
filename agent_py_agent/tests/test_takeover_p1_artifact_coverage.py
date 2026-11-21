@@ -262,9 +262,7 @@ def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monke
 
 
 
-def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeypatch):
-    indexes, source = _fixture(tmp_path, monkeypatch)
-    first = _write(tmp_path, "first")
+def _hold_projection(indexes, monkeypatch):
     entered, release, published = threading.Event(), threading.Event(), threading.Event()
     scans = []
     original_scan = indexes._scan
@@ -284,6 +282,13 @@ def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeyp
 
     monkeypatch.setattr(indexes, "_scan", held_scan)
     monkeypatch.setattr(indexes, "_build", tracked_build)
+    return entered, release, published, scans
+
+
+def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    entered, release, published, scans = _hold_projection(indexes, monkeypatch)
     requests = [_requested(tmp_path, first["scoped_call_id"] if index % 2 else "current-run:absent")
                 for index in range(60)]
     try:
@@ -305,24 +310,19 @@ def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, m
     indexes, source = _fixture(tmp_path, monkeypatch)
     _write(tmp_path, "first")
     latest = _write(tmp_path, "new")
-    original_scan = indexes._scan
-    entered, release = threading.Event(), threading.Event()
-
-    def held_scan(handle, version):
-        entered.set()
-        assert release.wait(30)
-        return original_scan(handle, version)
-
-    monkeypatch.setattr(indexes, "_scan", held_scan)
+    entered, release, published, scans = _hold_projection(indexes, monkeypatch)
     try:
         latest_request = _requested(tmp_path, latest["scoped_call_id"])
         assert reader.read_tool_output_artifact(latest_request)["content"] == "body-new"
-        assert entered.wait(5)
+        assert entered.wait(20)
         assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["index_state"] == "initializing"
         assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["index_state"] == "initializing"
     finally:
         release.set()
-    assert _read(tmp_path, "current-run:first")["ok"]
+    assert published.wait(60), "claimed build did not finish after release"
+    assert len(scans) == 1
+    assert indexes.ready((str(tmp_path), str(source))), indexes.unavailable_reason((str(tmp_path), str(source)), source.stat())
+    assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["ok"]
 
 
 
