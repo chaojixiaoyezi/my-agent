@@ -624,18 +624,26 @@ def _spawn_gateway(tmp_path, base, *, setup):
 def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
     with _provider(tmp_path, tool_round=True) as (base, fake):
         with _spawn_gateway(tmp_path, base, setup=True) as (client, original, landed):
+            with fake.lock:
+                fake._record("original_gateway_listener_ready", pid=original.pid)
             _prepare_real_owner_context(client, fake)
             turn = client.ask("wire-a", _TOOL)
             assert landed.wait(_WAIT_SECONDS), "原真实文件副作用尚未到达结果未返回检查点"
             effects = list(tmp_path.rglob(_EFFECT))
             assert len(effects) == 1 and effects[0].read_bytes() == b"once\n"
+            with fake.lock:
+                fake._record("tool_written_result_unconfirmed", request_id=turn, pid=original.pid)
             original.kill()
             original.join(timeout=6)
             assert original.exitcode is not None and original.exitcode < 0
+            with fake.lock:
+                fake._record("original_gateway_exit", pid=original.pid, exit_code=original.exitcode)
 
         # 若恢复能安全地沿持久证明继续完成复核，允许扣合原回合，但绝不重复 append。
         fake.release_endpoint("original_gateway_killed")
-        with _spawn_gateway(tmp_path, base, setup=False) as (restarted, _, _):
+        with _spawn_gateway(tmp_path, base, setup=False) as (restarted, successor, _):
+            with fake.lock:
+                fake._record("replacement_gateway_listener_ready", pid=successor.pid)
             sibling = restarted.ask("wire-b", _FREE)
             assert restarted.wait_result("wire-b", sibling)["ok"]
             outcome = restarted.wait_result("wire-a", turn)
