@@ -507,6 +507,12 @@ def _schedule_history_repair(store, thread_id):
         return True
 
 
+def gateway_history_repairs_due() -> bool:
+    now = time.monotonic()
+    with _HISTORY_REPAIR_LOCK:
+        return any(not_before <= now for _, _, not_before in _HISTORY_REPAIR_QUEUE.values())
+
+
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     """只从独立维护车道消费有界通知，每个根每拍至多执行一片。"""
     now = time.monotonic()

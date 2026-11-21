@@ -614,26 +614,34 @@ def append_gateway_conversation_message(
     try:
         ledger = GatewayHistoryLedger(store)
         progress = {}
-        is_first = role == "user" and defer_index_pending and conversation.history_revision is not None
+        revision = getattr(conversation, "history_revision", None)
+        is_first = role == "user" and defer_index_pending
+        needs_revision = is_first and revision is not None
         with ledger.connection() as ledger_conn:
             if is_first:
-                if store.messages.history_revision(conversation.thread_id) != conversation.history_revision:
+                if needs_revision and store.messages.history_revision(conversation.thread_id) != revision:
                     raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
                         "preflight_reason": "canonical_history_changed",
                     })
-                source = conversation.history_repair_progress
+                source = getattr(conversation, "history_repair_progress", {})
                 remaining = ledger_conn.execute(
                     "SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,),
                 ).fetchone()
-                if (remaining or source.get("legacy_source_stamp") != _legacy_source_stamp(
-                        Path(store.storage.root) / "message_repairs")):
+                repair_dir = Path(store.storage.root) / "message_repairs"
+                stamp = _legacy_source_stamp(repair_dir)
+                legacy_changed = (source.get("legacy_source_stamp") != stamp if needs_revision else
+                                  stamp is not None and request_context._legacy_repairs_present(repair_dir) is not False)
+                if remaining or legacy_changed:
                     if request_context._schedule_history_repair(store, conversation.thread_id):
                         raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
                             "preflight_reason": "background_repair_pending",
                         })
                     raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
-                ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
-                if not ready:
+                if needs_revision:
+                    ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
+                else:
+                    ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
+                if not ready and needs_revision:
                     if request_context._schedule_history_repair(store, conversation.thread_id):
                         raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
                             "preflight_reason": "background_repair_pending",
@@ -686,7 +694,7 @@ def append_gateway_conversation_message(
                         "channel_message_id": channel_message_id,
                         "metadata": entry_metadata,
                     },
-                    **({"expected_history_revision": conversation.history_revision} if is_first else {}),
+                    **({"expected_history_revision": revision} if needs_revision else {}),
                 )
         if not ready:
             # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
@@ -861,9 +869,10 @@ def _repair_gateway_conversation_messages(
                 return
         with (ledger.connection() if connection is None else nullcontext(connection)) as conn:
             discovery = {}
-            candidates, exhausted = legacy_repair_page(repair_dir, budget, progress=discovery) if repair_dir.exists() else ([], True)
-            report['visited_entries'] = len(candidates)
             expected_stamp = _legacy_source_stamp(repair_dir)
+            candidates, exhausted = (legacy_repair_page(repair_dir, budget, progress=discovery)
+                                     if expected_stamp is not None else ([], True))
+            report['visited_entries'] = len(candidates)
             imported = visited = used = 0
             quarantine_failed = False
             succeeded = False

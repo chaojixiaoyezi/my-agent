@@ -504,10 +504,7 @@ def test_index_preparation_never_defers_real_failure_or_no_progress(runtime, mon
 
 
 def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_path, monkeypatch):
-    """受控正文执行器产生工具副作用后溢出，真实Gateway刷新不能伪装成未执行重领。
-
-    索引在刷新时停滞（无推进）才会失败；仍在推进的整理由同轮刷新追平，见 test_w3_flive3_overflow_history_repair。
-    """
+    """同轮已有工具效果时，原文部分覆盖只能收口，不能回到未启动重试。"""
     import json
 
     from agent_py_agent.agent.backends import get_backend
@@ -533,16 +530,29 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
         prompt='工具后刷新', save=False, chat_session_id='refresh-effect', agent=agent))
     effect = tmp_path / 'tool-effect.txt'
     calls, refresh_flags, requeues, refresh_errors = [], [], [], []
+    obligations = {}
+    from agent_py_agent.agent.gateway_parts import request_execution
+
     actual_context = request_context.gateway_conversation_context
+    actual_gate = request_execution._require_gateway_history_coverage
+
     def load(inputs, **kwargs):
+        conversation = actual_context(inputs, **kwargs)
         if calls:
             refresh_flags.append(inputs.allow_history_defer)
+            assert conversation.coverage == "partial"
+            assert all(path.read_bytes() == content for path, content in obligations.items())
+        return conversation
+
+    def gate(context, conversation, *, deferred):
         try:
-            return actual_context(inputs, **kwargs)
+            return actual_gate(context, conversation, deferred=deferred)
         except ConversationPersistenceError as exc:
             refresh_errors.append(exc)
             raise
+
     monkeypatch.setattr(request_context, 'gateway_conversation_context', load)
+    monkeypatch.setattr(request_execution, '_require_gateway_history_coverage', gate)
     from agent_py_agent.agent.gateway_parts import request_worker
     actual_requeue = request_worker._requeue_history_preparation
     def requeue(*args, **kwargs):
@@ -557,7 +567,9 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
         for index in range(101):
             history._queue_gateway_conversation_repair(agent, {}, conversation,
                 request_id=f'old-reply-{index}', role='assistant', content=f'old reply {index}')
-        monkeypatch.setattr(history.GatewayHistoryLedger, 'catch_up', lambda *a, **k: False)
+        pending_dir = agent.conversation_store.storage.root / "message_repairs"
+        obligations.update({path: path.read_bytes() for path in pending_dir.glob("old-reply-*-assistant.json")})
+        assert len(obligations) == 101
         return SimpleNamespace(runtime_status='context_overflow', runtime_source='tool_context_overflow',
             archive_tool_calls=[], active_turn_user_inputs=[])
     monkeypatch.setattr(agent, 'run', tool_then_overflow)
@@ -575,9 +587,15 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
     assert calls == [request_id] and effect.read_text() == 'executed\n'
     thread = agent.conversation_store.threads.resolve(channel='chat',
         channel_conversation_id='refresh-effect', channel_user_id='local-agent')
-    ledger = history.GatewayHistoryLedger(agent.conversation_store)
-    with ledger.connection() as conn:
-        # 停滞的索引不推进，补交队列原样保留，留给下一条消息先整理。
-        assert conn.execute('SELECT COUNT(*) FROM repairs WHERE thread=?', (thread.thread_id,)).fetchone()[0] == 101
+    assert len(obligations) == 101
+    assert all(path.read_bytes() == content for path, content in obligations.items())
+    for _ in range(12):
+        if not request_context.maintain_gateway_history_repairs(limit=8):
+            break
+    assert all(not path.exists() for path in obligations)
     rows = agent.conversation_store.messages.recent(thread.thread_id, limit=200)
     assert sum(row.role == 'user' and row.metadata.get('gateway_request_id') == request_id for row in rows) == 1
+    assert sorted(row.metadata["gateway_request_id"] for row in rows
+                  if str(row.metadata.get("gateway_request_id", "")).startswith("old-reply-")) == sorted(
+                      f"old-reply-{index}" for index in range(101))
+    assert calls == [request_id] and effect.read_text() == 'executed\n'

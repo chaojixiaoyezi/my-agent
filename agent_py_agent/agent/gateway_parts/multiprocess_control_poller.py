@@ -8,8 +8,9 @@ import threading
 class ControlPollingLane:
     # LLM: 构造无线程启动副作用；调用方先持有本对象再start，并在所有退出路径close，不能因ACK异常丢原Thread。
     # 函数用途: 准备独立控制轮询的唯一原线程，尚不启动。
-    def __init__(self, controls, worker_stop):
+    def __init__(self, controls, worker_stop, *, maintenance=None):
         self.controls, self.worker_stop = controls, worker_stop
+        self._offer_maintenance = maintenance
         self._stop = threading.Event()
         self._error = None
         self._thread = threading.Thread(target=self._run, name='gateway-worker-control-poll')
@@ -34,6 +35,8 @@ class ControlPollingLane:
         try:
             while not self._stop.is_set() and not self.worker_stop.is_set():
                 self.controls.poll()
+                if self._offer_maintenance is not None and not self.worker_stop.is_set():
+                    self._offer_maintenance()
                 self._stop.wait(0.5)
         except Exception as error:  # noqa: BLE001 - 不让线程异常静默消失。
             self._error = error
