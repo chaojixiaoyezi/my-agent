@@ -95,9 +95,10 @@ def _settled_replay(paths):
 
 
 def _seal(paths):
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
     from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
-    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
     _, identity = _old_birth(True)
     _write_stop_fact(paths, identity=identity)
@@ -326,7 +327,10 @@ def test_real_tui_ask_freezes_first_chunk_replay_offer(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("bad", [True, 1, "SEALED_V1", ["sealed_v1"], {"value": "sealed_v1"}])
 def test_unknown_chunk_replay_offer_cannot_be_frozen(bad):
-    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions, supports_sealed_chunk_replay
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskExecutionOptions,
+        supports_sealed_chunk_replay,
+    )
 
     options = GatewayAskExecutionOptions.from_payload({"client_capabilities": {"chunk_replay_protocol": bad}})
     assert not options.sealed_chunk_replay

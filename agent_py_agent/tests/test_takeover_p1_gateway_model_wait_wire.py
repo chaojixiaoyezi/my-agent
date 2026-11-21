@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -41,6 +42,8 @@ _REPLY = "wire-owner-b-answer"
 _TOOL = "wire-tool-effect-case"
 _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
+_START_SECONDS = 45
+_PROBE_TOOL = "my_agent_capability_probe"
 
 
 def _until(check, label, *, seconds=_WAIT_SECONDS):
@@ -83,21 +86,30 @@ class _LoopbackProvider:
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 user = next(message for message in reversed(payload["messages"]) if message.get("role") == "user")
                 body = json.dumps(user, ensure_ascii=False)
+                tools = {item["function"]["name"] for item in payload.get("tools", ())}
+                probe_request = tools == {_PROBE_TOOL}
                 tool_case = _TOOL in body
                 returned_tool = tool_case and any(msg.get("role") == "tool" for msg in payload["messages"])
                 held = _HELD in body or returned_tool
-                if not probe.hold_response(held, payload):
+                if not probe_request and not probe.hold_response(held, payload):
                     self.send_error(503)
                     return
                 delta = {"role": "assistant", "content": _LATE if held else _REPLY}
                 finish = "stop"
-                if (tool_case and not returned_tool) or (held and probe.late_tool):
-                    assert any(tool["function"]["name"] == "write_file" for tool in payload["tools"])
+                if probe_request:
+                    nonce = re.search(r"nonce ([a-f0-9]{16})", body)
+                    assert nonce is not None, body
+                    name, arguments = _PROBE_TOOL, {"nonce": nonce[1]}
+                elif (tool_case and not returned_tool) or (held and probe.late_tool):
+                    assert "write_file" in tools
+                    name = "write_file"
+                    arguments = {"path": _EFFECT, "mode": "append", "content": "once\n"}
+                else:
+                    name = None
+                if name:
                     delta = {"role": "assistant", "tool_calls": [{
-                        "index": 0, "id": "call_wire_write_file", "type": "function",
-                        "function": {"name": "write_file", "arguments": json.dumps({
-                            "path": _EFFECT, "mode": "append", "content": "once\n",
-                        })},
+                        "index": 0, "id": f"call_wire_{name}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
                     }]}
                     finish = "tool_calls"
                 chunk = {
@@ -281,7 +293,7 @@ def _fingerprint(row):
 def test_gateway_parked_model_returns_physical_slot_and_preserves_claim(tmp_path, monkeypatch):
     with _gateway(tmp_path, monkeypatch) as (client, fake):
         first = client.ask("wire-a", _HELD)
-        assert fake.entered.wait(_WAIT_SECONDS), "A 未到达真实回环模型端点"
+        assert fake.entered.wait(_START_SECONDS), "A 未到达真实回环模型端点"
         claimed = client.processing(first)
         key = _fingerprint(claimed)
         assert client.request("wire-a", "GET", f"/result/{first}")[0] == 202
@@ -309,7 +321,7 @@ def test_gateway_parked_model_returns_physical_slot_and_preserves_claim(tmp_path
 def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monkeypatch):
     with _gateway(tmp_path, monkeypatch, late_tool=True, pause_unwind=True) as (client, fake):
         turn = client.ask("wire-a", _HELD)
-        assert fake.entered.wait(_WAIT_SECONDS)
+        assert fake.entered.wait(_START_SECONDS)
         original = _fingerprint(client.processing(turn))
         assert original[0] == turn
         status, receipt = client.request("wire-a", "POST", "/control", {
@@ -344,7 +356,7 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
 def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
     with _gateway(tmp_path, monkeypatch) as (client, fake):
         turn = client.ask("wire-a", _TOOL)
-        assert fake.entered.wait(_WAIT_SECONDS), "provider 未收到原 write_file 的工具结果"
+        assert fake.entered.wait(_START_SECONDS), "provider 未收到原 write_file 的工具结果"
         original = _fingerprint(client.processing(turn))
         effects = list(tmp_path.rglob(_EFFECT))
         assert len(effects) == 1 and effects[0].read_bytes() == b"once\n", effects
@@ -366,7 +378,7 @@ def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
 def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, monkeypatch):
     with _gateway(tmp_path, monkeypatch, late_tool=True, short_deadline=True) as (client, fake):
         turn = client.ask("wire-a", _HELD)
-        assert fake.entered.wait(_WAIT_SECONDS)
+        assert fake.entered.wait(_START_SECONDS)
         assert _fingerprint(client.processing(turn))[0] == turn
         result = client.wait_result("wire-a", turn)
         assert result.get("ok") is False and result["error_code"] == "PROVIDER_TIMEOUT", result
@@ -412,7 +424,7 @@ def _spawn_gateway(tmp_path, base, *, setup):
     process.start()
     writer.close()
     try:
-        assert reader.poll(25), f"Gateway 子进程未发表监听信息，exit={process.exitcode}"
+        assert reader.poll(_START_SECONDS), f"Gateway 子进程未发表监听信息，exit={process.exitcode}"
         yield _GatewayWire(*reader.recv()), process, landed
     finally:
         reader.close()

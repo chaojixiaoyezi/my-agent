@@ -58,7 +58,7 @@ def _terminal(paths, request_id, before):
     row = json.loads(raw)
     ended = row.get('completed_at')
     return (row.get('schema_version') == 'gateway_terminal_request.v1' and row.get('id') == request_id
-        and row.get('turn_phase') == 'closed' and row.get('status') in ('done', 'completed', 'failed', 'cancelled')
+        and row.get('turn_phase') == 'closed' and row.get('status') in ('done', 'completed', 'failed', 'cancelled', 'interrupted')
         and type(ended) in (int, float) and math.isfinite(ended) and 0 < ended < before
         and not any(row.get(key) for key in ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed'))
         and not any((folder / (request_id + '.json')).exists() for folder in (paths.inbox, paths.processing)))

@@ -1501,9 +1501,12 @@ def _business_view_call(services, service, action, params, actor, call):
         coverage = result.get('coverage') or (result.get('scheduling') or {}).get('coverage') or 'unknown'
         return result, str(coverage)
 
+    index_paths = service.read_view_index_paths()
+
     def stamp():
         return directory_stamp(storage.threads_dir, storage.session_tasks_dir, storage.background_claims_dir,
-                               storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir)
+                               storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir,
+                               *index_paths)
 
     if action == 'background_agents.list' and params.get('space_id'):
         service._space(params['space_id'], actor)
