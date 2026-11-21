@@ -464,8 +464,8 @@ def set_interrupt(active: bool, thread_id: int | None = None) -> None:
 # 函数用途: 在工具或传输安全点查询当前执行的停止事实。
 def is_interrupted() -> bool:
     continuation = _CONTINUATION_INTERRUPT.get()
-    if continuation is not None:
-        return continuation.cancelled
+    if continuation is not None and continuation.cancelled:
+        return True
     tid = threading.current_thread().ident
     handle = _thread_handles.get(tid)
     if handle is not None and handle.cancelled:
@@ -561,9 +561,9 @@ def register_interruptible(name: str, *, handle: InterruptHandle | None = None) 
 # 函数用途: 给有界等待登记即时取消唤醒，避免用户取消被慢 close 回调拖住。
 @contextmanager
 def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle | None = None) -> Iterator[None]:
-    if handle is None:
-        handle = _CONTINUATION_INTERRUPT.get()
     tid = threading.get_ident()
+    if handle is None and tid not in _thread_handles:
+        handle = _CONTINUATION_INTERRUPT.get()
     with _lock:
         waiters = handle._waiters if handle is not None else _thread_wakeups.setdefault(tid, set())
         waiters.add(wake)
@@ -584,7 +584,8 @@ def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle 
 # 函数用途: 让模型 HTTP 流等阻塞操作在收到同一任务的停止信号时主动关闭，而不是等完整超时。
 @contextmanager
 def register_interrupt_callback(callback: Callable[[], object]) -> Iterator[None]:
-    continuation = _CONTINUATION_INTERRUPT.get()
+    tid = threading.current_thread().ident
+    continuation = _CONTINUATION_INTERRUPT.get() if tid not in _thread_handles else None
     if continuation is not None:
         item = _InterruptCallback(callback)
         with _lock:
@@ -600,7 +601,6 @@ def register_interrupt_callback(callback: Callable[[], object]) -> Iterator[None
             with _lock:
                 continuation._continuation_callbacks.remove(item)
         return
-    tid = threading.current_thread().ident
     if tid is None:
         yield
         return

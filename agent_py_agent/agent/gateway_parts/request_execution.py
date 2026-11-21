@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 from ..agent_core.continuation import finish_immediate_steps
 from ..agent_core.runtime_mixin import RunParams
-from ..backends.errors import ProviderTransientError
+from ..backends.errors import ProviderTimeoutError, ProviderTransientError
 from ..backends.provider_backoff import current_provider_circuit_deadline, provider_retry_scope
 from ..backends.request_scope import provider_request_budget
 from ..command_catalog import system_slash_command_name
