@@ -168,6 +168,7 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
             assert lookup_sealed_receipt(paths, relative, no_repair=True) == chunk_bytes
 
 
+@pytest.mark.skipif(os.name == "nt", reason="物理退役通过原生目录 FD 授权")
 def test_distinct_retired_turns_sharing_a_stripe_do_not_wait_on_themselves(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     _, identity = _old_birth(True)
@@ -208,6 +209,7 @@ def test_distinct_retired_turns_sharing_a_stripe_do_not_wait_on_themselves(tmp_p
         assert len(list((paths.root / "terminal_replays").glob("*.lock"))) == 1
 
 
+@pytest.mark.skipif(os.name == "nt", reason="物理退役通过原生目录 FD 授权")
 def test_nested_turn_never_waits_for_another_threads_terminal_replay(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     _, identity = _old_birth(True)

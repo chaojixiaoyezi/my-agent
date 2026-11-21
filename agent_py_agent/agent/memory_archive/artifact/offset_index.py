@@ -195,7 +195,8 @@ class ArtifactOffsetIndexes:
 
     def lookup(self, key: tuple, handle, literal_ref: str, open_again: Callable[[], Any],
                open_witness: Callable[[], Any] | None = None, *, offset: int = 0,
-               source_stat: os.stat_result | None = None):
+               source_stat: os.stat_result | None = None,
+               incomplete: list[bool] | None = None):
         # 调用方提供的观察须来自本 FD；结束时仍独立核验完整代次。
         version = index_generation(source_stat if source_stat is not None else os.fstat(handle.fileno()))
         table = self._tables.get(key)
@@ -207,6 +208,8 @@ class ArtifactOffsetIndexes:
             if index_generation(os.fstat(handle.fileno())) != version:
                 return None
         except _LookupBudgetExceeded:
+            if incomplete is not None:
+                incomplete.append(True)
             return None
         except _Unindexable:
             # 错误代次不能当成缺失；同一个已认证 FD 的旧读取合同由调用方继续。
@@ -237,8 +240,9 @@ class ArtifactOffsetIndexes:
                 return "unindexable", reason
             if key in self._building:
                 return "initializing", "background projection in progress"
-            if self._tables.get(key) is not None and self._tables[key].generation == version:
-                return "lookup_incomplete", "candidate lookup could not prove complete coverage"
+            current = self._tables.get(key)
+            if current is not None and current.generation == version:
+                return "initializing", "published projection was not verified during this lookup"
             if len(self._building) >= ARTIFACT_OFFSET_BUILD_QUEUE:
                 return "saturated", "background projection queue reached its limit"
         return "initializing", "current index generation has not been published"

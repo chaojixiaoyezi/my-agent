@@ -16,6 +16,8 @@ from pathlib import Path
 from threading import Lock, RLock
 from weakref import WeakSet
 
+from ..common.opaque_id import is_opaque_id
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.background_agents import BackgroundAgentService
 from ..conversation.business_access import BusinessActor, BusinessError, validate_result
 from ..conversation.business_observability import (
@@ -1020,7 +1022,6 @@ def _error_details(error):
 
 
 def _public_host_error_message(error):
-    from ..contracts.diagnostics import redact_diagnostic_text
     from ..conversation.channels import redact_host_absolute_paths
 
     return redact_host_absolute_paths(redact_diagnostic_text(error.message))
@@ -1028,6 +1029,15 @@ def _public_host_error_message(error):
 
 # LLM: 服务可按宿主寿命复用，调用身份仍须本次发行且匹配真实owner与canonical home。
 # 函数用途: 经冻结schema、当前授权和领域端口执行一次业务调用。
+def _business_request_facts(context, services, params):
+    if type(context) is not BusinessCallContext or context not in _ISSUED:
+        raise HostAPIError('CAPABILITY_DENIED', 403)
+    if (context.owner_id != services.owner_id
+            or Path(context.host.home_paths.owner_home_dir).resolve() != services.owner_home):
+        raise HostAPIError('RESOURCE_NOT_FOUND', 404)
+    return {'owner_id': services.owner_id, **params}
+
+
 def execute_business(request, context, services):
     """先校验原ActionSpec，再实时复验身份；不在运输层替领域补结果或重放副作用。"""
     request_id = 'invalid-request'
@@ -1051,12 +1061,7 @@ def execute_business(request, context, services):
         if not submit_alias:
             request = validate_object(request, spec.native_request_schema)
         request_id = request['request_id']
-        if type(context) is not BusinessCallContext or context not in _ISSUED:
-            raise HostAPIError('CAPABILITY_DENIED', 403)
-        if (context.owner_id != services.owner_id
-                or Path(context.host.home_paths.owner_home_dir).resolve() != services.owner_home):
-            raise HostAPIError('RESOURCE_NOT_FOUND', 404)
-        facts = {'owner_id': services.owner_id, **request['params']}
+        facts = _business_request_facts(context, services, request['params'])
         stage = 'check_access'
         context.check(spec.action, facts)
         stage = 'check_readiness'
@@ -1430,16 +1435,32 @@ class _ListMethodAdmission:
 
     # 函数用途: 为一次名册请求占一个席位；方法、该 owner 子配额或控制预留任一已满时返回 False。
     def enter(self, action, owner, workers=None):
+        return self.admit(action, owner, workers) is None
+
+    def admit(self, action, owner, workers=None):
+        """只在拒绝时返回同一锁内的公开配额证据。"""
         key = (action, owner)
         with self._lock:
             held, mine = self.methods[action], self.owners.get(key, 0)
             roster_cap = max(1, workers - _LIST_CONTROL_RESERVED_WORKERS_COUNT) if workers else None
-            if (held >= _LIST_METHOD_CONCURRENCY_COUNT or mine >= _LIST_METHOD_OWNER_CONCURRENCY_COUNT
-                    or roster_cap is not None and sum(self.methods.values()) >= roster_cap):
-                return False
-            self.methods[action] = held + 1
-            self.owners[key] = mine + 1
-            return True
+            roster_held = sum(self.methods.values()) if roster_cap is not None else None
+            if held >= _LIST_METHOD_CONCURRENCY_COUNT:
+                reason = 'method_capacity'
+            elif mine >= _LIST_METHOD_OWNER_CONCURRENCY_COUNT:
+                reason = 'owner_capacity'
+            elif roster_cap is not None and roster_held >= roster_cap:
+                reason = 'control_workers_reserved'
+            else:
+                self.methods[action] = held + 1
+                self.owners[key] = mine + 1
+                return None
+            details = {'reason': reason, 'action': action,
+                'method_in_use': held, 'method_limit': _LIST_METHOD_CONCURRENCY_COUNT,
+                'owner_in_use': mine, 'owner_limit': _LIST_METHOD_OWNER_CONCURRENCY_COUNT}
+            if roster_cap is not None:
+                details.update(roster_in_use=roster_held, roster_limit=roster_cap,
+                               control_workers_reserved=max(0, workers - roster_cap))
+            return details
 
     # 函数用途: 归还席位；owner 计数归零即删除表项。
     def leave(self, action, owner):
@@ -1627,9 +1648,19 @@ def _note_business_write(service, actor, *, action='', result=None):
     view.note_write(_business_view_prefix(store, owner), writer=writer or None, owner=owner, reference=reference)
 
 
-def _send_list_method_busy(handler):
-    body = json.dumps(_response('invalid-request', error={'code': 'GATEWAY_LIST_BUSY', 'message': 'GATEWAY_LIST_BUSY',
-        'retryable': True, 'details': []}, effect='not_started'), ensure_ascii=False).encode('utf-8')
+def _send_list_method_busy(handler, request_id, decision):
+    reason = {
+        'method_capacity': '此查询方法的并发席位已满',
+        'owner_capacity': '当前所有者在此查询方法上的并发席位已满',
+        'control_workers_reserved': '名册已用尽可分配工人，其余工人保留给控制操作',
+    }[decision['reason']]
+    next_action = f'等待 Retry-After 指定的 {_LIST_METHOD_RETRY_AFTER_SECONDS} 秒，然后只发起一次相同查询。'
+    details = [{'key': key, 'value': value} for key, value in {
+        **decision, 'next_action': next_action, 'retry_after_seconds': _LIST_METHOD_RETRY_AFTER_SECONDS,
+    }.items()]
+    body = json.dumps(_response(request_id, error={'code': 'GATEWAY_LIST_BUSY',
+        'message': f'{reason}，本次查询尚未开始。{next_action}', 'retryable': True,
+        'details': details}, effect='not_started'), ensure_ascii=False).encode('utf-8')
     handler.close_connection = True
     handler.send_response(503)
     handler.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -1642,6 +1673,7 @@ def _send_list_method_busy(handler):
 
 def handle_client_business(handler, server):
     seat = None
+    request_id = 'invalid-request'
     try:
         if not _native_source(handler):
             return
@@ -1653,15 +1685,23 @@ def handle_client_business(handler, server):
         if type(action) is str and action in _LIST_METHODS:
             # 公平键取认证后解析出的 owner；工人数取本服务器通用池，用于控制预留。
             owner = str(getattr(context, 'owner_id', '') or '')
-            workers = getattr(server, 'max_request_workers', None)
-            if not _LIST_ADMISSION.enter(action, owner, workers if type(workers) is int else None):
-                _send_list_method_busy(handler)
+            # Handler.server 是实际监听池，server 参数是 Gateway 运行时外壳。
+            workers = getattr(getattr(handler, 'server', server), 'max_request_workers', None)
+            decision = _LIST_ADMISSION.admit(action, owner, workers if type(workers) is int else None)
+            if decision is not None:
+                request = validate_object(request, resolve_business_action_spec(action).native_request_schema)
+                incoming_id = request['request_id']
+                if is_opaque_id(incoming_id, kind='request_id') and redact_diagnostic_text(incoming_id) == incoming_id:
+                    request_id = incoming_id
+                context_facts = _business_request_facts(context, services, request['params'])
+                context.check(action, context_facts)
+                _send_list_method_busy(handler, request_id, decision)
                 return
             seat = (action, owner)
         status, response = execute_business(request, context, services)
     except (HostAPIError, BusinessError) as error:
         code, status, effect = _error_code(error)
-        response = _response('invalid-request', error={'code': code, 'message': code,
+        response = _response(request_id, error={'code': code, 'message': code,
             'retryable': status == 503, 'details': _error_details(error)}, effect=effect)
     finally:
         if seat is not None:

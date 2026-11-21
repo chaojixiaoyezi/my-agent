@@ -238,17 +238,20 @@ def test_cold_coordinator_refreshes_old_snapshot_after_external_worker_stop(cold
         assert code == 200 and payload["kind"] == "status", payload
         return payload
 
-    def wait_for_status():
-        deadline = time.monotonic() + 5
+    def wait_for_status(seconds=5):
+        deadline = time.monotonic() + seconds
         while True:
             payload = query()
             if payload["ok"]:
                 return payload
-            assert time.monotonic() < deadline, payload
+            assert time.monotonic() < deadline, repr(payload)
             time.sleep(0.02)
 
+    python = [sys.executable]
+    if sys._xoptions.get("gil") == "0":
+        python.extend(("-X", "gil=0"))
     with subprocess.Popen(
-        [sys.executable, "-c", _EXTERNAL_STOP_WORKER, *args],
+        [*python, "-c", _EXTERNAL_STOP_WORKER, *args],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as child:
         try:
@@ -258,7 +261,13 @@ def test_cold_coordinator_refreshes_old_snapshot_after_external_worker_stop(cold
                 assert child.poll() is None, child.stderr.read() if child.poll() is not None else ""
                 assert time.monotonic() < deadline, "独立 Worker 未完成首次导入"
                 time.sleep(0.1)
-            before = wait_for_status()
+            # 测试工人尚未启动续约线程，通过真实续约保留同一个原任务的桥接租约。
+            renewed = case.seeded.conversation_store.claims.renew({
+                "thread_id": case.thread.thread_id, "claim_id": case.claim["claim_id"],
+                "lease_seconds": 180,
+            })
+            assert renewed is not None and renewed["claim_id"] == case.claim["claim_id"]
+            before = wait_for_status(seconds=30)
             assert before["task_status"]["state"] == "running"
             blocked.set()
             target = read_gateway_execution_target(paths, case.seeded.conversation_store, case.thread.thread_id)

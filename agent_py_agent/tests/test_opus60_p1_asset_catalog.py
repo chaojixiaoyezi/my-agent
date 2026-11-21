@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -94,31 +95,45 @@ def test_unrelated_root_lock_commits_do_not_rebuild_catalog(tmp_path, monkeypatc
     assert builds == [] and wa._catalog_entry(home, "script") is before
 
 
-def test_cold_process_rebuilds_once_under_shared_lock(tmp_path, monkeypatch):
+def _await_catalog(overlay):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            return overlay.catalog_assets("script")
+        except wa.AssetCatalogInitializing:
+            time.sleep(.02)
+    pytest.fail("background catalog did not publish")
+
+
+def test_cold_prompt_has_no_storage_lock_and_background_publishes(tmp_path, monkeypatch):
     home = _home(tmp_path)
-    _clear_snapshots()  # 新进程，或别的进程写入后本进程尚无该根快照
-    calls = _root_reads(monkeypatch)
+    _clear_snapshots()
+    calls = []
+    original = wa._read_lock
+
+    def lock(root, parts):
+        calls.append(threading.current_thread().name)
+        return original(root, parts)
+
+    monkeypatch.setattr(wa, "_read_lock", lock)
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    first = overlay.catalog_assets("script")
-    assert len(calls) == 1 and [row["id"] for row in first] == ["collect"]
+    with pytest.raises(wa.AssetCatalogInitializing):
+        overlay.catalog_assets("script")
+    first = _await_catalog(overlay)
+    assert [row["id"] for row in first] == ["collect"]
     assert overlay.catalog_assets("script") == first
-    assert len(calls) == 1, "锁读后读者在锁内重新发布快照，此后无锁"
+    assert calls == ["asset-catalog-refresh"]
     with pytest.raises(ValueError):
         overlay.catalog_assets("skill")
 
 
-def test_out_of_band_change_falls_back_to_locked_read(tmp_path, monkeypatch):
+def test_out_of_band_change_refreshes_in_background(tmp_path):
     home = _home(tmp_path)
-    (home / "scripts" / "stray").mkdir()  # 绕过写口的改动：集合指纹变化，快照失效
-    calls = _root_reads(monkeypatch)
+    (home / "scripts" / "stray").mkdir()
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
-    try:
-        rows = overlay.catalog_assets("script")
-    except ValueError:
-        rows = None  # 原锁读对坏条目的既有判定保持不变
-    assert calls, "快照失效时必须退回原根共享锁读"
-    if rows is not None:
-        assert [row["id"] for row in rows] == ["collect"]
+    with pytest.raises(wa.AssetCatalogInitializing):
+        overlay.catalog_assets("script")
+    assert [row["id"] for row in _await_catalog(overlay)] == ["collect"]
 
 
 def test_pending_batch_never_served_from_catalog(tmp_path, monkeypatch):
@@ -152,6 +167,7 @@ def test_cold_large_prompt_is_explicit_and_full_list_can_materialize(tmp_path, m
     monkeypatch.setattr(wa, "_CATALOG_PAGE_ROWS", 1)
     with pytest.raises(wa.AssetCatalogInitializing, match="ASSET_CATALOG_INITIALIZING"):
         overlay.catalog_assets("script")
+    assert [row["id"] for row in _await_catalog(overlay)] == ["collect"]
     assert [row["id"] for row in overlay.list_assets("script")] == ["collect", "entry"]
     assert [row["id"] for row in overlay.catalog_assets("script")] == ["collect"]
 
@@ -166,7 +182,7 @@ def test_external_process_commit_invalidates_hot_snapshot(tmp_path):
          "import sys; ScriptStore(sys.argv[1]).set_enabled('collect', False)", str(home)],
         check=True, timeout=20, capture_output=True,
     )
-    assert overlay.catalog_assets("script")[0]["enabled"] is False
+    assert _await_catalog(overlay)[0]["enabled"] is False
     assert overlay.list_assets("script")[0]["enabled"] is False
 
 
@@ -304,3 +320,101 @@ def test_full_all_kinds_retries_generation_without_root_fallback(tmp_path, monke
     assert [row["id"] for row in overlay.list_assets()] == ["collect", "new"]
     assert seen == [["collect"], ["collect", "new"]]
     assert calls == []
+
+
+def test_foreign_writer_blocks_only_background_and_never_projects_dirty_rows(tmp_path):
+    home = _home(tmp_path)
+    _clear_snapshots()
+    signal, release = tmp_path / "entered", tmp_path / "release"
+    program = """
+import sys
+import time
+from pathlib import Path
+from agent_py_agent.agent.assets.script_store import ScriptStore
+home, signal, release = map(Path, sys.argv[1:4])
+original = ScriptStore._put
+def pause(self, asset_id, filename, content):
+    original(self, asset_id, filename, content)
+    if filename == self.filename:
+        signal.touch()
+        deadline = time.monotonic() + 15
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+ScriptStore._put = pause
+ScriptStore(home).set_enabled("collect", False)
+"""
+    with subprocess.Popen([sys.executable, "-B", "-c", program, str(home), str(signal), str(release)]) as writer:
+        try:
+            deadline = time.monotonic() + 10
+            while not signal.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert signal.exists()
+            overlay = wa.WorkspaceAssetOverlay(owner_home=home)
+            with pytest.raises(wa.AssetCatalogInitializing):
+                overlay.catalog_assets("script")
+            assert wa._catalog_entry(home, "script") is None
+        finally:
+            release.touch()
+        assert writer.wait(timeout=15) == 0
+    assert _await_catalog(overlay)[0]["enabled"] is False
+
+
+def test_process_restart_discovers_static_assets_without_creating_locks(tmp_path):
+    home = _home(tmp_path)
+    (home / ".asset-batch.lock").unlink()
+    (home / "scripts" / ".assets.lock").unlink()
+    program = """
+import sys
+import time
+from pathlib import Path
+from agent_py_agent.agent.assets.workspace_assets import AssetCatalogInitializing, WorkspaceAssetOverlay
+overlay = WorkspaceAssetOverlay(owner_home=Path(sys.argv[1]))
+try:
+    overlay.catalog_assets("script")
+except AssetCatalogInitializing:
+    pass
+else:
+    raise AssertionError("cold read must not wait for storage")
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    try:
+        assert [r["id"] for r in overlay.catalog_assets("script")] == ["collect"]
+        break
+    except AssetCatalogInitializing:
+        time.sleep(.02)
+else:
+    raise AssertionError("cold static asset remained undiscovered")
+"""
+    subprocess.run([sys.executable, "-B", "-c", program, str(home)], check=True, timeout=20)
+    assert not (home / ".asset-batch.lock").exists()
+    assert not (home / "scripts" / ".assets.lock").exists()
+
+
+def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, monkeypatch):
+    starter, resume = threading.Event(), threading.Event()
+    first = tmp_path / "first"
+    calls = []
+
+    def background(root, kind):
+        calls.append((root, kind))
+        if root == first:
+            starter.set()
+            assert resume.wait(10)
+        return (), (None, None, None), True
+
+    monkeypatch.setattr(wa, "_read_background_catalog", background)
+    wa._request_catalog_refresh(first, "script")
+    try:
+        assert starter.wait(5)
+        for index in range(wa._LIST_CACHE_MAX_ENTRIES):
+            wa._request_catalog_refresh(tmp_path / str(index), "script")
+        with wa._CATALOG_LOCK:
+            assert len(wa._CATALOG_REFRESH_PENDING) == wa._LIST_CACHE_MAX_ENTRIES
+            assert (first, "script") in wa._CATALOG_REFRESH_PENDING
+            worker = wa._CATALOG_REFRESH_WORKER
+    finally:
+        resume.set()
+    worker.join(15)
+    assert not worker.is_alive()
+    assert calls[0] == (first, "script")
+    assert len(calls) == wa._LIST_CACHE_MAX_ENTRIES

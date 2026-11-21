@@ -52,6 +52,7 @@ from ..conversation.control_commands import (
 )
 from ..conversation.models import (
     THREAD_TASK_LINK_INACTIVE_STATUSES,
+    THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES,
     GuidanceEntry,
     new_id,
     thread_task_run_started_at,
@@ -3479,6 +3480,7 @@ def _cancel_request_execution(request_id: str, *, resources: object) -> None:
 
 # 每个会话视图只采样热目录的有界前缀；截断后必须标部分覆盖，不能把未知当成空闲。
 _STATUS_VIEW_MAX_QUEUE_ENTRIES = 128
+_STATUS_VIEW_MAX_TASK_LINKS = 32
 
 
 def _snapshot_status_queue(paths, folder, scope, *, processing):
@@ -3522,6 +3524,19 @@ def _snapshot_status_queue(paths, folder, scope, *, processing):
     return (selected if not processing or count == 1 else None), count, complete
 
 
+def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: str = "") -> bool:
+    # Thread.active_task_ids 可以尚未移除已中断任务。只用原任务记录核清，保留续跑交接的不确定性。
+    if len(thread.active_task_ids) > _STATUS_VIEW_MAX_TASK_LINKS:
+        return False
+    for task_id in thread.active_task_ids:
+        link, error = store.tasks.link_report(thread.thread_id, task_id)
+        if error is not None or link is None or link.status not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
+            return False
+        if task_id == claimed_task_id and link.status == "completed":
+            return False
+    return True
+
+
 def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     """在视图刷新线程内读取准确会话的既有事实，不初始化 Agent、目录或索引。"""
     import math
@@ -3562,16 +3577,19 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
             claim, claim_error = store.claims.load_report(thread.thread_id)
             if claim_error is not None:
                 store_complete = False
-            elif not active and _claim_is_current(claim, thread.thread_id) and claim.get("reason") != "gateway_foreground_turn":
-                target = _background_target(store, claim, thread.thread_id)
+            elif not active:
+                live_claim = _claim_is_current(claim, thread.thread_id)
+                target = (
+                    _background_target(store, claim, thread.thread_id)
+                    if live_claim and claim.get("reason") != "gateway_foreground_turn" else None
+                )
                 if target is not None:
                     background_turn_id = target.turn_id
                     task_status["state"] = "running"
-                elif thread.active_task_ids:
-                    store_complete = False
-            elif not active and thread.active_task_ids:
-                # 尚有规范任务索引，不能猜测它们已完成或全部在运行。
-                store_complete = False
+                else:
+                    store_complete = _status_view_has_no_live_indexed_tasks(
+                        store, thread, claimed_task_id=claim.get("task_id", "") if live_claim else "",
+                    )
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         store_complete = False
 

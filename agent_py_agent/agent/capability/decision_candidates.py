@@ -84,14 +84,18 @@ def capability_candidates(snapshot, skills, *, categories: list[str], skills_dis
 # LLM: 唯一来源是已授权 Store 列表的只读覆盖；不构造可写 Store、不调用 get、不读取代码或 WORKFLOW.md。
 # 函数用途: 按 workspace 优先列出脚本和工作流描述符，保留隐藏 composition 给纯树处理。
 def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scripts', 'workflows')) -> list[dict]:
-    from ..assets.workspace_assets import AssetCatalogInitializing, WorkspaceAssetOverlay
+    from ..assets.workspace_assets import (
+        AssetCatalogInitializing,
+        AssetCatalogPending,
+        WorkspaceAssetOverlay,
+    )
 
     overlay = WorkspaceAssetOverlay(workspace_root or None, owner_home=owner_home)
     rows = []
     for name in tools:
         try:
             rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
-        except AssetCatalogInitializing:
+        except (AssetCatalogInitializing, AssetCatalogPending):
             continue
     return rows
 
