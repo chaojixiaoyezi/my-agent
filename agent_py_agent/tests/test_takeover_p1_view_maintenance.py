@@ -74,7 +74,9 @@ def test_gateway_maintenance_rotates_without_waiting_on_owner_writer(tmp_path):
     _session_task(base, "base")
     not_started = threading.Event()
     stop = threading.Event()
-    agent = SimpleNamespace(home_paths=home, conversation_store=base, config=None)
+    # 本例度量公平绕过实锁；独立分页测试覆盖小预算续扫。
+    agent = SimpleNamespace(home_paths=home, conversation_store=base,
+                            config=SimpleNamespace(retention_scan_slice_ms=250))
     shared_active_owner_registry(agent).record(alice)
     paths = gateway_paths_from_root(tmp_path / "gateway")
     ensure_gateway_folders(paths)
