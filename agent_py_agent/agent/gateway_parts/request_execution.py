@@ -1685,10 +1685,12 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
     ask_request = context["request"]
     if kind == "steer_closeout_replay":
         from .input_delivery_service import validate_steer_closeout_replay
-        from .paths import gateway_paths
+        from .paths import gateway_paths_from_root
 
+        # 重放回执属于已认领队列所在的 Gateway，不能从执行 owner 工作区推导。
+        original_root = context["request_path"].parent.parent.parent
         ask_request = validate_steer_closeout_replay(
-            gateway_paths(context["agent"]), ask_request, context["agent"].conversation_store)
+            gateway_paths_from_root(original_root), ask_request, context["agent"].conversation_store)
         kind = "ask"
     if kind != "ask":
         response["error_code"] = "UNSUPPORTED_KIND"
