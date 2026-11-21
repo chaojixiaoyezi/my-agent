@@ -24,7 +24,6 @@ from agent_py_agent.agent.llm_scale.rate_limiter import TokenBucket
 # ---------- B: json_io 锁字典弱引用回收 ----------
 
 def test_lock_dict_reclaims_idle_locks(tmp_path: Path) -> None:
-    json_io._JSON_FILE_LOCKS.clear()
     gc.collect()
     # 真对 2000 个不同路径各做一次"取锁→进临界区→释放"(每个完整释放后才下一个)
     for i in range(2000):
@@ -32,22 +31,21 @@ def test_lock_dict_reclaims_idle_locks(tmp_path: Path) -> None:
             pass
     gc.collect()  # 无任何线程再持有这些 _PathLock → 弱字典应已全部摘除
     # 锁表只随"活跃文件数"而非"历史见过的文件数"增长:2000 个历史路径回收到近 0
-    assert len(json_io._JSON_FILE_LOCKS) <= 5
+    assert not any(Path(key).parent == tmp_path.resolve() for key in json_io._path_lock_snapshot())
 
 
 def test_held_lock_is_same_object_and_not_reclaimed(tmp_path: Path) -> None:
-    json_io._JSON_FILE_LOCKS.clear()
     p = tmp_path / "hot.json"
     key = str(p.resolve())
     with json_io.locked_json_path(p):
         # 持锁期间:同路径再取必须是同一把锁(否则两线程拿到不同锁 → 互斥失效)。
         # 用临时表达式比较身份,不绑名字,避免测试自己留下强引用妨碍回收断言。
-        assert key in json_io._JSON_FILE_LOCKS  # 持锁期间强引用在,弱字典不回收
+        assert key in json_io._path_lock_snapshot()  # 持锁期间强引用在,弱字典不回收
         assert json_io._path_lock(p) is json_io._path_lock(p)  # 同路径 → 同一对象
         gc.collect()
-        assert key in json_io._JSON_FILE_LOCKS  # gc 也不摘(还在被持有)
+        assert key in json_io._path_lock_snapshot()  # gc 也不摘(还在被持有)
     gc.collect()
-    assert key not in json_io._JSON_FILE_LOCKS  # 释放后无任何强引用 → 回收
+    assert key not in json_io._path_lock_snapshot()  # 释放后无任何强引用 → 回收
 
 
 def test_held_lock_serializes_concurrent_threads(tmp_path: Path) -> None:

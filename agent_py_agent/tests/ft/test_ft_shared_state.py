@@ -112,8 +112,7 @@ def test_json_lock_table_returns_one_live_handle_per_path(tmp_path):
 
     assert all(handle is original for handle in _parallel(run))
     assert counter[0] == STRESS_THREAD_COUNT * STRESS_ITERATION_COUNT
-    with json_io._JSON_FILE_LOCKS_GUARD:
-        assert any(handle is original for handle in json_io._JSON_FILE_LOCKS.values())
+    assert any(handle is original for handle in json_io._path_lock_snapshot().values())
 
 
 def test_runtime_gate_registry_concurrent_register_and_observe():

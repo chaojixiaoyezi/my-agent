@@ -3900,11 +3900,10 @@ def test_script_delete_same_key_interleaving_retains_proof(v13_native, delete_re
         return handle
 
     def delete(store, item):
-        with json_io._JSON_FILE_LOCKS_GUARD:
-            observed_mutexes = tuple(
-                mutex for name, mutex in json_io._JSON_FILE_LOCKS.items()
-                if name.startswith(str(store.owner_home) + os.sep) and mutex.lock.locked()
-            )
+        observed_mutexes = tuple(
+            mutex for name, mutex in json_io._path_lock_snapshot().items()
+            if name.startswith(str(store.owner_home.resolve()) + os.sep) and mutex.lock.locked()
+        )
         assert observed_mutexes, '原生删除没有实持的 owner 锁'
         with guard:
             active['current'] += 1

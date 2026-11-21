@@ -75,15 +75,8 @@ class _JsonSnapshot:
     path: Path
     raw: bytes
 
-    # LLM: 快照来自成功的有界 no-follow 读取，不再产生文件 I/O。
-    # 函数用途: 告诉原报告解析器这个快照确实存在。
-    def exists(self):
-        return True
-
-    # LLM: 只解码已固定的字节，原 JSON 解析和错误报告仍由 read_json_object_report 负责。
-    # 函数用途: 把线程记录快照交给原解析器。
-    def read_text(self, encoding="utf-8"):
-        return self.raw.decode(encoding)
+    def read_bytes(self) -> bytes:
+        return self.raw
 
     # LLM: 报告路径只指向原候选，不持久化任何新状态。
     # 函数用途: 在原报告里保留线程记录的真实文件身份。

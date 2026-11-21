@@ -198,12 +198,7 @@ def runtime_db_generation_guard(path: Path, *, exclusive: bool = False, blocking
     lock = path.with_name(path.name + ".generation.lock")
     if json_io.fcntl is None and json_io.msvcrt is None:
         raise RuntimeDatabaseDeferred("generation_lock_unavailable")
-    # 与原工厂共享弱注册表，但保持连接键的词法路径合同，不为每次借用新增 realpath。
-    with json_io._JSON_FILE_LOCKS_GUARD:
-        handle = json_io._JSON_FILE_LOCKS.get(str(lock))
-        if handle is None:
-            handle = json_io._PathLock()
-            json_io._JSON_FILE_LOCKS[str(lock)] = handle
+    handle = json_io.path_thread_lock(lock)
     descriptor = None
     state, token, completed = None, None, False
     try:

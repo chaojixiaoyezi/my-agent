@@ -462,4 +462,4 @@ def test_claim_transition_weak_locks_do_not_leak_after_distinct_requests(tmp_pat
         transition_keys.append(str((paths.root / "turn_transitions" / f"{digest}.transition").resolve()))
 
     gc.collect()
-    assert all(key not in json_io._JSON_FILE_LOCKS for key in transition_keys)
+    assert all(key not in json_io._path_lock_snapshot() for key in transition_keys)
