@@ -931,7 +931,9 @@ def _public_result(result: dict) -> dict[str, object]:
     # 操作核验只转发已清洗的公开投影，不在 HTTP 层重建 call、路径或副作用引用。
     public = {key: result[key] for key in _PUBLIC_RESULT_FIELDS if key in result}
     reason = result.get("interruption_reason")
-    if isinstance(reason, str) and reason in {"request_cancelled", "gateway_shutdown", "provider_wall_deadline"}:
+    if isinstance(reason, str) and reason in {
+        "request_cancelled", "gateway_shutdown", "provider_wall_deadline", "previous_gateway_exit",
+    }:
         public["interruption_reason"] = reason
     delivery = result.get("channel_delivery")
     if isinstance(delivery, dict):
