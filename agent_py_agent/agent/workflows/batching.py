@@ -372,15 +372,37 @@ def submit_workflow_step(engine, run, fn, *args, coordinator=False):
     if not coordinator:
         return _WORKFLOW_DISPATCH.submit((str(engine.owner_home), run.workflow_run_id), fn, *args)
     future = Future()
+    resolved = None
 
     def coordinate():
-        if future.set_running_or_notify_cancel():
-            try:
-                future.set_result(fn(*args))
-            except BaseException as error:
-                future.set_exception(error)
+        nonlocal resolved
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            resolved = (True, fn(*args))
+        except BaseException as error:
+            resolved = (False, error)
 
-    TOOL_WAIT_POOL.submit(coordinate, context=copy_context())
+    # 子流程的旧同步协调栈不能由任意调用方恢复。继续使用同一个受计量的
+    # TOOL_WAIT_POOL，Future 绑定本次真实工作项，终结只在原物理退出之后发表。
+    worker = TOOL_WAIT_POOL.prepare(coordinate, context=copy_context())
+    future._tool_wait_worker = worker
+
+    def settle():
+        if future.cancelled():
+            return
+        if resolved is None:
+            future.cancel()
+            return
+        succeeded, result = resolved
+        if succeeded:
+            future.set_result(result)
+        else:
+            future.set_exception(result)
+
+    future.add_done_callback(lambda done: worker.cancel_if_not_started() if done.cancelled() else None)
+    worker.start()
+    worker.add_settled_callback(settle)
     return future
 
 
