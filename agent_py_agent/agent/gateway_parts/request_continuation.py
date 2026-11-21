@@ -18,6 +18,7 @@ from ..concurrency.interrupt import (
     continuation_interrupt_scope,
 )
 from ..io.sqlite_scope import sqlite_connection_scope
+from ..observability.concurrency_metrics import gateway_worker_busy
 from .io import read_json_snapshot, try_gateway_turn_transition, update_json_file_atomic
 from .paths import gateway_paths_from_root
 from .queue_service import GatewayClaim
@@ -184,7 +185,12 @@ class GatewayRequestContinuations:
             if self._draining:
                 raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
             self._active.add(continuation)
-        self._submit(continuation)
+        try:
+            self._executor.submit(self._advance, continuation)
+        except BaseException:
+            # 交还给原派发者登记 submit 故障，不把出生不明确认成成功。
+            continuation.interrupt.cancel()
+            raise
         return continuation.result
 
     def drain(self) -> Future:
@@ -232,7 +238,11 @@ class GatewayRequestContinuations:
     def _advance(self, continuation) -> None:
         previous = continuation.parked
         try:
-            continuation.context.run(continuation.advance)
+            gateway_worker_busy(1)
+            try:
+                continuation.context.run(continuation.advance)
+            finally:
+                gateway_worker_busy(-1)
         except StopIteration as stop:
             self._finish(continuation, value=stop.value)
             return

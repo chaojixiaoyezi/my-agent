@@ -176,6 +176,7 @@ class ModelGenerateParams:
 class _BackendGenerateResult:
     response: object | None = None
     exc: BaseException | None = None
+    completed_mono: float = field(default_factory=time.monotonic)
 
 
 @dataclass(frozen=True)
@@ -1515,14 +1516,15 @@ class _ParkedModelCall:
 
     def try_result(self) -> _BackendGenerateResult | None:
         """消费一次结果或准确停止/到期事实，决不等候物理 worker。"""
-        failure = self.try_failure()
-        if failure is not None:
-            return failure
+        if self.wake.is_set():
+            return self.try_failure()
         try:
             result = self.results.get_nowait()
         except Empty:
-            return None
-        return self.try_failure() or result
+            return self.try_failure()
+        if self.wake.is_set() or (self.deadline is not None and result.completed_mono >= self.deadline):
+            return self.try_failure()
+        return result
 
     def exited(self) -> bool:
         return self.worker.done() or self.worker.proven_not_started()
