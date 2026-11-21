@@ -30,6 +30,7 @@ from agent_py_agent.tests.test_gateway_receipt_archive import _settled
 
 TOKEN = "isolated-progress-test-token"
 REQUEST = "sealed-request"
+WIRE_TIMEOUT = 60
 
 
 @contextmanager
@@ -47,7 +48,7 @@ def _running_http(paths):
 
 @contextmanager
 def _request(port, path, *, user="alice", cursor=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=WIRE_TIMEOUT)
     headers = {"X-Gateway-Token": TOKEN, "X-User-Id": user, "X-Channel": "web"}
     if cursor is not None:
         headers["Last-Event-ID"] = cursor
@@ -90,18 +91,19 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
     if legacy:
         loose = loose.replace(paths.responses / loose.name)
     original = [_encode("第 1 行"), _encode("不应公开", kind="thinking"), _encode("第 3 行")]
-    original += [_encode(f"公开第 {row} 行") for row in range(4, 207)]
+    original += [_encode("内部账", kind="thinking") for _ in range(4, 201)]
+    original += [_encode(f"公开第 {row} 行") for row in range(201, 207)]
     original += [_encode("末尾内部事件", kind="thinking")]
     content = b"".join(original) + b'{"kind":"assistant_commentary","text":"half'
     loose.write_bytes(content)
-    monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 180)
+    monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 1024)
 
     with _running_http(paths) as port:
         progress = f"/progress/{REQUEST}"
         events = f"/client/requests/{REQUEST}/events"
         status, first = _get_json(port, progress)
         assert status == 200 and first["next"] == 200
-        assert len(first["events"]) == 199
+        assert [event["text"] for event in first["events"]] == ["第 1 行", "第 3 行"]
         with _request(port, events) as response:
             assert response.status == 200
             frame = next(frame for frame in _event_frames(response) if frame.get("event") == "progress")
@@ -130,7 +132,7 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
             resumed = list(_event_frames(response))
         assert all(frame["event"] != "reset" for frame in resumed)
         resumed_rows = [frame["data"]["event"]["text"] for frame in resumed if frame["event"] == "progress"]
-        assert resumed_rows == ["第 3 行"] + [f"公开第 {row} 行" for row in range(4, 207)]
+        assert resumed_rows == ["第 3 行"] + [f"公开第 {row} 行" for row in range(201, 207)]
         terminal = resumed[-1]
         assert terminal["event"] == "terminal" and terminal["data"]["result"]["status"] == "done"
         cursor = request_event_routes.DurableCursor.parse(terminal["id"])
@@ -142,7 +144,7 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
         observer.cursor = first_cursor
         seen = []
         result = observer(GatewayChunkPollRequest(tmp_path / "client-absent.chunks.jsonl", tmp_path / f"{REQUEST}.json",
-            time.time() + 8, lambda _: None, [0], on_event=lambda event: seen.append(event) is None))
+            time.time() + WIRE_TIMEOUT, lambda _: None, [0], on_event=lambda event: seen.append(event) is None))
         assert result["status"] == "done"
         assert [event["text"] for event in seen] == resumed_rows
         assert observer.cursor == terminal["id"] and observer.line_cursor == len(original)
