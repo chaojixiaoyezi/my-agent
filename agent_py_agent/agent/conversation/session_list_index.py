@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -16,15 +17,23 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
+from ..io.readonly_sqlite import readonly_sqlite_connection
+from ..io.sqlite_probe import _opened_sqlite_header
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
 from ..user_space.directory_paging import directory_page
 from .observation_index import _close_failed_factory
 
 _REBUILD_BATCH = 128
+# 展示游标只保留短时查询边界，过期后从首页重新建立。
+_LIST_CURSOR_TTL_SECONDS = 120
+# 一批展示最多读取的过滤键数及原文总量。
+_LIST_PAGE_MAX_KEYS = 100
+_LIST_PAGE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 # 列表投影建表结论缓存上限；键为 (路径, dev, ino, kind)，值为建表提交后的 schema_version，超出按 LRU 淘汰。
 _LIST_PROJECTION_DDL_MEMO_ENTRIES = 4096
 _LIST_PROJECTION_DDL_MEMO: OrderedDict[tuple[str, int, int, str], int] = OrderedDict()
@@ -75,7 +84,7 @@ class SessionListIndex:
         self.scope = hashlib.sha256(f"{self.root.resolve()}:{kind}".encode()).hexdigest()[:24]
 
     @contextmanager
-    def _connection(self, *, blocking=True, lock_held=False):
+    def _connection(self, *, blocking=True, lock_held=False, projection_page=False):
         ensure_private_dir(self.path.parent)
         guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=blocking)
         with guard:
@@ -86,8 +95,11 @@ class SessionListIndex:
             info = self.path.lstat()
             if info.st_nlink != 1:
                 raise ValueError("list projection hardlink rejected")
-            with scoped_connection(self.path, False, self._open_projection if blocking else lambda: self._open_projection(timeout=0),
-                                   rebuild_projection=self._projection_rebuild_proof) as conn:
+            if projection_page:
+                connect = partial(self._open_projection, timeout=0, projection_page=True)
+            else:
+                connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
+            with scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof) as conn:
                 try:
                     yield conn
                     conn.commit()
@@ -102,7 +114,7 @@ class SessionListIndex:
     #   同一 inode 建表已提交且 schema_version 未变时只跳过全部 CREATE；WAL 设置与 revision 种子写仍每次执行，
     #   保持“打开即进入写事务、首条语句即发现 meta/表结构损坏”的原合同。
     # 函数用途: 打开私有列表投影并补齐有界分页所需索引。
-    def _open_projection(self, *, timeout=5.0):
+    def _open_projection(self, *, timeout=5.0, projection_page=False):
         conn = connect_projection_sqlite(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
@@ -113,7 +125,11 @@ class SessionListIndex:
             except OSError:
                 key = None
             installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
-            conn.execute("PRAGMA journal_mode=WAL")
+            # 只读 SQLite 打开活跃 WAL 可能创建 -wal/-shm；写者迁移展示库，
+            # 只读页在首条 SQL 前验证当前文件头。pending 专用子类保留 WAL。
+            mode = "DELETE" if projection_page or self._projection_header()[18:20] == b"\x01\x01" else "WAL"
+            if conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0].lower() != mode.lower():
+                raise sqlite3.OperationalError("list projection journal mode did not change")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA cache_size=-1024")
             if not installed:
@@ -137,6 +153,11 @@ class SessionListIndex:
                         conn.execute("CREATE TABLE task_changes "
                                      "(path TEXT PRIMARY KEY, position INTEGER NOT NULL UNIQUE)")
                         conn.execute("DELETE FROM meta WHERE key IN ('task_change_epoch','task_change_source')")
+                    conn.execute("CREATE TABLE IF NOT EXISTS task_list_publications "
+                                 "(path TEXT PRIMARY KEY, position INTEGER NOT NULL, birth INTEGER NOT NULL, "
+                                 "deleted INTEGER NOT NULL, published_at REAL NOT NULL)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS task_list_tombstones "
+                                 "ON task_list_publications(published_at,path) WHERE deleted=1")
                     conn.execute("CREATE TRIGGER IF NOT EXISTS task_change_entry_deleted AFTER DELETE ON entries BEGIN "
                                  "DELETE FROM task_changes WHERE path=OLD.path; END")
                 version = conn.execute("PRAGMA schema_version").fetchone()[0]
@@ -201,22 +222,38 @@ class SessionListIndex:
             if _stamp(path) != file_before or _stamp(self.root) != source_before:
                 self.publish(path, source_before=source_before, lock_held=True)
 
+    def _task_publication(self, conn, relative, *, deleted, already_indexed=False):
+        position = int(self._meta(conn, "task_change_position", "0")) + 1
+        conn.execute(
+            "INSERT INTO task_list_publications VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+            "position=excluded.position, birth=CASE WHEN task_list_publications.deleted=1 "
+            "THEN excluded.birth ELSE task_list_publications.birth END, deleted=excluded.deleted, "
+            "published_at=excluded.published_at",
+            (relative, position, 0 if already_indexed else position, int(deleted), time.time()),
+        )
+        if deleted:
+            conn.execute("DELETE FROM task_changes WHERE path=?", (relative,))
+        else:
+            conn.execute("INSERT INTO task_changes VALUES (?,?) ON CONFLICT(path) "
+                         "DO UPDATE SET position=excluded.position", (relative, position))
+        self._put_meta(conn, "task_change_position", position)
+
     def publish(self, path: Path, *, source_before=None, lock_held=False) -> None:
-        """Publish a canonical locator and record its latest change in the same transaction."""
+        """在原定位事务中发布规范变更及可排序水位。"""
         with self._connection(lock_held=lock_held) as conn:
-            self._record(conn, path, int(self._meta(conn, "generation", "0")))
+            generation = int(self._meta(conn, "generation", "0"))
+            known = self._tracks_task_changes and conn.execute(
+                "SELECT 1 FROM entries WHERE path=?", (path.name,)
+            ).fetchone() is not None
+            self._record(conn, path, generation)
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
             if not self._tracks_task_changes:
                 return
             source = _stamp(self.root)
-            position = int(self._meta(conn, "task_change_position", "0")) + 1
-            if path.exists():
-                conn.execute("INSERT INTO task_changes VALUES (?,?) ON CONFLICT(path) "
-                             "DO UPDATE SET position=excluded.position", (path.name, position))
-            self._put_meta(conn, "task_change_position", position)
-            if source_before is not None and self._meta(conn, "task_change_source") == source_before:
-                self._put_meta(conn, "task_change_source", source)
-                # A known replacement does not invalidate an in-progress list rebuild.
+            self._task_publication(conn, path.name, deleted=not path.exists(), already_indexed=known)
+            if source_before is not None:
+                if self._meta(conn, "task_change_source") == source_before:
+                    self._put_meta(conn, "task_change_source", source)
                 if self._meta(conn, "directory") == source_before:
                     self._put_meta(conn, "directory", source)
 
@@ -343,6 +380,12 @@ class SessionListIndex:
                     break
                 if budget is not None:
                     budget.charge(entries=1)
+                path = self.root / row[0]
+                if self._tracks_task_changes:
+                    if _stamp(path) != "missing":
+                        self._refresh_entry(conn, path, generation)
+                        continue
+                    self._task_publication(conn, row[0], deleted=True)
                 removed += conn.execute("DELETE FROM entries WHERE path=?", (row[0],)).rowcount
             if len(stale) == _REBUILD_BATCH:
                 complete = False
@@ -372,6 +415,8 @@ class SessionListIndex:
             if _stamp(path) != row["stamp"]:
                 if budget is not None and path.exists():
                     budget.charge(size=path.stat(follow_symlinks=False).st_size)
+                if self._tracks_task_changes and _stamp(path) == "missing":
+                    self._task_publication(conn, row["path"], deleted=True)
                 self._record(conn, path, int(self._meta(conn, "generation", "0")))
                 changed = True
         self._put_meta(conn, "probe_after", checked[-1]["path"] if checked else "")
@@ -379,9 +424,12 @@ class SessionListIndex:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision")) + 1)
         return changed
 
-    def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None) -> dict:
+    def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None,
+             projection_only: bool = False) -> dict:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("list limit must be 1..100")
+        if projection_only:
+            return self._published_pages([filter_key], limit=limit, cursor=cursor)[filter_key]
         with self._connection() as conn:
             complete = self._refresh(conn)
             revision = self._meta(conn, "revision", "0")
@@ -431,12 +479,16 @@ class SessionListIndex:
     #   键行用一条 filter_key IN (...) 窗口查询各取前 limit+1，空键行另取一次全局前 limit+1，按原排序合并。
     #   60-TUI 实测名册 N+1：每个助手一次独占锁+刷新，121/128 个 HTTP 工人卡在这里。
     # 函数用途: 一次取多个过滤键的首页，返回 {key: 与 page() 同形的页}。
-    def first_pages(self, filter_keys, *, limit: int = 50) -> dict:
+    def first_pages(self, filter_keys, *, limit: int = 50, projection_only: bool = False) -> dict:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("list limit must be 1..100")
         keys = list(dict.fromkeys(str(key) for key in filter_keys))
         if not keys:
             return {}
+        if projection_only:
+            if len(keys) > _LIST_PAGE_MAX_KEYS:
+                raise ValueError("list page accepts at most 100 filter keys")
+            return self._published_pages(keys, limit=limit)
         with self._connection() as conn:
             complete = self._refresh(conn)
             revision = self._meta(conn, "revision", "0")
@@ -482,6 +534,180 @@ class SessionListIndex:
             if any_changed:
                 self._put_meta(conn, "revision", int(revision) + 1)
             return pages
+    def refresh_page(self, *, budget) -> dict:
+        """维护方显式推进一片，不等待前台持有的索引写锁。"""
+        with self._connection(blocking=False, projection_page=True) as conn:
+            generation = self._meta(conn, "page_epoch")
+            if not generation:
+                self._put_meta(conn, "page_epoch", uuid.uuid4().hex)
+            complete = self._refresh(conn, budget=budget)
+            if self._tracks_task_changes and complete:
+                conn.execute(
+                    "DELETE FROM task_list_publications WHERE path IN (SELECT path FROM task_list_publications "
+                    "WHERE deleted=1 AND published_at<? ORDER BY published_at,path LIMIT ?)",
+                    (time.time() - _LIST_CURSOR_TTL_SECONDS, _REBUILD_BATCH),
+                )
+            return {"coverage": "complete" if complete else "partial",
+                    "generation": self._page_generation(conn),
+                    "publication_position": int(self._meta(conn, "task_change_position", "0"))}
+
+    def _page_generation(self, conn):
+        epoch = self._meta(conn, "page_epoch")
+        key = "generation" if self._tracks_task_changes else "revision"
+        return f"{epoch}:{self._meta(conn, key, '0')}"
+
+    def _projection_header(self):
+        if os.name == "nt":
+            with self.path.open("rb") as stream:
+                return stream.read(20)
+        return _opened_sqlite_header(self.path)
+
+    def _published_pages(self, keys, *, limit, cursor=None):
+        """从已完成的发布读取定位快照；原文复核不持有 SQLite 事务。"""
+        pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
+                       "generation": None, "publication_position": 0} for key in keys}
+        try:
+            if not self.path.is_file():
+                return pages
+            source = _stamp(self.root)
+            with readonly_sqlite_connection(self.path, blocking=False) as conn:
+                if self._projection_header()[18:20] != b"\x01\x01":
+                    return pages
+                conn.row_factory = sqlite3.Row
+                ticks_left = max(64, len(keys) * (limit + 1))
+                def meter():
+                    nonlocal ticks_left
+                    ticks_left -= 1
+                    return int(ticks_left <= 0)
+                conn.set_progress_handler(meter, 256)
+                conn.execute("BEGIN")
+                if not self._meta(conn, "page_epoch"):
+                    return pages
+                generation = self._page_generation(conn)
+                publication = int(self._meta(conn, "task_change_position", "0"))
+                complete = self._meta(conn, "complete") == "1"
+                stale = self._meta(conn, "directory") != source
+                rows_by_key = {}
+                now = time.time()
+                for key, page in pages.items():
+                    page.update(generation=generation, publication_position=publication)
+                    if source == "missing":
+                        page["coverage"] = "stale"
+                        continue
+                    boundary = self._page_boundary(cursor, key, generation, publication, now)
+                    if boundary is None:
+                        page["coverage"] = "expired"
+                        continue
+                    position, issued, after = boundary
+                    rows = self._read_page_rows(conn, key, after, position, limit + 1)
+                    rows_by_key[key] = (rows, position, issued)
+                    page["coverage"] = "stale" if stale else "complete" if complete else "partial"
+        except (OSError, sqlite3.Error) as error:
+            for page in pages.values():
+                page.update(coverage="unavailable", load_errors=[{
+                    "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+                    "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                }])
+            return pages
+
+        payloads = {}
+        remaining = _LIST_PAGE_SOURCE_MAX_BYTES
+        for key, (rows, position, issued) in rows_by_key.items():
+            page = pages[key]
+            last = None
+            has_more = len(rows) > limit
+            for row in rows[:limit]:
+                relative = row["path"]
+                path = self.root / relative
+                if relative not in payloads:
+                    try:
+                        parts = Path(relative).parts
+                        if (not parts or any(part in {".", ".."} for part in parts) or path.is_absolute()
+                                and not path.is_relative_to(self.root)
+                                or len(parts) != (2 if self.kind == "session" else 1)):
+                            raise ValueError("invalid list projection locator")
+                        if self.kind == "session" and not stat.S_ISDIR(path.parent.lstat().st_mode):
+                            raise ValueError("invalid list projection source parent")
+                        cost = path.lstat().st_size
+                        if cost > _LIST_PAGE_SOURCE_MAX_BYTES:
+                            stamp, payload = "oversized", {}
+                            error = {"code": "SESSION_LIST_SOURCE_TOO_LARGE", "path": str(path)}
+                        else:
+                            if cost > remaining:
+                                page["coverage"] = "partial"
+                                has_more = True
+                                break
+                            remaining -= cost
+                            stamp = _stamp(path)
+                            payload, error = self.reader(path) if stamp != "missing" else ({}, None)
+                            if _stamp(path) != stamp:
+                                stamp = "changed"
+                    except (OSError, ValueError):
+                        stamp, payload = "missing", {}
+                        error = {"code": "SESSION_LIST_SOURCE_CHANGED", "path": str(path)}
+                    payloads[relative] = (stamp, payload, error)
+                last = row
+                stamp, payload, error = payloads[relative]
+                if error:
+                    page["load_errors"].append(error)
+                    page["coverage"] = "partial"
+                elif stamp != row["stamp"]:
+                    page["coverage"] = "partial"
+                elif key is None or str(payload.get(self._filter_field()) or "") == key:
+                    page["items"].append(payload)
+            if last is not None and has_more:
+                value = [self.scope, generation, key, position, issued, last["sort_at"], last["path"]]
+                page["next_cursor"] = base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode()
+        try:
+            source_changed = _stamp(self.root) != source
+        except (OSError, ValueError):
+            source_changed = True
+        if source_changed:
+            for key in rows_by_key:
+                if pages[key]["coverage"] == "complete":
+                    pages[key]["coverage"] = "stale"
+        return pages
+
+    def _page_boundary(self, cursor, key, generation, publication, now):
+        if not cursor:
+            return publication, now, None
+        if type(cursor) is not str or len(cursor) > 4096:
+            raise ValueError("invalid list cursor")
+        try:
+            scope, epoch, filter_key, position, issued, sort_at, path = json.loads(
+                base64.urlsafe_b64decode(cursor.encode())
+            )
+            if (type(position) is not int or type(issued) not in (int, float)
+                    or type(sort_at) not in (int, float) or not math.isfinite(sort_at)
+                    or not isinstance(path, str)):
+                raise ValueError
+            if ([scope, epoch, filter_key] != [self.scope, generation, key]
+                    or not 0 <= position <= publication or not 0 <= now - issued <= _LIST_CURSOR_TTL_SECONDS):
+                return None
+            return position, issued, (sort_at, path)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("invalid list cursor") from None
+
+    def _read_page_rows(self, conn, key, after, position, limit):
+        # 每键单独沿排序索引 seek，空过滤键只承担原坏记录的诊断定位。
+        rows = []
+        for selected in (None,) if key is None else ("", key) if key else ("",):
+            where, args = [], []
+            if selected is not None:
+                where.append("filter_key=?")
+                args.append(selected)
+            if after is not None:
+                where.append("(sort_at,path)<(?,?)")
+                args.extend(after)
+            if self._tracks_task_changes:
+                where.append("COALESCE((SELECT birth FROM task_list_publications WHERE path=entries.path),0)<=?")
+                args.append(position)
+            sql = "SELECT * FROM entries"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            rows.extend(conn.execute(sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit)))
+        return sorted(rows, key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit]
+
     def artifact_tasks(self, artifact_id: str, *, limit: int = 2) -> dict:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""
         if self.kind != 'session_task' or type(limit) is not int or not 1 <= limit <= 10:

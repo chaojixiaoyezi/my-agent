@@ -719,15 +719,25 @@ class SessionTaskStore:
 
     # LLM: 与逐个 list_page(target_thread_id=..., limit=limit) 首页同义，只是共用一次索引连接与刷新。
     # 函数用途: 批量取多个目标会话的首个任务页，返回 {thread_id: 页}。
-    def list_first_pages(self, target_thread_ids, *, limit: int = 50) -> dict:
-        pages = self._list_index().first_pages(target_thread_ids, limit=limit)
+    def list_first_pages(self, target_thread_ids, *, limit: int = 50, projection_only: bool = False) -> dict:
+        index = self._list_index()
+        pages = (index.first_pages(target_thread_ids, limit=limit, projection_only=True) if projection_only
+                 else index.first_pages(target_thread_ids, limit=limit))
         return {key: {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
                 for key, page in pages.items()}
 
+    def refresh_list_index(self, *, budget) -> dict:
+        return self._list_index().refresh_page(budget=budget)
+
     def list_page(self, *, limit: int = 50, cursor: str | dict | None = None,
-                  target_thread_id: str | None = None, read_only: bool = False) -> dict:
+                  target_thread_id: str | None = None, read_only: bool = False,
+                  projection_only: bool = False) -> dict:
+        if read_only and projection_only:
+            raise ValueError("canonical and projection pagination cannot be combined")
         if not read_only:
-            page = self._list_index().page(limit=limit, cursor=cursor, filter_key=target_thread_id)
+            index = self._list_index()
+            page = (index.page(limit=limit, cursor=cursor, filter_key=target_thread_id, projection_only=True)
+                    if projection_only else index.page(limit=limit, cursor=cursor, filter_key=target_thread_id))
             return {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
         # 归档/退休检查可处在原短锁内；直接分页规范目录，不触发SQLite投影写入。
         from ..user_space.directory_paging import directory_page
