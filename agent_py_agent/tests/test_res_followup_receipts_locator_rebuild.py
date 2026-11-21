@@ -109,7 +109,12 @@ def test_reads_do_not_elect_a_rebuilder_and_maintenance_restores_exact_locator(s
     assert rebuilt.st_mode & 0o777 == 0o600
     for relative, expected in originals.items():
         assert archive.lookup_sealed_receipt(paths, relative) == expected
-        assert not (paths.root / relative).exists()
+        loose = paths.root / relative
+        if relative.endswith('.chunks.jsonl'):
+            # 未确认客户端和写入者清退时，封存后的 chunk 原件仍受保护。
+            assert loose.read_bytes() == expected
+        else:
+            assert not loose.exists()
     missing = read_json_file_report(paths.terminal / 'never-existed.json')
     assert missing.payload == {} and missing.load_error is None and not missing.lock_busy
     assert index.stat() == rebuilt
@@ -206,7 +211,8 @@ def test_healthy_locator_reads_without_electing_a_rebuilder(sealed):
     assert index.stat() == before and _cold_bytes(paths) == cold
 
 
-def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path):
+@pytest.mark.parametrize('index_damage', ['missing', 'corrupt'])
+def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, index_damage):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
@@ -225,14 +231,20 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path):
         path.unlink()
     paths.terminal.rmdir()
     _damage(index)
+    if index_damage == 'corrupt':
+        index.write_bytes(b'not a sqlite database')
 
     with _running_http(paths) as port:
         before = _tree(paths.root)
         for _ in range(2):
             status, pending = _get_json(port, '/result/request-a', user='admin')
-            assert status == 503 and pending['status'] == 'initializing'
-            assert pending['error_code'] == 'GATEWAY_ARCHIVE_INDEX_PENDING'
-            assert pending['effect_outcome'] == 'not_started' and pending['next_action']
+            if index_damage == 'missing':
+                assert status == 503 and pending['status'] == 'initializing'
+                assert pending['error_code'] == 'GATEWAY_ARCHIVE_INDEX_PENDING'
+                assert pending['effect_outcome'] == 'not_started' and pending['next_action']
+            else:
+                assert status == 500 and pending['error_code'] == 'GATEWAY_TERMINAL_RECORD_UNAVAILABLE'
+                assert pending['result_load_error']['error_type'] == 'DataCorruptionError'
             for key in ('request-a', 'unknown-request'):
                 status, denied = _get_json(port, f'/result/{key}', user='bob')
                 assert status == 403 and 'result_load_error' not in denied
@@ -241,13 +253,14 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path):
         for tick in range(len(LANE_BINDINGS)):
             assert run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False,
                                               quota_max_ms=1000, quota_max_entries=4096).ran
-            if index.is_file():
+            if index.is_file() and index.read_bytes().startswith(b'SQLite format 3\x00'):
                 break
         assert index.is_file() and not paths.terminal.exists()
         assert _cold_bytes(paths) == cold
         after = _tree(paths.root)
         status, terminal = _get_json(port, '/result/request-a', user='alice')
-        assert status == 200 and terminal['output'] == 'answer'
+        assert status == 200 and terminal['status'] == 'done' and terminal['ok']
+        assert _get_json(port, '/result/request-a', user='admin')[1]['output'] == 'answer'
         assert _get_json(port, '/result/request-a', user='bob')[0] == 403
         assert _get_json(port, '/result/unknown-request', user='admin')[0] == 404
         assert _tree(paths.root) == after
