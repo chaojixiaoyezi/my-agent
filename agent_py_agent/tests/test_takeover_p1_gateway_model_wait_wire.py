@@ -44,6 +44,9 @@ _TOOL = "wire-tool-effect-case"
 _EFFECT = "wire-effect.txt"
 _WAIT_SECONDS = 18
 _START_SECONDS = 45
+_OWNER_READY_SECONDS = 150
+_PROCESS_READY_SECONDS = 180
+_OWNER_READY_PROMPT = "wire-fixture-owner-initialization"
 _PROBE_TOOL = "my_agent_capability_probe"
 _OWNER_A_MODEL = "wire-local-wire-a"
 
@@ -65,6 +68,8 @@ class _LoopbackProvider:
         self.late_tool = late_tool
         self.tool_round = tool_round
         self.allow_followup = threading.Event()
+        self.preparing = threading.Event()
+        self.preparing.set()
         self.entered = threading.Event()
         self.release = threading.Event()
         self.finished = threading.Event()
@@ -81,6 +86,15 @@ class _LoopbackProvider:
         with self.event_path.open("a", encoding="utf-8") as output:
             output.write(json.dumps(event, ensure_ascii=False) + "\n")
         return event
+
+    def owner_ready(self, owner, request_id):
+        with self.lock:
+            self._record("fixture_owner_ready", owner=owner, request_id=request_id)
+
+    def fixture_ready(self):
+        with self.lock:
+            self._record("fixture_ready")
+            self.preparing.clear()
 
     def release_endpoint(self, reason):
         with self.lock:
@@ -117,11 +131,12 @@ class _LoopbackProvider:
                 body = json.dumps(user, ensure_ascii=False)
                 tools = {item["function"]["name"] for item in payload.get("tools", ())}
                 probe_request = tools == {_PROBE_TOOL}
-                owner_a = payload["model"] == _OWNER_A_MODEL and not probe.allow_followup.is_set()
+                business_request = not probe_request and not probe.preparing.is_set()
+                owner_a = business_request and payload["model"] == _OWNER_A_MODEL and not probe.allow_followup.is_set()
                 tool_case = owner_a and probe.tool_round
                 returned_tool = tool_case and any(msg.get("role") == "tool" for msg in payload["messages"])
                 held = not probe_request and owner_a and (not tool_case or returned_tool)
-                if not probe_request:
+                if business_request:
                     probe.business_entered(held, payload)
                 if held and not probe.release.wait(35):
                     try:
@@ -162,7 +177,7 @@ class _LoopbackProvider:
                     # 停止已断开真实连接时，端点仍完成原物理尝试。
                     exit_reason = "client_disconnected"
                 finally:
-                    if not probe_request:
+                    if business_request:
                         probe.business_exited(held, payload["model"], exit_reason)
 
             def log_message(self, *_args):
@@ -192,7 +207,7 @@ class _GatewayWire:
         assert code == 202, data
         return data["request_id"]
 
-    def wait_result(self, owner, request_id):
+    def wait_result(self, owner, request_id, *, seconds=_WAIT_SECONDS):
         def read():
             code, payload = self.request(owner, "GET", f"/result/{request_id}")
             if code == 200:
@@ -200,7 +215,7 @@ class _GatewayWire:
             assert code in (202, 404), payload
             return None
 
-        return _until(read, f"{owner} 原请求终态")
+        return _until(read, f"{owner} 原请求终态", seconds=seconds)
 
     def wait_model_closeout(self, owner, request_id):
         def read():
@@ -304,11 +319,22 @@ def _pause_native_unwind(monkeypatch, fake):
         finally:
             options = kwargs.get("request_options")
             if (self.model_name == _OWNER_A_MODEL and not fake.allow_followup.is_set()
-                    and not getattr(options, "is_probe", False)):
+                    and not fake.preparing.is_set() and not getattr(options, "is_probe", False)):
                 fake.unwind_entered.set()
                 fake.release_unwind.wait(35)
 
     monkeypatch.setattr(OpenAICompatibleBackend, "generate", hold_after_real_transport)
+
+
+def _prepare_real_owner_context(client, fake):
+    # 真 Gateway 按原 owner/conversation 初始化并切实完成两个独立请求。
+    # 冷阶段的请求和能力探针不计入下面的模型等待、物理端点或停止证据。
+    for owner in ("wire-a", "wire-b"):
+        request_id = client.ask(owner, _OWNER_READY_PROMPT)
+        result = client.wait_result(owner, request_id, seconds=_OWNER_READY_SECONDS)
+        assert result["status"] == "done" and _REPLY in result["response"], (owner, result)
+        fake.owner_ready(owner, request_id)
+    fake.fixture_ready()
 
 
 @contextmanager
@@ -322,6 +348,7 @@ def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pa
         agent = _agent(tmp_path, base, short_deadline=short_deadline)
         with _serve_gateway(agent, tmp_path) as client:
             try:
+                _prepare_real_owner_context(client, fake)
                 yield client, fake
             finally:
                 fake.release_endpoint("test_cleanup")
@@ -467,7 +494,7 @@ def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):
             patch.setattr(WriteFileTool, "execute", after_real_effect)
         with _serve_gateway(agent, tmp_path) as client:
             ready.send((client.port, client.token, client.paths))
-            shutdown.wait(75)
+            shutdown.wait(380)
 
 
 @contextmanager
@@ -479,7 +506,7 @@ def _spawn_gateway(tmp_path, base, *, setup):
     process.start()
     writer.close()
     try:
-        assert reader.poll(_START_SECONDS), f"Gateway 子进程未发表监听信息，exit={process.exitcode}"
+        assert reader.poll(_PROCESS_READY_SECONDS), f"冷启动阶段的 Gateway 子进程未发表监听信息，exit={process.exitcode}"
         yield _GatewayWire(*reader.recv()), process, landed
     finally:
         reader.close()
@@ -494,6 +521,7 @@ def _spawn_gateway(tmp_path, base, *, setup):
 def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
     with _provider(tmp_path, tool_round=True) as (base, fake):
         with _spawn_gateway(tmp_path, base, setup=True) as (client, original, landed):
+            _prepare_real_owner_context(client, fake)
             turn = client.ask("wire-a", _TOOL)
             assert landed.wait(_WAIT_SECONDS), "原真实文件副作用尚未到达结果未返回检查点"
             effects = list(tmp_path.rglob(_EFFECT))
