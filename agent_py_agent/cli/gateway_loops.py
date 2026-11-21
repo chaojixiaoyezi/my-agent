@@ -21,7 +21,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from operator import attrgetter
@@ -234,13 +234,22 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
         lanes = _start_dispatcher_maintenance_lanes(dispatcher)
         stage = "gateway_request_loop.run"
         try:
-            _run_request_dispatch(dispatcher, stop_event)
-        finally:
-            sweeper_stop.set()
-            if lanes is not None:
-                lanes.stop(_MAINTENANCE_LANE_JOIN_SECONDS)
-            if sweeper_thread is not None:
-                sweeper_thread.join(timeout=2)
+            try:
+                _run_request_dispatch(dispatcher, stop_event)
+            finally:
+                sweeper_stop.set()
+                if lanes is not None:
+                    lanes.stop(_MAINTENANCE_LANE_JOIN_SECONDS)
+                if sweeper_thread is not None:
+                    sweeper_thread.join(timeout=2)
+        except BaseException:
+            # 仍需收原执行责任；排空出错不覆盖派发首因。
+            try:
+                dispatcher.shutdown()
+            except BaseException as shutdown_error:
+                _print_gateway_loop_error("gateway_request_pool.shutdown_after_dispatch_error", "dispatcher",
+                                          shutdown_error)
+            raise
         stage = "gateway_request_pool.shutdown"
         dispatcher.shutdown()
     except Exception as exc:
@@ -850,6 +859,11 @@ class _RequestDispatcher:
             self._admission_gate = coordinator_admission_gate(self.bootstrap_agent, self.paths, context)
             if self._drain_runtime is not None:
                 self._drain_runtime.retain_admission(self._admission_gate)
+        self._continuations = None
+        if self._admission_gate is None and self._drain_runtime is None:
+            from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+            self._continuations = GatewayRequestContinuations(self._executor)
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
         # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。
@@ -1174,7 +1188,12 @@ class _RequestDispatcher:
     # 函数用途: 提交原请求并保留准确完成对象，提交失败仍沿原资源责任。
     def _submit(self, claim: GatewayClaim, user_key: str, conversation_key: str) -> None:
         try:
-            future = self._executor.submit(self._execute, claim, user_key, conversation_key)
+            if self._continuations is None:
+                future = self._executor.submit(self._execute, claim, user_key, conversation_key)
+            else:
+                future = self._continuations.submit(
+                    claim, lambda: self._execute_steps(claim, user_key, conversation_key),
+                )
             with self._future_gate:
                 self._request_futures[future] = (claim, user_key, conversation_key)
         except BaseException as error:
@@ -1183,15 +1202,32 @@ class _RequestDispatcher:
             raise
 
 
-    # LLM: 冻结C上下文覆盖正常执行和异常终结；Count0沿原初始化失败收口，不取C来源或提前依赖bootstrap对象；finally不释放持久预留。
-    # LLM: 原native或携其债务的outer链同对象交原Future，不能吞成普通terminalize；查链不授终态，原计数释放不同于持久P3释放。
-    # 函数用途: 执行准确原claim，实际未结由原Future核收，不重新选择owner。
     def _execute(self, claim: GatewayClaim, user_key: str, conversation_key: str) -> None:
         from ..agent.observability.concurrency_metrics import gateway_worker_busy
 
+        gateway_worker_busy(1)
+        try:
+            with self._request_execution_scope(claim, user_key, conversation_key) as agent:
+                _process_claimed_gateway_request_path(
+                    agent, self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
+                )
+        finally:
+            gateway_worker_busy(-1)
+
+    def _execute_steps(self, claim: GatewayClaim, user_key: str, conversation_key: str):
+        from ..agent.gateway_parts.request_worker import _process_claimed_gateway_request_path_steps
+
+        # 逻辑请求占位沿原 claim 跨等待保留；执行器只承接实际运行的片。
+        with self._request_execution_scope(claim, user_key, conversation_key) as agent:
+            return (yield from _process_claimed_gateway_request_path_steps(
+                agent, self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
+            ))
+
+    @contextmanager
+    def _request_execution_scope(self, claim: GatewayClaim, user_key: str, conversation_key: str):
+        """复用同一原请求的 owner、终结栅栏与逻辑准入释放。"""
         agent = None
         processing_path = claim.path
-        gateway_worker_busy(1)
         try:
             scope = nullcontext()
             if self._admission_gate is not None:
@@ -1203,13 +1239,7 @@ class _RequestDispatcher:
             with scope:
                 try:
                     agent = self._thread_agent()
-                    _process_claimed_gateway_request_path(
-                        agent,
-                        self.paths,
-                        processing_path,
-                        f"gw-exec-{threading.get_ident()}",
-                        claim=claim,
-                    )
+                    yield agent
                 except Exception as exc:
                     from ..agent.conversation.agent_tool_approval import (
                         find_approval_retirement_error,
@@ -1234,7 +1264,6 @@ class _RequestDispatcher:
                             terminalize_exc,
                         )
         finally:
-            gateway_worker_busy(-1)
             admission.release(user_key, conversation_key=conversation_key)
 
 
@@ -1243,9 +1272,11 @@ class _RequestDispatcher:
     def _thread_agent(self) -> SimpleAgent:
         return self.bootstrap_agent
 
-    # LLM: 只关闭原executor出生；原native异常链也须保原outer对象，shutdown不等文件锁，不以线程池退出代替业务终态核收。
-    # 函数用途: 停止原请求池并核收已经返回的义务，不以线程池shutdown冒充清理完成。
     def shutdown(self) -> None:
+        if self._continuations is not None:
+            # 原 Gateway join 持有总停机预算。尚有物理模型调用时保留本循环为存活证据，
+            # 且继续接受对原请求的关停片，不能提前关 executor 造成执行义务丢失。
+            self._continuations.drain().result()
         self._executor.shutdown(wait=False)
         self._collect_request_futures()
         with self._future_gate:
