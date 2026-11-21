@@ -202,6 +202,11 @@ class ObservationStore:
         self._handled_cache_data: dict[str, float] = {}
         self._shard_main_events_cache: OrderedDict[str, tuple[list, tuple[int, int, int, int], tuple[ObservationEvent, ...]]] = OrderedDict()
 
+    def planning_pending_page(
+        self, *, limit: int, after: tuple[float, str] | None = None,
+    ) -> tuple[list[ObservationEvent], tuple[float, str] | None]:
+        return self._index.planning_pending_page(limit, after=after)
+
     # LLM: Observation append owns its ledger row and activity time only; other thread fields are
     # preserved by the atomic latest-record updater.
     # 函数用途: 追加后台观察事件，并安全刷新活动时间而不覆盖任务、压缩或通道状态。

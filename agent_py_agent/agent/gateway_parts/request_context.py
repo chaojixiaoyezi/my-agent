@@ -5,9 +5,11 @@
 # 模块用途: 准备会话与目录事实并冻结同源压缩历史；补交历史、索引与模型调用保持原权限。
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -49,7 +51,7 @@ from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
-from ..runtime_errors import runtime_error_report
+from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
 from .history_ledger import GatewayHistoryLedger
 from .stream_events import CONTEXT_USAGE_SCHEMA
@@ -64,16 +66,14 @@ logger = logging.getLogger(__name__)
 
 # 上下文最近任务工作区最多保留 4 个：只给模型最近几个可续做的现场。
 _MAX_RECENT_TASK_WORKSPACES_COUNT = 4
-# 后台单次去重索引追平（同一线程连续多片）的墙钟上限：与原请求内修复循环的 30 秒同一刻度，超时留给下一次调度续做。
-_BACKGROUND_REPAIR_BUDGET_SECONDS = 30.0
-# 只读核验读修复账本的 SQLite 忙等上限：读不到就按“未核验”处理，绝不在请求路径上久等写锁。
-_LEDGER_READ_TIMEOUT_SECONDS = 0.25
-
-# 后台去重索引追平执行者的单飞状态：键为 (存储根, 线程)；全部只在 _HISTORY_REPAIR_LOCK 下读写。
+_HISTORY_REPAIR_LIMIT = 1024
+_HISTORY_REPAIR_ENTRIES = 128
+_HISTORY_REPAIR_SLICE_SECONDS = 0.1
+_LEDGER_READ_TIMEOUT_SECONDS = 0.02
 _HISTORY_REPAIR_LOCK = threading.Lock()
 _HISTORY_REPAIR_QUEUE: OrderedDict[tuple[str, str], object] = OrderedDict()
 _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
-_HISTORY_REPAIR_WORKER: threading.Thread | None = None
+_HISTORY_LEGACY_VERIFIED: OrderedDict[str, tuple] = OrderedDict()
 _HISTORY_REPAIR_IDLE = threading.Condition(_HISTORY_REPAIR_LOCK)
 
 # 只用于表达读取窗口范围的提示码，不算上下文降级，不触发 GATEWAY_CONTEXT_DEGRADED 告警。
@@ -98,7 +98,6 @@ class GatewayAskRunContext:
 
 def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
     """只读取当前准入请求，按宿主冻结的 owner 和会话归属确认用户回合。"""
-    from ..runtime_errors import DataCorruptionError
     from .io import read_json_file_report
     from .multiprocess_admission import (
         _read_reservation,
@@ -205,6 +204,7 @@ class GatewayWorkspaceSelection:
 @dataclass(frozen=True)
 class GatewayConversationContext:
     history_repair_progress: dict[str, object] = field(default_factory=dict, kw_only=True, repr=False)
+    history_revision: tuple | None = field(default=None, kw_only=True, repr=False)
     thread_id: str = ""
     cwd: str = ""
     runtime_workspace_roots: tuple[str, ...] = ()
@@ -400,163 +400,172 @@ def preflight_gateway_conversation(
     )
 
 
-# LLM: 60TUI-2.5：请求路径不再同步运行历史修复循环（原 30 秒切片循环与账本排他锁都在这里，60 TUI 时单步 14 秒）。
-#   先无锁只读核验：没有待补交修复即按已核验原文继续（完整覆盖），去重索引未追平时交后台单飞追平。有待补交或读不清时
-#   本轮按已持久的原文继续并登记 history_repair_pending 部分覆盖原因（reason 为具体原因码），待补交行不在后台写回：
-#   用户消息落账时的原有界片照旧导入、写回并据本片写回或旧格式目录戳变化检出 CONTEXT_CHANGED，重排后重载，主模型
-#   不会带着缺行的上下文运行。不读请求 JSON，不触发其它重建。
-# 函数用途: 返回本轮读取历史所依据的修复进度；核验不过时登记部分覆盖原因，只把去重索引追平交后台，不在请求内修复。
-def _repair_gateway_history(store, thread_id, load_errors):
-    verified, cause = _verified_history_progress(store, thread_id)
+def _repair_gateway_history(store, thread_id, load_errors, *, revision=None):
+    verified, cause = _verified_history_progress(store, thread_id, revision=revision)
     if verified is not None:
-        if verified.get("index_ready") is not True:
-            # 读取已完整；只把去重索引追平交后台，让本轮稍后的落账能直接去重提交。
+        if not verified["index_ready"]:
             _schedule_history_repair(store, thread_id)
         return verified
-    # 落账片要先有追平的索引才能写回待补交行；先交后台追平，缩短落账片在账本锁内的时间。
-    _schedule_history_repair(store, thread_id)
+    enqueued = _schedule_history_repair(store, thread_id)
     _degrade(load_errors, {
-        "code": "history_repair_pending", "context": "gateway.conversation.history_repair", "coverage": "partial",
-        "reason": cause,
+        "code": "history_repair_pending", "context": "gateway.conversation.history_repair",
+        "coverage": "partial", "reason": cause,
     })
-    root = getattr(getattr(store, "storage", None), "root", None)
-    stamp = request_history._legacy_source_stamp(Path(root) / "message_repairs") if root is not None else None
-    return {"repair_thread_id": thread_id, "legacy_source_stamp": stamp, "repairs_remaining": True,
-            "repair_error": False, "verified_read_only": False, "history_repair_deferred": True,
-            "history_repair_cause": cause}
+    return {"repair_thread_id": thread_id, "repairs_remaining": True,
+            "verified_read_only": False, "history_repair_cause": cause,
+            "history_repair_enqueued": enqueued}
 
 
-# LLM: 只读：不取账本 flock、不开写事务、不封尾、不导入或删除修复包；读不清（锁忙、坏库、目录不可读）一律按未核验，
-#   由调用方报告部分覆盖，不能把读不清当成完整。去重索引是否追平不影响读取完整性，只如实放进 index_ready（未追平时调用方
-#   交后台追平，供本轮稍后的落账直接去重）；legacy_source_stamp 与原修复进度同口径，供用户消息落账比较。
-# 函数用途: 无锁核对某线程是否还有待补交的历史修复；返回 (已核验进度或 None, 未核验原因码)。
-def _verified_history_progress(store: object, thread_id: str) -> tuple[dict[str, object] | None, str]:
+def _verified_history_progress(store, thread_id, *, revision=None):
     root = getattr(getattr(store, "storage", None), "root", None)
     if root is None or not thread_id:
         return None, "history_state_unreadable"
     repair_dir = Path(root) / "message_repairs"
     try:
         stamp = request_history._legacy_source_stamp(repair_dir)
-        if stamp is not None and _legacy_repairs_present(repair_dir):
-            return None, "legacy_repairs_pending"
+        with _HISTORY_REPAIR_LOCK:
+            verified_stamp = _HISTORY_LEGACY_VERIFIED.get(str(root))
+        if stamp is not None and stamp != verified_stamp:
+            legacy = _legacy_repairs_present(repair_dir)
+            if legacy is not False:
+                return None, "legacy_scan_unverified" if legacy is None else "legacy_repairs_pending"
+        raw_path = store.storage.message_path(thread_id)
+        try:
+            with raw_path.open("rb") as hot:
+                if hot.seek(0, os.SEEK_END) and hot.seek(-1, os.SEEK_END) >= 0 and hot.read(1) != b"\n":
+                    return None, "transcript_tail_unsealed"
+        except FileNotFoundError:
+            pass
         ledger = GatewayHistoryLedger(store)
-        pending, coverage = _ledger_read_state(ledger.path, thread_id) if ledger.path.exists() else (False, None)
+        pending, coverage = _ledger_read_state(ledger.path, thread_id)
         if pending:
             return None, "queued_repairs_pending"
-        index_ready = coverage is not None and tuple(coverage) == tuple(ledger._snapshot(thread_id))
-    except (OSError, sqlite3.Error):
+        if request_history._legacy_source_stamp(repair_dir) != stamp:
+            return None, "legacy_source_changed"
+        revision = store.messages.history_revision(thread_id) if revision is None else revision
+        manifest, hot = revision
+        index_ready = (
+            (not manifest and not hot)
+            or (hot is not None and coverage is not None and coverage[2] == json.dumps(hot[2:]))
+        )
+    except (OSError, sqlite3.Error, DataCorruptionError):
         return None, "history_state_unreadable"
-    return {
-        "repair_thread_id": thread_id, "legacy_complete": True, "legacy_source_stamp": stamp,
-        "legacy_entries_advanced": 0, "repairs_imported": 0, "repairs_consumed": 0, "transcript_appended": 0,
-        "repairs_remaining": False, "index_ready": index_ready, "repair_error": False, "repair_error_code": "",
-        "visited_entries": 0, "visited_bytes": 0, "verified_read_only": True,
-    }, ""
+    return {"repair_thread_id": thread_id, "legacy_complete": True, "legacy_source_stamp": stamp,
+            "repairs_remaining": False, "index_ready": index_ready, "repair_error": False,
+            "verified_read_only": True}, ""
 
 
-# LLM: 与 legacy_repair_page 同一判据：目录下直接的 *.json 常规文件才是待导入修复包，隔离子目录等其它项不算。
-# 函数用途: 判断旧格式修复目录里是否还有待导入的修复包，看到第一个就停。
-def _legacy_repairs_present(repair_dir: Path) -> bool:
-    try:
-        with os.scandir(repair_dir) as entries:
-            for entry in entries:
-                if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
-                    return True
-    except FileNotFoundError:
-        return False
+def _legacy_repairs_present(repair_dir: Path) -> bool | None:
+    deadline = time.monotonic() + _LEDGER_READ_TIMEOUT_SECONDS
+    with os.scandir(repair_dir) as entries:
+        for index, entry in enumerate(entries):
+            if index >= _HISTORY_REPAIR_ENTRIES or time.monotonic() >= deadline:
+                return None
+            if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                return True
     return False
 
 
-# LLM: URI 只读打开（WAL 下读者不等写者），一个连接读待补交与覆盖行；表缺失视为空账本，其余 SQLite 错误原样上抛
-#   给核验方按未核验处理。覆盖行与 GatewayHistoryLedger.catch_up 的有效判据同一组字段（identity、cursor、stamp）。
-# 函数用途: 只读查询修复账本里该线程是否还有待补交消息，并取其去重索引覆盖行。
-def _ledger_read_state(path: Path, thread_id: str) -> tuple[bool, tuple[object, ...] | None]:
-    uri = f"{path.resolve().as_uri()}?mode=ro"
+def _ledger_read_state(path: Path, thread_id: str):
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return False, None
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise DataCorruptionError("GATEWAY_HISTORY_LEDGER_UNSAFE: regular single-link file required")
+    # 无 WAL 时用 immutable 保证 SQLite 不会在核验期间创建 WAL 或共享内存。
+    # WAL 存在时必须读其已提交事务；缺共享内存文件的窗口交给维护。
+    wal, shm = (Path(str(path) + extension) for extension in ("-wal", "-shm"))
+    live_wal = wal.exists()
+    if live_wal and not shm.exists():
+        raise OSError("history WAL without a verified shared-memory file")
+    uri = path.absolute().as_uri() + ("?mode=ro" if live_wal else "?mode=ro&immutable=1")
     with closing(sqlite3.connect(uri, uri=True, timeout=_LEDGER_READ_TIMEOUT_SECONDS,
                                  factory=sqlite_connection_factory())) as conn:
-        try:
-            pending = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()
-            coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,)).fetchone()
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc):
-                return False, None
-            raise
+        conn.execute("BEGIN")
+        pending = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()
+        coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,)).fetchone()
+    after = path.lstat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or (
+            not live_wal and wal.exists()):
+        raise OSError("history repair ledger changed during verification")
     return pending is not None, coverage
 
 
-# LLM: 单飞：同一 (存储根, 线程) 已排队时只合并不重复；正在追平时只合并成一次后续补跑（追平中途新落的原文不会
-#   因“已在跑”被漏掉），同一线程永不并发。全进程只有一个后台执行者按 FIFO 串行追平（各线程追平本来就在同一账本锁上
-#   串行，多开线程只会排队）。不阻塞调用方、不在调用方线程里做任何修复。只由上下文准备调用，读接口不调用。
-# 函数用途: 把某线程的去重索引追平交给后台单飞执行者，返回本次是否新排队。
-def _schedule_history_repair(store: object, thread_id: str) -> bool:
-    global _HISTORY_REPAIR_WORKER
+def _schedule_history_repair(store, thread_id):
     root = getattr(getattr(store, "storage", None), "root", None)
     if root is None or not thread_id:
         return False
     key = (str(root), str(thread_id))
     with _HISTORY_REPAIR_LOCK:
-        if key in _HISTORY_REPAIR_QUEUE:
+        if key in _HISTORY_REPAIR_QUEUE or key in _HISTORY_REPAIR_RUNNING:
+            return True
+        if len(_HISTORY_REPAIR_QUEUE) >= _HISTORY_REPAIR_LIMIT:
             return False
         _HISTORY_REPAIR_QUEUE[key] = store
-        if _HISTORY_REPAIR_WORKER is None or not _HISTORY_REPAIR_WORKER.is_alive():
-            _HISTORY_REPAIR_WORKER = threading.Thread(
-                target=_drain_history_repairs, name="gateway-history-repair", daemon=True)
-            _HISTORY_REPAIR_WORKER.start()
-    return True
+        return True
 
 
-# LLM: 执行者自己出队、追平、出栈；队列空时登记退出并唤醒等待空闲的观察者。单个线程失败只记日志，不影响其它线程。
-# 函数用途: 后台按序执行排队的线程去重索引追平，直到队列为空。
-def _drain_history_repairs() -> None:
-    global _HISTORY_REPAIR_WORKER
-    while True:
-        with _HISTORY_REPAIR_LOCK:
-            if not _HISTORY_REPAIR_QUEUE:
-                _HISTORY_REPAIR_WORKER = None
-                _HISTORY_REPAIR_IDLE.notify_all()
-                return
-            key, store = _HISTORY_REPAIR_QUEUE.popitem(last=False)
+def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
+    """只从独立维护车道消费有界通知，每个根每拍至多执行一片。"""
+    with _HISTORY_REPAIR_LOCK:
+        jobs = []
+        roots = {key[0] for key in _HISTORY_REPAIR_RUNNING}
+        for key, store in _HISTORY_REPAIR_QUEUE.items():
+            if len(jobs) >= max(0, limit):
+                break
+            if key[0] not in roots:
+                jobs.append((key, store))
+                roots.add(key[0])
+        for key, _ in jobs:
+            del _HISTORY_REPAIR_QUEUE[key]
             _HISTORY_REPAIR_RUNNING.add(key)
+    for key, store in jobs:
+        retry = False
         try:
-            _catch_up_history_index(store, key[1])
-        except Exception:  # noqa: BLE001 - 后台追平失败不能杀死执行者；原文仍权威，落账片照旧追平
+            progress = _catch_up_history_index(store, key[1])
+            retry = progress.get("repair_error_code") in {"BlockingIOError", "TimeoutError", "OperationalError"}
+            if progress.get("legacy_complete") and progress.get("legacy_source_stamp") is not None:
+                with _HISTORY_REPAIR_LOCK:
+                    _HISTORY_LEGACY_VERIFIED[key[0]] = progress["legacy_source_stamp"]
+                    _HISTORY_LEGACY_VERIFIED.move_to_end(key[0])
+                    if len(_HISTORY_LEGACY_VERIFIED) > _HISTORY_REPAIR_LIMIT:
+                        _HISTORY_LEGACY_VERIFIED.popitem(last=False)
+            if not retry and not request_history.history_repair_ready(progress):
+                from .request_errors import GatewayHistoryPreparationPending
+
+                retry = GatewayHistoryPreparationPending({}, key[1], progress).progressed
+        except (BlockingIOError, TimeoutError, sqlite3.OperationalError):
+            retry = True
+        except Exception:
             logger.warning("GATEWAY_HISTORY_BACKGROUND_REPAIR_FAILED thread=%s", key[1], exc_info=True)
         finally:
             with _HISTORY_REPAIR_LOCK:
                 _HISTORY_REPAIR_RUNNING.discard(key)
+                if retry and len(_HISTORY_REPAIR_QUEUE) < _HISTORY_REPAIR_LIMIT:
+                    _HISTORY_REPAIR_QUEUE[key] = store
+                _HISTORY_REPAIR_IDLE.notify_all()
+    return len(jobs)
 
 
-# LLM: 后台只追平去重索引（账本 coverage/facts 两表），不封尾、不导入旧格式修复包、不把待补交行写回原文：落账检测只认
-#   落账片自己的写回与旧格式目录戳，后台写回会让已加载上下文的请求带着缺行上下文放行（账本待补交行）或被误判
-#   CONTEXT_CHANGED 失败（旧格式包），所以改正文的修复仍由落账时的原有界片完成。与原修复循环同一停止判据：追平、
-#   无结构化推进或用完后台预算即停；读写错误由执行者记日志后放弃本次。
-# 函数用途: 连续执行一个线程的有界去重索引追平片，直到追平、不再推进或用完后台预算。
-def _catch_up_history_index(store: object, thread_id: str) -> dict[str, object]:
-    from .request_errors import GatewayHistoryPreparationPending
-
+def _catch_up_history_index(store, thread_id):
+    progress: dict[str, object] = {}
     ledger = GatewayHistoryLedger(store)
-    deadline = time.monotonic() + _BACKGROUND_REPAIR_BUDGET_SECONDS
-    while True:
-        progress: dict[str, object] = {}
-        with ledger.connection() as conn:
-            ready = ledger.catch_up(conn, thread_id, progress=progress)
-        if (ready or not GatewayHistoryPreparationPending({}, thread_id, progress).progressed
-                or time.monotonic() >= deadline):
-            return progress
+    deadline = time.monotonic() + _HISTORY_REPAIR_SLICE_SECONDS
+    with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
+        request_history._repair_gateway_conversation_messages(
+            store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,
+            deadline=deadline, connection=conn, blocking=False,
+        )
+    return progress
 
 
-# LLM: 只供诊断与测试等待后台执行者排空；不改变队列，也不触发追平或修复。
-# 函数用途: 等待后台历史修复执行者空闲，返回是否在时限内空闲。
 def history_repair_worker_idle(timeout_seconds: float) -> bool:
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-    with _HISTORY_REPAIR_LOCK:
-        while (_HISTORY_REPAIR_QUEUE or _HISTORY_REPAIR_RUNNING
-               or (_HISTORY_REPAIR_WORKER is not None and _HISTORY_REPAIR_WORKER.is_alive())):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            _HISTORY_REPAIR_IDLE.wait(remaining)
-        return True
+    with _HISTORY_REPAIR_IDLE:
+        return _HISTORY_REPAIR_IDLE.wait_for(lambda: not (_HISTORY_REPAIR_QUEUE or _HISTORY_REPAIR_RUNNING),
+                                            timeout=max(0.0, deadline - time.monotonic()))
 
 
 # LLM: 只投影结构化字段（来源、错误码、错误类型、覆盖），不带消息正文或路径；与 GATEWAY_CONTEXT_DEGRADED 同一筛选口径。
@@ -613,20 +622,25 @@ def gateway_conversation_context(
     _bind_gateway_stream_identity(inputs, thread, include_model=True)
     steps: dict[str, float] = {}
     with _measure_context_prep_step(steps, "repair"):
-        repair_progress = _repair_gateway_history(store, thread.thread_id, load_errors)
-    if inputs.on_thread_loaded is not None and not force_compact:
-        inputs.on_thread_loaded(thread)
+        revision = store.messages.history_revision(thread.thread_id)
+        repair_progress = _repair_gateway_history(store, thread.thread_id, load_errors, revision=revision)
     scope = conversation_scope(agent, thread, spec)
-    with _measure_context_prep_step(steps, "index"):
-        request_history.ensure_gateway_conversation_index(agent, store, thread.thread_id)
     with _measure_context_prep_step(steps, "compact_load"):
         thread, history_rows, _history_token_budget, recent_operation_evidence, compact_source, compact_context = (
             _load_gateway_compact_context(
-                inputs,
+                replace(inputs, defer_compact=True),
                 store,
                 thread,
                 force=force_compact,
             )
+        )
+    if store.messages.history_revision(thread.thread_id) != revision:
+        repair_progress.update(verified_read_only=False, history_repair_cause="canonical_history_changed")
+        _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",
+                               "context": "gateway.conversation.history_repair"})
+    if not inputs.defer_compact and repair_progress.get("verified_read_only"):
+        thread, history_rows, _history_token_budget, recent_operation_evidence, compact_source, compact_context = (
+            _load_gateway_compact_context(inputs, store, thread, force=force_compact, loaded=compact_source)
         )
     from ..conversation.technical_continuation import active_user_input_yield_parked_task_id
 
@@ -668,6 +682,13 @@ def gateway_conversation_context(
             workspace_task,
             load_errors,
         )
+    if store.messages.history_revision(thread.thread_id) != revision:
+        history_source = compact_source = None
+        repair_progress.update(verified_read_only=False, history_repair_cause="canonical_history_changed")
+        _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",
+                               "context": "gateway.conversation.history_repair"})
+    if inputs.on_thread_loaded is not None and not force_compact and repair_progress.get("verified_read_only"):
+        inputs.on_thread_loaded(thread)
     partial_reasons = _partial_coverage_reasons(load_errors.warnings)
     if partial_reasons:
         sources = sorted({reason["source"] for reason in partial_reasons})
@@ -696,6 +717,7 @@ def gateway_conversation_context(
         ),
         learning_source=_gateway_effective_learning_source(agent, thread),
         history_repair_progress=repair_progress,
+        history_revision=revision,
         compact_summary=compact_context.view.summary,
         compact_operation_evidence=dict(compact_context.view.operation_evidence),
         compact_operation_evidence_ref=(
@@ -820,6 +842,7 @@ def _load_gateway_compact_context(
     thread: object,
     *,
     force: bool = False,
+    loaded: ConversationCompactSource | None = None,
 ) -> tuple[object, object, int, dict[str, object], ConversationCompactSource | None, AppliedCompactContext]:
     """Prepare compact state and preserve the original thread on a reported failure."""
     try:
@@ -835,7 +858,7 @@ def _load_gateway_compact_context(
                 current_request_id="" if force else inputs.request_id, work_scope=work_scope,
             )
 
-        source = load_conversation_compact_source(
+        source = loaded if loaded is not None else load_conversation_compact_source(
             inputs.agent, store, thread, exclude_request_id=inputs.request_id,
             scope=scope, selector_factory=selector_factory,
         )

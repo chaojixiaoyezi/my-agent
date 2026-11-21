@@ -36,9 +36,9 @@ class GatewayHistoryLedger:
         self.path = Path(store.storage.root) / '.gateway-history.sqlite3'
 
     @contextmanager
-    def connection(self):
+    def connection(self, *, blocking=True, sqlite_timeout=5.0):
         ensure_private_dir(self.path.parent)
-        with locked_json_path(self.path):
+        with locked_json_path(self.path, blocking=blocking):
             if not self.path.exists():
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
                 os.close(fd)
@@ -47,7 +47,7 @@ class GatewayHistoryLedger:
                 raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
             os.chmod(self.path, 0o600, follow_symlinks=False)
             def connect():
-                conn = sqlite3.connect(self.path, timeout=5, factory=sqlite_connection_factory())
+                conn = sqlite3.connect(self.path, timeout=sqlite_timeout, factory=sqlite_connection_factory())
                 try:
                     conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
                     conn.execute('PRAGMA journal_mode=WAL')
@@ -87,6 +87,17 @@ class GatewayHistoryLedger:
             identity = json.dumps([stat.st_dev, stat.st_ino, reader.base,
                                    (reader.manifest or {}).get('chain_sha256', '')])
             return identity, reader.end, json.dumps([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+
+    def append_index_ready(self, conn, thread, *, progress=None):
+        """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
+        identity, end, stamp = self._snapshot(thread)
+        row = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
+        if row is not None and tuple(row) == (identity, end, stamp):
+            return True
+        if end == 0 or (row is not None and row[0] == identity and 0 <= row[1] < end
+                        and end - row[1] <= 256 * 1024):
+            return self.catch_up(conn, thread, progress=progress)
+        return False
 
     def catch_up(self, conn, thread, *, progress=None):
         identity, end, stamp = self._snapshot(thread)

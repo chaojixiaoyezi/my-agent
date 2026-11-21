@@ -2,9 +2,8 @@
 
 2.7: a conversation compaction never commits an empty summary. The previous checkpoint is kept. The
 trigger fires before the next model call, and the summary call runs under the request deadline.
-2.5: context preparation never runs history repair. It verifies history read-only and hands only the dedupe-index
-catch-up to one background single-flight worker. Queued rows are written back only by the existing user-append slice,
-which then defers or reloads. Partial coverage is reported with structured reasons.
+2.5: context preparation only observes history. An independent maintenance tick repairs the original rows and
+dedupe index. A request loaded before a canonical revision change must reload before its first append.
 """
 from __future__ import annotations
 
@@ -335,174 +334,141 @@ def _append_user(fixture, conversation, content: str = "新的用户消息") -> 
         role="user", content=content, defer_index_pending=True)
 
 
-# LLM: fixture 自己的上下文加载可能已把去重索引追平交给后台；用例替换账本函数前先等它排空，结束时也排空，
-#   避免执行者线程跨用例写别的 tmp 目录。
-# 函数用途: 准备一个空闲后台执行者下的真实历史请求。
+def _drain_notices():
+    for _ in range(12):
+        if not request_context.maintain_gateway_history_repairs(limit=16):
+            break
+    assert request_context.history_repair_worker_idle(0)
+
+
 @pytest.fixture
 def _history(tmp_path):
     fixture = _history_request(tmp_path)
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
+    _drain_notices()
     yield fixture
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
 
 
-# LLM: 没有待补交修复时请求只做无锁只读核验：请求线程不取账本排他锁、不跑修复片，覆盖为完整；索引未追平时只允许
-#   后台执行者去追平。
-# 函数用途: 验证已核验历史直接复用，请求路径不碰修复账本锁。
 def test_verified_history_skips_repair_and_ledger_lock(_history, monkeypatch) -> None:
-    locks, repairs = [], []
-    monkeypatch.setattr(GatewayHistoryLedger, "connection", lambda self: locks.append(
-        threading.current_thread().name) or (_ for _ in ()).throw(AssertionError("请求路径不得取账本排他锁")))
-    monkeypatch.setattr(request_history, "repair_gateway_conversation_messages",
-                        lambda *args, **kwargs: repairs.append(threading.current_thread().name))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("上下文读取不得取得写锁或执行维修")
 
+    monkeypatch.setattr(GatewayHistoryLedger, "connection", forbidden)
+    monkeypatch.setattr(request_history, "_repair_gateway_conversation_messages", forbidden)
     conversation = _load(_history)
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
-
-    assert set(locks) <= {_WORKER} and repairs == []
     assert conversation.history_repair_progress["verified_read_only"] is True
-    assert conversation.coverage == "complete" or all(
-        reason["code"] != "history_repair_pending" for reason in conversation.partial_reasons)
+    assert all(reason["code"] != "history_repair_pending" for reason in conversation.partial_reasons)
 
 
-# LLM: 回归（2.5 复审发现的竞态）：后台若把待补交行写回原文，已在它之前加载上下文的请求在落账时看不出变化——账本行
-#   被直接放行（主模型缺行运行），旧格式包则被误判 CONTEXT_CHANGED 失败。修正后后台只追平索引，待补交行留给落账片：
-#   落账片写回后按原检测延期（有进展），重载即为已核验的完整上下文且该行只写一次，随后的落账放行。
-# 函数用途: 验证待补交行只由落账片写回，已加载的部分上下文绝不会带着缺行通过落账。
 @pytest.mark.parametrize("kind", ["legacy_file", "ledger_row"])
-def test_queued_repairs_are_written_back_only_by_the_user_append_slice(_history, kind) -> None:
+def test_queued_repairs_are_written_back_only_by_maintenance(_history, kind) -> None:
     content = _queue_repair(_history, kind)
     conversation = _load(_history)
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
-
     expected = "legacy_repairs_pending" if kind == "legacy_file" else "queued_repairs_pending"
     assert [reason["reason"] for reason in conversation.partial_reasons
             if reason["code"] == "history_repair_pending"] == [expected]
     assert content not in _loaded_contents(conversation)
-    assert _transcript_count(_history, content) == 0, "后台执行者不得写回原文"
-
+    assert _transcript_count(_history, content) == 0
+    _drain_notices()
+    assert _transcript_count(_history, content) == 1
     with pytest.raises(GatewayHistoryPreparationPending) as deferred:
         _append_user(_history, conversation)
-    assert deferred.value.progressed and _transcript_count(_history, content) == 1
-
+    assert deferred.value.retryable
     reloaded = _load(_history)
     assert reloaded.history_repair_progress["verified_read_only"] is True
-    assert all(reason["code"] != "history_repair_pending" for reason in reloaded.partial_reasons)
     assert _loaded_contents(reloaded).count(content) == 1
-    assert _append_user(_history, reloaded) is True
+    assert _append_user(_history, reloaded)
     assert _transcript_count(_history, content) == 1
 
 
-# LLM: 后台追平被一个 Event 卡住时，请求上下文准备必须有界返回（不等追平），追平只在后台执行者线程里跑；原文已完整时
-#   覆盖照旧为完整。放行后索引追平，下一次加载的只读核验看到 index_ready。
-# 函数用途: 验证慢/卡住的后台追平不阻塞请求上下文准备。
 def test_blocked_index_catch_up_never_blocks_context_preparation(_history, monkeypatch) -> None:
     entered, release = threading.Event(), threading.Event()
-    threads: list[str] = []
     original = GatewayHistoryLedger.catch_up
 
-    # LLM: 后台执行者的第一片卡住直到用例放行，之后沿原实现真实追平；其它线程直接走原实现。
-    # 函数用途: 模拟一次被账本锁或慢盘卡住的追平片。
     def blocking(self, conn, thread, *, progress=None):
-        threads.append(threading.current_thread().name)
-        if threading.current_thread().name == _WORKER and not release.is_set():
-            entered.set()
-            assert release.wait(_WAIT_SECONDS)
+        entered.set()
+        assert release.wait(_WAIT_SECONDS)
         return original(self, conn, thread, progress=progress)
 
     store = _history.agent.conversation_store
     ledger = GatewayHistoryLedger(store)
     with ledger.connection() as conn:
-        conn.execute("UPDATE coverage SET identity=? WHERE thread=?", ('["rotated"]', _history.thread_id))
+        conn.execute("UPDATE coverage SET stamp=? WHERE thread=?", ("stale", _history.thread_id))
     monkeypatch.setattr(GatewayHistoryLedger, "catch_up", blocking)
-    started = time.monotonic()
-    conversation = _load(_history)
-    elapsed = time.monotonic() - started
-
-    assert entered.wait(_WAIT_SECONDS), "索引追平已交后台执行者"
-    assert elapsed < _WAIT_SECONDS / 2
-    assert conversation.history_repair_progress["verified_read_only"] is True
-    assert conversation.history_repair_progress["index_ready"] is False
-    assert all(reason["code"] != "history_repair_pending" for reason in conversation.partial_reasons)
-    assert threading.current_thread().name not in threads
-
-    release.set()
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
+    first = _load(_history)
+    assert first.history_repair_progress["index_ready"] is False
+    assert not entered.is_set()
+    worker = threading.Thread(target=request_context.maintain_gateway_history_repairs)
+    worker.start()
+    try:
+        assert entered.wait(_WAIT_SECONDS)
+        started = time.monotonic()
+        conversation = _load(_history)
+        assert time.monotonic() - started < _WAIT_SECONDS / 2
+        assert all(reason["code"] != "history_repair_pending" for reason in conversation.partial_reasons)
+    finally:
+        release.set()
+        worker.join(_WAIT_SECONDS)
     assert _load(_history).history_repair_progress["index_ready"] is True
 
 
-# LLM: 不再推进的追平（基线在请求内按未追平失败关闭）现在只在后台跑一片就停，请求照常返回并报部分覆盖，不抛错。
-# 函数用途: 验证停滞的追平既不阻塞也不打断请求上下文准备。
-def test_stalled_repair_reports_partial_and_never_fails_the_request(_history, monkeypatch) -> None:
-    calls: list[str] = []
+def test_stalled_repair_reports_partial_on_read_and_stops_maintenance(_history, monkeypatch) -> None:
+    calls = []
 
-    # LLM: 记录调用线程，永不推进、永不就绪。
-    # 函数用途: 模拟停滞的追平片。
     def stalled(self, conn, thread, *, progress=None):
-        calls.append(threading.current_thread().name)
+        calls.append(thread)
         return False
 
     monkeypatch.setattr(GatewayHistoryLedger, "catch_up", stalled)
     _queue_repair(_history)
-
     conversation = _load(_history, defer=False)
-
     assert any(reason["code"] == "history_repair_pending" for reason in conversation.partial_reasons)
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
-    assert calls == [_WORKER]
+    assert calls == []
+    _drain_notices()
+    assert calls == [_history.thread_id]
 
 
-# LLM: 同一线程已排队时再次调度只合并；正在追平时再次调度只合并成一次后续补跑，同一线程永不并发追平。
-# 函数用途: 验证后台索引追平按线程单飞，追平中途到来的新工作不丢。
 def test_background_repair_is_single_flight_per_thread(_history, monkeypatch) -> None:
     entered, release = threading.Event(), threading.Event()
-    calls: list[str] = []
-    active, overlap = [0], []
+    calls = []
 
-    # LLM: 只计数并在第一次卡住，模拟一次长追平；报告已追平，不写任何持久状态。
-    # 函数用途: 模拟一次需要等待的追平片，并记录是否有并发追平。
-    def slow(self, conn, thread, *, progress=None):
-        active[0] += 1
-        overlap.append(active[0] > 1)
-        calls.append(thread)
+    def slow(store, thread_id):
+        calls.append(thread_id)
         entered.set()
         assert release.wait(_WAIT_SECONDS)
-        active[0] -= 1
-        return True
+        return {"legacy_complete": True, "index_ready": True, "repairs_remaining": False,
+                "repair_error": False}
 
-    monkeypatch.setattr(GatewayHistoryLedger, "catch_up", slow)
+    monkeypatch.setattr(request_context, "_catch_up_history_index", slow)
     store = _history.agent.conversation_store
-    assert request_context._schedule_history_repair(store, _history.thread_id) is True
-    assert entered.wait(_WAIT_SECONDS)
-    assert request_context._schedule_history_repair(store, _history.thread_id) is True
-    assert request_context._schedule_history_repair(store, _history.thread_id) is False
-    release.set()
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
-    assert calls == [_history.thread_id, _history.thread_id] and not any(overlap)
+    assert request_context._schedule_history_repair(store, _history.thread_id)
+    worker = threading.Thread(target=request_context.maintain_gateway_history_repairs)
+    worker.start()
+    try:
+        assert entered.wait(_WAIT_SECONDS)
+        assert request_context._schedule_history_repair(store, _history.thread_id)
+        assert request_context.maintain_gateway_history_repairs() == 0
+    finally:
+        release.set()
+        worker.join(_WAIT_SECONDS)
+    assert calls.count(_history.thread_id) == 1
 
 
-# LLM: 后台追平沿原判据连续执行有界追平片：每片游标有推进就继续，追平即停；用完后台预算就停在当前片，余下的留给下一次
-#   调度。脚本按片数决定，不靠机器快慢。
-# 函数用途: 验证后台追平的推进、追平与预算边界。
-@pytest.mark.parametrize(("budget_seconds", "expected_slices"), [(30.0, 4), (0.0, 1)])
-def test_background_repair_runs_progressing_slices_within_its_budget(
-        _history, monkeypatch, budget_seconds, expected_slices) -> None:
-    calls: list[str] = []
+def test_background_repair_yields_between_progressing_slices(_history, monkeypatch) -> None:
+    calls = []
 
-    # LLM: 前三片各推进一段游标（有推进、未追平），第四片报告追平。
-    # 函数用途: 模拟逐片推进直到追平的索引追平。
-    def progressing(self, conn, thread, *, progress=None):
-        calls.append(threading.current_thread().name)
+    def progressing(store, thread):
+        calls.append(thread)
         cursor = len(calls)
-        if progress is not None:
-            progress.update(cursor_before=cursor - 1, cursor_after=cursor, source_end=4, reset_removed=0)
-        return cursor >= 4
+        return {"cursor_before": cursor - 1, "cursor_after": cursor, "source_end": 4,
+                "legacy_complete": True, "index_ready": cursor >= 4, "repairs_remaining": False,
+                "repair_error": False}
 
-    monkeypatch.setattr(GatewayHistoryLedger, "catch_up", progressing)
-    monkeypatch.setattr(request_context, "_BACKGROUND_REPAIR_BUDGET_SECONDS", budget_seconds)
+    monkeypatch.setattr(request_context, "_catch_up_history_index", progressing)
     assert request_context._schedule_history_repair(_history.agent.conversation_store, _history.thread_id)
-    assert request_context.history_repair_worker_idle(_WAIT_SECONDS)
-    assert calls == [_WORKER] * expected_slices
+    for expected_slices in range(1, 5):
+        assert request_context.maintain_gateway_history_repairs() == 1
+        assert len(calls) == expected_slices
+    assert request_context.maintain_gateway_history_repairs() == 0
 
 
 # LLM: 状态查询式的 preflight（只解析线程身份）绝不排队或运行修复与追平，即使线程有待补交修复。
