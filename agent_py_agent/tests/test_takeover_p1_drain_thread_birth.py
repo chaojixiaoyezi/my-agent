@@ -44,8 +44,6 @@ def test_birth_is_owned_by_actual_worker_and_requires_original_object():
         copied = copy.copy(worker)
         assert copied.ident == worker.ident
         assert not resource.has_worker_birth(copied)
-        with pytest.raises(ValueError, match="drain_original_worker_required"):
-            resource.remember_current_thread()
         with pytest.raises(ValueError, match="drain_duplicate_worker_birth"):
             pool.submit(resource.remember_current_thread).result(timeout=5)
         assert set(resource._born_threads) == {worker}
@@ -59,6 +57,9 @@ def test_birth_is_owned_by_actual_worker_and_requires_original_object():
             finally:
                 with pool._shutdown_lock:
                     pool._threads.remove(unproven)
+        with pytest.raises(ValueError, match="drain_original_worker_required"):
+            resource.remember_current_thread()
+        assert resource.observe(time.monotonic()) == "unknown"
 
 
 def test_shutdown_waits_for_unconfirmed_birth_and_pending_work():

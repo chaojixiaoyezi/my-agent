@@ -62,12 +62,17 @@ class DrainResource:
         thread = threading.current_thread()
         owner = self.owner
         if not isinstance(owner, ThreadPoolExecutor):
-            raise ValueError("drain_original_worker_required")
+            error = ValueError("drain_original_worker_required")
+            self.retain_fault(error)
+            raise error
         # submit 在这把锁内 start 后登记；initializer 可能先于登记开始。
         with owner._shutdown_lock, self._gate:
             current = owner._threads
             if type(thread) is not threading.Thread or thread not in current:
-                raise ValueError("drain_original_worker_required")
+                # start 可能已经出生、却没把 ACK 交回 submit。空池表不能抹掉这个缺口。
+                error = ValueError("drain_original_worker_required")
+                self.retain_fault(error)
+                raise error
             if thread in self._born_threads:
                 raise ValueError("drain_duplicate_worker_birth")
             for previous in tuple(self._born_threads):
