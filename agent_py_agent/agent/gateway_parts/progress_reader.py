@@ -367,7 +367,7 @@ def _scan_if_changed(
 #   json_io.path_thread_lock（写入侧在追加时持有该锁），保证不同流读写互不阻塞。
 # 函数用途: 流锁内完成一次读取（快路径 → 旧区 → 增量扫描），返回 (行文本 tuple, next 行号)。
 def _read_with_index(
-    f: BinaryIO, path: Path, st: os.stat_result, window: tuple[int, int]
+    f: BinaryIO, path: Path, st: os.stat_result, window: tuple[int, int], *, require_readable: bool = False
 ) -> tuple[tuple[str, ...], int]:
     since, limit = window
     with _INDEX_LOCK:
@@ -384,10 +384,12 @@ def _read_with_index(
                 return (), min(index.complete_lines, since + limit)
             old_lines = _read_old_range(f, index, since, limit)
             new_lines = _scan_if_changed(f, index, st, window)
-        except OSError:
+        except OSError as error:
             with _INDEX_LOCK:
                 if _INDEXES.get(str(path)) is index:
                     _INDEXES.pop(str(path), None)
+            if require_readable:
+                raise ProgressArchiveUnavailable("progress_page_read_failed") from error
             return (), since
         return tuple(old_lines + new_lines), min(index.complete_lines, since + limit)
 
@@ -436,7 +438,7 @@ def _read_sealed_progress(paths, candidates):
                 version = _SealedVersion(len(body), int.from_bytes(hashlib.sha256(body).digest(), "big"))
                 return body, version
         return None
-    except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as error:
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, DataCorruptionError) as error:
         raise ProgressArchiveUnavailable("progress_archive_unavailable") from error
 
 
@@ -459,7 +461,7 @@ def _open_loose_progress(path: Path) -> tuple[BinaryIO, os.stat_result]:
 @contextmanager
 def _request_progress_source(paths, request_id, *, snapshot=None):
     if (not isinstance(request_id, str) or not request_id
-            or request_id in {".", ".."} or any(c in request_id for c in ("/", "\\", "\x00"))):
+            or request_id in {".", ".."} or any(c in request_id for c in ("/", "\\", ":", "\x00"))):
         raise ProgressArchiveUnavailable("invalid_progress_request_id")
     origin = gateway_chunk_path(paths, request_id)
     candidates = (*gateway_chunk_path_candidates(origin), paths.responses / origin.name)
@@ -472,6 +474,10 @@ def _request_progress_source(paths, request_id, *, snapshot=None):
             raise ProgressArchiveUnavailable("progress_source_unavailable") from error
         with handle:
             yield handle, info
+        return
+    # 正常请求首事件之前只核原热运输，避免每次查询空进度都打开冷档索引。
+    if (paths.processing / f"{request_id}.json").exists() or (paths.inbox / f"{request_id}.json").exists():
+        yield None, None
         return
     sealed = snapshot.record if snapshot is not None else None
     if sealed is None:
@@ -498,7 +504,7 @@ def read_request_progress_lines(paths, request_id, since, *, limit=200):
     with _request_progress_source(paths, request_id) as (handle, info):
         if handle is None:
             return (), since
-        return _read_with_index(handle, gateway_chunk_path(paths, request_id), info, (since, limit))
+        return _read_with_index(handle, gateway_chunk_path(paths, request_id), info, (since, limit), require_readable=True)
 
 
 def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
