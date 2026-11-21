@@ -216,3 +216,28 @@ def test_oversize_archive_source_stays_loose_and_read_is_bounded(tmp_path, monke
     monkeypatch.setattr(progress_reader, "_read_line_bytes", observe)
     first, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, 0, limit=5)
     assert len(first) == cursor == 5 and sum(reads) == len(row) * 5
+
+
+def test_plugin_host_progress_resumes_signed_position_after_seal(tmp_path):
+    from agent_py_agent.agent.plugin_host import streams
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, _, loose = _settled(paths, REQUEST)
+    content = "封存后继续读" * 2000
+    loose.write_bytes(_encode(content) + _encode("下一行"))
+    facts = {"request_id": REQUEST, "terminal": {"status": "succeeded"}}
+    event, position, more = streams.request_progress(paths, facts, {})
+    assert more and position["content_offset"] > 0 and position["line_sha256"]
+    parts = [event[1]["text"]]
+    _seal(paths)
+    assert not loose.exists()
+    while more:
+        event, position, more = streams.request_progress(paths, facts, position)
+        if event:
+            parts.append(event[1]["text"])
+    assert "".join(parts) == content + "下一行"
+    assert position["offset"] == len(_encode(content) + _encode("下一行"))
+    with pytest.raises(HostAPIError) as rejected:
+        streams.request_progress(paths, facts, dict(position, sha256="0" * 64))
+    assert rejected.value.code == "CURSOR_EXPIRED"
