@@ -2879,7 +2879,7 @@ def _http_idempotent_request_identity(
         "metadata": canonical_metadata,
         "system_task": body.get("system_task") if isinstance(body.get("system_task"), dict) else {},
         "workspace": body.get("workspace") if isinstance(body.get("workspace"), dict) else {},
-        "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(),
+        "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(include_chunk_replay=False),
     }
     # 省略/auto保原digest字节；显式queue绑定同ID语义，重放不能切换为活动插话。
     if body.get("delivery_intent", "auto") != "auto":
