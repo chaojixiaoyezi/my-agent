@@ -1822,8 +1822,7 @@ NOTICES_MAX_WAIT_SECONDS = 25
 _NOTICE_ARGUMENT_UNSET = object()
 
 
-# LLM: Optional wait changes no cursor/payload when absent. Subscribe before the first read; all owner resolution and I/O remain outside the hub lock.
-# 函数用途: 为原通知读口增加有界等候，收到提示后仍重新读取原权威通知。
+# 函数用途: 透传明确给出的同步通知读口参数。
 def _read_client_notices_with_wait(
     reader, agent, *, hub, wait=0,
     scope=_NOTICE_ARGUMENT_UNSET, after=_NOTICE_ARGUMENT_UNSET,
@@ -1837,27 +1836,7 @@ def _read_client_notices_with_wait(
         "event_stream_id": event_stream_id, "interactive_approvals": interactive_approvals,
         "display": display,
     }.items() if value is not _NOTICE_ARGUMENT_UNSET}
-    try:
-        seconds = max(0, min(NOTICES_MAX_WAIT_SECONDS, float(wait)))
-    except (TypeError, ValueError, OverflowError):
-        seconds = 0
-    if hub is None:
-        return reader(agent, **kwargs)
-    if not seconds:
-        return reader(agent, **kwargs)
-    from ..user_space.owner_resolver import resolve_owner_home
-    from .control_service import resolve_gateway_scope_owner
-    owner = resolve_gateway_scope_owner(agent, kwargs["scope"])
-    owner_id = resolve_owner_home(agent.home_paths.root, owner).owner_id
-    signal = hub.signal(("owner", owner_id))
-    try:
-        result = reader(agent, **kwargs)
-        if not any(result.get(key) for key in ("notices", "transcript_events", "agent_permission_requests")):
-            signal.wait(seconds)
-            return reader(agent, **kwargs)
-        return result
-    finally:
-        signal.close()
+    return reader(agent, **kwargs)
 
 
 # LLM: Same authenticated notices and ownership projection; wait is optional and bounded, never a completion fact.
@@ -1892,18 +1871,34 @@ def handle_client_notices(handler, server) -> None:
     if not isinstance(event_stream_id, str):
         handler._send_json(400, {"error": "event_stream_id must be a string"})
         return
-    result = _read_client_notices_with_wait(
-        read_gateway_client_notices,
+    from .idle_notice_page import capture_notice_watch
+
+    cursor_thread_id = body.get("cursor_thread_id")
+    if "cursor_thread_id" in body and (
+        not isinstance(cursor_thread_id, str) or cursor_thread_id != cursor_thread_id.strip()
+        or len(cursor_thread_id) > 256
+    ):
+        handler._send_json(400, {"error_code": "NOTICE_CURSOR_THREAD_INVALID",
+            "message": "cursor_thread_id 须为不超过 256 字符的线程标识，首次读取传空字符串。",
+            "effect": "not_started"})
+        return
+    try:
+        wait = float(body.get("wait", 0))
+        seconds = min(NOTICES_MAX_WAIT_SECONDS, wait) if wait > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        seconds = 0
+    defer = getattr(getattr(handler, "server", None), "defer_http_response", None)
+    watch = None
+
+    def capture(store, thread_id, owner_agent):
+        nonlocal watch
+        watch = capture_notice_watch(store, thread_id, owner_agent)
+
+    scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+    result = read_gateway_client_notices(
         server.agent,
-        hub=getattr(server, "request_event_hub", None),
-        wait=body.get("wait", 0),
         paths=server.paths,
-        scope=_gateway_control_scope(
-            handler,
-            body,
-            user_id=user_id,
-            channel=channel,
-        ),
+        scope=scope,
         after=after,
         event_after=event_after,
         event_stream_id=event_stream_id,
@@ -1912,7 +1907,29 @@ def handle_client_notices(handler, server) -> None:
             and body["client_capabilities"].get("tool_approval") is True
         ),
         display=NoticeDisplayCapabilities.from_payload(body.get("client_capabilities")),
+        cursor_thread_id=cursor_thread_id,
+        notice_watch=capture if seconds and callable(defer) else None,
     )
+    if (watch is not None and result.get("ok") and result.get("binding_state") == "confirmed"
+            and result.get("cursor") == after and result.get("event_cursor") == event_after
+            and result.get("event_stream_id") == event_stream_id
+            and not any(result.get(key) for key in ("notices", "transcript_events", "agent_permission_requests",
+                                                    "cursor_reset", "events_truncated"))):
+        from ..user_space.owner_resolver import resolve_owner_home
+
+        try:
+            owner = resolve_gateway_scope_owner(server.agent, scope)
+            owner_id = resolve_owner_home(server.agent.home_paths.root, owner).owner_id
+        except (ValueError, OSError, AttributeError):
+            handler._send_json(403, {"ok": False, "binding_state": "invalid",
+                "failure_kind": "permission_denied", "error_code": "NOTICE_WAIT_OWNER_UNAVAILABLE",
+                "message": "无法确认本次通知等待的用户作用域，请重新连接当前会话。",
+                "effect": "not_started"})
+            return
+        if defer(handler, {**body, "wait": 0}, owner_id=owner_id,
+                 scope_key=(result["thread_id"], after, event_after, event_stream_id),
+                 watch=watch, seconds=seconds):
+            return
     handler._send_json(200, result)
 
 
@@ -2215,6 +2232,8 @@ def read_gateway_client_notices(
     event_stream_id: str = "",
     interactive_approvals: bool = False,
     display: NoticeDisplayCapabilities | None = None,
+    cursor_thread_id: str | None = None,
+    notice_watch=None,
 ) -> dict[str, object]:
     """返回当前 thread 的活动投影、后台过程事件与 after 之后的通知。"""
     from ..conversation.store import ConversationStore
@@ -2245,6 +2264,8 @@ def read_gateway_client_notices(
             event_after=event_after,
             event_stream_id=event_stream_id,
             display=display,
+            cursor_thread_id=cursor_thread_id,
+            notice_watch=notice_watch,
         )
     store = getattr(owner_agent, "conversation_store", None)
     if not isinstance(store, ConversationStore):
@@ -2272,6 +2293,10 @@ def read_gateway_client_notices(
             agent_activity=ConversationAgentActivity().to_dict(),
         )
     thread_id = str(getattr(thread, "thread_id", "") or "")
+    if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+        return reset
+    if notice_watch is not None:
+        notice_watch(store, thread_id, owner_agent)
     permission_requests = _gateway_agent_permission_requests(
         owner_agent,
         thread,
@@ -2323,6 +2348,8 @@ def _read_cold_owner_notice_projection(
     event_after: int,
     event_stream_id: str,
     display: NoticeDisplayCapabilities,
+    cursor_thread_id: str | None = None,
+    notice_watch=None,
 ) -> dict[str, object]:
     from ..conversation.store import ConversationStore
     from ..owner_wake_discovery import existing_conversation_store_roots
@@ -2387,6 +2414,10 @@ def _read_cold_owner_notice_projection(
 
     _updated_at, _root_key, store, thread = max(candidates, key=lambda item: item[:2])
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
+    if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+        return reset
+    if notice_watch is not None:
+        notice_watch(store, thread_id, None)
     payload["thread_id"] = thread_id
     payload["binding_state"] = "confirmed"
     from .idle_notice_page import read_idle_message_page
@@ -2403,6 +2434,20 @@ def _read_cold_owner_notice_projection(
     payload["notices"] = notices
     payload["cursor"] = cursor
     return payload
+
+
+def _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+    from .idle_notice_page import notice_cursor_reset
+
+    reason = notice_cursor_reset(store, thread_id, cursor_thread_id, after)
+    if not reason:
+        return None
+    return {
+        **_empty_gateway_notice_response(0, 0, ok=True, binding_state="confirmed"),
+        "thread_id": thread_id,
+        "cursor_reset": True,
+        "cursor_reset_reason": reason,
+    }
 
 
 # LLM: 空或失败快照共享稳定传输形状，客户端无需猜测缺失审批及活动字段；空投影回显进程游标，不声明新流或创建任务状态。
