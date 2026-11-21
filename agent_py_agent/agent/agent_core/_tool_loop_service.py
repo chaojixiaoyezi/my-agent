@@ -57,6 +57,7 @@ from ..subagents.tool_failure_ledger import (
 from ..tooling.operation_verification import render_current_turn_execution_facts
 from ..tooling.registry_workspace import effective_registry_cwd
 from ._runtime_params import ToolLoopExecuteParams
+from .continuation import finish_immediate_steps
 from .delivery_contract_prompting import render_delivery_contract_section
 from .native_tool_protocol import native_tool_use_active
 from .readonly_stall_guard import is_readonly_stall_halt, record_readonly_stall
@@ -132,7 +133,9 @@ from .tool_loop.deferred_schema_reload import reload_schema_after_blind_call
 from .tool_loop.model_turn import (
     ModelTurnRequest,
     request_model_response,
+    request_model_response_steps,
     sample_and_accept_model_response,
+    sample_and_accept_model_response_steps,
     supported_request_timings,
 )
 from .tool_loop.natural_user_reply import (
@@ -159,7 +162,11 @@ from .tool_loop.round_execution import (
     ToolRoundExecutionRequest,
     execute_tool_round,
 )
-from .tool_model_generation import ModelGenerateParams, generate_model_response
+from .tool_model_generation import (
+    ModelGenerateParams,
+    generate_model_response,
+    generate_model_response_steps,
+)
 from .tool_request_projection import tool_loop_prompt_request
 from .tool_runtime_ledger import persist_tool_runtime_ledger, write_boundary_with_runtime_ledger
 
@@ -1858,6 +1865,12 @@ def _text_conversation_history_section(seed: object, *, compact_context: object 
 def next_tool_loop_model_response(
     agent, params: ToolLoopExecuteParams, tool_rounds: int,
 ) -> ModelTurnRequest:
+    return finish_immediate_steps(next_tool_loop_model_response_steps(agent, params, tool_rounds, park=False))
+
+
+def next_tool_loop_model_response_steps(
+    agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool = True,
+):
     from ..model_request_selection import (
         ModelRequestSelectionRejected,
         committed_request_selection,
@@ -1867,6 +1880,11 @@ def next_tool_loop_model_response(
     )
     from .model.selection_refresh import refresh_selected_model
     from .subagent.model_selection import select_first_request_model
+
+    def request_steps(*args, **kwargs):
+        if park:
+            return (yield from _request_tool_loop_model_response_steps(*args, **kwargs))
+        return _request_tool_loop_model_response(*args, **kwargs)
 
     request_prepare_started_at = time.monotonic()
     assembly_duration = 0.0
@@ -1884,7 +1902,7 @@ def next_tool_loop_model_response(
             prepare_dispatch_ack(params)
         model_params = natural_user_reply_model_params(params)
         if model_params is not params:
-            prompt, response = _request_tool_loop_model_response(
+            prompt, response = yield from request_steps(
                 agent, model_params, tool_rounds,
                 **supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
             )
@@ -1897,7 +1915,7 @@ def next_tool_loop_model_response(
             params = prepare_delegated_execution(agent, params) or params
             model_params = natural_user_reply_model_params(params)
             if model_params is not params:
-                prompt, response = _request_tool_loop_model_response(
+                prompt, response = yield from request_steps(
                     agent, model_params, tool_rounds,
                     **supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
                 )
@@ -1915,14 +1933,14 @@ def next_tool_loop_model_response(
     timings = supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at,
                                        request_prepare_started_at=request_prepare_started_at)
     try:
-        prompt, response = _request_tool_loop_model_response(
+        prompt, response = yield from request_steps(
             agent, selected, tool_rounds, first_prompt=selected_prompt, **timings,
         )
         return ModelTurnRequest(prompt, response, selected)
     except ModelRequestSelectionRejected:
         # 宿主只在候选首次发送前拒绝；撤销候选后沿同一次准备的原参数与原 prompt 执行一次。
         reject_request_selection(agent, selected)
-        prompt, response = _request_tool_loop_model_response(
+        prompt, response = yield from request_steps(
             agent, baseline, tool_rounds, first_prompt=baseline_prompt, **timings,
         )
         return ModelTurnRequest(prompt, response, baseline)
@@ -1940,6 +1958,22 @@ def _request_tool_loop_model_response(
     assembly_started_at: float = 0.0,
     request_prepare_started_at: float = 0.0,
 ) -> tuple[str, ModelResponse]:
+    return finish_immediate_steps(_request_tool_loop_model_response_steps(
+        agent, model_params, tool_rounds, first_prompt=first_prompt,
+        assembly_started_at=assembly_started_at, request_prepare_started_at=request_prepare_started_at, park=False,
+    ))
+
+
+def _request_tool_loop_model_response_steps(
+    agent,
+    model_params: ToolLoopExecuteParams,
+    tool_rounds: int,
+    *,
+    first_prompt: str | None = None,
+    assembly_started_at: float = 0.0,
+    request_prepare_started_at: float = 0.0,
+    park: bool = True,
+):
     from .tool_context.ptl_retry import DEFAULT_PTL_RETRY_MAX_COUNT
 
     started_box = [assembly_started_at or time.monotonic()]
@@ -1961,14 +1995,15 @@ def _request_tool_loop_model_response(
         phase = memo.prompt_timings() if memo is not None else None
         phase = phase if phase is not None and phase["started_at"] >= prepare_box[0] else {}
         assembly_start = time.monotonic() - phase["assembly_ms"] / 1000 if phase else started_box[0]
-        return generate_model_response(ModelGenerateParams(
+        request = ModelGenerateParams(
             agent=agent, params=model_params, prompt=prompt, tool_rounds=tool_rounds,
             context_assembly_started_at=assembly_start, request_prepare_started_at=prepare_box[0],
             pre_call_housekeeping_ms=phase.get("pre_call_housekeeping_ms"),
             supervision_sweep_ms=phase.get("supervision_sweep_ms"),
-            assembly_ms=phase.get("assembly_ms"), generate_started_at=generate_started))
+            assembly_ms=phase.get("assembly_ms"), generate_started_at=generate_started)
+        return generate_model_response_steps(request) if park else generate_model_response(request)
 
-    return request_model_response(
+    request_options = dict(
         build_prompt=_rebuild_with_timer if first_prompt is None else _prebuilt_prompt_first(first_prompt, _rebuild_with_timer),
         generate_response=_generate_prepared,
         restore_rejected_input=partial(
@@ -1978,6 +2013,9 @@ def _request_tool_loop_model_response(
         # 单轮 PTL 自救重试次数是内部容错参数，用具名常量（2026-09-28 参数减量）。
         read_overflow_retry_limit=lambda: DEFAULT_PTL_RETRY_MAX_COUNT,
     )
+    if park:
+        return (yield from request_model_response_steps(**request_options))
+    return request_model_response(**request_options)
 
 
 # LLM: 已准备 prompt 只能用于本请求周期的第一次发送，之后每次都经原 build 重建，不跨请求周期缓存。
@@ -2192,6 +2230,10 @@ def _pending_turn_input_invalidation_exhausted(params: ToolLoopExecuteParams) ->
 #   外层持有交付确认权；独立decision调用仍在它自己的同步返回边界记账。
 # 函数用途: 执行主子共用工具循环并带出只读诊断，仍按原响应、中断和预算推进。
 def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult:
+    return finish_immediate_steps(execute_tool_loop_steps(agent, params, park=False))
+
+
+def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool = True):
     from ..conversation.task_rejected_actions import sync_task_rejected_actions
     sync_task_rejected_actions(agent, params)
     final_prompt, final_response = "", None
@@ -2217,7 +2259,10 @@ def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult
                 # （没有自带 prompt 的宿主合成回复保持上一轮的值，语义不变）。
                 final_prompt = pending_prompt or final_prompt
                 break
-            turn = _model_turn_or_retry(agent, params, tool_rounds, provider_response_repairs)
+            if park:
+                turn = yield from _model_turn_or_retry_steps(agent, params, tool_rounds, provider_response_repairs)
+            else:
+                turn = _model_turn_or_retry(agent, params, tool_rounds, provider_response_repairs)
             params = turn.params
             final_prompt, final_response = turn.prompt, turn.response
             provider_response_repairs = turn.provider_response_repairs
@@ -2395,6 +2440,18 @@ def _model_turn_or_retry(
     tool_rounds: int,
     provider_response_repairs: int,
 ) -> _ModelTurnOutcome:
+    return finish_immediate_steps(_model_turn_or_retry_steps(
+        agent, loop_params, tool_rounds, provider_response_repairs, park=False,
+    ))
+
+
+def _model_turn_or_retry_steps(
+    agent,
+    loop_params: ToolLoopExecuteParams,
+    tool_rounds: int,
+    provider_response_repairs: int,
+    *, park: bool = True,
+):
     stale_message = stale_subagent_attempt_message(agent)
     if stale_message is not None:
         backend = str(getattr(getattr(agent, "backend", None), "name", "") or "")
@@ -2433,8 +2490,7 @@ def _model_turn_or_retry(
 
     try:
         begin_goal_model_turn(agent, loop_params)
-        turn = sample_and_accept_model_response(
-            lambda: next_tool_loop_model_response(agent, loop_params, tool_rounds),
+        sample_options = dict(
             retry_allowed=retry_allowed,
             account_response=partial(account_goal_model_response, agent),
             restore_rejected_input=partial(restore_injected_turn_input_for_provider_retry, agent),
@@ -2442,6 +2498,14 @@ def _model_turn_or_retry(
             on_chunk=loop_params.effective_on_chunk,
             policy=getattr(agent, "runtime_guard_policy", None),
         )
+        if park:
+            turn = yield from sample_and_accept_model_response_steps(
+                lambda: next_tool_loop_model_response_steps(agent, loop_params, tool_rounds), **sample_options,
+            )
+        else:
+            turn = sample_and_accept_model_response(
+                lambda: next_tool_loop_model_response(agent, loop_params, tool_rounds), **sample_options,
+            )
         details = getattr(turn.response, "model_call_diagnostic", None)
         if isinstance(details, dict) and details.get("response_shape") == "empty_final":
             loop_params = turn.params

@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_retirement_scope,
     gateway_lock_writers_drained,
     gateway_turn_transition,
+    read_json_snapshot,
     retire_gateway_turn_transition,
     try_gateway_turn_transition,
     write_json_file_atomic,
@@ -23,6 +24,9 @@ from agent_py_agent.agent.gateway_parts.owner_retention import (
     retire_archived_gateway_turn_locks_slice,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.recovery import recover_gateway_processing_requests
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
 
@@ -160,3 +164,50 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
         for chunk in chunks.values():
             relative = chunk.relative_to(paths.root).as_posix()
             assert lookup_sealed_receipt(paths, relative, no_repair=True) == chunk_bytes
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("prepared", "ACTIVE_TURN_OUTCOME_UNCERTAIN"),
+    ("timeout", "PROVIDER_TIMEOUT"),
+    ("stop", "INTERRUPTED"),
+    ("live", None),
+    ("unknown", None),
+    ("invalid", None),
+    ("pending", None),
+])
+def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, expected):
+    from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    request_id, request_path, _response = submit_gateway_ask(paths, params=GatewayAskParams(prompt="恢复模型等待"))
+    claim = claim_request(paths, request_path)
+    assert claim is not None
+    phase = case if expected else "prepared"
+    assert _record_model_wait(claim, "original-model-call", phase) == "recorded"
+
+    written = read_json_snapshot(claim.path).payload
+    if case == "live":
+        identity = build_process_identity()
+    elif case == "unknown":
+        identity = None
+    else:
+        _, identity = _old_birth(True)
+    written["lease_process_identity"] = identity
+    written["lease_heartbeat_at"] = 1
+    if case == "invalid":
+        written["model_wait_closeout"]["execution_attempt_id"] = "different"
+    if case == "pending":
+        written["status"] = "pending"
+    write_json_file_atomic(claim.path, written)
+
+    report = recover_gateway_processing_requests(paths, startup=True)
+    assert report["requeued"] == 0 and not request_path.exists()
+    terminal = paths.terminal / claim.path.name
+    if expected is None:
+        assert report["failed"] == 0 and claim.path.is_file() and not terminal.exists()
+    else:
+        assert report["failed"] == 1 and not claim.path.exists()
+        isolated = read_json_snapshot(terminal).payload
+        assert isolated["turn_phase"] == "closed"
+        assert isolated["terminal_response"]["error_code"] == expected
+        assert isolated["terminal_response"]["side_effect_state"] == "unknown"

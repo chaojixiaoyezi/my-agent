@@ -124,3 +124,37 @@ def test_recovery_and_compact_read_verified_active_ref_window(tmp_path, monkeypa
     assert not records.unreadable_sources
     assert _read(tmp_path, before["scoped_call_id"])["ok"]
     assert _read(tmp_path, active["scoped_call_id"])["ok"]
+
+
+def test_hot_primary_hit_and_proven_miss_authenticate_index_once(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
+    opened = []
+    original = reader._ArtifactIndexSource.open
+
+    def observed(self, mode):
+        opened.append(self.path)
+        return original(self, mode)
+
+    monkeypatch.setattr(reader._ArtifactIndexSource, "open", observed)
+    assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
+    assert opened == [source]
+    opened.clear()
+    assert _read(tmp_path, "current-run:absent")["error_code"] == "artifact_not_registered"
+    assert opened == [source]
+
+
+def test_warm_negative_hint_revalidates_after_source_discovery(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
+    original_discover = reader.tool_output_index_paths_for_lookup
+
+    def discover(root):
+        _write(tmp_path, "new")
+        return original_discover(root)
+
+    monkeypatch.setattr(reader, "tool_output_index_paths_for_lookup", discover)
+    result = _read(tmp_path, "current-run:new")
+    assert result["content"] == "body-new"

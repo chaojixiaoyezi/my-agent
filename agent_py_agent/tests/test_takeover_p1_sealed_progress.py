@@ -292,11 +292,15 @@ def test_real_tui_ask_freezes_first_chunk_replay_offer(tmp_path, monkeypatch):
     with _http_case(tmp_path, monkeypatch, 0) as (agent, _, server):
         client = _client(agent, server)
 
+        workspace = client.gateway_request_workspace()
+
         def submit_legacy(message):
             return submit_gateway_ask(
                 server.paths,
-                params=GatewayAskParams(prompt="测试原进度", chat_session_id="replay", client_message_id=message,
-                                        agent=client),
+                params=GatewayAskParams(
+                    prompt="测试原进度", chat_session_id="replay", client_message_id=message, agent=client,
+                    workspace_root=workspace["cwd"], workspace_roots=workspace["roots"],
+                ),
                 submit_request=partial(post_gateway_ask, client),
             )[0]
 

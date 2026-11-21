@@ -24,6 +24,7 @@ from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..common.cancellation import raise_if_cancelled
 from ..common.fast_dataclass import fast_replace
 from ..concurrency.interrupt import (
+    continuation_interrupt_scope,
     is_interrupted,
     register_interrupt_callback,
     register_interrupt_wakeup,
@@ -175,6 +176,7 @@ class ModelGenerateParams:
 class _BackendGenerateResult:
     response: object | None = None
     exc: BaseException | None = None
+    completed_mono: float = field(default_factory=time.monotonic)
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,16 @@ class _CallLiveness:
         self._lock = Lock()
         self.abandoned = False
         self._display_waiter = None
+        self._stop_fence = None
+
+    def set_stop_fence(self, wake: Event, deadline: float | None) -> None:
+        self._stop_fence = (wake, deadline)
+
+    def accepting(self) -> bool:
+        fence = self._stop_fence
+        return not self.abandoned and (
+            fence is None or (not fence[0].is_set() and (fence[1] is None or time.monotonic() < fence[1]))
+        )
 
     # LLM: 标记在原锁内提交，只发无等待 stop；原 guard 随即取消 provider，外层 finally 才有界 close。
     # 函数用途: 立即停止新展示，不用展示回调阻塞底层连接取消。
@@ -219,7 +231,7 @@ class _CallLiveness:
     # 函数用途: 在实际 generate 边界登记并启动同一调用的等待观察。
     def bind_display_waiter(self, waiter: object) -> None:
         with self._lock:
-            if not self.abandoned:
+            if self.accepting():
                 self._display_waiter = waiter
                 waiter.start()
 
@@ -234,7 +246,7 @@ class _CallLiveness:
     # 函数用途: 在同一把锁内复核仍是当前调用后执行发出前登记；已放弃则不执行并返回 False。
     def run_if_current(self, operation) -> bool:
         with self._lock:
-            if self.abandoned:
+            if not self.accepting():
                 return False
             operation()
             return True
@@ -276,6 +288,10 @@ class _ModelGenerationState:
 # LLM: 工具模型轮先按可选真实 child 范围冻结输入，再沿原 IR/preflight/调用/用量路径；冻结未知不改变有效模型。
 # 函数用途: 用单调时钟补齐缺省组装起点，再沿原native预检、用量和响应链调用模型。
 def generate_model_response(request: ModelGenerateParams):
+    return drive_model_steps(generate_model_response_steps(request, park=False))
+
+
+def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = True):
     from .subagent.model_selection import capture_first_request_input
 
     raise_if_cancelled()
@@ -306,7 +322,7 @@ def generate_model_response(request: ModelGenerateParams):
         state = _start_model_generation(request)
         # 门槛5补证(维护记录): 返回与响应配对的 final_state——重试成功后
         # 用 attempt-2 的 state 收口(其 call_id 落 finished), 不落在 attempt-1。
-        response, final_state = _generate_or_recover_context_pressure(request, state)
+        response, final_state = yield from _generate_or_recover_context_pressure_steps(request, state, park=park)
         _record_run_cost(request, response)  # 审计 #19/#2:真实 USD 成本累计到 owner/run 维度
         response = _finish_model_generation(request, final_state, response)
         # 外层仍可重试断流/上下文恢复；物理失败或超时本身不是逻辑组关闭证明。
@@ -610,15 +626,19 @@ def record_assistant_delivery_segments(
 def _generate_or_recover_context_pressure(
     request: ModelGenerateParams, state: _ModelGenerationState
 ) -> tuple[object, _ModelGenerationState]:
+    return drive_model_steps(_generate_or_recover_context_pressure_steps(request, state, park=False))
+
+
+def _generate_or_recover_context_pressure_steps(
+    request: ModelGenerateParams, state: _ModelGenerationState, *, park: bool,
+):
     """返回 (response, 与之配对的收口 state)。重试成功后是 attempt-2 的
     retry_state(其 call_id 由外层统一 finish 收口)——见 seq1545 补证。"""
     try:
         return (
-            _generate_with_wall_timeout(
-                request,
-                state,
-                state.first_token_timeout_seconds,
-            ),
+            (yield from _generate_with_wall_timeout_steps(
+                request, state, state.first_token_timeout_seconds, park=park,
+            )),
             state,
         )
     except LongToolContentStreamAbort as exc:
@@ -641,7 +661,11 @@ def _generate_or_recover_context_pressure(
         _record_provider_timeout(_provider_timeout_record(request, state, exc))
         # 门槛5: 超时后按结构化 tool ledger 判定至多重试一次(只重发模型调用,
         # 不重放工具); 资格不足或重试再超时则原样上抛(无第三次)。
-        retried = _retry_once_after_timeout(request, exc)
+        retried = (
+            (yield from _retry_once_after_timeout_steps(request, exc, park=True))
+            if park and exc.stage != "wall_clock" else
+            None if park else _retry_once_after_timeout(request, exc)
+        )
         if retried is not None:
             retried_response, retried_state = retried
             return retried_response, retried_state
@@ -681,6 +705,10 @@ def _retry_once_after_timeout(
     由外层统一 finish(seq1545 补证——attempt-2 的 call_id 必须落 finished,
     不能停留在 started/first_token)。
     """
+    return drive_model_steps(_retry_once_after_timeout_steps(request, exc, park=False))
+
+
+def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderTimeoutError, *, park: bool):
     # first_event/stream_idle 属于 response-stream reconnect：交给外层统一的
     # 会话运行时 退避链，确保有 1/5...5/5 可见进度，也避免这里先静默多打一枪
     # 造成总尝试数多于配置。外层仍会用同一 typed guidance guard 拒绝歧义重放。
@@ -699,10 +727,8 @@ def _retry_once_after_timeout(
     request = replace(request, context_assembly_started_at=float(model_call_ledger(request.agent).context.now()))
     retry_state = _start_model_generation(request)
     try:
-        response = _generate_with_wall_timeout(
-            request,
-            retry_state,
-            retry_state.first_token_timeout_seconds,
+        response = yield from _generate_with_wall_timeout_steps(
+            request, retry_state, retry_state.first_token_timeout_seconds, park=park,
         )
         # 门槛5 续跑(2026 真机): 重试已经打出去了, 但模型可能只回一句「我重新来」
         # 就结束(零工具调用) —— 那时旧行为会静默收口, 用户看到承诺 + 空提示符。
@@ -1356,6 +1382,23 @@ def _generate_with_wall_timeout(
             closer()
 
 
+def _generate_with_wall_timeout_steps(request, state, first_token_timeout_seconds, *, park):
+    if not park:
+        return _generate_with_wall_timeout(request, state, first_token_timeout_seconds)
+    try:
+        return (yield from _generate_through_wall_guard_steps(
+            request, state, first_token_timeout_seconds, force_park=True,
+        ))
+    except (LongToolContentStreamAbort, MalformedToolProtocolStreamAbort):
+        raise
+    except Exception as exc:
+        if not is_context_window_error(exc):
+            _restore_failed_call_turn_input(state)
+        raise
+    finally:
+        state.liveness.close_display_waiter()
+
+
 # LLM: 退回失败只会让这批插话保持“提交不明”（守卫因此拒绝重试，与改动前一致），绝不能盖住原始模型异常。
 # 函数用途: 尽力把失败调用带出的补充消息退回预留。
 def _restore_failed_call_turn_input(state: _ModelGenerationState) -> None:
@@ -1403,14 +1446,88 @@ class _GenerationInterruptWake(Event):
         super().__init__()
         self._results = results
         self._send_lock = Lock()
+        self._notify = None
 
     # LLM: 任意重复取消只入队一次，队列无界保证晚结果不会因哨兵占槽卡住。
     # 函数用途: 先通知结果等待者，不等待底层连接关闭。
     def set(self) -> None:
         with self._send_lock:
+            if self.is_set():
+                return
+            super().set()
+            self._results.put_nowait(_INTERRUPT_WAKE_SENTINEL)
+            notify = self._notify
+        if notify is not None:
+            notify()
+
+    def notify_when_cancelled(self, callback) -> None:
+        with self._send_lock:
             if not self.is_set():
-                super().set()
-                self._results.put_nowait(_INTERRUPT_WAKE_SENTINEL)
+                self._notify = callback
+                return
+        callback()
+
+
+@dataclass
+class _ParkedModelCall:
+    request: ModelGenerateParams
+    state: _ModelGenerationState
+    results: _GenerationResultQueue
+    worker: WorkItemHandle
+    timeout: float
+    wake: _GenerationInterruptWake
+    start_worker: object
+    has_deadline: bool
+    fence_output: bool
+    deadline: float | None = None
+    started: bool = False
+
+    @property
+    def model_call_id(self) -> str:
+        return self.state.call_id
+
+    def start(self) -> None:
+        if not self.started:
+            self.started = True
+            self.deadline = time.monotonic() + self.timeout if self.has_deadline else None
+            set_fence = getattr(self.state.liveness, "set_stop_fence", None)
+            if self.fence_output and callable(set_fence):
+                set_fence(self.wake, self.deadline)
+            self.start_worker()
+
+    def notify_when_ready(self, callback) -> None:
+        self.wake.notify_when_cancelled(callback)
+        self.worker.add_settled_callback(callback)
+
+    def _deadline_expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def try_failure(self) -> _BackendGenerateResult | None:
+        if self.wake.is_set():
+            _abandon_call(self.state)
+            return _BackendGenerateResult(exc=InterruptedError("模型接口请求已被用户停止"))
+        if self._deadline_expired():
+            _abandon_call(self.state)
+            _interrupt_generation_worker(self.worker)
+            return _BackendGenerateResult(exc=ProviderTimeoutError(
+                f"模型接口请求超时: request_timeout={self.timeout:g}s", stage="wall_clock",
+            ))
+        return None
+
+    def try_result(self) -> _BackendGenerateResult | None:
+        """消费一次结果或准确停止/到期事实，决不等候物理 worker。"""
+        if self.wake.is_set():
+            return self.try_failure()
+        try:
+            result = self.results.get_nowait()
+        except Empty:
+            return self.try_failure()
+        if self.wake.is_set() or (self.deadline is not None and result.completed_mono >= self.deadline):
+            return self.try_failure()
+        return result
+
+    def exited(self) -> bool:
+        return self.worker.done() or self.worker.proven_not_started()
 
 
 def _generate_through_wall_guard(
@@ -1418,7 +1535,40 @@ def _generate_through_wall_guard(
     state: _ModelGenerationState,
     first_token_timeout_seconds: float = 0.0,
 ):
-    """在原请求上下文中运行模型，关停及中断始终跟随同一个工作项。"""
+    """同步调用方继续使用原中断和墙钟等待。"""
+    return drive_model_steps(_generate_through_wall_guard_steps(request, state, first_token_timeout_seconds))
+
+
+def drive_model_steps(steps):
+    """用同一个模型等待协议驱动同步入口。"""
+    outcome = None
+    try:
+        while True:
+            try:
+                parked = steps.send(outcome)
+            except StopIteration as stop:
+                return stop.value
+            try:
+                parked.start()
+                response = _wait_for_generation_result(
+                    parked.request, parked.state, parked.results, parked.worker, parked.timeout,
+                    interrupt_registered=True,
+                )
+                outcome = _BackendGenerateResult(response=response)
+            except Exception as exc:
+                outcome = _BackendGenerateResult(exc=exc)
+    finally:
+        steps.close()
+
+
+def _generate_through_wall_guard_steps(
+    request: ModelGenerateParams,
+    state: _ModelGenerationState,
+    first_token_timeout_seconds: float = 0.0,
+    *,
+    force_park: bool = False,
+):
+    """仅提交一次原工作项，交出等待，直到收到该工作项的结果或停止事实。"""
     # 旧状态没有冻结预算时沿用双参数调用，不强加新字段或可选关键字。
     budget = getattr(state, "token_budget", None)
     timeout = _effective_model_request_timeout_seconds(request.agent, first_token_timeout_seconds,
@@ -1431,7 +1581,7 @@ def _generate_through_wall_guard(
         if timing is not None:
             segment = timing.start(request.agent, request.params.request_id)
 
-    if timeout <= 0:
+    if timeout <= 0 and not force_park:
         _record_first_request()
         try:
             return _invoke_backend_generate(request.agent.backend, request.prompt, state)
@@ -1452,9 +1602,11 @@ def _generate_through_wall_guard(
     def _target() -> None:
         _MODEL_WORKER_LOCAL.cleanup = (run_params_descriptor, agent, worker_retention)
         try:
-            if run_params is not None:
-                run_params_descriptor.__set__(agent, run_params)
-            result = _BackendGenerateResult(response=_generate_backend_response(request, state, timeout))
+            # 模型物理项只听自己的线程中断，避免继承父执行片的登记。
+            with continuation_interrupt_scope(None):
+                if run_params is not None:
+                    run_params_descriptor.__set__(agent, run_params)
+                result = _BackendGenerateResult(response=_generate_backend_response(request, state, timeout))
         except BaseException as exc:
             result = _BackendGenerateResult(exc=exc)
         finally:
@@ -1481,13 +1633,26 @@ def _generate_through_wall_guard(
             if worker.proven_not_started():
                 worker_retention.release()
 
+    wake = _GenerationInterruptWake(results)
     try:
-        with register_interrupt_wakeup(_GenerationInterruptWake(results)), register_interrupt_callback(_interrupt_worker):
-            if is_interrupted():
-                _interrupt_worker()
-            start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
+        with register_interrupt_wakeup(wake), register_interrupt_callback(_interrupt_worker):
+            def start_worker():
+                if is_interrupted():
+                    _interrupt_worker()
+                start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
+
+            parked = _ParkedModelCall(
+                request, state, results, worker, timeout, wake, start_worker,
+                has_deadline=timeout > 0 and not _transport_owns_stream_idle_timeout(agent),
+                fence_output=force_park,
+            )
             try:
-                return _wait_for_generation_result(request, state, results, worker, timeout, interrupt_registered=True)
+                if not force_park:
+                    parked.start()
+                result = yield parked
+                if result.exc is not None:
+                    raise result.exc
+                return result.response
             finally:
                 if worker.proven_not_started():
                     worker_retention.release()
@@ -1936,6 +2101,18 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     liveness = getattr(state, 'liveness', None)
     if waiter is not None and liveness is not None:
         liveness.bind_display_waiter(waiter)
+    if isinstance(liveness, _CallLiveness) and liveness._stop_fence is not None:
+        def fenced(callback):
+            def emit(*args, **kwargs):
+                if liveness.accepting():
+                    return callback(*args, **kwargs)
+                return None
+            return emit
+
+        for key in ("on_chunk", "on_thinking_delta", "on_tool_input_progress"):
+            callback = kwargs.get(key)
+            if callback is not None:
+                kwargs[key] = fenced(callback)
     try:
         result = backend.generate(prompt, **kwargs)
     except ProviderTimeoutError as exc:
@@ -1948,7 +2125,8 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             waiter.close()
     if workflow_provider_remaining(getattr(state, "params", None)) == 0:
         raise ProviderTimeoutError("The read-only workflow deadline expired during model execution.", stage="wall_clock")
-    remember_model_call(getattr(state, "params", None), result, kwargs)
+    if not isinstance(liveness, _CallLiveness) or liveness.accepting():
+        remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
 
 

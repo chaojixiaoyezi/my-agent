@@ -1,4 +1,5 @@
 """R3-R1：默认超时的真实业务取消，以及原模型 worker 的保留权交接。"""
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core import tool_model_generation as generation
+from agent_py_agent.agent.concurrency.interrupt import interrupt_by_name, register_interruptible
 from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallFailureParams,
     ModelCallLedger,
@@ -321,3 +323,128 @@ def test_untracked_legacy_marker_is_not_cleared_by_empty_current_ledger(tmp_path
             if held is not None:
                 held.join(timeout=15)
             future.result(timeout=15)
+
+
+@pytest.mark.parametrize("ending", ["success", "cancel", "timeout"])
+def test_wall_guard_can_park_one_physical_model_call(monkeypatch, ending):
+    ledger = ModelCallLedger()
+    _started_call(ledger, "guard-call")
+    entered, release, abandoned = Event(), Event(), Event()
+    calls = []
+    state = _guard_state(ledger)
+    state.liveness.abandon = abandoned.set
+
+    def backend(*_args):
+        calls.append(current_thread().ident)
+        entered.set()
+        assert release.wait(10)
+        return "one result"
+
+    monkeypatch.setattr(generation, "_generate_backend_response", backend)
+    if ending == "timeout":
+        monkeypatch.setattr(generation, "_effective_model_request_timeout_seconds", lambda *_: .01)
+
+    with register_interruptible("parked-original-model"):
+        steps = generation._generate_through_wall_guard_steps(_guard_request(), state)
+        parked = next(steps)
+        try:
+            assert entered.wait(5)
+            assert len(calls) == 1 and calls[0] != current_thread().ident
+            assert not parked.exited() and _retentions(ledger, "guard-call")
+            if ending != "timeout":
+                assert parked.try_result() is None
+
+            if ending == "success":
+                release.set()
+                assert parked.worker.join(5)
+                with pytest.raises(StopIteration) as result:
+                    steps.send(parked.try_result())
+                assert result.value.value == "one result"
+                assert not abandoned.is_set()
+            else:
+                if ending == "cancel":
+                    assert interrupt_by_name("parked-original-model")
+                    error = InterruptedError
+                else:
+                    assert parked.deadline is not None
+                    while time.monotonic() < parked.deadline:
+                        time.sleep(.001)
+                    error = generation.ProviderTimeoutError
+                with pytest.raises(error):
+                    steps.send(parked.try_result())
+                assert abandoned.is_set()
+                assert not parked.exited() and _retentions(ledger, "guard-call")
+        finally:
+            steps.close()
+            release.set()
+            assert parked.worker.join(5)
+    assert parked.exited() and not _retentions(ledger, "guard-call")
+    assert parked.results.empty() and len(calls) == 1
+
+
+@pytest.mark.parametrize("phase", ["stop", "timeout"])
+def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch, phase):
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import (
+        GatewayRequestContinuations,
+        read_model_wait_closeout,
+    )
+
+    ledger = ModelCallLedger()
+    _started_call(ledger, "guard-call")
+    entered, release, abandoned = Event(), Event(), Event()
+    state = _guard_state(ledger)
+    state.liveness.abandon = abandoned.set
+    physical_calls = []
+
+    def backend(*_args):
+        marker = read_model_wait_closeout(json.loads(path.read_text()))
+        assert marker is not None and marker["phase"] == "prepared"
+        physical_calls.append(current_thread().ident)
+        entered.set()
+        assert release.wait(10)
+        return "late result"
+
+    monkeypatch.setattr(generation, "_generate_backend_response", backend)
+    if phase == "timeout":
+        monkeypatch.setattr(generation, "_effective_model_request_timeout_seconds", lambda *_: .2)
+    path = tmp_path / "gateway/requests/processing/request.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "id": "request", "request_id": "request", "status": "processing",
+        "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "worker",
+    }))
+    claim = GatewayClaim(path, "request", "attempt", 7, "worker")
+
+    def gateway_steps():
+        with register_interruptible("original-request-name"):
+            return (yield from generation._generate_through_wall_guard_steps(_guard_request(), state, force_park=True))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        continuations = GatewayRequestContinuations(executor)
+        future = continuations.submit(claim, gateway_steps)
+        try:
+            assert entered.wait(5)
+            parent_reused = executor.submit(lambda: current_thread().ident).result(5)
+            assert physical_calls == [physical_calls[0]] and physical_calls[0] != parent_reused
+            assert not future.done() and _retentions(ledger, "guard-call")
+            if phase == "stop":
+                assert interrupt_by_name("original-request-name")
+            assert abandoned.wait(5)
+            until = time.monotonic() + 5
+            while True:
+                row = json.loads(path.read_text())
+                marker = read_model_wait_closeout(row)
+                if marker is not None and marker["phase"] == phase:
+                    break
+                assert time.monotonic() < until
+                time.sleep(.001)
+            assert row["status"] == "processing" and row["status_phase"] == "closing"
+            assert not future.done() and _retentions(ledger, "guard-call")
+        finally:
+            release.set()
+        error = InterruptedError if phase == "stop" else generation.ProviderTimeoutError
+        with pytest.raises(error):
+            future.result(5)
+        assert continuations.drain().result(5) is None
+    assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1

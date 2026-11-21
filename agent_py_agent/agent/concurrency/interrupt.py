@@ -21,6 +21,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -28,6 +29,8 @@ _lock = threading.Lock()
 # ident → 立旗时仍存活的那个线程对象（弱引用）；只按 ident 记会把旧停止误投给复用该 ident 的新线程。
 _interrupted_threads: dict[int, weakref.ReferenceType[threading.Thread]] = {}
 _named_threads: dict[str, set[int]] = {}
+_named_continuations: dict[str, dict[InterruptHandle, int]] = {}
+_CONTINUATION_INTERRUPT: ContextVar[InterruptHandle | None] = ContextVar("continuation_interrupt", default=None)
 _interrupt_callbacks: dict[int, list[_InterruptCallback]] = {}
 _thread_handles: dict[int, InterruptHandle] = {}
 _thread_wakeups: dict[int, set[threading.Event]] = {}
@@ -286,6 +289,7 @@ class InterruptHandle:
         self._tid: int | None = None
         self._pending: deque[_InterruptCallback] = deque()
         self._waiters: set[threading.Event] = set()
+        self._continuation_callbacks: list[_InterruptCallback] = []
         self._cleanup_thread: threading.Thread | None = None
         self._cleanup_attempted = False
         self._cleanup_observation: _ThreadExitObservation | None = None
@@ -308,6 +312,8 @@ class InterruptHandle:
             self._cancelled.set()
             for wake in self._waiters:
                 wake.set()
+            for callback in self._continuation_callbacks:
+                self._enqueue_locked(callback)
             if self._tid is not None and _thread_handles.get(self._tid) is self:
                 _flag_locked(self._tid)
                 for wake in _thread_wakeups.get(self._tid, ()):
@@ -412,6 +418,22 @@ class InterruptHandle:
             self._cleanup_done.set()
 
 
+@contextmanager
+def continuation_interrupt_scope(handle: InterruptHandle | None) -> Iterator[None]:
+    """将中断绑定到执行片的上下文，挂起期间不占用执行线程。"""
+    token = _CONTINUATION_INTERRUPT.set(handle)
+    try:
+        yield
+    finally:
+        _CONTINUATION_INTERRUPT.reset(token)
+
+
+def close_continuation_interrupt(handle: InterruptHandle) -> None:
+    with _lock:
+        handle._closed = True
+        handle._cleanup_wake.set()
+
+
 # LLM: 原线程控制保持，绑定精确句柄时取消沿句柄转交；所有关闭动作都在 registry 锁外执行。
 #   目标线程已退出时立旗直接落空，不留下会被 ident 复用继承的脏标志。
 # 函数用途: 给某线程立/撤中断旗，立旗时关闭当前阻塞连接。
@@ -441,6 +463,9 @@ def set_interrupt(active: bool, thread_id: int | None = None) -> None:
 #   有任何记录（含 ident 复用留下的旧旗）时回到锁内，按原规则核对立旗线程身份并清除过期旗。
 # 函数用途: 在工具或传输安全点查询当前执行的停止事实。
 def is_interrupted() -> bool:
+    continuation = _CONTINUATION_INTERRUPT.get()
+    if continuation is not None and continuation.cancelled:
+        return True
     tid = threading.current_thread().ident
     handle = _thread_handles.get(tid)
     if handle is not None and handle.cancelled:
@@ -478,7 +503,8 @@ def interrupt_by_name(name: str) -> bool:
     handles: set[InterruptHandle] = set()
     with _lock:
         tids = tuple(_named_threads.get(name) or ())
-        if not tids:
+        handles.update(_named_continuations.get(name, ()))
+        if not tids and not handles:
             return False
         for tid in tids:
             _flag_locked(tid)
@@ -501,13 +527,28 @@ def interrupt_by_name(name: str) -> bool:
 # 函数用途: 只读判断某个命名运行轮是否已登记，供 `/stop` 精确定位当前执行。
 def is_interruptible_registered(name: str) -> bool:
     with _lock:
-        return bool(_named_threads.get(str(name or "")))
+        return bool(_named_threads.get(str(name or "")) or _named_continuations.get(str(name or "")))
 
 
 # LLM: 可选句柄必须先绑定并继承早到取消；退出注销精确关联，清理线程未结束的事实仍归原句柄。
 # 函数用途: 登记一次 worker 的名字及可选准确身份，退出清理线程投影以免 ident 复用污染下一任务。
 @contextmanager
 def register_interruptible(name: str, *, handle: InterruptHandle | None = None) -> Iterator[None]:
+    continuation = _CONTINUATION_INTERRUPT.get() if handle is None else None
+    if continuation is not None:
+        with _lock:
+            active = _named_continuations.setdefault(name, {})
+            active[continuation] = active.get(continuation, 0) + 1
+        try:
+            yield
+        finally:
+            with _lock:
+                active[continuation] -= 1
+                if not active[continuation]:
+                    del active[continuation]
+                if not active:
+                    del _named_continuations[name]
+        return
     tid = threading.current_thread().ident
     _register_named(name, tid, handle)
     try:
@@ -521,6 +562,8 @@ def register_interruptible(name: str, *, handle: InterruptHandle | None = None) 
 @contextmanager
 def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle | None = None) -> Iterator[None]:
     tid = threading.get_ident()
+    if handle is None and tid not in _thread_handles:
+        handle = _CONTINUATION_INTERRUPT.get()
     with _lock:
         waiters = handle._waiters if handle is not None else _thread_wakeups.setdefault(tid, set())
         waiters.add(wake)
@@ -542,6 +585,22 @@ def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle 
 @contextmanager
 def register_interrupt_callback(callback: Callable[[], object]) -> Iterator[None]:
     tid = threading.current_thread().ident
+    continuation = _CONTINUATION_INTERRUPT.get() if tid not in _thread_handles else None
+    if continuation is not None:
+        item = _InterruptCallback(callback)
+        with _lock:
+            continuation._continuation_callbacks.append(item)
+            cancelled = continuation.cancelled
+            if cancelled:
+                continuation._enqueue_locked(item)
+        if cancelled:
+            continuation._start_cleanup()
+        try:
+            yield
+        finally:
+            with _lock:
+                continuation._continuation_callbacks.remove(item)
+        return
     if tid is None:
         yield
         return
@@ -677,6 +736,8 @@ __all__ = [
     "interrupt_by_name",
     "is_interruptible_registered",
     "is_interrupted",
+    "close_continuation_interrupt",
+    "continuation_interrupt_scope",
     "register_interrupt_callback",
     "register_interruptible",
     "register_interrupt_wakeup",

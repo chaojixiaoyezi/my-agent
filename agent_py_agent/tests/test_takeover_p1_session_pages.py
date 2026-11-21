@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import time
 from threading import Event, Thread
@@ -5,7 +6,7 @@ from threading import Event, Thread
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore, session_list_index
-from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
 
@@ -166,3 +167,64 @@ def test_corrupt_projection_does_not_block_refresh_of_other_roots(tmp_path, monk
     assert runtime_db_recovery_pending(broken)
     assert b.refresh_list_index(budget=budget())["coverage"] == "complete"
     assert b.list_page(projection_only=True)["items"] == [good]
+
+
+def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+
+    directory = tmp_path / "store"
+    store = ConversationStore(directory).session_tasks
+    old = [task(store, n).task_id for n in range(3)]
+    store._list_index().path.unlink()
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    open_projection = session_list_index.SessionListIndex._open_projection
+    directory_page = session_list_index.directory_page
+    first_cell = True
+
+    def slow_first_enumeration(*args, **kwargs):
+        nonlocal first_cell
+        result = directory_page(*args, **kwargs)
+        if first_cell:
+            first_cell = False
+            # 第一片枚举完已有记录才耗尽预算，落盘真实待处理页。
+            clock.now += 0.026
+        return result
+
+    def slowly_connect(self, **kwargs):
+        conn = open_projection(self, **kwargs)
+        if kwargs.get("projection_page") and not first_cell:
+            # 后续每次 SQLite 准备都耗尽默认 25ms。
+            clock.now += 0.026
+        return conn
+
+    monkeypatch.setattr(session_list_index, "directory_page", slow_first_enumeration)
+    monkeypatch.setattr(session_list_index.SessionListIndex, "_open_projection", slowly_connect)
+    expected = set(old)
+    generations, progress, pending_sizes = [], [], []
+    for n in range(3, 22):
+        store = ConversationStore(directory).session_tasks
+        if n == 3:
+            expected.add(task(store, n).task_id)
+        else:
+            store.advance(old[0], SessionTaskUpdate(status="queued", summary=str(n)), now=n)
+        meter = RetentionScanBudget.default()
+        result = store.refresh_list_index(budget=meter)
+        generations.append(result["generation"])
+        index = store._list_index()
+        with index._connection() as conn:
+            progress.append(int(index._meta(conn, "offset")))
+            cursor = json.loads(index._meta(conn, "directory_cursor"))
+            pending_sizes.append(len(cursor.get("list_pending", [])))
+        assert meter.entries == 1, (progress, pending_sizes)
+        assert meter.size <= meter.max_bytes
+        if result["coverage"] == "complete":
+            break
+    assert len(generations) > 2 and len(set(generations)) == 1
+    assert progress == list(range(1, len(progress) + 1))
+    assert pending_sizes == list(range(pending_sizes[0], -1, -1))
+    assert result["coverage"] == "complete", (progress, pending_sizes)
+    assert {item.task_id for item in store.list_page(projection_only=True)["items"]} == expected

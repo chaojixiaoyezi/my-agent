@@ -1,0 +1,321 @@
+"""在模型等待期间保存原 Gateway 请求执行权，执行池只运行可推进的片段。"""
+
+from __future__ import annotations
+
+import contextvars
+import heapq
+import itertools
+import time
+from collections import deque
+from concurrent.futures import Future, InvalidStateError
+from dataclasses import dataclass, field
+from threading import Condition, Thread
+
+from ..backends.errors import ProviderTimeoutError
+from ..concurrency.interrupt import (
+    InterruptHandle,
+    close_continuation_interrupt,
+    continuation_interrupt_scope,
+)
+from ..io.sqlite_scope import sqlite_connection_scope
+from ..observability.concurrency_metrics import gateway_worker_busy
+from .io import read_json_snapshot, try_gateway_turn_transition, update_json_file_atomic
+from .paths import gateway_paths_from_root
+from .queue_service import GatewayClaim
+
+_READ_RETRY_SECONDS = 0.05
+_DEADLINE_HEAP_SLACK = 16
+_MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
+_MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
+
+
+def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
+    return (row.get("status") == "processing"
+            and row.get("id") == claim.request_id
+            and row.get("execution_attempt_id") == claim.execution_attempt_id
+            and type(row.get("lease_epoch")) is int
+            and row["lease_epoch"] == claim.lease_epoch
+            and row.get("lease_owner") == claim.lease_owner)
+
+
+def read_model_wait_closeout(row: dict) -> dict | None:
+    """只投影同一持久领取代次的宿主模型等待检查点。"""
+    record = row.get(_MODEL_WAIT_CLOSEOUT_KEY)
+    if (not isinstance(record, dict) or record.get("schema_version") != _MODEL_WAIT_CLOSEOUT_SCHEMA
+            or not isinstance(record.get("model_call_id"), str) or not record["model_call_id"]
+            or record.get("phase") not in {"prepared", "stop", "timeout"}
+            or not isinstance(record.get("request_id"), str) or row.get("id") != record["request_id"]
+            or any(type(record.get(k)) is not type(row.get(k)) or record.get(k) != row.get(k)
+                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
+        return None
+    return record
+
+
+def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str) -> str:
+    record = {"schema_version": _MODEL_WAIT_CLOSEOUT_SCHEMA, "request_id": claim.request_id,
+              "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
+              "lease_owner": claim.lease_owner, "model_call_id": model_call_id, "phase": phase}
+    result = "stale"
+
+    def update(row):
+        nonlocal result
+        if not _claim_matches(claim, row):
+            return row
+        result = "recorded"
+        if row.get(_MODEL_WAIT_CLOSEOUT_KEY) == record:
+            return row
+        if phase == "prepared" and row.get("cancel_requested") is True:
+            result = "stale"
+            return row
+        if phase == "stop":
+            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
+                    "status_message": "模型调用已停止接收结果，正在等待底层退出。"}
+        if phase == "timeout":
+            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
+                    "status_message": "模型接口请求超时，正在等待底层调用退出。"}
+        return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record}
+
+    paths = gateway_paths_from_root(claim.path.parent.parent.parent)
+    try:
+        with continuation_interrupt_scope(None), try_gateway_turn_transition(paths, claim.request_id) as acquired:
+            if not acquired:
+                return "retry"
+            update_json_file_atomic(claim.path, update, require_existing=True, blocking=False)
+    except FileNotFoundError:
+        return "stale"
+    except BlockingIOError:
+        return "retry"
+    return result
+
+
+
+@dataclass(eq=False)
+class _RequestContinuation:
+    claim: GatewayClaim
+    steps: object
+    result: Future = field(default_factory=Future)
+    context: contextvars.Context = field(default_factory=contextvars.copy_context)
+    interrupt: InterruptHandle = field(default_factory=InterruptHandle)
+    parked: object = None
+    outcome: object = None
+    recorded_failure: bool = False
+    retry_at: float = 0.0
+    timer: int | None = None
+    running: bool = True
+    enqueued: bool = False
+    signalled: bool = False
+
+    def _record(self, phase: str) -> bool:
+        status = _record_model_wait(self.claim, self.parked.model_call_id, phase)
+        if status == "retry":
+            self.retry_at = time.monotonic() + _READ_RETRY_SECONDS
+            return False
+        if status == "stale":
+            self.interrupt.cancel()
+        return True
+
+    def _release_physical_item(self) -> None:
+        if self.parked.started:
+            return
+        if not self.interrupt.cancelled and not self._record("prepared"):
+            return
+        # 已取消的预备工作项在精确中断句柄下结算，不会发出模型请求。
+        self.parked.start()
+
+    def advance(self) -> None:
+        self.retry_at = 0.0
+        with continuation_interrupt_scope(self.interrupt), sqlite_connection_scope(True):
+            if self.parked is not None:
+                if not self.interrupt.cancelled:
+                    report = read_json_snapshot(self.claim.path, context="gateway.model_continuation")
+                    if report.load_error:
+                        if self.outcome is None:
+                            self.outcome = self.parked.try_failure()
+                        if self.outcome is None or self.outcome.exc is None:
+                            self.retry_at = time.monotonic() + _READ_RETRY_SECONDS
+                            return
+                    elif not _claim_matches(self.claim, report.payload) or report.payload.get("cancel_requested") is True:
+                        self.interrupt.cancel()
+                if not self.parked.started:
+                    self._release_physical_item()
+                    if not self.parked.started:
+                        return
+                if self.interrupt.cancelled or self.outcome is None:
+                    self.outcome = self.parked.try_result()
+                if self.outcome is None:
+                    return
+                error = self.outcome.exc
+                if not self.recorded_failure and isinstance(error, (ProviderTimeoutError, InterruptedError)):
+                    phase = "stop" if isinstance(error, InterruptedError) else "timeout"
+                    if not self._record(phase):
+                        return
+                    self.recorded_failure = True
+                if not self.parked.exited():
+                    return
+            outcome, self.outcome = self.outcome, None
+            self.recorded_failure = False
+            self.parked = self.steps.send(outcome)
+            self._release_physical_item()
+
+    def close(self) -> None:
+        try:
+            self.context.run(self.steps.close)
+        finally:
+            close_continuation_interrupt(self.interrupt)
+
+
+class GatewayRequestContinuations:
+    """只登记活跃请求。共享观察线程等待模型，业务片仍由原 Gateway 执行池推进。"""
+
+    def __init__(self, executor) -> None:
+        self._executor = executor
+        self._gate = Condition()
+        self._active: set[_RequestContinuation] = set()
+        self._ready = deque()
+        self._deadlines: list[tuple[float, int]] = []
+        self._timed: dict[int, _RequestContinuation] = {}
+        self._sequence = itertools.count()
+        self._observer: Thread | None = None
+        self._drained: Future = Future()
+        self._draining = False
+
+    def submit(self, claim: GatewayClaim, create_steps) -> Future:
+        continuation = _RequestContinuation(claim, create_steps())
+        with self._gate:
+            if self._draining:
+                raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
+            self._active.add(continuation)
+        try:
+            self._executor.submit(self._advance, continuation)
+        except BaseException:
+            # 交还给原派发者登记 submit 故障，不把出生不明确认成成功。
+            continuation.interrupt.cancel()
+            raise
+        return continuation.result
+
+    def drain(self) -> Future:
+        with self._gate:
+            self._draining = True
+            continuations = tuple(self._active)
+            empty = not continuations
+            self._gate.notify()
+        for continuation in continuations:
+            continuation.interrupt.cancel()
+        if empty:
+            self._finish_drain()
+        return self._drained
+
+    def _finish_drain(self) -> None:
+        try:
+            self._drained.set_result(None)
+        except InvalidStateError:
+            pass
+
+    def _finish(self, continuation, *, value=None, error=None) -> None:
+        try:
+            continuation.close()
+        except BaseException as close_error:
+            if error is None:
+                error = close_error
+        with self._gate:
+            self._active.remove(continuation)
+            self._clear_timer(continuation)
+            drained = self._draining and not self._active
+            self._gate.notify()
+        if error is None:
+            continuation.result.set_result(value)
+        else:
+            continuation.result.set_exception(error)
+        if drained:
+            self._finish_drain()
+
+    def _submit(self, continuation) -> None:
+        try:
+            self._executor.submit(self._advance, continuation)
+        except BaseException as error:
+            self._finish(continuation, error=error)
+
+    def _advance(self, continuation) -> None:
+        previous = continuation.parked
+        try:
+            gateway_worker_busy(1)
+            try:
+                continuation.context.run(continuation.advance)
+            finally:
+                gateway_worker_busy(-1)
+        except StopIteration as stop:
+            self._finish(continuation, value=stop.value)
+            return
+        except BaseException as error:
+            self._finish(continuation, error=error)
+            return
+        parked = continuation.parked
+        if parked is not previous:
+            parked.notify_when_ready(lambda: self._signal(continuation, parked))
+        with self._gate:
+            continuation.running = False
+            self._clear_timer(continuation)
+            deadline = continuation.retry_at or (parked.deadline if continuation.outcome is None else None)
+            if deadline is not None:
+                ticket = continuation.timer = next(self._sequence)
+                self._timed[ticket] = continuation
+                heapq.heappush(self._deadlines, (deadline, ticket))
+            if continuation.signalled:
+                self._enqueue(continuation)
+            if self._observer is None:
+                self._observer = Thread(
+                    target=contextvars.Context().run, args=(self._observe,), name="gateway-model-ready", daemon=True,
+                )
+                self._observer.start()
+            self._gate.notify()
+
+    def _signal(self, continuation, parked) -> None:
+        # Callback 可能来自中断登记锁，只做轻量入队，绝不在此调度或调用其它业务。
+        with self._gate:
+            if continuation not in self._active or continuation.parked is not parked:
+                return
+            continuation.signalled = True
+            self._enqueue(continuation)
+            self._gate.notify()
+
+    def _enqueue(self, continuation) -> None:
+        if not continuation.running and not continuation.enqueued:
+            continuation.enqueued = True
+            self._ready.append(continuation)
+
+    def _clear_timer(self, continuation) -> None:
+        if continuation.timer is not None:
+            self._timed.pop(continuation.timer, None)
+            continuation.timer = None
+        if len(self._deadlines) > 2 * len(self._timed) + _DEADLINE_HEAP_SLACK:
+            self._deadlines = [entry for entry in self._deadlines if entry[1] in self._timed]
+            heapq.heapify(self._deadlines)
+
+    def _timer_delay(self) -> float | None:
+        now = time.monotonic()
+        while self._deadlines:
+            deadline, ticket = self._deadlines[0]
+            if ticket in self._timed and deadline > now:
+                return deadline - now
+            heapq.heappop(self._deadlines)
+            continuation = self._timed.pop(ticket, None)
+            if continuation is not None:
+                continuation.timer = None
+                continuation.signalled = True
+                self._enqueue(continuation)
+        return None
+
+    def _observe(self) -> None:
+        while True:
+            with self._gate:
+                if not self._active:
+                    self._observer = None
+                    return
+                delay = self._timer_delay()
+                if not self._ready:
+                    self._gate.wait(delay)
+                    continue
+                continuation = self._ready.popleft()
+                continuation.enqueued = continuation.signalled = False
+                continuation.running = True
+            self._submit(continuation)

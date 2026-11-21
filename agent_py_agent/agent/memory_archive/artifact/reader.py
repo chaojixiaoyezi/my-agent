@@ -184,12 +184,34 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
     token = _PREPARE_INDEX_READ.set(())
     try:
         primary = root / "blobs" / "tool_outputs" / "index.jsonl"
-        paths = (primary,) if _primary_index_has_scoped_ref(root, artifact_ref, request) else tuple(tool_output_index_paths_for_lookup(root))
+        trusted_root = Path(request.root).expanduser()
+        # 预测只决定发现先后。初次确认仍安全打开并绑定当前代次。
+        simple_literal = ":" in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
+        projected_miss = (
+            simple_literal
+            and _ARTIFACT_OFFSETS.might_contain((str(trusted_root), str(primary)), artifact_ref) is False
+        )
+        paths = tuple(tool_output_index_paths_for_lookup(root)) if projected_miss else ()
+        has_scoped, verified_rows = _probe_primary_artifact_index(root, artifact_ref, request)
+        if has_scoped:
+            paths = (primary,)
+            if simple_literal and verified_rows is not None and len(verified_rows) == 1:
+                row = verified_rows[0]
+                candidate = _artifact_index_candidate(row, _ArtifactIndexQuery(artifact_ref, None))
+                if candidate is not None and candidate.error is not None:
+                    raise candidate.error
+                return PreparedToolOutputArtifactRead(request, root, artifact_ref, paths, deepcopy(row))
+        elif not projected_miss:
+            paths = tuple(tool_output_index_paths_for_lookup(root))
+        lookup_paths = paths
+        if projected_miss and not has_scoped and verified_rows == ():
+            # 已在发现之后证明主源无候选。保留完整允许路径，只略过再次打开主索引。
+            lookup_paths = tuple(path for path in paths if path != primary)
         open_errors: list[str] = []
         try:
-            record = _find_index_record(root, artifact_ref, request, index_paths=paths, open_errors=open_errors)
+            record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths, open_errors=open_errors)
         except TypeError:
-            record = _find_index_record(root, artifact_ref, request, index_paths=paths)
+            record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths)
         read_error = ""
         if record is None:
             read_error = open_errors[0] if open_errors else _verify_trusted_artifact_root(Path(request.root).expanduser())
@@ -1039,7 +1061,7 @@ def _verified_scope_index_rows(
             if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
                 return None
             floor = _verified_mark_offset(handle, mark) if mark is not None else 0
-            if mark and mark[-1] and not floor:
+            if mark is not None and mark != [0, 0, 0] and not floor:
                 return None
             fast = _ARTIFACT_OFFSETS.lookup(
                 (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
@@ -1053,7 +1075,8 @@ def _verified_scope_index_rows(
 
 # LLM: 原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
 # 函数用途: 建立字面引用查找表并保留真正热索引，避免历史噪声撑大驻留内存或驱逐命中。
-def _parsed_artifact_index(source, *, literal_ref: str | None = None):
+def _parsed_artifact_index(source, *, literal_ref: str | None = None,
+                           generation_proof: list[tuple[dict[str, Any], ...]] | None = None):
     with source.open("rb") as handle:
         before = _blob_stat_signature(os.fstat(handle.fileno()))
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
@@ -1068,6 +1091,8 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None):
                 rows = tuple(row for row in fast[0] if any(
                     str(row.get(name) or "") == literal_ref for name in _INDEX_LITERAL_FIELDS
                 ))
+                if generation_proof is not None:
+                    generation_proof.append(rows)
                 return rows, ({literal_ref: list(rows)} if rows else {})
             handle.seek(0)
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
@@ -1116,20 +1141,24 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None):
 
 # LLM: 仅完整scoped身份可绕过历史发现；主根探针也只缓存字面命中，真实查找保留安全打开、路径与scope验证。
 # 函数用途: 用主根字面表判断能否避免历史发现，不用负命中污染缓存。
-def _primary_index_has_scoped_ref(root, artifact_ref, request):
+def _probe_primary_artifact_index(
+    root: Path, artifact_ref: str, request: ReadToolOutputArtifactRequest,
+) -> tuple[bool, tuple[dict[str, Any], ...] | None]:
     if ":" not in artifact_ref or Path(artifact_ref).is_absolute():
-        return False
+        return False, None
     index = root / "blobs" / "tool_outputs" / "index.jsonl"
     source = _ArtifactIndexSource(Path(request.root).expanduser(), index, index.relative_to(root).parts)
+    proof: list[tuple[dict[str, Any], ...]] = []
     try:
-        _rows, literals = _parsed_artifact_index(source, literal_ref=artifact_ref)
+        _rows, literals = _parsed_artifact_index(source, literal_ref=artifact_ref, generation_proof=proof)
     except OSError:
-        return False
+        return False, None
     matches = list(literals.get(artifact_ref, ()))
     if _request_has_scope(request):
         matches = _exact_scope_matches(matches, request)
-    return any(str(row.get("scoped_call_id") or "") == artifact_ref
-               and _record_has_scope(row) and _record_allowed_for_read_scope(row, request) for row in matches)
+    scoped = any(str(row.get("scoped_call_id") or "") == artifact_ref
+                 and _record_has_scope(row) and _record_allowed_for_read_scope(row, request) for row in matches)
+    return scoped, (proof[0] if proof else None)
 
 
 def _record_source_hint(record: dict[str, Any]) -> str:

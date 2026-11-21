@@ -299,6 +299,9 @@ def _recover_one_processing_request(
     if not _processing_request_stale(payload, request_path, context):
         return ""
     if payload.get("status") == "pending":
+        if "model_wait_closeout" in payload:
+            # 等待检查点只可在原领取期间发布；异常 pending 不得通过运输校验重新进入执行队列。
+            return ""
         return recover_stale_processing(paths, request_path, payload, context, _finish_interrupted_queue_move)
     return recover_stale_processing(paths, request_path, payload, context, _settle_stale_processing)
 
@@ -379,6 +382,8 @@ def _settle_stale_processing(
     payload: dict,
     context: _RecoveryContext,
 ) -> str:
+    if "model_wait_closeout" in payload:
+        return _settle_stale_model_wait(paths, request_path, payload, context)
     failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
     base = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent}
     if not context.startup and context.max_attempts > 0 and failures >= context.max_attempts:
@@ -392,6 +397,33 @@ def _settle_stale_processing(
     if _counts_as_unplanned_resume(context) and resumes >= MAX_UNPLANNED_RESUME_COUNT:
         return _fail_resume_limit_processing({**base, "unplanned_resume_count": resumes})
     return _requeue_stale_processing(paths, request_path, payload, context)
+
+
+def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
+    from .daemon_metadata import process_identity_is_live
+    from .request_continuation import read_model_wait_closeout
+
+    marker = read_model_wait_closeout(payload)
+    if marker is None or process_identity_is_live(payload.get("lease_process_identity")) is not False:
+        # TTL 或失读无法证明物理调用退出。预写记录存在时也不允许回队重放。
+        return ""
+    phase = marker["phase"]
+    if payload.get("cancel_requested") is True or phase == "stop":
+        code, status = "INTERRUPTED", "interrupted"
+        message = "模型调用已停止。请查看原会话记录，确认已执行的操作后再继续。"
+    elif phase == "timeout":
+        code, status = "PROVIDER_TIMEOUT", "failed"
+        message = "原模型请求已超时，原执行进程已退出。请查看该会话中的已执行操作后再继续。"
+    else:
+        code, status = "ACTIVE_TURN_OUTCOME_UNCERTAIN", "failed"
+        message = "原执行进程在模型调用期间退出，无法确认本轮结果。请核对会话中的已执行操作后再继续。"
+    source = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent}
+    failure = {"request_path": request_path, "payload": payload, "agent": context.agent,
+               "status": status, "error_code": code, "error": message,
+               "event_type": "gateway_request_processing_failed"}
+    response = _build_gateway_failure_response(failure)
+    response.update(user_error=message, side_effect_state="unknown")
+    return _commit_stale_processing_failure(source, failure, response)
 
 
 def _fail_unreadable_processing(

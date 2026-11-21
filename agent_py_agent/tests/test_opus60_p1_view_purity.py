@@ -412,14 +412,17 @@ def test_create_then_same_actor_lists_committed_identity_within_deadline(backgro
     _publish_indexes(_owner_store(server, "business-alice"))
     old = _eventually(lambda: _roster(background_http),
                       lambda data: data["read_view"]["state"] == "ready")
-    started, release = threading.Event(), threading.Event()
+    started, release, published = threading.Event(), threading.Event(), threading.Event()
     build = ReadView._build_and_publish
 
     def held_build(view, entry, *args, **kwargs):
-        if view.name == "business_roster":
-            started.set()
-            assert release.wait(HTTP_REQUEST_DEADLINE_SECONDS + 5), "名册刷新等待测试释放超时"
-        return build(view, entry, *args, **kwargs)
+        if view.name != "business_roster":
+            return build(view, entry, *args, **kwargs)
+        started.set()
+        assert release.wait(3 * HTTP_REQUEST_DEADLINE_SECONDS), "名册刷新等待测试释放超时"
+        result = build(view, entry, *args, **kwargs)
+        published.set()
+        return result
 
     monkeypatch.setattr(ReadView, "_build_and_publish", held_build)
     code, result = background_call(background_http, "background_agents.create",
@@ -437,13 +440,16 @@ def test_create_then_same_actor_lists_committed_identity_within_deadline(backgro
             assert latest["read_view"]["state"] == "stale", latest
             assert latest["read_view"]["applied_seq"] == old["read_view"]["applied_seq"], latest
             assert latest["coverage"] == "partial" and latest["next_cursor"] is None
+
+        # 独立维护先完成覆盖，再释放读取构建器。否则构建器可如实读到维护中的不完整页。
+        _publish_indexes(_owner_store(server, "business-alice"))
     finally:
         release.set()
 
-    # 生产维护推进目录覆盖；读口本身只复核本次已提交身份。
-    _publish_indexes(_owner_store(server, "business-alice"))
     with audit.observe():
-        ready = _eventually(lambda: _roster(background_http),
-                            lambda data: data["read_view"]["state"] == "ready")
-        assert {row["agent_id"] for row in ready["items"]} == {initial["agent_id"], identifier}
-        assert ready["read_view"]["applied_seq"] > old["read_view"]["applied_seq"]
+        assert published.wait(HTTP_REQUEST_DEADLINE_SECONDS), "维护后名册没有发布"
+        covered = _eventually(lambda: _roster(background_http), lambda data: (
+            data["read_view"]["coverage"] == "complete"
+            and data["read_view"]["applied_seq"] > old["read_view"]["applied_seq"]
+        ))
+        assert {row["agent_id"] for row in covered["items"]} == {initial["agent_id"], identifier}
