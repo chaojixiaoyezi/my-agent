@@ -39,7 +39,7 @@ ARTIFACT_OFFSET_APPEND_WITNESS_BYTES = 16 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_FILE = ".index-append-generation.json"
 _BUCKET_COUNT = 256
 _BUCKET_HASH_MASK = 0xFFFF
-_BUCKET_MAX_SORT_ITEMS = 131_072
+_REFERENCE_CHUNK_ITEMS = 65_536
 _ROW_PAYLOAD_BYTES = 8
 _REFERENCE_PAYLOAD_BYTES = 6
 _DIGEST_SIZE = hashlib.sha256().digest_size
@@ -64,36 +64,70 @@ def index_generation(info) -> tuple[int, int, int, int, int]:
 
 
 @dataclass
+class _ReferenceChunk:
+    hashes: array
+    numbers: array
+
+    def copy(self) -> _ReferenceChunk:
+        return _ReferenceChunk(array("H", self.hashes), array("I", self.numbers))
+
+
+@dataclass
 class _ReferenceBucket:
-    # 桶号由摘要高 8 位给出，桶内保留另 16 位。行号用 uint32。
-    hashes: array = field(default_factory=lambda: array("H"))
-    numbers: array = field(default_factory=lambda: array("I"))
+    # 每个桶保留多个按摘要排序的紧凑块。同一 run 可以有百万条，排序只装一个块。
+    chunks: list[_ReferenceChunk] = field(default_factory=list)
     pending: array | None = None
 
     def add(self, digest: int, number: int, *, ordered: bool) -> None:
         if ordered:
-            if len(self.hashes) >= _BUCKET_MAX_SORT_ITEMS:
-                raise _Unindexable("projection bucket budget exceeded")
-            position = bisect.bisect_right(self.hashes, digest)
-            self.hashes.insert(position, digest)
-            self.numbers.insert(position, number)
-        else:
-            if self.pending is None:
-                self.pending = array("Q")
-            if len(self.pending) >= _BUCKET_MAX_SORT_ITEMS:
-                raise _Unindexable("projection bucket budget exceeded")
-            self.pending.append((digest << 32) | number)
+            if not self.chunks or len(self.chunks[-1].hashes) >= _REFERENCE_CHUNK_ITEMS:
+                self.chunks.append(_ReferenceChunk(array("H"), array("I")))
+            tail = self.chunks[-1]
+            position = bisect.bisect_right(tail.hashes, digest)
+            tail.hashes.insert(position, digest)
+            tail.numbers.insert(position, number)
+            return
+        if self.pending is None:
+            self.pending = array("Q")
+        self.pending.append((digest << 32) | number)
+        if len(self.pending) >= _REFERENCE_CHUNK_ITEMS:
+            self.seal()
 
-    def sort(self) -> None:
+    def seal(self) -> None:
         if not self.pending:
             return
         items = sorted(self.pending)
         self.pending = None
-        self.hashes = array("H", (item >> 32 for item in items))
-        self.numbers = array("I", (item & 0xFFFFFFFF for item in items))
+        self.chunks.append(_ReferenceChunk(
+            array("H", (item >> 32 for item in items)),
+            array("I", (item & 0xFFFFFFFF for item in items)),
+        ))
 
     def copy(self) -> _ReferenceBucket:
-        return _ReferenceBucket(array("H", self.hashes), array("I", self.numbers))
+        return _ReferenceBucket([chunk.copy() for chunk in self.chunks])
+
+    def contains(self, needle: int) -> bool:
+        for chunk in self.chunks:
+            position = bisect.bisect_left(chunk.hashes, needle)
+            if position < len(chunk.hashes) and chunk.hashes[position] == needle:
+                return True
+        return False
+
+    def matching_numbers(self, needle: int, first_row: int) -> set[int]:
+        numbers: set[int] = set()
+        for chunk in self.chunks:
+            start = bisect.bisect_left(chunk.hashes, needle)
+            end = bisect.bisect_right(chunk.hashes, needle)
+            if first_row:
+                start = bisect.bisect_left(chunk.numbers, first_row, start, end)
+            if len(numbers) + end - start > ARTIFACT_OFFSET_MAX_CANDIDATES:
+                raise _LookupBudgetExceeded
+            numbers.update(chunk.numbers[start:end])
+        return numbers
+
+    def allocated_bytes(self) -> int:
+        return (sum(map(sys.getsizeof, (self, self.chunks, self.pending)))
+                + sum(sum(map(sys.getsizeof, (chunk, chunk.hashes, chunk.numbers))) for chunk in self.chunks))
 
 
 @dataclass
@@ -108,9 +142,7 @@ class _OffsetTable:
 
     def allocated_bytes(self) -> int:
         return (sum(map(sys.getsizeof, (self, self.rows, self.lengths, self.digests, self.buckets)))
-                + sum(sum(map(sys.getsizeof, (bucket, bucket.hashes, bucket.numbers)))
-                      for bucket in self.buckets)
-                + sum(sys.getsizeof(bucket.pending) for bucket in self.buckets if bucket.pending is not None))
+                + sum(bucket.allocated_bytes() for bucket in self.buckets))
 
 
 class ArtifactOffsetIndexes:
@@ -158,10 +190,7 @@ class ArtifactOffsetIndexes:
         if table is None:
             return None
         digest = _ref_hash(literal_ref)
-        hashes = table.buckets[digest >> 24].hashes
-        needle = digest & _BUCKET_HASH_MASK
-        position = bisect.bisect_left(hashes, needle)
-        return position < len(hashes) and hashes[position] == needle
+        return table.buckets[digest >> 24].contains(digest & _BUCKET_HASH_MASK)
 
     def _discard_table_locked(self, key: tuple) -> None:
         self._tables = {item: entry for item, entry in self._tables.items() if item != key}
@@ -301,7 +330,7 @@ class ArtifactOffsetIndexes:
         if table.allocated_bytes() > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES:
             raise _Unindexable("projection construction array budget exceeded")
         for bucket in table.buckets:
-            bucket.sort()
+            bucket.seal()
         return table
 
     def _index_line(self, table: _OffsetTable, raw: bytes, offset: int, *, sorted_buckets: bool = False) -> None:
@@ -332,15 +361,8 @@ class ArtifactOffsetIndexes:
     def _read_hits(self, table: _OffsetTable, handle, literal_ref: str, floor: int) -> list[dict]:
         digest = _ref_hash(literal_ref)
         bucket = table.buckets[digest >> 24]
-        key = digest & _BUCKET_HASH_MASK
-        start = bisect.bisect_left(bucket.hashes, key)
-        end = bisect.bisect_right(bucket.hashes, key)
-        if floor:
-            row_start = bisect.bisect_left(table.rows, floor)
-            start = bisect.bisect_left(bucket.numbers, row_start, start, end)
-        if end - start > ARTIFACT_OFFSET_MAX_CANDIDATES:
-            raise _LookupBudgetExceeded
-        numbers = sorted(set(bucket.numbers[start:end]))
+        first_row = bisect.bisect_left(table.rows, floor) if floor else 0
+        numbers = sorted(bucket.matching_numbers(digest & _BUCKET_HASH_MASK, first_row))
         if sum(table.lengths[number] for number in numbers) > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
             raise _LookupBudgetExceeded
         rows = []

@@ -141,3 +141,19 @@ def test_reader_fast_path_matches_legacy_for_oversized_index(tmp_path, monkeypat
     fast = reader._parsed_artifact_index(path, literal_ref="call-9")
     assert [row.get("path") for row in fast[1]["call-9"]] == [row.get("path") for row in legacy[1]["call-9"]]
     assert reader._parsed_artifact_index(path, literal_ref="nope")[1] == {}
+
+
+def test_repeated_scope_spans_bounded_reference_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr(oi, "_REFERENCE_CHUNK_ITEMS", 4)
+    path = tmp_path / "index.jsonl"
+    rows = [{"call_id": f"call-{i}", "request_id": "held-scope"} for i in range(40)]
+    _write(path, rows)
+    indexes = oi.ArtifactOffsetIndexes(("call_id",), oi.tolerant_json, scope_fields=("request_id",))
+    key = ("root", str(path))
+    matches, _ = _ready(indexes, key, path, "held-scope")
+    assert [row["call_id"] for row in matches] == [row["call_id"] for row in rows]
+    with path.open("rb") as handle:
+        for _ in range(36):
+            handle.readline()
+        matches, _ = indexes.lookup(key, handle, "held-scope", partial(open, path, "rb"), offset=handle.tell())
+    assert [row["call_id"] for row in matches] == [row["call_id"] for row in rows[-4:]]
