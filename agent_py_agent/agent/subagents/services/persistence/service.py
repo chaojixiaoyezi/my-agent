@@ -322,7 +322,13 @@ class SubAgentPersistenceService:
         return state
 
     def _run_index_identity(self):
-        info = self.run_index.path.lstat()
+        try:
+            info = self.run_index.path.lstat()
+        except OSError as exc:
+            raise SubagentRunIndexUnavailable(
+                f"subagent run index identity unavailable: {type(exc).__name__}; "
+                "effect_outcome=not_started; next_action=retry after run index maintenance"
+            ) from exc
         return info.st_dev, info.st_ino
 
     def _require_run_index_identity(self, identity):
@@ -341,7 +347,7 @@ class SubAgentPersistenceService:
             report = self.run_index.backfill(self.load, batch_size=batch_size)
             return {**report, "recovered": recovery["recovered"], "discarded": recovery["discarded"]}
 
-    # LLM: 单服务至多一个后台维护线程；构造时与 prepare 的重复调度幂等，持久错误停止本轮而非无界重试。
+    # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
     def _start_run_index_maintenance(self, *, state=None):
         if self.read_only:
