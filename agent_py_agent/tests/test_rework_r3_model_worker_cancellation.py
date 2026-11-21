@@ -382,9 +382,13 @@ def test_wall_guard_can_park_one_physical_model_call(monkeypatch, ending):
     assert parked.results.empty() and len(calls) == 1
 
 
-def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["stop", "timeout"])
+def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, monkeypatch, phase):
     from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
-    from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+    from agent_py_agent.agent.gateway_parts.request_continuation import (
+        GatewayRequestContinuations,
+        read_model_wait_closeout,
+    )
 
     ledger = ModelCallLedger()
     _started_call(ledger, "guard-call")
@@ -394,12 +398,16 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
     physical_calls = []
 
     def backend(*_args):
+        marker = read_model_wait_closeout(json.loads(path.read_text()))
+        assert marker is not None and marker["phase"] == "prepared"
         physical_calls.append(current_thread().ident)
         entered.set()
         assert release.wait(10)
         return "late result"
 
     monkeypatch.setattr(generation, "_generate_backend_response", backend)
+    if phase == "timeout":
+        monkeypatch.setattr(generation, "_effective_model_request_timeout_seconds", lambda *_: .2)
     path = tmp_path / "gateway/requests/processing/request.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({
@@ -420,12 +428,23 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
             parent_reused = executor.submit(lambda: current_thread().ident).result(5)
             assert physical_calls == [physical_calls[0]] and physical_calls[0] != parent_reused
             assert not future.done() and _retentions(ledger, "guard-call")
-            assert interrupt_by_name("original-request-name")
+            if phase == "stop":
+                assert interrupt_by_name("original-request-name")
             assert abandoned.wait(5)
+            until = time.monotonic() + 5
+            while True:
+                row = json.loads(path.read_text())
+                marker = read_model_wait_closeout(row)
+                if marker is not None and marker["phase"] == phase:
+                    break
+                assert time.monotonic() < until
+                time.sleep(.001)
+            assert row["status"] == "processing" and row["status_phase"] == "closing"
             assert not future.done() and _retentions(ledger, "guard-call")
         finally:
             release.set()
-        with pytest.raises(InterruptedError):
+        error = InterruptedError if phase == "stop" else generation.ProviderTimeoutError
+        with pytest.raises(error):
             future.result(5)
         assert continuations.drain().result(5) is None
     assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1
