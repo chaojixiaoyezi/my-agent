@@ -423,6 +423,12 @@ def execute_create_subagents_service(
                     current = _prepare_create_subagents(agent, params)
                     if isinstance(current, ToolHandlerOutcome):
                         return current
+                    if _owner_capacity_caps(agent) and (
+                        len(current.task_params) != len(prepared.task_params)
+                        or any(run is None and find_reusable_named_child(agent.subagents, request) is None
+                               for run, request in zip(prepared.prepared_runs, current.task_params, strict=True))
+                    ):
+                        return _owner_reservation_lost_result()
                     prepared = replace(current, prepared_runs=prepared.prepared_runs)
                 if decision is not None:
                     advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, prepared))
@@ -468,7 +474,7 @@ def execute_create_subagents_service(
                              "error_category": "storage" if isinstance(exc, OSError) else "internal"},
         )
     finally:
-        release_owner_reservation(reservation)
+        release_owner_reservation(reservation, manager=getattr(agent, "subagents", None))
 
 
 # LLM: L40：只有 owner 级上限适用时才在锁外给尚未冻结的新孩子分配准备身份（不重冻已有项、不取创建锁），让预留记下将发表的
@@ -481,16 +487,11 @@ def _reserve_owner_batch(agent: SimpleAgent, prepared: PreparedSubagentCreation)
     runs = prepared.prepared_runs
     while len(runs) < len(prepared.task_params):
         runs.append(None)
-    try:
-        for index, params in enumerate(prepared.task_params):
-            if runs[index] is None and find_reusable_named_child(agent.subagents, params) is None:
-                runs[index] = agent.subagents.base_service.prepare_run(params=params)
-    except (ToolCancelled, InterruptedError):
-        raise
-    except Exception:  # noqa: BLE001 缺 id 的名额只按根创建锁协议回收；真实错误由锁内物化原样报告
-        pass
+    for index, params in enumerate(prepared.task_params):
+        if runs[index] is None and find_reusable_named_child(agent.subagents, params) is None:
+            runs[index] = agent.subagents.base_service.prepare_run(params=params)
     run_ids = [run.run_id for run in runs if run is not None]
-    return _reserve_owner_creation_capacity(agent, caps, len(prepared.task_params), run_ids)
+    return _reserve_owner_creation_capacity(agent, caps, len(run_ids), run_ids)
 
 
 # 函数用途: 本批 owner 预留在进入根创建锁前已过期并被回收时的整批未启动回执。
@@ -498,7 +499,7 @@ def _owner_reservation_lost_result() -> ToolHandlerOutcome:
     return ToolHandlerOutcome(
         "create_subagents",
         False,
-        "本批的 owner 级子代理名额预留已过期，并在确认没有发表任何子代理后被回收；本批没有创建任何子代理。"
+        "本批的 owner 级预留已失效，或并发变更后原预留不覆盖待创建项；本批没有创建任何子代理。"
         "可以直接重新提交同一派工。",
         error_code="SUBAGENT_CAPACITY_UNAVAILABLE",
         effect_outcome="not_started",

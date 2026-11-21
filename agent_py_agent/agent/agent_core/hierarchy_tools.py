@@ -25,6 +25,8 @@ from ..subagents.services.hierarchy.scheduler import (
 from ..tooling.models import ToolHandlerOutcome
 from .orchestration.capacity import (
     checked_creation_capacity,
+    owner_capacity_caps,
+    reserve_owner_creation_capacity,
     subagent_quota_result,
 )
 from .orchestration.create_constraints import resolved_extra_write_roots
@@ -127,24 +129,52 @@ def execute_child_creation(
     if descendant_check is not None:
         return descendant_check
     params = _schedule_tool_params(params)
-    with _creation_guard(agent):
-        prepared = _prepare_child_creation(agent, params, tool_name=tool_name)
-        if isinstance(prepared, ToolHandlerOutcome):
-            return prepared
-        decision = prepare_subagent_model_decision(agent, params, lambda: _decision_children(agent, params, prepared))
-        if decision is None:
-            return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
-    outcome = decide_subagent_models(agent, decision)
-    with _creation_guard(agent):
-        raise_if_cancelled()
-        current = _prepare_child_creation(agent, params, tool_name=tool_name)
-        if isinstance(current, ToolHandlerOutcome):
-            return current
-        prepared = replace(current, prepared_runs=prepared.prepared_runs)
-        advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, params, prepared))
-        for index, proposal in advice.items():
-            prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
-        return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
+    from ..subagents.services.persistence.owner_capacity import (
+        bind_owner_reservation,
+        owner_reservation_held,
+        release_owner_reservation,
+    )
+    from .orchestration_tools import (
+        _owner_reservation_lost_result,
+        _pinned_creation_generation,
+        _prepared_is_stale,
+    )
+
+    caps = owner_capacity_caps(agent)
+    reservation = None
+    try:
+        with _pinned_creation_generation(agent) as generation:
+            prepared = _prepare_child_creation(agent, params, tool_name=tool_name)
+            if isinstance(prepared, ToolHandlerOutcome):
+                return prepared
+            decision = prepare_subagent_model_decision(agent, params, lambda: _decision_children(agent, params, prepared))
+            outcome = decide_subagent_models(agent, decision) if decision is not None else None
+            if caps:
+                _decision_children(agent, params, prepared)
+                run_ids = [run.run_id for run in prepared.prepared_runs if run is not None]
+                reservation = reserve_owner_creation_capacity(agent, caps, len(run_ids), run_ids)
+                if isinstance(reservation, ToolHandlerOutcome):
+                    return reservation
+            with bind_owner_reservation(reservation), _creation_guard(agent):
+                raise_if_cancelled()
+                if reservation is not None and not owner_reservation_held(reservation):
+                    return _owner_reservation_lost_result()
+                if _prepared_is_stale(agent, generation, decision):
+                    current = _prepare_child_creation(agent, params, tool_name=tool_name)
+                    if isinstance(current, ToolHandlerOutcome):
+                        return current
+                    prepared = replace(current, prepared_runs=prepared.prepared_runs)
+                    if caps:
+                        _decision_children(agent, params, prepared)
+                        if not {run.run_id for run in prepared.prepared_runs if run}.issubset(run_ids):
+                            return _owner_reservation_lost_result()
+                if decision is not None:
+                    advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, params, prepared))
+                    for index, proposal in advice.items():
+                        prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
+                return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
+    finally:
+        release_owner_reservation(reservation, manager=getattr(agent, "subagents", None))
 
 
 # LLM: 锁对象仍由 manager 唯一拥有，本函数不新建锁或持久状态；普通测试适配器允许没有该接口。

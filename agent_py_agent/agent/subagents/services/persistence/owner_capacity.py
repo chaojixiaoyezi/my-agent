@@ -26,7 +26,7 @@ from ....common.opaque_id import validate_opaque_id
 from ....common.runtime_gate_registry import current_thread_holds_runtime_gate
 from ....concurrency.lock_order import LockLevel, held_locks
 from ...coordination import holds_any_creation_guard, try_subagent_creation_guard
-from .run_index import SubagentRunIndex
+from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable
 
 # 整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。
 _OWNER_RESERVATION_LEASE_SECONDS = 300
@@ -134,108 +134,102 @@ def _owner_transaction(directory: Path):
 
 def _index_exists(workspace: Path) -> bool:
     try:
-        return stat.S_ISREG(os.lstat(workspace / _INDEX_NAME).st_mode)
-    except OSError:
+        info = os.lstat(workspace / _INDEX_NAME)
+    except FileNotFoundError:
         return False
+    if not stat.S_ISREG(info.st_mode):
+        raise OwnerCapacityUnavailable("子代理索引不是普通文件")
+    return True
 
 
-# LLM: 本项目用 manager 的写者索引；其它项目经写者池打开已存在的索引，只做 WAL 快照读，不取其创建锁——冷读只读实例
-#   在租期两端核对完整文件指纹，别的项目正在提交时整读失败，会把并发创建误拒成容量不可读。没有索引文件的项目
-#   没有登记过任何 run，返回 None。
-# 函数用途: 返回一个项目子代理目录的运行索引。
 def _run_index(manager: object, own: str, workspace: str):
     if workspace == own:
         return manager.persistence.run_index
     path = Path(workspace)
     if not _index_exists(path):
-        return None
-    return SubagentRunIndex(path)
+        raise OwnerCapacityUnavailable("已登记项目缺少子代理索引，请先恢复索引")
+    return SubagentRunIndex(path, read_only=True)
 
 
-# LLM: 未结提交按 active 保守计入，覆盖不全原样抛出（fail closed）。
-# 函数用途: 返回一个项目子代理索引里正在占用名额的 run 数。
-def _workspace_active_total(manager: object, own: str, workspace: str) -> int:
-    index = _run_index(manager, own, workspace)
-    return 0 if index is None else index.active_counts()[0]
-
-
-# 函数用途: 返回给定 run id 中已在某项目索引登记（pending 或已提交）的集合。
-def _known_ids(manager: object, own: str, workspace: str, run_ids: list[str]) -> set[str]:
-    if not run_ids:
-        return set()
-    index = _run_index(manager, own, workspace)
-    return set() if index is None else index.known_ids(run_ids)
-
-
-# LLM: 账本登记（含自定义 subagent_workspace）与标准布局 workspace/runtime/workspaces/*/subagents 的发现取并集，
-#   覆盖从未走过本预留的项目（递归创建或升级前的存量孩子）。只 scandir 一层并 lstat 索引文件，不读任务文件。
-# 函数用途: 列出本 owner 需要计入容量的全部项目子代理目录（含调用方自己的项目）。
 def _counted_workspaces(directory: Path, ledger: dict, own: str) -> list[str]:
     found = dict.fromkeys([own, *ledger["workspaces"]])
     try:
         with os.scandir(directory.parent.parent / "workspaces") as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False) and _index_exists(Path(entry.path) / "subagents"):
-                    found.setdefault(_workspace_key(Path(entry.path) / "subagents"))
+            for count, entry in enumerate(entries, 1):
+                if count > _OWNER_CAPACITY_WORKSPACE_MAX_COUNT:
+                    raise OwnerCapacityUnavailable("项目清单超过本次可核验范围")
+                if entry.is_dir(follow_symlinks=False):
+                    path = Path(entry.path) / "subagents"
+                    if _index_exists(path):
+                        found.setdefault(_workspace_key(path))
     except FileNotFoundError:
         pass
     if len(found) > _OWNER_CAPACITY_WORKSPACE_MAX_COUNT:
-        raise OwnerCapacityUnavailable("too many subagent workspaces to count owner capacity")
+        raise OwnerCapacityUnavailable("项目清单超过本次可核验范围")
     return list(found)
 
 
-# LLM: 每条预留只占“尚未在其项目索引出现”的名额；已出现的 id 由索引计数（终态即不再占），不重复计算。
-#   读不到该项目索引时按整批未发表保守计入。
-# 函数用途: 统计账本中全部预留尚未发表的名额。
-def _reserved_slots(manager: object, ledger: dict, own: str, *, exclude: str = "") -> int:
-    total = 0
+def _owner_occupancy(manager, directory, ledger, own, *, exclude="", include_own=True):
+    by_workspace = {}
     for reservation_id, row in ledger["reservations"].items():
-        if reservation_id == exclude:
+        if reservation_id != exclude:
+            by_workspace.setdefault(row["workspace"], []).append(row)
+    active = reserved = 0
+    workspaces = dict.fromkeys([*_counted_workspaces(directory, ledger, own), *by_workspace])
+    for workspace in workspaces:
+        rows = by_workspace.get(workspace, ())
+        if workspace == own and not include_own and not rows:
+            continue
+        candidates = {run_id for row in rows for run_id in row["run_ids"]}
+        # 同一 SQLite 快照：发表落在两次独立查询间会让活跃数与预留同时漏一名。
+        workspace_active, known = _run_index(manager, own, workspace).owner_capacity_snapshot(candidates)
+        if workspace != own or include_own:
+            active += workspace_active
+        reserved += sum(max(0, row["count"] - len(known.intersection(row["run_ids"]))) for row in rows)
+    return active, reserved
+
+
+def _unindexed_locators(workspace, run_ids, known):
+    unresolved = []
+    for run_id in run_ids:
+        if run_id in known:
             continue
         try:
-            visible = _known_ids(manager, own, row["workspace"], row["run_ids"])
-        except Exception:  # noqa: BLE001 索引不可读时按整批仍在途计入，只会高估占用
-            visible = set()
-        total += max(0, row["count"] - len(visible))
-    return total
+            os.lstat(workspace / run_id / "task.json")
+        except FileNotFoundError:
+            continue
+        unresolved.append(run_id)
+    return unresolved
 
 
-# LLM: 回收证据：租期已过（调用方已判）、能非阻塞拿到该项目根创建锁（没有创建者正持锁发表；创建者发表前又会在同一把锁内
-#   复核预留仍在）、预留的 run id 在该项目索引与定位文件里都不存在。已出现的 id 视为已发表，名额继续由索引计数、绝不释放；
-#   锁忙、索引不可读或覆盖不全一律视为没有证据。项目目录已不存在时不重建它，视为无处发表。
-# 函数用途: 在根创建锁内核实一条过期预留中已发表的 run id；拿不到证据返回 None。
-def _published_run_ids(manager: object, own: str, row: dict) -> set[str] | None:
-    workspace = Path(row["workspace"])
-    if not workspace.is_dir():
-        return set()
-    with try_subagent_creation_guard(workspace) as acquired:
-        if not acquired:
-            return None
-        try:
-            published = _known_ids(manager, own, row["workspace"], row["run_ids"])
-        except Exception:  # noqa: BLE001 索引不可读或覆盖不全：没有“从未发表”的证据
-            return None
-        return published | {run_id for run_id in row["run_ids"] if os.path.lexists(workspace / run_id / "task.json")}
-
-
-# 函数用途: 回收租期已过且有证据的预留，返回释放的从未发表名额数。
-def _reclaim_expired(manager: object, ledger: dict, own: str, now: float) -> int:
+def _reclaim_expired(manager: object, directory: Path, ledger: dict, own: str, now: float) -> int:
     freed = 0
     for reservation_id, row in list(ledger["reservations"].items()):
-        if row["expires_at"] > now:
+        run_ids = row["run_ids"]
+        if row["expires_at"] > now or len(set(run_ids)) != row["count"]:
             continue
-        published = _published_run_ids(manager, own, row)
-        if published is None:
+        workspace = Path(row["workspace"])
+        if not workspace.is_dir():
             continue
-        del ledger["reservations"][reservation_id]
-        freed += max(0, row["count"] - len(published))
+        with try_subagent_creation_guard(workspace) as acquired:
+            if not acquired:
+                continue
+            _, known = _run_index(manager, own, row["workspace"]).owner_capacity_snapshot(run_ids)
+            unresolved = _unindexed_locators(workspace, run_ids, known)
+            if row.get("published_pending_index") and len(known) != len(run_ids):
+                continue
+            del ledger["reservations"][reservation_id]
+            freed += row["count"] - len(known) - len(unresolved)
+            if unresolved:
+                # 原预留 token 必须作废。仍待索引核实的发布使用独立条目继续占用名额。
+                ledger["reservations"][uuid.uuid4().hex] = {
+                    **row, "count": len(unresolved), "run_ids": unresolved, "published_pending_index": True,
+                }
+            # 保持原创建锁直到新账本可见，迟到创建者不会在删除尚未发布时看到旧 token。
+            write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, ledger)
     return freed
 
 
-# LLM: owner 短事务只做：回收过期且核实从未发表的预留→登记本项目（顺带移除已消失的项目）→统计各项目已提交活跃数与未发表
-#   预留名额→与每个 owner 级上限比较后整批写入或整批拒绝。不准备模板/工具、不取本项目根创建锁、不调模型。
-#   无 owner 范围、空批或没有 owner 级上限时返回 None，调用方沿用原路径。
-# 函数用途: 在根创建锁和版本核对之前原子预留一整批子代理名额。
 def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps: dict[str, int],
                         now: float | None = None) -> OwnerCapacityDecision | None:
     directory = owner_capacity_dir(manager)
@@ -245,14 +239,13 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
     own = _workspace_key(manager.workspace)
     with _owner_transaction(directory):
         ledger = _read_ledger(directory)
-        reclaimed = _reclaim_expired(manager, ledger, own, clock)
-        workspaces = [item for item in ledger["workspaces"] if item == own or Path(item).is_dir()]
+        reclaimed = _reclaim_expired(manager, directory, ledger, own, clock)
+        workspaces = list(ledger["workspaces"])
         if own not in workspaces:
             workspaces.append(own)
-        changed = bool(reclaimed) or workspaces != ledger["workspaces"]
+        changed = workspaces != ledger["workspaces"]
         ledger["workspaces"] = workspaces
-        active = sum(_workspace_active_total(manager, own, item) for item in _counted_workspaces(directory, ledger, own))
-        reserved = _reserved_slots(manager, ledger, own)
+        active, reserved = _owner_occupancy(manager, directory, ledger, own)
         owner_active = active + reserved
         available = max(0, min(cap - owner_active for cap in caps.values()))
         reservation = None
@@ -283,17 +276,23 @@ def owner_reservation_held(reservation: OwnerCapacityReservation) -> bool:
 # LLM: 发表结束或放弃后、已退出根创建锁时调用，幂等删除；已发表孩子由各项目索引继续计数。owner 锁忙或账本不可读时
 #   保留原预留，租期过后由回收在根创建锁内核实（已发表的 id 不会释放），期间只是多占名额。
 # 函数用途: 结清一条 owner 级整批预留，返回是否删除了账本条目。
-def release_owner_reservation(reservation: object) -> bool:
+def release_owner_reservation(reservation: object, *, manager=None) -> bool:
     if not isinstance(reservation, OwnerCapacityReservation):
         return False
     try:
         with _owner_transaction(reservation.directory):
             ledger = _read_ledger(reservation.directory)
-            if ledger["reservations"].pop(reservation.reservation_id, None) is None:
+            row = ledger["reservations"].get(reservation.reservation_id)
+            if row is None:
                 return False
+            if manager is not None:
+                _, known = _run_index(manager, reservation.workspace, reservation.workspace).owner_capacity_snapshot(row["run_ids"])
+                if _unindexed_locators(Path(reservation.workspace), row["run_ids"], known):
+                    return False
+            del ledger["reservations"][reservation.reservation_id]
             write_private_json_file_atomic_unlocked(reservation.directory / _LEDGER_NAME, ledger)
             return True
-    except (OwnerCapacityUnavailable, OSError):
+    except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError):
         return False
 
 
@@ -318,9 +317,10 @@ def owner_active_elsewhere(manager: object) -> int:
         return 0
     own = _workspace_key(manager.workspace)
     ledger = _read_ledger(directory)
-    others = sum(_workspace_active_total(manager, own, item)
-                 for item in _counted_workspaces(directory, ledger, own) if item != own)
-    return others + _reserved_slots(manager, ledger, own, exclude=_BOUND_RESERVATION.get())
+    active, reserved = _owner_occupancy(
+        manager, directory, ledger, own, include_own=False, exclude=_BOUND_RESERVATION.get(),
+    )
+    return active + reserved
 
 
 __all__ = [
