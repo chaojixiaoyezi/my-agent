@@ -408,7 +408,14 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
         # TTL 或失读无法证明物理调用退出。预写记录存在时也不允许回队重放。
         return ""
     phase = marker["phase"]
-    if payload.get("cancel_requested") is True or phase == "stop":
+    cancelled = payload.get("cancel_requested") is True
+    stop_reason = marker.get("reason")
+    reason = "previous_gateway_exit"
+    if cancelled:
+        reason = "request_cancelled"
+    elif phase == "stop" and stop_reason in ("request_cancelled", "gateway_shutdown") or phase == "timeout" and stop_reason == "provider_wall_deadline":
+        reason = stop_reason
+    if cancelled or phase == "stop":
         code, status = "INTERRUPTED", "interrupted"
         message = "模型调用已停止。请查看原会话记录，确认已执行的操作后再继续。"
     elif phase == "timeout":
@@ -422,7 +429,7 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
                "status": status, "error_code": code, "error": message,
                "event_type": "gateway_request_processing_failed"}
     response = _build_gateway_failure_response(failure)
-    response.update(user_error=message, side_effect_state="unknown")
+    response.update(user_error=message, side_effect_state="unknown", interruption_reason=reason)
     return _commit_stale_processing_failure(source, failure, response)
 
 
