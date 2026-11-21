@@ -579,3 +579,24 @@ def test_deferred_export_requires_explicit_maintenance(tmp_path):
     assert not path.exists()
     view.maintain(limit=1)
     assert json.loads(path.read_text())["data"] == {"state": 1}
+
+
+def test_view_export_busy_stays_dirty_for_next_maintenance(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io
+
+    view = ReadView("busy-export", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+    view.read("first", lambda: ({"state": 1}, "complete"))
+    original = io.write_json_file_atomic
+
+    def busy(path, payload, *, blocking):
+        assert not blocking
+        raise BlockingIOError("held")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(io, "write_json_file_atomic", busy)
+        view.maintain(limit=1)
+    assert io.write_json_file_atomic is original
+    path = view._export_path("first")
+    assert not path.exists()
+    view.maintain(limit=1)
+    assert json.loads(path.read_text())["data"] == {"state": 1}
