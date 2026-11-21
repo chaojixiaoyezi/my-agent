@@ -590,7 +590,11 @@ def _remove_sealed_bundle(paths, bundle, *, remove_chunks=False):
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True,
                                 resume_after: str = '') -> dict:
-    from .io import gateway_terminal_references_drained, retire_gateway_turn_transition
+    from .io import (
+        gateway_lock_writers_drained,
+        gateway_terminal_references_drained,
+        retire_gateway_turn_transition,
+    )
     from .multiprocess_processing_recovery import processing_metadata_scope
 
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
@@ -691,17 +695,23 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                         terminal_relative = (paths.terminal / f'{key}.json').relative_to(paths.root).as_posix()
                         row = json.loads(dict(bundle)[terminal_relative])
                         has_chunks = any(relative.endswith('.chunks.jsonl') for relative, _ in bundle)
-                        remove_chunks = (has_chunks and supports_sealed_chunk_replay(row)
-                                         and gateway_terminal_references_drained(paths, key, row))
+                        chunk_deferred = None
+                        if has_chunks:
+                            if not supports_sealed_chunk_replay(row):
+                                chunk_deferred = 'chunk_reader_drain_unconfirmed'
+                            elif not gateway_lock_writers_drained(paths):
+                                chunk_deferred = 'chunk_writer_drain_unconfirmed'
+                            elif not gateway_terminal_references_drained(paths, key, row):
+                                chunk_deferred = 'chunk_reference_drain_unconfirmed'
+                        remove_chunks = has_chunks and chunk_deferred is None
                         if _remove_sealed_bundle(paths, bundle, remove_chunks=remove_chunks):
                             result['sealed_requests'] += 1
                             removed.add(f'{key}.json')
                             retire_gateway_turn_transition(paths, key)
-                            if has_chunks and not remove_chunks:
+                            if chunk_deferred is not None:
                                 result['deferred_requests'].append({
                                     'request_id': key, 'entry': f'{key}.json', 'path': terminal_relative,
-                                    'reason': ('chunk_live_reference' if supports_sealed_chunk_replay(row)
-                                               else 'chunk_reader_drain_unconfirmed'),
+                                    'reason': chunk_deferred,
                                 })
                 result['bytes'] = size
             if not result['complete']:
