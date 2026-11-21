@@ -2,6 +2,8 @@ import sqlite3
 import time
 from threading import Event, Thread
 
+import pytest
+
 from agent_py_agent.agent.conversation import ConversationStore, session_list_index
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
@@ -142,3 +144,25 @@ def test_projection_read_does_not_wait_on_publication_mutex(tmp_path):
         writer.join(5)
         if reader.ident is not None:
             reader.join(5)
+
+def test_corrupt_projection_does_not_block_refresh_of_other_roots(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io import sqlite_recovery
+    from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_recovery_pending
+
+    a = ConversationStore(tmp_path / "owner-a").session_tasks
+    b = ConversationStore(tmp_path / "owner-b").session_tasks
+    task(a, 1)
+    good = task(b, 2)
+    assert a.refresh_list_index(budget=budget())["coverage"] == "complete"
+    broken = a._list_index().path
+    broken.write_bytes(b"damaged projection, canonical tasks are untouched")
+
+    def unexpected_repair(*args, **kwargs):
+        pytest.fail("explicit owner refresh entered synchronous recovery")
+
+    monkeypatch.setattr(sqlite_recovery, "recover_sqlite_database", unexpected_repair)
+    with pytest.raises(sqlite3.DatabaseError):
+        a.refresh_list_index(budget=budget())
+    assert runtime_db_recovery_pending(broken)
+    assert b.refresh_list_index(budget=budget())["coverage"] == "complete"
+    assert b.list_page(projection_only=True)["items"] == [good]
