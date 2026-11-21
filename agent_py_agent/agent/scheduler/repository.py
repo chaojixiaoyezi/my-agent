@@ -37,6 +37,7 @@ from typing import Any
 
 from ..common import cache_capacity
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
     locked_json_path,
@@ -54,9 +55,11 @@ from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaChange,
     OwnerQuotaEnforcer,
+    OwnerQuotaExceeded,
+    OwnerQuotaUnavailable,
 )
 from .delivery_policy import normalize_delivery
-from .due_index import SchedulerDueIndex
+from .due_index import SchedulerClaimClock, SchedulerDueIndex, SchedulerDueIndexError
 from .event_effects import (
     SchedulerEventEffectOperations,
     _history_file_stamp,
@@ -108,8 +111,8 @@ _STORE_PAYLOAD_CACHE_RECHECK_SECONDS = 60.0
 _LOGGER = logging.getLogger(__name__)
 
 
-# 到期预约整拍有界等待资产根锁（闸门、根读锁、根写锁共用）的秒数：超时本拍跳过并记 asset_lock_busy，下一拍再试。
-_RESERVE_ASSET_LOCK_WAIT_SECONDS = 2.0
+# 查询和显式恢复等原资产根锁时共用有界等待。
+_ASSET_LOCK_WAIT_SECONDS = 2.0
 
 
 # LLM: 60-TUI 实测预约在资产根 LOCK_EX 上排了 41 分钟，后台主循环整段冻结；整拍共用一个单调钟截止点，
@@ -122,11 +125,15 @@ def _skip_tick_when_asset_lock_busy(method):
         from ..assets import AssetLockBusy, bounded_asset_locks
 
         try:
-            with bounded_asset_locks(time.monotonic() + _RESERVE_ASSET_LOCK_WAIT_SECONDS):
+            with bounded_asset_locks(time.monotonic() + _ASSET_LOCK_WAIT_SECONDS):
                 return method(self, *args, **kwargs)
+        except SchedulerStateError as exc:
+            if method.__name__ != "reserve_due_runs" or exc.error_code != "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+                raise
+            return []
         except AssetLockBusy:
             _LOGGER.warning("asset_lock_busy op=%s root=%s wait_s=%.1f", method.__name__, self.root,
-                            _RESERVE_ASSET_LOCK_WAIT_SECONDS)
+                            _ASSET_LOCK_WAIT_SECONDS)
             return []
     return bounded
 
@@ -261,7 +268,9 @@ class SchedulerStateError(SchedulerRepositoryError):
 # 函数用途: 构造读路径上 asset_batch_pending 的结构化错误。
 def _asset_batch_pending_error() -> SchedulerStateError:
     return SchedulerStateError('asset_batch_pending: asset batch awaits recovery by the scheduler tick',
-                               error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED')
+                               error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED',
+                               details={"effect_outcome": "not_started", "asset_batch_pending": True,
+                                        "next_action": "等调度后台拍恢复资产批量后再查询或预约"})
 
 
 class SchedulerNotFoundError(SchedulerRepositoryError):
@@ -371,7 +380,7 @@ class _SchedulerJobOperations:
     def list_jobs(
         self, *, include_deleted: bool = False
     ) -> tuple[list[dict[str, object]], list[str]]:
-        store = self._store_snapshot(readonly=True)
+        store = self._store_snapshot(readonly=True, include_clock=False)
         jobs, errors = self._valid_jobs(store)
         selected = [job for job in jobs if include_deleted or job["status"] != "deleted"]
         selected.sort(key=lambda job: (_job_sort_time(job), str(job["job_id"])))
@@ -380,7 +389,7 @@ class _SchedulerJobOperations:
     # LLM: 只解冻选中的job，删除状态和不存在语义不变，不向调用方泄漏共享内核。
     # 函数用途: 读取一个计划并返回独立副本。
     def get_job(self, job_id: str, *, include_deleted: bool = False) -> dict[str, object]:
-        store = self._store_snapshot(readonly=True)
+        store = self._store_snapshot(readonly=True, include_clock=False)
         job = self._require_job(store, job_id)
         if job["status"] == "deleted" and not include_deleted:
             raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
@@ -510,7 +519,7 @@ class _SchedulerJobOperations:
     # LLM: 取消范围由原job tombstone与准确ID决定；逐id点查终态，不解析整个历史，归属仍逐次校验。
     # 函数用途: 为冷启动及重复删除取回尚待取消的准确执行，包含已归档的排队运行。
     def pending_cancellation_runs(self):
-        store = self._store_snapshot(readonly=True)
+        store = self._store_snapshot(readonly=True, include_clock=False)
         runs, _errors = self._valid_runs(store)
         result = [run for run in runs if run.get('cancel_requested_at')]
         pending = {key for _identifier, job in self._cancellation_job_rows(store)
@@ -616,7 +625,7 @@ class _SchedulerReservationOperations:
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
     def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None) -> dict[str, object]:
         current = _now(now)
-        with self._mutation_scope() as (store, admission):
+        with self._mutation_scope(asset_lock=False) as (store, admission):
             job = self._require_job(store, job_id)
             if job["status"] == "deleted":
                 raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
@@ -648,15 +657,16 @@ class _SchedulerReservationOperations:
         cheap_checks: bool = True,
     ) -> list[dict[str, object]]:
         self.maintain_history_index()
-        self._recover_pending_asset_batch()  # 写口：先恢复崩溃遗留批量，前置只读候选判定才不报 pending
+        if self._foreign_asset_batch_visible():
+            return []  # 批量修复在调度拍入口，预约本身不参与资产事务。
         current = _now(now)
         if not self._cheap_due_candidates_exist(now=current):
             return []
-        if not _snapshot_due_candidates_exist(self, now=current):
+        if not _snapshot_due_candidates_exist(self, now=current, asset_lock=False):
             return []
         reserved: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
-        with self._mutation_scope() as (store, admission):
+        with self._mutation_scope(asset_lock=False) as (store, admission):
             reconciled = self._reconcile_history_runs_unlocked(store)
             active_runs, _run_errors = self._valid_runs(store)
             active_jobs = {str(run["job_id"]) for run in active_runs}
@@ -898,20 +908,9 @@ class _SchedulerRunOperations:
         now: float | None = None,
     ) -> bool:
         current = _now(now)
-        with self._mutation_scope() as (store, admission):
-            raw = store["runs"].get(run_id)
-            run, _error = self._parse_run(raw)
-            if run is None or not _claim_matches(run, claim_id):
-                return False
-            if run["status"] not in {"claimed", "running"}:
-                return False
-            store["runs"][run_id] = {
-                **run,
-                "claim_expires_at": current + max(1, int(lease_seconds or 1)),
-                "updated_at": current,
-            }
-            self._write_store_unlocked(store, admission)
-        return True
+        return self._renew_claim_clock(
+            run_id, claim_id, expiry=current + max(1, int(lease_seconds or 1)), current=current,
+        )
 
     # LLM: Release uses the same identity/epoch CAS as heartbeat and finish, so stale owners cannot requeue a newer claim.
     # 函数用途: 只释放当前 runner 的租约，避免旧执行者把新 epoch 退回队列。
@@ -1073,31 +1072,42 @@ class _SchedulerRunOperations:
 
     # LLM: 原根读锁排除半提交；冷读门在根锁之后取得且不跨owner，重入只用于原有fallback。
     # 函数用途: 读取同一代调度账本，热单记录查询只解冻所选记录。
-    def _store_snapshot(self, *, readonly: bool = False) -> Mapping[str, Any]:
-        with self._asset_read_scope(readonly=readonly):
+    def _store_snapshot(
+        self, *, readonly: bool = False, asset_lock: bool = True, include_clock: bool = True,
+    ) -> Mapping[str, Any]:
+        scope = self._asset_read_scope() if asset_lock else nullcontext()
+        with scope:
+            if not asset_lock and self._foreign_asset_batch_visible():
+                raise _asset_batch_pending_error()
+            raw = self._raw_store_snapshot(readonly=readonly)
+            if not asset_lock and self._foreign_asset_batch_visible():
+                raise _asset_batch_pending_error()
+            return self._with_claim_clock(raw, readonly=readonly) if include_clock else raw
+
+    def _raw_store_snapshot(self, *, readonly: bool) -> Mapping[str, Any]:
+        stamp = _store_payload_stamp(self.store_path)
+        hit = self._store_payload_cache_hit(stamp, readonly=readonly)
+        if hit is not None:
+            return hit
+        with getattr(self, '_store_payload_flight_lock', nullcontext()):
+            cache_epoch = self._store_payload_cache_version()
             stamp = _store_payload_stamp(self.store_path)
             hit = self._store_payload_cache_hit(stamp, readonly=readonly)
             if hit is not None:
                 return hit
-            with getattr(self, '_store_payload_flight_lock', nullcontext()):
-                cache_epoch = self._store_payload_cache_version()
-                stamp = _store_payload_stamp(self.store_path)
-                hit = self._store_payload_cache_hit(stamp, readonly=readonly)
-                if hit is not None:
-                    return hit
-                probe = _probe_store_bytes(self.store_path, digest=False)
-                if probe is not None:
-                    try:
-                        store = self._load_store_from_bytes_unlocked(probe.data)
-                    except SchedulerStateError:
-                        store = None
-                    if store is not None and _store_stat_key(self.store_path) == probe.stat_key:
-                        if readonly:
-                            store = _freeze_store_payload(store)
-                        self._remember_store_payload(stamp, store, len(probe.data), expected_epoch=cache_epoch)
-                        return store
-                store = self._load_store_unlocked(recover=not readonly)
-                return _freeze_store_payload(store) if readonly else store
+            probe = _probe_store_bytes(self.store_path, digest=False)
+            if probe is not None:
+                try:
+                    store = self._load_store_from_bytes_unlocked(probe.data)
+                except SchedulerStateError:
+                    store = None
+                if store is not None and _store_stat_key(self.store_path) == probe.stat_key:
+                    if readonly:
+                        store = _freeze_store_payload(store)
+                    self._remember_store_payload(stamp, store, len(probe.data), expected_epoch=cache_epoch)
+                    return store
+            store = self._load_store_unlocked(recover=False, include_clock=False)
+            return _freeze_store_payload(store) if readonly else store
 
     # LLM: 纯函数式的账本投影(不做 I/O、不读共享状态),因此锁内锁外调用都不改变语义:
     # jobs 侧与 list_jobs(include_deleted=False) 同源同过滤,schedule 种类只看未删除 job;
@@ -1309,40 +1319,48 @@ class _SchedulerStoreSupport:
         _drop_waiting_projection(self.waiting_projection_cache_key())
         return True
 
-    # LLM: 只读锁内新发现pending须先释放读锁，再按quota→root→store恢复并有限重读，不能读锁内升级取写锁。
-    #   readonly 快照（列表/详情/状态/投影）绝不恢复：共享锁内仍见批量文件即崩溃遗留，报结构化 pending，
-    #   恢复只在后台调度拍与写口（recover_pending_asset_batch、_mutation_scope 的根写锁）里做。
-    # 函数用途: 为调度只读快照提供与资产发表互斥的原根锁。
     @contextmanager
-    def _asset_read_scope(self, *, readonly: bool = False):
+    def _readonly_asset_lock(self, home):
+        from ..assets import bounded_asset_locks
+        from ..assets.workspace_assets import _read_lock
+
+        try:
+            with bounded_asset_locks(time.monotonic() + _ASSET_LOCK_WAIT_SECONDS):
+                with _read_lock(home, ('.asset-batch.lock',)):
+                    yield
+        except BlockingIOError as exc:
+            raise SchedulerStateError(
+                "资产事务锁繁忙，调度读取暂不可用",
+                error_code="SCHEDULER_STORE_BUSY",
+                details={"error_type": type(exc).__name__, "effect_outcome": "not_started",
+                         "next_action": "等待当前资产写入结束后重试读取"},
+            ) from exc
+
+    @contextmanager
+    def _asset_read_scope(self):
+        """读取在途批量只等待已存在的共享根锁，崩溃批量交后台恢复。"""
         from ..assets import asset_root_lock_held
-        from ..assets.workspace_assets import _BATCH_FILE, _read_lock
+        from ..assets.workspace_assets import _BATCH_FILE
 
         home = self.root.parent.parent
         if self.root.parts[-2:] != ('data', 'scheduler') or asset_root_lock_held(home):
             yield
             return
-        for _attempt in range(2):
-            if not readonly:
-                self._recover_pending_asset_batch()
-            with _read_lock(home, ('.asset-batch.lock',)):
-                if not regular_file_exists_beneath(home, (_BATCH_FILE,)):
-                    yield
-                    return
-            if readonly:
+        with self._readonly_asset_lock(home):
+            if regular_file_exists_beneath(home, (_BATCH_FILE,)):
                 raise _asset_batch_pending_error()
-        raise SchedulerStateError('asset transaction kept changing', error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED')
+            yield
 
     # LLM: 读路径专用：无批量文件直接返回 False；有则取根共享锁等在途写者提交（不恢复、不取写锁），
     #   锁内仍在即崩溃遗留，抛结构化 pending；在途写者已提交则丢弃旧投影并返回 True（调用方弃用旧 probe）。
     # 函数用途: 只读投影前确认资产批量已提交，绝不在读路径上恢复批量。
     def _await_committed_asset_batch(self) -> bool:
-        from ..assets.workspace_assets import _BATCH_FILE, _read_lock
+        from ..assets.workspace_assets import _BATCH_FILE
 
         if not self._foreign_asset_batch_visible():
             return False
         home = self.root.parent.parent
-        with _read_lock(home, ('.asset-batch.lock',)):
+        with self._readonly_asset_lock(home):
             if regular_file_exists_beneath(home, (_BATCH_FILE,)):
                 raise _asset_batch_pending_error()
         self._invalidate_store_payload()
@@ -1370,7 +1388,7 @@ class _SchedulerStoreSupport:
     # LLM: 规范调度写共享资产root锁，固定quota→root→store序；旧独立scheduler路径仍维持原锁，恢复回调不重入root。
     # 函数用途: 在读取和修改调度账本前先恢复监控事务，保护已确认的普通调度写入。
     @contextmanager
-    def _mutation_scope(self) -> Iterator[tuple[dict[str, Any], OwnerQuotaAdmission]]:
+    def _mutation_scope(self, *, asset_lock: bool = True) -> Iterator[tuple[dict[str, Any], OwnerQuotaAdmission]]:
         """Lock quota before the scheduler authority to keep one lock order."""
         from contextlib import nullcontext
 
@@ -1378,16 +1396,117 @@ class _SchedulerStoreSupport:
 
         with self.quota_enforcer.admission() as admission:
             home = self.root.parent.parent
-            scope = (asset_root_lock(home) if self.root.parts[-2:] == ('data', 'scheduler')
+            scope = (asset_root_lock(home) if asset_lock and self.root.parts[-2:] == ('data', 'scheduler')
                 and not asset_root_lock_held(home) else nullcontext())
             with scope, locked_json_path(self.store_path):
-                yield self._load_store_unlocked(), admission
+                if not asset_lock and self._foreign_asset_batch_visible():
+                    raise _asset_batch_pending_error()
+                yield self._load_store_unlocked(recover=False), admission
+
+    def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
+        # 缓存只保存原始 JSON，跨进程续租不会被旧缓存盖掉。
+        try:
+            result = self._claim_clock.apply_renewals(store)
+        except (sqlite3.Error, OSError, SchedulerDueIndexError) as exc:
+            raise SchedulerStateError(
+                f"续租时钟不可读取（{type(exc).__name__}）",
+                error_code="SCHEDULER_CLAIM_CLOCK_READ_FAILED",
+                details={"sqlite_error": getattr(exc, "sqlite_errorname", None),
+                         "effect_outcome": "not_started",
+                         "next_action": "核对 owner 的调度续租时钟文件和 SQLite 可用性后再查"},
+            ) from exc
+        return _freeze_store_payload(result) if readonly else result
+
+    def _renew_claim_clock(self, run_id: str, claim_id: str, *, expiry: float, current: float) -> bool:
+        claim_id = str(claim_id or "")
+        if _claim_epoch_from_id(claim_id) is None:
+            return False
+        clock = self._claim_clock
+        # 续租与发布共用单叶锁，持锁区不读历史或拿资产 root 锁。
+        with self.quota_enforcer.admission() as admission, locked_json_path(self.store_path):
+            if self._foreign_asset_batch_visible():
+                raise _asset_batch_pending_error()
+            source = self._claim_store_generation()
+            if source is None:
+                return False
+            old_size = clock.path.stat().st_size if clock.exists() else 0
+            raw = None
+            if not old_size:
+                raw = self._load_store_unlocked(recover=False, include_clock=False)
+                if not self._can_renew_claim(raw, run_id, claim_id):
+                    return False
+                admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
+            with clock.write_scope() as conn:
+                rebuilding = clock.current_source(conn) != source
+                if rebuilding:
+                    if raw is None:
+                        raw = self._load_store_unlocked(recover=False, include_clock=False)
+                    if not self._can_renew_claim(raw, run_id, claim_id):
+                        return False
+                    clock.sync(conn, source, raw, now=time.time())
+                previous_due = clock.earliest(conn)
+                if not clock.renew(conn, run_id, claim_id, expiry, current):
+                    return False
+                next_due = clock.earliest(conn)
+                size = clock.logical_bytes(conn)
+                if size > old_size:
+                    admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
+                if self.due_index is not None and (rebuilding or next_due < previous_due):
+                    self.due_index.publish_due(self.due_owner, min(previous_due, next_due), now=time.time())
+                conn.commit()
+                if self.due_index is not None and next_due > previous_due:
+                    try:
+                        self.due_index.publish_due(self.due_owner, next_due, now=time.time())
+                    except SchedulerDueIndexError:
+                        # 较早旧唤醒可被执行端重新核验，续租事实已经提交。
+                        _LOGGER.warning("SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED", exc_info=True)
+        return True
+
+    def _can_renew_claim(self, store, run_id: str, claim_id: str) -> bool:
+        run, _error = self._parse_run(store["runs"].get(run_id))
+        return run is not None and _claim_matches(run, claim_id) and run["status"] in {"claimed", "running"}
+
+    def _claim_store_generation(self) -> str | None:
+        try:
+            stamp = cache_stat_signature(self.store_path.stat(follow_symlinks=False))
+        except FileNotFoundError:
+            return None
+        if not regular_file_exists_beneath(self.root, (self.store_path.name,)):
+            return None
+        return json.dumps(stamp)
+
+    def _refresh_claim_clock(self, store: dict[str, Any], *, admission: OwnerQuotaAdmission | None = None) -> None:
+        clock = self._claim_clock
+        if not clock.exists() and not any(
+            isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in store["runs"].values()
+        ):
+            return
+        source = self._claim_store_generation()
+        if source is None:
+            return
+        old_size = clock.path.stat().st_size if clock.exists() else 0
+        if not old_size:
+            if admission is None:
+                return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
+            admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
+        with clock.write_scope() as conn:
+            if clock.current_source(conn) != source:
+                clock.sync(conn, source, store, now=time.time())
+                if admission is not None:
+                    size = clock.logical_bytes(conn)
+                    if size > old_size:
+                        admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
+            conn.commit()
 
     # LLM: 先恢复pending再取实例冷读门；等待后重新核对代次和stat，异常自动释放门且不缓存。
     # 函数用途: 读取校验原账本并缓存稳定代次，缺失与坏内容保留原语义。
-    def _load_store_unlocked(self, *, recover: bool = True) -> dict[str, Any]:
+    def _load_store_unlocked(self, *, recover: bool = True, include_clock: bool = True) -> dict[str, Any]:
         if recover:
             self._recover_pending_asset_batch()
+        store = self._load_raw_store_unlocked()
+        return self._with_claim_clock(store) if include_clock else store
+
+    def _load_raw_store_unlocked(self) -> dict[str, Any]:
         stamp = _store_payload_stamp(self.store_path)
         hit = self._store_payload_cache_hit(stamp)
         if hit is not None:
@@ -1479,7 +1598,7 @@ class _SchedulerStoreSupport:
             if probe is not None:
                 store = self._load_store_from_bytes_unlocked(probe.data)
             else:
-                store = self._load_store_unlocked(recover=False)
+                store = self._load_store_unlocked(recover=False, include_clock=False)
             runs, errors = self._valid_runs(store)
         except Exception:
             _drop_waiting_projection(cache_key)
@@ -1586,7 +1705,7 @@ class _SchedulerStoreSupport:
         # before the owner ledger so a failed index update cannot return a false
         # "scheduled" success; a stale projection from a later owner-write
         # failure is harmless because execution always revalidates store.json.
-        self._sync_due_index_unlocked(store)
+        self._sync_due_index_unlocked(store, refresh_clock=False)
         source_jobs = [store['jobs'].get(job_id) for job_id in source_changed_job_ids]
         source_changed = self.due_index is not None and any(job and job.get('event_source_state') for job in source_jobs)
         if source_changed:
@@ -1597,6 +1716,11 @@ class _SchedulerStoreSupport:
             self._history_source_seen = True
         write_json_file_atomic_unlocked(self.store_path, store)
         self._invalidate_store_payload()
+        try:
+            self._refresh_claim_clock(store, admission=admission)
+        except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled):
+            # 主账已提交。下次续租发现旧代次，会按当前身份修复时间索引。
+            _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED", exc_info=True)
         if source_changed:
             try:
                 self.due_index.settle_source_jobs(self.due_owner, source_changed_job_ids, source_jobs)
@@ -1604,7 +1728,9 @@ class _SchedulerStoreSupport:
                 # 规范提交已成功；旧路由最多导致额外核验，不能倒称订阅写入失败。
                 logging.getLogger(__name__).warning('SCHEDULER_SOURCE_PROJECTION_RETIRE_DEFERRED')
 
-    def _sync_due_index_unlocked(self, store: dict[str, Any]) -> None:
+    def _sync_due_index_unlocked(self, store: dict[str, Any], *, refresh_clock: bool = True) -> None:
+        if refresh_clock:
+            self._refresh_claim_clock(store)
         if self.due_index is not None:
             self.due_index.sync_owner(self.due_owner, store)
 
@@ -2018,7 +2144,7 @@ class _SchedulerProjectionSupport:
             if probe is not None:
                 store = self._load_store_from_bytes_unlocked(probe.data)
             else:
-                store = self._load_store_unlocked(recover=False)
+                store = self._load_store_unlocked(recover=False, include_clock=False)
             runs, errors = self._valid_runs(store)
             jobs, _job_errors = self._valid_jobs(store)
         except Exception:
@@ -2095,6 +2221,7 @@ class SchedulerRepository(
         self.root = Path(root).expanduser().resolve(strict=False)
         self.store_path = self.root / "store.json"
         self.history_path = self.root / "history.jsonl"
+        self._claim_clock = SchedulerClaimClock(self.root / "claim_clock.sqlite3")
         self.owner = {
             "provider": str(owner_provider or "local"),
             "kind": str(owner_kind or "main"),
@@ -2515,8 +2642,8 @@ def _collect_queued_keys(
 
 # LLM: 冷读和关闭优化都只在无候选时免锁；坏数值仍回原事务保留原错误语义，快照不授权预约。
 # 函数用途: 现读同一代合法 job/run，判断是否值得进入预约事务。
-def _snapshot_due_candidates_exist(repository, *, now: float) -> bool:
-    store = repository._store_snapshot(readonly=True)
+def _snapshot_due_candidates_exist(repository, *, now: float, asset_lock: bool = True) -> bool:
+    store = repository._store_snapshot(readonly=True, asset_lock=asset_lock, include_clock=False)
     jobs, _job_errors = repository._valid_jobs(store)
     runs, _run_errors = repository._valid_runs(store)
     keys, ok = _collect_due_job_keys(jobs, runs)

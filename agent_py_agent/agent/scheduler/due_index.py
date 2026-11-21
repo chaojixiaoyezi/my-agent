@@ -4,19 +4,19 @@ from __future__ import annotations
 
 """Process-wide due-owner projection for owner-local scheduler ledgers.
 
-Owner ``store.json`` files remain the only scheduler authority.  This SQLite
-index contains only the owner identity and its earliest wake time so a gateway
-restart can find due owners without walking every tenant directory.  Every
-claimed owner is revalidated against its owner ledger before any run is
-reserved or executed.
+Owner ``store.json`` files define scheduler jobs and run identities. Each
+owner-local claim clock stores renewal times. The global due-owner index only
+projects earliest wake times and every dispatch revalidates its owner ledger.
 """
 
 import json
+import os
 import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from contextlib import closing
+from collections.abc import Mapping
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
@@ -136,9 +136,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         *,
         now: float | None = None,
     ) -> float:
-        provider, owner_kind, owner_id = _owner_key(owner)
         current = float(time.time() if now is None else now)
-        next_due_at = _earliest_due_at(store, now=current)
+        return self.publish_due(owner, _earliest_due_at(store, now=current), now=current)
+
+    def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float) -> float:
+        """发布由 owner 账本增量计算出的最早时间，保留原 owner 派发租约。"""
+        provider, owner_kind, owner_id = _owner_key(owner)
+        current = now
         try:
             with closing(self._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -489,12 +493,173 @@ def _owner_key(owner: dict[str, object]) -> tuple[str, str, str]:
 
 # LLM: 活动 job/rule 不再重复投影旧周期；queued 按派发、claimed/running 按租约唤醒，waiting 由原会话续接。
 # 函数用途: 合并可运行规则与活动进程的真实关注时间，避免等待阶段用 now 重复唤醒 owner。
+class SchedulerClaimClock:
+    """持有 owner 活跃 claim 的续租时间，并维护有索引的到期最小值。
+
+    身份、阶段和恢复历史仍由 store.json 决定。旧账本首次写时播种；
+    没有同一 run/claim 身份的行不能为已释放或替换的 claim 续命。
+    """
+
+    # auto_vacuum 初始化时 SQLite 会在事务外先写一页头，先按这页核准配额。
+    BOOTSTRAP_BYTES = 4096
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def exists(self) -> bool:
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return False
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SchedulerDueIndexError("scheduler claim clock is not a private regular file")
+        return True
+
+    def connect(self, *, write: bool = False) -> sqlite3.Connection:
+        exists = self.exists()
+        if write and not exists:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+        return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+    @contextmanager
+    def write_scope(self):
+        """初始化与首次数据写共用事务，配额拒绝时不提交新 schema。"""
+        with closing(self.connect(write=True)) as conn, conn:
+            initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
+            if initialize:
+                conn.execute(f"PRAGMA page_size={self.BOOTSTRAP_BYTES}")
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            conn.execute("PRAGMA journal_size_limit=262144")
+            conn.execute("BEGIN IMMEDIATE")
+            if initialize:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS claim_clock_state (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        source TEXT NOT NULL, static_due REAL NOT NULL
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS claim_clock (
+                        run_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL,
+                        expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+                        renewed INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS claim_clock_due ON claim_clock(expires_at)")
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS claim_clock_renewed ON claim_clock(run_id)
+                    WHERE renewed = 1
+                """)
+                conn.execute("PRAGMA user_version=1")
+            yield conn
+
+    @staticmethod
+    def logical_bytes(conn: sqlite3.Connection) -> int:
+        return conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+
+    def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
+        """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
+        from .repository import _claim_matches
+
+        runs = store["runs"]
+        if not runs or not self.exists():
+            return store
+        result = None
+        with closing(self.connect()) as conn:
+            # 安全创建空文件后，首个 schema 事务可能尚未提交。
+            if not conn.execute("PRAGMA user_version").fetchone()[0]:
+                return store
+            for key, identity, expiry, updated in conn.execute(
+                "SELECT run_id, claim_id, expires_at, updated_at FROM claim_clock WHERE renewed = 1"
+            ):
+                row = runs.get(key)
+                if (isinstance(row, Mapping) and row.get("status") in {"claimed", "running"}
+                        and _claim_matches(row, identity)):
+                    if result is None:
+                        result = dict(runs)
+                    result[key] = {
+                        **row, "claim_expires_at": expiry,
+                        "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
+                    }
+        return store if result is None else {**store, "runs": result}
+
+    @staticmethod
+    def current_source(conn: sqlite3.Connection) -> str | None:
+        row = conn.execute("SELECT source FROM claim_clock_state WHERE singleton = 1").fetchone()
+        return str(row[0]) if row is not None else None
+
+    def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float) -> None:
+        static_due, claims = _due_components(store, now=now)
+        preserved = {
+            key: (identity, expiry, updated) for key, identity, expiry, updated in conn.execute(
+                "SELECT run_id, claim_id, expires_at, updated_at FROM claim_clock WHERE renewed = 1"
+            )
+        }
+        existing = {key for key, in conn.execute("SELECT run_id FROM claim_clock")}
+        conn.executemany("DELETE FROM claim_clock WHERE run_id=?", ((key,) for key in existing - claims.keys()))
+        rows = []
+        for key, (identity, expiry, updated) in claims.items():
+            previous = preserved.get(key)
+            if previous is not None and previous[0] == identity:
+                _, expiry, renewal_updated = previous
+                updated = max(updated, renewal_updated)
+                rows.append((key, identity, expiry, updated, 1))
+            else:
+                rows.append((key, identity, expiry, updated, 0))
+        conn.executemany("""
+            INSERT INTO claim_clock VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                claim_id=excluded.claim_id, expires_at=excluded.expires_at,
+                updated_at=excluded.updated_at, renewed=excluded.renewed
+            WHERE claim_clock.claim_id != excluded.claim_id
+               OR claim_clock.expires_at != excluded.expires_at
+               OR claim_clock.updated_at != excluded.updated_at
+               OR claim_clock.renewed != excluded.renewed
+        """, rows)
+        conn.execute("INSERT OR REPLACE INTO claim_clock_state VALUES (1, ?, ?)", (source, static_due))
+
+    @staticmethod
+    def earliest(conn: sqlite3.Connection) -> float:
+        static_due = conn.execute("SELECT static_due FROM claim_clock_state WHERE singleton = 1").fetchone()[0]
+        lease_due = conn.execute("SELECT MIN(expires_at) FROM claim_clock").fetchone()[0]
+        return min((due for due in (static_due, lease_due) if due), default=0.0)
+
+    @staticmethod
+    def renew(conn: sqlite3.Connection, run_id: str, claim_id: str, expiry: float, now: float) -> bool:
+        row = conn.execute("SELECT expires_at, updated_at FROM claim_clock WHERE run_id=? AND claim_id=?",
+                           (run_id, claim_id)).fetchone()
+        if row is None:
+            return False
+        if (expiry, now) != tuple(row):
+            conn.execute("""
+                UPDATE claim_clock SET expires_at=?, updated_at=?, renewed=1
+                WHERE run_id=? AND claim_id=?
+            """, (expiry, now, run_id, claim_id))
+        return True
+
+
 def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
+    static, claims = _due_components(store, now=now)
+    claim_due = min((row[1] for row in claims.values()), default=0.0)
+    return min((due for due in (static, claim_due) if due), default=0.0)
+
+
+def _due_components(
+    store: dict[str, object], *, now: float,
+) -> tuple[float, dict[str, tuple[str, float, float]]]:
+    from .repository import _claim_matches
+
     candidates: list[float] = []
+    claims: dict[str, tuple[str, float, float]] = {}
     raw_runs = store.get("runs")
     runs = [raw for raw in raw_runs.values() if isinstance(raw, dict)
             and str(raw.get("status") or "") in _ACTIVE_RUN_STATUSES] if isinstance(raw_runs, dict) else []
-    active_jobs, active_rules = _validated_active_keys(store, runs)
+    valid_runs = _validated_active_runs(store, runs)
+    active_jobs = {str(run["job_id"]) for run in valid_runs}
+    active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in valid_runs}
+    valid_by_id = {str(run["run_id"]): run for run in valid_runs}
     jobs = store.get("jobs")
     if isinstance(jobs, dict):
         for job_id, raw in jobs.items():
@@ -510,23 +675,28 @@ def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
         if status == 'queued' and isinstance(raw.get('execution_target'), dict):
             from .schedule import monitor_dispatch_after
             value = max(value, monitor_dispatch_after(raw, owner_id=(store.get('owner') or {}).get('id', '')))
-        candidates.append(value)
-    return min(candidates) if candidates else 0.0
+        run_id = str(raw.get("run_id") or "")
+        identity = raw.get("claim_id")
+        if (status in {"claimed", "running"} and isinstance(identity, str) and identity
+                and raw_runs.get(run_id) is raw and run_id in valid_by_id
+                and _claim_matches(valid_by_id[run_id], identity)):
+            claims[run_id] = (identity, value, _positive_timestamp(raw.get("updated_at")))
+        else:
+            candidates.append(value)
+    return min(candidates, default=0.0), claims
 
 
 # LLM: 只借用原纯解析器，不构造 Repository 或访问目录；坏 schema/owner/epoch 等记录不得排除合法周期。
 # 函数用途: 让索引的活动运行阻挡口径与原 owner 账本完全一致，避免坏 waiting 导致漏唤醒。
-def _validated_active_keys(store: dict, runs: list[dict]) -> tuple[set[str], set[tuple[str, str]]]:
+def _validated_active_runs(store: dict, runs: list[dict]) -> list[dict]:
     from .repository import _SchedulerRecordParsing
 
     owner = store.get("owner")
     if not isinstance(owner, dict):
-        return set(), set()
+        return []
     parser = _SchedulerRecordParsing()
     parser.owner = owner
-    valid = [run for raw in runs if (run := parser._parse_run(raw)[0]) is not None]
-    return ({str(run["job_id"]) for run in valid},
-            {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in valid})
+    return [run for raw in runs if (run := parser._parse_run(raw)[0]) is not None]
 
 
 # LLM: 周期规则同时服从原预约的父 job 时间/退避门槛；活动运行按 job/rule 排除，事件 pending 仍按原事件入口投影。

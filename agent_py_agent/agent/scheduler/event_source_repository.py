@@ -82,15 +82,26 @@ class SchedulerEventSourceOperations:
     # LLM: idle 只读快照，存在可运行 pending 才进入原写事务；时间仅控制批次间隔，绝不轮询平台历史。
     # 函数用途: 将事件待办一次预留成原 srun，忙碌车道保留待办，后续由原后台 tick 派发。
     def reserve_event_runs(self, *, now=None, limit=32):
+        from .repository import SchedulerStateError
+
+        try:
+            return self._reserve_event_runs(now=now, limit=limit)
+        except SchedulerStateError as exc:
+            if exc.error_code != "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+                raise
+            return []
+
+    def _reserve_event_runs(self, *, now, limit):
         from .monitor_state import condition_matches
         from .repository import _reserved_run
 
         current = time.time() if now is None else float(now)
-        if not any(state.get('pending') for job in self._valid_jobs(self._store_snapshot())[0]
+        snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
+        if not any(state.get('pending') for job in self._valid_jobs(snapshot)[0]
                 if job['status'] == 'active' for state in (job.get('event_source_state') or {}).values()):
             return []
         reserved = []
-        with self._mutation_scope() as (store, admission):
+        with self._mutation_scope(asset_lock=False) as (store, admission):
             for original in self._valid_jobs(store)[0]:
                 if original['status'] != 'active':
                     continue
@@ -127,7 +138,7 @@ class SchedulerEventSourceOperations:
     def event_run_is_current(self, run):
         if run.get('event_source') is None:
             return True
-        store = self._store_snapshot()
+        store = self._store_snapshot(readonly=True, include_clock=False)
         job, error = self._parse_job(store['jobs'].get(run['job_id']))
         return error == '' and job is not None and event_run_current(job, run)
 
