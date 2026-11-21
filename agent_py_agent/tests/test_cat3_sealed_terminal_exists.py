@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -109,10 +109,12 @@ def test_corrupt_sqlite_is_not_absence(sealed):
 def test_existing_corruption_error_is_propagated_unchanged(sealed, monkeypatch):
     error = DataCorruptionError('gateway_archive_index_invalid')
 
-    def fail(*args):
+    from agent_py_agent.agent.io import readonly_sqlite
+
+    def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(archive, '_receipt_index', fail)
+    monkeypatch.setattr(readonly_sqlite, 'readonly_sqlite_connection', fail)
     with pytest.raises(DataCorruptionError) as caught:
         archive.gateway_terminal_exists(sealed.paths, f'{sealed.key}.json')
     assert caught.value is error
@@ -120,6 +122,8 @@ def test_existing_corruption_error_is_propagated_unchanged(sealed, monkeypatch):
 
 @pytest.mark.parametrize('broken', [False, True])
 def test_index_query_is_exact_and_connection_is_closed(sealed, monkeypatch, broken):
+    from agent_py_agent.agent.io import readonly_sqlite
+
     calls, closed = [], []
 
     def execute(sql, values):
@@ -128,14 +132,21 @@ def test_index_query_is_exact_and_connection_is_closed(sealed, monkeypatch, brok
             raise sqlite3.DatabaseError('injected query failure')
         return SimpleNamespace(fetchone=lambda: (1,))
 
-    monkeypatch.setattr(archive, '_receipt_index', lambda *_: SimpleNamespace(
-        execute=execute, close=lambda: closed.append(True)))
+    @contextmanager
+    def connection(_path, **options):
+        assert options["blocking"] is False
+        try:
+            yield SimpleNamespace(execute=execute)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(readonly_sqlite, 'readonly_sqlite_connection', connection)
     if broken:
         with pytest.raises(DataCorruptionError):
             archive.gateway_terminal_exists(sealed.paths, f'{sealed.key}.json')
     else:
         assert archive.gateway_terminal_exists(sealed.paths, f'{sealed.key}.json')
-    assert calls == [('SELECT 1 FROM receipts WHERE path=?', (f'requests/terminal/{sealed.key}.json',))]
+    assert calls == [('SELECT segment,offset,length,digest FROM receipts WHERE path=?', (f'requests/terminal/{sealed.key}.json',))]
     assert closed == [True]
 
 

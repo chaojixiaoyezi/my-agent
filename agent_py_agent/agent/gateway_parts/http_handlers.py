@@ -126,7 +126,7 @@ from .io import (
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
 from .multiprocess_global_write import GlobalWriteError
-from .owner_retention import gateway_terminal_exists
+from .owner_retention import GatewayArchiveCoveragePending
 from .paths import GatewayPaths
 from .progress_reader import read_progress_lines
 from .read_views import ReadView, directory_stamp, register_gateway_read_view
@@ -503,7 +503,7 @@ def _send_archived_terminal_result(
     archive_path = paths.terminal / f"{access.request_id}.json"
     # 原件优先；原件缺失时只有历史读口（include_sealed）才查封存索引，在途轮询不打开索引。
     loose = archive_path.exists()
-    if not loose and not (include_sealed and gateway_terminal_exists(paths, archive_path.name)):
+    if not loose and not include_sealed:
         return False
     terminal_report = read_gateway_terminal_envelope_report(
         archive_path,
@@ -512,6 +512,19 @@ def _send_archived_terminal_result(
         include_sealed=include_sealed,
     )
     payload = terminal_report.payload
+    if terminal_report.lock_busy and _all_user_access(access):
+        pending = (terminal_report.load_error or {}).get("error_type") == GatewayArchiveCoveragePending.__name__
+        handler._send_json(503, {
+            "request_id": access.request_id,
+            "ok": False,
+            "status": "initializing" if pending else "waiting",
+            "error_code": "GATEWAY_ARCHIVE_INDEX_PENDING" if pending else "GATEWAY_LOCK_BUSY",
+            "effect_outcome": "not_started",
+            "next_action": "稍后重新查询原请求的结果。请勿重发任务。",
+        })
+        return True
+    if not loose and terminal_report.load_error is None and not payload:
+        return False
     if terminal_report.load_error is not None:
         # 归档读不出时同样在"降匿名读路径"上：普通用户拿 403、管理员拿 500 + 诊断。403 那一侧
         # 必须与同一端点其它拒绝同口径带码，否则客户端在"归档坏掉"时又只能靠状态码猜；

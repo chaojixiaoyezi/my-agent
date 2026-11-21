@@ -1465,7 +1465,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 position.update(runtime_directory='client_outbox', complete=False)
                 complete = False
             return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': report['bytes']}
-        if not _real_owner_directory(home, paths.terminal):
+        safe_terminal = _real_owner_directory(home, paths.terminal)
+        archive = paths.root / 'archive'
+        manifest = archive / 'receipts-manifest.json'
+        safe_archive = (_real_owner_directory(home, archive) and manifest.is_file() and not manifest.is_symlink())
+        if not (safe_terminal or safe_archive):
             runtime_pending = any(_real_owner_directory(home, paths.root / name)
                                   for name in ('input_receipts', 'client_outbox'))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
@@ -1474,6 +1478,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
         report = seal_gateway_receipts_slice(paths, before=now - 7 * 86400, max_entries=budget['items'],
                                             max_bytes=budget['bytes'], max_ms=min(25, remaining_ms), remove_loose=True,
+                                            rebuild_only=not safe_terminal,
                                             resume_after=str(cursor.get('resume_after') or ''))
         prior_deferred = (cursor.get('deferred_requests') or ()
                           if (not cursor.get('complete') and cursor.get('runtime_directory') is None

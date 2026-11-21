@@ -216,7 +216,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     try:
         if not path.exists():
-            archived = _lookup_receipt_for_read(path)
+            archived = lookup_gateway_receipt_bytes(path, no_repair=True)
             if archived is None:
                 return GatewayJsonReadReport({})
             payload = json.loads(archived)
@@ -233,7 +233,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
         #   不能当成数据损坏；load_error 仍带上诊断，其余只认 load_error 的调用方行为不变。
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
     check_io_deadline(deadline)
     if isinstance(payload, dict):
@@ -298,7 +298,7 @@ def _gateway_receipt_root(path: Path) -> Path | None:
 
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
 # 函数用途: 对已封存的规范文件路径提供精确字节读口。
-def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = False) -> bytes | None:
+def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True) -> bytes | None:
     from .owner_retention import lookup_sealed_receipt
     from .paths import gateway_paths_from_root
 
@@ -307,22 +307,6 @@ def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = False) -> byte
     if root is None:
         return None
     return lookup_sealed_receipt(gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair)
-
-
-# LLM: 2.4 通用读回退只读已提交归档（no_repair），读路径从不重建索引；索引缺失/不兼容时请求单飞后台重建，并按
-#   “重建进行中”抛可重试的忙（与输掉重建选举同一语义）。损坏索引与其它错误保持原分类。
-# 函数用途: 读路径专用的封存回执回读。
-def _lookup_receipt_for_read(path: Path) -> bytes | None:
-    try:
-        return lookup_gateway_receipt_bytes(path, no_repair=True)
-    except (OSError, DataCorruptionError) as exc:
-        from .owner_retention import request_receipt_index_repair
-        from .paths import gateway_paths_from_root
-
-        root = _gateway_receipt_root(Path(path))
-        if root is not None and request_receipt_index_repair(gateway_paths_from_root(root)):
-            raise BlockingIOError(errno.EAGAIN, 'gateway receipt index rebuild in progress') from exc
-        raise
 
 
 # LLM: Gateway 读取错误沿通用运行错误报告附加目标路径，只构造诊断、不写文件；保持 context 与异常分类供上层识别。
