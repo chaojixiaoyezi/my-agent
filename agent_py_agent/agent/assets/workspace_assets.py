@@ -6,8 +6,11 @@ import os
 import re
 import stat
 import subprocess
+import threading
+import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -24,12 +27,21 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
+from ..tooling.input_schema import clone_json_value
 from . import (
     MAX_ASSET_BYTES,
+    TRANSACTION_FILE,
     _open_readonly_lock_beneath,
     _verify_directory_beneath,
+    asset_generation_marker,
+    asset_root_generation,
     asset_root_lock,
+    asset_root_read_gate,
+    asset_root_reading,
+    flock_shared_bounded,
     next_asset_revision,
+    note_asset_root_changed,
+    pass_asset_writer_turnstile,
     safe_asset_id,
     skill_asset_id,
     workspace_asset_home,
@@ -39,6 +51,16 @@ from .descriptor import ASSET_KINDS, AssetDescriptor
 _BATCH_FILE = '.asset-batch.json'
 _BATCH_LIMIT = MAX_ASSET_BYTES * 16
 _DESCRIPTOR_FIELDS = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
+# 脚本/工作流列表缓存的最长复用秒数：绕过根锁的手工改文件最多迟这么久可见，代次变化则立即失效。
+_LIST_CACHE_TTL_SECONDS = 5.0
+# 列表缓存最多保留的（来源根序列, kind）条目数，超过按最久未用淘汰。
+_LIST_CACHE_MAX_ENTRIES = 256
+# 只缓存写者全部经 asset_root_lock 的两类；skill/monitor 另有不经根锁的写口，保持每次实读。
+_LIST_CACHE_KINDS = frozenset({'script', 'workflow'})
+_LIST_CACHE: OrderedDict = OrderedDict()
+_LIST_CACHE_LOCK = threading.Lock()
+# 列表 key -> [单飞锁, 持有与等待者引用数]；只在 _LIST_CACHE_LOCK 内读改。
+_LIST_BUILD_LOCKS: dict = {}
 
 
 # LLM: 所有叶均经原nofollow且有界读取，缺失与损坏分别处理，不创建目录。
@@ -87,17 +109,33 @@ def _content_bytes(content):
 # 函数用途: 为冷读取得根事务锁或技能/监控的既有锁。
 @contextmanager
 def _read_lock(root, parts):
+    root_lock = tuple(parts) == ('.asset-batch.lock',)
+    with asset_root_read_gate(root) if root_lock else nullcontext():
+        if root_lock:
+            # 根共享锁前先穿写者闸门：已有写者排队时新读者在此等待，存量读者读完即放行写者。
+            pass_asset_writer_turnstile(root)
+        with _read_lock_file(root, parts, root_lock):
+            yield
+
+
+# LLM: 进程内读者闸与写者闸门之后才取文件锁；锁身份前后各核一次，退出总回收描述符。
+# 函数用途: 取一个资产锁文件的共享锁并在持锁期间标记本线程正在读该根。
+@contextmanager
+def _read_lock_file(root, parts, root_lock):
     descriptor = None
     try:
         descriptor = _open_readonly_lock_beneath(root, parts)
     except FileNotFoundError:
         pass
     try:
-        if descriptor is not None:
+        if descriptor is not None and root_lock:
+            flock_shared_bounded(descriptor)
+        elif descriptor is not None:
             _flock_shared_descriptor(descriptor)
         _check_lock(root, parts, descriptor)
         try:
-            yield
+            with asset_root_reading(root) if root_lock else nullcontext():
+                yield
         finally:
             _check_lock(root, parts, descriptor)
     finally:
@@ -225,15 +263,56 @@ class WorkspaceAssetOverlay:
         kinds = (asset_kind,) if asset_kind is not None else ASSET_KINDS
         if any(kind not in ASSET_KINDS for kind in kinds):
             raise ValueError('未知资产kind')
+        if asset_kind not in _LIST_CACHE_KINDS:
+            return self._list_assets_locked(kinds, [])
+        # 60-TUI 实测：每次组提示都在各根取 LOCK_SH 重读解析，读者连续重叠把调度写者饿死 41 分钟。
+        # 命中只做每根一次 stat；未命中同 key 单飞重建，其余线程等这一次结果而不各自取锁。
+        key = (tuple((str(root), layer) for root, layer in self._layers()), asset_kind)
+        rows = _cached_list(key)
+        if rows is None:
+            with _list_build_lock(key):
+                rows = _cached_list(key)
+                if rows is None:
+                    generations, stamps = _list_generations(key), []
+                    rows = self._list_assets_locked(kinds, stamps)
+                    _remember_list(key, generations, stamps, rows)
+        return clone_json_value(rows)
+
+    # LLM: 原逐根共享锁读取语义不变，但脚本/工作流在锁内只拷原文（集合名单、事务标记与元数据文本），出锁后再按原 Store 严格
+    #   解码，共享锁只占拷贝的时间；技能/监控仍在锁内读完。stamps 在各根锁内取代次标记，写者只能在锁外改动，故不会漏掉锁后写入。
+    # 函数用途: 实读一类或四类去重资产描述符，顺带收集各来源根的代次标记。
+    def _list_assets_locked(self, kinds, stamps):
         found = {}
         for root, layer in self._layers():
+            pending = []
             with _read_lock(root, ('.asset-batch.lock',)):
+                stamps.append(asset_generation_marker(root))
                 self._check_batch(root)
                 for kind in kinds:
                     excluded = {identifier for key_kind, identifier in found if key_kind == kind}
-                    for row in self._records(root, layer, kind, excluded=excluded):
-                        found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
+                    pending.append((kind, self._snapshot_records(root, layer, kind, excluded)))
+            for kind, decode in pending:
+                for row in decode():
+                    found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
         return [found[key] for key in sorted(found)]
+
+    # LLM: 调用方已持该根共享锁。脚本/工作流在这里只拷原文，返回出锁后才执行的解码函数；解码读到快照外的文件（解码器将来多读
+    #   侧文件）就回到原根共享锁内实读，不猜。技能/监控沿原路径在锁内读完，解码函数只交回结果。
+    # 函数用途: 在根共享锁内拷出一类资产的原始记录，返回出锁后执行的解码函数。
+    def _snapshot_records(self, root, layer, kind, excluded):
+        if kind not in {'script', 'workflow'}:
+            rows = self._records(root, layer, kind, excluded=excluded)
+            return lambda: rows
+        names, texts = _capture_store_texts(root, kind, excluded)
+
+        def decode():
+            try:
+                return _decode_store_texts(root, kind, names, texts)
+            except _SnapshotMiss:
+                with _read_lock(root, ('.asset-batch.lock',)):
+                    self._check_batch(root)
+                    return self._records(root, layer, kind, excluded=excluded)
+        return decode
 
     # LLM: 此入口绝不把读取变成恢复写；协调记录不是第二套canonical资产存储。
     # 函数用途: 拒绝进程中断留下的未提交批量。
@@ -266,6 +345,110 @@ class WorkspaceAssetOverlay:
                  'workspace_root': str(self.workspace_root) if layer == 'workspace' else '',
                  'path': str(root.joinpath(*parts)), 'content': text}
                 for root, parts, layer in sources if (text := _text(root, parts)) is not None]
+
+
+# 类用途: 出锁解码时读到锁内快照之外的文件，须回到锁内实读。
+class _SnapshotMiss(LookupError):
+    pass
+
+
+# LLM: 调用方已持该根共享锁；再取集合读锁，只拷名单与每个未遮蔽资产的事务标记、元数据文本（有界读），不解析、不建对象。
+# 函数用途: 在锁内拷出一个根一类资产列表解码所需的原文。
+def _capture_store_texts(root, kind, excluded):
+    view = _store_view(root, kind)
+    with view._locked():
+        names = [name for name in view._ids() if name not in excluded]
+        texts = {(name, filename): view._text(name, filename)
+                 for name in names for filename in (TRANSACTION_FILE, view.filename)}
+    return names, texts
+
+
+# LLM: 解码沿原 Store 的 _local_records/_list_entry 严格路径，只把 _ids/_text 两个读口换成锁内拷下的快照，结果与锁内实读同源；
+#   读到快照外的文件抛 _SnapshotMiss。
+# 函数用途: 出锁后把拷下的原文解码成列表记录行。
+def _decode_store_texts(root, kind, names, texts):
+    view = _store_view(root, kind)
+
+    def text(asset_id, filename):
+        try:
+            return texts[(asset_id, filename)]
+        except KeyError:
+            raise _SnapshotMiss(asset_id, filename) from None
+
+    view._ids, view._text = (lambda: list(names)), text
+    return [value if kind == 'script' else value.descriptor.to_dict() | {
+        'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
+        for value in view._local_records(()).values() if value is not None]
+
+
+# 函数用途: 取列表 key 涉及的各来源根在本进程该集合的写代次。
+def _list_generations(key):
+    collection = key[1] + 's'
+    return tuple(asset_root_generation(root, collection) for root, _layer in key[0])
+
+
+# LLM: 命中也复核当前访问：各来源根须仍能按原 nofollow 规则打开（被删、换成链接、撤掉权限都算失配）；失配时回到原锁读
+#   路径，由它按原语义返回或报错，缓存层不自造错误。
+# 函数用途: 复核列表缓存涉及的各来源根当前仍可按原规则访问。
+def _layers_accessible(layers):
+    for root, _layer in layers:
+        try:
+            _verify_directory_beneath(Path(root), ())
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+# LLM: 命中须同时满足：各来源根本集合的进程内写代次未变、各根跨进程代次标记未变、条目未超 TTL、各根当前仍可访问；
+#   任一不符即视为未命中。返回的是缓存内对象本身，调用方必须先克隆再交出去。
+# 函数用途: 取一条仍然有效的资产列表缓存，不命中返回 None。
+def _cached_list(key):
+    with _LIST_CACHE_LOCK:
+        entry = _LIST_CACHE.get(key)
+    if entry is None:
+        return None
+    generations, stamps, created, rows = entry
+    if generations != _list_generations(key) or time.monotonic() - created >= _LIST_CACHE_TTL_SECONDS:
+        return None
+    if any(asset_generation_marker(root) != stamp for (root, _layer), stamp in zip(key[0], stamps, strict=True)):
+        return None
+    if not _layers_accessible(key[0]):
+        return None
+    with _LIST_CACHE_LOCK:
+        if key in _LIST_CACHE:
+            _LIST_CACHE.move_to_end(key)
+    return rows
+
+
+# LLM: generations 必须是实读开始前取的值：读期间若有写者提交改动，代次已变，下次读取自然重建，不会把旧结果当新。
+# 函数用途: 记住一次实读结果及其代次，超上限按最久未用淘汰。
+def _remember_list(key, generations, stamps, rows):
+    with _LIST_CACHE_LOCK:
+        _LIST_CACHE[key] = (generations, tuple(stamps), time.monotonic(), rows)
+        _LIST_CACHE.move_to_end(key)
+        while len(_LIST_CACHE) > _LIST_CACHE_MAX_ENTRIES:
+            _LIST_CACHE.popitem(last=False)
+
+
+# LLM: 单飞锁只在进程内串行同一 key 的重建，不跨进程、不碰文件锁。锁表到缓存上限时只逐出无人持有、也无人等待的条目
+#   （按引用数），正在重建或排队的 key 始终拿到同一把锁：第 257 个 key 进来也不会清掉在用的锁、破坏单飞。
+# 函数用途: 在某个列表缓存 key 的重建互斥锁内执行一段代码。
+@contextmanager
+def _list_build_lock(key):
+    with _LIST_CACHE_LOCK:
+        slot = _LIST_BUILD_LOCKS.get(key)
+        if slot is None:
+            if len(_LIST_BUILD_LOCKS) >= _LIST_CACHE_MAX_ENTRIES:
+                for idle in [name for name, (_lock, users) in _LIST_BUILD_LOCKS.items() if users == 0]:
+                    del _LIST_BUILD_LOCKS[idle]
+            slot = _LIST_BUILD_LOCKS[key] = [threading.Lock(), 0]
+        slot[1] += 1
+    try:
+        with slot[0]:
+            yield
+    finally:
+        with _LIST_CACHE_LOCK:
+            slot[1] -= 1
 
 
 # LLM: 技能与监控只用真实发现位置；先按目录身份排除遮蔽技能再解码正文，拒绝任意内部链接，不建锁或目录。
@@ -807,6 +990,8 @@ def _recover_batch(root):
                 raise OSError('asset batch publication remains pending')
         else:
             _restore_batch(root, entries, journal.get('scheduler_jobs'), journal.get('scheduler_runs'))
+    # 恢复或补完了中断的批量：本次根锁事务确有改动（整根）。
+    note_asset_root_changed(root)
 
 
 # LLM: scope显式且不由描述符推导；旧快照先ACK，整个batch提交决定持久后才发新历史，失败保留义务。

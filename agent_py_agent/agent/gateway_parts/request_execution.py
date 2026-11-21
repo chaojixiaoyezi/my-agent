@@ -70,6 +70,7 @@ from . import (
     request_context,
     request_history,
     request_prompt,
+    request_timeline,
 )
 from .approval_session import (
     agent_tool_approval_session_cache,
@@ -191,6 +192,7 @@ class _ModelRequestStageTiming:
             now = monotonic_ns()
             offset = (now - self._run_started) // 1_000_000
             stages.setdefault("first_model_request_ms", offset)
+            request_timeline.stamp(request_id, "first_model_call")
             if not self._active:
                 self._wait_started = now
             self._active += 1
@@ -1682,6 +1684,7 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
         _copy_final_lease_fields(response, context["request_path"])
     response["ended_at"] = ended_at
     response["duration_seconds"] = round(ended_at - context["started_at"], 3)
+    request_timeline.stamp(context.get("request_id") or "", "body_end", ended_at)
     # 原 worker 的真实结果随唯一终态一起提交，不能留下上一执行片的压缩/等待文案。
     response["updated_at"] = ended_at
     if response.get("status") == "cancelled":
@@ -1829,6 +1832,7 @@ def _handle_gateway_request(
 ) -> dict:
     started_mono = time.monotonic()
     context = _prepare_gateway_request_context(agent, request_path)
+    request_timeline.stamp(context.get("request_id") or "", "admitted", context.get("started_at"))
     stage_timings: dict[str, object] = context.setdefault("stage_timings", {})
     _record_gateway_stage(stage_timings, "request_read_ms", started_mono)
     response = context["response"]

@@ -717,6 +717,13 @@ class SessionTaskStore:
             return None
         return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
+    # LLM: 与逐个 list_page(target_thread_id=..., limit=limit) 首页同义，只是共用一次索引连接与刷新。
+    # 函数用途: 批量取多个目标会话的首个任务页，返回 {thread_id: 页}。
+    def list_first_pages(self, target_thread_ids, *, limit: int = 50) -> dict:
+        pages = self._list_index().first_pages(target_thread_ids, limit=limit)
+        return {key: {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
+                for key, page in pages.items()}
+
     def list_page(self, *, limit: int = 50, cursor: str | dict | None = None,
                   target_thread_id: str | None = None, read_only: bool = False) -> dict:
         if not read_only:

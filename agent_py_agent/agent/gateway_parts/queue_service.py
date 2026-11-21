@@ -408,6 +408,10 @@ def claim_request(
         from .request_event_hub import notify_committed
         notify_committed(paths, claim.request_id, "claimed", payload=locals().get("claimed_payload"),
                          ref={"attempt_id": claim.execution_attempt_id})
+        committed_payload = locals().get("claimed_payload")
+        if isinstance(committed_payload, dict):
+            from . import request_timeline
+            request_timeline.stamp_claim(claim.request_id, committed_payload)
     return claim
 
 
@@ -546,6 +550,9 @@ def archive_request(
         )
         from .request_event_hub import notify_committed
         notify_committed(paths, request_id, "terminal", ref={"attempt_id": expected_execution_attempt_id})
+        if not already_committed:
+            from . import request_timeline
+            request_timeline.complete(request_id)
         return GatewayArchiveResult(
             (
                 GatewayArchiveDisposition.ALREADY_COMMITTED

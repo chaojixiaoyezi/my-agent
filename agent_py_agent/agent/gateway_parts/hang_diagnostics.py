@@ -9,14 +9,20 @@ import math
 import os
 import signal
 import stat
+import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
 GATEWAY_HANG_DUMP_FILENAME = "gateway_hang_dump.log"
+# 专用栈转储文件的大小上限：超过即先截断再写，诊断不能写满磁盘，也不再借 gateway.log 触发轮转。
+GATEWAY_HANG_DUMP_MAX_BYTES = 32 * 1024 * 1024
+# Python 全线程栈分块写出时每块的线程数；每块单独 flush，进程中途死掉也保住已写部分。
+GATEWAY_HANG_DUMP_CHUNK_THREAD_COUNT = 50
 # 触发网关 GC 停顿诊断日志的耗时阈值。
 GC_PAUSE_LOG_SECONDS = 1.0
 _PROC_ROOT = Path("/proc")
@@ -220,6 +226,74 @@ def _write_record(handle: TextIO, record: dict[str, object]) -> None:
     handle.flush()
 
 
+# LLM: 只截断本模块专用转储文件（nofollow、非阻塞打开、单链接普通文件）；FIFO 等特殊文件无读者时非阻塞打开即失败，
+#   诊断入口不会卡住。faulthandler 注册的句柄是 O_APPEND，截断后继续写在新末尾。
+# 函数用途: 转储文件超过上限时截断，并留一行截断标记。
+def _enforce_dump_cap(gateway_root: Path) -> None:
+    path = Path(gateway_root) / GATEWAY_HANG_DUMP_FILENAME
+    try:
+        descriptor = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > GATEWAY_HANG_DUMP_MAX_BYTES:
+            os.ftruncate(descriptor, 0)
+            os.write(descriptor, f"--- truncated at {time.time():.3f}: previous dumps exceeded "
+                                 f"{GATEWAY_HANG_DUMP_MAX_BYTES} bytes ---\n".encode())
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 60-TUI 实测 faulthandler 全线程转储封顶 100 个线程，恰好漏掉卡住的派发线程。这里改用 sys._current_frames()：
+#   先写指定的卡住线程，再按块写其余全部线程，不设线程数上限；帧引用用完即清，不钉住业务局部变量。
+#   线程头与帧顺序沿用 faulthandler 口径（最近调用在前），已有按该口径解析转储的工具不受影响。
+# 函数用途: 把 Python 全线程栈（卡住线程优先）写进已打开的转储句柄，返回写出的线程数。
+def _write_thread_dump(handle: TextIO, title: str, stalled_ident: int | None) -> int:
+    names = {thread.ident: thread.name for thread in threading.enumerate()}
+    frames = sys._current_frames()
+    try:
+        stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        # 头行沿原格式（调用方给完整标题）；线程数单独一行，不改既有按头行解析的工具。
+        handle.write(f"--- {stamp} {title} ---\nthreads={len(frames)}\n")
+        if stalled_ident is not None and stalled_ident in frames:
+            handle.write("[stalled-thread-first] " + _thread_header(names, stalled_ident))
+            handle.write("".join(_recent_first(frames[stalled_ident])))
+        elif stalled_ident is not None:
+            handle.write(f"[stalled-thread-first] ident={stalled_ident} not found among live threads\n")
+        others = [ident for ident in frames if ident != stalled_ident]
+        for start in range(0, len(others), GATEWAY_HANG_DUMP_CHUNK_THREAD_COUNT):
+            parts = []
+            for ident in others[start:start + GATEWAY_HANG_DUMP_CHUNK_THREAD_COUNT]:
+                parts.append(_thread_header(names, ident))
+                parts.extend(_recent_first(frames[ident]))
+            handle.write("".join(parts))
+            handle.flush()
+        return len(frames)
+    finally:
+        frames.clear()
+
+
+# 函数用途: 生成 faulthandler 口径的线程头。
+def _thread_header(names: dict, ident: int) -> str:
+    return f"Thread {names.get(ident, 'unknown')} (ident=0x{ident:x}) (most recent call first):\n"
+
+
+# 函数用途: 按最近调用在前格式化一个线程的栈帧。
+def _recent_first(frame) -> list[str]:
+    return traceback.format_list(list(reversed(traceback.extract_stack(frame))))
+
+
+# LLM: 供 SIGUSR1 导出线程与看门狗共用同一专用文件；先执行大小上限，再追加本次转储。
+# 函数用途: 把本进程 Python 全线程栈（可指定卡住线程优先）写进专用转储文件，返回线程数。
+def write_python_thread_dump(gateway_root: Path, *, title: str, stalled_ident: int | None = None) -> int:
+    root = Path(gateway_root)
+    _enforce_dump_cap(root)
+    with _open_dump(root) as handle:
+        return _write_thread_dump(handle, title, stalled_ident)
+
+
 # LLM: GC回调不等生命周期锁，避免stop-the-world期间等待其他线程；关闭交错只丢本条诊断，不向GC抛异常。
 # 函数用途: 仅记录有配对start且达到阈值的gen2暂停，0时刻也是有效起点。
 def _gc_probe(phase: str, info: dict) -> None:
@@ -321,7 +395,8 @@ def _caught_sigusr1(status: dict[str, str]) -> int | None:
 
 # LLM: 只为正整数PID读/proc；先flush再请求栈。显式禁信号的自身采集直接同步dump到本次私有fd，不借内核位猜自身handler。
 # 函数用途: 保全结构化现场和线程栈；无/proc仍可记录本进程栈，不改变远端安全信号门。
-def capture_gateway_hang_facts(paths_or_root: object, pid: int, *, stage: str = "before_term", send_sigusr1: bool = True) -> dict[str, object]:
+def capture_gateway_hang_facts(paths_or_root: object, pid: int, *, stage: str = "before_term", send_sigusr1: bool = True,
+                               stalled_thread_ident: int | None = None) -> dict[str, object]:
     if type(pid) is not int or pid <= 0:
         raise ValueError("hang capture requires a positive integer PID")
     root = Path(paths_or_root if isinstance(paths_or_root, (str, os.PathLike)) else getattr(paths_or_root, "root", paths_or_root))
@@ -330,14 +405,13 @@ def capture_gateway_hang_facts(paths_or_root: object, pid: int, *, stage: str = 
         "at": time.time(), "status": status, "wchan_top": _wchan_top(pid) if status else [],
         "pressure": _pressure_facts() if status else {}}
     try:
+        _enforce_dump_cap(root)
         with _open_dump(root) as handle:
             _write_record(handle, facts)
             if pid == os.getpid() and not send_sigusr1:
-                # 原始栈没有时间；先写一行带毫秒时区时间的标题，便于按时间窗定位。
-                stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-                handle.write(f"--- {stamp} thread dump pid={pid} stage={stage} ---\n")
-                handle.flush()
-                faulthandler.dump_traceback(file=handle, all_threads=True)
+                # 卡住的线程优先、再分块写全部线程（不受 faulthandler 100 线程上限截断）。
+                facts["dumped_threads"] = _write_thread_dump(handle, f"thread dump pid={pid} stage={stage}",
+                                                             stalled_thread_ident)
     except (OSError, ValueError) as error:
         return {**facts, "sigusr1_sent": False, "write_error": type(error).__name__}
     facts["sigusr1_sent"] = False

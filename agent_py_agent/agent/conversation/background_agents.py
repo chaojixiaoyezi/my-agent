@@ -435,7 +435,7 @@ class BackgroundAgentService:
                         pass
                     candidate_threads.append(thread)
             candidate_threads.sort(key=lambda t: (-float(getattr(t, "updated_at", 0) or 0), getattr(t, "thread_id", "")))
-        items = []
+        selected = []
         for thread in candidate_threads:
             identity = background_identity(thread)
             if thread.owner_id != actor.owner_id or identity is None or ("space_id" in params and identity.space_id != params["space_id"]):
@@ -445,9 +445,15 @@ class BackgroundAgentService:
             if params.get("lifecycle", "all") not in {"all", identity.identity_state}:
                 continue
             self._space(identity.space_id, actor)
-            items.append(self._agent_view(thread))
-            if len(items) >= params.get("limit", 50):
+            selected.append(thread)
+            if len(selected) >= params.get("limit", 50):
                 break
+        # 60-TUI 实测：逐个助手各取一次任务索引页（每次独占锁+刷新），名册一次调用 N+1 次；改为一次批量首页。
+        try:
+            task_pages = self.store.session_tasks.list_first_pages([thread.thread_id for thread in selected], limit=100)
+        except Exception:
+            task_pages = {}
+        items = [self._agent_view(thread, task_page=task_pages.get(thread.thread_id)) for thread in selected]
         return {"items": items, "next_cursor": page["next_cursor"],
                 "coverage": "partial" if page["load_errors"] else page["coverage"],
                 "quota": self.quota_summary(actor=actor)}

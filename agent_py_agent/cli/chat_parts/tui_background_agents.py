@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 
 from ...agent.plugin_host.errors import HostAPIError
 from ..space_commands import BusinessClient, PreparedBusinessCall, business_client_for_agent
 from .tui_threading import TUI_BACKGROUND_NOTICE_FAILURE_MAX_SECONDS, _idle_poll_cap
+
+# 名册读取遇到 503/未确认（服务端满额或忙）时的退避封顶秒数；带抖动，避免 60 个 TUI 同步重试。
+TUI_LIST_BUSY_BACKOFF_MAX_SECONDS = 60.0
 
 
 class TuiBackgroundAgents:
@@ -28,11 +32,25 @@ class TuiBackgroundAgents:
         self._usage_cache: dict[str, dict] = {}
         self._package_cache: dict[str, dict] = {}
         self._lock = threading.RLock()
+        self._refresh_gate = threading.Lock()
+        self.busy = False
+
+    # LLM: 每个客户端同一时刻只允许一次名册请求在途；已有在途请求时本次直接放弃，不排队、不并发。
+    # 函数用途: 单飞刷新底栏名册投影。
+    def refresh(self) -> None:
+        if not self._refresh_gate.acquire(blocking=False):
+            return
+        try:
+            self._refresh_once()
+        finally:
+            self._refresh_gate.release()
 
     # LLM: 底栏只读一个有界页；Owner总量取完整配额事实，名册分页不影响它，运行数仍要求完整工作事实。
+    #   503 或传输未确认记为 busy，供观察循环退避；展示语义不变（仍投影为未知）。
     # 函数用途: 分别更新身份总量与实际运行数，配额未知不退回局部页数补零。
-    def refresh(self) -> None:
+    def _refresh_once(self) -> None:
         page = self.client.call('background_agents.list', {'limit': 50})
+        self.busy = page.get('http_status') in (0, 503)
         self.read_denied = page.get('http_status') in (401, 403, 404)
         if self.read_denied:
             with self._lock:
@@ -518,7 +536,7 @@ def start_business_observation(agent: object, navigation: object, stop_event: th
     start_background_approval_observation(agent, navigation, stop_event)
 
     def observe():
-        delay, last, idle_cap = 5, None, _idle_poll_cap(agent)
+        delay, last, idle_cap, busy_delay = 5, None, _idle_poll_cap(agent), 0.0
         while not stop_event.is_set():
             try:
                 projection.refresh()
@@ -526,6 +544,12 @@ def start_business_observation(agent: object, navigation: object, stop_event: th
             except Exception:  # 展示失败必须显性，不能终止 TUI 或伪造空名册。
                 projection.count, projection.running_count, projection.coverage = None, None, 'unknown'
                 navigation.update_business_agents(projection)
+            if projection.busy:
+                # 服务端名册满额或忙：指数退避加抖动、封顶 60 秒，不再按 5 秒节奏继续挤占 HTTP 工人。
+                busy_delay = min(TUI_LIST_BUSY_BACKOFF_MAX_SECONDS, max(5.0, busy_delay * 2))
+                stop_event.wait(busy_delay * random.uniform(0.5, 1.0))
+                continue
+            busy_delay = 0.0
             # 名册投影（数量/运行数/覆盖/拒读/身份与状态）连续不变时按2倍退避，封顶复用TUI通知失败退避上限；一变回5秒。
             current = (projection.count, projection.running_count, projection.coverage, projection.read_denied,
                        tuple((row.get('agent_id'), row.get('work_state')) for row in projection.rows))

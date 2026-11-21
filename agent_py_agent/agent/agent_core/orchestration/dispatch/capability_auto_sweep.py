@@ -344,8 +344,19 @@ def auto_start_stalled_orphans(agent: Any) -> dict[str, object]:
         }
     from ..background.dispatch import auto_start_tasks
 
+    # 60-TUI 实测：同一批绑定停用档案的 run 每次唤醒都被重拉（7 分钟 255 次）；复活前过预算/退避/阻断账。
+    stalled, revive_skipped, generation, bindings = _gate_orphan_revivals(agent, manager, stalled)
+    if not stalled:
+        return {
+            "started": 0,
+            "authority_recovery_blocked": len(recovery_blocks),
+            "recovery_blocks": recovery_blocks,
+            "revive_skipped": revive_skipped,
+            **selection_receipt,
+        }
     result = auto_start_tasks(agent, stalled, {})
     started, reused = _split_auto_start_result(result)
+    _record_orphan_revivals(manager, started, generation, bindings)
     return {
         "started": len(started),
         "launch_reused": len(reused),
@@ -354,8 +365,45 @@ def auto_start_stalled_orphans(agent: Any) -> dict[str, object]:
         "reused_run_ids": reused,
         "authority_recovery_blocked": len(recovery_blocks),
         "recovery_blocks": recovery_blocks,
+        "revive_skipped": revive_skipped,
         **selection_receipt,
     }
+
+
+# LLM: 复活账只是准入建议：取不到模型目录代次或账读写失败都放行原候选（不比改前更严），只记 debug。
+#   代次 = 模型目录代次 + 各 run 线程的模型绑定，目录变化或显式改绑都会唤醒被阻断的 run。
+# 函数用途: 按复活账筛掉同代次被阻断、已隔离或退避未到期的孤儿，返回剩余候选、跳过原因计数、代次与绑定。
+def _gate_orphan_revivals(agent: Any, manager: Any,
+                          stalled: list[Any]) -> tuple[list[Any], dict[str, int], str, dict[str, str]]:
+    from ....settings.model_profiles import model_catalog_generation
+    from .orphan_revive_ledger import gate_revivals, run_model_bindings
+
+    try:
+        generation = model_catalog_generation(agent.home_paths)
+        bindings = run_model_bindings(manager, stalled)
+        allowed, skipped = gate_revivals(manager.workspace, [str(task.id) for task in stalled], generation=generation,
+                                         bindings=bindings)
+    except Exception:
+        _LOGGER.debug("orphan revive ledger gate unavailable", exc_info=True)
+        return stalled, {}, "", {}
+    counts: dict[str, int] = {}
+    for reason in skipped.values():
+        counts[reason] = counts.get(reason, 0) + 1
+    keep = set(allowed)
+    return [task for task in stalled if str(task.id) in keep], counts, generation, bindings
+
+
+# 函数用途: 给真派出去的孤儿记一次复活（推进退避与预算）；账写失败不影响已派出的工作。
+def _record_orphan_revivals(manager: Any, run_ids: list[str], generation: str,
+                            bindings: dict[str, str] | None = None) -> None:
+    if not generation or not run_ids:
+        return
+    from .orphan_revive_ledger import record_revivals
+
+    try:
+        record_revivals(manager.workspace, run_ids, generation=generation, bindings=bindings)
+    except Exception:
+        _LOGGER.debug("orphan revive ledger record failed", exc_info=True)
 
 
 # 函数用途：在一个 runner session 已经持久化终态后，只续派指定的孤儿 run；

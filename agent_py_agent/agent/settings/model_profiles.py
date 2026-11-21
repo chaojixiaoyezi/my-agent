@@ -194,6 +194,24 @@ def _generation_paths(agent: object, profile_id: str) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(path.resolve() for path in paths))
 
 
+# LLM: 只 stat 不读正文、不取锁；任一目录文件出现/消失/替换/改写都会改变结果。孤儿复活阻断据此判断“配置是否变过”。
+# 函数用途: 返回当前 owner 模型目录（个人+管理员+发布目录）的代次指纹。
+def model_catalog_generation(home_paths: object) -> str:
+    import hashlib
+
+    from .shared_model_catalog import _admin_profiles_path, shared_catalog_path
+
+    parts = []
+    for path in (model_profiles_path(home_paths), _admin_profiles_path(home_paths), shared_catalog_path(home_paths)):
+        try:
+            info = path.stat()
+        except OSError:
+            parts.append(f"{path}:missing")
+            continue
+        parts.append(f"{path}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
 # LLM: 复用原线程/OS 锁，不新增锁表；先配置后调用方原线程锁，锁内禁止网络或重入配置/OAuth 管理。
 # 函数用途: 在异常和非阻塞竞争时正确释放已持目录锁，让可选增强及时保留原方案。
 @contextmanager

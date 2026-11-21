@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -708,19 +708,23 @@ _path_lock = path_thread_lock
 # 函数用途: 取得原双层锁，可将每次准确FD出生交给当前C末门。
 @contextmanager
 def locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None, category=None,
-                     deadline_s: float | None = None):
+                     deadline_s: float | None = None, on_file_busy: Callable | None = None):
     """公开的"线程锁 + fcntl.flock(LOCK_EX)"双层临界区(与 io/jsonl.py 同手法)。
 
     供需要把 读-改-写 整段做成原子的调用方使用(如 OptimisticLock 的 CAS):
     进入即对 path 的 per-path 线程锁 + 同名 .lock 文件的 OS 排他锁双重持有,
     退出释放。临界区内落盘请用 write_json_file_atomic_unlocked(锁已持有)。
-    提供 deadline_s 时，两层锁共用同一个绝对单调时钟截止点，优先于 blocking。"""
+    提供 deadline_s 时，两层锁共用同一个绝对单调时钟截止点，优先于 blocking。
+    提供 on_file_busy 时，持线程锁后先非阻塞试文件锁；文件锁被别的描述符占着才进入 on_file_busy() 返回的上下文，
+    再按 blocking/deadline_s 等文件锁。"""
 
     options = {} if birth_commit is None else {"birth_commit": birth_commit}
     if category is not None:
         options["category"] = category
     if deadline_s is not None:
         options["deadline_s"] = deadline_s
+    if on_file_busy is not None:
+        options["on_file_busy"] = on_file_busy
     with _locked_json_path(path, blocking=blocking, **options):
         yield
 
@@ -730,7 +734,7 @@ def locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callabl
 # 函数用途: 按原顺序取线程/OS锁，全部退出归还，FD出生可固定委托。
 @contextmanager
 def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None, category=None,
-                      deadline_s: float | None = None):
+                      deadline_s: float | None = None, on_file_busy: Callable | None = None):
     from ..concurrency.lock_order import category_for_path, ordered_lock
 
     handle = path_thread_lock(path)  # 保持包装强引用直到临界区结束。
@@ -741,6 +745,10 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
         if not acquired:
             raise BlockingIOError("共享文件线程锁繁忙")
         options = {} if birth_commit is None else {"birth_commit": birth_commit}
+        if on_file_busy is not None:
+            with _file_lock_after_busy_hook(path, blocking, options, deadline_s, on_file_busy):
+                yield
+            return
         if deadline_s is not None:
             options["deadline_s"] = deadline_s
         with _locked_file_path(path, blocking=blocking, **options):
@@ -780,6 +788,23 @@ _JSON_LOCK_IDENTITY_RETRY_COUNT = 5
 
 # LLM: birth_commit只供原FD出生叶，所有flock等待与finally回收仍在原调用层。
 # 函数用途: 在原同名锁文件上获取排他权，忙碌或异常时回收同一FD。
+# LLM: 调用方已持本路径线程锁。先非阻塞试文件锁，无争用即返回、不触发钩子；文件锁被别的描述符占着（别的进程，
+#   或本进程读者的共享锁）才进入 on_file_busy() 给出的上下文（如写者闸门），再按原 blocking/deadline_s 等文件锁。
+#   退出按进入的逆序释放：先文件锁，后钩子上下文。
+# 函数用途: 文件锁有争用时先进入调用方的排队上下文再等文件锁。
+@contextmanager
+def _file_lock_after_busy_hook(path: Path, blocking: bool, options: dict, deadline_s: float | None,
+                               on_file_busy: Callable):
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(_locked_file_path(path, blocking=False, **options))
+        except BlockingIOError:
+            locks.enter_context(on_file_busy())
+            waiting = dict(options) if deadline_s is None else {**options, "deadline_s": deadline_s}
+            locks.enter_context(_locked_file_path(path, blocking=blocking, **waiting))
+        yield
+
+
 @contextmanager
 def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
                       deadline_s: float | None = None):

@@ -10,7 +10,10 @@ import re
 import stat
 import sys
 import threading
-from contextlib import contextmanager
+import time
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 
@@ -145,23 +148,245 @@ def asset_root_lock_held(home):
 
 
 _ASSET_LOCK_CONTEXT = threading.local()
+# 写者闸门锁：写者持根线程锁后非阻塞拿不到根文件锁时才建出并持它再等根文件锁，读者只穿过不停留；macOS flock 无写者优先，没有闸门时连续读者会饿死写者。
+_ASSET_TURNSTILE_PARTS = ('.asset-batch.turnstile.lock',)
+# 根锁文件同时充当跨进程资产代次标记：写者退出前刷新其时间戳，读者只 stat 不取锁。
+_ASSET_GENERATION_MARKER_PARTS = ('.asset-batch.lock',)
+_ASSET_GENERATION_LOCK = threading.Lock()
+# 进程内资产写代次：[全局单调序号, 已淘汰下限]；各（根, 集合）只在真实改动的成功提交后取下一个序号。
+_ASSET_GENERATION = [0, 0]
+# （根绝对路径, 集合名或 None=整根）-> 最近一次推进取得的序号；按最久未推进淘汰，淘汰的序号并入已淘汰下限。
+_ASSET_ROOT_GENERATIONS: OrderedDict = OrderedDict()
+# 进程内最多跟踪的（根, 集合）代次条数；被淘汰的条目按已淘汰下限报代次，只会让缓存多失效一次，不会漏失效。
+_ASSET_ROOT_GENERATION_MAX_ENTRIES = 4096
+# 读者在写者闸门上礼让的最长秒数：超过就不再等、直接去取根共享锁，避免跨根读写互等成环；调用链截止点更早时以截止点为准。
+_ASSET_TURNSTILE_PASS_MAX_SECONDS = 2.0
+# 当前调用链取资产根锁（闸门/根读/根写）的单调钟绝对截止点；None 表示照旧无限等待。
+_ASSET_LOCK_DEADLINE: ContextVar[float | None] = ContextVar('asset_lock_deadline', default=None)
+# 有界取共享锁时非阻塞重试的最长退避秒数。
+_ASSET_LOCK_POLL_MAX_SECONDS = 0.016
+# 本进程内同时在同一资产根共享锁内读取的线程上限：60 个读者线程同时在锁内逐个读文件时，GIL 交接把每段拉长到秒级，
+#   超过写者闸门礼让上限，写者就再也等不到存量读者读完。其余读者在进程内排队，排队时不持任何文件锁。
+_ASSET_ROOT_READERS_PER_PROCESS_COUNT = 2
+# 资产根绝对路径 -> [进程内读者闸, 正在使用该闸的线程数]；引用归零即删，表项数不超过正在读的根数。
+_ASSET_READ_GATES: dict[str, list] = {}
+_ASSET_READ_GATES_LOCK = threading.Lock()
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows 无 fcntl，有界读锁退回原阻塞取锁
+    _fcntl = None
 
 
-# LLM: 普通写、Scheduler写和批量写共用根锁；恢复前标记当前线程，退出复原，保持root→canonical锁序。
+# LLM: 只表示在调用方给定的截止点前没取到资产根锁；不是损坏或权限失败，调用方据此跳过本拍而不是改写数据。
+# 类用途: 有界取资产根锁超时。
+class AssetLockBusy(BlockingIOError):
+    pass
+
+
+# LLM: 截止点随 contextvar 只作用于当前调用链，退出即复原；嵌套时取更早的截止点，不放宽外层预算。
+# 函数用途: 让一段调用里所有资产根锁的取锁等待共用一个截止点。
+@contextmanager
+def bounded_asset_locks(deadline_s):
+    outer = _ASSET_LOCK_DEADLINE.get()
+    token = _ASSET_LOCK_DEADLINE.set(deadline_s if outer is None else min(outer, deadline_s))
+    try:
+        yield
+    finally:
+        _ASSET_LOCK_DEADLINE.reset(token)
+
+
+# LLM: 无截止点或无 fcntl 时与原 _flock_shared_descriptor 完全一致；有截止点时 LOCK_NB 退避重试，超时抛 AssetLockBusy。
+# 函数用途: 按当前调用链预算取共享 flock。
+def flock_shared_bounded(descriptor):
+    deadline_s = _ASSET_LOCK_DEADLINE.get()
+    if deadline_s is None or _fcntl is None:
+        _flock_shared_descriptor(descriptor)
+        return
+    delay = 0.001
+    while True:
+        try:
+            _fcntl.flock(descriptor, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline_s - time.monotonic()
+            if remaining <= 0:
+                raise AssetLockBusy('资产根锁繁忙') from None
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _ASSET_LOCK_POLL_MAX_SECONDS)
+
+
+# LLM: 进程内代次按（根, 集合）分开推进，只在该根该集合真实改动的成功提交后变化；整根推进（未声明改动范围的写者）对该根
+#   所有集合生效；从未推进或已被淘汰的条目报已淘汰下限。默认根、失败与无改动的提交、无关的根都保持各自代次。
+#   跨进程写者靠根锁文件时间戳（asset_generation_marker）。
+# 函数用途: 返回本进程某资产根某集合的写代次，供列表缓存判定是否有真实改动提交过。
+def asset_root_generation(root, collection):
+    key = str(Path(root).absolute())
+    with _ASSET_GENERATION_LOCK:
+        floor = _ASSET_GENERATION[1]
+        return max(_ASSET_ROOT_GENERATIONS.get((key, None), floor),
+                   _ASSET_ROOT_GENERATIONS.get((key, collection), floor))
+
+
+# LLM: 写者在持本根锁期间真的改了字节（写入、删除、恢复）时调用；collection 为改动所在集合，None 表示整根。
+#   只记在本线程当前持有的这个根上；未持锁时什么都不做。声明跟踪改动的提交据此决定推进哪些代次，没有记录就不推进。
+# 函数用途: 记录本次根锁事务确有改动及改动所在集合。
+def note_asset_root_changed(home, collection=None):
+    marks = getattr(_ASSET_LOCK_CONTEXT, 'changes', {}).get(str(Path(home).absolute()))
+    if marks is not None:
+        marks.add(collection)
+
+
+# LLM: 只 lstat 不打开、不取锁、不创建；缺失记 None，出现/换 inode/时间戳变化都算新代次。
+# 函数用途: 取得一个资产根的跨进程写代次标记。
+def asset_generation_marker(root):
+    try:
+        info = os.stat(Path(root).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+# LLM: 只在仍持根锁、且本次提交成功并确有改动时调用：为改动的集合（None 为整根）各取下一个序号，再刷新根锁文件时间戳；
+#   平台不支持不跟随链接的 utime 时只靠进程内代次与缓存 TTL。
+# 函数用途: 宣告本根（或其中若干集合）已有真实写入，使所有进程的列表缓存失效。
+def _bump_asset_generation(home, collections=None):
+    key = str(Path(home).absolute())
+    with _ASSET_GENERATION_LOCK:
+        for collection in (None,) if collections is None else sorted(collections):
+            _ASSET_GENERATION[0] += 1
+            _ASSET_ROOT_GENERATIONS[(key, collection)] = _ASSET_GENERATION[0]
+            _ASSET_ROOT_GENERATIONS.move_to_end((key, collection))
+        while len(_ASSET_ROOT_GENERATIONS) > _ASSET_ROOT_GENERATION_MAX_ENTRIES:
+            _evicted, sequence = _ASSET_ROOT_GENERATIONS.popitem(last=False)
+            _ASSET_GENERATION[1] = max(_ASSET_GENERATION[1], sequence)
+    try:
+        os.utime(Path(home).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        pass
+
+
+# LLM: 同线程已在读或写本根时不再穿闸门：嵌套读若在等待中的写者闸门上排队，会与该写者等本线程释放根锁互锁。
+#   只打开已有闸门，缺失直接放行；取到共享锁立即释放，绝不创建或改权限。礼让有上限（见 _ASSET_TURNSTILE_PASS_MAX_SECONDS），
+#   不同根之间读写交错也不会因闸门互等成环。
+# 函数用途: 读者取根共享锁前让位于已在排队的写者。
+def pass_asset_writer_turnstile(root):
+    key = str(Path(root).absolute())
+    if key in getattr(_ASSET_LOCK_CONTEXT, 'roots', ()) or key in getattr(_ASSET_LOCK_CONTEXT, 'reading', ()):
+        return
+    try:
+        descriptor = _open_readonly_lock_beneath(root, _ASSET_TURNSTILE_PARTS)
+    except FileNotFoundError:
+        return
+    outer = _ASSET_LOCK_DEADLINE.get()
+    limit = time.monotonic() + _ASSET_TURNSTILE_PASS_MAX_SECONDS
+    try:
+        with bounded_asset_locks(limit):
+            flock_shared_bounded(descriptor)
+        _funlock_descriptor(descriptor)
+    except AssetLockBusy:
+        # 闸门只是写者优先的礼让：调用链自己的截止点到了照常报忙；只是礼让上限到了就不再等，直接去取根共享锁。
+        if outer is not None and outer <= limit:
+            raise
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 只限本进程同一根的并发共享锁读者数，不改跨进程语义；线程已持（读或写）任一资产根时直接放行，
+#   不在进程内排队，避免跨根嵌套读互等成环。排队受调用链截止点约束，超时抛 AssetLockBusy；闸表按引用计数回收。
+# 函数用途: 在取根共享锁之前限制本进程同时读取同一资产根的线程数。
+@contextmanager
+def asset_root_read_gate(root):
+    if getattr(_ASSET_LOCK_CONTEXT, 'roots', ()) or getattr(_ASSET_LOCK_CONTEXT, 'reading', ()):
+        yield
+        return
+    key = str(Path(root).absolute())
+    with _ASSET_READ_GATES_LOCK:
+        entry = _ASSET_READ_GATES.get(key)
+        if entry is None:
+            entry = _ASSET_READ_GATES[key] = [threading.BoundedSemaphore(_ASSET_ROOT_READERS_PER_PROCESS_COUNT), 0]
+        entry[1] += 1
+    try:
+        deadline_s = _ASSET_LOCK_DEADLINE.get()
+        if deadline_s is None:
+            entry[0].acquire()
+        elif not entry[0].acquire(timeout=max(0.0, deadline_s - time.monotonic())):
+            raise AssetLockBusy('资产根读者排队超时')
+        try:
+            yield
+        finally:
+            entry[0].release()
+    finally:
+        with _ASSET_READ_GATES_LOCK:
+            entry[1] -= 1
+            if entry[1] == 0 and _ASSET_READ_GATES.get(key) is entry:
+                del _ASSET_READ_GATES[key]
+
+
+# LLM: 仅线程本地记录正在读的根，给闸门判定嵌套读；不是身份、权限或跨线程锁。
+# 函数用途: 在一次根共享锁读取期间标记当前线程正在读此根。
+@contextmanager
+def asset_root_reading(root):
+    previous = getattr(_ASSET_LOCK_CONTEXT, 'reading', ())
+    _ASSET_LOCK_CONTEXT.reading = (*previous, str(Path(root).absolute()))
+    try:
+        yield
+    finally:
+        _ASSET_LOCK_CONTEXT.reading = previous
+
+
+# LLM: 本进程写者先在根线程锁上排队，排队期间不开任何描述符；拿到后非阻塞试根文件锁，无争用一次拿到，不碰闸门、
+#   不在根下多建文件（小 owner 根的目录项数与配额前台扫描口径不变）。根文件锁被占（读者持共享锁或别的进程写者在内）
+#   才建出并持闸门再等根文件锁。闸门只在持根线程锁时进入，锁序为 根线程锁→闸门→根文件锁。
+# 函数用途: 按写者闸门协议取得资产根排他锁，压进调用方的 ExitStack。
+def _enter_asset_root_locks(locks, home, options):
+    locks.enter_context(locked_json_path(
+        home / '.asset-batch', on_file_busy=lambda: locked_json_path(home / '.asset-batch.turnstile', **options),
+        **options))
+
+
+# LLM: 普通写、Scheduler写和批量写共用根锁；恢复前标记当前线程，退出复原，保持根线程锁→闸门→根文件锁→canonical锁序。
+#   deadline_s（缺省取 bounded_asset_locks 的截止点）为单调钟绝对截止点，闸门与根锁共用，超时抛 AssetLockBusy 且不留任何锁。
+#   只在业务体正常结束（成功提交）时、仍持根锁推进代次：track_changes=True 的写者只按 note_asset_root_changed 记下的集合推进，
+#   没有记录（只读、无改动）就不推进；未声明跟踪的写者按整根保守推进。失败退出一律不推进，各根各集合保持自己的代次。
 # 函数用途: 为一次可写资产操作取得跨进程事务协调权。
 @contextmanager
-def asset_root_lock(home):
+def asset_root_lock(home, *, deadline_s=None, track_changes=False):
     from .workspace_assets import _recover_batch
 
     _verify_directory_beneath(home, ())
-    with locked_json_path(home / '.asset-batch'):
+    deadline_s = _ASSET_LOCK_DEADLINE.get() if deadline_s is None else deadline_s
+    options = {} if deadline_s is None else {'deadline_s': deadline_s}
+    with ExitStack() as locks:
+        try:
+            _enter_asset_root_locks(locks, home, options)
+        except BlockingIOError as exc:
+            if deadline_s is None or isinstance(exc, AssetLockBusy):
+                raise
+            raise AssetLockBusy('资产根锁繁忙') from exc
+        key = str(Path(home).absolute())
         previous = getattr(_ASSET_LOCK_CONTEXT, 'roots', ())
-        _ASSET_LOCK_CONTEXT.roots = (*previous, str(Path(home).absolute()))
+        _ASSET_LOCK_CONTEXT.roots = (*previous, key)
+        changes = getattr(_ASSET_LOCK_CONTEXT, 'changes', None)
+        if changes is None:
+            changes = _ASSET_LOCK_CONTEXT.changes = {}
+        outer_marks = changes.get(key)
+        marks = changes[key] = set()
+        committed = False
         try:
             _recover_batch(home)
             yield
+            committed = True
         finally:
-            _ASSET_LOCK_CONTEXT.roots = previous
+            try:
+                if outer_marks is None:
+                    changes.pop(key, None)
+                else:
+                    changes[key] = outer_marks | marks
+                if committed and (marks or not track_changes):
+                    _bump_asset_generation(home, marks if track_changes and None not in marks else None)
+            finally:
+                _ASSET_LOCK_CONTEXT.roots = previous
 
 
 # LLM: 超时与运行耗时不是授权；拒绝bool、非有限数和零/负超时。
@@ -282,7 +507,8 @@ class _AssetStore:
                 yield
             return
         _verify_directory_beneath(self.owner_home, (self.collection,), create=True)
-        with asset_root_lock(self.owner_home):
+        # 存储的所有写入都经 _put 记下改动，只读与无改动的事务不推进代次。
+        with asset_root_lock(self.owner_home, track_changes=True):
             with locked_json_path(self.owner_home / self.collection / ".assets"):
                 yield
 
@@ -365,6 +591,7 @@ class _AssetStore:
             unlink_file_beneath(self.owner_home, parts)
         else:
             write_text_atomic_beneath(self.owner_home, parts, content)
+        note_asset_root_changed(self.owner_home, self.collection)
 
     # LLM: root/canonical锁下先保护已提交前像并冻结候选证据，再写undo；提交后历史失败只保留发表债务。
     # 函数用途: 在根锁及集合锁下发布元数据和侧文件，失败或重启恢复一致旧版。

@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import errno
+import json
+import os
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.loop_health import loop_health
 from agent_py_agent.agent.runtime_errors import runtime_error_report
@@ -181,33 +185,180 @@ def test_dispatcher_segment_errors_back_off_when_idle_and_count(printed, monkeyp
     assert snapshot["dispatch_tick_count"] == 11, "段内出错的 tick 照样记起止"
 
 
-def test_lock_sidecar_cleanup_segment_runs_when_due_then_waits_a_hour(monkeypatch, tmp_path) -> None:
-    """锁 sidecar 清扫段：到点扫全部登记目录，下一拍按 1 小时节拍不再扫。"""
+def test_dispatcher_tick_never_runs_lock_sidecar_cleanup(monkeypatch, tmp_path) -> None:
+    """60-TUI 实测：整轮锁清扫在派发线程上跑了 775 秒。清扫已移到独立线程，派发 tick 不得再碰锁目录。"""
     paths = _paths(tmp_path)
     admission = rw.GatewayAdmission()
     monkeypatch.setattr(rw, "admission", admission)
     monkeypatch.setattr(gateway_loops, "admission", admission)
     dispatcher = _stub_dispatcher(paths, [], threading.Event())
-    dispatcher._next_lock_cleanup_at = 0.0
     monkeypatch.setattr(gateway_loops, "dispatch_pending_requests", lambda *args, **kwargs: 0)
-    scanned: list = []
-    monkeypatch.setattr(
-        gateway_loops,
-        "gateway_lock_sidecar_dirs",
-        lambda paths_: (tmp_path / "inbox", tmp_path / "processing"),
-    )
-    monkeypatch.setattr(
-        gateway_loops,
-        "cleanup_orphan_lock_files",
-        lambda directory, **kwargs: scanned.append(directory) or 0,
-    )
+    swept: list = []
+    monkeypatch.setattr(gateway_loops, "sweep_orphan_lock_name",
+                        lambda directory, name, *, current: swept.append(name) or (False, None))
 
     dispatcher.tick()
-    assert scanned == [tmp_path / "inbox", tmp_path / "processing"], "到点的清扫段必须扫全部登记目录"
-
-    scanned.clear()
     dispatcher.tick()
-    assert scanned == [], "清扫节拍 1 小时：紧接着的下一拍不再扫"
+    assert swept == [], "派发 tick 不再同步清扫锁 sidecar"
+
+
+# 函数用途: 建好登记目录并让清扫者只扫这些目录。
+def _sweep_dirs(monkeypatch, *directories):
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(gateway_loops, "gateway_lock_sidecar_dirs", lambda paths_: directories)
+
+
+def test_lock_sidecar_sweeper_full_pass_then_waits_an_hour(monkeypatch, tmp_path) -> None:
+    """独立清扫线程：一轮按分片扫完全部登记目录，下一轮按 1 小时节拍再来。"""
+    dirs = (tmp_path / "inbox", tmp_path / "processing")
+    _sweep_dirs(monkeypatch, *dirs)
+    for directory in dirs:
+        (directory / "a.lock").write_bytes(b"")
+    swept: list = []
+    monkeypatch.setattr(gateway_loops, "sweep_orphan_lock_name",
+                        lambda directory, name, *, current: swept.append((directory, name)) or (False, None))
+    sweeper = gateway_loops._LockSidecarSweeper(_paths(tmp_path))
+    interval = gateway_loops._LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS
+
+    assert sweeper.tick(now=1000.0) is False
+    assert swept == [(dirs[0], "a.lock"), (dirs[1], "a.lock")] and sweeper.passes_completed == 1
+    swept.clear()
+    assert sweeper.tick(now=1000.0 + interval - 1) is False
+    assert swept == [], "整轮扫完后按小时节拍等待，紧接着的下一片不再枚举目录"
+    assert sweeper.tick(now=1000.0 + interval) is False
+    assert len(swept) == 2 and sweeper.passes_completed == 2
+
+
+def test_lock_sidecar_sweeper_bounds_enumeration_per_slice_and_resumes(monkeypatch, tmp_path) -> None:
+    """单片枚举受条数预算约束（非锁条目也计数），下一片沿同一个目录迭代器续读，不重新列目录。"""
+    directory = tmp_path / "turn_transitions"
+    _sweep_dirs(monkeypatch, directory)
+    names = sorted([f"{index:05d}.transition.lock" for index in range(300)]
+                   + [f"{index:05d}.transition" for index in range(300)])
+    for name in names:
+        (directory / name).write_bytes(b"")
+    visited: list[str] = []
+    monkeypatch.setattr(gateway_loops, "sweep_orphan_lock_name",
+                        lambda _directory, name, *, current: visited.append(name) or (False, None))
+    opened: list = []
+    real_open = gateway_loops._LockSidecarSweeper._open_scan
+    monkeypatch.setattr(gateway_loops._LockSidecarSweeper, "_open_scan",
+                        staticmethod(lambda path: opened.append(path) or real_open(path)))
+    sweeper = gateway_loops._LockSidecarSweeper(_paths(tmp_path))
+    budget = gateway_loops._LOCK_SIDECAR_SLICE_ENTRIES
+
+    assert sweeper.tick() is True and len(visited) == budget
+    assert sweeper.tick() is True and len(visited) == 2 * budget
+    assert sweeper.tick() is False
+    assert sorted(visited) == names and opened == [directory]
+
+
+def test_lock_sidecar_sweeper_resumes_from_persisted_cursor_after_restart(monkeypatch, tmp_path) -> None:
+    """重启续扫：游标落盘后新清扫者跳过已读条数接着扫，已处理过的名字不重扫；整轮结束后游标记下一轮时刻。"""
+    directory = tmp_path / "input_receipts"
+    _sweep_dirs(monkeypatch, directory)
+    names = sorted(f"{index:05d}.json.lock" for index in range(600))
+    for name in names:
+        (directory / name).write_bytes(b"")
+    visited: list[str] = []
+    monkeypatch.setattr(gateway_loops, "sweep_orphan_lock_name",
+                        lambda _directory, name, *, current: visited.append(name) or (False, None))
+    paths = _paths(tmp_path)
+    first = gateway_loops._LockSidecarSweeper(paths)
+    assert first.tick() is True
+    first.close()
+    done = list(visited)
+    visited.clear()
+
+    second = gateway_loops._LockSidecarSweeper(paths)
+    while second.tick():
+        pass
+    assert not set(done) & set(visited), "已扫过的名字不重扫"
+    assert sorted(done + visited) == names and second.passes_completed == 1
+    cursor = json.loads((paths.root / "projection_state" / "lock_sidecar_sweep.json").read_text(encoding="utf-8"))
+    assert cursor["dirs"] == [] and cursor["next_pass_at"] > time.time() + 3000
+
+
+def test_young_orphan_schedules_the_next_pass_at_its_retention_age(tmp_path) -> None:
+    """未到 24h 宽限的孤儿候选：下一轮在它到龄时开始，到龄后按原合同删除；数据仍在的锁不算候选、不提前排期。"""
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    receipts = paths.root / "input_receipts"
+    receipts.mkdir(parents=True)
+    now, min_age = time.time(), gateway_io._ORPHAN_LOCK_MIN_AGE_SECONDS
+    young_orphan, live_lock, live_data = (receipts / name for name in ("young.json.lock", "live.json.lock", "live.json"))
+    for path in (young_orphan, live_lock, live_data):
+        path.write_bytes(b"")
+    young_mtime = now - min_age + 600
+    os.utime(young_orphan, (young_mtime, young_mtime))
+    live_mtime = now - min_age + 120
+    os.utime(live_lock, (live_mtime, live_mtime))
+
+    sweeper = gateway_loops._LockSidecarSweeper(paths)
+    while sweeper.tick(now=now):
+        pass
+    assert young_orphan.exists() and sweeper.passes_completed == 1
+    assert sweeper._next_pass_at == pytest.approx(young_mtime + min_age)
+    assert sweeper.tick(now=young_mtime + min_age - 1) is False and sweeper.passes_completed == 1
+    while sweeper.tick(now=young_mtime + min_age + 1):
+        pass
+    assert not young_orphan.exists() and live_lock.exists() and live_data.exists()
+    assert sweeper.removed_total == 1 and sweeper.passes_completed == 2
+
+
+def test_young_orphan_revisit_never_comes_sooner_than_the_minimum_gap(monkeypatch, tmp_path) -> None:
+    directory = tmp_path / "terminal"
+    _sweep_dirs(monkeypatch, directory)
+    (directory / "a.lock").write_bytes(b"")
+    monkeypatch.setattr(gateway_loops, "sweep_orphan_lock_name", lambda _d, _name, *, current: (False, current + 1.0))
+    sweeper = gateway_loops._LockSidecarSweeper(_paths(tmp_path))
+    assert sweeper.tick(now=500.0) is False
+    assert sweeper._next_pass_at == 500.0 + gateway_loops._LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS
+
+
+def test_sweep_keeps_an_old_orphan_lock_held_by_a_live_holder(tmp_path) -> None:
+    """单名判定保留原活锁与身份检查：有人持锁的旧孤儿锁不删，释放后才删。"""
+    lock_path = tmp_path / "gone.json.lock"
+    lock_path.write_bytes(b"")
+    old = time.time() - 3 * 24 * 3600
+    os.utime(lock_path, (old, old))
+    handle = os.fdopen(gateway_io._open_private_lock_descriptor(lock_path), "a+", encoding="utf-8")
+    gateway_io._flock_exclusive(handle)
+    try:
+        assert gateway_io.sweep_orphan_lock_name(tmp_path, lock_path.name, current=time.time()) == (False, None)
+        assert lock_path.exists()
+    finally:
+        handle.close()
+    assert gateway_io.sweep_orphan_lock_name(tmp_path, lock_path.name, current=time.time()) == (True, None)
+    assert not lock_path.exists()
+
+
+def test_lock_sidecar_sweeper_removes_only_old_orphans(tmp_path) -> None:
+    """真实文件：只删“数据文件已不在且超过 24 小时”的孤儿锁；数据仍在或宽限内的锁保留。"""
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    receipts = paths.root / "input_receipts"
+    receipts.mkdir(parents=True)
+    old = time.time() - 3 * 24 * 3600
+    orphan = receipts / "gone.json.lock"
+    live_data = receipts / "live.json"
+    live_lock = receipts / "live.json.lock"
+    young_orphan = receipts / "young.json.lock"
+    for path in (orphan, live_data, live_lock, young_orphan):
+        path.write_bytes(b"")
+    for path in (orphan, live_data, live_lock):
+        os.utime(path, (old, old))
+
+    sweeper = gateway_loops._LockSidecarSweeper(paths)
+    while sweeper.tick() or sweeper.passes_completed == 0:
+        pass
+
+    assert not orphan.exists()
+    assert live_lock.exists() and young_orphan.exists() and live_data.exists()
+    assert sweeper.removed_total == 1
 
 
 def test_recovery_segment_failures_never_slow_dispatch_polling(printed, monkeypatch, tmp_path) -> None:

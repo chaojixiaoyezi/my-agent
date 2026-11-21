@@ -955,10 +955,12 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
 # LLM: 信号回调只置位；全线程帧读取和stderr IO放在守护线程，避免C信号处理器遍历活动帧。
 # 类用途: 管理本代SIGUSR1栈导出线程及其停止事件，不改变独立C停滞看门狗。
 class _GatewayStackDumper:
-    def __init__(self) -> None:
+    def __init__(self, dump_root: Path | None = None) -> None:
         self.pending = threading.Event()
         self.stopping = threading.Event()
         self.memory_report = None
+        # 有网关根时栈写进专用 gateway_hang_dump.log（有大小上限）；gateway.log 只留一行指引，不再被大段栈撑到轮转。
+        self.dump_root = dump_root
         self.thread = threading.Thread(target=self._run, name="gateway-sigusr1-dumper", daemon=True)
 
     def _run(self) -> None:
@@ -968,19 +970,10 @@ class _GatewayStackDumper:
             if self.stopping.is_set():
                 return
             try:
-                names = {thread.ident: thread.name for thread in threading.enumerate()}
-                frames = sys._current_frames()
-                try:
-                    parts = ["Gateway SIGUSR1 Python thread dump\n"]
-                    for ident, frame in frames.items():
-                        parts.append(f"Thread {names.get(ident, 'unknown')} (ident={ident}):\n")
-                        parts.extend(traceback.format_stack(frame))
-                    sys.stderr.write("".join(parts))
-                    sys.stderr.flush()
-                finally:
-                    # 帧引用不得跨事件保留，否则会把业务线程局部变量一直钉在内存中。
-                    frames.clear()
-                    del frame
+                if self.dump_root is not None:
+                    self._dump_to_file()
+                else:
+                    self._dump_to_stderr()
             except Exception as exc:  # 诊断失败不能杀掉下一次信号的导出能力。
                 _print_gateway_loop_error("gateway.diagnostics.sigusr1", "gateway", exc)
             memory_report = self.memory_report
@@ -996,6 +989,28 @@ class _GatewayStackDumper:
                 finally:
                     # 守护线程下一次等待不能继续钉住已清理的Agent或上一份报告。
                     memory_report = report = None
+
+    # 函数用途: 栈写进专用转储文件，gateway.log 只留一行指引。
+    def _dump_to_file(self) -> None:
+        count = hang_diagnostics.write_python_thread_dump(self.dump_root, title="Gateway SIGUSR1 Python thread dump")
+        sys.stderr.write(f"Gateway SIGUSR1 thread dump: {count} threads -> "
+                         f"{Path(self.dump_root) / hang_diagnostics.GATEWAY_HANG_DUMP_FILENAME}\n")
+        sys.stderr.flush()
+
+    # 函数用途: 无网关根（旧调用方）时沿原 stderr 全量输出。
+    def _dump_to_stderr(self) -> None:
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        frames = sys._current_frames()
+        try:
+            parts = ["Gateway SIGUSR1 Python thread dump\n"]
+            for ident, frame in frames.items():
+                parts.append(f"Thread {names.get(ident, 'unknown')} (ident={ident}):\n")
+                parts.extend(traceback.format_stack(frame))
+            sys.stderr.write("".join(parts))
+            sys.stderr.flush()
+        finally:
+            # 帧引用不得跨事件保留，否则会把业务线程局部变量一直钉在内存中。
+            frames.clear()
 
     def close(self) -> None:
         self.memory_report = None
@@ -1064,6 +1079,7 @@ def _install_gateway_signal_handlers(
     if hasattr(signal, "SIGUSR1"):
         old_usr1 = signal.getsignal(signal.SIGUSR1)
         dumper = _GatewayStackDumper()
+        dumper.dump_root = getattr(paths, "root", None)
         dumper.memory_report = memory_report
         pending = dumper.pending
 

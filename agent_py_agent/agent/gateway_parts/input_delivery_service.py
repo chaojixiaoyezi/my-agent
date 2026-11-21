@@ -43,6 +43,7 @@ from ..conversation.task_state import conversation_task_link_is_terminal
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .input_turn_retention import turn_ref_birth
 from .io import (
+    _json_file_version,
     _read_json_dict_unlocked_report,
     gateway_response_path,
     gateway_turn_transition,
@@ -860,6 +861,39 @@ def _receipt_failure_stamp(path: Path) -> tuple[int, int] | None:
         return None
 
 
+# 函数用途: 从本条已取的 stat 结果得到失败计数用的回执指纹；stat 失败时为 None，与 _receipt_failure_stamp 同义。
+def _receipt_failure_stamp_from(status: os.stat_result | None) -> tuple[int, int] | None:
+    return None if status is None else (status.st_mtime_ns, status.st_size)
+
+
+# LLM: 周期对账每条回执只取这一次 stat：失败计数指纹、已消费与已物化快速路径都复用它；文件缺失单独标出。
+# 函数用途: 取一次回执 stat，返回（stat 结果或 None，是否文件缺失）。
+def _receipt_stat(path: Path) -> tuple[os.stat_result | None, bool]:
+    try:
+        return path.stat(), False
+    except FileNotFoundError:
+        return None, True
+    except OSError:
+        return None, False
+
+
+# LLM: 每轮对账只取一次 inbox/processing 两个热区目录的 stat。Gateway 队列写一律原子替换，热区里任何请求文件被改名、创建、
+#   删除或替换都会改目录指纹；两目录都超过缓存信任期时，指纹没变就说明核对过的“请求仍在热区”事实继续成立。
+#   目录太新（同一时间片内的改名不可信）或读不到时不给指纹，快速路径回落到逐条 stat 请求文件。
+# 函数用途: 返回本轮对账可用的热区目录指纹，不可信时返回 None。
+def _hot_area_stamp(paths: GatewayPaths) -> tuple | None:
+    stamps = []
+    for folder in (paths.inbox, paths.processing):
+        try:
+            info = folder.stat()
+        except OSError:
+            return None
+        if not cache_entry_trustworthy(info.st_mtime_ns):
+            return None
+        stamps.append(cache_stat_signature(info))
+    return tuple(stamps)
+
+
 def _receipt_is_quarantined(path: Path, stamp: tuple[int, int] | None) -> bool:
     with _ReceiptFailureCache.lock:
         previous = _ReceiptFailureCache.entries.get(str(path))
@@ -982,9 +1016,11 @@ def reconcile_gateway_input_receipts(
     finally:
         _receipt_consumer_ack.reset(token)
     busy_token = _periodic_reconcile_busy_skip.set(True)
+    hot_stamp = _hot_area_stamp(paths)
     try:
         for path in page:
-            stamp = _receipt_failure_stamp(path)
+            observed = _receipt_stat(path)
+            stamp = _receipt_failure_stamp_from(observed[0])
             if _receipt_is_quarantined(path, stamp):
                 summary["quarantined"] += 1
                 last_path = path
@@ -996,8 +1032,9 @@ def reconcile_gateway_input_receipts(
             failure_type = ""
             failure_detail: dict[str, str] | None = None
             try:
-                _reconcile_receipt_path(paths, agent, path, summary)
-                if (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
+                cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed, hot_stamp=hot_stamp)
+                # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
+                if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
                     _ack_reconciled_receipt(paths, agent, path)
             except RequestExecutionOutcomeUncertainError:
                 raise
@@ -1072,6 +1109,14 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
     version = dict(captured[1]).get(path.stem)
     if version is None:
         return
+    if not consumed_only:
+        # queued 回执永远不会被确认；指纹未变的已物化 queued 回执直接返回，不再加锁重读与重算摘要。
+        try:
+            stamp_now = _json_file_version(path.stat())
+        except OSError:
+            stamp_now = None
+        if _cached_queued_materialized(str(path), stamp_now) is not None:
+            return
     if consumed_only:
         observed = read_gateway_input_receipt(paths, path.stem, blocking=blocking)
         if observed is None or observed.state != "consumed":
@@ -1102,6 +1147,109 @@ _CONSUMED_RECEIPT_STAMP_CACHE: OrderedDict[str, tuple[int, int, int, int, int]] 
 _CONSUMED_RECEIPT_STAMP_LOCK = threading.Lock()
 
 
+# 对账“已排队且已物化”回执快速路径的缓存条数上限，超过按最久未用淘汰。
+_QUEUED_MATERIALIZED_MAX_ENTRIES = 4096
+# 同一缓存按字节估算（回执文件大小 + 请求路径长度 + 固定开销）的总上限，超过按最久未用淘汰；单条超过上限不缓存。
+_QUEUED_MATERIALIZED_MAX_BYTES = 8 * 1024 * 1024
+# 每条缓存在回执文件大小之外估算的固定字节开销（对象、指纹元组与键）。
+_QUEUED_MATERIALIZED_ENTRY_OVERHEAD_BYTES = 512
+
+
+# 类用途: 一条已核对“回执仍 queued 且请求在热区”的事实：绑定读出回执的那个打开文件的版本、请求文件指纹与核对时的热区指纹。
+@dataclass(frozen=True)
+class _QueuedMaterializedEntry:
+    receipt_version: tuple
+    receipt: GatewayInputReceipt
+    request_path: str
+    request_stamp: tuple
+    hot_stamp: tuple | None
+    size_bytes: int
+
+
+# 类用途: 已物化 queued 回执缓存的字节账，只在 _QUEUED_MATERIALIZED_LOCK 内读写。
+class _QueuedMaterializedBytes:
+    total = 0
+
+
+_QUEUED_MATERIALIZED_CACHE: OrderedDict[str, _QueuedMaterializedEntry] = OrderedDict()
+_QUEUED_MATERIALIZED_LOCK = threading.Lock()
+
+
+# LLM: 60-TUI 实测：59 条 queued 回执每 0.75 秒被重读、重算两到三次完整摘要、并加锁重读请求文件，对账段单次 55-73 秒。
+#   命中只复用“回执文件版本没变（键是当初读出回执那个打开文件的 fstat 版本），且请求仍在 inbox/processing 热区”时核对过的事实：
+#   本轮热区目录指纹（每轮只取一次）与条目记下的相同就不再 stat 请求文件，未变的回执本轮只花调用方那一次 stat；热区变过或
+#   本轮没有可信指纹时 stat 请求文件比对，仍一致就把本轮指纹记回条目。任一侧变化、请求离开热区或文件消失都回落原完整路径，
+#   不改物化、终态收口与确认合同。
+# 函数用途: 返回版本仍有效的已物化 queued 回执；不命中返回 None。
+def _cached_queued_materialized(cache_key: str, receipt_version: tuple | None,
+                                hot_stamp: tuple | None = None) -> GatewayInputReceipt | None:
+    if receipt_version is None:
+        return None
+    with _QUEUED_MATERIALIZED_LOCK:
+        entry = _QUEUED_MATERIALIZED_CACHE.get(cache_key)
+    if entry is None or entry.receipt_version != receipt_version:
+        return None
+    refreshed = entry
+    if hot_stamp is None or entry.hot_stamp != hot_stamp:
+        try:
+            current = cache_stat_signature(os.stat(entry.request_path))
+        except OSError:
+            return None
+        if current != entry.request_stamp:
+            return None
+        if hot_stamp is not None:
+            refreshed = replace(entry, hot_stamp=hot_stamp)
+    with _QUEUED_MATERIALIZED_LOCK:
+        if _QUEUED_MATERIALIZED_CACHE.get(cache_key) is entry:
+            _QUEUED_MATERIALIZED_CACHE[cache_key] = refreshed
+            _QUEUED_MATERIALIZED_CACHE.move_to_end(cache_key)
+    return entry.receipt
+
+
+# LLM: 只在原完整路径刚确认“请求已在 inbox/processing 且与回执一致”之后记录。回执证据绑定到读出它的那个打开文件：经同一
+#   打开句柄重新读出并解析，与刚核对过的回执完全相等才缓存，键取该句柄的 fstat 版本；回执与请求文件都须足够老（同一时间片
+#   内的原子替换不可信）。条数与字节两道上限按最久未用淘汰，单条超过字节上限不缓存。
+# 函数用途: 记住一条已核对匹配的 queued 回执及其热区请求文件指纹，供下一轮对账快速跳过。
+def _remember_queued_materialized(paths: GatewayPaths, path: Path, cache_key: str, receipt: GatewayInputReceipt,
+                                  hot_stamp: tuple | None = None) -> None:
+    request_path = request_stat = None
+    for folder in (paths.inbox, paths.processing):
+        candidate = folder / f"{receipt.request_id}.json"
+        try:
+            request_stat = candidate.stat()
+        except OSError:
+            continue
+        request_path = candidate
+        break
+    if request_path is None or request_stat is None or not cache_entry_trustworthy(request_stat.st_mtime_ns):
+        return
+    try:
+        payload, readable, _raw, opened = _read_json_dict_unlocked_report(path)
+        if not readable or opened is None or GatewayInputReceipt.from_dict(payload) != receipt:
+            return
+    except (OSError, ValueError, TypeError, KeyError, DataCorruptionError):
+        return
+    if not cache_entry_trustworthy(opened.st_mtime_ns):
+        return
+    size = int(opened.st_size) + len(str(request_path)) + _QUEUED_MATERIALIZED_ENTRY_OVERHEAD_BYTES
+    if size > _QUEUED_MATERIALIZED_MAX_BYTES:
+        return
+    entry = _QueuedMaterializedEntry(_json_file_version(opened), receipt, str(request_path),
+                                     cache_stat_signature(request_stat), hot_stamp, size)
+    with _QUEUED_MATERIALIZED_LOCK:
+        if not _QUEUED_MATERIALIZED_CACHE:
+            _QueuedMaterializedBytes.total = 0
+        previous = _QUEUED_MATERIALIZED_CACHE.pop(cache_key, None)
+        if previous is not None:
+            _QueuedMaterializedBytes.total -= previous.size_bytes
+        _QUEUED_MATERIALIZED_CACHE[cache_key] = entry
+        _QueuedMaterializedBytes.total += size
+        while (len(_QUEUED_MATERIALIZED_CACHE) > _QUEUED_MATERIALIZED_MAX_ENTRIES
+               or _QueuedMaterializedBytes.total > _QUEUED_MATERIALIZED_MAX_BYTES):
+            _evicted_key, evicted = _QUEUED_MATERIALIZED_CACHE.popitem(last=False)
+            _QueuedMaterializedBytes.total -= evicted.size_bytes
+
+
 # LLM: 只有原回执读前后稳定且足够老才记消费投影；单条stat失败不改变已确认的消费计数。
 # 函数用途: 有界记住已消费回执的文件指纹，避免主对账函数深层嵌套。
 def _remember_consumed_receipt_stamp(path: Path, cache_key: str, before_stamp: tuple | None) -> None:
@@ -1122,17 +1270,17 @@ def _remember_consumed_receipt_stamp(path: Path, cache_key: str, before_stamp: t
 
 # LLM: 只读原回执裁决短路；已消费回执按五元stat指纹跳过重复打开与JSON解析，仅当无错误且恢复责任已结清（请求已归档且无热区文件，或关联guidance非pending）时才跳过目标锁。
 #   queued原物化及归档收口不变，缺失项不计checked，错误由批扫描入口原样隔离或上抛。
+#   observed 是批扫描入口为本条取的那一次 stat（缺省时自取）；返回 True 表示已物化 queued 快速命中，调用方跳过确认步骤。
 # 函数用途: 处理一条回执并累计状态，不逐条写批游标或把未结清的终态未知当作已收口。
-def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summary: dict[str, Any]) -> None:
+def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summary: dict[str, Any], *,
+                            observed: tuple[os.stat_result | None, bool] | None = None,
+                            hot_stamp: tuple | None = None) -> bool:
     cache_key = str(path)
-    try:
-        before_stat = path.stat()
-    except FileNotFoundError:
+    before_stat, missing = _receipt_stat(path) if observed is None else observed
+    if missing:
         with _CONSUMED_RECEIPT_STAMP_LOCK:
             _CONSUMED_RECEIPT_STAMP_CACHE.pop(cache_key, None)
-        return
-    except OSError:
-        before_stat = None
+        return False
     before_stamp = cache_stat_signature(before_stat) if before_stat is not None else None
     if before_stamp is not None:
         with _CONSUMED_RECEIPT_STAMP_LOCK:
@@ -1140,7 +1288,12 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
                 _CONSUMED_RECEIPT_STAMP_CACHE.move_to_end(cache_key)
                 summary["checked"] += 1
                 summary["consumed"] += 1
-                return
+                return False
+    receipt_version = _json_file_version(before_stat) if before_stat is not None else None
+    if _cached_queued_materialized(cache_key, receipt_version, hot_stamp) is not None:
+        summary["checked"] += 1
+        summary["queued"] += 1
+        return True
     try:
         receipt = read_gateway_input_receipt(paths, path.stem)
     except BlockingIOError as exc:
@@ -1149,24 +1302,27 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
             raise OSError(str(exc)) from exc
         raise
     if receipt is None:
-        return
+        return False
     summary["checked"] += 1
     if receipt.state == "queued":
         with _bound_input_transition(paths, receipt.request_id, nonblocking=_periodic_reconcile_busy_skip.get()):
             materialized = _materialize_prepared_request_locked(paths, receipt)
         if not materialized and _terminal_request_without_hot(paths, receipt.request_id):
             _reconcile_unsettled_receipt(paths, agent, receipt, summary)
-            return
+            return False
+        if not materialized:
+            _remember_queued_materialized(paths, path, cache_key, receipt, hot_stamp)
         summary["queued"] += 1
-        return
+        return False
     if receipt.state == "consumed":
         _remember_consumed_receipt_stamp(path, cache_key, before_stamp)
         summary["consumed"] += 1
-        return
+        return False
     if receipt.state == "terminal_unknown" and not receipt.reconcile_error and _is_settled_terminal_unknown(paths, agent, receipt):
         summary["terminal_unknown"] += 1
-        return
+        return False
     _reconcile_unsettled_receipt(paths, agent, receipt, summary)
+    return False
 
 
 # LLM: 仅做无锁只读核对：若请求已在terminal且无热文件，或关联guidance不再处于pending，才算恢复义务已结清。

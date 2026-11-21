@@ -695,6 +695,29 @@ def cleanup_orphan_lock_files(directory: Path, *, now: float | None = None,
     return removed
 
 
+# LLM: 0a 增量清扫的单名判定：先看数据文件是否还在（在就不是孤儿，也不记到龄），再看年龄；未到 24 小时宽限的孤儿候选返回
+#   到龄的墙钟时刻，供清扫线程到点回访；到龄的才走 _remove_orphan_lock_file（非阻塞拿锁、核 inode、复核数据缺失与年龄）。
+#   单文件失败只跳过，绝不把异常抛给清扫循环。
+# 函数用途: 判定并尝试删除一个孤儿锁名，返回（是否删除，未到宽限孤儿候选的到龄墙钟时刻）。
+def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tuple[bool, float | None]:
+    if len(name) <= len(".lock") or not name.endswith(".lock"):
+        return False, None
+    lock_path = directory / name
+    try:
+        modified_at = lock_path.stat().st_mtime
+        if lock_path.with_name(name[: -len(".lock")]).exists():
+            return False, None
+    except OSError:
+        return False, None
+    eligible_at = modified_at + _ORPHAN_LOCK_MIN_AGE_SECONDS
+    if current < eligible_at:
+        return False, eligible_at
+    try:
+        return _remove_orphan_lock_file(lock_path, current=current), None
+    except Exception:  # noqa: BLE001 单个坏锁文件不能中断整轮清扫
+        return False, None
+
+
 # LLM: owner固定目录FD内只开现存单链接普通锁；fdopen接管失败关闭raw FD，try-flock后重核inode/年龄/数据缺失，unlink仍dirfd。
 # 函数用途: 安全回收一个owner孤儿伴生锁，祖先路径被换成外部链接也不会改扫外部目录。
 def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float) -> bool:

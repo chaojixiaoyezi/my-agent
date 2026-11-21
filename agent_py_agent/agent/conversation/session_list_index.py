@@ -427,6 +427,61 @@ class SessionListIndex:
                     "coverage": "complete" if complete else "partial", "load_errors": errors}
 
 
+    # LLM: 等价于对每个 key 各调一次 page(limit=limit, filter_key=key)（无游标）：同一连接只 _refresh 一次，
+    #   键行用一条 filter_key IN (...) 窗口查询各取前 limit+1，空键行另取一次全局前 limit+1，按原排序合并。
+    #   60-TUI 实测名册 N+1：每个助手一次独占锁+刷新，121/128 个 HTTP 工人卡在这里。
+    # 函数用途: 一次取多个过滤键的首页，返回 {key: 与 page() 同形的页}。
+    def first_pages(self, filter_keys, *, limit: int = 50) -> dict:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("list limit must be 1..100")
+        keys = list(dict.fromkeys(str(key) for key in filter_keys))
+        if not keys:
+            return {}
+        with self._connection() as conn:
+            complete = self._refresh(conn)
+            revision = self._meta(conn, "revision", "0")
+            keyed: dict[str, list] = {key: [] for key in keys}
+            query_keys = [key for key in keys if key]
+            for start in range(0, len(query_keys), 500):
+                chunk = query_keys[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY filter_key "
+                        "ORDER BY sort_at DESC, path DESC) AS rank_in_key FROM entries "
+                        f"WHERE filter_key IN ({marks})) WHERE rank_in_key<=?", (*chunk, limit + 1)):
+                    keyed[row["filter_key"]].append(row)
+            shared = conn.execute("SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
+                                  (limit + 1,)).fetchall()
+            generation = int(self._meta(conn, "generation", "0"))
+            restamped, payloads, pages, any_changed = set(), {}, {}, False
+            for key in keys:
+                rows = sorted([*keyed[key], *shared], key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit + 1]
+                result, errors, changed = [], [], False
+                for row in rows[:limit]:
+                    path = self.root / row["path"]
+                    if row["path"] not in restamped and _stamp(path) != row["stamp"]:
+                        self._record(conn, path, generation)
+                        restamped.add(row["path"])
+                    changed = changed or row["path"] in restamped
+                    if not path.exists():
+                        continue
+                    if row["path"] not in payloads:
+                        payloads[row["path"]] = self.reader(path)
+                    payload, error = payloads[row["path"]]
+                    if error:
+                        errors.append(error)
+                    elif str(payload.get(self._filter_field()) or "") == key:
+                        result.append(payload)
+                any_changed = any_changed or changed
+                last = rows[min(limit, len(rows)) - 1] if rows else None
+                next_cursor = base64.urlsafe_b64encode(json.dumps([
+                    self.scope, revision, key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode(
+                ) if last and len(rows) > limit and not changed else None
+                pages[key] = {"items": result, "next_cursor": next_cursor,
+                              "coverage": "complete" if complete and not changed else "partial", "load_errors": errors}
+            if any_changed:
+                self._put_meta(conn, "revision", int(revision) + 1)
+            return pages
     def artifact_tasks(self, artifact_id: str, *, limit: int = 2) -> dict:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""
         if self.kind != 'session_task' or type(limit) is not int or not 1 <= limit <= 10:

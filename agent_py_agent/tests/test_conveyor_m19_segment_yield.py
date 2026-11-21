@@ -9,7 +9,7 @@ import pytest
 
 from agent_py_agent.agent.common.fast_dataclass import fast_replace
 from agent_py_agent.agent.gateway_parts import control_operation_service
-from agent_py_agent.agent.gateway_parts.io import fcntl, gateway_lock_sidecar_dirs
+from agent_py_agent.agent.gateway_parts.io import fcntl
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.cli import gateway_loops as loops
@@ -211,7 +211,8 @@ def test_control_receipt_retention_continues_every_maintenance_pass(monkeypatch,
 
     monkeypatch.setattr(control_operation_service, "prune_terminal_control_operations", prune)
     monkeypatch.setattr(sqlite_pool, "retire_idle_connections", lambda: retired.append(True) or 0)
-    monkeypatch.setattr(loops, "cleanup_orphan_lock_files", lambda path: sidecar_sweeps.append(path))
+    monkeypatch.setattr(loops, "sweep_orphan_lock_name",
+                        lambda directory, name, *, current: sidecar_sweeps.append(name) or (False, None))
     # 单调钟停在小时级 sidecar 间隔以内；墙钟远超 7 天保留期。
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: 10.0, time=lambda: 30 * 86400.0))
 
@@ -222,8 +223,8 @@ def test_control_receipt_retention_continues_every_maintenance_pass(monkeypatch,
     assert [row[:3] for row in slices] == [(7, 200, 60000)] * 3
     assert sum(row[3] for row in slices) == 300
     assert retired == [True] * 3
-    # 孤儿锁清扫仍按 3,600 秒节拍：三轮里只跑首轮那一次。
-    assert len(sidecar_sweeps) == len(gateway_lock_sidecar_dirs(paths))
+    # 孤儿锁清扫已移到独立清扫线程：派发维护轮一次都不碰锁目录。
+    assert sidecar_sweeps == []
 
 
 def test_failed_retention_slice_defers_only_its_own_segment(monkeypatch, tmp_path):

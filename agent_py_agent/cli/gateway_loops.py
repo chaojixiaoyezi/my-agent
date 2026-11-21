@@ -56,10 +56,16 @@ from ..agent.gateway_parts.input_delivery_service import (
     raise_if_input_reconcile_unsettled,
     reconcile_gateway_input_receipts,
 )
-from ..agent.gateway_parts.io import cleanup_orphan_lock_files, gateway_lock_sidecar_dirs
+from ..agent.gateway_parts.io import (
+    gateway_lock_sidecar_dirs,
+    read_json_file_report,
+    sweep_orphan_lock_name,
+    write_json_file_atomic,
+)
 from ..agent.gateway_parts.lease_service import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
 from ..agent.gateway_parts.loop_health import (
     DISPATCHER_STALL_TIMEOUT_SECONDS,
+    evaluate_background_main_stall,
     evaluate_dispatcher_stall,
     loop_health,
 )
@@ -220,8 +226,20 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
                 _record_request_loop_exit(context, "gateway_control_admission.shutdown", None)
                 return
         dispatcher = _RequestDispatcher(context, paths)
+        # 清扫线程寿命跟派发循环绑定：派发循环无论正常停止还是异常退出，都只停清扫线程，不替别的循环置全局停止。
+        sweeper_stop = threading.Event()
+        sweeper_thread = _start_lock_sidecar_sweeper(context, paths, sweeper_stop)
+        # 维护车道同样随派发循环起停：启动后终态投影、输入对账等五个维护段不再占派发线程。
+        lanes = _start_dispatcher_maintenance_lanes(dispatcher)
         stage = "gateway_request_loop.run"
-        _run_request_dispatch(dispatcher, stop_event)
+        try:
+            _run_request_dispatch(dispatcher, stop_event)
+        finally:
+            sweeper_stop.set()
+            if lanes is not None:
+                lanes.stop(_MAINTENANCE_LANE_JOIN_SECONDS)
+            if sweeper_thread is not None:
+                sweeper_thread.join(timeout=2)
         stage = "gateway_request_pool.shutdown"
         dispatcher.shutdown()
     except Exception as exc:
@@ -332,10 +350,25 @@ _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteratio
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
 _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS = 3600.0
-_LOCK_SIDECAR_CLEANUP_SITE = _LoopSite("dispatcher", "gateway_lock_sidecar_cleanup.iteration", "lock-sidecar-cleanup")
+# 独立清扫线程每片的墙钟预算：到点即让出，清扫永远不在派发线程上跑，也不长时间独占磁盘元数据 I/O。
+_LOCK_SIDECAR_SLICE_SECONDS = 0.25
+# 独立清扫线程每片最多处理的锁名条数；与墙钟预算先到先停。
+_LOCK_SIDECAR_SLICE_ENTRIES = 256
+# 独立清扫线程两片之间的停顿：给派发与业务 I/O 留余量；整轮扫完后按小时节拍等下一轮。
+_LOCK_SIDECAR_SLICE_PAUSE_SECONDS = 0.5
+_LOCK_SIDECAR_CLEANUP_SITE = _LoopSite(
+    "lock-sidecar-sweep", "gateway_lock_sidecar_cleanup.iteration", "lock-sidecar-cleanup",
+    _LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
+)
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
+# 派发循环停止后等待五个维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
+_MAINTENANCE_LANE_JOIN_SECONDS = 2.0
+# 未到宽限的孤儿锁候选到龄时提前开下一轮清扫，但两轮之间至少隔这么多秒，避免候选接连到龄时整目录反复重扫。
+_LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS = 60.0
+# 清扫游标落盘的最长间隔秒数：同一目录内至多这么久写一次，换目录、整轮结束与线程退出时立即写，重启后从游标续扫。
+_LOCK_SIDECAR_CURSOR_PERSIST_SECONDS = 10.0
 
 
 # LLM: 单一 tick 的后台循环（维护、调度器到期、孤儿恢复）统一节奏：成功等 interval 并清零退避，出错记账、限流打印、
@@ -372,6 +405,290 @@ def _record_request_loop_exit(context: GatewayRunContext, stage: str, error: Bas
 def _commit_gateway_background(control, operation, *, owner, watermark=None):
     with control.commit_scope() if control is not None else nullcontext():
         return commit_transition_gate(operation, owner=owner, watermark=watermark)
+
+
+# LLM: 锁 sidecar 清扫只在独立线程跑，绝不占派发线程（60-TUI 实测整轮同步清扫让派发停了 775 秒）。枚举本身也分片：每个登记
+#   目录用 scandir 迭代器跨片续读，每片枚举的条目数（锁与非锁条目都算）和墙钟都有上限，不再一次列全目录再排序。续扫游标
+#   （目录序号、已读条数、本轮最早到龄时刻、下一轮墙钟时刻）落在 projection_state/lock_sidecar_sweep.json，重启后跳过已读条数
+#   接着扫；跳过只受墙钟约束，目录顺序跨重启不保证稳定，漏看的名字由下一轮补上。单名判定仍是原合同：数据文件缺失、超 24 小时
+#   宽限、非阻塞拿锁并核 inode 后才删；未到宽限的孤儿候选记下到龄时刻，下一轮在最早到龄时开始（不早于最小间隔、不晚于小时节拍）。
+#   游标只是进度提示，不是删除权威。后台提交被拒（重启/交接中）时本片不做任何事，也不写游标。
+# 类用途: 以有界分片增量清扫 Gateway 锁目录里的孤儿 sidecar，并持久化清扫游标。
+class _LockSidecarSweeper:
+    # 函数用途: 绑定 Gateway 目录与后台关停门；游标在第一片前从磁盘载入。
+    def __init__(self, paths: GatewayPaths, control=None) -> None:
+        self.paths = paths
+        self._control = control
+        self._state_path = paths.root / "projection_state" / "lock_sidecar_sweep.json"
+        self._loaded = False
+        self._dirs: tuple[str, ...] = ()
+        self._dir_index = 0
+        self._position = 0
+        self._skip = 0
+        self._entries = None
+        self._earliest_eligible_at: float | None = None
+        self._next_pass_at = 0.0
+        self._persisted_at = 0.0
+        self.removed_total = 0
+        self.passes_completed = 0
+
+    # 函数用途: 跑一片有界清扫；返回本轮是否还有剩余工作（True 表示下一片应尽快继续）。now 为墙钟秒，测试可注入。
+    def tick(self, *, now: float | None = None) -> bool:
+        current = time.time() if now is None else float(now)
+        if not self._loaded:
+            self._load_cursor()
+        if not self._dirs and current < self._next_pass_at:
+            return False
+        try:
+            return bool(_commit_gateway_background(self._control, lambda: self._step(current), owner="local/main",
+                                                   watermark=_LOCK_SIDECAR_CLEANUP_SITE.context))
+        except BackgroundCommitRefused:
+            return False
+
+    # 函数用途: 在后台提交门内开新一轮（如需）、推进一片，整轮扫完时排定下一轮并落盘游标。
+    def _step(self, current: float) -> bool:
+        if not self._dirs:
+            self._dirs = tuple(str(directory) for directory in gateway_lock_sidecar_dirs(self.paths))
+            self._dir_index = self._position = self._skip = 0
+            self._earliest_eligible_at = None
+        self._slice(current)
+        if self._dir_index < len(self._dirs):
+            return True
+        self.passes_completed += 1
+        gap = _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS
+        if self._earliest_eligible_at is not None:
+            gap = min(gap, max(_LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS, self._earliest_eligible_at - current))
+        self._next_pass_at = current + gap
+        self._dirs, self._dir_index, self._position, self._skip = (), 0, 0, 0
+        self._earliest_eligible_at = None
+        self._persist_cursor()
+        return False
+
+    # LLM: 续扫跳过的条目只受墙钟约束；其余每个枚举到的条目都计一条预算，只有 *.lock 才做单名判定。
+    # 函数用途: 在条数与墙钟预算内沿当前目录迭代器推进清扫，跨目录续扫，按节拍落盘游标。
+    def _slice(self, current: float) -> None:
+        started = time.monotonic()
+        deadline = started + _LOCK_SIDECAR_SLICE_SECONDS
+        budget = _LOCK_SIDECAR_SLICE_ENTRIES
+        while self._dir_index < len(self._dirs) and budget > 0 and time.monotonic() < deadline:
+            directory = Path(self._dirs[self._dir_index])
+            if self._entries is None:
+                self._entries = self._open_scan(directory)
+            entry = self._next_entry(self._entries)
+            if entry is None:
+                self._finish_directory()
+                continue
+            self._position += 1
+            if self._skip > 0:
+                self._skip -= 1
+                continue
+            budget -= 1
+            removed, eligible_at = sweep_orphan_lock_name(directory, entry.name, current=current)
+            self.removed_total += int(removed)
+            if eligible_at is not None and (self._earliest_eligible_at is None
+                                            or eligible_at < self._earliest_eligible_at):
+                self._earliest_eligible_at = eligible_at
+        if time.monotonic() - self._persisted_at >= _LOCK_SIDECAR_CURSOR_PERSIST_SECONDS:
+            self._persist_cursor()
+        elapsed = time.monotonic() - started
+        if elapsed >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
+            logging.getLogger(__name__).warning(
+                "GATEWAY_LOCK_SIDECAR_SLICE_SLOW elapsed_ms=%d directory_index=%d cursor=%d",
+                round(elapsed * 1000), self._dir_index, self._position,
+            )
+
+    # 函数用途: 打开一个锁目录的 scandir 迭代器；目录缺失或不可读返回 None，按空目录处理。
+    @staticmethod
+    def _open_scan(directory: Path):
+        try:
+            return os.scandir(directory)
+        except OSError:
+            return None
+
+    # 函数用途: 取迭代器的下一条；迭代器为空、读完或读出错都返回 None，本目录本轮到此为止。
+    @staticmethod
+    def _next_entry(entries):
+        if entries is None:
+            return None
+        try:
+            return next(entries, None)
+        except OSError:
+            return None
+
+    # 函数用途: 关闭当前目录的迭代器并转到下一个目录，立即落盘游标。
+    def _finish_directory(self) -> None:
+        self._close_entries()
+        self._dir_index += 1
+        self._position = self._skip = 0
+        self._persist_cursor()
+
+    # 函数用途: 关闭仍打开的目录迭代器。
+    def _close_entries(self) -> None:
+        entries, self._entries = self._entries, None
+        if entries is not None:
+            try:
+                entries.close()
+            except OSError:
+                pass
+
+    # LLM: 写失败只记日志，内存游标照常推进；已读条数含尚未跳完的部分，中途停也不会把已扫过的条目算成没扫。
+    # 函数用途: 原子写入清扫游标。
+    def _persist_cursor(self) -> None:
+        self._persisted_at = time.monotonic()
+        try:
+            write_json_file_atomic(self._state_path, {
+                "schema_version": "gateway_lock_sidecar_sweep_cursor.v1",
+                "dirs": list(self._dirs),
+                "dir_index": self._dir_index,
+                "position": self._position + self._skip,
+                "earliest_eligible_at": self._earliest_eligible_at,
+                "next_pass_at": self._next_pass_at,
+                "updated_at": time.time(),
+            })
+        except Exception as exc:  # noqa: BLE001 游标只是进度提示，写失败不能打断清扫
+            logging.getLogger(__name__).warning("GATEWAY_LOCK_SIDECAR_CURSOR_WRITE_FAILED error=%s", type(exc).__name__)
+
+    # LLM: 登记目录变了、字段类型不对或读失败都从头开一轮；下一轮时刻只在是有限数时沿用。
+    # 函数用途: 载入上次落盘的清扫游标。
+    def _load_cursor(self) -> None:
+        self._loaded = True
+        try:
+            report = read_json_file_report(self._state_path, context="gateway.lock_sidecar_sweep.cursor")
+            state = report.payload if report.load_error is None else {}
+        except Exception as exc:  # noqa: BLE001 坏游标按无游标处理，清扫照常从头开始
+            logging.getLogger(__name__).warning("GATEWAY_LOCK_SIDECAR_CURSOR_READ_FAILED error=%s", type(exc).__name__)
+            state = {}
+        state = state if isinstance(state, dict) else {}
+        self._next_pass_at = self._finite(state.get("next_pass_at")) or 0.0
+        dirs = tuple(str(directory) for directory in gateway_lock_sidecar_dirs(self.paths))
+        dir_index, position = state.get("dir_index"), state.get("position")
+        if (state.get("dirs") == list(dirs) and type(dir_index) is int and 0 <= dir_index < len(dirs)
+                and type(position) is int and position >= 0):
+            self._dirs, self._dir_index, self._position, self._skip = dirs, dir_index, 0, position
+            self._earliest_eligible_at = self._finite(state.get("earliest_eligible_at"))
+
+    # 函数用途: 把游标里的时刻字段转成有限浮点数，不合法返回 None。
+    @staticmethod
+    def _finite(value) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    # 函数用途: 清扫线程退出时关闭目录迭代器并在后台提交门内落盘游标，下次启动从这里续扫。
+    def close(self) -> None:
+        self._close_entries()
+        if not self._loaded:
+            return
+        try:
+            _commit_gateway_background(self._control, self._persist_cursor, owner="local/main",
+                                       watermark=_LOCK_SIDECAR_CLEANUP_SITE.context)
+        except Exception as exc:  # noqa: BLE001 退出路径只记日志（含提交被拒），不抛出守护线程
+            logging.getLogger(__name__).info("GATEWAY_LOCK_SIDECAR_CURSOR_CLOSE_SKIPPED error=%s", type(exc).__name__)
+
+
+# 函数用途: 清扫线程主体：按统一退避节奏跑分片，退出时关闭迭代器并落盘游标。
+def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecarSweeper) -> None:
+    try:
+        _run_loop_with_backoff(stop_event, sweeper.tick, _LOCK_SIDECAR_CLEANUP_SITE)
+    finally:
+        sweeper.close()
+
+
+# LLM: 清扫线程与派发线程共用同一停止事件，随网关停止退出；初始化失败只打印，不影响派发。
+# 函数用途: 启动独立的锁 sidecar 增量清扫线程并返回线程对象。
+def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: threading.Event) -> threading.Thread | None:
+    try:
+        sweeper = _LockSidecarSweeper(paths, getattr(context, "background_shutdown", None))
+    except Exception as exc:
+        _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
+        return None
+    thread = threading.Thread(
+        target=_run_lock_sidecar_sweeper,
+        name="gateway-lock-sidecar-sweep",
+        args=(stop_event, sweeper),
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+# LLM: 60-TUI 0.1：closing 催收、控制回执退役、恢复、终态投影与输入对账原先串行跑在派发线程上，任何一段被锁、慢盘或积压
+#   拖住，派发就停在那一段里。生产派发循环给每段起一个车道线程：仍走 _run_segment 的记账、退避、慢日志与后台提交门，下次到期
+#   从本段实际结束时刻起算，一段卡住只拖它自己；车道运行期间派发 tick 不再执行任何维护段。跳过构造器的测试替身没有车道，
+#   直接调 tick 的用例不启动车道，维护段仍在 tick 内按原顺序内联。
+# 类用途: 派发者维护段的独立车道：启动后接管五个维护段，随派发循环停止有界回收。
+class _DispatcherMaintenanceLanes:
+    # 函数用途: 绑定派发者；车道线程在 start 时才创建。
+    def __init__(self, dispatcher: _RequestDispatcher) -> None:
+        self._dispatcher = dispatcher
+        self._stop = threading.Event()
+        self._threads: tuple[threading.Thread, ...] = ()
+        self.running = False
+
+    # 函数用途: 为每个维护段启动一个车道线程；任一线程起不来就撤回已起的车道并上抛，维护段留在 tick 内联执行。
+    def start(self) -> None:
+        dispatcher = self._dispatcher
+        lanes = (
+            (_CLOSING_SITE, dispatcher._closing_lane_step),
+            (_CONTROL_RETENTION_SITE, dispatcher._retention_lane_step),
+            (_RECOVERY_SITE, dispatcher._recovery_lane_step),
+            (_PROJECTION_SITE, dispatcher._projection_lane_step),
+            (_RECONCILE_SITE, dispatcher._reconcile_lane_step),
+        )
+        started: list[threading.Thread] = []
+        self.running = True
+        try:
+            for site, step in lanes:
+                thread = threading.Thread(target=self._run, args=(site, step),
+                                          name=f"gateway-lane-{site.worker_id}", daemon=True)
+                thread.start()
+                started.append(thread)
+        except BaseException:
+            self._threads = tuple(started)
+            self.stop(_MAINTENANCE_LANE_JOIN_SECONDS)
+            self.running = False
+            raise
+        self._threads = tuple(started)
+
+    # LLM: 段内失败已由 _run_segment 记账并折算成本段推迟秒数；这里只兜段外代码（到期判断等）逃逸的异常与后台提交被拒，
+    #   两步之间至少隔一个派发轮询间隔，绝不空转。
+    # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
+    def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
+        backoff = LoopErrorBackoff()
+        while not self._stop.is_set():
+            poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+            try:
+                wait = step()
+            except BackgroundCommitRefused:
+                wait = poll
+            except Exception as exc:
+                _note_loop_tick_error(site, exc, backoff)
+                wait = _wait_after_loop_error(backoff, poll)
+            else:
+                backoff.record_success()
+            self._stop.wait(max(poll, float(wait)))
+
+    # 函数用途: 通知全部车道停止并在总预算内等待退出；仍卡在段内的守护线程，其后续提交仍受后台关停门约束。
+    def stop(self, timeout: float) -> None:
+        self._stop.set()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for thread in self._threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+# LLM: 只有真实构造器建好的派发者带车道；替身没有 maintenance_lanes 属性，维护段继续内联。车道起不来只打印，派发照常。
+# 函数用途: 启动派发者的维护车道并返回车道对象，未启动时返回 None。
+def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLanes | None:
+    lanes = getattr(dispatcher, "maintenance_lanes", None)
+    if lanes is None:
+        return None
+    try:
+        lanes.start()
+    except Exception as exc:
+        _print_gateway_loop_error("gateway_maintenance_lanes.start", "dispatcher", exc)
+        return None
+    return lanes
 
 
 # LLM: 复用原执行池/分页恢复/公平扫描；C的实际gate、claim、线程和P6观察只来自本代组合根，Count0不创建MP来源。
@@ -431,10 +748,10 @@ class _RequestDispatcher:
         self._closing_backoff = LoopErrorBackoff()
         self._projection_backoff = LoopErrorBackoff()
         self._reconcile_backoff = LoopErrorBackoff()
-        self._lock_cleanup_backoff = LoopErrorBackoff()
-        self._next_lock_cleanup_at = 0.0
         self._redispatched = 0
         self._tick_inbox_stamp: int | None = None
+        # 维护车道只在生产派发循环里启动（_gateway_request_loop）；未启动时维护段照旧在 tick 内联执行。
+        self.maintenance_lanes = _DispatcherMaintenanceLanes(self)
 
     # 函数用途: 复用扫描门的目录 mtime_ns 读取逻辑作为收件箱变化标记；缺少 inbox 目录字段时返回 None。
     def _current_inbox_stamp(self) -> int | None:
@@ -519,6 +836,10 @@ class _RequestDispatcher:
         return _commit_gateway_background(control, operation, owner="local/main", watermark=watermark)
 
     def _run_maintenance_segments(self):
+        # 维护车道运行中：五个维护段已由各自车道执行，派发 tick 不再内联任何维护段。
+        lanes = self.__dict__.get("maintenance_lanes")
+        if lanes is not None and lanes.running:
+            return
         # Recovery and projections are independent durability domains. One
         # damaged receipt must not starve normal jobs or another repair domain.
         # _CLOSING_SITE 紧跟首轮派发且受 50ms 有界控制，段间重派发放在后续各维护段进入前，避免无段间隙时双扫。
@@ -541,19 +862,46 @@ class _RequestDispatcher:
             self._note_segment_progress()
             self._redispatch_if_inbox_changed()
             delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once)
-            self._next_terminal_projection_at = now + max(0.75, delay, self._projection_idle_delay())
+            # 下次到期从本段实际结束时刻起算：慢段结束时不会立刻再次到期、背靠背重跑。
+            self._next_terminal_projection_at = time.monotonic() + max(0.75, delay, self._projection_idle_delay())
         if now >= self._next_input_reconcile_at:
             self._note_segment_progress()
             self._redispatch_if_inbox_changed()
             delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff, self._reconcile_inputs_once)
-            self._next_input_reconcile_at = now + max(0.75, delay)
-        if now >= self._next_lock_cleanup_at:
-            self._note_segment_progress()
+            self._next_input_reconcile_at = time.monotonic() + max(0.75, delay)
+            # 对账是本拍最后一段：对账期间新到的交互请求在本拍返回前就派发，不等下一拍。
             self._redispatch_if_inbox_changed()
-            delay = self._run_segment(
-                _LOCK_SIDECAR_CLEANUP_SITE, self._lock_cleanup_backoff, self._cleanup_lock_sidecars_once
-            )
-            self._next_lock_cleanup_at = now + max(_LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS, delay)
+
+    # LLM: 车道版维护步与上面的内联版用同一段函数、同一退避与站点；返回本段距下次执行应等的秒数（从本段实际结束时刻起算）。
+    #   车道上的段起止记在 loop_health 的车道账上，不改写派发 tick 的在途段名。
+    # 函数用途: closing 催收车道的一步，按派发轮询节奏推进。
+    def _closing_lane_step(self) -> float:
+        closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
+        return self._run_segment(_CLOSING_SITE, closing_backoff, self._closing_deadline_once, lane=True)
+
+    # 函数用途: 控制回执退役车道的一步；上一片没退完时下一步按轮询节奏沿原游标续扫。
+    def _retention_lane_step(self) -> float:
+        retention_backoff = self.__dict__.setdefault("_control_retention_backoff", LoopErrorBackoff())
+        return self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, self._retain_control_operations_once,
+                                 lane=True)
+
+    # 函数用途: 恢复扫描车道的一步，按恢复节流的到期时刻等待。
+    def _recovery_lane_step(self) -> float:
+        if self._recover_throttle.due():
+            self._recover_throttle.defer(
+                self._run_segment(_RECOVERY_SITE, self._recovery_backoff, self._recover_once, lane=True))
+        return self._recover_throttle.remaining()
+
+    # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
+    def _projection_lane_step(self) -> float:
+        delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once, lane=True)
+        return max(0.75, delay, self._projection_idle_delay())
+
+    # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完。
+    def _reconcile_lane_step(self) -> float:
+        delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff,
+                                  lambda: self._reconcile_inputs_once(yield_to_dispatch=False), lane=True)
+        return max(0.75, delay)
 
     # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
     # 函数用途: 在进入下一维护段前重置单段卡死超时预算。
@@ -565,9 +913,11 @@ class _RequestDispatcher:
     # LLM: 后台修复段的统一跑法：成功清零该段退避并返回 0；失败记账（loop "dispatcher"）、按该段自己的退避限流打印，
     #   返回该段应额外推迟的秒数——只推迟这一段的下次到期，不碰派发轮询，也不置 tick_failed。
     # 函数用途: 跑一个后台修复段，记录段耗时与慢日志，返回它下次到期要额外等的秒数。
-    def _run_segment(self, site: _LoopSite, backoff: LoopErrorBackoff, operation: Callable[[], object]) -> float:
+    def _run_segment(self, site: _LoopSite, backoff: LoopErrorBackoff, operation: Callable[[], object], *,
+                     lane: bool = False) -> float:
         started = time.monotonic()
-        loop_health.note_segment(site.context, None)
+        note_segment = loop_health.note_lane_segment if lane else loop_health.note_segment
+        note_segment(site.context, None)
         try:
             self._commit_background_segment(operation, watermark=site.context)
         except BackgroundCommitRefused:
@@ -580,7 +930,7 @@ class _RequestDispatcher:
             return 0.0
         finally:
             elapsed = max(0.0, time.monotonic() - started)
-            loop_health.note_segment(site.context, elapsed * 1000.0)
+            note_segment(site.context, elapsed * 1000.0)
             if elapsed >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
                 logging.getLogger(__name__).warning(
                     "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d",
@@ -659,7 +1009,7 @@ class _RequestDispatcher:
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
     #   正C只把当前context/Root/gate交queued消费者，bound明确延期；Count0仍原完整对账，不读新角色或库。
     # 函数用途: 输入调和段沿本代实际来源执行，失败或未支持状态参与原独立退避。
-    def _reconcile_inputs_once(self) -> None:
+    def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> None:
         gate, context = getattr(self, '_admission_gate', None), getattr(self, 'context', None)
         if (gate is not None or getattr(context, 'control_plane', None) is not None
                 or getattr(context, 'drain_runtime', None) is not None
@@ -678,7 +1028,7 @@ class _RequestDispatcher:
                 self.paths,
                 self.bootstrap_agent,
                 limit=64,
-                should_yield=self._inbox_changed_since_tick_start,
+                should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
             )
         )
 
@@ -704,13 +1054,6 @@ class _RequestDispatcher:
             )
         finally:
             retire_idle_connections()
-
-    # LLM: 锁 sidecar 清扫段：只删数据文件已不存在、超过 24 小时宽限、且非阻塞拿得到 flock 的 <name>.lock；
-    #   活锁、数据文件还在、宽限内的一律不动；单文件失败在 cleanup_orphan_lock_files 内只跳过。
-    # 函数用途: 清理请求目录里累积的孤儿锁文件，失败不拖垮其它段。
-    def _cleanup_lock_sidecars_once(self) -> None:
-        for directory in gateway_lock_sidecar_dirs(self.paths):
-            cleanup_orphan_lock_files(directory)
 
     # LLM: 已认领原claim提交失败保持原处理责任；P6保未知出生缺口，不把空_threads当不存在，Count0不增观察。
     # LLM: 保存真实submit返回的原Future与原claim；不重新提交错误或复制执行source。
@@ -1296,11 +1639,15 @@ def _supervisor_tick_survives(
     保护内,曾能把后台主循环线程整个杀死——网关被 systemd 拉着 active,干活的循环却再也
     不回来(真机 429 断供实锤的死法之一)。任何异常打点后退避一拍继续,循环只随
     stop_event 退出。"""
+    # 后台主循环的进展年龄进 loop_health，经 /status 与心跳可见；卡死检测也以此为准。
+    loop_health.mark_background_main_tick_started()
     try:
         busy = bool(supervisor.tick())
     except Exception as exc:
         _note_loop_tick_error(site, exc, backoff)
         return _wait_after_loop_error(backoff, site.interval)
+    finally:
+        loop_health.mark_background_main_tick_finished()
     backoff.record_success()
     return 0.0 if busy else site.interval
 
@@ -3985,6 +4332,10 @@ class _RecoverThrottle:
         if seconds > 0:
             self._next_at = max(self._next_at, time.monotonic() + float(seconds))
 
+    # 函数用途: 返回距下次恢复扫描到期的秒数，供维护车道按到期时刻等待。
+    def remaining(self) -> float:
+        return max(0.0, self._next_at - time.monotonic())
+
 
 # LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；
 #   载荷字段与代际锚点见 _write_gateway_heartbeat。
@@ -4037,9 +4388,14 @@ def _write_gateway_heartbeat(
     if agent is None and lease is None:
         raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
     counts = gateway_request_counts(paths, include_archives=False)
-    health = evaluate_dispatcher_stall(loop_health.snapshot(), pending_count=counts.get("pending", 0))
+    snapshot = loop_health.snapshot()
+    health = evaluate_dispatcher_stall(snapshot, pending_count=counts.get("pending", 0))
     if loop_health.note_dispatcher_stall(bool(health["dispatcher_stalled"]) and status == "running"):
         _record_dispatcher_stall(paths, agent, health)
+    # 后台主循环卡死探测（仿派发线程）：60-TUI 实测后台主循环冻结 41 分钟没有任何告警或栈。
+    background = evaluate_background_main_stall(snapshot)
+    if loop_health.note_background_main_stall(bool(background["background_main_stalled"]) and status == "running"):
+        _record_background_main_stall(paths, agent, background, snapshot.get("background_main_thread_ident"))
     exited = []
     try:
         from .gateway_worker_runtime import _CURRENT_WORKERS, observe_exited_worker_partitions
@@ -4089,7 +4445,8 @@ def _write_gateway_heartbeat(
 def _record_dispatcher_stall(paths, agent, health):
     reason = health["dispatcher_stall_reason"]
     try:
-        facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=reason, send_sigusr1=False)
+        facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=reason, send_sigusr1=False,
+                                                            stalled_thread_ident=health.get("dispatcher_thread_ident"))
     except Exception as exc:
         facts = {"capture_error": type(exc).__name__}
     payload = {**health, **facts, "pid": os.getpid(), "reason": reason}
@@ -4104,6 +4461,28 @@ def _record_dispatcher_stall(paths, agent, health):
     except Exception as exc:
         _print_gateway_loop_error("gateway.dispatcher.stall_event", "heartbeat", exc)
 
+
+
+# LLM: 与派发卡死同一套落点：专用转储文件先写卡住的后台主线程栈，gateway.log 只记一行结构化摘要，再发事件。
+# 函数用途: 记录一次后台主循环卡死 episode 的诊断。
+def _record_background_main_stall(paths, agent, health, thread_ident):
+    reason = health["background_main_stall_reason"]
+    try:
+        facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=f"background_main_{reason}",
+                                                            send_sigusr1=False, stalled_thread_ident=thread_ident)
+    except Exception as exc:
+        facts = {"capture_error": type(exc).__name__}
+    payload = {**health, **facts, "pid": os.getpid(), "reason": reason}
+    try:
+        with paths.log.open("ab") as handle:
+            line = "[gateway-background-main-stalled] " + hot_json.dumps(payload, ensure_ascii=False) + os.linesep
+            handle.write(line.encode("utf-8"))
+    except Exception as exc:
+        _print_gateway_loop_error("gateway.background_main.stall_log", "heartbeat", exc)
+    try:
+        log_gateway_event(agent, "gateway_background_main_stalled", payload)
+    except Exception as exc:
+        _print_gateway_loop_error("gateway.background_main.stall_event", "heartbeat", exc)
 
 
 # LLM: payload计算在原末写门外；Count0无C时沿原writer，已进入C后原lease丢失/替换一律拒写，不借TTL/心跳文件授信。

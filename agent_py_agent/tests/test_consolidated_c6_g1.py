@@ -2125,7 +2125,8 @@ class StderrObserver:
     def fileno(self):
         return sys.__stderr__.fileno()
     def write(self, text):
-        if text.startswith("Gateway SIGUSR1 Python thread dump"):
+        # 0.6：完整栈写专用有上限文件，stderr 只留一行指针（不再把大段栈写进 gateway.log）。
+        if text.startswith("Gateway SIGUSR1 thread dump:"):
             self.has_dump = True
         return sys.__stderr__.write(text)
     def flush(self):
@@ -2151,6 +2152,9 @@ try:
     ready.wait(timeout=20)
     os.kill(os.getpid(), signal.SIGUSR1)
     assert dumped.wait(20), "dumper did not flush"
+    from agent_py_agent.agent.gateway_parts.hang_diagnostics import GATEWAY_HANG_DUMP_FILENAME
+    dump_text = (paths.root / GATEWAY_HANG_DUMP_FILENAME).read_text(encoding="utf-8")
+    assert "Gateway SIGUSR1 Python thread dump" in dump_text and "cache-signal-busy-49" in dump_text
     assert all(worker.is_alive() for worker in workers)
 finally:
     stop.set()
@@ -2167,9 +2171,12 @@ print(json.dumps({"busy_threads": len(workers), "register_calls": len(register_c
                             text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout) == {"busy_threads": 50, "register_calls": 0, "restored": True}
+    from agent_py_agent.agent.gateway_parts.hang_diagnostics import GATEWAY_HANG_DUMP_FILENAME
+    dump_text = (tmp_path / GATEWAY_HANG_DUMP_FILENAME).read_text(encoding="utf-8")
     for index in range(50):
-        assert f"Thread cache-signal-busy-{index:02} " in result.stderr
-    assert "Gateway SIGUSR1 Python thread dump" in result.stderr
+        assert f"Thread cache-signal-busy-{index:02} " in dump_text
+    assert "Gateway SIGUSR1 Python thread dump" in dump_text
+    assert "Gateway SIGUSR1 thread dump: " in result.stderr and "Thread cache-signal-busy-00 " not in result.stderr
     assert "Segmentation fault" not in result.stderr
 
 

@@ -112,7 +112,7 @@ from .input_delivery_service import (
 )
 from .input_identity import http_input_identity
 from .io import gateway_request_counts, read_json_file_report, write_json_file_atomic
-from .loop_health import evaluate_dispatcher_stall, loop_health
+from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
 from .multiprocess_global_write import GlobalWriteError
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_chunk_path_candidates
@@ -258,7 +258,10 @@ def handle_status(handler, server) -> None:
     response["in_flight_model_call_count"] = in_flight_count
     response["oldest_in_flight_model_call_age_seconds"] = round(oldest_in_flight_age, 3)
     # 派发线程存活与最近一次 tick 直接读进程内账本（不经磁盘）：有 pending 却没人派发时一眼能看出派发已死或卡住。
-    response.update(evaluate_dispatcher_stall(loop_health.snapshot(), pending_count=counts.get("pending", 0)))
+    health_snapshot = loop_health.snapshot()
+    response.update(evaluate_dispatcher_stall(health_snapshot, pending_count=counts.get("pending", 0)))
+    # 后台主循环进展年龄与卡死投影（60-TUI 实测后台主循环冻结 41 分钟而 /status 看不出）。
+    response.update(evaluate_background_main_stall(health_snapshot))
     # 用量账两项进程内诊断计数同样直接读内存：没绑记账范围的探测次数、用量账里读到的未知用途键。
     response["usage_accounting"] = _usage_accounting_diagnostics()
     # G4/G5：模型命令沙箱对本机 Gateway 端口的隔离事实（applied / unavailable:<原因> / not_applicable），与沙箱对象同一来源。

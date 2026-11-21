@@ -116,6 +116,33 @@ def _skill_proposal_note(manager, memory_candidates: list, *, completed: bool = 
     )
 
 
+# LLM: 只处理“该 run 已无在途 attempt、结果却带着一个未登记为放弃的 attempt”这一种重复结果：
+#   经 manager.mutate 在最新权威状态上复核同一条件后追加 runner_abandoned_attempt_ids，不与并发新派 attempt 丢更新；
+#   之后同一 attempt 的重放按已放弃快速拒绝。接管态、dry-run、空 attempt 与仍有在途 attempt 一律不动；写失败不影响拒绝结果。
+#   60-TUI 实测：6 个 run 的结果反复以“inactive attempt”被拒却从不收口，每 62 秒被当成孤儿重拉一次。
+# 函数用途: 把重复到达的非在途 attempt 结果标记为已放弃。
+def _abandon_inactive_duplicate_attempt(manager, task, params) -> None:
+    attempt_id = str(getattr(params, "attempt_id", "") or "").strip()
+    if getattr(params, "dry_run", False) or not attempt_id or not _inactive_duplicate(task, attempt_id):
+        return
+
+    def reducer(current):
+        if _inactive_duplicate(current, attempt_id):
+            current.runner_abandoned_attempt_ids.append(attempt_id)
+
+    try:
+        manager.mutate(task.id, reducer)
+    except Exception:
+        return
+
+
+# 函数用途: 判断一个 attempt 结果是否属于“无在途 attempt 且尚未登记放弃”的重复结果。
+def _inactive_duplicate(task, attempt_id: str) -> bool:
+    return not (str(getattr(task, "status", "") or "").upper() == "TAKEN_OVER" or getattr(task, "takeover_by", None)
+                or str(getattr(task, "runner_active_attempt_id", "") or "").strip()
+                or attempt_id in (getattr(task, "runner_abandoned_attempt_ids", None) or []))
+
+
 # LLM: lessons 为合并后的最终列表；lesson_ledger 默认 absent，保持旧调用方按位置构造不变。
 # 类用途: 打包结果落盘后副作用需要的载荷、解析结果与经验来源。
 @dataclass
@@ -344,6 +371,7 @@ class SubAgentRunnerResultService:
         task = self.manager.load(params.run_id)
         stale_result = reject_stale_runner_result(self.manager.runtime_db, task, params)
         if stale_result:
+            _abandon_inactive_duplicate_attempt(self.manager, task, params)
             return stale_result
 
         _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))

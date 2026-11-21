@@ -17,6 +17,8 @@ from ..runtime_errors import environment_cause_fields
 
 # Gateway派发循环判定在途tick卡死或长期饥饿的默认超时阈值
 DISPATCHER_STALL_TIMEOUT_SECONDS = 120.0
+# 后台主循环单拍在途超过该秒数即判为卡死（60-TUI 实测曾整段冻结 41 分钟而无人知晓）
+BACKGROUND_MAIN_STALL_TIMEOUT_SECONDS = 120.0
 
 
 # LLM: 生产快照用单调钟及显式在途位，epoch只展示；显式now或旧字典仍按原epoch接口评估，不混用时钟。
@@ -46,6 +48,23 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
     return {**snapshot, "dispatcher_state": "stalled" if reason else snapshot.get("dispatcher_state"),
         "dispatcher_stalled": bool(reason), "dispatcher_stall_reason": reason,
         "dispatcher_stall_age_s": age, "dispatcher_stall_timeout_s": stall_timeout_s}
+
+
+# LLM: 仿 evaluate_dispatcher_stall 的纯投影：只看后台主循环单拍是否在途超时，不领取诊断、不做 IO；
+#   未登记过 tick（单进程测试或循环未启动）一律不判卡死。progress_age 是距最近一次完成（或在途起点）的秒数。
+# 函数用途: 由快照算出后台主循环进展年龄与是否卡死，供 /status 与心跳共用。
+def evaluate_background_main_stall(snapshot: dict[str, object], *, now: float | None = None,
+        stall_timeout_s: float = BACKGROUND_MAIN_STALL_TIMEOUT_SECONDS) -> dict[str, object]:
+    now = time.monotonic() if now is None else now
+    started = float(snapshot.get("background_main_tick_started_monotonic", 0) or 0)
+    finished = float(snapshot.get("background_main_tick_finished_monotonic", 0) or 0)
+    inflight = bool(snapshot.get("background_main_tick_inflight"))
+    baseline = started if inflight else finished
+    age = max(0.0, now - baseline) if baseline > 0 and math.isfinite(now) and math.isfinite(baseline) else 0.0
+    stalled = inflight and started > 0 and stall_timeout_s > 0 and age >= stall_timeout_s
+    return {"background_main_progress_age_s": round(age, 3), "background_main_stalled": stalled,
+            "background_main_stall_reason": "tick_wedged" if stalled else "",
+            "background_main_stall_timeout_s": stall_timeout_s}
 
 
 # LLM: 只记类型名、脱敏并截断后的消息、上下文和时间，不存异常对象（避免引用链把线程栈和 agent 留在内存里）；
@@ -117,12 +136,20 @@ class GatewayLoopHealth:
         self._dispatch_segment = ""
         self._last_segment_ms = 0.0
         self._max_segment_ms = 0.0
+        self._lane_segment_started: dict[str, float] = {}
+        self._lane_segment_ms: dict[str, float] = {}
         self._tick_count = 0
         self._last_tick_dispatched = 0
         self._loop_errors: dict[str, int] = {}
         self._last_loop_errors: dict[str, dict] = {}
         self._print_failures = 0
         self._last_print_failure: dict = {}
+        self._bg_tick_started_monotonic = 0.0
+        self._bg_tick_finished_monotonic = 0.0
+        self._bg_tick_inflight = False
+        self._bg_tick_count = 0
+        self._bg_thread_ident: int | None = None
+        self._bg_stall_reported = False
 
     # LLM: 派发线程自己保存current_thread；清退出与_stall_reported。含monotonic的tick起止及_tick_inflight仍由起止接口维护，登记不冒认完成。
     # 函数用途: 登记当前派发线程与启动墙钟，清除旧退出记录并允许新一轮卡死诊断。
@@ -163,6 +190,29 @@ class GatewayLoopHealth:
             self._tick_count += 1
             self._last_tick_dispatched = int(dispatched)
 
+    # LLM: 后台主循环每拍前后各调一次；只记单调钟、在途位、拍数与线程 ident（供卡死转储先抓该线程栈）。
+    # 函数用途: 标记一次后台主循环 tick 开始。
+    def mark_background_main_tick_started(self) -> None:
+        with self._lock:
+            self._bg_tick_started_monotonic = time.monotonic()
+            self._bg_tick_inflight = True
+            self._bg_thread_ident = threading.get_ident()
+
+    # 函数用途: 标记一次后台主循环 tick 结束（出错拍也要调），清在途位并计数。
+    def mark_background_main_tick_finished(self) -> None:
+        with self._lock:
+            self._bg_tick_finished_monotonic = time.monotonic()
+            self._bg_tick_inflight = False
+            self._bg_tick_count += 1
+
+    # LLM: 与 note_dispatcher_stall 同语义的 episode 闩：一次卡死只领取一次诊断，恢复进展后重置。
+    # 函数用途: 原子领取一次后台主循环卡死 episode 的诊断责任。
+    def note_background_main_stall(self, stalled: bool) -> bool:
+        with self._lock:
+            first = stalled and not self._bg_stall_reported
+            self._bg_stall_reported = stalled
+            return first
+
     # 函数用途: 记录最近一次派发扫描返回的单调时刻，供饥饿检测衡量真实扫描间隔。
     def note_dispatch_scan(self) -> None:
         with self._lock:
@@ -182,6 +232,20 @@ class GatewayLoopHealth:
             self._last_segment_ms = value
             if value > self._max_segment_ms:
                 self._max_segment_ms = value
+
+    # LLM: 维护段搬到车道后与派发 tick 并行，不能再写派发在途段名（tick 结束会清它、各车道会互相覆盖）；按段名分开记在途开始
+    #   单调时刻与最近耗时，段名集合固定（五个维护段），不会无界增长。
+    # 函数用途: 记录维护车道上某段的起止：开始登记在途时刻（elapsed_ms 为 None），结束清除在途并记最近耗时。
+    def note_lane_segment(self, name: str, elapsed_ms: float | None) -> None:
+        key = str(name or "")
+        with self._lock:
+            if elapsed_ms is None:
+                self._lane_segment_started[key] = time.monotonic()
+                return
+            self._lane_segment_started.pop(key, None)
+            value = float(elapsed_ms)
+            if math.isfinite(value):
+                self._lane_segment_ms[key] = max(0.0, value)
 
     # LLM: 每一次被守卫接住的异常都记（打印限流不影响计数），按 loop id 分开计数，所以 loop_error_counts 是各循环的真实次数；
     #   派发循环（loop="dispatcher"）同时投影成 dispatch_tick_errors/last_dispatch_tick_error 两个对外字段。
@@ -234,6 +298,11 @@ class GatewayLoopHealth:
                 "dispatch_segment": self._dispatch_segment,
                 "last_segment_ms": self._last_segment_ms,
                 "max_segment_ms": self._max_segment_ms,
+                "maintenance_lane_inflight_ms": {
+                    name: max(0.0, (time.monotonic() - started) * 1000.0)
+                    for name, started in self._lane_segment_started.items()
+                },
+                "maintenance_lane_last_ms": dict(self._lane_segment_ms),
                 "last_dispatch_tick_dispatched": self._last_tick_dispatched,
                 "dispatch_tick_count": self._tick_count,
                 "dispatch_tick_errors": self._loop_errors.get("dispatcher", 0),
@@ -242,6 +311,11 @@ class GatewayLoopHealth:
                 "last_loop_errors": {loop: dict(record) for loop, record in self._last_loop_errors.items()},
                 "loop_error_print_failures": self._print_failures,
                 "last_loop_error_print_failure": dict(self._last_print_failure),
+                "background_main_tick_started_monotonic": self._bg_tick_started_monotonic,
+                "background_main_tick_finished_monotonic": self._bg_tick_finished_monotonic,
+                "background_main_tick_inflight": self._bg_tick_inflight,
+                "background_main_tick_count": self._bg_tick_count,
+                "background_main_thread_ident": self._bg_thread_ident,
             }
 
     # LLM: 线程存活用保存的 Thread.is_alive()：线程对象不会被复用，ident 会。锁内调用，不能再取锁。

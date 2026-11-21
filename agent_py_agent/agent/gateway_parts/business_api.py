@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from weakref import WeakSet
 
 from ..conversation.background_agents import BackgroundAgentService
@@ -1372,18 +1372,94 @@ def _native_json(handler):
     return strict_json(raw)
 
 
+# 名册类只读方法各自同时执行的上限：60-TUI 实测 background_agents.list 占住 121/128 个 HTTP 工人。
+_LIST_METHOD_CONCURRENCY_COUNT = 4
+# 同一 owner 在单个名册方法上最多同时占用的席位数：一个 owner 不能独占方法的全部席位（HC-10 修法4：每 owner 至多 1–2 席）。
+_LIST_METHOD_OWNER_CONCURRENCY_COUNT = 2
+# 名册读取合计永不占用的通用 HTTP 工人数：小工人池下也给暂停/恢复/退役等业务控制动作留出工人。
+_LIST_CONTROL_RESERVED_WORKERS_COUNT = 2
+# 名册方法满额时 503 响应建议客户端等待的秒数（Retry-After）。
+_LIST_METHOD_RETRY_AFTER_SECONDS = 2
+_LIST_METHODS = frozenset({'background_agents.list', 'background_agents.get'})
+
+
+# LLM: 方法总席位、owner 子配额与控制预留在一把锁内一次裁决；任一已满立即拒绝，不排队、不进领域。
+#   owner 计数是引用计数，归零即删表项，表项数不超过在途名册请求数（有界，铁律⑤）。
+class _ListMethodAdmission:
+    def __init__(self, actions):
+        self._lock = Lock()
+        self.methods = dict.fromkeys(actions, 0)
+        self.owners: dict[tuple[str, str], int] = {}
+
+    # 函数用途: 为一次名册请求占一个席位；方法、该 owner 子配额或控制预留任一已满时返回 False。
+    def enter(self, action, owner, workers=None):
+        key = (action, owner)
+        with self._lock:
+            held, mine = self.methods[action], self.owners.get(key, 0)
+            roster_cap = max(1, workers - _LIST_CONTROL_RESERVED_WORKERS_COUNT) if workers else None
+            if (held >= _LIST_METHOD_CONCURRENCY_COUNT or mine >= _LIST_METHOD_OWNER_CONCURRENCY_COUNT
+                    or roster_cap is not None and sum(self.methods.values()) >= roster_cap):
+                return False
+            self.methods[action] = held + 1
+            self.owners[key] = mine + 1
+            return True
+
+    # 函数用途: 归还席位；owner 计数归零即删除表项。
+    def leave(self, action, owner):
+        key = (action, owner)
+        with self._lock:
+            self.methods[action] -= 1
+            left = self.owners[key] - 1
+            if left:
+                self.owners[key] = left
+            else:
+                del self.owners[key]
+
+
+_LIST_ADMISSION = _ListMethodAdmission(_LIST_METHODS)
+
+
+# LLM: 满额只回固定 503 + Retry-After，不进领域、不读账本；effect 恒为 not_started，客户端可安全重试。
+# 函数用途: 名册方法并发满额时立即拒绝本次请求。
+def _send_list_method_busy(handler):
+    body = json.dumps(_response('invalid-request', error={'code': 'GATEWAY_LIST_BUSY', 'message': 'GATEWAY_LIST_BUSY',
+        'retryable': True, 'details': []}, effect='not_started'), ensure_ascii=False).encode('utf-8')
+    handler.close_connection = True
+    handler.send_response(503)
+    handler.send_header('Content-Type', 'application/json; charset=utf-8')
+    handler.send_header('Content-Length', str(len(body)))
+    handler.send_header('Retry-After', str(_LIST_METHOD_RETRY_AFTER_SECONDS))
+    handler.send_header('Connection', 'close')
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 def handle_client_business(handler, server):
+    seat = None
     try:
         if not _native_source(handler):
             return
         context, services = native_business_context(handler, server)
         from .business_ui_http import enforce_browser_request_token
         enforce_browser_request_token(handler, server, context, services)
-        status, response = execute_business(_native_json(handler), context, services)
+        request = _native_json(handler)
+        action = request.get('action') if type(request) is dict else None
+        if type(action) is str and action in _LIST_METHODS:
+            # 公平键取认证后解析出的 owner；工人数取本服务器通用池，用于控制预留。
+            owner = str(getattr(context, 'owner_id', '') or '')
+            workers = getattr(server, 'max_request_workers', None)
+            if not _LIST_ADMISSION.enter(action, owner, workers if type(workers) is int else None):
+                _send_list_method_busy(handler)
+                return
+            seat = (action, owner)
+        status, response = execute_business(request, context, services)
     except (HostAPIError, BusinessError) as error:
         code, status, effect = _error_code(error)
         response = _response('invalid-request', error={'code': code, 'message': code,
             'retryable': status == 503, 'details': _error_details(error)}, effect=effect)
+    finally:
+        if seat is not None:
+            _LIST_ADMISSION.leave(*seat)
     handler._send_json(status, response)
 
 

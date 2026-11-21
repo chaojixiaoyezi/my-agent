@@ -68,7 +68,6 @@ def test_pending_request_arriving_mid_reconcile_is_claimed_before_next_segment(
     dispatcher._closing_deadline_once = lambda: None
     dispatcher._next_terminal_projection_at = float("inf")
     dispatcher._next_input_reconcile_at = 0.0
-    dispatcher._next_lock_cleanup_at = 0.0
 
     def submit(claim, user_key, conversation_key):
         claims.append(claim.request_id)
@@ -79,11 +78,15 @@ def test_pending_request_arriving_mid_reconcile_is_claimed_before_next_segment(
         reconcile_entered.set()
         assert release_reconcile.wait(5.0)
 
-    def probe_next_segment():
+    real_redispatch = dispatcher._redispatch_if_inbox_changed
+
+    def probe_redispatch():
+        claimed = real_redispatch()
         observed_at_next_segment.append(list(claims))
+        return claimed
 
     monkeypatch.setattr(dispatcher, "_reconcile_inputs_once", blocking_reconcile)
-    monkeypatch.setattr(dispatcher, "_cleanup_lock_sidecars_once", probe_next_segment)
+    monkeypatch.setattr(dispatcher, "_redispatch_if_inbox_changed", probe_redispatch)
 
     returned: list[int] = []
     worker = threading.Thread(target=lambda: returned.append(dispatcher.tick()), daemon=True)
@@ -97,7 +100,9 @@ def test_pending_request_arriving_mid_reconcile_is_claimed_before_next_segment(
 
     assert not worker.is_alive()
     assert claims == ["req-mid-reconcile"]
-    assert observed_at_next_segment == [["req-mid-reconcile"]]
+    # 对账是本拍最后一段：其后的重派发在本拍返回前就认领了对账期间到达的请求（锁清扫已移出派发线程）。
+    assert observed_at_next_segment == [[], ["req-mid-reconcile"]]
+    assert returned == [1]
     assert returned == [1]
 
 
@@ -413,13 +418,15 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
     dispatcher._closing_deadline_once = lambda: os.utime(paths.inbox, (stale + 1.0, stale + 1.0))
     dispatcher._next_terminal_projection_at = float("inf")
     dispatcher._next_input_reconcile_at = 0.0
-    dispatcher._next_lock_cleanup_at = 0.0
     dispatcher._submit = lambda claim, _u, _c: claims.append(claim.request_id)
-    monkeypatch.setattr(
-        dispatcher,
-        "_cleanup_lock_sidecars_once",
-        lambda: observed_at_cleanup.append(list(claims)),
-    )
+    real_redispatch = dispatcher._redispatch_if_inbox_changed
+
+    def probe_redispatch():
+        claimed = real_redispatch()
+        observed_at_cleanup.append(list(claims))
+        return claimed
+
+    monkeypatch.setattr(dispatcher, "_redispatch_if_inbox_changed", probe_redispatch)
 
     real_iter = rw._iter_pending_requests
     scan_count = [0]
@@ -448,7 +455,8 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
     assert summaries[0]["checked"] == 1
     assert summaries[0]["consumed"] == 1
     assert summaries[0]["yielded"] is True
-    assert observed_at_cleanup == [["req-after-listing"]]
+    # 对账前一次、对账后一次重派发：对账让出后到达的请求在对账段之后、本拍返回之前被认领。
+    assert observed_at_cleanup == [[], ["req-after-listing"]]
     assert claims == ["req-after-listing"]
 
 

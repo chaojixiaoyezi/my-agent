@@ -16,6 +16,7 @@ from ..agent.agent_core.runner.gate import get_task_timeout, resolve_runner_conf
 from ..agent.agent_core.runner.worker import RunSubagentWorkerParams, _run_subagent_worker
 from ..agent.agent_core.subagent import SubagentRunParams
 from ..agent.capability.config import load_capability_config
+from ..agent.settings.model_provider_schema import ModelProfileError
 from ._board import load_cli_subagent_task
 from .common import make_agent, make_capability_router
 from .dispatch_background import BackgroundLaunchUpdate, mark_background_launch
@@ -252,6 +253,14 @@ def cmd_subagents_dispatch(args) -> int:
             return 2
         try:
             report = agent.dispatch_subagents(router, capability_config, params=_dispatch_params(options))
+        except ModelProfileError as exc:
+            # 60-TUI 实测：停用档案在这里未捕获，子进程 rc=1 退出且不留终态，父进程每拍重拉（122 次）。
+            _print_background_launch_report(mark_background_launch(
+                agent, options, BackgroundLaunchUpdate("failed", f"model_profile_unavailable:{exc.reason}")))
+            _record_profile_block(agent, options, exc)
+            print(f"模型档案不可用（{exc.reason}），本次派工未执行；已记录阻断，模型目录变更后才会再次自动复活。",
+                  file=sys.stderr)
+            return 3
         except Exception as exc:
             _print_background_launch_report(
                 mark_background_launch(agent, options, BackgroundLaunchUpdate("failed", f"{type(exc).__name__}: {exc}"))
@@ -262,6 +271,35 @@ def cmd_subagents_dispatch(args) -> int:
         return 0
     finally:
         _close_agent_mcp_clients(agent)
+
+
+# LLM: 只阻断本次显式指定的 run；未指定 run 的全量派工无法定位责任 run，不写账。账写失败只告警，不改退出码。
+# 函数用途: 把模型档案不可用的派工 run 记入复活账的 blocked 状态。
+def _record_profile_block(agent, options, exc) -> None:
+    from ..agent.agent_core.orchestration.dispatch.orphan_revive_ledger import (
+        record_blocked,
+        run_model_bindings,
+    )
+    from ..agent.settings.model_profiles import model_catalog_generation
+
+    run_ids = list(getattr(options, "run_ids", None) or [])
+    manager = getattr(agent, "subagents", None)
+    workspace = getattr(manager, "workspace", None)
+    if not run_ids or workspace is None:
+        return
+    try:
+        # 与复活闸用同一绑定指纹：之后显式改绑该 run 的模型即解除阻断。
+        tasks = []
+        for run_id in run_ids:
+            try:
+                tasks.append(manager.load(run_id))
+            except Exception:
+                continue
+        record_blocked(workspace, run_ids, reason=getattr(exc, "reason", "catalog_invalid"),
+                       generation=model_catalog_generation(agent.home_paths),
+                       bindings=run_model_bindings(manager, tasks))
+    except Exception as error:
+        print(f"复活阻断记录失败：{type(error).__name__}", file=sys.stderr)
 
 
 def _print_background_launch_report(report) -> None:
