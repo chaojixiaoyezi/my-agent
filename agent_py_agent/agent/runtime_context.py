@@ -12,9 +12,52 @@ must clean it when a scope or agent ends.
 
 import threading
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 _LOCAL = threading.local()
+_STEP_CONTEXT: ContextVar[bool] = ContextVar("runtime_step_context")
+
+
+class RuntimeStepScope:
+    """独占一轮可恢复执行的临时属性。仅在实际执行该步的线程绑定。"""
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.attributes = {}
+        self.runner = dict(_agent_context(agent))
+
+    @contextmanager
+    def activate(self):
+        previous = getattr(_LOCAL, "step_scope", None)
+        attachment = [self, _STEP_CONTEXT.set(True)]
+        _LOCAL.step_scope = attachment
+        try:
+            yield
+        finally:
+            _LOCAL.step_scope = previous
+            _STEP_CONTEXT.reset(attachment[1])
+
+
+def active_runtime_step_scope(agent):
+    attachment = getattr(_LOCAL, "step_scope", None)
+    if attachment is None or attachment[0].agent is not agent:
+        return None
+    return attachment[0]
+
+
+def owns_runtime_step_context(scope: RuntimeStepScope) -> bool:
+    """复制的 Context 继承读取值，但不能取得原执行步的写权限。"""
+    attachment = getattr(_LOCAL, "step_scope", None)
+    if attachment is None or attachment[0] is not scope:
+        return False
+    try:
+        _STEP_CONTEXT.reset(attachment[1])
+    except ValueError:
+        return False
+    attachment[1] = _STEP_CONTEXT.set(True)
+    return True
 
 
 # LLM: SimpleAgent is shared by gateway workers, so transient run attributes must be isolated per OS thread.
@@ -37,33 +80,43 @@ class ThreadLocalAgentAttribute:
             self._local.values = values
         return values
 
+    def _storage(self, instance):
+        scope = active_runtime_step_scope(instance)
+        if scope is not None:
+            return scope.attributes, self
+        return self._values(), instance
+
     # LLM: Raising AttributeError preserves hasattr/getattr(default) behavior used by runtime scopes.
     # 函数用途: 读取当前线程中该 agent 的临时值；未设置时表现得像普通属性不存在。
     def __get__(self, instance, owner=None):
         if instance is None:
             return self
-        values = self._values()
-        if instance not in values:
+        values, key = self._storage(instance)
+        if key not in values:
             raise AttributeError(self.name)
-        return values[instance]
+        return values[key]
 
     # LLM: Values are keyed by agent identity because one worker may nest calls across scoped agents.
     # 函数用途: 只给当前线程的当前 agent 写临时运行值。
     def __set__(self, instance, value) -> None:
-        self._values()[instance] = value
+        values, key = self._storage(instance)
+        values[key] = value
 
     # LLM: Scope cleanup must not affect another worker currently using the same SimpleAgent.
     # 函数用途: 删除当前线程的值，用于 run/tool scope 的 finally 恢复。
     def __delete__(self, instance) -> None:
-        values = self._values()
-        if instance not in values:
+        values, key = self._storage(instance)
+        if key not in values:
             raise AttributeError(self.name)
-        values.pop(instance, None)
+        values.pop(key, None)
 
 
 # LLM: Prefer weak identity storage; reads do not create empty entries.
 # 函数用途: 读取或创建当前线程里该代理的 runner 上下文。
 def _agent_context(agent, *, create: bool = False) -> dict[str, object]:
+    scope = active_runtime_step_scope(agent)
+    if scope is not None:
+        return scope.runner
     weak_contexts = getattr(_LOCAL, "weak_contexts", None)
     if not isinstance(weak_contexts, weakref.WeakKeyDictionary):
         weak_contexts = weakref.WeakKeyDictionary()
@@ -123,6 +176,10 @@ def set_current_subagent_context(
 # 函数用途: 退出 runner scope 时恢复旧值，无旧值则完整清理身份记录。
 def restore_current_subagent_context(agent, previous: dict[str, object]) -> None:
     """Restore a thread-local runner context snapshot."""
+    scope = active_runtime_step_scope(agent)
+    if scope is not None:
+        scope.runner = dict(previous)
+        return
     weak_contexts = getattr(_LOCAL, "weak_contexts", None)
     try:
         if isinstance(weak_contexts, weakref.WeakKeyDictionary):
