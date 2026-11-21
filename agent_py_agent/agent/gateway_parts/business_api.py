@@ -1533,8 +1533,10 @@ def _business_view_call(services, service, action, params, actor, call):
                                storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir,
                                *index_paths)
 
-    if action == 'background_agents.list' and params.get('space_id'):
-        service._space(params['space_id'], actor)
+    spaces = set()
+    if action == 'background_agents.list' and (space := params.get('space_id')):
+        service._space(space, actor)
+        spaces.add(space)
     snapshot, meta = view.read(scope, build, stamp=stamp, owner=owner,
                                        reader=source if action == 'background_agents.list' and not params.get('cursor') else None)
     if action == 'background_agents.get' and snapshot is None:
@@ -1547,34 +1549,33 @@ def _business_view_call(services, service, action, params, actor, call):
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_source_projection_changed'})
     if action == 'background_agents.list':
         rows = result['items']
-        result['items'] = _current_roster_rows(service, actor, rows)
+        result['items'] = _current_roster_rows(service, actor, rows, spaces=spaces)
         if len(result['items']) != len(rows):
             result['coverage'] = 'partial'
             meta = {**meta, 'state': 'stale', 'coverage': 'partial'}
         if not params.get('cursor') and meta['state'] != 'ready':
-            _reflect_own_roster_creations(view, service, actor, owner, source, params, result)
+            _reflect_own_roster_creations(view, service, actor, owner, source, params, result, spaces=spaces)
         if result.get('next_cursor'):
             generation = generation if params.get('cursor') else snapshot.generation
             result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
     elif action == 'background_agents.get':
         cached = result['agent']
-        current = service.current_roster_identity(cached['agent_id'], actor)
-        if current is None or current.get('space_id') != cached.get('space_id'):
+        current = service.store.threads.load_background_identity(cached['agent_id'], owner_id=actor.owner_id)
+        if current is None or current.space_id != cached.get('space_id'):
             raise BusinessError('RESOURCE_NOT_FOUND', details={'reason': 'read_view_target_identity_changed'})
-        service._space(current.get('space_id'), actor)
+        service._space(current.space_id, actor)
     if result.get('coverage') not in {'complete', 'partial', 'expired', 'unknown'} and 'coverage' in result:
         result['coverage'] = 'unknown'
     return {**result, 'read_view': meta}
 
 
-def _current_roster_rows(service, actor, rows):
+def _current_roster_rows(service, actor, rows, *, spaces):
     visible = []
-    spaces = set()
     for row in rows:
-        current = service.current_roster_identity(row['agent_id'], actor)
-        if current is None or current.get('space_id') != row.get('space_id'):
+        current = service.store.threads.load_background_identity(row['agent_id'], owner_id=actor.owner_id)
+        if current is None or current.space_id != row.get('space_id'):
             continue
-        space = current.get('space_id')
+        space = current.space_id
         if space and space not in spaces:
             service._space(space, actor)
             spaces.add(space)
@@ -1582,7 +1583,7 @@ def _current_roster_rows(service, actor, rows):
     return visible
 
 
-def _reflect_own_roster_creations(view, service, actor, owner, reader, params, result):
+def _reflect_own_roster_creations(view, service, actor, owner, reader, params, result, *, spaces):
     _, references = view.write_references(owner, reader)
     prefixed = []
     seen = {row['agent_id'] for row in result['items']}
@@ -1596,12 +1597,15 @@ def _reflect_own_roster_creations(view, service, actor, owner, reader, params, r
             continue
         if params.get('lifecycle', 'all') not in {'all', row.get('identity_state')}:
             continue
-        try:
-            service._space(row.get('space_id'), actor)
-        except BusinessError as error:
-            if error.code in {'RESOURCE_NOT_FOUND', 'BUSINESS_ACCESS_DENIED'}:
-                continue
-            raise
+        space = row.get('space_id')
+        if space not in spaces:
+            try:
+                service._space(space, actor)
+            except BusinessError as error:
+                if error.code in {'RESOURCE_NOT_FOUND', 'BUSINESS_ACCESS_DENIED'}:
+                    continue
+                raise
+            spaces.add(space)
         prefixed.append(row)
         if len(prefixed) >= params.get('limit', 50):
             break

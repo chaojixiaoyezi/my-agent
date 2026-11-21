@@ -320,17 +320,24 @@ class _FakeStorage:
 
 class _FakeService:
     def __init__(self, root):
-        self.store = SimpleNamespace(storage=_FakeStorage(root))
+        self.store = SimpleNamespace(storage=_FakeStorage(root), threads=self)
         self.revoked: set[str] = set()
         self.rows: list[dict] = []
+        self.space_checks = []
 
     def current_roster_identity(self, agent_id, actor):
         return next((row for row in self.rows if row["agent_id"] == agent_id), None)
+
+    def load_background_identity(self, thread_id, *, owner_id):
+        assert owner_id == "owner-1"
+        row = self.current_roster_identity(thread_id, None)
+        return SimpleNamespace(space_id=row["space_id"]) if row else None
 
     def read_view_index_paths(self):
         return (self.store.storage.root / ".published-index",)
 
     def _space(self, space_id, actor):
+        self.space_checks.append(space_id)
         if space_id in self.revoked:
             raise PermissionError("BUSINESS_ACCESS_DENIED")
         return {"space_id": space_id}
@@ -372,6 +379,61 @@ def test_business_list_view_is_pure_revalidates_access_and_copies(tmp_path, puri
         business_api._business_view_call(services, service, "background_agents.list", {"cursor": "c1"}, actor, call)
     assert calls == [1]
     assert not (service.store.storage.root / "read_views").exists(), "名册视图不往 owner 目录导出（配额计费）"
+
+
+def test_scoped_roster_checks_the_same_space_once_and_rechecks_on_next_read(tmp_path, purity):
+    service, services, actor, rows, _, call = _roster(tmp_path)
+    rows[1]["space_id"] = "sp-1"
+    params = {"limit": 50, "space_id": "sp-1"}
+    with purity:
+        current = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert len(current["items"]) == 2
+    assert service.space_checks == ["sp-1"]
+    service.revoked.add("sp-1")
+    with purity, pytest.raises(PermissionError):
+        business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
+    assert service.space_checks == ["sp-1", "sp-1"]
+    assert purity.events == []
+
+
+def test_background_identity_checks_canonical_replacement_and_deletion_without_mutation(tmp_path, purity):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.background_team_lifecycle import BACKGROUND_IDENTITY_KEY
+    from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
+    from agent_py_agent.agent.conversation.models import ConversationThread
+    from agent_py_agent.agent.conversation.store_layout import ConversationStorage
+    from agent_py_agent.agent.conversation.store_threads import ThreadStore
+
+    store = ThreadStore(ConversationStorage(tmp_path / "owner"))
+    identity = BackgroundAgentIdentity("agent-1", None, "space-old", None, "available", "reuse", 1)
+    thread = ConversationThread("agent-1", "owner-1", owner_id="owner-1",
+                                metadata={BACKGROUND_IDENTITY_KEY: identity.to_dict()})
+    path = store.storage.thread_path(thread.thread_id)
+
+    def replace_canonical(record):
+        gateway_io.write_json_file_atomic(path, record.to_dict())
+
+    def get_identity(owner="owner-1"):
+        with purity:
+            return store.load_background_identity("agent-1", owner_id=owner)
+
+    replace_canonical(thread)
+    assert get_identity() == identity
+    assert get_identity("wrong-owner") is None
+
+    moved = replace(identity, space_id="space-new", identity_revision=2)
+    replace_canonical(replace(thread, metadata={BACKGROUND_IDENTITY_KEY: moved.to_dict()}))
+    assert get_identity() == moved
+
+    replace_canonical(replace(thread, metadata={BACKGROUND_IDENTITY_KEY: moved.to_dict(),
+                                                "predecessor_thread_id": "unpublished-predecessor"}))
+    assert get_identity() is None
+    replace_canonical(replace(thread, owner_id="replaced-owner"))
+    assert get_identity() is None
+    path.unlink()
+    assert get_identity() is None
+    assert purity.events == []
 
 
 def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_path):
