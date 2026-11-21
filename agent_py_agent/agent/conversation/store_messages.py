@@ -474,12 +474,12 @@ class ConversationHistoryChanged(DataCorruptionError):
 def _transcript_revision(path: Path) -> tuple:
     def identity(member):
         try:
-            info = member.lstat()
+            info, changed_ns = file_identity_snapshot(member)
         except FileNotFoundError:
             return None
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, changed_ns)
 
     return identity(path.with_suffix(".manifest.json")), identity(path)
 

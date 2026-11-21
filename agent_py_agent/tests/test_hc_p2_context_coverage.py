@@ -74,3 +74,54 @@ def test_incompatible_ledger_is_partial_without_repair_on_read(tmp_path):
     after = {path.name: path.read_bytes() for path in ledger.path.parent.glob(".gateway-history.sqlite3*")}
     assert frozen.coverage == "partial" and frozen.history_repair_progress["history_repair_cause"] == "history_state_unreadable"
     assert before == after
+
+
+def test_blank_compaction_keeps_previous_checkpoint_bytes_and_message_position(tmp_path):
+    from agent_py_agent.agent.conversation.compact import (
+        ConversationCompactOptions,
+        prepare_conversation_context,
+    )
+    from agent_py_agent.agent.conversation.compact_checkpoint import _compact_root
+    from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+    from agent_py_agent.tests.test_gateway_conversation_compact import _agent, _SummaryBackend
+    from agent_py_agent.tests.test_opus60_p2_control_and_compact import _seeded_thread
+
+    agent = _agent(tmp_path, context_tokens=20_000)
+    agent.backend = _SummaryBackend()
+    thread = _seeded_thread(agent, "checkpoint-proof")
+    store = agent.conversation_store
+    committed = prepare_conversation_context(agent, store, thread, options=ConversationCompactOptions(
+        current_prompt="继续", force=True))
+    thread = committed.thread
+    assert committed.compacted and thread.compact_checkpoint_id
+    root = _compact_root(agent, thread.thread_id)
+    hot = root / "conversations" / f"{thread.thread_id}.jsonl"
+    for role in ("user", "assistant"):
+        store.messages.append({"thread_id": thread.thread_id, "role": role, "content": ("新材料" * 1200)})
+    thread = store.threads.require(thread.thread_id)
+    signature = (hot.stat().st_ino, hot.read_bytes())
+    revision = store.messages.history_revision(thread.thread_id)
+    with pytest.raises(ConversationCompactError) as caught:
+        prepare_conversation_context(agent, store, thread,
+            options=ConversationCompactOptions(current_prompt="继续", force=True),
+            summarizer=lambda *args, **kwargs: "  \n ")
+    assert caught.value.code == "COMPACT_EMPTY_SUMMARY"
+    after = store.threads.require(thread.thread_id)
+    assert (after.compact_checkpoint_id, after.compact_generation, after.summary) == (
+        thread.compact_checkpoint_id, thread.compact_generation, thread.summary)
+    assert (hot.stat().st_ino, hot.read_bytes()) == signature
+    assert store.messages.history_revision(thread.thread_id) == revision
+
+
+
+def test_removed_unsegmented_history_recreates_on_verified_user_append(tmp_path):
+    fixture = _history_request(tmp_path)
+    store = fixture.agent.conversation_store
+    raw = store.storage.message_path(fixture.thread_id)
+    assert raw.is_file() and not raw.with_suffix(".manifest.json").exists()
+    raw.unlink()
+    frozen = _load(fixture)
+    assert frozen.history_repair_progress["verified_read_only"] is True
+    assert not raw.exists()
+    assert _append_user(fixture, frozen)
+    assert raw.is_file() and _transcript_count(fixture, "新的用户消息") == 1
