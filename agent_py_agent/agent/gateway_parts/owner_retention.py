@@ -500,7 +500,7 @@ def _receipt_bundle(paths, canonical, before):
         return None
     ended = row.get('completed_at')
     if (row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
-            or row.get('turn_phase') != 'closed' or row.get('status') not in ('done', 'completed', 'failed', 'cancelled')
+            or row.get('turn_phase') != 'closed' or row.get('status') not in ('done', 'completed', 'failed', 'cancelled', 'interrupted')
             or type(ended) not in (int, float) or not math.isfinite(ended) or ended >= before
             or any(row.get(name) for name in ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed'))
             or not _terminal_projection_marker_matches(paths, canonical)):

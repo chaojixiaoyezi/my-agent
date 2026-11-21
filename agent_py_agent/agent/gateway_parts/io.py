@@ -900,7 +900,7 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
     """终态、原输入引用及尚待处理责任分别核证；错误和未知均保留。"""
     if not gateway_lock_writers_drained(paths):
         return False
-    if (row.get("status") not in {"cancelled", "completed", "done", "failed"}
+    if (row.get("status") not in {"cancelled", "completed", "done", "failed", "interrupted"}
             or any(row.get(key) for key in ("execution_unknown", "replay_pending", "outbox_pending",
                                            "delivery_pending", "unconsumed"))
             or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
