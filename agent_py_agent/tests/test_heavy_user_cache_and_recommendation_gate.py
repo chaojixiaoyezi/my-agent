@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from copy import deepcopy
 
 import pytest
@@ -11,11 +12,15 @@ import pytest
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams, RuntimeContextRequest
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import (
+    list_monitor_badges,
     list_monitor_descriptors,
     save_monitor_binding,
 )
 from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec
-from agent_py_agent.agent.assets.workspace_assets import commit_asset_batch
+from agent_py_agent.agent.assets.workspace_assets import (
+    AssetCatalogInitializing,
+    commit_asset_batch,
+)
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse, ProviderToolCapability
 from agent_py_agent.agent.capability.decision_candidates import method_descriptors_for_agent
 from agent_py_agent.agent.capability.method_tree import build_method_tree, render_method_catalog
@@ -135,6 +140,16 @@ def _write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
 
 
+def _await_monitor_badges(home):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            return list_monitor_badges(home)
+        except AssetCatalogInitializing:
+            time.sleep(.02)
+    pytest.fail("monitor catalog did not publish")
+
+
 # LLM: 库存通过真实Store、Skill发现和监控绑定建立；不替换任何被测目录/推荐行为。
 # 函数用途: 构造三档重用户环境，固定10个绑定工作流、60个绑定脚本和5个监控。
 def _heavy_case(tmp_path, counts):
@@ -250,6 +265,7 @@ def _heavy_case(tmp_path, counts):
     assert {entry.stable_id for entry in snapshot.enabled_entries()} == {
         f"owner:skill-name-{number:03d}" for number in range(skill_count)
     }
+    assert len(_await_monitor_badges(home)) == 5
     descriptors = method_descriptors_for_agent(agent)
     assert {
         kind: sum(row["kind"] == kind for row in descriptors)

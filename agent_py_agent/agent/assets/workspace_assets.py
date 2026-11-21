@@ -612,6 +612,23 @@ def _request_catalog_refresh(root, kind):
 def _refresh_catalogs():
     global _CATALOG_REFRESH_WORKER
 
+    try:
+        _drain_catalog_refreshes()
+    finally:
+        suspended = ()
+        with _CATALOG_LOCK:
+            # 正常退场已原子交还 worker 引用。意外退出只回收属于当前线程的工作。
+            if _CATALOG_REFRESH_WORKER is threading.current_thread():
+                suspended = tuple(work for work in _CATALOG_REFRESH_PENDING.values() if work is not None)
+                _CATALOG_REFRESH_PENDING.clear()
+                _CATALOG_REFRESH_WORKER = None
+        for work in suspended:
+            work.close()
+
+
+def _drain_catalog_refreshes():
+    global _CATALOG_REFRESH_WORKER
+
     while True:
         with _CATALOG_LOCK:
             if not _CATALOG_REFRESH_PENDING:

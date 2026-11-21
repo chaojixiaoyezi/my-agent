@@ -30,6 +30,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.tests.test_heavy_user_cache_and_recommendation_gate import (
+    _await_monitor_badges,
     _CaptureProvider,
     _heavy_case,
     _run_turn,
@@ -154,7 +155,7 @@ def test_per_call_scan_budget(tmp_path, monkeypatch):
     agent, provider, _, _ = _heavy_case(tmp_path, (20, 30, 60))
     counts = {"list_assets": 0, "list_monitor_descriptors": 0}
     list_assets = WorkspaceAssetOverlay.list_assets
-    list_monitors = monitors.list_monitor_descriptors
+    list_monitors = monitors.list_monitor_badges
 
     def count_assets(*args, **kwargs):
         counts["list_assets"] += 1
@@ -165,7 +166,7 @@ def test_per_call_scan_budget(tmp_path, monkeypatch):
         return list_monitors(*args, **kwargs)
 
     monkeypatch.setattr(WorkspaceAssetOverlay, "list_assets", count_assets)
-    monkeypatch.setattr(monitors, "list_monitor_descriptors", count_monitors)
+    monkeypatch.setattr(monitors, "list_monitor_badges", count_monitors)
     # p09 的单回合入口；带 conversation_thread_id 的持久工具挂载另有一次库存读取。
     result = agent.run("核对当前步骤", params=RunParams(save=False))
     assert result.response == "GATE1完成"
@@ -211,6 +212,7 @@ def test_projection_preserves_source_bytes_and_descriptors(tmp_path):
     # 先准备真实只读 SQLite 的 WAL/SHM 设施，再比较包括辅助文件在内的完整树。
     # 持有读连接固定设施寿命，不给投影增加任何生产写入路径。
     index = home / "data/scheduler/history.index.sqlite3"
+    assert len(_await_monitor_badges(home)) == 2
     fd_before = _fd_count()
     with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("SELECT COUNT(*) FROM history_state").fetchone()

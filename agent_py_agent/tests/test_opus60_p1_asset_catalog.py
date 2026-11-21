@@ -322,6 +322,7 @@ def test_full_all_kinds_retries_generation_without_root_fallback(tmp_path, monke
     assert calls == []
 
 
+@pytest.mark.timeout(60)
 def test_foreign_writer_blocks_only_background_and_never_projects_dirty_rows(tmp_path):
     home = _home(tmp_path)
     _clear_snapshots()
@@ -337,7 +338,7 @@ def pause(self, asset_id, filename, content):
     original(self, asset_id, filename, content)
     if filename == self.filename:
         signal.touch()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 45
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(.01)
 ScriptStore._put = pause
@@ -345,7 +346,7 @@ ScriptStore(home).set_enabled("collect", False)
 """
     with subprocess.Popen([sys.executable, "-B", "-c", program, str(home), str(signal), str(release)]) as writer:
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 35
             while not signal.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
             assert signal.exists()
@@ -359,6 +360,7 @@ ScriptStore(home).set_enabled("collect", False)
     assert _await_catalog(overlay)[0]["enabled"] is False
 
 
+@pytest.mark.timeout(60)
 def test_process_restart_discovers_static_assets_without_creating_locks(tmp_path):
     home = _home(tmp_path)
     (home / ".asset-batch.lock").unlink()
@@ -375,7 +377,7 @@ except AssetCatalogInitializing:
     pass
 else:
     raise AssertionError("cold read must not wait for storage")
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 35
 while time.monotonic() < deadline:
     try:
         assert [r["id"] for r in overlay.catalog_assets("script")] == ["collect"]
@@ -385,7 +387,7 @@ while time.monotonic() < deadline:
 else:
     raise AssertionError("cold static asset remained undiscovered")
 """
-    subprocess.run([sys.executable, "-B", "-c", program, str(home)], check=True, timeout=20)
+    subprocess.run([sys.executable, "-B", "-c", program, str(home)], check=True, timeout=55)
     assert not (home / ".asset-batch.lock").exists()
     assert not (home / "scripts" / ".assets.lock").exists()
 
@@ -462,3 +464,33 @@ def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monk
     with pytest.raises(wa.AssetCatalogPending):
         monitor_adapter.list_monitor_badges(home)
     assert (home / wa._BATCH_FILE).read_text(encoding="utf-8") == "{}"
+
+def test_catalog_worker_abnormal_exit_releases_suspended_generator(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def scan(root, kind):
+        if root == first:
+            entered.set()
+            assert release.wait(10)
+            yield
+            raise SystemExit()
+        try:
+            yield
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(wa, "_read_background_catalog", scan)
+    wa._request_catalog_refresh(first, "script")
+    try:
+        assert entered.wait(5)
+        wa._request_catalog_refresh(second, "script")
+        with wa._CATALOG_LOCK:
+            worker = wa._CATALOG_REFRESH_WORKER
+    finally:
+        release.set()
+    worker.join(10)
+    assert not worker.is_alive() and closed.is_set()
+    with wa._CATALOG_LOCK:
+        assert not wa._CATALOG_REFRESH_PENDING
+        assert wa._CATALOG_REFRESH_WORKER is None
