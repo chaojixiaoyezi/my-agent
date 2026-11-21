@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import gc
 import hashlib
 import json
@@ -299,6 +300,9 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = False) -> b
                 if existing is None:
                     connection.close()
     except sqlite3.DatabaseError as exc:
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise BlockingIOError(errno.EAGAIN, 'gateway_archive_index_busy') from exc
         raise DataCorruptionError('gateway_archive_index_query_unavailable') from exc
     if row is None:
         return None

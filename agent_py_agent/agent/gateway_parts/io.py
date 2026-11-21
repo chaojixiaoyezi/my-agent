@@ -257,12 +257,19 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot") ->
     try:
         retries = 2 if nofollow_fs._supports_dir_fd() else 0
         raw = read_bytes_beneath(Path(path.anchor), path.parts[1:], snapshot_retries=retries)
-        if raw is None:
-            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
-    except (OSError, ValueError, DataCorruptionError) as exc:
+    except FileNotFoundError:
+        raw = None
+    except (OSError, ValueError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
     if raw is None:
-        return GatewayJsonReadReport({})
+        try:
+            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+        except BlockingIOError as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
+        except (OSError, ValueError, DataCorruptionError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        if raw is None:
+            return GatewayJsonReadReport({})
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
