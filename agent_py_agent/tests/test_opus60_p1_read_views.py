@@ -238,20 +238,20 @@ def test_export_is_atomic_bounded_and_seeds_a_cold_restart(tmp_path, monkeypatch
     monkeypatch.setattr(read_views, "READ_VIEW_EXPORT_MAX_FILES", 2)
     view = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
     for index in range(4):
-        view.read(f"scope-{index}", lambda index=index: ({"i": index}, "partial"))
+        view.read(f"scope-{index}", lambda index=index: ({"i": index}, "complete"))
     export_dir = tmp_path / "exp"
     last = view._export_path("scope-3")
     assert _wait_until(lambda: last.is_file() and len(list(export_dir.glob("*.json"))) == 2)
     assert not list(export_dir.glob("*.tmp*"))
     payload = json.loads(last.read_bytes())
-    assert payload["view"] == "exp" and payload["coverage"] == "partial" and "generation" in payload
+    assert payload["view"] == "exp" and payload["coverage"] == "complete" and "generation" in payload
     # 重启：新实例、刷新卡死，读者立刻拿到导出播种的旧快照。
     restarted = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
     blocked = threading.Event()
     started = time.monotonic()
     snap, meta = restarted.read("scope-3", lambda: (blocked.wait(10), "complete"))
     assert time.monotonic() - started < 0.25
-    assert snap.data == {"i": 3} and meta["state"] == "stale" and meta["coverage"] == "partial"
+    assert snap.data == {"i": 3} and meta["state"] == "stale" and meta["coverage"] == "complete"
     blocked.set()
 
 
@@ -376,21 +376,27 @@ def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_pat
     business_api._note_business_write(service, actor, action='background_agents.create')
     fresh = business_api._business_view_call(services, service, "background_agents.list", params, actor, call)
     assert [row["agent_id"] for row in fresh["items"]] == ["a1", "a2", "a3"]
-    gate = threading.Event()
+    gate, refresh_started = threading.Event(), threading.Event()
 
     def blocked_call(params, projection_only):
+        refresh_started.set()
         gate.wait(10)
         return call(params, projection_only)
 
     other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
-    business_api._business_view_call(services, service, "background_agents.list", params, other, call)
+    assert _wait_until(lambda: len(
+        business_api._business_view_call(services, service, "background_agents.list", params, other, call)["items"]) == 3)
     rows.append({"agent_id": "a4", "space_id": None})
     (service.store.storage.threads_dir / "a4.json").write_text("{}")
     started = time.monotonic()
     stale = business_api._business_view_call(services, service, "background_agents.list", params, other, blocked_call)
     assert time.monotonic() - started < 0.25
-    assert [row["agent_id"] for row in stale["items"]] == ["a1", "a2", "a3"]
-    gate.set()
+    try:
+        assert stale["read_view"]["state"] == "stale"
+        assert [row["agent_id"] for row in stale["items"]] == ["a1", "a2", "a3"]
+        assert refresh_started.wait(5)
+    finally:
+        gate.set()
 
 
 def test_business_view_build_error_surfaces_real_error(tmp_path):
