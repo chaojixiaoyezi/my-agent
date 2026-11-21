@@ -507,6 +507,12 @@ def _schedule_history_repair(store, thread_id):
         return True
 
 
+def gateway_history_repairs_due() -> bool:
+    now = time.monotonic()
+    with _HISTORY_REPAIR_LOCK:
+        return any(not_before <= now for _, _, not_before in _HISTORY_REPAIR_QUEUE.values())
+
+
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     """只从独立维护车道消费有界通知，每个根每拍至多执行一片。"""
     now = time.monotonic()
@@ -538,7 +544,9 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
             if not retry and not request_history.history_repair_ready(progress):
                 from .request_errors import GatewayHistoryPreparationPending
 
-                retry = GatewayHistoryPreparationPending({}, key[1], progress).progressed
+                progressed = GatewayHistoryPreparationPending({}, key[1], progress).progressed
+                busy = not progressed and progress.get("slice_deadline_reached") is True
+                retry = progressed or busy
         except (BlockingIOError, TimeoutError, sqlite3.OperationalError):
             retry = busy = True
         except Exception:
@@ -577,6 +585,8 @@ def _catch_up_history_index(store, thread_id):
             store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,
             deadline=deadline, connection=conn, blocking=False,
         )
+    if not progress.get("repair_error") and not request_history.history_repair_ready(progress):
+        progress["slice_deadline_reached"] = time.monotonic() >= deadline
     return progress
 
 

@@ -8,6 +8,7 @@
 # 模块用途: 提供 owner 级子代理整批预留、在锁核验、幂等释放与无锁占用快照。
 from __future__ import annotations
 
+import json
 import os
 import stat
 import time
@@ -19,9 +20,9 @@ from pathlib import Path
 
 from ....common.json_io import (
     locked_json_path,
-    read_json_object_report,
     write_private_json_file_atomic_unlocked,
 )
+from ....common.nofollow_fs import read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.runtime_gate_registry import current_thread_holds_runtime_gate
 from ....concurrency.lock_order import LockLevel, held_locks
@@ -35,6 +36,7 @@ _OWNER_CAPACITY_LOCK_WAIT_SECONDS = 5
 # 一次统计最多读取的项目子代理索引数；超出按容量状态不可读拒绝，绝不把没数到的项目当零。
 _OWNER_CAPACITY_WORKSPACE_MAX_COUNT = 256
 _LEDGER_NAME = "ledger.json"
+_OWNER_CAPACITY_MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _INDEX_NAME = ".run-index.sqlite3"
 # 当前线程正在提交的本批预留；锁内重新准备时容量快照不把自己的预留再算一遍。
 _BOUND_RESERVATION: ContextVar[str] = ContextVar("subagent_owner_reservation", default="")
@@ -88,12 +90,20 @@ def _workspace_key(workspace: str | Path) -> str:
 # LLM: 账本由宿主原子替换写入；缺失即空账本，坏文件或字段不合规按不可读 fail closed，绝不当作没有预留。
 # 函数用途: 读取并校验 owner 级预留账本。
 def _read_ledger(directory: Path) -> dict:
-    report = read_json_object_report(directory / _LEDGER_NAME, context="subagents.owner_capacity")
-    if report.load_error is not None:
-        raise OwnerCapacityUnavailable(f"owner subagent capacity ledger is unreadable: {directory / _LEDGER_NAME}")
-    payload = report.payload
-    if not payload:
+    try:
+        content = read_bytes_beneath(directory, (_LEDGER_NAME,), max_bytes=_OWNER_CAPACITY_MAX_LEDGER_BYTES)
+    except FileNotFoundError:
+        content = None
+    except (OSError, ValueError) as exc:
+        raise OwnerCapacityUnavailable(f"读取 owner 容量账本失败（{type(exc).__name__}）") from exc
+    if content is None:
         return {"schema": 1, "workspaces": [], "reservations": {}}
+    try:
+        payload = json.loads(content)
+    except (UnicodeError, ValueError) as exc:
+        raise OwnerCapacityUnavailable(f"解析 owner 容量账本失败（{type(exc).__name__}）") from exc
+    if not isinstance(payload, dict):
+        raise OwnerCapacityUnavailable("owner 容量账本不是对象")
     workspaces, reservations = payload.get("workspaces"), payload.get("reservations")
     if (payload.get("schema") != 1 or not isinstance(workspaces, list) or not isinstance(reservations, dict)
             or not all(isinstance(item, str) and item for item in workspaces)):
@@ -134,6 +144,9 @@ def _owner_transaction(directory: Path):
 
 def _index_exists(workspace: Path) -> bool:
     try:
+        directory_info = os.lstat(workspace)
+        if not stat.S_ISDIR(directory_info.st_mode):
+            raise OwnerCapacityUnavailable("项目子代理目录不是普通目录")
         info = os.lstat(workspace / _INDEX_NAME)
     except FileNotFoundError:
         return False
@@ -146,7 +159,7 @@ def _run_index(manager: object, own: str, workspace: str):
     if workspace == own:
         return manager.persistence.run_index
     path = Path(workspace)
-    if not _index_exists(path):
+    if path.resolve() != path or not _index_exists(path):
         raise OwnerCapacityUnavailable("已登记项目缺少子代理索引，请先恢复索引")
     return SubagentRunIndex(path, read_only=True)
 
@@ -274,7 +287,9 @@ def owner_reservation_held(reservation: OwnerCapacityReservation) -> bool:
         ledger = _read_ledger(reservation.directory)
     except OwnerCapacityUnavailable:
         return False
-    return reservation.reservation_id in ledger["reservations"]
+    row = ledger["reservations"].get(reservation.reservation_id)
+    return bool(row and row["workspace"] == reservation.workspace and row["count"] == reservation.count
+                and row["expires_at"] == reservation.expires_at and not row.get("published_pending_index"))
 
 
 # LLM: 发表结束或放弃后、已退出根创建锁时调用，幂等删除；已发表孩子由各项目索引继续计数。owner 锁忙或账本不可读时
@@ -289,10 +304,12 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
             row = ledger["reservations"].get(reservation.reservation_id)
             if row is None:
                 return False
-            if manager is not None:
-                _, known = _run_index(manager, reservation.workspace, reservation.workspace).owner_capacity_snapshot(row["run_ids"])
-                if _unindexed_locators(Path(reservation.workspace), row["run_ids"], known):
-                    return False
+            path = Path(reservation.workspace)
+            index = (_run_index(manager, reservation.workspace, reservation.workspace) if manager is not None
+                     else SubagentRunIndex(path, read_only=True))
+            _, known = index.owner_capacity_snapshot(row["run_ids"])
+            if _unindexed_locators(path, row["run_ids"], known):
+                return False
             del ledger["reservations"][reservation.reservation_id]
             write_private_json_file_atomic_unlocked(reservation.directory / _LEDGER_NAME, ledger)
             return True

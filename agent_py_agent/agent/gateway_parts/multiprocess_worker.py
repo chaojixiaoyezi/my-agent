@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import signal
 import sys
 import threading
 import time
 
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from .io import read_json_file, write_json_file_atomic
 from .multiprocess_mode import WorkerLaunch, current_worker_partition
 from .multiprocess_state import (
@@ -24,6 +26,41 @@ WORKER_PARENT_POLL_SECONDS = 1.0
 _WORKER_PARENT_DEATH_PRCTL_CODE = 1
 
 
+class _WorkerHistoryMaintenance:
+    """W 的控制轮询只提交任务，账本和原文 I/O 在独立工位执行。"""
+
+    def __init__(self):
+        self._executor = DurableDaemonThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gateway-worker-history", idle_timeout_seconds=0.25)
+        self._job = None
+
+    def offer(self):
+        from .request_context import gateway_history_repairs_due
+
+        if (self._job is None or self._job.done()) and gateway_history_repairs_due():
+            try:
+                self._job = self._executor.submit(self._tick)
+            except RuntimeError:
+                logging.getLogger(__name__).exception("GATEWAY_WORKER_HISTORY_OFFER_FAILED")
+
+    @staticmethod
+    def _tick():
+        from .request_context import maintain_gateway_history_repairs
+
+        try:
+            maintain_gateway_history_repairs(limit=1)
+        except Exception:
+            logging.getLogger(__name__).exception("GATEWAY_WORKER_HISTORY_MAINTENANCE_FAILED")
+
+    def close(self):
+        job, self._job = self._job, None
+        try:
+            if job is not None:
+                job.result(timeout=2.0)
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 # LLM: 原P4/native握手先于owner池；全部原pump/native清理及信号恢复成功后才发表stopped，reason保原outcome；清理异常传播，不签P6排空。
 # 函数用途: 运行worker消费循环并收起原资源；区分退出原因与真实关闭阶段，避免正常返回0却留下not_ready/drained末心跳。
 def run_worker(launch: WorkerLaunch, on_heartbeat=None, *, config_path=None) -> int:
@@ -31,6 +68,7 @@ def run_worker(launch: WorkerLaunch, on_heartbeat=None, *, config_path=None) -> 
     previous = _install_stop_handlers(stop)
     pump = None
     control_lane = None
+    history_maintenance = None
     native_client = None
     try:
         reason = _arm_parent_exit(launch.parent_pid)
@@ -52,12 +90,15 @@ def run_worker(launch: WorkerLaunch, on_heartbeat=None, *, config_path=None) -> 
 
         controls = getattr(pump, 'controls', None)
         if controls is not None:
-            control_lane = ControlPollingLane(controls, stop)
+            history_maintenance = _WorkerHistoryMaintenance()
+            control_lane = ControlPollingLane(controls, stop, maintenance=history_maintenance.offer)
             control_lane.start()
         outcome = _worker_execution_loop(launch, stop, on_heartbeat, pump)
         pump.stop_claiming()
         if control_lane is not None:
             control_lane.close()
+        if history_maintenance is not None:
+            history_maintenance.close()
         _publish_heartbeat(launch, {"ready": False, "reason": outcome, "loop_health": "stopping",
                                    "inflight": pump.inflight}, on_heartbeat)
         pump.close()
@@ -74,8 +115,12 @@ def run_worker(launch: WorkerLaunch, on_heartbeat=None, *, config_path=None) -> 
                 if control_lane is not None:
                     control_lane.close()
             finally:
-                if pump is not None:
-                    pump.close()
+                try:
+                    if history_maintenance is not None:
+                        history_maintenance.close()
+                finally:
+                    if pump is not None:
+                        pump.close()
         finally:
             try:
                 if native_client is not None:

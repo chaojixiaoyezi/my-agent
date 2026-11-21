@@ -2260,7 +2260,13 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
         preliminary = read_json_file_report(processing_path, blocking=False)
         if preliminary.lock_busy:
             raise SubagentCreationGuardBusy(str(processing_path))
-        authority = gateway_runtime_authority(preliminary.payload, request_id)
+        payload = preliminary.payload
+        if (preliminary.load_error is not None or payload.get("id") != request_id
+                or payload.get("status") != "processing"
+                or (attempt_id and payload.get("execution_attempt_id") != attempt_id)
+                or (lease_epoch and payload.get("lease_epoch") != lease_epoch)):
+            return
+        authority = gateway_runtime_authority(payload, request_id)
         bound_root = str(authority.get("task_id") or "")
         root_guard = getattr(manager, "root_creation_guard", None)
 

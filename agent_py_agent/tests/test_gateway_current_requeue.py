@@ -231,3 +231,42 @@ def test_history_preparation_uses_original_worker_lease_and_preserves_priority(c
             assert result['deferred_reason'] == 'GATEWAY_HISTORY_INDEX_PENDING'
             assert result['route'] == original['route'] and result['request_fingerprint'] == original['request_fingerprint']
     assert reservation_file(paths, binding.claim.request_id).read_bytes() == p3
+
+
+def test_history_deferral_persists_budget_and_preserves_original_worker_identity(current):
+    binding, original, agent, paths, _ = current
+    original_reservation = reservation_file(paths, binding.claim.request_id).read_bytes()
+    when = time.time() + 0.25
+    with worker_execution_scope(binding, agent):
+        transition = GatewayActiveTurnTransition(binding.claim.path, binding.claim.request_id, binding.claim.execution_attempt_id)
+        assert requeue_current_processing_request(
+            paths, binding.claim, transition, not_before_at=when, preserve_priority=True,
+            deferred_reason="GATEWAY_HISTORY_INDEX_PENDING", history_retry_limit=16,
+        )
+    pending = json.loads((paths.inbox / binding.claim.path.name).read_bytes())
+    assert pending["history_preparation_retry_count"] == 1
+    assert 0 < when - pending["history_preparation_first_deferred_at"] < 1
+    assert pending["request_fingerprint"] == original["request_fingerprint"]
+    assert pending["id"] == original["id"] and pending["kind"] == original["kind"]
+    assert reservation_file(paths, binding.claim.request_id).read_bytes() == original_reservation
+    assert not (paths.terminal / binding.claim.path.name).exists()
+
+
+@pytest.mark.parametrize("count,age", [(16, 1), (6, 31)])
+def test_history_deferral_reuses_persisted_limit_after_worker_reconstruction(current, count, age):
+    binding, original, agent, paths, _ = current
+    persisted = dict(original, history_preparation_retry_count=count,
+                     history_preparation_first_deferred_at=time.time() - age)
+    binding.claim.path.write_text(json.dumps(persisted), encoding="utf-8")
+    before = binding.claim.path.read_bytes()
+    reservation = reservation_file(paths, binding.claim.request_id).read_bytes()
+    with worker_execution_scope(binding, agent):
+        transition = GatewayActiveTurnTransition(binding.claim.path, binding.claim.request_id, binding.claim.execution_attempt_id)
+        assert not requeue_current_processing_request(
+            paths, binding.claim, transition, not_before_at=time.time() + 1, preserve_priority=True,
+            deferred_reason="GATEWAY_HISTORY_INDEX_PENDING", history_retry_limit=16,
+        )
+    assert binding.claim.path.read_bytes() == before
+    assert reservation_file(paths, binding.claim.request_id).read_bytes() == reservation
+    assert not (paths.inbox / binding.claim.path.name).exists()
+    assert not (paths.terminal / binding.claim.path.name).exists()

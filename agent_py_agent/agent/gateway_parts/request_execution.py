@@ -374,6 +374,10 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
             if isinstance(evidence.get(key), dict):
                 response[key] = evidence[key]
     response.update(gateway_model_response_error_projection(result))
+    from .response_renderer import is_silent_user_stop
+
+    if is_silent_user_stop(result):
+        _apply_cancelled_gateway_response(response, delivery=public_delivery)
 
 
 # LLM: 续跑回合（gateway_request_is_active_turn_recovery，只认 recovery 写下的结构化标记）在最终结果 channel_delivery.host_notices
@@ -1685,10 +1689,12 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
     ask_request = context["request"]
     if kind == "steer_closeout_replay":
         from .input_delivery_service import validate_steer_closeout_replay
-        from .paths import gateway_paths
+        from .paths import gateway_paths_from_root
 
+        # 重放回执属于已认领队列所在的 Gateway，不能从执行 owner 工作区推导。
+        original_root = context["request_path"].parent.parent.parent
         ask_request = validate_steer_closeout_replay(
-            gateway_paths(context["agent"]), ask_request, context["agent"].conversation_store)
+            gateway_paths_from_root(original_root), ask_request, context["agent"].conversation_store)
         kind = "ask"
     if kind != "ask":
         response["error_code"] = "UNSUPPORTED_KIND"
@@ -2382,7 +2388,7 @@ def _gateway_client_supports_rich_transcript(request: object) -> bool:
 
 # LLM: 停止只中断当前请求，持久任务仍可恢复；保留已提交工具历史，并沿原交付协议抑制正文。
 # 函数用途: 将当前响应设为已中断，向客户端报告用户停止的实际状态。
-def _apply_cancelled_gateway_response(response: dict) -> None:
+def _apply_cancelled_gateway_response(response: dict, *, delivery: dict | None = None) -> None:
     response.update(
         {
             "ok": True,
@@ -2390,7 +2396,8 @@ def _apply_cancelled_gateway_response(response: dict) -> None:
             "response": "",
             "error_code": "INTERRUPTED",
             "error": "",
-            "channel_delivery": request_history.silent_user_stop_delivery(),
+            "channel_delivery": (request_history.silent_user_stop_delivery() if delivery is None
+                                 else {**delivery, "content": ""}),
         }
     )
 

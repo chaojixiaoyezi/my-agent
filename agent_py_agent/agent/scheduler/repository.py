@@ -1435,6 +1435,7 @@ class _SchedulerStoreSupport:
                 raw = self._load_store_unlocked(recover=False, include_clock=False)
                 if not self._can_renew_claim(raw, run_id, claim_id):
                     return False
+                admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
             with clock.write_scope() as conn:
                 rebuilding = clock.current_source(conn) != source
                 if rebuilding:
@@ -1484,8 +1485,10 @@ class _SchedulerStoreSupport:
         if source is None:
             return
         old_size = clock.path.stat().st_size if clock.exists() else 0
-        if admission is None and not old_size:
-            return  # 批量恢复不会隐式新建时钟账本，旧 claim 由下一写入拍播种。
+        if not old_size:
+            if admission is None:
+                return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
+            admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
         with clock.write_scope() as conn:
             if clock.current_source(conn) != source:
                 clock.sync(conn, source, store, now=time.time())

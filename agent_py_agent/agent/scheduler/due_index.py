@@ -500,6 +500,9 @@ class SchedulerClaimClock:
     没有同一 run/claim 身份的行不能为已释放或替换的 claim 续命。
     """
 
+    # auto_vacuum 初始化时 SQLite 会在事务外先写一页头，先按这页核准配额。
+    BOOTSTRAP_BYTES = 4096
+
     def __init__(self, path: Path) -> None:
         self.path = path
 
@@ -526,6 +529,7 @@ class SchedulerClaimClock:
         with closing(self.connect(write=True)) as conn, conn:
             initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
             if initialize:
+                conn.execute(f"PRAGMA page_size={self.BOOTSTRAP_BYTES}")
                 conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             conn.execute("PRAGMA journal_size_limit=262144")
             conn.execute("BEGIN IMMEDIATE")

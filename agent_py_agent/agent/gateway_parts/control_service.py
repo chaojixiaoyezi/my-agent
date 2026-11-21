@@ -1470,6 +1470,8 @@ def _stop_bound_background_turn(
         "目标回合已结束或切换，未停止其他回合。",
         request_id=expected_turn_id,
         delivery_status="rejected",
+        error_code="EXECUTION_TARGET_CHANGED",
+        details={"effect_outcome": "not_started"},
     )
 
 
@@ -2568,6 +2570,7 @@ def _steer_active_request(
                         entry = _append_control_guidance(
                             store, target_type, request_id, command, scope, thread_id, turn_id,
                             input_commit=(paths, deadline) if deadline is not None else None,
+                            source_request=fresh_payload,
                         )
                         if isinstance(entry, ConversationControlResult):
                             return entry

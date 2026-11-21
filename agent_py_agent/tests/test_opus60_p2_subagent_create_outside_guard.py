@@ -244,3 +244,26 @@ def test_root_commit_advances_only_its_generation_and_later_exclusive_fences_bot
     with subagent_creation_guard(tmp_path):
         note(tmp_path)
     assert creation_generation(tmp_path, root_id="root-b") != second
+
+
+def test_direct_creation_publishes_under_authoritative_business_root(tmp_path):
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    bound_root = "task-publish-scope"
+    other = "task-independent"
+    agent._current_run_params = RunParams(task_id=bound_root, task_attributes={"conversation_task_id": bound_root})
+    workspace = agent.subagents.workspace
+    before = creation_generation(workspace, root_id=bound_root)
+    with pinned_creation_generation(workspace, root_id=other) as independent:
+        result = module.CreateSubagentsTool(agent).execute({
+            "items": [{"goal": "根范围内的可核验子任务"}], "defer_start": True,
+        })
+        assert result.ok, result.output
+        assert creation_generation(workspace, root_id=bound_root) != before
+        assert creation_generation(workspace, root_id=other) == independent
+    child = agent.subagents.list_runs_for_root_report(bound_root).runs[0]
+    assert (child.root_id, child.parent_id) == (bound_root, bound_root)

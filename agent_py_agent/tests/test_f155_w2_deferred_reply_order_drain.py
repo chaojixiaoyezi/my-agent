@@ -131,21 +131,40 @@ def test_zero_budget_is_explicit_stall(tmp_path):
 
 
 @pytest.mark.parametrize('allow', [False, True])
-def test_refresh_cannot_mint_unstarted_retry(tmp_path, monkeypatch, allow):
+def test_refresh_cannot_mint_unstarted_retry(tmp_path, allow):
     from agent_py_agent.agent.gateway_parts import request_context as context
+    from agent_py_agent.agent.gateway_parts import request_execution
     from agent_py_agent.agent.gateway_parts.request_errors import ConversationPersistenceError
-    store = ConversationStore(tmp_path)
-    thread = store.threads.create()
-    monkeypatch.setattr(context, '_load_gateway_thread', lambda *args: (thread, None))
-    monkeypatch.setattr(context, '_bind_gateway_stream_identity', lambda *args, **kwargs: None)
-    def pending(*args, progress, **kwargs):
-        progress.update(legacy_complete=False, repairs_imported=1, repair_error=False)
-    monkeypatch.setattr(history, 'repair_gateway_conversation_messages', pending)
-    request = context.GatewayConversationLoadRequest(SimpleNamespace(conversation_store=store),
-        {'conversation': {}}, 'request', 'prompt', allow_history_defer=allow)
+    from agent_py_agent.tests.test_gateway_compact_recovery import _history_request
+    from agent_py_agent.tests.test_opus60_p2_control_and_compact import (
+        _load,
+        _queue_repair,
+        _transcript_count,
+    )
+
+    fixture = _history_request(tmp_path)
+    content = _queue_repair(fixture, "ledger_row", request_id="refresh-owner")
+    store = fixture.agent.conversation_store
+    raw = store.storage.message_path(fixture.thread_id)
+    before = raw.read_bytes()
+    partial = _load(fixture, defer=allow)
+    assert partial.coverage == "partial"
+    assert raw.read_bytes() == before and _transcript_count(fixture, content) == 0
     expected = GatewayHistoryPreparationPending if allow else ConversationPersistenceError
-    with pytest.raises(expected):
-        context.gateway_conversation_context(request)
+    with pytest.raises(expected) as blocked:
+        request_execution._require_gateway_history_coverage(fixture.context, partial, deferred=allow)
+    if allow:
+        assert blocked.value.retryable and not blocked.value.progressed
+    import time
+
+    deadline = time.monotonic() + 20
+    while _transcript_count(fixture, content) == 0:
+        assert time.monotonic() < deadline
+        if not context.maintain_gateway_history_repairs(limit=4):
+            time.sleep(0.02)
+    assert _transcript_count(fixture, content) == 1
+    ready = _load(fixture)
+    request_execution._require_gateway_history_coverage(fixture.context, ready, deferred=allow)
 
 
 def test_idle_busy_oldest_does_not_starve_healthy_thread(tmp_path, monkeypatch):

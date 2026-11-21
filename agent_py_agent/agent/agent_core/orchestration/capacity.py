@@ -335,7 +335,10 @@ def _active_subagent_counts(agent: object) -> tuple[int, int]:
 
         return creation_capacity_counts(agent, _current_root_task_id(agent))
     except Exception as exc:
-        raise SubagentCapacityStateError("subagent registry is unavailable") from exc
+        from ...common.log_redaction import redact_sensitive_text
+
+        reason = redact_sensitive_text(str(exc)[:500])
+        raise SubagentCapacityStateError(f"{type(exc).__name__}: {reason}") from exc
 
 
 # LLM: Conversation task identity is the session-tree capacity key; request/run
