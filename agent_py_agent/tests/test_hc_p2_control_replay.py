@@ -16,16 +16,20 @@ from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
 
 def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypatch):
     owner = "wire-a"
+    initializing = monotonic()
     with _gateway(tmp_path, monkeypatch) as (client, backend):
+        print(json.dumps({"stage": "gateway_and_profiles_ready", "seconds": monotonic() - initializing}))
         turn = client.ask(owner, _HELD, timeout=18)
         assert backend.entered.wait(_START_SECONDS)
         started = monotonic()
         code, steer = client.request(owner, "POST", "/control", {
-            "command": "/steer p2-original-steer",
+            "command": "/btw p2-original-steer",
             "conversation_id": owner,
             "metadata": {"message_id": "p2-steer", "expected_turn_id": turn},
         }, timeout=18)
-        assert monotonic() - started <= 18
+        elapsed = monotonic() - started
+        print(json.dumps({"stage": "steer", "seconds": elapsed, "http": code}))
+        assert elapsed <= 18
         assert code in (200, 202) and steer["ok"], (code, steer)
         original = client.processing(turn)
         thread = original["conversation_claim"]["thread_id"]
@@ -41,7 +45,9 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
             "conversation_id": owner,
             "metadata": {"message_id": "p2-stop", "expected_turn_id": turn},
         }, timeout=18)
-        assert monotonic() - started <= 18
+        elapsed = monotonic() - started
+        print(json.dumps({"stage": "stop", "seconds": elapsed, "http": code}))
+        assert elapsed <= 18
         assert code in (200, 202) and stop["ok"], (code, stop)
         backend.allow_followup.set()
         backend.release_endpoint("p2-stop-accepted")
@@ -58,7 +64,9 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
             "conversation_id": owner,
             "metadata": {"message_id": "p2-new"},
         }, timeout=18)
-        assert monotonic() - started <= 18
+        elapsed = monotonic() - started
+        print(json.dumps({"stage": "new", "seconds": elapsed, "http": code}))
+        assert elapsed <= 18
         assert code in (200, 202) and new["ok"] and new["details"]["binding_confirmed"], (code, new)
         assert new["details"]["thread_id"] != thread, new
         next_turn = client.ask(owner, _FREE, timeout=18)
