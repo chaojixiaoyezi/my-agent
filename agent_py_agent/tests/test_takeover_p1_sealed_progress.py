@@ -1,0 +1,166 @@
+"""真实 HTTP/SSE 观察与同一 Gateway 封存前后原行号、字节游标。"""
+from __future__ import annotations
+
+import http.client
+import json
+from contextlib import contextmanager
+
+import pytest
+
+from agent_py_agent.agent.auth.manager import AuthManager
+from agent_py_agent.agent.auth.middleware import AuthMiddleware
+from agent_py_agent.agent.gateway_parts import owner_retention, progress_reader, request_event_routes
+from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths_from_root
+from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+
+TOKEN = "isolated-progress-test-token"
+REQUEST = "sealed-request"
+
+
+@contextmanager
+def _running_http(paths):
+    auth = AuthMiddleware(AuthManager(admin_user_id="admin"), auth_token=TOKEN)
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(auth_middleware=auth))
+    server.start()
+    try:
+        yield server.server.server_address[1]
+    finally:
+        server.stop()
+
+
+@contextmanager
+def _request(port, path, *, user="alice", cursor=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    headers = {"X-Gateway-Token": TOKEN, "X-User-Id": user, "X-Channel": "web"}
+    if cursor is not None:
+        headers["Last-Event-ID"] = cursor
+    try:
+        connection.request("GET", path, headers=headers)
+        yield connection.getresponse()
+    finally:
+        connection.close()
+
+
+def _get_json(port, path, *, user="alice"):
+    with _request(port, path, user=user) as response:
+        return response.status, json.loads(response.read())
+
+
+def _event_frames(response):
+    frame = {}
+    while field := response.readline():
+        if field == b"\n":
+            yield frame
+            frame = {}
+            continue
+        kind, _, value = field.decode().strip().partition(": ")
+        frame[kind] = json.loads(value) if kind == "data" else value
+
+
+def _seal(paths):
+    result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
+    assert result["errors"] == [] and result["sealed_requests"] == 1, result
+
+
+def _encode(text, *, kind="assistant_commentary"):
+    return json.dumps({"kind": kind, "text": text}, ensure_ascii=False).encode() + b"\n"
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["done", "legacy-response"])
+def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, _, loose = _settled(paths, REQUEST)
+    if legacy:
+        loose = loose.replace(paths.responses / loose.name)
+    original = [_encode("第 1 行"), _encode("不应公开", kind="thinking"), _encode("第 3 行")]
+    original += [_encode(f"公开第 {row} 行") for row in range(4, 207)]
+    content = b"".join(original) + b'{"kind":"assistant_commentary","text":"half'
+    loose.write_bytes(content)
+    monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 180)
+
+    with _running_http(paths) as port:
+        progress = f"/progress/{REQUEST}"
+        events = f"/client/requests/{REQUEST}/events"
+        status, first = _get_json(port, progress)
+        assert status == 200 and first["next"] == 200
+        assert len(first["events"]) == 199
+        with _request(port, events) as response:
+            assert response.status == 200
+            frame = next(frame for frame in _event_frames(response) if frame.get("event") == "progress")
+        first_cursor = frame["id"]
+        assert frame["data"]["event"]["text"] == "第 1 行"
+
+        before_digest = sorted(path.relative_to(paths.root) for path in paths.root.rglob("*"))
+        with progress_reader.open_request_progress(paths, REQUEST) as opened:
+            assert opened.read(len(original[0])) == original[0]
+            _seal(paths)
+            assert not loose.exists()
+            assert opened.read(len(original[1])) == original[1]
+        assert not (paths.terminal / f"{REQUEST}.json").exists()
+
+        after_seal = sorted(path.relative_to(paths.root) for path in paths.root.rglob("*.lock"))
+        assert before_digest
+        status, second = _get_json(port, f"{progress}?since={first['next']}")
+        assert status == 200 and second["next"] == len(original)
+        assert [event["text"] for event in second["events"]] == [f"公开第 {row} 行" for row in range(201, 207)]
+        assert _get_json(port, f"{progress}?since={second['next']}") == (
+            200, {"request_id": REQUEST, "events": [], "next": len(original)})
+        assert _get_json(port, progress, user="bob")[0] == 403
+        with _request(port, events, user="bob", cursor=first_cursor) as response:
+            assert response.status == 403
+
+        with _request(port, events, cursor=first_cursor) as response:
+            assert response.status == 200
+            resumed = list(_event_frames(response))
+        assert all(frame["event"] != "reset" for frame in resumed)
+        resumed_rows = [frame["data"]["event"]["text"] for frame in resumed if frame["event"] == "progress"]
+        assert resumed_rows == ["第 3 行"] + [f"公开第 {row} 行" for row in range(4, 207)]
+        terminal = resumed[-1]
+        assert terminal["event"] == "terminal" and terminal["data"]["result"]["status"] == "done"
+        cursor = request_event_routes.DurableCursor.parse(terminal["id"])
+        assert (cursor.line, cursor.offset) == (len(original), len(b"".join(original)))
+        assert "不应公开" not in repr(resumed) and "half" not in repr(resumed)
+
+        chunks = gateway_chunk_path(paths, REQUEST)
+        rows, offset, invalid = progress_reader.read_request_progress_bytes(chunks, len(original[0]), max_bytes=180)
+        assert not invalid and offset > len(original[0])
+        assert json.loads(rows[0])["kind"] == "thinking"  # CLI 原 typed 白名单接手，保原字节游标。
+        assert sorted(path.relative_to(paths.root) for path in paths.root.rglob("*.lock")) == after_seal
+
+
+def test_sealed_pages_reuse_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, _, loose = _settled(paths, REQUEST)
+    loose.write_bytes(b"".join(_encode(str(row)) for row in range(40)))
+    _seal(paths)
+    observed = []
+    original = owner_retention.lookup_sealed_receipt
+
+    def track(*args, **kwargs):
+        observed.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", track)
+    for since in range(0, 40, 5):
+        rows, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, since, limit=5)
+        assert len(rows) == 5 and cursor == since + 5
+    assert observed == [{"no_repair": True}]
+    index = paths.root / "archive" / "receipts-index.sqlite3"
+    index.write_bytes(b"damaged-index")
+    before = {path.name for path in index.parent.iterdir()}
+    with pytest.raises(progress_reader.ProgressArchiveUnavailable):
+        progress_reader.read_request_progress_lines(paths, REQUEST, 35)
+    assert index.read_bytes() == b"damaged-index"
+    assert {path.name for path in index.parent.iterdir()} == before
+
+
+def test_unfinished_terminal_reference_keeps_loose_stream(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _, _, loose = _settled(paths, REQUEST, pending=True)
+    loose.write_bytes(_encode("仍然可阅"))
+    write_json_file_atomic(paths.processing / f"{REQUEST}.json", {"id": REQUEST, "status": "processing"})
+    result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
+    assert result["sealed_requests"] == 0 and loose.exists()
+    assert progress_reader.read_request_progress_lines(paths, REQUEST, 0)[1] == 1
