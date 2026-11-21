@@ -135,3 +135,28 @@ def test_worker_removed_from_pool_can_still_be_physically_alive(monkeypatch):
         finally:
             allow_exit.set()
         assert resource.observe(time.monotonic() + 5) == "settled"
+
+
+def test_unacknowledged_start_keeps_generic_pool_drain_unknown(monkeypatch):
+    resource = DrainResource("control", "lost-ack")
+    started = []
+    original_start = threading.Thread.start
+
+    def start_without_ack(thread):
+        original_start(thread)
+        if thread.name.startswith("birth-ack"):
+            started.append(thread)
+            raise RuntimeError("test lost start acknowledgement")
+
+    monkeypatch.setattr(threading.Thread, "start", start_without_ack)
+    with DurableDaemonThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="birth-ack", initializer=resource.remember_current_thread,
+    ) as pool:
+        resource.bind_executor(pool)
+        with pytest.raises(RuntimeError, match="test lost start acknowledgement"):
+            pool.submit(threading.current_thread)
+        assert len(started) == 1
+        started[0].join(timeout=5)
+        assert not started[0].is_alive() and not executor_threads(pool)
+        resource.stop()
+        assert resource.observe(time.monotonic() + 5) == "unknown"
