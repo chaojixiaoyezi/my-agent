@@ -588,29 +588,32 @@ def _gateway_process(tmp_path, base, ready, shutdown, landed, setup):
                     # 真 append 已落盘，原工具结果尚未返回给轮次或 provider。
                     if effects[0].read_bytes() == b"once\n":
                         landed.set()
-                        shutdown.wait(30)
+                        shutdown.poll(None)
                 return outcome
 
             patch.setattr(WriteFileTool, "execute", after_real_effect)
         with _serve_gateway(agent, tmp_path) as client:
             ready.send((client.port, client.token, client.paths))
-            shutdown.wait(380)
+            shutdown.poll(None)
 
 
 @contextmanager
 def _spawn_gateway(tmp_path, base, *, setup):
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    shutdown, landed = ctx.Event(), ctx.Event()
-    process = ctx.Process(target=_gateway_process, args=(tmp_path, base, writer, shutdown, landed, setup))
+    shutdown_reader, shutdown_writer = ctx.Pipe(duplex=False)
+    landed = ctx.Event()
+    process = ctx.Process(target=_gateway_process, args=(tmp_path, base, writer, shutdown_reader, landed, setup))
     process.start()
     writer.close()
+    shutdown_reader.close()
     try:
         assert reader.poll(_PROCESS_READY_SECONDS), f"冷启动阶段的 Gateway 子进程未发表监听信息，exit={process.exitcode}"
         yield _GatewayWire(*reader.recv()), process, landed
     finally:
         reader.close()
-        shutdown.set()
+        # EOF 唤醒监听者。强杀等在多进程 Event 上的子进程后，Event.set 可能一直等已死进程确认。
+        shutdown_writer.close()
         process.join(timeout=8)
         if process.is_alive():
             process.kill()
