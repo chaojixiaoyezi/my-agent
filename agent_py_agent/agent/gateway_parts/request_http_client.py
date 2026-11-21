@@ -78,6 +78,7 @@ def submit_authenticated_ask(paths, params, submit_request, on_request_allocated
         tool_approval=params.interactive_approvals,
         rich_transcript=params.rich_transcript,
         tui_streaming=params.tui_streaming,
+        sealed_chunk_replay=params.sealed_chunk_replay,
         input_media=params.input_media,
     )
     body = {

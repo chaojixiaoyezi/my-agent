@@ -128,6 +128,7 @@ def _tui_execution_options(
         tool_approval=True,
         rich_transcript=True,
         tui_streaming=True,
+        sealed_chunk_replay=True,
     )
 
 
