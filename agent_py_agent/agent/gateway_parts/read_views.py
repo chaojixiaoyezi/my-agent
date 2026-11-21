@@ -115,13 +115,19 @@ class ReadView:
             snapshot = self._kick_and_wait(entry, lambda current: current is not seen, wait_fresh_seconds)
         state = "stale" if self._stale(entry, snapshot) or snapshot.applied_seq < required else "ready"
         if snapshot.coverage != "complete":
-            state = "unavailable" if snapshot.coverage == "unavailable" else "stale"
+            state = snapshot.coverage if snapshot.coverage in {"initializing", "unavailable"} else "stale"
         meta = snapshot.meta(state)
         if entry.last_error:
             meta["error"] = entry.last_error
             if meta["state"] == "ready":
                 meta["state"] = "stale"
         return snapshot, meta
+
+    def generation(self, scope: str) -> int | None:
+        with self._lock:
+            entry = self._scopes.get(scope)
+            snapshot = entry.snapshot if entry is not None else None
+            return snapshot.generation if snapshot is not None else None
 
     # LLM: 冷 scope 或后台构建失败时由调用方在请求线程内构建一次；构建异常原样抛给调用方（例如权限错误），不吞掉。
     #   内联构建不导出（读路由不写盘），导出留给下一次后台刷新。
@@ -279,11 +285,14 @@ class ReadView:
                     entry.attempts += 1
                     self._published.notify_all()
                     return None
-                self._generation += 1
+                changed = current is None or current.generation == 0 or current.coverage != coverage or current.encoded != encoded
+                if changed:
+                    self._generation += 1
+                generation = self._generation if changed else current.generation
                 current = entry.snapshot = ViewSnapshot(
-                    encoded=encoded, generation=self._generation, applied_seq=seq, published_at=time.time(),
+                    encoded=encoded, generation=generation, applied_seq=seq, published_at=time.time(),
                     built_monotonic=started, coverage=str(coverage or "complete"), stamp=stamp)
-                publish = True
+                publish = changed and current.coverage == 'complete'
             else:
                 publish = False
             entry.last_error = ""
@@ -343,7 +352,7 @@ class ReadView:
         try:
             payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
             json.dumps(payload)  # 不可序列化的数据不导出
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             write_json_file_atomic(path, payload)
             with os.scandir(path.parent) as entries:
                 others = sorted((item for item in entries
