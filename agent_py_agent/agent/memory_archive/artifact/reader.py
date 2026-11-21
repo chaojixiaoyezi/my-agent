@@ -1229,13 +1229,16 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             ref = literal_ref if literal_ref is not None else physical_ref
             witness = getattr(source, "open_append_witness", None)
             if ref is not None:
+                incomplete: list[bool] = []
                 fast = _ARTIFACT_OFFSETS.lookup(
                     key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
+                    incomplete=incomplete,
                 )
-                if fast is None and _ARTIFACT_OFFSETS.has_generation(key[:2], source_stat):
+                if fast is None and not incomplete and _ARTIFACT_OFFSETS.has_generation(key[:2], source_stat):
                     # 同一后台构建恰在 lookup 返回后发布时，立即在同 FD 验证一次。
                     fast = _ARTIFACT_OFFSETS.lookup(
                         key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
+                        incomplete=incomplete,
                     )
                 if fast is not None:
                     rows = tuple(row for row in fast[0] if any(
@@ -1259,6 +1262,8 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                             if generation_proof is not None:
                                 generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
                             return rows, {ref: list(rows)}
+                    if incomplete:
+                        raise _ArtifactIndexDeferred("lookup_incomplete", "候选条数或候选字节超过单次核验额度")
                     state, reason = _ARTIFACT_OFFSETS.unavailable_reason(key[:2], source_stat)
                     raise _ArtifactIndexDeferred(state, reason)
                 handle.seek(0)

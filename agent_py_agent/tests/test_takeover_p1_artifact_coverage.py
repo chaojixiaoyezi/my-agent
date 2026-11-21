@@ -358,3 +358,21 @@ def test_public_read_artifact_serializes_deferred_source_without_identity_or_bud
     assert "run_id" not in payload and "request_id" not in payload and "artifact_path" not in payload
     assert str(tmp_path) not in outcome.output
     assert not tool.read_budget._used_by_run and not tool.read_budget._pending
+
+
+def test_lookup_racing_with_publication_remains_retryable(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    artifact = _write(tmp_path, "first")
+    ref = artifact["scoped_call_id"]
+    _ready(indexes, tmp_path, source, _read(tmp_path, ref))
+    original = indexes.lookup
+    with monkeypatch.context() as race:
+        race.setattr(indexes, "lookup", lambda *_args, **_kwargs: None)
+        race.setattr(indexes, "has_generation", lambda *_args: False)
+        # 模拟 lookup 之后、取状态之前，本代次恰由后台发表。
+        pending = reader.read_tool_output_artifact(_requested(tmp_path, ref))
+    assert pending["index_state"] == "initializing"
+    assert pending["retry_after_ms"] is not None
+    assert not pending["reads_artifact_body"]
+    assert indexes.lookup == original
+    assert reader.read_tool_output_artifact(_requested(tmp_path, ref))["content"] == "body-first"
