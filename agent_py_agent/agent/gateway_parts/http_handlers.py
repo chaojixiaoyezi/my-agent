@@ -1573,6 +1573,16 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
     if server.agent is None and not coordinator:
         handler._send_json(500, {'error': 'server control service not initialized'})
         return
+    if command.kind == "status":
+        from .conversation_status_view import (
+            is_snapshot_conversation_control,
+            read_snapshot_conversation_control,
+        )
+
+        if is_snapshot_conversation_control(command):
+            scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+            handler._send_json(200, read_snapshot_conversation_control(server, scope))
+            return
     if coordinator and not _http_conversation_id(body):
         handler._send_json(400, {'error': 'conversation_id is required'})
         return

@@ -484,7 +484,9 @@ def register_gateway_read_view(paths, view: ReadView) -> ReadView:
 def maintain_gateway_read_views(paths, *, limit: int = 8) -> None:
     root = str(paths.root)
     with _GATEWAY_VIEWS_LOCK:
-        views = tuple(_GATEWAY_VIEWS.get((root, name)) for name in ("status_request_counts", "business_roster"))
+        views = tuple(_GATEWAY_VIEWS.get((root, name)) for name in (
+            "status_request_counts", "business_roster", "conversation_status",
+        ))
     for view in views:
         if view is not None:
             view.maintain(limit=max(1, limit // len(views)))
