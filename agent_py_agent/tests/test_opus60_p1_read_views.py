@@ -332,7 +332,8 @@ class _FakeService:
 
 def _roster(tmp_path):
     service = _FakeService(tmp_path / "store")
-    view = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
+    view = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway",
+                    defer_export=True)
     services = SimpleNamespace(owner_id="owner-1", host=SimpleNamespace(business_read_view=view))
     service.services = services
     actor = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-1")
@@ -386,6 +387,8 @@ def test_business_view_read_your_writes_and_stale_when_refresher_blocked(tmp_pat
     other = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-2")
     assert _wait_until(lambda: len(
         business_api._business_view_call(services, service, "background_agents.list", params, other, call)["items"]) == 3)
+    view = services.host.business_read_view
+    assert _wait_until(lambda: all(not entry.building and not entry.queued for entry in tuple(view._scopes.values())))
     rows.append({"agent_id": "a4", "space_id": None})
     (service.store.storage.threads_dir / "a4.json").write_text("{}")
     started = time.monotonic()
@@ -537,6 +540,7 @@ def test_business_cold_restart_keeps_export_stale_and_owner_deleted_is_explicit(
     view = services.host.business_read_view
     scope = next(iter(view._scopes))
     exported = view._export_path(scope, owner=services.owner_id)
+    view.maintain(limit=1)
     assert _wait_until(exported.exists)
 
     restarted = ReadView("business_roster", refresh_interval_seconds=60.0, export_dir=tmp_path / "gateway")
@@ -640,7 +644,7 @@ def test_read_view_export_cannot_evict_another_owner_for_owner_budget(tmp_path, 
     view = ReadView("owner-budget", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
 
     for key, owner in (("b", "owner-b"), ("a-old", "owner-a"), ("a-latest", "owner-a")):
-        def snapshot_present():
+        def snapshot_present(key=key, owner=owner):
             return view.read(key, lambda: ({"name": "x" * 80}, "complete"), owner=owner)[0] is not None
         assert _wait_until(snapshot_present)
         view.maintain(limit=1)
