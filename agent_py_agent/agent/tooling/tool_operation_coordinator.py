@@ -16,10 +16,12 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,8 @@ from ..common.request_execution_ports import (
     raise_if_transport_uncertain,
 )
 from ..common.tool_write_context import ToolWriteContextUnavailable, tool_write_claim_scope
+from ..concurrency.daemon_executor import DeferredCall
+from ..concurrency.lease_scheduler import LEASE_TICKS, RenewalRetryBudget, try_submit_renewal
 from ..concurrency.restart_gate import tool_execution_admission
 from ..contracts.effect_settlement import (
     classify_effect_settlement,
@@ -112,6 +116,8 @@ class ToolOperationExecutionRequest:
     operation_attempt_id: str = ""
     redacted_input: dict[str, Any] | None = None
     settled_effect_outcome: str = ""
+    # 宿主已解析的 owner 根仅用于公平续租调度，不能授予操作权。
+    renewal_owner_root: Path | None = None
 
 
 @fast_frozen
@@ -1054,68 +1060,117 @@ def _completion_persistence_unknown_result(
 
 # LLM: 续租线程只运输同一活context/claim；actual异常槽只回传原对象，不是状态账；handler已有typed优先保原物理身份，否则原join后抛槽，普通故障不改结果。
 # 函数用途: 执行长handler并沿原周期续租；不因线程或来源未知清掉原操作责任。
+_RENEWAL_UNCERTAIN_ERRORS = (
+    RequestExecutionOutcomeUncertainError,
+    BoundedCallExitUnconfirmedError,
+    RequestExecutionContextUnavailable,
+    ToolWriteContextUnavailable,
+)
+
+
+class _ToolLeaseRenewal:
+    """共享时钟仅派发；真正续租仍在原操作上下文中串行执行。"""
+
+    def __init__(self, renew, record, owner_root: Path | None) -> None:
+        self.renew = renew
+        self.record = record
+        self.owner_key = owner_root if owner_root is not None else record.owner_id
+        self.context = copy_context()
+        remaining = max(0.0, float(record.lease_expires_at or 0) - time.time())
+        self.interval = max(0.5, remaining / 2.0)
+        self.gate = threading.Lock()
+        self.pending = None
+        self.active = None
+        self.stopped = False
+        self.retry = RenewalRetryBudget()
+
+    def _schedule_locked(self, delay: float) -> None:
+        self.pending = DeferredCall(self._submit)
+        LEASE_TICKS.start(self.pending, delay)
+
+    def start(self) -> None:
+        with self.gate:
+            self._schedule_locked(self.interval)
+
+    def _submit(self) -> None:
+        with self.gate:
+            self.pending = None
+            if self.stopped:
+                return
+            try:
+                self.active = try_submit_renewal(
+                    self.owner_key, self.context.copy().run, self._tick,
+                )
+            except (RuntimeError, OSError):
+                logger.warning("tool operation lease renewal dispatch stopped", exc_info=True)
+                return
+            if self.active is None:
+                self._schedule_locked(self.retry.next_delay(self.interval))
+
+    def _tick(self) -> BaseException | None:
+        # 领取 Future 和停止可能交错，只有经过本闸门才允许访问原权威。
+        with self.gate:
+            if self.stopped:
+                return None
+        record = self.record
+        try:
+            self.renew(
+                operation_id=record.operation_id,
+                holder_id=record.holder_id,
+                lease_expires_at=time.time() + self.interval * 2 + 5,
+                owner_id=record.owner_id,
+                run_id=record.run_id,
+            )
+        except _RENEWAL_UNCERTAIN_ERRORS as error:
+            return error
+        except Exception:  # noqa: BLE001 - 普通续租失败后让原租约自然过期
+            logger.warning("tool operation lease renewal stopped", exc_info=True)
+        else:
+            with self.gate:
+                if not self.stopped:
+                    self.retry.reset()
+                    self._schedule_locked(self.interval)
+        return None
+
+    def stop(self) -> BaseException | None:
+        with self.gate:
+            self.stopped = True
+            if self.pending is not None:
+                self.pending.cancel()
+                self.pending = None
+            active, self.active = self.active, None
+        if active is None or active.cancel():
+            return None
+        try:
+            return active.result(timeout=5)
+        except FutureTimeoutError:
+            logger.warning("tool operation lease renewal is still in flight after handler exit")
+            return None
+
+
 def _invoke_with_lease_renewal(
     request: ToolOperationExecutionRequest,
     claim: ToolOperationClaim,
 ) -> ToolHandlerOutcome:
-    """invoke 期间续租守护线程（seq 258 #1：renew 生产调用链）。
-
-    长 handler（进程执行/等待）阻塞超过 lease 时，另一请求会按 lease 过期把
-    本 EXECUTING 行标 UNKNOWN 并释放锁 → 竞态抢锁。续租线程在 lease 过半前
-    滚动续租（holder CAS + workspace_epoch CAS 由 store 原语保证），invoke
-    一返回立即停止。普通续租失败仍只让锁自然过期；四类实际来源未结
-    必须交回宿主，handler 自身已报未结时保其原对象和物理身份。LOCAL store
-    无续租契约（结构化信号）→ 行为不变。
-    """
     renew = getattr(request.store, "renew_tool_operation_lease", None)
     if not callable(renew):
         return request.invoke()
-    record = claim.record
-    remaining = max(0.0, float(record.lease_expires_at or 0) - time.time())
-    interval = max(0.5, remaining / 2.0)
-    stop = threading.Event()
-    uncertain_errors = []
-
-    # LLM: actual类型在同一次原handler寿命内回传；无关续租异常仍只停线程，不按error_code分类。
-    # 函数用途: 在捕获的原上下文续租，保存精确未结对象供原调用者处理。
-    def renew_loop() -> None:
-        while not stop.wait(interval):
-            try:
-                renew(
-                    operation_id=record.operation_id,
-                    holder_id=record.holder_id,
-                    lease_expires_at=time.time() + interval * 2 + 5,
-                    owner_id=record.owner_id,
-                    run_id=record.run_id,
-                )
-            except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                    RequestExecutionContextUnavailable, ToolWriteContextUnavailable) as error:
-                uncertain_errors.append(error)
-                return
-            except Exception:  # noqa: BLE001 - 普通续租失败只停线程，不影响 handler
-                logger.warning("tool operation lease renewal stopped", exc_info=True)
-                return
-
-    context = copy_context()
-    thread = threading.Thread(target=context.run, args=(renew_loop,), daemon=True)
-    thread.start()
+    renewal = _ToolLeaseRenewal(renew, claim.record, request.renewal_owner_root)
+    renewal.start()
     primary_uncertain = None
     try:
         return request.invoke()
-    except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-            RequestExecutionContextUnavailable, ToolWriteContextUnavailable) as error:
-        # handler已有原未结时保其对象，尤其不能丢物理call_id而改报续租的门前拒绝。
+    except _RENEWAL_UNCERTAIN_ERRORS as error:
         primary_uncertain = error
         raise
     finally:
-        stop.set()
-        thread.join(timeout=5)
-        if uncertain_errors:
+        renewal_error = renewal.stop()
+        if renewal_error is not None:
             if primary_uncertain is None:
-                raise uncertain_errors[0]
-            # secondary只作异常链旁证，保已有链和原handler类型/物理身份，不变成新的拒绝或完成事实。
-            if primary_uncertain.__context__ is None and uncertain_errors[0] is not primary_uncertain:
-                primary_uncertain.__context__ = uncertain_errors[0]
+                raise renewal_error
+            # 原 handler 的物理身份优先，续租未结仅补原异常链。
+            if primary_uncertain.__context__ is None and renewal_error is not primary_uncertain:
+                primary_uncertain.__context__ = renewal_error
 
 
 def _operation_status_for_result(result: ToolHandlerOutcome) -> str:

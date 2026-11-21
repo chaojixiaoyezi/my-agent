@@ -8,6 +8,7 @@ import fnmatch
 import hashlib
 import heapq
 import json
+import logging
 import os
 import stat
 import threading
@@ -18,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
+from ..concurrency.daemon_executor import (
+    DeferredCall,
+    DurableDaemonThreadPoolExecutor,
+    SharedDeferredCalls,
+)
 from ..contracts.error_taxonomy import ERROR_CONTRACTS
 from .models import ToolFailureStage, ToolHandlerOutcome
 
@@ -198,30 +204,56 @@ def _scan_budget_details(tool, state) -> dict[str, object]:
     }
 
 
+_DISCOVERY_DEADLINES = SharedDeferredCalls("discovery-deadline")
+_DISCOVERY_STOPS = DurableDaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="discovery-stop")
+_DISCOVERY_DEADLINE_CAPACITY = 256
+_DISCOVERY_DEADLINE_SLOTS = threading.BoundedSemaphore(_DISCOVERY_DEADLINE_CAPACITY)
+
+
 @contextmanager
 def _discovery_process_budget(process, state, stop, *, on_timeout=None):
-    """截止时只终止本次原生进程；管道仍由消费线程关闭，退出前回收看门线程。"""
+    """期限堆只提交短通知，实际停止与原子进程回收仍由原回调负责。"""
     if state is None:
         yield
         return
+    if not _DISCOVERY_DEADLINE_SLOTS.acquire(blocking=False):
+        stop(process)
+        raise RuntimeError("DISCOVERY_DEADLINE_CAPACITY: original process stop requested; retry discovery later")
+    gate = threading.Lock()
+    closed = False
+    assigned = None
 
     def expire():
-        if process.poll() is not None:
-            return
-        _mark_scan_timeout(state, 'rg_time_limit')
-        if on_timeout is not None:
-            on_timeout()
-        stop(process)
+        try:
+            if process.poll() is not None:
+                return
+            _mark_scan_timeout(state, 'rg_time_limit')
+            if on_timeout is not None:
+                on_timeout()
+            stop(process)
+        except Exception:
+            logging.getLogger(__name__).exception("DISCOVERY_TIMEOUT_STOP_FAILED")
 
-    remaining = max(0.0, _FALLBACK_SCAN_MAX_SECONDS - (time.monotonic() - state.started_at))
-    timer = threading.Timer(remaining, expire)
-    timer.daemon = True
-    timer.start()
+    def submit_expiry():
+        nonlocal assigned
+        with gate:
+            if not closed:
+                assigned = _DISCOVERY_STOPS.submit(expire)
+
+    handle = DeferredCall(submit_expiry)
     try:
+        remaining = max(0.0, _FALLBACK_SCAN_MAX_SECONDS - (time.monotonic() - state.started_at))
+        _DISCOVERY_DEADLINES.start(handle, remaining)
         yield
     finally:
-        timer.cancel()
-        timer.join()
+        try:
+            with gate:
+                closed = True
+            handle.cancel()
+            if assigned is not None:
+                assigned.result()
+        finally:
+            _DISCOVERY_DEADLINE_SLOTS.release()
 
 
 # LLM: 发现入口不继承直接读取链接的语义；逐级lstat只是变化检测，不声称原子文件系统快照。

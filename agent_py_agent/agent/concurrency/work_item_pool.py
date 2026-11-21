@@ -262,6 +262,45 @@ class WorkItemObservation:
         return self.exited()
 
 
+class ParkedFutureGroup:
+    """等待原 Future 和选填的物理句柄；最后一项结清时只发一次唤醒。"""
+
+    def __init__(self, futures, *, worker_for=None):
+        self.deadline = None
+        self._gate = threading.Lock()
+        self._pending = len(futures)
+        self._callback = None
+        for future in futures:
+            worker = worker_for(future) if worker_for is not None else None
+            if worker is None:
+                future.add_done_callback(self._settled)
+            else:
+                worker.add_settled_callback(lambda future=future: future.add_done_callback(self._settled))
+
+    def _settled(self, _future) -> None:
+        with self._gate:
+            self._pending -= 1
+            if self._pending:
+                return
+            callback, self._callback = self._callback, None
+        if callback is not None:
+            callback()
+
+    def exited(self) -> bool:
+        with self._gate:
+            return self._pending == 0
+
+    def ready(self) -> bool:
+        return self.exited() or (self.deadline is not None and time.monotonic() >= self.deadline)
+
+    def notify_when_ready(self, callback) -> None:
+        with self._gate:
+            if self._pending:
+                self._callback = callback
+                return
+        callback()
+
+
 # 类用途: 复用线程、从不排队的工作项池。
 class WorkItemPool:
     def __init__(self, name: str, *, max_threads: int) -> None:
@@ -273,6 +312,19 @@ class WorkItemPool:
         self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_threads, thread_name_prefix=name)
         self._executor._work_queue = self._queue
         self._lock = threading.Lock()
+        self._overflow_active = 0
+        self._overflow_started = 0
+        self._overflow_high_water = 0
+
+    def capacity_snapshot(self) -> dict[str, int]:
+        """可供准入判断的聚合容量；只观察实际运行的一次性线程。"""
+        with self._lock:
+            return {
+                "max_threads": self.max_threads,
+                "overflow_active": self._overflow_active,
+                "overflow_started": self._overflow_started,
+                "overflow_high_water": self._overflow_high_water,
+            }
 
     # 函数用途: 建一个尚不可运行的工作项句柄（PREPARED）；调用 start 前没有任何线程能拿到它。
     def prepare(self, fn: Callable[[], object], /, *, context: contextvars.Context,
@@ -311,7 +363,7 @@ class WorkItemPool:
     # 函数用途: 在新的一次性守护线程上运行工作项。
     def _start_one_shot(self, handle: WorkItemHandle) -> None:
         kwargs = {"context": contextvars.Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
-        thread = threading.Thread(target=_run_item, args=(handle,), name=f"{self.name}-overflow", daemon=True,
+        thread = threading.Thread(target=self._run_overflow, args=(handle,), name=f"{self.name}-overflow", daemon=True,
                                   **kwargs)
         try:
             thread.start()
@@ -320,11 +372,24 @@ class WorkItemPool:
                 raise
 
 
+    def _run_overflow(self, handle: WorkItemHandle) -> None:
+        with self._lock:
+            self._overflow_active += 1
+            self._overflow_started += 1
+            self._overflow_high_water = max(self._overflow_high_water, self._overflow_active)
+        try:
+            _run_item(handle)
+        finally:
+            with self._lock:
+                self._overflow_active -= 1
+
+
 MODEL_CALL_POOL = WorkItemPool("my-agent-model-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
 TOOL_WAIT_POOL = WorkItemPool("my-agent-tool-wait-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
 
 __all__ = [
     "MODEL_CALL_POOL",
+    "ParkedFutureGroup",
     "TOOL_WAIT_POOL",
     "WORK_ITEM_POOL_MAX_THREADS_COUNT",
     "WorkItemHandle",
