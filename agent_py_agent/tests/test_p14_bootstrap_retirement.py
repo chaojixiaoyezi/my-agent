@@ -1,75 +1,46 @@
-"""从隔离的生产启动入口检查上代排空、进程身份和锁范围。"""
+"""真实启动入口与规范上一代证据的隔离组合回归。"""
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
-import time
+from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.daemon_metadata import process_identity_is_live
-
-_GATEWAY_CHILD = """
-import json
-import os
-import sys
-from pathlib import Path
-
 from agent_py_agent.agent.gateway_parts import io
+from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+    build_process_identity,
+    process_identity_is_live,
+)
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
+from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
 from agent_py_agent.cli import gateway_process
-from agent_py_agent.cli.parser import build_parser
-
-config, workspace, output, mode = sys.argv[1:]
-observed = {}
-
-def observe_service(context, **_):
-    paths = context.paths
-    observed.update(root=str(paths.root), pid=os.getpid(),
-                    drained=io.gateway_lock_writers_drained(paths),
-                    running=io.read_json_file(paths.state)["status"])
-    if mode == "replacement":
-        lock = paths.root / "coordinator.lock"
-        original = lock.with_name("fixture-original-coordinator.lock")
-        lock.replace(original)
-        try:
-            lock.touch(mode=0o600)
-            observed["replacement_drained"] = io.gateway_lock_writers_drained(paths)
-        finally:
-            lock.unlink()
-            original.replace(lock)
-    request_id = f"bootstrap-proof-turn-{os.getpid()}"
-    source = paths.processing / (request_id + ".json")
-    io.write_json_file_atomic(source, {"id": request_id, "kind": "ask", "status": "processing", "turn_phase": "open"})
-    terminalize_gateway_request_file(
-        paths, source, paths.done, request_id,
-        terminal_response={"id": request_id, "status": "done", "ok": True},
-    )
-    transition = io._turn_transition_path(paths, request_id)
-    observed["sidecar"] = transition.with_name(transition.name + ".lock").exists()
-    observed["terminal"] = (paths.terminal / source.name).is_file()
-    stop = gateway_process._write_gateway_stop_request(paths, reason="isolated Phase 1.4 bootstrap proof", target_pid=os.getpid())
-    assert stop is not None
-    return {"summary": "isolated bootstrap proof", "stop_request": stop}
-
-gateway_process._run_gateway_service_loop = observe_service
-args = build_parser().parse_args(["--config", config, "gateway", "run", "--workspace-root", workspace])
-code = gateway_process.cmd_gateway_run(args)
-assert code == 0, code
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-paths = gateway_paths_from_root(Path(observed["root"]))
-observed["scope_after_exit"] = io.gateway_lock_writers_drained(paths)
-observed["stop"] = io.read_json_file(paths.state)["standalone_stop"]
-Path(output).write_text(json.dumps(observed))
-if mode == "stay-alive":
-    sys.stdin.readline()
-"""
+from agent_py_agent.cli.common import frozen_gateway_arguments
+from agent_py_agent.cli.gateway_coordinated_run import _cold_gateway_paths
 
 
-@pytest.fixture
-def private_gateway(tmp_path):
+def _predecessor_stop(paths, identity, *, drained=True):
+    # 观察的进程身份是真实的。旧进程的软件停止字段由夹具填入精确的原合同，
+    # 让四种启动场景不依赖为每一项测试都重新导入整个 Gateway。
+    fact = {
+        "schema_version": STANDALONE_STOP_SCHEMA, "root": str(paths.root),
+        "started_at": 1.0, "status": "stopped", "termination_kind": "planned_stop",
+        "process_identity": identity, "blockers": [],
+        "cleanup": {"drain_complete": drained, "alive_threads": [], "surviving_background_sessions": 0},
+        "sources": {"digest": "0" * 64, "open_model_calls": 0},
+    }
+    io.write_json_file_atomic(paths.state, {
+        "standalone_stop": fact, "started_at": fact["started_at"], "status": "stopped",
+        "termination_kind": "planned_stop", "process_identity": identity, "pid": identity["pid"],
+        "worker_count": 0, "exit_code": 0,
+    })
+
+
+@pytest.mark.skipif(os.name == "nt", reason="实际 inode 替换验证使用 POSIX 文件锁")
+@pytest.mark.parametrize("predecessor", ["fresh", "dead", "live", "lost-state", "unproved-cleanup"])
+def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, monkeypatch, predecessor):
     home = tmp_path / "agent-home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -79,75 +50,73 @@ def private_gateway(tmp_path):
         "gateway_port: 0\ngateway_worker_process_count: 0\nmodel_backend: echo\n",
         encoding="utf-8",
     )
-    env = {**os.environ, "MY_AGENT_HOME": str(home), "PYTHONSAFEPATH": "1"}
-    env.pop("MY_AGENT_DAEMON_LOG_PATH", None)
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    monkeypatch.delenv("MY_AGENT_DAEMON_LOG_PATH", raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    from agent_py_agent.cli.gateway_host_guard import HOSTING_GATEWAY_PID_ENV
 
-    def start(name, mode="normal"):
-        output = tmp_path / f"{name}.json"
-        cmd = [sys.executable, "-c", _GATEWAY_CHILD, str(config), str(workspace), str(output), mode]
-        return subprocess.Popen(cmd, env=env, text=True, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE), output
+    monkeypatch.setenv(HOSTING_GATEWAY_PID_ENV, str(os.getpid()))
+    args = Namespace(config=config, workspace_root=str(workspace))
+    paths = _cold_gateway_paths(frozen_gateway_arguments(args))
+    child = None
+    observed = {}
 
-    return start
-
-
-def _reap(process, input_text=None):
-    try:
-        stdout, stderr = process.communicate(input=input_text, timeout=30)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        stdout, stderr = process.communicate(timeout=5)
-        pytest.fail(f"隔离 Gateway 未退出\n{stdout}\n{stderr}")
-    assert process.returncode == 0, stderr
-
-
-def _observe_active_process(process, output):
-    deadline = time.monotonic() + 20
-    while not output.is_file() and process.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    if not output.is_file():
-        _reap(process, "\n")
-        pytest.fail("无法捕捉隔离 Gateway 的正常停机原证据")
-    return json.loads(output.read_text())
-
-
-@pytest.mark.parametrize("predecessor", ["dead", "live", "lost-state", "unproved-cleanup"])
-def test_standalone_bootstrap_retirement_uses_original_stop_evidence(private_gateway, predecessor):
-    from pathlib import Path
-
-    first, original_path = private_gateway("first", "stay-alive" if predecessor == "live" else "normal")
-    try:
-        if predecessor == "live":
-            original = _observe_active_process(first, original_path)
-        else:
-            _reap(first)
-            original = json.loads(original_path.read_text())
-        assert not original["drained"] and original["sidecar"] and original["terminal"]
-        assert not original["scope_after_exit"] and original["running"] == "running"
-        original_stop = original["stop"]
-        identity = original_stop["process_identity"]
-        assert identity["pid"] == first.pid
-        assert original_stop["cleanup"]["drain_complete"] is True
-        assert original_stop["blockers"] == []
-        assert process_identity_is_live(identity) is (predecessor == "live")
-
-        state_path = Path(original["root"]) / "gateway_state.json"
-        if predecessor == "lost-state":
-            state_path.unlink()
-        if predecessor == "unproved-cleanup":
-            state = json.loads(state_path.read_text())
-            state["standalone_stop"]["cleanup"]["drain_complete"] = False
-            state_path.write_text(json.dumps(state))
-        second, successor_path = private_gateway("second", "replacement" if predecessor == "dead" else "normal")
-        _reap(second)
-        successor = json.loads(successor_path.read_text())
-        assert successor["pid"] == second.pid and successor["pid"] != original["pid"]
-        assert successor["running"] == "running" and successor["terminal"]
-        assert successor["drained"] is (predecessor == "dead")
-        assert successor["sidecar"] is (predecessor != "dead")
-        assert not successor["scope_after_exit"]
+    def observe_service(context, **_):
+        assert context.paths == paths
+        assert io.read_json_file(paths.state)["status"] == "running"
+        observed["drained"] = io.gateway_lock_writers_drained(paths)
         if predecessor == "dead":
-            assert not successor["replacement_drained"]
+            lock = paths.root / "coordinator.lock"
+            original = lock.with_name("fixture-original-coordinator.lock")
+            lock.replace(original)
+            try:
+                lock.touch(mode=0o600)
+                assert not io.gateway_lock_writers_drained(paths)
+            finally:
+                lock.unlink()
+                original.replace(lock)
+            assert io.gateway_lock_writers_drained(paths)
+
+        request_id = "bootstrap-proof-turn"
+        source = paths.processing / (request_id + ".json")
+        io.write_json_file_atomic(source, {"id": request_id, "kind": "ask", "status": "processing", "turn_phase": "open"})
+        terminalize_gateway_request_file(
+            paths, source, paths.done, request_id,
+            terminal_response={"id": request_id, "status": "done", "ok": True},
+        )
+        transition = io._turn_transition_path(paths, request_id)
+        observed["sidecar"] = transition.with_name(transition.name + ".lock").exists()
+        assert (paths.terminal / source.name).is_file()
+        stop = gateway_process._write_gateway_stop_request(
+            paths, reason="isolated Phase 1.4 bootstrap proof", target_pid=os.getpid(),
+        )
+        assert stop is not None
+        return {"summary": "isolated bootstrap proof", "stop_request": stop}
+
+    monkeypatch.setattr(gateway_process, "_run_gateway_service_loop", observe_service)
+    try:
+        if predecessor != "fresh":
+            child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+            identity = build_process_identity(child.pid)
+            assert process_identity_is_live(identity) is True
+            _predecessor_stop(paths, identity, drained=predecessor != "unproved-cleanup")
+            if predecessor != "live":
+                child.communicate(timeout=10)
+                assert child.returncode == 0
+                assert process_identity_is_live(identity) is False
+            if predecessor == "lost-state":
+                paths.state.unlink()
+        assert gateway_process.cmd_gateway_run(args) == 0
+        assert observed == {"drained": predecessor == "dead", "sidecar": predecessor != "dead"}
+        assert not io.gateway_lock_writers_drained(paths)
+        stop = io.read_json_file(paths.state)["standalone_stop"]
+        assert stop["process_identity"]["pid"] == os.getpid()
+        assert stop["cleanup"]["drain_complete"] is True
+        assert stop["blockers"] == []
     finally:
-        if first.poll() is None:
-            _reap(first, "\n")
+        if child is not None and child.poll() is None:
+            try:
+                child.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
