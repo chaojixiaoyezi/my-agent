@@ -11,7 +11,6 @@ from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
 
-from ..backends.errors import ProviderTimeoutError
 from ..concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
@@ -145,9 +144,8 @@ class _RequestContinuation:
                     self.outcome = self.parked.try_result()
                 if self.outcome is None:
                     return
-                error = self.outcome.exc
-                if not self.recorded_failure and isinstance(error, (ProviderTimeoutError, InterruptedError)):
-                    phase = "stop" if isinstance(error, InterruptedError) else "timeout"
+                phase = self.outcome.guard_outcome
+                if phase and not self.recorded_failure:
                     if not self._record(phase):
                         return
                     self.recorded_failure = True
