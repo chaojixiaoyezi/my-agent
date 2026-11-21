@@ -324,6 +324,9 @@ class _FakeService:
     def current_roster_identity(self, agent_id, actor):
         return next((row for row in self.rows if row["agent_id"] == agent_id), None)
 
+    def read_view_index_paths(self):
+        return (self.store.storage.root / ".published-index",)
+
     def _space(self, space_id, actor):
         if space_id in self.revoked:
             raise PermissionError("BUSINESS_ACCESS_DENIED")
@@ -651,3 +654,22 @@ def test_read_view_export_cannot_evict_another_owner_for_owner_budget(tmp_path, 
     assert view._export_path("b", owner="owner-b").is_file()
     assert not view._export_path("a-old", owner="owner-a").exists()
     assert view._export_path("a-latest", owner="owner-a").is_file()
+
+
+def test_roster_view_rebuilds_when_projection_advances_without_canonical_write(tmp_path):
+    service, services, actor, rows, calls, _ = _roster(tmp_path)
+    published, = service.read_view_index_paths()
+
+    def projected(_params, projection_only):
+        assert projection_only
+        calls.append(1)
+        return {"items": list(rows), "next_cursor": None,
+                "coverage": "complete" if published.exists() else "stale"}
+
+    def query():
+        return business_api._business_view_call(services, service, "background_agents.list", {"limit": 50}, actor, projected)
+
+    assert _wait_until(lambda: query()["read_view"]["state"] == "stale")
+    published.write_bytes(b"published")
+    assert _wait_until(lambda: query()["read_view"]["state"] == "ready")
+    assert len(calls) == 2

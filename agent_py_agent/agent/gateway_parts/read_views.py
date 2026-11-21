@@ -46,6 +46,7 @@ class ViewSnapshot:
     applied_seq: int
     published_at: float
     built_monotonic: float
+    published_monotonic: float
     coverage: str = "complete"
     stamp: object = None
 
@@ -180,7 +181,7 @@ class ReadView:
     def _stale(self, entry: _Scope, snapshot: ViewSnapshot) -> bool:
         if snapshot.applied_seq < entry.write_seq:
             return True
-        if time.monotonic() - snapshot.built_monotonic >= self.refresh_interval_seconds:
+        if time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
             return True
         return entry.stamp is not None and _safe_stamp(entry.stamp) != snapshot.stamp
 
@@ -309,7 +310,7 @@ class ReadView:
                 generation = self._generation if changed else current.generation
                 current = entry.snapshot = ViewSnapshot(
                     encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
-                    built_monotonic=started, coverage=str(coverage or "complete"), stamp=stamp)
+                    built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
                 publish = changed and current.coverage == 'complete'
                 if self._defer_export and publish:
                     self._dirty[entry.key] = None
@@ -466,7 +467,7 @@ class ReadView:
                 return
             entry.snapshot = ViewSnapshot(
                 encoded=encoded, owner=entry.owner, generation=0, applied_seq=0,
-                published_at=published_at, built_monotonic=_NEVER,
+                published_at=published_at, built_monotonic=_NEVER, published_monotonic=_NEVER,
                 coverage=str(payload.get("coverage") or "complete"), stamp=None)
             self._published.notify_all()
 

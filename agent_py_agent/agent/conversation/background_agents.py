@@ -157,6 +157,10 @@ class BackgroundAgentService:
     def _index(self):
         return background_agent_index(self.store)
 
+    def read_view_index_paths(self):
+        """分页维护的原发布文件参与 Gateway 快照水位，即使规范目录未再变化。"""
+        return self._index().path, self.store.session_tasks._list_index().path
+
     def _publish(self, thread):
         self._index().publish(self.store.storage.thread_path(thread.thread_id))
         return thread
