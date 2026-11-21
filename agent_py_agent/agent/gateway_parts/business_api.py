@@ -595,6 +595,7 @@ class BusinessServices:
                 resource_provider = owner_model_activity_provider(self.owner_home, self.owner_id)
             self.projection = DefaultBusinessObservationService(self.owner_home, owner_id=self.owner_id,
                 store=self.host.conversation_store, runtime=runtime,
+                projection_only=getattr(self.host, 'business_read_view', None) is not None,
                 readers=default_observation_readers(self.owner_home, self.owner_id, self.host.conversation_store, runtime,
                     resource_provider=resource_provider,
                     workspace_task_path_template=getattr(self.host.config, 'workspace_task_path_template', None)))

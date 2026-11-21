@@ -656,12 +656,14 @@ def source_after(request, revision):
 class BusinessObservationService:
     # LLM: 观察只借原mode=ro连接及其有界busy等待，不复用C短写的existing_only零等待模式；不建库或迁移。
     # 函数用途: 绑定同owner原事实源，让并发事件写入的短锁不会中断查询与SSE复核。
-    def __init__(self, owner_root, *, owner_id, store=None, runtime=None, readers=None, cursor_key=None, scope_provider=None):
+    def __init__(self, owner_root, *, owner_id, store=None, runtime=None, readers=None, cursor_key=None, scope_provider=None,
+                 projection_only=False):
         self.owner_id = owner_id
         self.owner_root, self.store = Path(owner_root).absolute(), store
         self.runtime = RuntimeRepository(runtime.db_path, read_only=True) if runtime is not None else None
         self.readers = dict(readers or {})
         self.scope_provider = scope_provider
+        self.projection_only = projection_only
         self._cursor_key = cursor_key if cursor_key is not None else os.urandom(32)
         if type(self._cursor_key) is not bytes or len(self._cursor_key) < 32:
             raise ValueError('cursor key requires 32 host bytes')
@@ -1099,10 +1101,15 @@ class BusinessObservationService:
             request = source_page or ObservationSourcePage()
             cursor = request.position.get('cursor') if request.position else None
             page = self.store.session_tasks.list_page(limit=request.limit, cursor=cursor,
-                target_thread_id=params.get('filter', {}).get('agent_id'))
+                target_thread_id=params.get('filter', {}).get('agent_id'),
+                **({'projection_only': True} if self.projection_only else {}))
             if page['coverage'] == 'expired':
                 raise BusinessError('CURSOR_EXPIRED')
             tasks, errors, coverage = page['items'], list(page['load_errors']), page['coverage']
+            if coverage in {'initializing', 'unavailable'}:
+                coverage = 'unknown'
+            elif coverage == 'stale':
+                coverage = 'partial'
             if page['next_cursor'] is not None:
                 next_position = {'cursor': page['next_cursor']}
         rows = []
@@ -1363,7 +1370,8 @@ class BusinessObservationService:
         from .background_agents import background_agent_index
         from .models import ConversationThread
 
-        page = background_agent_index(self.store).page(limit=100, filter_key=self.owner_id)
+        page = background_agent_index(self.store).page(limit=100, filter_key=self.owner_id,
+                                                       **({'projection_only': True} if self.projection_only else {}))
         threads = {value['thread_id']: ConversationThread.from_dict(value) for value in page['items']}
         incomplete = bool(page['load_errors']) or page['coverage'] != 'complete'
         requested = {row.thread_id for row in executions if row.thread_id}
