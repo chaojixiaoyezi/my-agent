@@ -18,13 +18,12 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServerParams,
 )
 from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
+from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-from agent_py_agent.agent.gateway_parts.queue_service import (
-    ensure_gateway_folders,
-    gateway_terminal_exists,
-)
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_continuation import read_model_wait_closeout
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
@@ -67,6 +66,11 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
                                 gateway_http_max_request_workers=128, gateway_http_control_lane_workers=2,
                                 request_timeout=120, prompt_files=[])
     agent = SimpleAgent(configuration, tmp_path / "ws")
+    profile_id = "60664404-af4b-42c6-823a-6d746796912a"
+    execute_model_profile_operation(agent, "add", {"profile_id": profile_id, "profile": {
+        "model_backend": "echo", "model_name": "isolated-echo", "transport": "offline", "capability": "agentic",
+    }})
+    execute_model_profile_operation(agent, "set_default", {"profile_id": profile_id})
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
     run_context = GatewayRunContext(agent, paths, tmp_path / "config.yaml")
@@ -111,7 +115,10 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         assert status < 300 and accepted.get("request_id"), accepted
         rid = accepted["request_id"]
         path = paths.processing / f"{rid}.json"
-        assert entered.wait(30), accepted
+        if not entered.wait(30):
+            observed = {p.name: p.read_text() for d in (paths.inbox, paths.processing, paths.responses)
+                        for p in (d / path.name,) if p.is_file()}
+            raise AssertionError(("provider_not_entered", accepted, observed, loop.is_alive()))
         dispatcher, = dispatchers
         assert dispatcher._continuations is not None
         assert dispatcher._continuations._ready_executor is dispatcher._ready_executor
