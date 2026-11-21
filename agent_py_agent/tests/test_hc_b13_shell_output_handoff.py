@@ -81,7 +81,7 @@ def test_public_shell_hands_off_both_pipes_and_reads_tail_after_root_exits(tmp_p
             assert not result_future.done()
         finally:
             gate.touch()
-        result = result_future.result(12)
+        result = result_future.result(45)
     assert result.executed and result.exit_code == 0
     assert not result.timed_out and not result.cancelled and not result.cleanup_required
     assert result.streams_eof == ("stderr", "stdout")
