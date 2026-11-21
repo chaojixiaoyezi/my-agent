@@ -258,20 +258,60 @@ def _assert_no_pending_batch(root, *, dir_fd=None):
     raise AssetCatalogPending()
 
 
+def _monitor_catalog_stamp(root):
+    root_stamp = _directory_stamp(root, ())
+    if root_stamp is None:
+        return None, None, None
+    _assert_no_pending_batch(root)
+    directories = _directory_stamp(root, ('data', 'monitors'))
+    files = []
+    for parts in (('data', 'scheduler', 'store.json'), ('data', 'business_v13', 'monitor_rules.json')):
+        try:
+            directory = _verify_directory_beneath(root, parts[:-1])
+            info = (directory / parts[-1]).lstat()
+        except FileNotFoundError:
+            files.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NoFollowPathError('监控目录来源不是单链接普通文件')
+        files.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
+    signature = (directories, *files) if directories is not None or any(files) else None
+    return root_stamp[:2], signature, asset_generation_marker(root)
+
+
 def _catalog_entry(root, kind):
     with _CATALOG_LOCK:
         return _CATALOG_SNAPSHOTS.get((root, kind))
 
 
-def _catalog_is_current(root, entry, stamp):
+def _catalog_is_current(root, entry, stamp, *, kind):
     if entry is None or time.monotonic() - entry[2] >= _CATALOG_REVALIDATE_SECONDS:
         return False
     saved = entry[0]
     if saved == stamp:
         return True
+    if kind == 'monitor':
+        return False  # 监控 badge 也依赖独立的调度器定义和绑定签名。
     # 写者仍在根锁内时允许同一实际目录的旧已提交视图，避免所有读者挤入冷构建。
     return (saved[0] == stamp[0] and saved[1] is not None and stamp[1] is not None
             and saved[1][:2] == stamp[1][:2] and asset_writer_holds_generation(root, saved[2]))
+
+
+def _committed_catalog_rows(root, kind, stamp):
+    if stamp[1] is None:
+        return ()
+    entry = _catalog_entry(root, kind)
+    if _catalog_is_current(root, entry, stamp, kind=kind):
+        return entry[1]
+    _request_catalog_refresh(root, kind)
+    if entry is not None:
+        raise AssetCatalogStale()
+    raise AssetCatalogInitializing()
+
+
+def committed_monitor_badges(root):
+    rows = _committed_catalog_rows(root, 'monitor', _monitor_catalog_stamp(root))
+    return [_catalog_row(row) for row in rows[:_CATALOG_PAGE_ROWS]]
 
 
 def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
@@ -444,14 +484,14 @@ class WorkspaceAssetOverlay:
         if stamp[1] is None:
             return ()
         entry = _catalog_entry(root, kind)
-        if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
+        if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp, kind=kind):
             return entry[1]
         with _list_build_lock((root, kind)):
             stamp = _catalog_stamp(root, kind)
             if stamp[1] is None:
                 return ()
             entry = _catalog_entry(root, kind)
-            if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp):
+            if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp, kind=kind):
                 return entry[1]
             rows, observed = _load_complete_catalog(root, kind, excluded)
             if not excluded and _catalog_stamp(root, kind) == observed:
@@ -495,16 +535,8 @@ class WorkspaceAssetOverlay:
             raise ValueError('未知资产kind')
         found = {}
         for root, layer in self._layers():
-            stamp = _catalog_stamp(root, asset_kind)
-            if stamp[1] is None:
-                continue
-            entry = _catalog_entry(root, asset_kind)
-            if not _catalog_is_current(root, entry, stamp):
-                _request_catalog_refresh(root, asset_kind)
-                if entry is not None:
-                    raise AssetCatalogStale()
-                raise AssetCatalogInitializing()
-            for row in entry[1][:_CATALOG_PAGE_ROWS]:
+            rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
+            for row in rows[:_CATALOG_PAGE_ROWS]:
                 if row['id'] not in found:
                     found[row['id']] = row, layer
             if len(found) > _CATALOG_PAGE_ROWS:
@@ -585,7 +617,8 @@ def _refresh_catalogs():
         except StopIteration as done:
             rows, observed, complete = done.value
             try:
-                if _catalog_stamp(root, kind) == observed:
+                current = _monitor_catalog_stamp(root) if kind == 'monitor' else _catalog_stamp(root, kind)
+                if current == observed:
                     _remember_catalog(root, kind, observed, rows, complete=complete)
             except (OSError, ValueError) as exc:
                 _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
@@ -605,7 +638,26 @@ def _capture_store_texts(view, names, *, read):
             for name in names for filename in (TRANSACTION_FILE, view.filename)}
 
 
+def _read_background_monitors(root):
+    from .monitor_adapter import _monitor_badge, _monitor_inventory
+
+    with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+        observed = _monitor_catalog_stamp(root)
+        jobs, identifiers = _monitor_inventory(root)
+    rows = []
+    for start in range(0, min(len(identifiers), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
+        page = identifiers[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
+        with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+            if _monitor_catalog_stamp(root) != observed:
+                raise AssetCatalogChanged()
+            rows.extend(_monitor_badge(root, identifier, jobs.get(identifier)) for identifier in page)
+        yield
+    return tuple(rows), observed, len(identifiers) <= _CATALOG_PAGE_ROWS
+
+
 def _read_background_catalog(root, kind):
+    if kind == 'monitor':
+        return (yield from _read_background_monitors(root))
     view = _store_view(root, kind)
     remaining = _CATALOG_COLD_MAX_BYTES
 

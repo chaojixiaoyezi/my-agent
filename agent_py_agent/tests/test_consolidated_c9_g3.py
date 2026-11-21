@@ -252,7 +252,7 @@ def test_inventory_preserves_same_call_skill_values_only_when_requested(tmp_path
     workspace.mkdir()
     agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home')), workspace)
     ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('entry', 'script', 'entry'), 'pass')
-    monkeypatch.setattr(monitor_adapter, 'list_monitor_descriptors', lambda *args: [])
+    monkeypatch.setattr(monitor_adapter, 'list_monitor_badges', lambda *args: [])
     entry = SimpleNamespace(stable_id='owner:skill:test', name='测试技能', description='公开名卡', source='owner')
     skill_snapshot = SimpleNamespace(owner_id=agent.home_paths.owner_id, workspace_root=str(workspace),
                                      enabled_entries=lambda: [entry])

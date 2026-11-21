@@ -113,6 +113,11 @@ def _jobs(owner_home, scheduler_jobs=()):
 # 函数用途: 列出本Owner监控标准字典，顺序按ID稳定，无资产时不写盘。
 def list_monitor_descriptors(owner_home, scheduler_jobs=()):
     home = Path(owner_home).absolute()
+    jobs, identifiers = _monitor_inventory(home, scheduler_jobs)
+    return [get_monitor_descriptor(home, identifier, jobs.get(identifier)) for identifier in identifiers]
+
+
+def _monitor_inventory(home, scheduler_jobs=()):
     jobs = {}
     for job in _jobs(home, scheduler_jobs):
         identifier = safe_asset_id(job['job_id'])
@@ -124,8 +129,24 @@ def list_monitor_descriptors(owner_home, scheduler_jobs=()):
     except FileNotFoundError:
         names = []
     identifiers = set(jobs) | {safe_asset_id(Path(name).stem) for name in names if name.endswith('.json')}
-    return [get_monitor_descriptor(home, identifier, jobs.get(identifier)) for identifier in sorted(identifiers)
-            if jobs.get(identifier, {}).get('status') != 'deleted']
+    return jobs, [identifier for identifier in sorted(identifiers)
+                  if jobs.get(identifier, {}).get('status') != 'deleted']
+
+
+def _monitor_badge(home, identifier, job):
+    binding = _read_object(home, ('data', 'monitors', identifier + '.json'))
+    if binding is not None and binding.get('id') != identifier:
+        raise ValueError('监控绑定ID不匹配')
+    if binding is None and job is None:
+        raise FileNotFoundError('监控不存在')
+    return _monitor_dict(home, identifier, binding or {}, job or {}, describe_version=_pinned_badge_version)
+
+
+def list_monitor_badges(owner_home):
+    """监控提示消费已核验摘要，不读取版本索引或当前资产内容。"""
+    from .workspace_assets import committed_monitor_badges
+
+    return committed_monitor_badges(Path(owner_home).absolute())
 
 
 # LLM: 默认查询保持只读；for_update仅锁内恢复并复制绑定，释放root后才投影/查询Store；ID校验及缺失/损坏语义不变。
@@ -188,7 +209,19 @@ def _schedule(job, binding):
 
 # LLM: AssetDescriptor负责类型及脱敏，revision来自绑定而非Scheduler；引用按绑定优先去重，仅提供拓扑不授执行权。
 # 函数用途: 合并监控调度和引用摘要，保留已持久化的资产版本。
-def _monitor_dict(home, identifier, binding, job):
+def _pinned_badge_version(home, target, pin):
+    return f'当前 v{pin}'
+
+
+def _describe_monitor_version(home, target, pin):
+    latest = latest_version(home, target['kind'], target['asset_id'])
+    projection = f'当前 v{pin} · 最新 v{latest["version"]}' if latest and latest['version'] > pin else f'当前 v{pin}'
+    if not _current_asset_exists(home, target):
+        projection += ' · deleted'
+    return projection
+
+
+def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_monitor_version):
     schedule = _schedule(job, binding)
     refs = dict(binding.get('refs', {}))
     for kind, identifiers in _scheduler_tool_asset_ids(job).items():
@@ -206,11 +239,7 @@ def _monitor_dict(home, identifier, binding, job):
     target = metadata.get('base_target')
     pin = metadata.get('pinned_version')
     if isinstance(target, dict) and type(pin) is int and pin > 0:
-        latest = latest_version(home, target['kind'], target['asset_id'])
-        metadata['version_projection'] = (f'当前 v{pin} · 最新 v{latest["version"]}'
-                                          if latest and latest['version'] > pin else f'当前 v{pin}')
-        if not _current_asset_exists(home, target):
-            metadata['version_projection'] += ' · deleted'
+        metadata['version_projection'] = describe_version(home, target, pin)
     runtime = {'last_run_at': _run_time(job.get('last_run_at')), 'last_status': job.get('last_run_status', ''),
                'last_duration_ms': job.get('last_duration_ms'), 'run_count': job.get('run_count', 0),
                'consecutive_failures': job.get('consecutive_failures', 0), 'last_error': job.get('last_error') or ''}

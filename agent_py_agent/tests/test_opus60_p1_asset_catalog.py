@@ -419,3 +419,46 @@ def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, m
     assert not worker.is_alive()
     assert calls[0] == (first, "script")
     assert len(calls) == wa._LIST_CACHE_MAX_ENTRIES
+
+
+def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monkeypatch):
+    from agent_py_agent.agent.assets import monitor_adapter
+
+    home = _home(tmp_path)
+    bindings = home / "data" / "monitors"
+    bindings.mkdir()
+    (bindings / "watch.json").write_text(
+        '{"id":"watch","name":"watch","metadata":{"base_target":{"kind":"script","asset_id":"collect"},'
+        '"pinned_version":1}}', encoding="utf-8",
+    )
+
+    def forbidden(*args):
+        pytest.fail("a prompt badge must not read or repair asset history or open the asset itself")
+
+    monkeypatch.setattr(monitor_adapter, "latest_version", forbidden)
+    monkeypatch.setattr(monitor_adapter, "_current_asset_exists", forbidden)
+    calls = []
+    original = wa._read_lock
+
+    def lock(root, parts):
+        calls.append(threading.current_thread().name)
+        return original(root, parts)
+
+    monkeypatch.setattr(wa, "_read_lock", lock)
+    with pytest.raises(wa.AssetCatalogInitializing):
+        monitor_adapter.list_monitor_badges(home)
+    deadline = time.monotonic() + 10
+    rows = []
+    while time.monotonic() < deadline:
+        try:
+            rows = monitor_adapter.list_monitor_badges(home)
+            break
+        except wa.AssetCatalogInitializing:
+            time.sleep(.02)
+    assert [row["id"] for row in rows] == ["watch"]
+    assert rows[0]["metadata"]["version_projection"] == "当前 v1"
+    assert calls and set(calls) == {"asset-catalog-refresh"}
+    (home / wa._BATCH_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(wa.AssetCatalogPending):
+        monitor_adapter.list_monitor_badges(home)
+    assert (home / wa._BATCH_FILE).read_text(encoding="utf-8") == "{}"
