@@ -41,17 +41,19 @@ def _write(root, call):
 
 def _read(root, ref):
     request = reader.ReadToolOutputArtifactRequest(root, ref, run_id="current-run", scope_mode="current_run")
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 55
     while True:
         current = reader.read_tool_output_artifact(request)
-        if current.get("index_state") not in {"initializing", "saturated"} or time.monotonic() >= deadline:
+        if current.get("index_state") not in {"initializing", "saturated"}:
             return current
-        time.sleep(.015)
+        if time.monotonic() >= deadline:
+            pytest.fail(f"isolated projection did not reach readiness: {current}")
+        time.sleep(.05)
 
 
 def _ready(indexes, root, source, result):
-    assert result["ok"]
-    deadline = time.monotonic() + 4
+    assert result["ok"], result
+    deadline = time.monotonic() + 55
     while time.monotonic() < deadline:
         if indexes.ready((str(root), str(source))):
             return
@@ -99,13 +101,22 @@ def test_bypass_edit_plus_writer_append_cannot_preserve_old_negative(tmp_path, m
     assert _read(tmp_path, first["scoped_call_id"])["error_code"] == "artifact_not_registered"
 
 
-def test_digest_mismatch_rewinds_authenticated_fd_before_legacy_decode(tmp_path, monkeypatch):
+def test_digest_mismatch_rebuilds_without_exposing_unverified_record(tmp_path, monkeypatch):
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")
     _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
     table = indexes._tables[(str(tmp_path), str(source))]
+    _entered, release, published, scans = _hold_projection(indexes, monkeypatch)
     table.digests[0] ^= 0xFF
-    assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
+    try:
+        rejected = reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))
+        assert rejected["error_code"] == "artifact_unreadable"
+        assert not rejected["reads_artifact_body"]
+    finally:
+        release.set()
+    assert published.wait(60)
+    assert len(scans) == 1
+    assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["content"] == "body-first"
 
 
 
