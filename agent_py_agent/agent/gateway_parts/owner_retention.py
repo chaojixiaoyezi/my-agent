@@ -438,16 +438,27 @@ class _ReceiptSourceDeferred(Exception):
 # LLM: 原terminal schema、指纹、投影stamp与settlement事实共同准入；未知/在途/年轻对象一律保留。
 # 函数用途: 在原请求T内捕获一组可封存文件的准确前像。
 def _receipt_bundle(paths, canonical, before):
-    from .io import read_json_snapshot, validated_gateway_request_fingerprint
+    from .io import validated_gateway_request_fingerprint
     from .recovery import _terminal_projection_marker_matches, _terminal_projection_marker_path
 
     key = canonical.stem
     if (paths.inbox / canonical.name).exists() or (paths.processing / canonical.name).exists():
         return None
-    report = read_json_snapshot(canonical)
-    row = report.payload
+    relative = canonical.relative_to(paths.root)
+    try:
+        raw = read_bytes_beneath(paths.root, relative.parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
+    except ValueError as exc:
+        raise _ReceiptSourceDeferred(key, 'source_exceeds_read_limit', str(relative)) from exc
+    if raw is None:
+        return None
+    try:
+        row = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(row, dict):
+        return None
     ended = row.get('completed_at')
-    if (report.load_error or row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
+    if (row.get('id') != key or row.get('schema_version') != 'gateway_terminal_request.v1'
             or row.get('turn_phase') != 'closed' or row.get('status') not in ('done', 'completed', 'failed', 'cancelled')
             or type(ended) not in (int, float) or not math.isfinite(ended) or ended >= before
             or any(row.get(name) for name in ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed'))
