@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+from contextvars import copy_context
 
 import pytest
 
@@ -193,6 +194,17 @@ def test_distinct_retired_turns_sharing_a_stripe_do_not_wait_on_themselves(tmp_p
             assert not _turn_lock(paths, first).exists() and not _turn_lock(paths, second).exists()
             with try_gateway_turn_transition(paths, first) as acquired:
                 assert not acquired
+            attempts = []
+
+            def probe_from_copied_context():
+                with try_gateway_turn_transition(paths, second) as acquired:
+                    attempts.append(acquired)
+
+            context = copy_context()
+            worker = threading.Thread(target=lambda: context.run(probe_from_copied_context), daemon=True)
+            worker.start()
+            worker.join(10)
+            assert attempts == [False] and not worker.is_alive()
         assert len(list((paths.root / "terminal_replays").glob("*.lock"))) == 1
 
 

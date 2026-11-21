@@ -760,6 +760,15 @@ def _release_transition_file_handle(file_handle, os_lock_acquired: bool) -> None
         file_handle.close()
 
 
+@dataclass(slots=True)
+class _TurnLockScope:
+    paths: GatewayPaths
+    request_id: str
+    transition: Path
+    owner_thread: int
+    retired_pending: bool = False
+
+
 _DRAINED_LOCK_LIFECYCLES = {}
 _TURN_LOCK = ContextVar("gateway_turn_lock", default=None)
 _TERMINAL_REPLAY_HELD = threading.local()
@@ -885,7 +894,7 @@ def _turn_birth_gate(transition):
 
 def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
     turn = _TURN_LOCK.get()
-    if (turn is None or turn[:2] != [paths, request_id] or turn[4] != threading.get_ident()
+    if (turn is None or turn.paths != paths or turn.request_id != request_id or turn.owner_thread != threading.get_ident()
             or not gateway_lock_writers_drained(paths)):
         return False
     try:
@@ -894,7 +903,7 @@ def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool
         return False
     if not row or not gateway_terminal_references_drained(paths, request_id, row):
         return False
-    turn[3] = True
+    turn.retired_pending = True
     return True
 
 
@@ -925,12 +934,12 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
 
 def _unlink_retired_turn_sidecar(path, handle) -> None:
     turn = _TURN_LOCK.get()
-    if (turn is None or turn[2] != path or not turn[3] or turn[4] != threading.get_ident()
-            or not gateway_lock_writers_drained(turn[0])):
+    if (turn is None or turn.transition != path or not turn.retired_pending or turn.owner_thread != threading.get_ident()
+            or not gateway_lock_writers_drained(turn.paths)):
         return
     try:
         with _turn_birth_gate(path):
-            directory = open_directory_beneath(turn[0].root, ("turn_transitions",), require_dir_fd=True)
+            directory = open_directory_beneath(turn.paths.root, ("turn_transitions",), require_dir_fd=True)
             try:
                 lock_path = path.with_name(path.name + ".lock")
                 if _descriptor_matches_lock_path(handle.fileno(), lock_path, directory_fd=directory):
@@ -980,7 +989,9 @@ def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: b
     from ..concurrency.lock_order import LockLevel
 
     transition = _turn_transition_path(paths, request_id)
-    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False, threading.get_ident()]) if gateway_lock_writers_drained(paths) else None
+    token = None
+    if gateway_lock_writers_drained(paths):
+        token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
     try:
         with ExitStack() as stack:
             try:
@@ -1002,7 +1013,9 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
     from ..concurrency.lock_order import LockLevel
 
     transition = _turn_transition_path(paths, request_id)
-    token = _TURN_LOCK.set([paths, str(request_id).strip(), transition, False, threading.get_ident()]) if gateway_lock_writers_drained(paths) else None
+    token = None
+    if gateway_lock_writers_drained(paths):
+        token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
     try:
         with ExitStack() as stack:
             try:
@@ -1077,17 +1090,17 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     turn = _TURN_LOCK.get()
-    if turn is not None and turn[2] == path and turn[4] == threading.get_ident():
+    if turn is not None and turn.transition == path and turn.owner_thread == threading.get_ident():
         try:
             return _open_existing_lock_handle(lock_path)
         except FileNotFoundError:
             with _turn_birth_gate(path):
-                if not gateway_lock_writers_drained(turn[0]):
+                if not gateway_lock_writers_drained(turn.paths):
                     raise BlockingIOError("gateway_turn_lock_retirement_authority_changed") from None
                 try:
                     return _open_existing_lock_handle(lock_path)
                 except FileNotFoundError:
-                    if _committed_turn(turn[0], turn[1]) is not None:
+                    if _committed_turn(turn.paths, turn.request_id) is not None:
                         raise _RetiredTurnSidecar(str(path)) from None
                     descriptor = _open_private_lock_descriptor(lock_path)
     else:
