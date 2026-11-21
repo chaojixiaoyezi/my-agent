@@ -39,6 +39,7 @@ from . import (
     asset_root_lock,
     asset_root_read_gate,
     asset_root_reading,
+    asset_writer_holds_generation,
     bounded_asset_locks,
     flock_shared_bounded,
     next_asset_revision,
@@ -57,6 +58,8 @@ _CATALOG_KINDS = ('script', 'workflow')
 _CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
 _CATALOG_PAGE_ROWS = 256
 _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
+# 手工更改叶文件可能不刷新集合目录，完整验证须定期重做。
+_CATALOG_REVALIDATE_SECONDS = 5.0
 _CATALOG_SNAPSHOTS: OrderedDict = OrderedDict()
 _CATALOG_LOCK = threading.Lock()
 _BATCH_LIMIT = MAX_ASSET_BYTES * 16
@@ -209,17 +212,43 @@ def _directory_stamp(root, parts):
 
 
 def _catalog_stamp(root, kind):
-    # 使用固定数量的目录与提交标记核对，不在每次访问时逐个检查资产。
-    root_stamp = _directory_stamp(root, ())
-    if root_stamp is None:
+    """在同一已核验根下复核权限、集合身份和提交代，不枚举资产。"""
+    if not _supports_dir_fd():
+        root_stamp = _directory_stamp(root, ())
+        if root_stamp is None:
+            return None, None, None
+        _assert_no_pending_batch(root)
+        return root_stamp[:2], _directory_stamp(root, (kind + 's',)), asset_generation_marker(root)
+    try:
+        parent = open_directory_beneath(root, ())
+    except FileNotFoundError:
         return None, None, None
     try:
-        (root / _BATCH_FILE).lstat()
+        info = os.fstat(parent)
+        _assert_no_pending_batch(root, dir_fd=parent)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            collection = os.open(kind + 's', flags, dir_fd=parent)
+        except FileNotFoundError:
+            stamp = None
+        else:
+            try:
+                observed = os.fstat(collection)
+                stamp = observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns
+            finally:
+                os.close(collection)
+        return (info.st_dev, info.st_ino), stamp, asset_generation_marker(root, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _assert_no_pending_batch(root, *, dir_fd=None):
+    target = root / _BATCH_FILE if dir_fd is None else _BATCH_FILE
+    try:
+        os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        pass
-    else:
-        raise ValueError('ASSET_BATCH_PENDING: 资产批量事务未提交，读取没有写入；请查询原操作回执')
-    return root_stamp[:2], _directory_stamp(root, (kind + 's',)), asset_generation_marker(root)
+        return
+    raise ValueError('ASSET_BATCH_PENDING: 资产批量事务未提交，读取没有写入；请查询原操作回执')
 
 
 def _catalog_entry(root, kind):
@@ -227,10 +256,21 @@ def _catalog_entry(root, kind):
         return _CATALOG_SNAPSHOTS.get((root, kind))
 
 
-def _remember_catalog(root, kind, stamp, rows):
+def _catalog_is_current(root, entry, stamp):
+    if entry is None or time.monotonic() - entry[2] >= _CATALOG_REVALIDATE_SECONDS:
+        return False
+    saved = entry[0]
+    if saved == stamp:
+        return True
+    # 写者仍在根锁内时允许同一实际目录的旧已提交视图，避免所有读者挤入冷构建。
+    return (saved[0] == stamp[0] and saved[1] is not None and stamp[1] is not None
+            and saved[1][:2] == stamp[1][:2] and asset_writer_holds_generation(root, saved[2]))
+
+
+def _remember_catalog(root, kind, stamp, rows, *, verified_at=None):
     key = root, kind
     with _CATALOG_LOCK:
-        _CATALOG_SNAPSHOTS[key] = (stamp, rows)
+        _CATALOG_SNAPSHOTS[key] = (stamp, rows, time.monotonic() if verified_at is None else verified_at)
         _CATALOG_SNAPSHOTS.move_to_end(key)
         while len(_CATALOG_SNAPSHOTS) > _LIST_CACHE_MAX_ENTRIES:
             _CATALOG_SNAPSHOTS.popitem(last=False)
@@ -246,7 +286,9 @@ def publish_asset_catalog(root, previous_marker, changes):
             modified = changes.get(kind + 's', ())
             if None in changes or modified is None:
                 continue
+            verified_at = None
             if entry is not None and entry[0][-1] == previous_marker and entry[0][0] == stamp[0]:
+                verified_at = entry[2]
                 rows = {row['id']: row for row in entry[1]}
                 if not modified and entry[0][1] != stamp[1]:
                     continue
@@ -263,7 +305,7 @@ def publish_asset_catalog(root, previous_marker, changes):
                             rows.pop(asset_id, None)
                         else:
                             rows[asset_id] = _list_record(kind, value)
-            _remember_catalog(root, kind, stamp, tuple(rows[key] for key in sorted(rows)))
+            _remember_catalog(root, kind, stamp, tuple(rows[key] for key in sorted(rows)), verified_at=verified_at)
         except (OSError, ValueError, TypeError) as exc:
             _LOGGER.warning('ASSET_CATALOG_PUBLISH_FAILED kind=%s error=%s; canonical commit is retained', kind,
                             type(exc).__name__)
@@ -390,14 +432,14 @@ class WorkspaceAssetOverlay:
         if stamp[1] is None:
             return ()
         entry = _catalog_entry(root, kind)
-        if entry is not None and entry[0] == stamp:
+        if _catalog_is_current(root, entry, stamp):
             return entry[1]
         key = root, kind
         # 仅正常显式列表等待冷重建。提示调用有较小锁预算，忙时不向下一层猜测。
         with _list_build_lock(key, wait=not bounded):
             stamp = _catalog_stamp(root, kind)
             entry = _catalog_entry(root, kind)
-            if entry is not None and entry[0] == stamp:
+            if _catalog_is_current(root, entry, stamp):
                 return entry[1]
             options = bounded_asset_locks(time.monotonic() + 0.02) if bounded else nullcontext()
             with options, _read_lock(root, ('.asset-batch.lock',)):
@@ -505,7 +547,6 @@ class _SnapshotMiss(LookupError):
 class AssetCatalogInitializing(LookupError):
     def __init__(self):
         super().__init__('ASSET_CATALOG_INITIALIZING: 当前快照尚未构建，读取没有写入；请从相应资产工具显式查询目录')
-
 
 
 def _capture_store_texts(root, kind, excluded, *, bounded=False):

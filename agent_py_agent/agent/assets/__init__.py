@@ -153,6 +153,7 @@ _ASSET_TURNSTILE_PARTS = ('.asset-batch.turnstile.lock',)
 # 根锁文件同时充当跨进程资产代次标记：写者退出前刷新其时间戳，读者只 stat 不取锁。
 _ASSET_GENERATION_MARKER_PARTS = ('.asset-batch.lock',)
 _ASSET_GENERATION_LOCK = threading.Lock()
+_ASSET_WRITER_MARKERS = {}
 # 进程内单调序号只在真实提交时分配，淘汰不影响其它根的代次。
 _ASSET_GENERATION = 0
 # （根绝对路径, 集合名或 None=整根）-> 最近一次推进取得的序号；按最久未推进淘汰。
@@ -241,14 +242,29 @@ def note_asset_root_changed(home, collection=None, asset_id=None):
             marks[collection].add(asset_id)
 
 
+def _merge_asset_changes(target, source):
+    for collection, ids in source.items():
+        if collection not in target or ids is None:
+            target[collection] = ids
+        elif target[collection] is not None:
+            target[collection].update(ids)
+
+
 # LLM: 只 lstat 不打开、不取锁、不创建；缺失记 None，出现/换 inode/时间戳变化都算新代次。
 # 函数用途: 取得一个资产根的跨进程写代次标记。
-def asset_generation_marker(root):
+def asset_generation_marker(root, *, dir_fd=None):
+    target = Path(root).joinpath(*_ASSET_GENERATION_MARKER_PARTS) if dir_fd is None else _ASSET_GENERATION_MARKER_PARTS[0]
     try:
-        info = os.stat(Path(root).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
+        info = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
         return None
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def asset_writer_holds_generation(root, marker):
+    key = str(Path(root).absolute())
+    with _ASSET_GENERATION_LOCK:
+        return key in _ASSET_WRITER_MARKERS and _ASSET_WRITER_MARKERS[key] == marker
 
 
 # 函数用途: 写提交时发布脱敏资产目录；失败只吞掉，不影响已完成的写入。
@@ -388,6 +404,8 @@ def asset_root_lock(home, *, deadline_s=None):
         outer_marks = changes.get(key)
         marks = changes[key] = {}
         previous_marker = asset_generation_marker(home)
+        with _ASSET_GENERATION_LOCK:
+            _ASSET_WRITER_MARKERS[key] = previous_marker
         recovered = {}
         committed = False
         try:
@@ -404,13 +422,18 @@ def asset_root_lock(home, *, deadline_s=None):
                 if outer_marks is None:
                     changes.pop(key, None)
                 else:
-                    changes[key] = outer_marks | marks
-                published = recovered | marks if committed else recovered
-                if published:
-                    _bump_asset_generation(home, None if None in published else published)
-                    _publish_asset_catalog(home, previous_marker, published)
+                    changes[key] = outer_marks
+                if committed:
+                    _merge_asset_changes(recovered, marks)
+                if outer_marks is not None:
+                    _merge_asset_changes(outer_marks, recovered)
+                if recovered:
+                    _bump_asset_generation(home, None if None in recovered else recovered)
+                    _publish_asset_catalog(home, previous_marker, recovered)
             finally:
                 _ASSET_LOCK_CONTEXT.roots = previous
+                with _ASSET_GENERATION_LOCK:
+                    _ASSET_WRITER_MARKERS.pop(key, None)
 
 
 # LLM: 超时与运行耗时不是授权；拒绝bool、非有限数和零/负超时。

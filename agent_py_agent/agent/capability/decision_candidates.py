@@ -167,7 +167,10 @@ def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors
     names = current_asset_tools(agent, runtime_snapshot, allowed_tools)
     if not names:
         return rows
-    rows.extend(_stored_method_descriptors(owner_home, current_asset_workspace(agent, snapshot), tools=names))
+    workspace = current_asset_workspace(agent, snapshot)
+    if workspace is None:
+        rows = [row for row in rows if row['source_scope'] != 'workspace']
+    rows.extend(_stored_method_descriptors(owner_home, workspace, tools=names))
     if include_monitors:
         # 监控只是展示徽标；坏投影不能丢掉可用的方法或阻断模型回合。
         try:
