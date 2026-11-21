@@ -319,9 +319,16 @@ class SessionListIndex:
                 return
         self._record(conn, path, generation)
 
+    @staticmethod
+    def _can_refresh_one(budget, ensure_progress):
+        # 显式维护已用非阻塞方式进入 SQLite。若准备耗尽墙钟，只保留一个尚未花费的条目，
+        # 仍遵守条目和字节限额，不延长时钟，也不再进入第二个条目。
+        return (ensure_progress and budget.entries == 0 and budget.size == 0
+                and budget.max_entries > 0 and budget.max_bytes > 0)
+
     # LLM: 重建和游标版本在同一连接事务提交；每批成员变化都废弃前一批的游标。
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
-    def _refresh(self, conn, *, budget=None) -> bool:
+    def _refresh(self, conn, *, budget=None, ensure_progress=False) -> bool:
         current = _stamp(self.root)
         if self._meta(conn, "directory") != current:
             self._put_meta(conn, "directory", current)
@@ -331,6 +338,8 @@ class SessionListIndex:
             self._put_meta(conn, "generation", int(self._meta(conn, "generation", "0")) + 1)
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         if self._meta(conn, "complete", "0") == "1":
+            if ensure_progress:
+                return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
             return not (self._probe_file_identities(conn) if budget is None
                         else self._probe_file_identities(conn, budget=budget))
         cursor_raw = self._meta(conn, "directory_cursor")
@@ -353,53 +362,54 @@ class SessionListIndex:
             names, exhausted = pending, bool(cursor.pop("list_exhausted", False))
         else:
             count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
+            if ensure_progress and budget.exhausted():
+                count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
             names, cursor, exhausted = directory_page(
                 self.root, (), cursor, count, require_dir_fd=False,
             )
+        consumed = 0
         for position, name in enumerate(names):
-            if budget is not None and budget.exhausted():
+            if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                cursor["list_pending"] = names[position:]
+                cursor["list_exhausted"] = exhausted
+                exhausted = False
+                break
+            path, record_bytes = self._refresh_candidate(name)
+            if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                 cursor["list_pending"] = names[position:]
                 cursor["list_exhausted"] = exhausted
                 exhausted = False
                 break
             if budget is not None:
-                budget.charge(entries=1)
-            if self.kind != "session" and not name.endswith(".json"):
-                continue
-            path = self.root / name
-            try:
-                mode = path.stat(follow_symlinks=False).st_mode
-            except FileNotFoundError:
-                continue
-            if self.kind == "session":
-                if not stat.S_ISDIR(mode):
-                    continue
-                path /= "session.json"
-            elif not stat.S_ISREG(mode):
-                continue
-            record_bytes = path.stat(follow_symlinks=False).st_size
-            if budget is not None:
-                budget.charge(size=record_bytes)
-            self._refresh_entry(conn, path, generation)
+                budget.charge(entries=1, size=record_bytes)
+            consumed += 1
+            if path is not None:
+                self._refresh_entry(conn, path, generation)
         changed = conn.total_changes > before
         complete = exhausted and current == _stamp(self.root)
         self._put_meta(conn, "directory_cursor", json.dumps(cursor))
-        self._put_meta(conn, "offset", enumerated + len(names))
+        self._put_meta(conn, "offset", enumerated + consumed)
         self._put_meta(conn, "complete", int(complete))
         if complete:
             stale = conn.execute("SELECT path FROM entries WHERE generation<? ORDER BY generation,path LIMIT ?",
                                  (generation, _REBUILD_BATCH)).fetchall()
             removed = 0
             for row in stale:
-                if budget is not None and budget.exhausted():
+                path = self.root / row[0]
+                if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                    complete = False
+                    self._put_meta(conn, "complete", 0)
+                    break
+                exists = self._tracks_task_changes and _stamp(path) != "missing"
+                record_bytes = path.lstat().st_size if exists else 0
+                if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                     complete = False
                     self._put_meta(conn, "complete", 0)
                     break
                 if budget is not None:
-                    budget.charge(entries=1)
-                path = self.root / row[0]
+                    budget.charge(entries=1, size=record_bytes)
                 if self._tracks_task_changes:
-                    if _stamp(path) != "missing":
+                    if exists:
                         self._refresh_entry(conn, path, generation)
                         continue
                     self._task_publication(conn, row[0], deleted=True)
@@ -413,7 +423,24 @@ class SessionListIndex:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         return complete
 
-    def _probe_file_identities(self, conn, *, budget=None):
+    def _refresh_candidate(self, name):
+        if self.kind != "session" and not name.endswith(".json"):
+            return None, 0
+        path = self.root / name
+        try:
+            info = path.lstat()
+            if self.kind == "session":
+                if not stat.S_ISDIR(info.st_mode):
+                    return None, 0
+                path /= "session.json"
+                info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                return path, info.st_size
+        except FileNotFoundError:
+            pass
+        return None, 0
+
+    def _probe_file_identities(self, conn, *, budget=None, ensure_progress=False):
         # 老写者可原位改正文而不改变目录mtime。每页只stat两个引用，循环游标落原投影；
         # 发现变化才读正文修位置。稳定页不全目录遍历、不把未抽中的可变对象当权限依据。
         after = self._meta(conn, "probe_after")
@@ -423,20 +450,23 @@ class SessionListIndex:
         changed = False
         checked = []
         for row in rows:
-            if budget is not None and budget.exhausted():
+            if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                break
+            path = self.root / row["path"]
+            version = _stamp(path)
+            record_bytes = path.lstat().st_size if version not in ("missing", row["stamp"]) else 0
+            if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                 break
             checked.append(row)
             if budget is not None:
-                budget.charge(entries=1)
-            path = self.root / row["path"]
-            if _stamp(path) != row["stamp"]:
-                if budget is not None and path.exists():
-                    budget.charge(size=path.stat(follow_symlinks=False).st_size)
+                budget.charge(entries=1, size=record_bytes)
+            if version != row["stamp"]:
                 if self._tracks_task_changes and _stamp(path) == "missing":
                     self._task_publication(conn, row["path"], deleted=True)
                 self._record(conn, path, int(self._meta(conn, "generation", "0")))
                 changed = True
-        self._put_meta(conn, "probe_after", checked[-1]["path"] if checked else "")
+        if checked or not rows:
+            self._put_meta(conn, "probe_after", checked[-1]["path"] if checked else "")
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision")) + 1)
         return changed
@@ -557,8 +587,8 @@ class SessionListIndex:
             generation = self._meta(conn, "page_epoch")
             if not generation:
                 self._put_meta(conn, "page_epoch", uuid.uuid4().hex)
-            complete = self._refresh(conn, budget=budget)
-            if self._tracks_task_changes and complete:
+            complete = self._refresh(conn, budget=budget, ensure_progress=True)
+            if self._tracks_task_changes and complete and not budget.exhausted():
                 conn.execute(
                     "DELETE FROM task_list_publications WHERE path IN (SELECT path FROM task_list_publications "
                     "WHERE deleted=1 AND published_at<? ORDER BY published_at,path LIMIT ?)",
