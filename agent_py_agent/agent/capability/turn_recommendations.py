@@ -372,35 +372,79 @@ def authorized_asset_tools(snapshot, allowed_tools=None):
         if getattr(snapshot, 'allowed_tools', None) is not None and name not in snapshot.allowed_tools:
             continue
         runtime = runtime_for(name) if callable(runtime_for) else None
-        if runtime is not None and runtime.availability.available and runtime.exposure.model_visible:
+        if runtime is None or not runtime.availability.available or not runtime.exposure.model_visible:
+            continue
+        schema = runtime.model_spec.input_schema
+        actions = schema.get('properties', {}).get('action', {}).get('enum', ())
+        if 'get' in actions:
             result.append(name)
     return tuple(result)
+
+
+def current_asset_tools(agent, snapshot=None, allowed_tools=None):
+    """每次以当前 registry 裁决读取权限，并与本轮快照/请求上界求交集。"""
+    from ..tooling.registry_auth import action_ceilings
+
+    registry = getattr(agent, 'tools', None)
+    live_snapshot = getattr(registry, 'runtime_snapshot', None)
+    if not callable(live_snapshot) or getattr(getattr(agent, 'config', None), 'enable_tools', True) is False:
+        return ()
+    params = getattr(agent, '_current_run_params', None)
+    if allowed_tools is None:
+        allowed_tools = getattr(params, 'allowed_tools', None)
+    if snapshot is None:
+        snapshot = getattr(params, 'tool_runtime_snapshot', None)
+    names = ('scripts', 'workflows')
+    if snapshot is not None:
+        names = authorized_asset_tools(snapshot)
+    if allowed_tools is None and snapshot is None:
+        names = tuple(name for name in names if name not in getattr(registry, 'default_hidden_tool_names', ()))
+    if allowed_tools is not None:
+        ceilings = action_ceilings(list(allowed_tools))
+        names = tuple(name for name in names if name in allowed_tools and
+                      (name not in ceilings or 'get' in ceilings[name]))
+    return authorized_asset_tools(live_snapshot(allowed_tools=list(names)), names) if names else ()
+
+
+def current_asset_workspace(agent, skill_snapshot):
+    """从当前宿主绑定取项目路径，旧快照只能收窄该绑定。"""
+    workspace = getattr(getattr(agent, 'tools', None), 'workspace_root', None)
+    snapshot_workspace = getattr(skill_snapshot, 'workspace_root', None)
+    if workspace is None or snapshot_workspace is None:
+        return None
+    if Path(workspace).absolute() == Path(snapshot_workspace).absolute():
+        return workspace
+    return None
 
 
 # LLM: 根只来自宿主home_paths，目录仅读描述符；Skill只消费当前快照名卡，不预读正文或补扫其他Owner。
 # 函数用途: 为推荐及首轮挂载共用一份现有资产元数据发现入口。
 def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve_descriptors=False):
     from ..assets.monitor_adapter import list_monitor_descriptors
-    from ..assets.workspace_assets import WorkspaceAssetOverlay
+    from ..assets.workspace_assets import AssetCatalogInitializing, WorkspaceAssetOverlay
+    from .decision_candidates import _fixed_inventory_allowed, _snapshot_for
 
-    home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
-    names = authorized_asset_tools(runtime_snapshot, allowed_tools)
-    if home is None or not names:
+    paths = getattr(agent, 'home_paths', None)
+    home = getattr(paths, 'owner_home_dir', None)
+    names = current_asset_tools(agent, runtime_snapshot, allowed_tools)
+    snapshot = _snapshot_for(agent)
+    if (home is None or not names or not _fixed_inventory_allowed(agent)
+            or snapshot is None or not getattr(paths, 'owner_id', None)
+            or paths.owner_id != snapshot.owner_id):
         return [], [], home
-    overlay = WorkspaceAssetOverlay(getattr(getattr(agent, 'tools', None), 'workspace_root', None), owner_home=home)
+    overlay = WorkspaceAssetOverlay(current_asset_workspace(agent, snapshot), owner_home=home)
     rows = []
     try:
         for name in names:
             rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
         monitors = list_monitor_descriptors(home)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AssetCatalogInitializing):
         return [], [], home
     if not any(row.get('enabled') is True and isinstance(row.get('metadata'), dict)
                and row['metadata'].get('hidden') is not True for row in rows):
         return [], monitors, home
     snapshot_factory = getattr(agent, 'current_skill_snapshot', None)
     if callable(snapshot_factory) and (allowed_tools is None or 'skill_search' in allowed_tools):
-        snapshot = snapshot_factory()
         for entry in snapshot.enabled_entries():
             if not getattr(entry, 'recommended', True):
                 continue

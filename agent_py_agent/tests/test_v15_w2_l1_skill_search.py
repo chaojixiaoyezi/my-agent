@@ -28,6 +28,9 @@ from agent_py_agent.agent.capability.skill_snapshot import (
 # LLM: 快照字段来自生产冻结条目；显式空引用也按原格式冻结，不从正文推断绑定。
 # 函数用途: 创建可真实读取正文、具备固定 owner 的最小方法环境。
 def _surface(tmp_path, *, refs=None, metadata=None, name="review"):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
     owner, workspace = tmp_path / "owner", tmp_path / "workspace"
     path = owner / "skills" / name / "SKILL.md"
     path.parent.mkdir(parents=True)
@@ -38,8 +41,10 @@ def _surface(tmp_path, *, refs=None, metadata=None, name="review"):
     frozen = replace(entry, refs=refs or {"scripts": [], "workflows": [], "skills": [], "monitors": []},
                      asset_metadata=metadata or {})
     snapshot = SkillSnapshot((frozen,), (), "fixed", "owner-test", str(workspace))
+    runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
+    runtime_agent.tools.workspace_root = workspace
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=owner, owner_id="owner-test"),
-                            tools=SimpleNamespace(workspace_root=workspace),
+                            tools=runtime_agent.tools,
                             _current_run_params=SimpleNamespace(context_scope="default", parent_id="", task_attributes={}),
                             _current_skill_snapshot=snapshot)
     agent.current_skill_snapshot = lambda: agent._current_skill_snapshot
@@ -87,7 +92,7 @@ def _tool_snapshot(agent):
     handler = SkillSearchTool(agent)
     runtime = SimpleNamespace(handler=handler, model_spec=handler.model_spec,
                               exposure=SimpleNamespace(model_visible=True))
-    return SimpleNamespace(runtimes=(runtime,))
+    return SimpleNamespace(runtimes=(runtime,), runtime=agent.tools.runtime_snapshot().runtime)
 
 
 # LLM: 新字段必须携带真实直接绑定信息，不能以 bound_count 或递归后代冒充。

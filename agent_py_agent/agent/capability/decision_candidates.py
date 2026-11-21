@@ -70,7 +70,8 @@ def capability_candidates(snapshot, skills, *, categories: list[str], skills_dis
     if skills_discoverable:
         agent = next((getattr(runtime.handler, "agent", None) for runtime in snapshot.runtimes
                       if runtime.model_spec.name == "skill_search"), None)
-        descriptors = method_descriptors_for_agent(agent, skill_snapshot=skills)
+        descriptors = method_descriptors_for_agent(
+            agent, skill_snapshot=skills, runtime_snapshot=snapshot, allowed_tools=allowed_tools)
         rows.extend(_top_level_method_rows(descriptors, skills))
         rows.extend({"kind": "capability_package", "ref": package.stable_id,
                      "name": package.package_id, "description": package.description,
@@ -82,13 +83,17 @@ def capability_candidates(snapshot, skills, *, categories: list[str], skills_dis
 
 # LLM: 唯一来源是已授权 Store 列表的只读覆盖；不构造可写 Store、不调用 get、不读取代码或 WORKFLOW.md。
 # 函数用途: 按 workspace 优先列出脚本和工作流描述符，保留隐藏 composition 给纯树处理。
-def _stored_method_descriptors(owner_home, workspace_root=None) -> list[dict]:
-    from ..assets.workspace_assets import WorkspaceAssetOverlay
+def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scripts', 'workflows')) -> list[dict]:
+    from ..assets.workspace_assets import AssetCatalogInitializing, WorkspaceAssetOverlay
 
     overlay = WorkspaceAssetOverlay(workspace_root or None, owner_home=owner_home)
-    # 1.5：读写者提交时发布的脱敏目录（已去掉代码、入口、步骤与正文），组提示不取资产锁。
-    return [{key: value for key, value in row.items() if key not in {"code", "entrypoint_path", "steps", "body_markdown"}}
-            for kind in ("script", "workflow") for row in overlay.catalog_assets(kind)]
+    rows = []
+    for name in tools:
+        try:
+            rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
+        except AssetCatalogInitializing:
+            continue
+    return rows
 
 
 # LLM: 技能只从 enabled_entries 的冻结字段投影，不用路径重建目录或重新读取 sidecar；准确来源覆盖附加元数据。
@@ -144,8 +149,10 @@ def _snapshot_for(agent):
 
 # LLM: 真实 owner 绑定与冻结 snapshot.owner_id 必须一致；受限上下文只保留内存中的授权技能，不触碰固定资产。
 # 函数用途: 向目录、候选和 L1 共用同一描述符清单，缺直接快照时沿原Router回退，隐藏项留给纯树裁剪。
-def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors=True) -> list[dict]:
+def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors=True,
+                                 runtime_snapshot=None, allowed_tools=None) -> list[dict]:
     from ..assets.monitor_adapter import list_monitor_descriptors
+    from .turn_recommendations import current_asset_tools, current_asset_workspace
 
     snapshot = skill_snapshot
     if snapshot is None:
@@ -157,10 +164,10 @@ def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors
     if (not _fixed_inventory_allowed(agent) or not isinstance(owner_id, str) or not owner_id
             or not owner_home or snapshot is None or owner_id != snapshot.owner_id):
         return rows
-    workspace = getattr(getattr(agent, "tools", None), "workspace_root", None)
-    if workspace is None:
-        workspace = getattr(snapshot, "workspace_root", None)
-    rows.extend(_stored_method_descriptors(owner_home, workspace))
+    names = current_asset_tools(agent, runtime_snapshot, allowed_tools)
+    if not names:
+        return rows
+    rows.extend(_stored_method_descriptors(owner_home, current_asset_workspace(agent, snapshot), tools=names))
     if include_monitors:
         # 监控只是展示徽标；坏投影不能丢掉可用的方法或阻断模型回合。
         try:

@@ -24,7 +24,13 @@ from ..common.nofollow_fs import (
 )
 from ..conversation.native_history import canonical_native_messages_from_metadata
 from ..observability.telemetry_ledger import ToolTelemetryLedger
-from . import MAX_ASSET_BYTES, _verify_directory_beneath, asset_root_lock, safe_asset_id
+from . import (
+    MAX_ASSET_BYTES,
+    _verify_directory_beneath,
+    asset_root_lock,
+    note_asset_root_changed,
+    safe_asset_id,
+)
 from .descriptor import AccessTarget, AssetDescriptor, IOContract
 from .script_store import ScriptStore
 from .workflow_store import (
@@ -803,6 +809,9 @@ def _commit_batch(home, root, proposal, chosen, scope, key, *, admission=None):
             _rollback_files(root, files)
             _write_record(home, _PROPOSALS, proposal, 'proposal_id')
             raise
+        for parts in files:
+            if parts[0] in (scripts.collection, workflows.collection):
+                note_asset_root_changed(root, parts[0], parts[1])
     return receipt
 
 
