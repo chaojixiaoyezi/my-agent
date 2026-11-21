@@ -601,12 +601,16 @@ def _consume_gateway_background_snapshot(
     if not callable(fetcher):
         return True
     generation, message_after, event_after, event_stream_id, cursor_thread = _capture_background_poll_state(tui_runtime, event_cursor)
+    options = {}
+    if getattr(agent, "supports_notice_thread_cursor", False) is True:
+        options = {"cursor_thread_id": cursor_thread, "wait": 0.75 if cursor_thread else 0.0}
     try:
         payload = fetcher(
             session_id,
             after=message_after,
             event_after=event_after,
             event_stream_id=event_stream_id,
+            **options,
         )
     except Exception as exc:
         report.failure_kind = _background_poll_failure(exc)
@@ -685,6 +689,15 @@ def _apply_gateway_background_snapshot(agent, session_id, tui_runtime, app_ref, 
     context = getattr(tui_runtime, "_background_watch_poll_context", None)
     generation = context[3] if context is not None else getattr(tui_runtime, "conversation_reset_generation", 0)
     if payload.get("binding_state") == "confirmed" and thread_id:
+        if payload.get("cursor_reset") is True:
+            with getattr(tui_runtime, "_lock", nullcontext()):
+                if generation != getattr(tui_runtime, "conversation_reset_generation", 0):
+                    return True
+                tui_runtime.background_message_thread_id = thread_id
+                tui_runtime.background_message_cursor = 0
+                tui_runtime.background_event_stream_id = ""
+                event_cursor[0] = 0
+            return True
         if _rebase_background_message_cursor(tui_runtime, thread_id, generation, app_ref):
             return True
     if payload.get("ok") is not True:

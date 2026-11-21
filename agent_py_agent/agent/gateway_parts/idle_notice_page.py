@@ -86,3 +86,61 @@ def read_idle_message_page(agent, store, thread_id, *, scope, after, display):
             while len(_EMPTY_PAGES) > _EMPTY_PAGE_CAPACITY_COUNT:
                 _EMPTY_PAGES.popitem(last=False)
     return result
+
+
+def notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+    """只根据当前已鉴权绑定和已核实的消息源尺寸重置游标。"""
+    if cursor_thread_id is None:
+        return ""
+    if cursor_thread_id != thread_id:
+        return "thread_changed" if cursor_thread_id else "thread_unanchored"
+    if not after:
+        return ""
+    try:
+        stamp = _plain_message_source_stamp(store, thread_id)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+    if stamp is not None:
+        source = stamp[-1]
+        if source is None or source[2] < after:
+            return "message_cursor_truncated"
+    return ""
+
+
+class _NoticeWatch:
+    """保存仅供唤醒的作用域水位。任何变化仍重新走正式通知读口。"""
+
+    def __init__(self, store, thread_id, owner_agent):
+        import weakref
+
+        self._store = store
+        self._thread_id = thread_id
+        try:
+            self._owner_agent = weakref.ref(owner_agent) if owner_agent is not None else None
+        except TypeError:
+            self._owner_agent = None
+        self.source_key = (str(store.storage.root), id(owner_agent) if self._owner_agent else None)
+        self._before = self.read_stamp()
+
+    def read_stamp(self):
+        from ..conversation.background_transcript import peek_background_transcript_stamp
+
+        try:
+            source = _plain_message_source_stamp(self._store, self._thread_id)
+        except FileNotFoundError:
+            source = ()
+        except (OSError, ValueError, TypeError, AttributeError):
+            source = None
+        agent = self._owner_agent() if self._owner_agent is not None else None
+        transcript = peek_background_transcript_stamp(agent, self._thread_id) if agent is not None else ()
+        return source, transcript
+
+    def changed(self, stamp):
+        previous_source, previous_transcript = self._before
+        source, transcript = stamp
+        return ((source is not None and source != previous_source)
+            or (transcript is not None and transcript != previous_transcript))
+
+
+def capture_notice_watch(store, thread_id, owner_agent):
+    return _NoticeWatch(store, thread_id, owner_agent)

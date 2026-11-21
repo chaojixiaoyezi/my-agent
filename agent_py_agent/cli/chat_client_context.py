@@ -311,6 +311,8 @@ class GatewayChatClientAgent:
 
     # LLM: canonical游标不随进程流重置；401/403优先硬拒绝，已知繁忙状态才是瞬态，未知旧响应不解析文案猜身份。
     # 函数用途: 五秒预算拉取通知并保留HTTP机器原因，失败不改控制DTO、游标或已有显示。
+    supports_notice_thread_cursor = True
+
     def request_background_notices(
         self,
         session_id: str,
@@ -318,20 +320,24 @@ class GatewayChatClientAgent:
         after: int,
         event_after: int = 0,
         event_stream_id: str = "",
+        cursor_thread_id: str | None = None,
+        wait: float = 0.0,
     ) -> dict[str, object]:
-        # 给 Gateway 短暂繁忙留五秒；仍无响应就交给 TUI 退避，不让每个窗口长期占住连接。
+        # 用户请求的 wait 之外留五秒给入队、二次核权及响应。
         status, body = self.post_gateway_json(
             "/client/notices",
             {
                 "after": max(0, int(after or 0)),
                 "event_after": max(0, int(event_after or 0)),
                 "event_stream_id": event_stream_id,
+                **({"cursor_thread_id": cursor_thread_id} if cursor_thread_id is not None else {}),
+                **({"wait": min(25.0, float(wait))} if wait > 0 else {}),
                 "client_capabilities": {"tool_approval": True, "foreground_messages": True, "foreground_transcript": True, "display_checkpoints": True},
                 "user_id": "local-agent",
                 "channel": "chat",
                 "conversation_id": str(session_id or "default"),
             },
-            timeout=5.0,
+            timeout=5.0 + max(0.0, min(25.0, float(wait))),
         )
         if status in {401, 403}:
             return {**body, "ok": False, "binding_state": "invalid", "failure_kind": "permission_denied"}
