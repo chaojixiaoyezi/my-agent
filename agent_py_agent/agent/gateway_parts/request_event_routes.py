@@ -27,7 +27,11 @@ from .io import (
     GatewayLockDeadlineExpired,
     gateway_request_deadline_scope,
 )
-from .progress_reader import ProgressArchiveUnavailable, open_request_progress
+from .progress_reader import (
+    ProgressArchiveUnavailable,
+    SealedProgressSnapshot,
+    open_request_progress,
+)
 from .request_event_hub import hub_for_paths
 
 
@@ -67,6 +71,7 @@ class RequestReplayReader:
         self.attempt_id = self._attempt()
         self.line, self.offset, self._skip = 0, 0, 0
         self._oversize = 0
+        self._snapshot = SealedProgressSnapshot()
         self.reset_required = False
         if cursor:
             try:
@@ -78,7 +83,7 @@ class RequestReplayReader:
                 else:
                     if value.offset == 0 and value.line != 0:
                         raise ValueError("cursor_boundary")
-                    with open_request_progress(self.paths, self.request_id) as handle:
+                    with open_request_progress(self.paths, self.request_id, snapshot=self._snapshot) as handle:
                         if handle is None and value.offset:
                             raise ValueError("cursor_missing")
                         if handle is not None:
@@ -118,7 +123,9 @@ class RequestReplayReader:
     def read_page(self):
         from .progress_reader import _MAX_LINE_BYTES, _oversize_marker
         attempt = self._attempt()
-        with open_request_progress(self.paths, self.request_id) as handle:
+        if attempt != self.attempt_id:
+            self._snapshot = SealedProgressSnapshot()
+        with open_request_progress(self.paths, self.request_id, snapshot=self._snapshot) as handle:
             size = None
             if handle is not None:
                 handle.seek(0, 2)
