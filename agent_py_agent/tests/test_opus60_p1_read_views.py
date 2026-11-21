@@ -319,6 +319,10 @@ class _FakeService:
     def __init__(self, root):
         self.store = SimpleNamespace(storage=_FakeStorage(root))
         self.revoked: set[str] = set()
+        self.rows: list[dict] = []
+
+    def current_roster_identity(self, agent_id, actor):
+        return next((row for row in self.rows if row["agent_id"] == agent_id), None)
 
     def _space(self, space_id, actor):
         if space_id in self.revoked:
@@ -333,6 +337,7 @@ def _roster(tmp_path):
     service.services = services
     actor = SimpleNamespace(owner_id="owner-1", source_thread_id="tui-1")
     rows = [{"agent_id": "a1", "space_id": "sp-1"}, {"agent_id": "a2", "space_id": None}]
+    service.rows = rows
     calls = []
 
     def call(params, projection_only):
@@ -564,3 +569,13 @@ def test_snapshot_data_cannot_be_mutated_by_reader(monkeypatch):
     assert missing is None
     assert metadata["state"] == "unavailable"
     assert metadata["error"] == "READ_VIEW_BYTE_LIMIT"
+
+
+def test_deferred_export_requires_explicit_maintenance(tmp_path):
+    view = ReadView("deferred", refresh_interval_seconds=60.0, export_dir=tmp_path, defer_export=True)
+    snapshot, meta = view.read("first", lambda: ({"state": 1}, "complete"))
+    assert snapshot.data == {"state": 1} and meta["state"] == "ready"
+    path = view._export_path("first")
+    assert not path.exists()
+    view.maintain(limit=1)
+    assert json.loads(path.read_text())["data"] == {"state": 1}

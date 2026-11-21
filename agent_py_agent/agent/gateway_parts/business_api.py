@@ -44,7 +44,7 @@ from ..tooling.models import (
     SandboxPolicy,
     ToolRuntimePolicy,
 )
-from .read_views import ReadView, directory_stamp
+from .read_views import ReadView, directory_stamp, register_gateway_read_view
 
 _ISSUED = WeakSet()
 
@@ -320,7 +320,7 @@ class _BackgroundPort:
                     lambda source_params, projected: self._call(service, action, source_params, actor,
                         expected_revision, idempotency_key, projected=projected))
                 if business_action_specs()[action].metadata['effect'] != 'read':
-                    _note_business_write(service, actor, action=action)
+                    _note_business_write(service, actor, action=action, result=result)
                 if action == 'background_agents.list':
                     result = {**result, 'items': [row for row in result['items']
                         if _record_visible(context, action, {'agent_id': row['agent_id']})]}
@@ -1443,9 +1443,9 @@ def _native_business_read_view(server):
     with _BUSINESS_VIEW_INIT:
         view = getattr(server, 'business_read_view', None)
         if view is None:
-            view = server.business_read_view = ReadView('business_roster',
+            view = server.business_read_view = register_gateway_read_view(server.paths, ReadView('business_roster',
                 refresh_interval_seconds=_BUSINESS_VIEW_REFRESH_SECONDS,
-                export_dir=Path(server.paths.root) / 'read_views')
+                export_dir=Path(server.paths.root) / 'read_views', defer_export=True))
         return view
 
 
@@ -1508,33 +1508,84 @@ def _business_view_call(services, service, action, params, actor, call):
         service._space(params['space_id'], actor)
     snapshot, meta = view.read(scope, build, stamp=stamp, owner=owner,
                                        reader=source if action == 'background_agents.list' and not params.get('cursor') else None)
-    if snapshot is None:
-        if action == 'background_agents.get':
-            raise BusinessError('READ_VIEW_' + str(meta['state']).upper(), details={**meta,
-                'next_action': '稍候重新查询当前目标，直到视图发布或返回可核错误'})
-        return {'items': [], 'next_cursor': None, 'coverage': 'unknown', 'read_view': meta}
+    if action == 'background_agents.get' and snapshot is None:
+        raise BusinessError('READ_VIEW_' + str(meta['state']).upper(), details={**meta,
+            'next_action': '稍候重新查询当前目标，直到视图发布或返回可核错误'})
     if params.get('cursor') and view.generation(first_scope) != generation:
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_generation_changed_during_read'})
-    result = snapshot.data
+    result = snapshot.data if snapshot is not None else {'items': [], 'next_cursor': None, 'coverage': 'unknown'}
     if action == 'background_agents.list':
-        for space_id in sorted({row.get('space_id') for row in result['items'] if row.get('space_id')}):
-            service._space(space_id, actor)
+        result['items'] = _current_roster_rows(service, actor, result['items'])
+        if not params.get('cursor') and meta['state'] != 'ready':
+            _reflect_own_roster_creations(view, service, actor, owner, source, params, result)
         if result.get('next_cursor'):
             generation = view.generation(first_scope) if params.get('cursor') else snapshot.generation
             result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
+    elif action == 'background_agents.get':
+        cached = result['agent']
+        current = service.current_roster_identity(cached['agent_id'], actor)
+        if current is None or current.get('space_id') != cached.get('space_id'):
+            raise BusinessError('RESOURCE_NOT_FOUND', details={'reason': 'read_view_target_identity_changed'})
+        service._space(current.get('space_id'), actor)
     if result.get('coverage') not in {'complete', 'partial', 'expired', 'unknown'} and 'coverage' in result:
         result['coverage'] = 'unknown'
     return {**result, 'read_view': meta}
 
 
-def _note_business_write(service, actor, *, action=''):
+def _current_roster_rows(service, actor, rows):
+    visible = []
+    spaces = set()
+    for row in rows:
+        current = service.current_roster_identity(row['agent_id'], actor)
+        if current is None or current.get('space_id') != row.get('space_id'):
+            continue
+        space = current.get('space_id')
+        if space and space not in spaces:
+            service._space(space, actor)
+            spaces.add(space)
+        visible.append(row)
+    return visible
+
+
+def _reflect_own_roster_creations(view, service, actor, owner, reader, params, result):
+    _, references = view.write_references(owner, reader)
+    prefixed = []
+    seen = {row['agent_id'] for row in result['items']}
+    for reference in reversed(references):
+        if reference in seen:
+            continue
+        row = service.current_roster_identity(reference, actor)
+        if row is None or ('space_id' in params and row.get('space_id') != params['space_id']):
+            continue
+        if params.get('name') and row.get('name') != params['name']:
+            continue
+        if params.get('lifecycle', 'all') not in {'all', row.get('identity_state')}:
+            continue
+        try:
+            service._space(row.get('space_id'), actor)
+        except BusinessError as error:
+            if error.code in {'RESOURCE_NOT_FOUND', 'BUSINESS_ACCESS_DENIED'}:
+                continue
+            raise
+        prefixed.append(row)
+        if len(prefixed) >= params.get('limit', 50):
+            break
+    if prefixed:
+        result['items'] = (prefixed + result['items'])[:params.get('limit', 50)]
+        # 分页继续只能使用同一个已发布世代，混合点读后由客户端刷新首页。
+        result['next_cursor'] = None
+        result['coverage'] = 'partial'
+
+
+def _note_business_write(service, actor, *, action='', result=None):
     store = getattr(service, 'store', None)
     view = getattr(getattr(service.services, 'host', None), 'business_read_view', None)
     if store is None or view is None:
         return
     owner = str(getattr(actor, 'owner_id', '') or '')
     writer = str(getattr(actor, 'source_thread_id', '') or '') if action == 'background_agents.create' else ''
-    view.note_write(_business_view_prefix(store, owner), writer=writer or None, owner=owner)
+    reference = (result.get('agent') or {}).get('agent_id', '') if writer and isinstance(result, dict) else ''
+    view.note_write(_business_view_prefix(store, owner), writer=writer or None, owner=owner, reference=reference)
 
 
 def _send_list_method_busy(handler):
