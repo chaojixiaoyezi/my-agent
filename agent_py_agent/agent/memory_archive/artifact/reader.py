@@ -13,7 +13,7 @@ import threading
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -23,6 +23,7 @@ from typing import Any
 
 from ...artifacts.registry_projection_cache import _retained_tree_bytes
 from ...common.nofollow_fs import (
+    _openat_file,
     _supports_dir_fd,
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -41,6 +42,7 @@ from .offset_index import (
     ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
     ARTIFACT_OFFSET_MIN_BYTES,
     ArtifactOffsetIndexes,
+    index_generation,
     tolerant_json,
 )
 from .read_modes import (
@@ -138,6 +140,19 @@ class ReadToolOutputArtifactRequest:
     scope_mode: str = ""
 
 
+
+@dataclass(frozen=True)
+class _PrimaryIndexBinding:
+    path: Path
+    directories: tuple[tuple[int, int], ...]
+    generation: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _VerifiedIndexRead:
+    rows: tuple[dict[str, Any], ...]
+    generation: tuple[int, int, int, int, int]
+
 # LLM: 计划只保存请求局部发现与记录浅副本；不是目录快照或授权凭证，read仍复核scope和安全打开。
 # 类用途: 让预算估算和正文读取共用同一次查找结果。
 @dataclass(frozen=True)
@@ -148,6 +163,7 @@ class PreparedToolOutputArtifactRead:
     index_paths: tuple[Path, ...]
     record: Mapping[str, Any] | None
     read_error: str = ""
+    primary_binding: _PrimaryIndexBinding | None = None
 
 
 # LLM: 正文打开必须使用认证root而非候选parent；path只是已解析的读取目标。
@@ -158,6 +174,7 @@ class _RegisteredArtifactRead:
     path: Path
     record: dict[str, Any]
     request: ReadToolOutputArtifactRequest
+    parent_fd: int | None = None
 
 
 # LLM: 缺失根目录不等于不受信，仅在根本身为符号链接或平台缺少严格dir_fd能力时返回明确错误描述。
@@ -187,12 +204,13 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         trusted_root = Path(request.root).expanduser()
         # 预测只决定发现先后。初次确认仍安全打开并绑定当前代次。
         simple_literal = ":" in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
-        projected_miss = (
-            simple_literal
-            and _ARTIFACT_OFFSETS.might_contain((str(trusted_root), str(primary)), artifact_ref) is False
-        )
+        hint = (_ARTIFACT_OFFSETS.might_contain((str(trusted_root), str(primary)), artifact_ref)
+                if simple_literal else None)
+        projected_miss = hint is False
         paths = tuple(tool_output_index_paths_for_lookup(root)) if projected_miss else ()
-        has_scoped, verified_rows = _probe_primary_artifact_index(root, artifact_ref, request)
+        has_scoped, verified_rows, primary_binding = _probe_primary_artifact_index(
+            root, artifact_ref, request, observe_directories=hint is not None,
+        )
         if has_scoped:
             paths = (primary,)
             if simple_literal and verified_rows is not None and len(verified_rows) == 1:
@@ -200,7 +218,9 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
                 candidate = _artifact_index_candidate(row, _ArtifactIndexQuery(artifact_ref, None))
                 if candidate is not None and candidate.error is not None:
                     raise candidate.error
-                return PreparedToolOutputArtifactRead(request, root, artifact_ref, paths, deepcopy(row))
+                return PreparedToolOutputArtifactRead(
+                    request, root, artifact_ref, paths, deepcopy(row), primary_binding=primary_binding,
+                )
         elif not projected_miss:
             paths = tuple(tool_output_index_paths_for_lookup(root))
         lookup_paths = paths
@@ -212,37 +232,106 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
             record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths, open_errors=open_errors)
         except TypeError:
             record = _find_index_record(root, artifact_ref, request, index_paths=lookup_paths)
+        absent_binding = primary_binding if record is None and lookup_paths == () and paths == (primary,) else None
         read_error = ""
-        if record is None:
-            read_error = open_errors[0] if open_errors else _verify_trusted_artifact_root(Path(request.root).expanduser())
+        if record is None and absent_binding is None:
+            read_error = open_errors[0] if open_errors else _verify_trusted_artifact_root(trusted_root)
         return PreparedToolOutputArtifactRead(
             request,
             root,
             artifact_ref,
             paths,
             dict(record) if record is not None else None,
-            read_error=read_error,
+            read_error=read_error, primary_binding=absent_binding,
         )
     finally:
         _PREPARE_INDEX_READ.reset(token)
 
 
-# LLM: 只允许同root/ref及逐字段一致的宿主scope复用；内容窗口可变，不把旧scope判断当授权缓存。
-# 函数用途: 拒绝错配的准备对象，并按当前请求重新准备。
+def _artifact_read_identity_matches(request: ReadToolOutputArtifactRequest, prepared) -> bool:
+    return (isinstance(prepared, PreparedToolOutputArtifactRead)
+            and prepared.artifact_ref == str(request.artifact_ref or "").strip()
+            and all(getattr(prepared.request, key) == getattr(request, key)
+                    for key in ("run_id", "task_id", "request_id", "scope_mode")))
+
+
 def _prepared_for_request(request: ReadToolOutputArtifactRequest, prepared: PreparedToolOutputArtifactRead | None) -> PreparedToolOutputArtifactRead:
-    if isinstance(prepared, PreparedToolOutputArtifactRead):
+    if _artifact_read_identity_matches(request, prepared):
         root = Path(request.root).expanduser().resolve(strict=False)
-        if (prepared.root == root and prepared.artifact_ref == str(request.artifact_ref or "").strip()
-                and all(getattr(prepared.request, key) == getattr(request, key)
-                        for key in ("run_id", "task_id", "request_id", "scope_mode"))):
+        if prepared.root == root:
             return prepared
     return prepare_tool_output_artifact_read(request)
 
 
-# LLM: prepared只复用索引事实；每次读仍核scope、认证root与允许目录，并重新打开/计算全文hash。
-# 函数用途: 读取已注册工具输出，保持原错误和模型外宿主事实合同。
+@contextmanager
+def _open_bound_artifact_plan(request: ReadToolOutputArtifactRequest, prepared):
+    """在消费阶段重开当前父链，同一受信父 FD 同时核索引代次和打开正文。"""
+    if (not _artifact_read_identity_matches(request, prepared)
+            or prepared.primary_binding is None or Path(request.root).expanduser() != prepared.root):
+        yield _prepared_for_request(request, prepared), None
+        return
+    if prepared.record is None:
+        plan = prepared if _bound_path_is_current(prepared, None) else prepare_tool_output_artifact_read(request)
+        yield plan, None
+        return
+    binding = prepared.primary_binding
+    descriptor = None
+    try:
+        matched = False
+        try:
+            descriptor = open_directory_beneath(
+                request.root, binding.path.parent.relative_to(prepared.root).parts,
+                require_dir_fd=True, expected_identities=binding.directories,
+            )
+            matched = _bound_index_is_current(binding, descriptor)
+        except OSError:
+            pass
+        if matched:
+            yield prepared, descriptor
+        else:
+            if descriptor is not None:
+                os.close(descriptor)
+                descriptor = None
+            yield prepare_tool_output_artifact_read(request), None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _bound_index_is_current(binding: _PrimaryIndexBinding, parent_fd: int | None) -> bool:
+    actual = (binding.path.lstat() if parent_fd is None
+              else os.stat(binding.path.name, dir_fd=parent_fd, follow_symlinks=False))
+    return (stat.S_ISREG(actual.st_mode) and actual.st_nlink == 1
+            and index_generation(actual) == binding.generation)
+
+
+def _bound_path_is_current(plan: PreparedToolOutputArtifactRead, parent_fd: int | None) -> bool:
+    # 不把旧父 FD 的可用性当作当前授权。读取完成后核原根和每级物理目录仍绑定此次观察。
+    binding = plan.primary_binding
+    path = plan.root
+    parts = binding.path.parent.relative_to(plan.root).parts
+    try:
+        for depth, identity in enumerate(binding.directories):
+            if depth:
+                path /= parts[depth - 1]
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+                return False
+        return _bound_index_is_current(binding, parent_fd)
+    except OSError:
+        return False
+
+
+# LLM: prepared 只复用同代次索引事实。正文仍按请求 scope、安全身份及实际摘要检验。
 def read_tool_output_artifact(request: ReadToolOutputArtifactRequest, *, prepared: PreparedToolOutputArtifactRead | None = None) -> dict[str, Any]:
-    plan = _prepared_for_request(request, prepared)
+    with _open_bound_artifact_plan(request, prepared) as (plan, parent_fd):
+        result = _read_artifact_from_plan(request, plan, parent_fd)
+        if parent_fd is None or _bound_path_is_current(plan, parent_fd):
+            return result
+    return _read_artifact_from_plan(request, prepare_tool_output_artifact_read(request), None)
+
+
+def _read_artifact_from_plan(request, plan, parent_fd) -> dict[str, Any]:
     root, artifact_ref, record = plan.root, plan.artifact_ref, plan.record
     if not artifact_ref:
         return _error_payload("missing_artifact_ref", artifact_ref, "artifact_ref is required")
@@ -269,7 +358,17 @@ def read_tool_output_artifact(request: ReadToolOutputArtifactRequest, *, prepare
             + (f"直接 read_file 原始来源:{source}" if source else "请改用直接读取(read_file/重跑工具)推进,勿重试该 ref")
         )
         return _error_payload("artifact_not_externalized", artifact_ref, message)
-    path = Path(registered_path).expanduser().resolve(strict=False)
+    registered = Path(registered_path).expanduser()
+    if parent_fd is not None and registered.parent == plan.primary_binding.path.parent and registered.name not in {"", ".", ".."}:
+        try:
+            mode = os.stat(registered.name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            mode = stat.S_IFREG
+        except OSError:
+            mode = 0
+        if stat.S_ISREG(mode):
+            return _read_registered_artifact(_RegisteredArtifactRead(root, registered, record, request, parent_fd))
+    path = registered.resolve(strict=False)
     allowed_roots = tuple(path.parent for path in plan.index_paths if _is_under_allowed_root(path, root))
     if not any(_is_under_allowed_root(path, allowed_root) for allowed_root in allowed_roots):
         return _error_payload("artifact_path_outside_tool_outputs", artifact_ref, "registered path is outside tool_outputs")
@@ -293,7 +392,7 @@ def estimate_tool_output_artifact_size(request: ReadToolOutputArtifactRequest, *
 def _read_registered_artifact(read: _RegisteredArtifactRead) -> dict[str, Any]:
     path, artifact_ref = read.path, read.request.artifact_ref
     try:
-        descriptor = open_readonly_file_beneath(read.request.root, path.relative_to(read.root).parts)
+        descriptor = _open_registered_leaf(read, path)
         with os.fdopen(descriptor, "rb") as handle:
             raw_bytes = handle.read()
         raw_digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -382,13 +481,19 @@ def _blob_stat_signature(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _open_registered_leaf(read: _RegisteredArtifactRead, path: Path) -> int:
+    if read.parent_fd is not None:
+        return _openat_file(read.parent_fd, path.name, os.O_RDONLY, 0o600)
+    return open_readonly_file_beneath(read.request.root, path.relative_to(read.root).parts)
+
+
 # LLM: Strict open uses the original authenticated root; validation, hashing and window reads share one FD, not a reopened path.
 # 函数用途: 安全读取侧文件，统一处理缺失、损坏、非法UTF-8和元数据错误。
 def _read_blob_artifact(read, payload):
     artifact_ref = read.request.artifact_ref
     try:
         path, expected, hashes = _blob_metadata(read, payload)
-        descriptor = open_readonly_file_beneath(read.request.root, path.relative_to(read.root).parts)
+        descriptor = _open_registered_leaf(read, path)
         with os.fdopen(descriptor, "rb") as handle:
             before = _blob_stat_signature(os.fstat(handle.fileno()))
             key = (str(read.root), str(path), *before, expected, hashes)
@@ -941,8 +1046,9 @@ class _ArtifactIndexSource:
 
     # LLM: Path.open最终把整数交给io.open，复用原索引计量；流创建失败关闭未移交FD，不按路径重开。
     # 函数用途: 安全打开索引并将同一FD包装成共用解码器所需的二进制流。
-    def open(self, mode: str):
-        descriptor = open_readonly_file_beneath(self.root, self.relative_parts)
+    def open(self, mode: str, *, directory_observations=None):
+        options = {} if directory_observations is None else {"directory_observations": directory_observations}
+        descriptor = open_readonly_file_beneath(self.root, self.relative_parts, **options)
         try:
             return Path.open(_ArtifactIndexDescriptor(descriptor, self.path), mode)
         except BaseException:
@@ -1058,14 +1164,15 @@ def _verified_scope_index_rows(
         if not stat.S_ISREG(info.st_mode) or info.st_size <= ARTIFACT_OFFSET_MIN_BYTES:
             return None
         with source.open("rb") as handle:
-            if os.fstat(handle.fileno()).st_size <= ARTIFACT_OFFSET_MIN_BYTES:
+            source_stat = os.fstat(handle.fileno())
+            if source_stat.st_size <= ARTIFACT_OFFSET_MIN_BYTES:
                 return None
             floor = _verified_mark_offset(handle, mark) if mark is not None else 0
             if mark is not None and mark != [0, 0, 0] and not floor:
                 return None
             fast = _ARTIFACT_OFFSETS.lookup(
                 (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
-                source.open_append_witness, offset=floor,
+                source.open_append_witness, offset=floor, source_stat=source_stat,
             )
             return fast[0] if fast is not None else None
     except FileNotFoundError:
@@ -1076,23 +1183,26 @@ def _verified_scope_index_rows(
 # LLM: 原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
 # 函数用途: 建立字面引用查找表并保留真正热索引，避免历史噪声撑大驻留内存或驱逐命中。
 def _parsed_artifact_index(source, *, literal_ref: str | None = None,
-                           generation_proof: list[tuple[dict[str, Any], ...]] | None = None):
-    with source.open("rb") as handle:
-        before = _blob_stat_signature(os.fstat(handle.fileno()))
+                           generation_proof: list[_VerifiedIndexRead] | None = None,
+                           directory_observations: list[tuple[int, int]] | None = None):
+    options = {} if directory_observations is None else {"directory_observations": directory_observations}
+    with source.open("rb", **options) as handle:
+        source_stat = os.fstat(handle.fileno())
+        before = _blob_stat_signature(source_stat)
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
         if before[2] > ARTIFACT_OFFSET_MIN_BYTES and literal_ref is not None:
             # 只有已发布完整代次才能回答缺失。其余仍读取同一认证 FD 的原 JSONL。
             fast = _ARTIFACT_OFFSETS.lookup(
                 key[:2], handle, literal_ref, lambda: source.open("rb"),
-                getattr(source, "open_append_witness", None),
+                getattr(source, "open_append_witness", None), source_stat=source_stat,
             )
             if fast is not None:
                 rows = tuple(row for row in fast[0] if any(
                     str(row.get(name) or "") == literal_ref for name in _INDEX_LITERAL_FIELDS
                 ))
                 if generation_proof is not None:
-                    generation_proof.append(rows)
+                    generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
                 return rows, ({literal_ref: list(rows)} if rows else {})
             handle.seek(0)
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
@@ -1127,7 +1237,13 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             for ref in {str(row.get(field, "") or "") for field in _INDEX_LITERAL_FIELDS}:
                 by_literal.setdefault(ref, []).append(row)
         result = rows, by_literal
-        stable = _blob_stat_signature(os.fstat(handle.fileno())) == before
+        after = os.fstat(handle.fileno())
+        stable = _blob_stat_signature(after) == before
+        if (generation_proof is not None and literal_ref is not None
+                and before[2] > ARTIFACT_OFFSET_MIN_BYTES
+                and index_generation(after) == index_generation(source_stat)):
+            # 冷启动已经从本次授权 FD 读取完整字节，可直接复用同代次的精确候选。
+            generation_proof.append(_VerifiedIndexRead(tuple(by_literal.get(literal_ref, ())), index_generation(after)))
         if (stable and local_read == () and literal_ref is not None
                 and len(literal_ref) <= 4096 and len(key[0]) <= 4096 and len(key[1]) <= 4096
                 and literal_ref not in by_literal):
@@ -1142,23 +1258,30 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
 # LLM: 仅完整scoped身份可绕过历史发现；主根探针也只缓存字面命中，真实查找保留安全打开、路径与scope验证。
 # 函数用途: 用主根字面表判断能否避免历史发现，不用负命中污染缓存。
 def _probe_primary_artifact_index(
-    root: Path, artifact_ref: str, request: ReadToolOutputArtifactRequest,
-) -> tuple[bool, tuple[dict[str, Any], ...] | None]:
+    root: Path, artifact_ref: str, request: ReadToolOutputArtifactRequest, *, observe_directories: bool,
+) -> tuple[bool, tuple[dict[str, Any], ...] | None, _PrimaryIndexBinding | None]:
     if ":" not in artifact_ref or Path(artifact_ref).is_absolute():
-        return False, None
+        return False, None, None
     index = root / "blobs" / "tool_outputs" / "index.jsonl"
     source = _ArtifactIndexSource(Path(request.root).expanduser(), index, index.relative_to(root).parts)
-    proof: list[tuple[dict[str, Any], ...]] = []
+    proof: list[_VerifiedIndexRead] = []
+    directories: list[tuple[int, int]] | None = [] if observe_directories else None
     try:
-        _rows, literals = _parsed_artifact_index(source, literal_ref=artifact_ref, generation_proof=proof)
+        _rows, literals = _parsed_artifact_index(
+            source, literal_ref=artifact_ref, generation_proof=proof, directory_observations=directories,
+        )
     except OSError:
-        return False, None
+        return False, None, None
     matches = list(literals.get(artifact_ref, ()))
     if _request_has_scope(request):
         matches = _exact_scope_matches(matches, request)
     scoped = any(str(row.get("scoped_call_id") or "") == artifact_ref
                  and _record_has_scope(row) and _record_allowed_for_read_scope(row, request) for row in matches)
-    return scoped, (proof[0] if proof else None)
+    if not proof:
+        return scoped, None, None
+    verified = proof[0]
+    binding = _PrimaryIndexBinding(index, tuple(directories), verified.generation) if directories else None
+    return scoped, verified.rows, binding
 
 
 def _record_source_hint(record: dict[str, Any]) -> str:

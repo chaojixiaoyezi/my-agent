@@ -146,7 +146,8 @@ def adapter_process_facts(paths: Any) -> dict[str, Any]:
         "adapter_state_stale": True,
         "adapter_state_error": {},
     }
-    state_report = read_json_file_report(
+    # 发布方原子替换状态文件；显示可直接读当前完整代，不参与适配器写锁。
+    state_report = read_json_object_report(
         paths.root / "adapter_state.json", context="gateway.status.adapter_state.read"
     )
     if state_report.load_error is not None:

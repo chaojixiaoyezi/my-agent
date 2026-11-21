@@ -675,3 +675,26 @@ def test_roster_view_rebuilds_when_projection_advances_without_canonical_write(t
     published.write_bytes(b"published")
     assert _wait_until(lambda: query()["read_view"]["state"] == "ready")
     assert len(calls) == 2
+
+
+def test_status_adapter_facts_serve_atomic_state_while_writer_is_held(tmp_path):
+    from agent_py_agent.agent.gateway_parts.channel_health import adapter_process_facts
+    from agent_py_agent.agent.gateway_parts.io import locked_file_transition, write_json_file_atomic
+
+    paths = _paths(tmp_path)
+    path = paths.root / "adapter_state.json"
+    write_json_file_atomic(path, {"state": "running"})
+    reached = threading.Event()
+    facts = []
+
+    def read():
+        facts.append(adapter_process_facts(paths))
+        reached.set()
+
+    with locked_file_transition(path):
+        worker = threading.Thread(target=read)
+        worker.start()
+        assert reached.wait(5)
+    worker.join(5)
+    assert not worker.is_alive()
+    assert facts[0]["adapter_state"] == "running"

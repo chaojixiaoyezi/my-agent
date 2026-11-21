@@ -59,7 +59,8 @@ def _until(check, label, *, seconds=_WAIT_SECONDS):
 
 
 class _LoopbackProvider:
-    def __init__(self, *, late_tool=False, tool_round=False):
+    def __init__(self, event_path, *, late_tool=False, tool_round=False):
+        self.event_path = event_path
         self.late_tool = late_tool
         self.tool_round = tool_round
         self.allow_followup = threading.Event()
@@ -71,15 +72,39 @@ class _LoopbackProvider:
         self.release_unwind = threading.Event()
         self.lock = threading.Lock()
         self.prompts = []
+        self.events = []
 
-    def hold_response(self, held, payload):
+    def _record(self, stage, **facts):
+        event = {"stage": stage, "monotonic_ns": time.monotonic_ns(), **facts}
+        self.events.append(event)
+        with self.event_path.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(event, ensure_ascii=False) + "\n")
+        return event
+
+    def release_endpoint(self, reason):
+        with self.lock:
+            if not self.release.is_set():
+                self._record("release", reason=reason)
+                self.release.set()
+
+    def business_entered(self, held, payload):
         with self.lock:
             self.prompts.append((held, payload))
+            self._record("endpoint_entered", model=payload["model"], held=held)
         if held:
             self.entered.set()
-            return self.release.wait(35)
-        self.other_entered.set()
-        return True
+        else:
+            self.other_entered.set()
+
+    def business_exited(self, held, model, reason):
+        with self.lock:
+            self._record("endpoint_exit", model=model, held=held, reason=reason)
+        if held:
+            self.finished.set()
+
+    def gateway_terminal(self, model, request_id):
+        with self.lock:
+            return self._record("gateway_terminal", model=model, request_id=request_id)
 
     def handler(self):
         probe = self
@@ -94,9 +119,14 @@ class _LoopbackProvider:
                 owner_a = payload["model"] == _OWNER_A_MODEL and not probe.allow_followup.is_set()
                 tool_case = owner_a and probe.tool_round
                 returned_tool = tool_case and any(msg.get("role") == "tool" for msg in payload["messages"])
-                held = owner_a and (not tool_case or returned_tool)
-                if not probe_request and not probe.hold_response(held, payload):
-                    self.send_error(503)
+                held = not probe_request and owner_a and (not tool_case or returned_tool)
+                if not probe_request:
+                    probe.business_entered(held, payload)
+                if held and not probe.release.wait(35):
+                    try:
+                        self.send_error(503)
+                    finally:
+                        probe.business_exited(held, payload["model"], "fixture_wait_timeout")
                     return
                 delta = {"role": "assistant", "content": _LATE if held else _REPLY}
                 finish = "stop"
@@ -120,6 +150,7 @@ class _LoopbackProvider:
                     "id": f"chatcmpl-wire-{uuid4()}", "object": "chat.completion.chunk",
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                 }
+                exit_reason = "response_sent"
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -128,10 +159,10 @@ class _LoopbackProvider:
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     # 停止已断开真实连接时，端点仍完成原物理尝试。
-                    pass
+                    exit_reason = "client_disconnected"
                 finally:
-                    if held:
-                        probe.finished.set()
+                    if not probe_request:
+                        probe.business_exited(held, payload["model"], exit_reason)
 
             def log_message(self, *_args):
                 return
@@ -186,15 +217,15 @@ class _GatewayWire:
 
 
 @contextmanager
-def _provider(*, late_tool=False, tool_round=False):
-    fake = _LoopbackProvider(late_tool=late_tool, tool_round=tool_round)
+def _provider(tmp_path, *, late_tool=False, tool_round=False):
+    fake = _LoopbackProvider(tmp_path / "wire-provider-events.jsonl", late_tool=late_tool, tool_round=tool_round)
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), fake.handler())
     worker = threading.Thread(target=upstream.serve_forever, daemon=True)
     worker.start()
     try:
         yield f"http://127.0.0.1:{upstream.server_address[1]}/v1", fake
     finally:
-        fake.release.set()
+        fake.release_endpoint("test_cleanup")
         fake.release_unwind.set()
         upstream.shutdown()
         upstream.server_close()
@@ -279,7 +310,7 @@ def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pa
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
     _limit_physical_pool(monkeypatch)
-    with _provider(late_tool=late_tool, tool_round=tool_round) as (base, fake):
+    with _provider(tmp_path, late_tool=late_tool, tool_round=tool_round) as (base, fake):
         if pause_unwind:
             _pause_native_unwind(monkeypatch, fake)
         agent = _agent(tmp_path, base, short_deadline=short_deadline)
@@ -287,7 +318,7 @@ def _gateway(tmp_path, monkeypatch, *, late_tool=False, short_deadline=False, pa
             try:
                 yield client, fake
             finally:
-                fake.release.set()
+                fake.release_endpoint("test_cleanup")
                 fake.release_unwind.set()
 
 
@@ -309,6 +340,8 @@ def test_gateway_parked_model_returns_physical_slot_and_preserves_claim(tmp_path
         assert not fake.finished.is_set() and not fake.release.is_set()
         other_result = client.wait_result("wire-b", other)
         assert other_result["ok"] and _REPLY in other_result["response"], other_result
+        b_terminal = fake.gateway_terminal("wire-local-wire-b", other)
+        assert not fake.finished.is_set()
         heartbeat = claimed.get("lease_heartbeat_at", 0)
         renewed = _until(
             lambda: (row if (row := client.processing(first)).get("lease_heartbeat_at", 0) > heartbeat else None),
@@ -317,11 +350,19 @@ def test_gateway_parked_model_returns_physical_slot_and_preserves_claim(tmp_path
         assert _fingerprint(renewed) == key
         assert not fake.finished.is_set()
 
-        fake.release.set()
+        fake.release_endpoint("independent_owner_terminal_and_original_lease_verified")
         result = client.wait_result("wire-a", first)
         assert result["ok"] and _LATE in result["response"], result
+        assert fake.finished.wait(_WAIT_SECONDS)
         with fake.lock:
             assert [held for held, _ in fake.prompts] == [True, False]
+            a_entered, b_entered = [x for x in fake.events if x["stage"] == "endpoint_entered"]
+            released, = [x for x in fake.events if x["stage"] == "release"]
+            a_exit, = [x for x in fake.events if x["stage"] == "endpoint_exit" and x["held"]]
+            assert a_entered["held"] and not b_entered["held"]
+            assert a_exit["reason"] == "response_sent", fake.events
+            assert (a_entered["monotonic_ns"] < b_entered["monotonic_ns"]
+                    <= b_terminal["monotonic_ns"] < released["monotonic_ns"] < a_exit["monotonic_ns"]), fake.events
 
 
 def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monkeypatch):
@@ -344,7 +385,7 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
         assert not fake.finished.is_set()
         other = client.ask("wire-b", _FREE)
         assert client.wait_result("wire-b", other)["ok"]
-        fake.release.set()
+        fake.release_endpoint("stop_closeout_verified")
         assert fake.finished.wait(_WAIT_SECONDS)
         assert fake.unwind_entered.wait(_WAIT_SECONDS), "原生 transport 没有离开原调用"
         assert client.request("wire-a", "GET", f"/result/{turn}")[0] == 202
@@ -370,7 +411,7 @@ def test_gateway_resumes_original_tool_round_once(tmp_path, monkeypatch):
         sibling = client.ask("wire-b", _FREE)
         assert client.wait_result("wire-b", sibling)["ok"]
         assert _fingerprint(client.processing(turn)) == original
-        fake.release.set()
+        fake.release_endpoint("original_tool_round_verified")
         result = client.wait_result("wire-a", turn)
         assert result["ok"] and _LATE in result["response"], result
         assert effects[0].read_bytes() == b"once\n"
@@ -390,7 +431,7 @@ def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, m
         result = client.wait_result("wire-a", turn)
         assert result.get("ok") is False and result["error_code"] == "PROVIDER_TIMEOUT", result
         assert not fake.finished.is_set()
-        fake.release.set()
+        fake.release_endpoint("provider_timeout_terminal_verified")
         assert fake.finished.wait(_WAIT_SECONDS)
         assert client.wait_result("wire-b", client.ask("wire-b", _FREE))["ok"]
         assert client.wait_result("wire-a", turn).get("ok") is False
@@ -444,7 +485,7 @@ def _spawn_gateway(tmp_path, base, *, setup):
 
 
 def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
-    with _provider(tool_round=True) as (base, fake):
+    with _provider(tmp_path, tool_round=True) as (base, fake):
         with _spawn_gateway(tmp_path, base, setup=True) as (client, original, landed):
             turn = client.ask("wire-a", _TOOL)
             assert landed.wait(_WAIT_SECONDS), "原真实文件副作用尚未到达结果未返回检查点"
@@ -455,7 +496,7 @@ def test_gateway_restart_does_not_replay_unconfirmed_write(tmp_path):
             assert original.exitcode is not None and original.exitcode < 0
 
         # 若恢复能安全地沿持久证明继续完成复核，允许扣合原回合，但绝不重复 append。
-        fake.release.set()
+        fake.release_endpoint("original_gateway_killed")
         with _spawn_gateway(tmp_path, base, setup=False) as (restarted, _, _):
             sibling = restarted.ask("wire-b", _FREE)
             assert restarted.wait_result("wire-b", sibling)["ok"]

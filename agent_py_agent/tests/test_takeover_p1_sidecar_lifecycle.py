@@ -166,23 +166,26 @@ def test_archived_locks_resume_by_canonical_index_key_without_creating_missing(t
             assert lookup_sealed_receipt(paths, relative, no_repair=True) == chunk_bytes
 
 
-@pytest.mark.parametrize(("case", "expected"), [
-    ("prepared", "ACTIVE_TURN_OUTCOME_UNCERTAIN"),
-    ("timeout", "PROVIDER_TIMEOUT"),
-    ("stop", "INTERRUPTED"),
-    ("live", None),
-    ("unknown", None),
-    ("invalid", None),
-    ("pending", None),
+@pytest.mark.parametrize(("case", "expected", "reason"), [
+    ("prepared", "ACTIVE_TURN_OUTCOME_UNCERTAIN", "previous_gateway_exit"),
+    ("timeout", "PROVIDER_TIMEOUT", "provider_wall_deadline"),
+    ("stop", "INTERRUPTED", "gateway_shutdown"),
+    ("cancel", "INTERRUPTED", "request_cancelled"),
+    ("legacy-stop", "INTERRUPTED", "previous_gateway_exit"),
+    ("live", None, None),
+    ("unknown", None, None),
+    ("invalid", None, None),
+    ("pending", None, None),
 ])
-def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, expected):
+def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, expected, reason):
     from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.processing.mkdir(parents=True)
     request_id, request_path, _response = submit_gateway_ask(paths, params=GatewayAskParams(prompt="恢复模型等待"))
     claim = claim_request(paths, request_path)
     assert claim is not None
-    phase = case if expected else "prepared"
+    phase = "stop" if case in {"cancel", "legacy-stop"} else case if expected else "prepared"
     assert _record_model_wait(claim, "original-model-call", phase) == "recorded"
 
     written = read_json_snapshot(claim.path).payload
@@ -192,6 +195,12 @@ def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, ex
         identity = None
     else:
         _, identity = _old_birth(True)
+    if case == "cancel":
+        written["cancel_requested"] = True
+    elif case in {"stop", "timeout"}:
+        written["model_wait_closeout"]["reason"] = reason
+    elif case == "legacy-stop":
+        written["model_wait_closeout"].pop("reason", None)
     written["lease_process_identity"] = identity
     written["lease_heartbeat_at"] = 1
     if case == "invalid":
@@ -211,3 +220,4 @@ def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, ex
         assert isolated["turn_phase"] == "closed"
         assert isolated["terminal_response"]["error_code"] == expected
         assert isolated["terminal_response"]["side_effect_state"] == "unknown"
+        assert isolated["terminal_response"]["interruption_reason"] == reason

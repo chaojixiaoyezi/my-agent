@@ -96,6 +96,16 @@ class BusinessCallContext:
         return True
 
 
+@dataclass(frozen=True)
+class _NativeOwnerAuthorization:
+    """原生入口的实时 owner 门。它的裁决不依赖逐行提供的记录 ID。"""
+
+    verify: object = field(repr=False)
+
+    def __call__(self, action, facts):
+        return self.verify(action, facts)
+
+
 def bind_business_context(host, *, authorize, subject_id='host', actor=None, business_context=None, actor_factory=None,
                           host_provider=None, selected_space_id=None):
     """仅可信宿主调用；JSON、复制DTO和展示allowed_actions都不能恢复此活跃身份。"""
@@ -161,7 +171,7 @@ class _BusinessBackgroundService(BackgroundAgentService):
     # LLM: 被动读取不构造Agent；运行详情只读同owner观察运行库，缺来源时沿原宿主路径失败而非伪报空闲。
     # 函数用途: 用规范只读RuntimeDB投影当前running claim的准确执行身份。
     def _execution_view(self, thread):
-        runtime = getattr(self.services.observation, 'runtime', None)
+        runtime = getattr(self.services.projection, 'runtime', None)
         if self.complete_host is not None or runtime is None:
             return super()._execution_view(thread)
         from ..conversation.background_execution_view import thread_execution_view
@@ -321,7 +331,7 @@ class _BackgroundPort:
                         expected_revision, idempotency_key, projected=projected))
                 if business_action_specs()[action].metadata['effect'] != 'read':
                     _note_business_write(service, actor, action=action, result=result)
-                if action == 'background_agents.list':
+                if action == 'background_agents.list' and type(context.authorize) is not _NativeOwnerAuthorization:
                     result = {**result, 'items': [row for row in result['items']
                         if _record_visible(context, action, {'agent_id': row['agent_id']})]}
                 elif action == 'background_agents.get':
@@ -593,15 +603,15 @@ class BusinessServices:
             resource_provider = getattr(self.host, '_business_model_activity_provider', None)
             if resource_provider is None:
                 resource_provider = owner_model_activity_provider(self.owner_home, self.owner_id)
+            readers = {}
+            if getattr(self.host, 'native_observation_readers_provider', None) is None:
+                readers = default_observation_readers(self.owner_home, self.owner_id, self.host.conversation_store,
+                    runtime, resource_provider=resource_provider,
+                    workspace_task_path_template=getattr(self.host.config, 'workspace_task_path_template', None))
             self.projection = DefaultBusinessObservationService(self.owner_home, owner_id=self.owner_id,
-                store=self.host.conversation_store, runtime=runtime,
-                projection_only=getattr(self.host, 'business_read_view', None) is not None,
-                readers=default_observation_readers(self.owner_home, self.owner_id, self.host.conversation_store, runtime,
-                    resource_provider=resource_provider,
-                    workspace_task_path_template=getattr(self.host.config, 'workspace_task_path_template', None)))
+                store=self.host.conversation_store, runtime=runtime, readers=readers,
+                projection_only=getattr(self.host, 'business_read_view', None) is not None)
 
-    # LLM: 功能关闭不探测来源；显式端口不替换，刷新不建立快照或缓存授权。
-    # 函数用途: 在下一请求识别首次创建或已消失的规范来源。
     def refresh_observation_readers(self):
         if not bool(getattr(self.host.config, 'business_spaces_enabled', False)):
             return
@@ -609,17 +619,30 @@ class BusinessServices:
         if self._default_projection and isinstance(self.projection, BusinessObservationService):
             from ..observability.concurrency_metrics import owner_model_activity_provider
             from .business_api_v13_readers import default_observation_readers
-            projection = self.projection
-            resource_provider = getattr(self.host, '_business_model_activity_provider', None)
+
+            host, projection = self.host, self.projection
+            resource_provider = getattr(host, '_business_model_activity_provider', None)
             if resource_provider is None:
                 resource_provider = owner_model_activity_provider(self.owner_home, self.owner_id)
-            projection.readers = default_observation_readers(self.owner_home, self.owner_id,
+            readers = default_observation_readers(self.owner_home, self.owner_id,
                 projection.store, projection.runtime, resource_provider=resource_provider,
-                workspace_task_path_template=getattr(self.host.config, 'workspace_task_path_template', None))
+                workspace_task_path_template=getattr(host.config, 'workspace_task_path_template', None))
+            provider = getattr(host, 'native_observation_readers_provider', None)
+            if callable(provider):
+                readers.update(provider())
+            projection.readers = readers
+
+    def _refresh_native_observation_if_needed(self):
+        host = self.host
+        if (getattr(host, 'native_observation_readers_provider', None) is not None
+                and not getattr(host, 'native_observation_readers_ready', False)):
+            self.refresh_observation_readers()
+            host.native_observation_readers_ready = True
 
     @property
     def observation(self):
-        """查询与stream只有一个来源权威；不维护第二份可漂移的实例。"""
+        """查询与 stream 使用同一个原观察口；只有实际用到该口才检查来源。"""
+        self._refresh_native_observation_if_needed()
         return self.projection
 
     def _observation_ready(self, action):
@@ -653,6 +676,8 @@ class BusinessServices:
         if not bool(getattr(self.host.config, 'business_spaces_enabled', False)):
             return False
         self._prepare_live_ports()
+        if action not in _BUSINESS_VIEW_ACTIONS:
+            self._refresh_native_observation_if_needed()
         if action == 'operations.get':
             return self._observation_ready(action)
         if action in {'costs.dashboard', 'costs.investigations_aggregate'}:
@@ -1139,6 +1164,11 @@ def native_business_context(handler, server):
     # 路径句柄仅供可信只读适配器关联原生push；不接受JSON路径，也不因此授予其它owner权限。
     host.business_v13_gateway_paths = server.paths
     host.business_read_view = _native_business_read_view(server)
+    from .business_api_v13_readers import native_approval_readers
+
+    # 素材、用量、执行日志等观察来源有自己的运行库。认证和名册不做与当前动作无关的 SQL 探测。
+    host.native_observation_readers_provider = lambda: native_approval_readers(
+        base, server.paths, home.owner_id, getattr(host, 'conversation_store', None))
     from .request_event_hub import hub_for_paths
     hub = hub_for_paths(server.paths)
     if hub is not None:
@@ -1260,8 +1290,9 @@ def native_business_context(handler, server):
 
     host.business_native_admin = native_admin
     # 提供者只绑定本次已解析的owner；调用时由端口先过同一live check再租用，不缓存宿主或授权。
-    context = bind_business_context(host, authorize=check, subject_id=user_id, actor_factory=background_actor,
-        host_provider=lambda stack: owner_complete_host(server, owner, stack))
+    # 名册每行仍校验当前规范身份/空间；此发行门只按 owner 和认证头裁决，整次调用前后核对。
+    context = bind_business_context(host, authorize=_NativeOwnerAuthorization(check), subject_id=user_id,
+        actor_factory=background_actor, host_provider=lambda stack: owner_complete_host(server, owner, stack))
     cache = getattr(server, '_business_services', None)
     if cache is None:
         cache = server._business_services = {}
@@ -1283,12 +1314,6 @@ def native_business_context(handler, server):
         # 默认投影保持原对象和签名密钥，但所有读口须绑定本次可信宿主的同一会话库。
         if cache[key]._default_projection and isinstance(cache[key].projection, BusinessObservationService):
             cache[key].projection.store = getattr(host, 'conversation_store', None)
-        cache[key].refresh_observation_readers()
-    if (bool(getattr(base.config, 'business_spaces_enabled', False))
-            and cache[key]._default_projection and isinstance(cache[key].projection, BusinessObservationService)):
-        from .business_api_v13_readers import native_approval_readers
-        cache[key].projection.readers.update(native_approval_readers(base, server.paths, home.owner_id,
-            getattr(host, 'conversation_store', None)))
     if (getattr(host, 'business_reference_reader', None) is None
             and getattr(host, 'conversation_store', None) is not None
             and ('business_reference_reader' not in getattr(base, '__dict__', {})
@@ -1663,6 +1688,7 @@ def handle_client_business_stream(handler, server):
         enforce_browser_request_token(handler, server, context, services)
         request = validate_object(_native_json(handler), standalone_schema(business_schema_bundle()['stream_request_schema']))
         context.check('events.list', request)
+        services._refresh_native_observation_if_needed()
         if not business_stream_available():
             raise HostAPIError('HOST_NOT_READY', 503)
         pool = getattr(server, 'business_stream_pool', None)

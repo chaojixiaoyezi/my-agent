@@ -116,13 +116,19 @@ class ReadView:
                     meta["error"] = entry.last_error
                 return None, meta
         required = self._writer_seq(entry.owner, reader)
+        stale = self._stale(entry, snapshot)
         if snapshot.applied_seq < required:
             snapshot = self._kick_and_wait(entry, lambda current: current.applied_seq >= required,
                                            READ_VIEW_WRITE_WAIT_SECONDS)
-        elif self._stale(entry, snapshot):
-            seen = snapshot
-            snapshot = self._kick_and_wait(entry, lambda current: current is not seen, wait_fresh_seconds)
-        state = "stale" if self._stale(entry, snapshot) or snapshot.applied_seq < required else "ready"
+            stale = self._stale(entry, snapshot) or snapshot.applied_seq < required
+        elif stale:
+            if wait_fresh_seconds > 0:
+                seen = snapshot
+                snapshot = self._kick_and_wait(entry, lambda current: current is not seen, wait_fresh_seconds)
+                stale = self._stale(entry, snapshot)
+            else:
+                self._kick(entry)
+        state = "stale" if stale else "ready"
         if snapshot.coverage != "complete":
             state = snapshot.coverage if snapshot.coverage in {"initializing", "unavailable"} else "stale"
         meta = snapshot.meta(state)
@@ -478,7 +484,9 @@ def register_gateway_read_view(paths, view: ReadView) -> ReadView:
 def maintain_gateway_read_views(paths, *, limit: int = 8) -> None:
     root = str(paths.root)
     with _GATEWAY_VIEWS_LOCK:
-        views = tuple(_GATEWAY_VIEWS.get((root, name)) for name in ("status_request_counts", "business_roster"))
+        views = tuple(_GATEWAY_VIEWS.get((root, name)) for name in (
+            "status_request_counts", "business_roster", "conversation_status",
+        ))
     for view in views:
         if view is not None:
             view.maintain(limit=max(1, limit // len(views)))

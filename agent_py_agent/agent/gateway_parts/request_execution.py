@@ -91,6 +91,7 @@ from .event_points import turn_ended, turn_started
 from .io import (
     gateway_response_path,
     read_json_file_report,
+    read_json_snapshot,
 )
 from .lease_service import refresh_processing_lease, start_lease_heartbeat
 from .paths import (
@@ -1781,7 +1782,7 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
     request_timeline.stamp(context.get("request_id") or "", "body_end", ended_at)
     # 原 worker 的真实结果随唯一终态一起提交，不能留下上一执行片的压缩/等待文案。
     response["updated_at"] = ended_at
-    if response.get("status") == "cancelled":
+    if response.get("status") in {"cancelled", "interrupted"}:
         response.update(status_phase="interrupted", status_message="已停止")
     elif response.get("ok") is True:
         response.update(status_phase="completed", status_message="已完成")
@@ -2088,8 +2089,44 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     if request_resource_exit_unconfirmed(error) or debt is not None:
         # 外层错误不冒充原native写诊断/收口；只保原异常链与Future，不能将清理故障洗成ordinary终态。
         return True
+    if isinstance(error, InterruptedError) and _apply_model_wait_interruption(context, response):
+        return False
     _apply_gateway_request_failure(agent, context, response, error)
+    if isinstance(error, ProviderTimeoutError) and error.stage == "wall_clock":
+        marker = _matching_model_wait_closeout(context)
+        if marker is not None and marker["phase"] == "timeout":
+            response["interruption_reason"] = "provider_wall_deadline"
     return False
+
+
+def _matching_model_wait_closeout(context) -> dict | None:
+    from .request_continuation import read_model_wait_closeout
+
+    report = read_json_snapshot(context["request_path"], context="gateway.model_wait.interruption")
+    current = report.payload
+    request = context["request"]
+    marker = read_model_wait_closeout(current) if not report.load_error else None
+    if (marker is None or marker["request_id"] != context["request_id"]
+            or any(type(marker.get(k)) is not type(request.get(k)) or marker.get(k) != request.get(k)
+                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
+        return None
+    if marker["phase"] == "stop" and current.get("cancel_requested") is True:
+        return {**marker, "reason": "request_cancelled"}
+    return marker
+
+
+def _apply_model_wait_interruption(context, response) -> bool:
+    marker = _matching_model_wait_closeout(context)
+    if marker is None or marker["phase"] != "stop":
+        return False
+    reason = marker.get("reason") or "request_cancelled"
+    if reason == "gateway_shutdown":
+        response.update(ok=False, status="interrupted", error_code="INTERRUPTED", response="",
+                        user_error="Gateway 关闭时中断了本轮模型调用。请查看本轮已执行的操作后再继续。")
+    else:
+        _apply_cancelled_gateway_response(response)
+    response["interruption_reason"] = reason
+    return True
 
 
 # LLM: I4（第 8 条②，统一续跑规则）：宿主停机准入拒绝（find_model_call_admission_error，只沿显式原因链）打断的回合不写失败终态，

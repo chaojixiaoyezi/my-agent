@@ -1510,7 +1510,7 @@ class _ParkedModelCall:
     def try_failure(self) -> _BackendGenerateResult | None:
         if self.wake.is_set():
             _abandon_call(self.state)
-            return _BackendGenerateResult(exc=InterruptedError("模型接口请求已被用户停止"), guard_outcome="stop")
+            return _BackendGenerateResult(exc=InterruptedError("模型调用收到停止信号"), guard_outcome="stop")
         if self._deadline_expired():
             _abandon_call(self.state)
             _interrupt_generation_worker(self.worker)
