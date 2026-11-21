@@ -10,7 +10,7 @@ import pytest
 from agent_py_agent.agent.common.nofollow_fs import write_bytes_atomic_beneath
 from agent_py_agent.agent.gateway_parts import daemon_metadata
 from agent_py_agent.agent.gateway_parts import multiprocess_generation_metadata as history
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.lease_service import refresh_processing_lease_report
 from agent_py_agent.agent.gateway_parts.multiprocess_records import serialize_record
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -43,9 +43,10 @@ def generation_case(tmp_path, monkeypatch):
     raw = serialize_record(record)
     write_bytes_atomic_beneath(paths.root, history.generation_metadata_parts('old-c'), raw)
     request = paths.processing / 'component-current.json'
-    write_json_file_atomic(request, {'id': request.stem, 'kind': 'ask', 'status': 'processing',
-        'route': {'c_run_id': 'new-c'}, 'execution_attempt_id': 'component-attempt', 'lease_epoch': 1,
-        'lease_owner': 'component-worker', 'lease_started_at': 1.0, 'lease_heartbeat_at': 1.0, 'updated_at': 1.0})
+    with gateway_turn_transition(paths, request.stem):
+        write_json_file_atomic(request, {'id': request.stem, 'kind': 'ask', 'status': 'processing',
+            'route': {'c_run_id': 'new-c'}, 'execution_attempt_id': 'component-attempt', 'lease_epoch': 1,
+            'lease_owner': 'component-worker', 'lease_started_at': 1.0, 'lease_heartbeat_at': 1.0, 'updated_at': 1.0})
     monkeypatch.setattr(daemon_metadata, 'process_identity_is_live', lambda _identity: False)
     return SimpleNamespace(paths=paths, request=request, record=record, raw=raw, oldref=oldref,
                            eref=eref, committed=(), covered=())
