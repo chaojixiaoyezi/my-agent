@@ -95,6 +95,7 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
             publish_request_wake(paths, "other-request", "input")
             publish_request_wake(tmp_path / "other-gw", "request", "input")
             publish_request_wake(paths, "request", "cancel")
+            initial.hint_input()
             assert not ready.is_set()
             _append(request, "after registration")
             publish_request_wake(paths, "request", "input")
