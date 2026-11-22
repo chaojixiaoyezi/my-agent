@@ -554,25 +554,6 @@ def test_failure_status_does_not_prove_zero_effect(tmp_path: Path) -> None:
         assert contract.code == code
         assert contract.retryable is False
 
-    call = ToolCall(
-        call_id="call-effect", tool_name="probe", arguments={}, source_protocol="native",
-        schema_hash="probe", run_id="run-effect", turn_id="turn-effect", attempt_id="attempt-effect",
-    )
-    for facts, executed, expected in (
-        ({}, True, "unknown"),
-        ({"original_tool_execution": {}}, False, "unknown"),
-        ({"replayed": True}, False, "unknown"),
-        ({"replayed": True, "original_tool_execution": {"handler_executed": False}}, False, "not_started"),
-        ({}, False, "not_started"),
-    ):
-        operation = _operation_from_outcome(call, ToolHandlerOutcome(
-            "probe", False, "failed", handler_executed=executed,
-            result_envelope={"tool_operation": {"status": "failed", **facts}},
-        ))
-        assert operation is not None
-        assert operation.status == "failed"
-        assert operation.effect_outcome == expected
-
     store = LocalStore(tmp_path / "fail.db", enable_fts=False)
     raising_mutator = _MutatingProbeTool(
         "raising_mutator",
@@ -594,6 +575,22 @@ def test_failure_status_does_not_prove_zero_effect(tmp_path: Path) -> None:
     registry.register(partial_mutator)
     try:
         snapshot = registry.runtime_snapshot(run_id="run-fail")
+        call = canonical_test_call(snapshot, "raising_mutator", {"target_id": "t-1"})
+        for facts, executed, expected in (
+            ({}, True, "unknown"),
+            ({"original_tool_execution": {}}, False, "unknown"),
+            ({"replayed": True}, False, "unknown"),
+            ({"replayed": True, "original_tool_execution": {"handler_executed": False}}, False, "not_started"),
+            ({}, False, "not_started"),
+        ):
+            operation = _operation_from_outcome(call, ToolHandlerOutcome(
+                call.tool_name, False, "failed", handler_executed=executed,
+                result_envelope={"tool_operation": {"status": "failed", **facts}},
+            ))
+            assert operation is not None
+            assert operation.status == "failed"
+            assert operation.effect_outcome == expected
+
         res_exc = registry.execute_tool(
             canonical_test_call(
                 snapshot,
