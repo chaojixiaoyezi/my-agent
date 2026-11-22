@@ -2278,15 +2278,11 @@ def _close_claimed_parent_capabilities(
         observe_inventory = freeze_only and payload.get("capability_closeout") is None
         observed_owner = payload.get("lease_owner") if observe_inventory else None
         if observe_inventory:
-            from ..subagents.capability_request_expiry import capability_request_selection_boundary
-
             # 使用同一事务的已提交根库存及 pending 事实，不等待其他根的创建写者。
             try:
-                inventory = manager.list_runs_for_root_report(observed_parent)
-                if inventory.complete and not inventory.load_errors and not inventory.pending_ids:
-                    observed_children = capability_request_selection_boundary(
-                        inventory.runs, observed_parent, agent.home_paths.owner_id,
-                    )
+                observed_children = parent_capability_request_boundary(
+                    agent, observed_parent, agent.home_paths.owner_id, committed_only=True,
+                )
             except (OSError, DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
                 pass  # 保留未知边界和原终答，后来新增的申请不能替代原始库存。
 

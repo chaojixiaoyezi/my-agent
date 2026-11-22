@@ -1522,18 +1522,25 @@ def parent_capability_request_snapshot(agent: object, parent_task_id: str, *,
 
 # LLM: 只在原release/creation窗口读原canonical库存；首证明前产生边界，失败显式未知，不能事后用当前孩子补造。
 # 函数用途: 为父终态冻结原孩子身份及申请前缀，供live和冷恢复共用。
-def parent_capability_request_boundary(agent, parent_task_id, owner_id):
+def parent_capability_request_boundary(agent, parent_task_id, owner_id, *, committed_only=False):
     from ..common.request_execution_ports import gateway_short_transaction
     from ..subagents.capability_request_expiry import capability_request_selection_boundary
 
     manager = agent.subagents
+
+    def select_boundary():
+        report = manager.list_runs_for_root_report(parent_task_id)
+        if report.load_errors or (committed_only and (not report.complete or report.pending_ids)):
+            raise OSError("parent capability selection boundary unavailable")
+        return capability_request_selection_boundary(report.runs, parent_task_id, owner_id)
+
+    if committed_only:
+        # 创建闸忙时只读原根库存，不在其他写者下面等待或变更申请。
+        return select_boundary()
     root_guard = getattr(manager, "root_creation_guard", None)
     guard = root_guard(parent_task_id) if callable(root_guard) else manager.creation_guard()
     with gateway_short_transaction("release"), guard:
-        report = manager.list_runs_for_root_report(parent_task_id)
-        if report.load_errors:
-            raise OSError("parent capability selection boundary unavailable")
-        return capability_request_selection_boundary(report.runs, parent_task_id, owner_id)
+        return select_boundary()
 
 
 # LLM: 只有宿主已确认的父回合终态/中断调用；精确集合及原选择元数据决定写入，不供UI触发。
