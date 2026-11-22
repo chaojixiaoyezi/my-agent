@@ -22,7 +22,8 @@ from agent_py_agent.tests.test_model_profiles import profile
 
 
 @pytest.fixture
-def gateway(tmp_path):
+def gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "gateway-home"))
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
