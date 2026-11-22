@@ -68,16 +68,12 @@ class _DeferredHTTPResponse:
 _deferred_handoff: ContextVar[list | None] = ContextVar('gateway_http_deferred_handoff', default=None)
 
 
-# 503 的正文不含任何用户身份，所有满载连接复用同一份有限报文。
-def _busy_response_bytes():
-    payload = hot_json.dumps(
-        {
-            "ok": False,
-            "error_code": "GATEWAY_HTTP_BUSY",
-            "message": "Gateway 当前连接繁忙，请稍后重试。",
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+# 所有预制回包只包含运输层事实，从不推测 owner 或业务身份。
+def _busy_response_bytes(reason_code: str, message: str, *, not_started: bool = False) -> bytes:
+    result = {"ok": False, "error_code": "GATEWAY_HTTP_BUSY", "reason_code": reason_code, "message": message}
+    if not_started:
+        result["effect_outcome"] = "not_started"
+    payload = hot_json.dumps(result, ensure_ascii=False).encode("utf-8")
     return (
         f"HTTP/1.1 {HTTPStatus.SERVICE_UNAVAILABLE.value} "
         f"{HTTPStatus.SERVICE_UNAVAILABLE.phrase}\r\n"
@@ -89,7 +85,27 @@ def _busy_response_bytes():
     ).encode("ascii") + payload
 
 
-_BUSY_RESPONSE = _busy_response_bytes()
+_PRE_HANDLER_REJECTIONS = {
+    "HTTP_LISTENER_CLOSING": "Gateway 正在关闭，本次请求未进入处理器。请在监听恢复后重试。",
+    "HTTP_READINESS_CAPACITY": "HTTP 预读连接额度已满，本次请求未进入处理器。请稍后重试。",
+    "HTTP_READINESS_UNAVAILABLE": "HTTP 预读队列已停止接收连接，本次请求未进入处理器。请稍后重试。",
+    "HTTP_REQUEST_CAPACITY": "HTTP 处理及排队额度已满，本次请求未进入处理器。请稍后重试。",
+    "HTTP_QUEUE_EXPIRED": "HTTP 请求超过处理器前排队时限，本次请求未进入处理器。请稍后重试。",
+    "HTTP_BIRTH_GATE_BUSY": "HTTP 工位的原准入门繁忙，本次请求未进入处理器。请稍后重试。",
+    "HTTP_WORKER_UNAVAILABLE": "HTTP 工位未受理且执行票已撤销，本次请求未进入处理器。请稍后重试。",
+}
+_BUSY_RESPONSES = {
+    reason: _busy_response_bytes(reason, message, not_started=True)
+    for reason, message in _PRE_HANDLER_REJECTIONS.items()
+}
+_BUSY_RESPONSES["HTTP_ACCEPTANCE_UNCONFIRMED"] = _busy_response_bytes(
+    "HTTP_ACCEPTANCE_UNCONFIRMED",
+    "Gateway 暂时无法确认 HTTP 请求是否进入处理。请先查询原请求的回执再决定是否重发。",
+)
+_BUSY_RESPONSES["HTTP_RESUME_UNAVAILABLE"] = _busy_response_bytes(
+    "HTTP_RESUME_UNAVAILABLE",
+    "已接收的 HTTP 等候响应无法恢复。请查询原请求的回执，不要按未执行重发。",
+)
 
 
 # LLM: 仅原正式handler读取已有唯一宿主指针；容量配置不是认证或HTTP工作来源，独立server/子类不借其它宿主配置。
@@ -236,8 +252,11 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         if lanes is not None and not isinstance(request, ssl.SSLSocket):
             lanes.admit(request, client_address)
             return
-        if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
-            self._reject_overloaded_request(request)
+        if self._closing.is_set():
+            self._reject_overloaded_request(request, reason="HTTP_LISTENER_CLOSING")
+            return
+        if not self._request_slots.acquire(blocking=False):
+            self._reject_overloaded_request(request, reason="HTTP_REQUEST_CAPACITY")
             return
         try:
             request.settimeout(self.request_socket_timeout)
@@ -253,7 +272,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                 )
         except HTTPBirthGateBusy:
             self._release_request_slot()
-            self._reject_overloaded_request(request)
+            self._reject_overloaded_request(request, reason="HTTP_BIRTH_GATE_BUSY")
             return
         except (RuntimeError, OSError) as error:
             if self._request_worker_failure is not None:
@@ -289,7 +308,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         # 与明文selector使用同一绝对截止，后备worker也不能放行恰到期的连接。
         start = time.monotonic()
         if start >= enqueued_at + self.request_queue_timeout:
-            self._reject_overloaded_request(request)
+            self._reject_overloaded_request(request, reason="HTTP_QUEUE_EXPIRED")
             return
         token = lane_queue_ms.set(int((start - enqueued_at) * 1000))
         enqueue_token = http_enqueued_at.set(enqueued_at)
@@ -387,7 +406,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
     def _reject_deferred_http(self, response):
         try:
             response.prefix.clear()
-            self._reject_without_wait(response.connection)
+            self._reject_without_wait(response.connection, reason="HTTP_RESUME_UNAVAILABLE")
         finally:
             self._deferred.finished(response)
 
@@ -397,7 +416,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         if time.monotonic() >= response.deadline + self.request_queue_timeout:
             try:
                 response.connection.settimeout(0.2)
-                response.connection.sendall(_BUSY_RESPONSE)
+                response.connection.sendall(_BUSY_RESPONSES["HTTP_RESUME_UNAVAILABLE"])
             except OSError:
                 pass
             return
@@ -437,22 +456,23 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
     # LLM: Overload is transport state, not task failure. Return a typed,
     # credential-free 503 with Retry-After and never enter a product handler.
     # 函数用途: 在 HTTP 层明确告知客户端网关繁忙，让现有退避逻辑稍后重连。
-    def _reject_overloaded_request(self, request: socket.socket) -> None:
-        self._send_busy_and_retire(request, nonblocking=False)
+    def _reject_overloaded_request(self, request: socket.socket, *, reason="HTTP_ACCEPTANCE_UNCONFIRMED") -> None:
+        self._send_busy_and_retire(request, reason=reason, nonblocking=False)
 
-    def _reject_without_wait(self, request: socket.socket) -> None:
-        self._send_busy_and_retire(request, nonblocking=True)
+    def _reject_without_wait(self, request: socket.socket, *, reason="HTTP_ACCEPTANCE_UNCONFIRMED") -> None:
+        self._send_busy_and_retire(request, reason=reason, nonblocking=True)
 
-    def _send_busy_and_retire(self, request: socket.socket, *, nonblocking: bool) -> None:
+    def _send_busy_and_retire(self, request: socket.socket, *, reason: str, nonblocking: bool) -> None:
+        payload = _BUSY_RESPONSES[reason]
         # HTTP/1.1 §9.6：有请求字节在途时，立即完全关闭可能让 TCP RST 抹掉已经发送的 503。
         try:
             if nonblocking:
                 request.setblocking(False)
-                if request.send(_BUSY_RESPONSE) != len(_BUSY_RESPONSE):
+                if request.send(payload) != len(payload):
                     return
             else:
                 request.settimeout(0.2)
-                request.sendall(_BUSY_RESPONSE)
+                request.sendall(payload)
             if isinstance(request, ssl.SSLSocket):
                 return
             with self._reject_lock:

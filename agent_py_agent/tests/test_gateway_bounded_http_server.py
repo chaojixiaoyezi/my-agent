@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 
 import pytest
@@ -115,6 +116,8 @@ def test_gateway_http_pool_reuses_workers_and_rejects_overload() -> None:
             assert exc.headers.get("Retry-After") == "1"
             payload = json.loads(exc.read().decode("utf-8"))
             assert payload["error_code"] == "GATEWAY_HTTP_BUSY"
+            assert payload["reason_code"] == "HTTP_REQUEST_CAPACITY"
+            assert payload["effect_outcome"] == "not_started"
         else:
             raise AssertionError("fourth request should be rejected by capacity=3")
 
@@ -132,6 +135,64 @@ def test_gateway_http_pool_reuses_workers_and_rejects_overload() -> None:
         server.shutdown()
         server.server_close()
         serving.join(timeout=2)
+
+
+def test_busy_deferred_response_does_not_disclaim_an_entered_handler():
+    entered = threading.Event()
+    ready = threading.Event()
+
+    class Watch:
+        source_key = "reply"
+
+        def read_stamp(self):
+            return ready.is_set()
+
+        def changed(self, stamp):
+            return stamp
+
+    class Handler(_BlockingHandler):
+        def do_GET(self):
+            if self.path == "/wait":
+                entered.set()
+                assert self.server.defer_http_response(
+                    self, {}, owner_id="receipt-owner", scope_key=("receipt-owner",), watch=Watch(), seconds=3,
+                )
+                return
+            super().do_GET()
+
+    with _SingleWorkerServer(("127.0.0.1", 0), Handler) as server:
+        server.test_lock = threading.Lock()
+        server.test_active = 0
+        server.test_worker_ids = set()
+        server.test_workers_started = threading.Event()
+        server.test_release = threading.Event()
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        serving.start()
+        port = server.server_address[1]
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as parked:
+            clients = []
+            try:
+                parked.request("GET", "/wait")
+                assert entered.wait(2)
+                clients.append(_raw_request(port))
+                assert server.test_workers_started.wait(2)
+                clients.append(_raw_request(port))
+                _wait_until_slots_are_full(server)
+                ready.set()
+                with parked.getresponse() as response:
+                    assert response.status == 503
+                    assert response.getheader("Retry-After") == "1"
+                    payload = json.load(response)
+                    assert payload["error_code"] == "GATEWAY_HTTP_BUSY"
+                    assert payload["reason_code"] == "HTTP_RESUME_UNAVAILABLE"
+                    assert "effect_outcome" not in payload
+            finally:
+                server.test_release.set()
+                for client in clients:
+                    client.close()
+                server.shutdown()
+                serving.join(2)
+                assert not serving.is_alive()
 
 
 def test_gateway_http_pool_closes_cancelled_queued_request_on_shutdown() -> None:

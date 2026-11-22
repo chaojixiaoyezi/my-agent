@@ -151,9 +151,9 @@ class _LaneTicket:
 
     # LLM: 非阻塞拒绝入口自身会关闭连接，必须共享关闭标记以免再shutdown一次。
     # 函数用途: 至多回一次503并由原拒绝入口回收连接。
-    def reject_once(self, server) -> None:
+    def reject_once(self, server, *, reason) -> None:
         if self._claim_close():
-            server._reject_without_wait(self.request)
+            server._reject_without_wait(self.request, reason=reason)
 
 
 class _Pending:
@@ -263,7 +263,7 @@ class _ReadinessShard:
                 continue
             if queued:
                 if item.is_queued() and item.claim_expired():
-                    item.reject_once(self.router.server)
+                    item.reject_once(self.router.server, reason="HTTP_QUEUE_EXPIRED")
                     item.future.cancel()
             else:
                 self._drop(key, item)
@@ -439,12 +439,16 @@ class HTTPLaneRouter:
             raise
 
     def admit(self, request, client_address):
-        if not self._closing.is_set() and self._pending_slots.acquire(blocking=False):
-            shard = self.shards[request.fileno() % len(self.shards)]
-            if shard.add(_Pending(request, client_address, time.monotonic() + self.header_timeout_seconds)):
-                return
+        if self._closing.is_set():
+            self.server._reject_without_wait(request, reason="HTTP_LISTENER_CLOSING")
+            return
+        if not self._pending_slots.acquire(blocking=False):
+            self.server._reject_without_wait(request, reason="HTTP_READINESS_CAPACITY")
+            return
+        shard = self.shards[request.fileno() % len(self.shards)]
+        if not shard.add(_Pending(request, client_address, time.monotonic() + self.header_timeout_seconds)):
             self.release_pending()
-        self.server._reject_without_wait(request)
+            self.server._reject_without_wait(request, reason="HTTP_READINESS_UNAVAILABLE")
 
     def release_pending(self):
         self._pending_slots.release()
@@ -489,7 +493,7 @@ class HTTPLaneRouter:
         executor = self._lane_executors.get(lane, self.server._request_executor)
         slots = self._lane_slots.get(lane, self.server._request_slots)
         if lane != 'stream' and not slots.acquire(blocking=False):
-            self.server._reject_without_wait(sock)
+            self.server._reject_without_wait(sock, reason="HTTP_REQUEST_CAPACITY")
             return
         if self._closing.is_set():
             self.release_lane(lane, slots)
@@ -511,7 +515,8 @@ class HTTPLaneRouter:
                 ticket._ready.set()
                 self.release_lane(lane, slots)
                 if isinstance(error, (RuntimeError, OSError, HTTPBirthGateBusy)):
-                    ticket.reject_once(self.server)
+                    reason = "HTTP_BIRTH_GATE_BUSY" if isinstance(error, HTTPBirthGateBusy) else "HTTP_WORKER_UNAVAILABLE"
+                    ticket.reject_once(self.server, reason=reason)
                 else:
                     ticket.close_once(self.server)
             if self.server._request_worker_failure is not None and not isinstance(error, HTTPBirthGateBusy):
@@ -528,7 +533,7 @@ class HTTPLaneRouter:
         start = time.monotonic()
         if start >= ticket.enqueued_at + self.queue_timeout_seconds:
             if ticket.claim_expired():
-                ticket.reject_once(self.server)
+                ticket.reject_once(self.server, reason="HTTP_QUEUE_EXPIRED")
             return
         if not ticket.claim_running():
             return
@@ -699,7 +704,7 @@ class _DeferredHTTPResponses:
             # 截止后不给请求池积累债务。只有已选中的连接能写回或关闭。
             if expired:
                 response.prefix.clear()
-                self.server._reject_without_wait(response.connection)
+                self.server._reject_without_wait(response.connection, reason="HTTP_RESUME_UNAVAILABLE")
             else:
                 self.server._resume_deferred_http(response)
 
