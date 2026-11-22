@@ -1124,10 +1124,11 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
         incomplete = True
     try:
         after = scan_gate._ready_cursor if scan_gate else None
-        page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+        now = time.time()
+        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
         if page.stale_names:
             incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
-            page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+            page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
     except (OSError, ValueError, SQLiteError) as exc:
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
         return [], True
