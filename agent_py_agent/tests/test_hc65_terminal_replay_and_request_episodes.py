@@ -201,8 +201,18 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     assert payload["history_preparation_episode"]["episode_id"] == episode["episode_id"]
     assert not acknowledge_history_preparation(paths, second, proof=dict(proof, thread_id="thread-b"))
     assert not acknowledge_history_preparation(paths, second, proof=dict(proof, covered_revision=[None, None]))
-    assert acknowledge_history_preparation(paths, second, proof=proof)
-    result = read_json_file(second.path)
+    transition = GatewayActiveTurnTransition(second.path, rid, second.execution_attempt_id)
+    assert requeue_current_processing_request(paths, second, transition, preserve_priority=True,
+                                               history_preparation=progress)
+    assert read_json_file(pending)["history_preparation_episode"]["wait_generation"] == 2
+    assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
+    advanced = [None, [1, 2, 4, 5, 6, 7]]
+    proof = dict(proof, wait_generation=2, required_revision=advanced, covered_revision=advanced)
+    assert rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
+    third = claim_request(paths, pending)
+    assert third is not None
+    assert acknowledge_history_preparation(paths, third, proof=proof)
+    result = read_json_file(third.path)
     assert "history_preparation_episode" not in result
     assert "history_preparation_retry_count" not in result
     assert "history_preparation_first_deferred_at" not in result
@@ -257,3 +267,34 @@ def test_original_intent_outlives_visible_canonical_until_sync_confirmation(tmp_
     assert read_json_file(canonical)[TERMINAL_COMMIT_TOKEN] == token
     assert read_json_file(terminal_confirmation_path(canonical))[TERMINAL_COMMIT_TOKEN] == token
     assert not intent.exists()
+
+
+
+def test_history_waiting_remains_cancellable_without_rearm_after_restart(tmp_path):
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    _, paths, claim = _claim(tmp_path)
+    rid = claim.request_id
+    source = read_json_file(claim.path)
+    write_json_file_atomic(claim.path, dict(source, history_preparation_first_deferred_at=time.time() - 45))
+    transition = GatewayActiveTurnTransition(claim.path, rid, claim.execution_attempt_id)
+    required = [None, [1, 2, 3, 4, 5, 6]]
+    progress = {"status": "running", "thread_id": "thread-a", "required_revision": required}
+    assert requeue_current_processing_request(paths, claim, transition, preserve_priority=True,
+                                               history_preparation=progress)
+    reopened = gateway_paths_from_root(paths.root)
+    pending = reopened.inbox / claim.path.name
+    waiting = read_json_file(pending)
+    assert claim_request(reopened, pending) is None
+    with gateway_turn_transition(reopened, rid):
+        cancelled = dict(waiting, cancel_requested=True, cancel_requested_at=time.time(), turn_phase="closing")
+        write_json_file_atomic(pending, cancelled)
+    episode = waiting["history_preparation_episode"]
+    proof = dict(progress, status="ready", waiting_required_revision=required, covered_revision=required,
+                 wait_generation=episode["wait_generation"])
+    assert not rearm_history_preparation(reopened, pending, episode_id=episode["episode_id"], proof=proof)
+    assert claim_request(reopened, pending) is None
+    response = read_json_file(reopened.terminal / pending.name)["terminal_response"]
+    assert response["status"] == "cancelled" and response["cancel_stage"] == "queued"
+    assert not pending.exists() and not (reopened.processing / pending.name).exists()
