@@ -23,6 +23,19 @@ from agent_py_agent.tests.test_tool_approval_foreground_scope import (
 )
 
 
+def _drive_followup_until(tick, finished, deadline, *, repair_limit=4):
+    import time
+
+    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+
+    # 手动宿主没有生产维护循环。按真实时钟推进维修与派发，仍只接收同一 HTTP 请求。
+    while not finished():
+        assert time.monotonic() < deadline, "same-request follow-up exceeded the original deadline"
+        maintain_gateway_history_repairs(limit=repair_limit)
+        tick()
+        time.sleep(.01)
+
+
 # LLM: Home 下 echo AgentConfig 不跨 selected_model_scope；只按构造后注入的离线后端保留，不发网络或改模型目录。
 # 函数用途: 给真实 run/HTTP/W 入口一个显式注入的离线模型，避免未配置模型在合成审批 loop 前失败。
 def _offline_backend(agent):
@@ -274,7 +287,7 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
         following = ask('next-same-thread')
         assert following['request_id'] != submitted['request_id']
         assert dispatcher.tick() == 1
-        assert seen['followup_started'].wait(5)
+        _drive_followup_until(dispatcher.tick, seen['followup_started'].is_set, time.monotonic() + 5)
         new_attempt = repo.get_attempt(seen['followup_params'].attempt_id)
         new_lock = dict(repo.get_agent_run_exec_lock(new_attempt['agent_run_id']))
         assert new_attempt['status'] == 'running' and new_lock['attempt_id'] == new_attempt['attempt_id']
@@ -436,8 +449,14 @@ def test_actual_worker_agent_run_closes_canonical_but_does_not_release_p3(tmp_pa
                 following, _ = claim_http_worker_input(case, monkeypatch, message='worker-same-thread-followup')
             second = pump._executor.submit(execute_worker_claim, following.snapshot, following.claim, pool)
             pump._active[second] = following.claim
-            assert second.result(timeout=5) is True
-            next_terminal = read_json_file(server.paths.terminal / following.claim.path.name)
+            deadline = time.monotonic() + 5
+            assert second.result(timeout=max(0, deadline - time.monotonic())) is True
+            next_terminal_path = server.paths.terminal / following.claim.path.name
+            _drive_followup_until(
+                pump.poll, lambda: next_terminal_path.is_file() and not pump._active, deadline, repair_limit=1,
+            )
+            next_terminal = read_json_file(next_terminal_path)
+            assert next_terminal['request_id'] == following.claim.request_id
             assert next_terminal['status'] == 'done' and next_terminal['ok']
             assert seen['followup_params'].task_attributes['conversation_thread_id'] == seen['thread_id']
             pump.poll()
