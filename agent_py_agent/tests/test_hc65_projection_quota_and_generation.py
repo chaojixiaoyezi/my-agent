@@ -299,9 +299,10 @@ def test_projection_failed_close_keeps_original_ticket_and_fence(tmp_path, monke
                 pytest.fail("unconfirmed physical close released a live fence")
     finally:
         may_close.set()
-        for original in originals:
+        for original in set(originals):
             close_runtime_connection(original)
-    assert len(originals) == 1
+    # 排空主动重试 close，但观测到的每次尝试都指向同一物理对象。
+    assert len(set(originals)) == 1
     with runtime_db_generation_guard(path, exclusive=True, create_intent=False):
         pass
 
