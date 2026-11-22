@@ -983,6 +983,13 @@ def _has_queue_order_timestamp(payload: dict) -> bool:
 
 
 # 函数用途: 等待起点=首次记录的时刻,缺失时回退请求进队时刻(created_at/submitted_at)。
+def mark_pending_retry_wait(payload: dict, path: Path) -> None:
+    """退避发表时记录等待事实，以后未到期无需再打开正文。"""
+    if _request_deferred_until_later(_PendingGatewayRequest(path, payload)):
+        fields = {"admission_wait_at": time.time(), "admission_wait_reason": "retry_backoff"}
+        payload.update(_current_admission_wait_fields(payload, path, fields))
+
+
 def _admission_wait_since(payload: dict, request_path: Path) -> float:
     for key in ("admission_wait_since", "created_at", "submitted_at"):
         try:
@@ -1089,7 +1096,7 @@ def _process_gateway_requests(
         if request.busy or _request_deferred_until_later(request):
             deferred_present = True
             continue
-        if _process_gateway_request_path(agent, paths, request.path, worker_id):
+        if _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload):
             processed += 1
     if scan_gate is not None:
         scan_gate.record_scan(paths.inbox, processed=processed, deferred_present=deferred_present)
@@ -1299,7 +1306,7 @@ def _request_created_at(payload: dict, request_path: Path) -> float:
     for key in ("created_at", "submitted_at", "requeued_at"):
         try:
             value = float(payload.get(key) or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = 0.0
         if value:
             return value
@@ -1315,7 +1322,7 @@ def _request_deferred_until_later(request: _PendingGatewayRequest) -> bool:
         return False
     try:
         not_before = float(payload.get("not_before_at") or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return bool(not_before and time.time() < not_before)
 
@@ -1687,8 +1694,10 @@ def _process_gateway_request_path(
     paths: GatewayPaths,
     request_path: Path,
     worker_id: str,
+    *,
+    admission_snapshot: dict | None = None,
 ) -> bool:
-    claim = claim_request(paths, request_path)
+    claim = claim_request(paths, request_path, admission_snapshot=admission_snapshot)
     if claim is None:
         return False
     # §6-A 量化探针:worker 忙数 gauge(上限=gateway_global_inflight_limit 两层限流)。贴着这个上限跑

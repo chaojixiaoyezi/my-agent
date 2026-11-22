@@ -38,6 +38,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_priority
+                  ON requests(worker, rank, work_due, queued, name) WHERE dirty=0""")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_due
                   ON requests(worker, work_due, rank, queued, name) WHERE dirty=0""")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
@@ -50,6 +52,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         due REAL NOT NULL, queued REAL NOT NULL, PRIMARY KEY(owner, rank))""")
     db.execute("""CREATE INDEX IF NOT EXISTS owner_heads_due
                   ON owner_heads(due, rank, queued, name)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS owner_heads_priority
+                  ON owner_heads(rank, due, queued, name)""")
     db.execute("""CREATE TABLE IF NOT EXISTS sweep(
         id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, cookie TEXT NOT NULL, complete INTEGER NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO sweep VALUES(1, '', '', 0)")
@@ -305,6 +309,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     bound = after.queue if after and after.queue is not None else initial
     owner_bound = after.owners if after and after.owners is not None else initial
     heads = []
+    priority = []
     blocked = set()
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if worker is None:
@@ -316,16 +321,24 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                 WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
                 ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
                 (current, *owner_bound, _PAGE + 1)).fetchall()
+            for rank in (0, 2):
+                priority.extend(db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
+                    FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+                    WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
+                    (rank, current)))
             future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         else:
             rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
                 WHERE dirty=0 AND worker=? AND work_due<=? AND (work_due, rank, queued, name)>(?,?,?,?)
                 ORDER BY work_due, rank, queued, name LIMIT ?""", (worker, current, *bound, _PAGE + 1)).fetchall()
+            priority.extend(db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
+                WHERE dirty=0 AND worker=? AND rank=0 AND work_due<=?
+                ORDER BY work_due, queued, name LIMIT 1""", (worker, current)))
             future, = db.execute("""SELECT MIN(work_due) FROM requests
                                   WHERE dirty=0 AND worker=? AND work_due>?""", (worker, current)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        selected = list({row[0]: row for row in (*heads[:_PAGE], *rows[:_PAGE])}.values())[:_PAGE]
+        selected = list({row[0]: row for row in (*priority, *heads[:_PAGE], *rows[:_PAGE])}.values())[:_PAGE]
         if include_pins and selected:
             names = tuple(row[0] for row in selected)
             placeholders = ",".join("?" for _ in names)

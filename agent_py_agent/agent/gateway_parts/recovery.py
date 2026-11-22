@@ -1364,6 +1364,9 @@ def _provider_transient_requeue_locked(
     if deadline_at and requeued["not_before_at"] >= deadline_at:
         return False
     _release_dead_attempt_guidance(resume.conversation_store, request_id, dead_attempt_id=dead_attempt_id)
+    from .request_worker import mark_pending_retry_wait
+
+    mark_pending_retry_wait(requeued, processing_path)
     write_json_file_atomic(processing_path, requeued)
     move_pending_request(processing_path, target, requeued)
     if isinstance(fresh.get("conversation_claim"), dict):
@@ -2394,6 +2397,9 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
     for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at",
                 "lease_process_identity", "runtime_authority", "turn_phase", "conversation_claim"):
         requeued.pop(key, None)
+    from .request_worker import mark_pending_retry_wait
+
+    mark_pending_retry_wait(requeued, claim.path)
     write_json_file_atomic(claim.path, requeued)
     move_pending_request(claim.path, target, requeued)
     from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
@@ -2465,6 +2471,9 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
         "lease_process_identity",
     ):
         requeued.pop(key, None)
+    from .request_worker import mark_pending_retry_wait
+
+    mark_pending_retry_wait(requeued, request_path)
     write_json_file_atomic(request_path, requeued)
     move_pending_request(request_path, paths.inbox / request_path.name, requeued)
     return "requeued"

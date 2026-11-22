@@ -193,3 +193,15 @@ def test_sparse_owner_joins_ready_page_behind_hot_owner_prefix(tmp_path, monkeyp
     assert captured == ["hot-0000", "sparse"]
     assert (paths.processing / sparse.name).is_file()
     assert (paths.inbox / "hot-0259.json").is_file()
+
+
+def test_published_due_requeues_keep_structured_wait_on_same_canonical_payload(tmp_path):
+    paths = _paths(tmp_path)
+    path = paths.processing / "retry.json"
+    payload = _payload("retry", due=time.time() + 600)
+    request_worker.mark_pending_retry_wait(payload, path)
+    assert payload["admission_wait_reason"] == "retry_backoff"
+    assert payload["admission_wait_count"] == 1
+    assert payload["admission_wait_at"] > 0
+    request_worker.mark_pending_retry_wait(payload, path)
+    assert payload["admission_wait_count"] == 1
