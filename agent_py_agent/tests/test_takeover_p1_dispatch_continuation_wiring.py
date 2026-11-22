@@ -326,7 +326,7 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
     home = tmp_path / "home"
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -343,6 +343,7 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     pending = paths.inbox / f"{request_id}.json"
     payload = {
         "id": request_id, "kind": "ask", "status": "pending", "goal": "ask",
+        "owner_id": resolve_owner_home(home, owner).owner_id,
         REQUEST_OWNER_KEY: asdict(owner),
         "history_preparation_episode": {
             "schema_version": "gateway_history_preparation_episode.v1",
@@ -361,5 +362,5 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
     episode = read_json_file(pending)["history_preparation_episode"]
     assert episode["status"] == "active" and episode["wait_generation"] == 1
-    assert episode["last_observation"] == {"status": "ready", "covered_revision": revision}
+    assert episode["last_observation"] == {"status": "ready", "covered_revision": revision, "wait_generation": 1}
     assert select_ready_requests(paths.inbox).candidates[0][0] == pending
