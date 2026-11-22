@@ -195,20 +195,20 @@ def bounded_stdio_from_environment():
         reader = None
         if os.name == 'posix':
             pump = ProcessPipePump(capture, {'stdout': stream, 'stderr': None})
-        if pump is None:
+            # 共享观察器取得读端，进程退出前仍须等实际 EOF 才能发表末账。
+            pump.start()
+        else:
             capture.record_eof('stderr')
-        def collect():
-            try:
-                if pump is not None:
-                    pump.run()
-                else:
-                    # Windows沿已有阻塞reader；两流已合一，不在管道上注册POSIX selector。
+
+            def collect():
+                try:
+                    # Windows 两流合一，继续使用原阻塞 reader。
                     ProcessOutputCapture._read(capture, 'stdout', stream, blocking=True)
-            finally:
-                capture.close()
-        # 每个真实durable worker一条，非daemon保证主逻辑结束后继承stdout仍有原reader；不挂在Gateway父进程。
-        thread = threading.Thread(target=Context().run, args=(collect,), name='bounded-worker-output', daemon=False)
-        thread.start()
+                finally:
+                    capture.close()
+
+            thread = threading.Thread(target=Context().run, args=(collect,), name='bounded-worker-output', daemon=False)
+            thread.start()
         redirected = True  # 任一步失败也须关闭部分重定向的PIPE写端。
         _redirect_stdio(writer)
         os.close(writer)
@@ -242,13 +242,15 @@ def bounded_stdio_from_environment():
             os.close(writer)
         if reader is not None:
             os.close(reader)
-        if thread is not None and thread.ident is not None:
-            thread.join()  # 等真实输出EOF；不猜继承输出者退出，不提前关reader。
+        if pump is not None:
+            try:
+                pump.wait(None)  # 继承输出 fd 的进程也必须关闭，不能提前取消原 watcher。
+            finally:
+                capture.close()
+        elif thread is not None and thread.ident is not None:
+            thread.join()
         elif capture is not None:
-            if pump is not None:
-                pump._close_streams()
-                pump.close()
-            elif stream is not None:
+            if stream is not None:
                 stream.close()
             capture.close()
         elif descriptor is not None:

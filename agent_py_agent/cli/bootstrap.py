@@ -2,6 +2,9 @@ from __future__ import annotations
 
 # LLM: CLI 早期启动只依赖标准库和 common/config_paths 的纯路径实现；不能导入 settings、Agent 或其它重型运行模块。
 # 模块用途: 提供命令行启动的路径引用、终端编码设置和通用参数开关；默认配置路径由低层唯一实现负责，保持首屏轻量。
+import errno
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -38,19 +41,29 @@ def add_resume_context_switches(command) -> None:
 def configure_stdio() -> None:
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            _reconfigure_stdio_stream(stream_name, reconfigure)
+        if callable(getattr(stream, "reconfigure", None)):
+            _reconfigure_stdio_stream(stream_name, stream)
 
 
 # LLM: Failure to reconfigure one stream is observable but non-fatal; do not turn a terminal
 # encoding mismatch into a CLI startup blocker.
 # 函数用途: 单独设置一条标准流；失败时写入原始 stderr，同时允许程序继续启动。
-def _reconfigure_stdio_stream(stream_name: str, reconfigure) -> None:
+def _reconfigure_stdio_stream(stream_name: str, stream) -> None:
     try:
-        reconfigure(encoding="utf-8", errors="replace")
+        stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception as exc:
+        # 捕获器可能在 Python 创建 TextIOWrapper 后把原文件描述符改接管道。
+        # 文件对象缓存的可 seek 属性不再可信，只依据当前 fd 确认这次 ESPIPE。
+        if isinstance(exc, OSError) and exc.errno == errno.ESPIPE and _is_stdio_pipe(stream):
+            return
         print(
             f"stdio reconfigure failed stream={stream_name} error_code={type(exc).__name__} error={exc}",
             file=sys.__stderr__,
         )
+
+
+def _is_stdio_pipe(stream) -> bool:
+    try:
+        return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
