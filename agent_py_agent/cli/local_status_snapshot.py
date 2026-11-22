@@ -364,11 +364,11 @@ def read_gateway_status_snapshot(paths) -> GatewayStatusSnapshot:
 def cmd_status(args) -> int:
     from ..agent.gateway_parts.status_rendering import GATEWAY_STALE_SECONDS
     from .common import int_arg_or_default, make_lightweight_cli_agent_context
-    from .local_doctor import build_status_suggestions
     from .local_status_payload import (
         GatewayStatusRequest,
         StatusPayloadContext,
         build_status_payload,
+        build_status_suggestions,
         resolve_gateway_status,
     )
 

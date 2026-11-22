@@ -212,3 +212,33 @@ def _string_list(values: object, *, limit: int) -> list[str]:
         if len(result) >= limit:
             break
     return result
+
+
+# LLM: Suggestions may expose observation and repair commands, but child execution stays host-owned.
+# 函数用途: 根据本地健康事实给普通用户可执行建议，不要求用户手动催跑子代理。
+def build_status_suggestions(payload: dict) -> list[str]:
+
+    suggestions: list[str] = []
+    gateway = payload["gateway"]
+    counts = gateway["request_counts"]
+    archive_counts = gateway.get("archive_request_counts", {})
+    local_store = payload["local_store"]
+    hot_count = int(payload["subagents"]["hot_count"])
+    if gateway["status"] == "stopped" and (counts.get("pending", 0) or counts.get("processing", 0)):
+        suggestions.append("gateway 停止但队列里还有请求：运行 `my-agent gateway start`。")
+    elif gateway["status"] == "stopped":
+        suggestions.append("需要后台值班时运行 `my-agent gateway start`，或直接执行 `my-agent`。")
+    if gateway["status"] == "stale":
+        suggestions.append("gateway heartbeat 已过期：运行 `my-agent gateway restart --force`。")
+    if archive_counts.get("failed", counts.get("failed", 0)):
+        suggestions.append("gateway failed 队列非空：运行 `my-agent gateway logs` 和 `my-agent timeline --source-type gateway_request` 排查。")
+    coverage = payload.get("coverage", {})
+    if local_store["record_count"] == 0 and (
+        any(counts.values()) or any(archive_counts.values()) or payload["subagents"].get("summary", {}).get("total")
+    ):
+        suggestions.append("LocalStore 为空但已有文件事实源：运行 `my-agent local-rebuild`。")
+    if hot_count:
+        suggestions.append("存在红灯 subagent：运行 `my-agent subagents-due-check` 查看事实；启动和可恢复重试由系统自动处理。")
+    if not payload["timeline"] and local_store["record_count"] and "timeline" not in coverage:
+        suggestions.append("LocalStore 有记录但 timeline 为空：运行 `my-agent local-rebuild --reset` 从文件事实源重建事件索引。")
+    return suggestions

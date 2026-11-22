@@ -732,6 +732,7 @@ def test_status_renders_without_importing_startup_recovery(tmp_path, capsys, mon
     args, _, _ = _status_fixture(tmp_path, json_mode=json_mode)
     monkeypatch.setitem(sys.modules, "agent_py_agent.agent.startup_recovery", None)
     monkeypatch.setitem(sys.modules, "agent_py_agent.cli.shared_progress", None)
+    monkeypatch.setitem(sys.modules, "agent_py_agent.cli.local_doctor", None)
     monkeypatch.setitem(sys.modules, "agent_py_agent.agent.local_storage.models", None)
     for module in (local_status_payload, local_status_snapshot, local_status_view):
         reload(module)
