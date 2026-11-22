@@ -67,7 +67,6 @@ from .io import (
 )
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
-from .request_ready_index import move_pending_request, reconcile_ready_slice, select_ready_requests
 from .queue_service import (
     GatewayClaim,
     archive_request,
@@ -91,6 +90,7 @@ from .request_errors import (
 )
 from .request_execution import _handle_gateway_request, _handle_gateway_request_steps
 from .request_owner_binding import REQUEST_OWNER_KEY
+from .request_ready_index import move_pending_request, reconcile_ready_slice, select_ready_requests
 from .response_renderer import read_gateway_terminal_response_file
 
 if TYPE_CHECKING:
@@ -302,6 +302,8 @@ class GatewayInboxScanGate:
     # 函数用途: 记录本轮结果；以扫描前样本为"已见过"的基线，扫描期间目录又变了就强制下一轮重扫。
     def record_scan(self, inbox: Path, *, processed: int, deferred_present: bool) -> None:
         self._last_mtime_ns = self._scan_started_mtime_ns
+        if processed:
+            self._ready_cursor = None
         changed_during_scan = self._inbox_mtime_ns(inbox) != self._last_mtime_ns
         self._scan_required = bool(
             processed or deferred_present or changed_during_scan or self._last_mtime_ns is None
@@ -1073,7 +1075,7 @@ def _process_gateway_requests(
 
 
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
-                         include_pins: bool = False, admission_gate=None) -> tuple[list[_PendingGatewayRequest], bool]:
+                         include_pins: bool = False, admission_gate=None, worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool]:
     from sqlite3 import Error as SQLiteError
 
     def record_discovered_retry(path, payload):
@@ -1082,16 +1084,16 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
                                    paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
 
     try:
-        incomplete = reconcile_ready_slice(paths.inbox, discovered_future=record_discovered_retry)
+        incomplete = reconcile_ready_slice(paths.inbox, discovered_future=record_discovered_retry if worker is None else None)
     except (OSError, ValueError, SQLiteError) as exc:
         logging.getLogger(__name__).debug("Gateway ready reconciliation deferred (%s): %s", type(exc).__name__, exc)
         incomplete = True
     try:
         after = scan_gate._ready_cursor if scan_gate else None
-        page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins)
+        page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
         if page.stale_names:
             incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
-            page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins)
+            page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
     except (OSError, ValueError, SQLiteError) as exc:
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
         return [], True
@@ -1101,7 +1103,9 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     requests = [_PendingGatewayRequest(path, payload, predecessor_pending=path.name in page.blocked_names)
                 for path, payload in page.candidates
                 if _lock_sidecar_is_safe(path)]
-    return sorted(requests, key=_pending_request_entry_sort_key), incomplete or page.more
+    if worker is None:
+        requests.sort(key=_pending_request_entry_sort_key)
+    return requests, incomplete or page.more
 
 
 def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:

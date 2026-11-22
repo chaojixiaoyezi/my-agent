@@ -8,11 +8,16 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .recovery_pending_index import directory_page, private_projection_connection, projection_file_stamp, projection_key
+from .recovery_pending_index import (
+    directory_page,
+    private_projection_connection,
+    projection_file_stamp,
+    projection_key,
+)
 
 _log = logging.getLogger(__name__)
 _PAGE = 128
@@ -28,8 +33,11 @@ def _initialize(db: sqlite3.Connection) -> None:
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
         conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
+        worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_due
+                  ON requests(worker, work_due, rank, queued, name) WHERE dirty=0""")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
                   ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_dirty ON requests(name) WHERE dirty=1")
@@ -77,9 +85,17 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
         isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
         and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}"
         or payload.get("id") == path.stem and _pending_admission_attempt_id(payload)))
-    db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?, dirty=0
-                  WHERE name=? AND revision=?""",
-               (stamp, due, rank, queued, conversation, pin, path.name, revision))
+    route = payload.get("route")
+    worker = route.get("worker") if isinstance(route, dict) else None
+    if type(worker) is not int or not 0 <= worker < (1 << 63):
+        worker = None
+    raw_due = payload.get("not_before_at", 0)
+    work_due = _number(raw_due) if type(raw_due) in (int, float) else 0.0
+    if not math.isfinite(work_due) or work_due < 0:
+        work_due = 0.0  # W 原校验仍负责拒绝坏时间，并保留原错误码。
+    db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
+                    worker=?, work_due=?, dirty=0 WHERE name=? AND revision=?""",
+               (stamp, due, rank, queued, conversation, pin, worker, work_due, path.name, revision))
 
 
 @contextmanager
@@ -117,7 +133,12 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
 
 def move_pending_request(source: Path, target: Path, payload: dict | None = None) -> None:
     path = target if target.parent.name == "pending" else source
-    with pending_ready_change(path, payload if path == target else None, blocking=False):
+    with ExitStack() as recorded:
+        try:
+            recorded.enter_context(pending_ready_change(path, payload if path == target else None, blocking=False))
+        except _RETRYABLE:
+            _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
+        # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
         source.replace(target)
 
 
@@ -222,19 +243,27 @@ class ReadySelection:
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: tuple[float, int, float, str] | None = None,
-                          include_pins: bool = False) -> ReadySelection:
+                          include_pins: bool = False,
+                          worker: int | None = None) -> ReadySelection:
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
     bound = after if after is not None else (-math.inf, -1, -math.inf, "")
     blocked = set()
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
-        rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
-              WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-              ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
-        future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
+        if worker is None:
+            rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
+                  WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                  ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
+            future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
+        else:
+            rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
+                WHERE dirty=0 AND worker=? AND work_due<=? AND (work_due, rank, queued, name)>(?,?,?,?)
+                ORDER BY work_due, rank, queued, name LIMIT ?""", (worker, current, *bound, _PAGE + 1)).fetchall()
+            future, = db.execute("""SELECT MIN(work_due) FROM requests
+                                  WHERE dirty=0 AND worker=? AND work_due>?""", (worker, current)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        if include_pins:
+        if include_pins and worker is None:
             for name, previous, stamp in db.execute("""WITH selected AS (
                SELECT name, conversation FROM requests
                WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
@@ -247,10 +276,13 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     blocked.add(name)
     candidates = []
     stale = []
-    for name, stamp, *_ in rows[:_PAGE]:
+    for name, stamp, *_ in sorted(rows[:_PAGE], key=lambda row: (row[3], row[4], row[0])):
         path = inbox / projection_key(name)
         if projection_file_stamp(path) != stamp:
             stale.append(name)
+            continue
+        if worker is not None:
+            candidates.append((path, {}))  # W 在原 T/P3 读路径读取并验证自己分区的正文。
             continue
         observed = _observe(inbox, path)
         if observed is None or observed[0] != stamp:

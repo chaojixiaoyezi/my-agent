@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .request_ready_index import move_pending_request
 from ..common.json_io import locked_json_path
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -47,6 +46,7 @@ from .logging import _report_gateway_side_effect_error, log_gateway_payload
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
+from .request_ready_index import move_pending_request
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent

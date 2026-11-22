@@ -21,7 +21,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .request_ready_index import move_pending_request
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
@@ -40,6 +39,7 @@ from .recovery import (
     _gateway_request_attempts,
     terminalize_gateway_request_file,
 )
+from .request_ready_index import move_pending_request
 from .status_rendering import (
     GatewayRunningReport,
     gateway_running,
