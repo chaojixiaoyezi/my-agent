@@ -547,8 +547,12 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     enable_subagents: bool = True
     # 当前根会话树可同时保留的未结束子代理数；不同 TUI/根任务互不占槽。
     max_subagents: int = 8
-    # 管理员配置的每Owner非退役后台主Agent身份上限；0不限，调低不终止已有任务。
+    # 本机主身份和管理员各自的非退役后台代理配额；0 表示不限制。
     max_background_agents: int = 8
+    # 普通 owner 各自的配额，由部署配置统一维护。
+    max_background_agents_per_user: int = field(default=2, metadata={"bounds": (0, None)})
+    # 到期后仅退役无未决义务的空闲后台代理；0 关闭自动退役。
+    background_agent_idle_retire_hours: int = field(default=48, metadata={"bounds": (0, None)})
     subagent_workspace: str = ""
     subagent_allowed_tools: list[str] = field(default_factory=list)
     subagent_role_template_dirs: list[str] = field(default_factory=list)

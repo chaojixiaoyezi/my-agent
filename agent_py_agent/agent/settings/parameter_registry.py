@@ -72,7 +72,7 @@ DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     "gateway_event_hub_ring_events", "gateway_event_fallback_poll_seconds", "conversation_actor_workers",
     "owner_epoch_fence_enabled", "background_owner_wake_rescan_seconds",
     "background_report_settled_sample_entries",
-    "max_background_agents",
+    "max_background_agents", "max_background_agents_per_user",
     "workspace_root", "my_agent_home", "execution_mode", "my_agent_owner_provider", "my_agent_owner_kind",
     "my_agent_owner_id", "workspace_task_path_template", "memory_path", "local_store_path", "local_store_files_dir",
     "local_store_events_path", "self_dev_worktree", "protect_running_runtime",
@@ -134,7 +134,7 @@ _BOUNDARY_NAMES = _HOST_CAPACITY_KEYS | frozenset({
     "openai_compat_gateway_enabled", "llm_call_records_enabled", "side_questions_enabled",
     "custom_tools_enabled", "notify_delivery_enabled", "ops_remote_update_enabled",
     "acp_bridge_enabled", "web_terminal_enabled",
-    "max_background_agents",
+    "max_background_agents", "max_background_agents_per_user",
     "api_base", "api_key", "model_backend", "computer_use_enabled", "computer_use_observation_enabled", "execution_mode",
     "user_id", "system_prompt",
     # 物理请求资源上限由部署者设置；模型不能把0当作绕过共享并发额度的开关。
@@ -170,7 +170,7 @@ COMMON_KEYS = (
     "timezone", "tui_mouse_capture_default",
 )
 _CATEGORIES = (
-    (("max_background_agents",), "后台主Agent"),
+    (("max_background_agents", "background_agent_idle_retire_hours"), "后台主Agent"),
     (("business_",), "业务空间"),
     (("prompt_runtime_",), "运行时快照"),
     (("assistant_",), "沟通与展示"),

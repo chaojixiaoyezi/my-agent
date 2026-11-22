@@ -229,3 +229,57 @@ def test_agent_timeout_bounds_follow_capability_config_and_zero_means_unlimited(
     refused = tool.execute({"action": "decision_patch", "expected_revision": report["revision"],
                             "changes": {"timeout_seconds": 2}})
     assert not refused.ok and json.loads(refused.output)["agent_timeout_bounds"] == {"min_seconds": 3, "max_seconds": 8}
+
+
+def test_background_idle_admin_settings_and_tool_refresh_only_bound_config(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.settings_control_service import execute_settings_control
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.live_switches import refresh_live_switches
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    key = "background_agent_idle_retire_hours"
+    path = tmp_path / "admin.yaml"
+    path.write_text(f"{key}: 48\n", encoding="utf-8")
+    other_path = tmp_path / "other.yaml"
+    other_path.write_text(f"{key}: 19\n", encoding="utf-8")
+    monkeypatch.setenv("MY_AGENT_CONFIG", str(path))
+    admin = _agent(tmp_path, monkeypatch, owner_kind="main", owner_id="main")
+    admin.config.config_path = str(path)
+    other = load_config(other_path)
+    refresh_live_switches(admin.config)
+    refresh_live_switches(other)
+    admin_tool = UserConfigTool(admin)
+    main = GatewayControlScope("main", "chat", "idle-admin", resolved_owner=OwnerIdentity.local_main())
+    ordinary = GatewayControlScope("ou-alice", "chat", "idle-user",
+                                  resolved_owner=OwnerIdentity("feishu", "user", "ou-alice"))
+
+    def settings(text, scope=main):
+        command = parse_conversation_control(text, reject_unknown_slash=True)
+        return execute_settings_control(admin, command, scope)
+
+    assert settings(f"/settings show {key}").ok
+    assert admin_tool.execute({"action": "view", "key": key}).ok
+    assert settings(f"/settings set {key} 6").ok
+    assert key in refresh_live_switches(admin.config)
+    assert getattr(admin.config, key) == 6
+    assert getattr(other, key) == 19
+
+    set_zero = admin_tool.execute({"action": "set", "key": key, "value": "0"})
+    assert set_zero.ok
+    assert key in refresh_live_switches(admin.config)
+    assert getattr(admin.config, key) == 0
+
+    user = _agent(tmp_path, monkeypatch, owner_kind="user", owner_id="ou-alice", provider="feishu")
+    user_tool = UserConfigTool(user)
+    before = path.read_bytes()
+    for protected in (key, "max_background_agents", "max_background_agents_per_user"):
+        assert not settings(f"/settings set {protected} 0", ordinary).ok
+        denied = user_tool.execute({"action": "set", "key": protected, "value": "0"})
+        assert not denied.ok and denied.error_code == "TOOL_PERMISSION_DENIED"
+    for quota in ("max_background_agents", "max_background_agents_per_user"):
+        assert not settings(f"/settings set {quota} 0").ok
+        assert not admin_tool.execute({"action": "set", "key": quota, "value": "0"}).ok
+    assert path.read_bytes() == before
+    assert getattr(other, key) == 19

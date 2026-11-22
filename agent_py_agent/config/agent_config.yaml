@@ -366,8 +366,12 @@ enable_subagents: true
 # 对照 会话运行时 AgentControl：容量属于 root session，不由 owner 历史账本全局占用。
 # 默认允许按 8 个独立职责一次铺开；终态 child 释放槽位，历史累计数量可以超过 8。
 max_subagents: 8
-# 每个 Owner 未退役的后台主 Agent 身份上限；0 表示不限制，调低不终止已有任务。
+# 每个本机主身份或管理员未退役的后台代理上限。0 表示不限制，调低不会终止已有任务。
 max_background_agents: 8
+# 每个普通 owner 未退役的后台代理上限。0 表示不限制，由部署管理员调整。
+max_background_agents_per_user: 2
+# 空闲满多少小时后自动退役无未决义务的后台代理，保留正式记忆与已交付产物。0 表示关闭，保存后热生效。
+background_agent_idle_retire_hours: 48
 # 可选的更严格当前任务上限；0 表示不在 max_subagents 之外再收紧。
 task_max_subagents: 0
 

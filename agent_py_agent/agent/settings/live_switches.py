@@ -45,6 +45,7 @@ LIVE_SWITCH_KEYS = frozenset({
     "acp_bridge_enabled",
     "action_candidate_auto_execute_enabled", "agents_source_enabled", "agents_source_network_enabled",
     "anthropic_prompt_cache_enabled", "assistant_progress_updates_enabled", "auto_save_memory",
+    "background_agent_idle_retire_hours",
     "background_process_listen_scope_enforce", "background_process_notifications",
     "background_public_receipt_contract_enabled", "background_user_action_notice_enabled",
     "business_spaces_enabled", "capability_pack_host_verification_enabled", "capability_pack_mcp_enabled",

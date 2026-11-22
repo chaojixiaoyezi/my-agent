@@ -393,3 +393,34 @@ def test_deployment_cli_cannot_set_gateway_worker_idle_retire_seconds(tmp_path, 
     assert key not in refresh_live_switches(running)
     assert running.gateway_worker_idle_retire_seconds == 30.0
     assert load_config(cfg).gateway_worker_idle_retire_seconds == 0.0
+
+
+@pytest.mark.parametrize(
+    ("key", "default"),
+    [("background_agent_idle_retire_hours", 48), ("max_background_agents_per_user", 2)],
+)
+def test_background_agent_nonnegative_settings_use_packaged_and_typed_defaults(tmp_path, key, default):
+    assert getattr(AgentConfig(), key) == load_simple_yaml(packaged_config_path())[key] == default
+    for invalid in (True, -1, 1.5):
+        with pytest.raises(ValueError, match=key):
+            AgentConfig(**{key: invalid})
+    path = tmp_path / "owner-runtime.yaml"
+    path.write_text(f"{key}: 0\n", encoding="utf-8")
+    assert getattr(load_config(path), key) == 0
+
+
+def test_managed_owner_deployment_quota_overrides_are_preserved(tmp_path):
+    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import (
+        managed_config_digest,
+        managed_owner_config,
+    )
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    owner = OwnerIdentity("local", "user", "member")
+    host = AgentConfig(max_background_agents=9, max_background_agents_per_user=0)
+    runtime = managed_owner_config(tmp_path, owner, host)
+    assert (runtime.max_background_agents, runtime.max_background_agents_per_user) == (9, 0)
+    assert runtime.my_agent_owner_id == "member"
+    assert not runtime.config_path
+    changed = managed_owner_config(tmp_path, owner, replace(host, background_agent_idle_retire_hours=0))
+    assert managed_config_digest(runtime) == managed_config_digest(changed)

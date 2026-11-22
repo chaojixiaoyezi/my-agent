@@ -162,6 +162,12 @@ def _non_negative_numbers(value: object, *, yaml_scalars: bool = False) -> tuple
 # LLM: 白名单宁窄勿宽：新池只调整已存在执行器的有界容量，不扩大认证、路径或模型路由权限。
 # 常量用途: 声明可自助修改的配置项。
 TUNABLE_KEYS: dict[str, TunableSpec] = {
+    "background_agent_idle_retire_hours": TunableSpec(
+        key="background_agent_idle_retire_hours",
+        describe="无未决义务的后台代理的空闲自动退役时限（小时，0 关闭）",
+        validate=_int_within(0, None, message="必须是 0 或正整数小时（0 表示关闭自动退役）"),
+        effect=EFFECT_IMMEDIATE,
+    ),
     "enable_self_learning": TunableSpec(
         key="enable_self_learning",
         describe="自学习与后台生命周期维护总开关（默认 true）；关闭后暂停后台自动总结与自动维护，人工显式操作仍可用",

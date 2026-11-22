@@ -65,6 +65,7 @@ _UNIT_SUFFIXES = (
     ("_percent", "%"),
     ("_days", "天"),
     ("_hour", "小时"),
+    ("_hours", "小时"),
     ("_turns", "轮"),
     ("_files", "个文件"),
     ("_pixels", "像素"),
