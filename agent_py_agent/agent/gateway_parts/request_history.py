@@ -563,6 +563,7 @@ def _metadata_artifact_refs(value: object) -> list[dict[str, object]]:
 
 def prepare_gateway_history_index(agent, request, conversation):
     """罕见命名任务写入前的隔离预检；普通ask不调用此额外事务。"""
+    from . import request_context
     from .request_errors import GatewayHistoryPreparationPending
 
     store = agent.conversation_store
@@ -599,6 +600,7 @@ def append_gateway_conversation_message(
     defer_index_pending: bool = False,
 ) -> bool:
     from ..conversation.store_messages import ConversationHistoryChanged
+    from . import request_context
     from .request_errors import GatewayHistoryPreparationPending
 
     empty_terminal = (
