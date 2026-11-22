@@ -184,3 +184,60 @@ json_io.append_private_jsonl_capped(path, {"n": -1}, max_records=3, segmented=Tr
     assert read_jsonl_objects(path) == [{"n": 0}, {"n": 1}, {"n": 2}]
     append_private_jsonl_capped(path, {"n": 3}, max_records=3, segmented=True)
     assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}, {"n": 3}]
+
+
+def test_segmented_rotation_reserves_exact_physical_peak_and_settles_all_paths(tmp_path, monkeypatch):
+    import pytest
+
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.user_space.owner_quota import (
+        OwnerQuotaChange,
+        OwnerQuotaEnforcer,
+        OwnerQuotaExceeded,
+        owner_logical_usage_bytes,
+    )
+
+    path = tmp_path / "ops.jsonl"
+    raw = b'{"n": 0}\n{"n": 1}\n{"n": 2}\n'
+    path.write_bytes(raw)
+    expected = None
+
+    class BeforeWrite(Exception):
+        pass
+
+    def capture(changes):
+        nonlocal expected
+        expected = sum(size or 0 for size in changes.values())
+        raise BeforeWrite
+
+    kwargs = {"max_records": 3, "segmented": True}
+    with pytest.raises(BeforeWrite):
+        json_io.append_private_jsonl_capped(path, {"n": 3}, admit=capture, **kwargs)
+    assert expected is not None
+    assert path.read_bytes() == raw
+    assert not tuple(path.parent.glob(f".*{path.name}.capped-*"))
+
+    enforcer = OwnerQuotaEnforcer(tmp_path, max_bytes=expected - 1)
+    with enforcer.admission() as admission, pytest.raises(OwnerQuotaExceeded):
+        json_io.append_private_jsonl_capped(path, {"n": 3}, **kwargs, admit=lambda changes: admission.check(
+            OwnerQuotaChange(target, size) for target, size in changes.items()
+        ))
+    assert path.read_bytes() == raw
+    assert not tuple(path.parent.glob(f".*{path.name}.capped-*"))
+
+    usage = []
+    stage = json_io._stage_capped_file
+
+    def trace_stage(target, data, *, private):
+        stage(target, data, private=private)
+        usage.append(owner_logical_usage_bytes(tmp_path, exact=True))
+
+    monkeypatch.setattr(json_io, "_stage_capped_file", trace_stage)
+    enforcer.max_bytes = expected
+    with enforcer.admission() as admission:
+        json_io.append_private_jsonl_capped(path, {"n": 3}, **kwargs, admit=lambda changes: admission.check(
+            OwnerQuotaChange(target, size) for target, size in changes.items()
+        ))
+    assert max(usage) == expected
+    assert owner_logical_usage_bytes(tmp_path, exact=True) < expected
+    assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}, {"n": 3}]

@@ -17,9 +17,12 @@ from typing import Any
 
 from ..common.json_io import (
     locked_json_path,
+    read_capped_jsonl_snapshot_bytes_unlocked,
     read_json_object_report,
     read_jsonl_objects_report,
+    restore_private_capped_jsonl_snapshot_unlocked,
     write_json_file_atomic,
+    write_private_text_file_atomic_unlocked,
     write_text_file_atomic,
 )
 from ..user_space.home_memory_seeds import (
@@ -380,6 +383,7 @@ class _MigrationApplyMixin:
             *Path(self.home.owner_memory_lessons_dir).glob("*.md"),
         }
         mapping: dict[Path, Path | None] = {}
+        ops = Path(self.home.owner_memory_ops_jsonl).resolve(strict=False)
         backup_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
         for source in sorted(targets, key=str):
             source = source.resolve(strict=False)
@@ -389,7 +393,16 @@ class _MigrationApplyMixin:
             relative = _backup_relative_path(source, self.owner_home, Path(self.home.root))
             destination = backup_dir / relative
             _private_backup_dirs(backup_dir, destination.parent)
-            _copy_private(source, destination)
+            if source == ops:
+                with locked_json_path(source):
+                    raw = read_capped_jsonl_snapshot_bytes_unlocked(source)
+                    source_info = source.stat(follow_symlinks=False)
+                write_private_text_file_atomic_unlocked(
+                    destination, raw.decode("utf-8", "surrogateescape"), preserve_bytes=True,
+                )
+                os.utime(destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+            else:
+                _copy_private(source, destination)
             mapping[source] = destination
         write_json_file_atomic(
             backup_dir / "manifest.json",
@@ -579,10 +592,13 @@ class _MigrationLegacyProjectionMixin:
         path = Path(self.home.owner_memory_ops_jsonl)
         if not path.exists():
             return
-        report = read_jsonl_objects_report(path, context="memory_migration.ops.rewrite")
-        rows = [_sanitized_ops_row(row) for row in report.records]
-        text = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
-        write_text_file_atomic(path, text)
+        with locked_json_path(path):
+            report = read_jsonl_objects_report(path, context="memory_migration.ops.rewrite")
+            if report.load_errors:
+                raise OSError("memory operation ledger changed or is unreadable during migration")
+            rows = [_sanitized_ops_row(row) for row in report.records]
+            text = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
+            restore_private_capped_jsonl_snapshot_unlocked(path, text.encode("utf-8"))
 
     # LLM: rollback 按备份 manifest 精确恢复或删除 apply 新建文件；不能只恢复旧来源而留下半迁移正式数据。
     #   恢复前先按 prepared 日志核正式库：删除可能已提交（或无法确认）时热备份不得覆盖永久墓碑权威，整体拒绝并保持 pending；
@@ -602,12 +618,21 @@ class _MigrationLegacyProjectionMixin:
                     "formal deletion may have committed; recovery will reconcile forward",
                 )]
         formal = self.long_term.path.resolve(strict=False)
+        ops = Path(self.home.owner_memory_ops_jsonl).resolve(strict=False)
         errors: list[MemoryMigrationError] = []
         for target, backup in sorted(mapping.items(), key=lambda item: str(item[0])):
             if target == formal:
                 continue
             try:
-                if backup is None:
+                if target == ops:
+                    raw = None if backup is None else backup.read_bytes()
+                    backup_info = None if backup is None else backup.stat()
+                    with locked_json_path(target):
+                        restore_private_capped_jsonl_snapshot_unlocked(target, raw)
+                        if backup_info is not None:
+                            options = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+                            os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns), **options)
+                elif backup is None:
                     target.unlink(missing_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)

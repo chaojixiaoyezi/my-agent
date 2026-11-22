@@ -665,3 +665,73 @@ def test_apply_rescans_when_marker_schema_version_differs(tmp_path: Path, monkey
     report = migration.apply()
     assert report.ok is True
     assert scans == ["scan"]
+
+
+def test_segmented_ops_migration_recovers_after_process_exit(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.common.json_io import (
+        append_private_jsonl_capped,
+        read_jsonl_objects_report,
+    )
+
+    home, candidates, _long_term, _daily, _lessons, migration = _runtime(tmp_path)
+    path = home.owner_memory_ops_jsonl
+    legacy = {"event": "candidate", "content": "只从上一分段迁移的旧正文。", "source": "legacy"}
+    _write_jsonl(path, {"event": "old"}, legacy, {"event": "retained"})
+    append_private_jsonl_capped(path, {"event": "last"}, max_records=3, segmented=True)
+    assert read_jsonl_objects_report(path).records == [legacy, {"event": "retained"}, {"event": "last"}]
+    assert legacy["content"] not in path.read_text(encoding="utf-8")
+    child = """
+import os
+import sys
+from pathlib import Path
+
+from agent_py_agent.agent.memory_store import migration as module
+from agent_py_agent.tests.test_memory_migration_v2 import _runtime
+
+*_, migration = _runtime(Path(sys.argv[1]))
+original = module.write_json_file_atomic
+def exit_before_marker(path, content, *args, **kwargs):
+    if path == migration.marker_path and content.get("status") == "complete":
+        os._exit(57)
+    return original(path, content, *args, **kwargs)
+module.write_json_file_atomic = exit_before_marker
+migration.apply()
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", child, str(tmp_path)], check=False, timeout=60)
+    assert result.returncode == 57
+    [backup] = list(migration.backups_root.glob("*/manifest.json"))
+    files = json.loads(backup.read_text(encoding="utf-8"))["files"]
+    [ops_backup] = [Path(item["backup"]) for item in files if item["source"] == str(path.resolve())]
+    assert read_jsonl_objects_report(ops_backup).records == [legacy, {"event": "retained"}, {"event": "last"}]
+    assert os.name == "nt" or ops_backup.stat().st_mode & 0o777 == 0o600
+    assert not tuple(path.parent.glob(f".*{path.name}.capped-*"))
+    assert legacy["content"] not in path.read_text(encoding="utf-8")
+    restored = migration.apply()
+    assert not restored.errors
+    assert migration.apply().already_current
+    assert sum(item.content == legacy["content"] for item in candidates.list()) == 1
+
+
+def test_ops_legacy_backup_restores_exact_raw_bytes_after_failed_publish(tmp_path: Path, monkeypatch) -> None:
+    home, _candidates, _long_term, _daily, _lessons, migration = _runtime(tmp_path)
+    path = home.owner_memory_ops_jsonl
+    raw = b'{ "event" : "candidate", "content" : "old raw line" }\r\n\r\n'
+    path.write_bytes(raw)
+    os.utime(path, ns=(1_700_000_000_000_000_000, 1_700_000_000_001_000_000))
+    mtime = path.stat().st_mtime_ns
+    original = migration._rewrite_ops_without_bodies
+
+    def fail_after_writing():
+        original()
+        raise OSError("injected after ops source publication")
+
+    monkeypatch.setattr(migration, "_rewrite_ops_without_bodies", fail_after_writing)
+    report = migration.apply()
+    assert not report.applied
+    assert _error_codes(report) == {"MEMORY_MIGRATION_APPLY_FAILED"}
+    assert path.read_bytes() == raw
+    assert path.stat().st_mtime_ns == mtime
+    assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600

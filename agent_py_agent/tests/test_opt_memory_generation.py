@@ -1567,5 +1567,5 @@ def test_operation_audit_uses_exact_quota_and_refuses_unfunded_write(tmp_path, p
     enforcer.max_bytes = 4096
     with enforcer.admission() as admission:
         write(admission)
-    assert quota._read_quota_ledger(tmp_path)['used_bytes'] == path.stat().st_size
+    assert quota._read_quota_ledger(tmp_path)['used_bytes'] == quota.owner_logical_usage_bytes(tmp_path, exact=True)
     assert b'private text' not in path.read_bytes()
