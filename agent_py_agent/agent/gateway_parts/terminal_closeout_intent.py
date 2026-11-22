@@ -11,10 +11,10 @@ from contextlib import contextmanager
 from functools import lru_cache
 from threading import Lock
 
-from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
+from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
 from ..runtime_errors import DataCorruptionError
-from .io import validated_gateway_request_fingerprint
+from .io import read_json_snapshot, validated_gateway_request_fingerprint
 from .multiprocess_executor_ledger import _durable_namespace
 from .multiprocess_generation_metadata import _publish_generation_path, _write_complete_generation
 
@@ -187,14 +187,18 @@ def clear_committed_terminal_closeout(paths, request, intent_path):
     request_id, attempt_id, epoch, owner = _identity(request)
     if intent_path != _path(paths, request_id, attempt_id):
         return False
-    terminal = read_json_object_report(paths.terminal / f"{request_id}.json", context="gateway.terminal_closeout.committed")
+    canonical = paths.terminal / f"{request_id}.json"
+    terminal = read_json_snapshot(canonical, context="gateway.terminal_closeout.committed", trusted_root=paths.root)
     if (terminal.load_error is not None or terminal.payload.get("schema_version") != "gateway_terminal_request.v1"
             or _identity(terminal.payload) != (request_id, attempt_id, epoch, owner)):
         return False
-    from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .durable_commit import TERMINAL_COMMIT_TOKEN, terminal_confirmation_path
     from .recovery import _same_terminal_response
 
-    if (not terminal.payload.get(TERMINAL_COMMIT_TOKEN)
+    token = terminal.payload.get(TERMINAL_COMMIT_TOKEN)
+    confirmation = read_json_snapshot(terminal_confirmation_path(canonical), trusted_root=paths.root,
+                                      context="gateway.terminal_closeout.confirmation")
+    if (not token or confirmation.load_error is not None or confirmation.payload.get(TERMINAL_COMMIT_TOKEN) != token
             or validated_gateway_request_fingerprint(terminal.payload, request_id)
             != validated_gateway_request_fingerprint(request, request_id)):
         return False
