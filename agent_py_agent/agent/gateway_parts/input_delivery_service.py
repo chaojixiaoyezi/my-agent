@@ -965,6 +965,15 @@ def _receipt_failure_detail(exc: BaseException) -> dict[str, str]:
 
 
 def _input_reconcile_stage_error(summary, stage, exc, *, effect, request_id=""):
+    # 发现和计数只读取投影；原生回滚日志或代次争用留给下一轮，不增加业务对账失败数。
+    if (stage in {"discovery", "quarantine_count"} and isinstance(exc, ProjectionReadUnavailableError)
+            and getattr(exc, "effect_scope", None) == "projection_read" and getattr(exc, "retryable", False) is True):
+        summary["deferred_busy"] += 1
+        summary["last_deferred"] = {
+            "stage": stage, "reason": exc.reason, "effect_scope": exc.effect_scope,
+            "effect": effect, "next_step": "retry_input_projection_read_on_next_reconcile",
+        }
+        return
     report = runtime_error_report(exc, context=f"gateway.input.reconcile.{stage}")
     if isinstance(exc, (ProjectionReadUnavailableError, RuntimeDatabaseDeferred)):
         code = "INPUT_RECONCILE_PROJECTION_UNAVAILABLE"
@@ -1622,6 +1631,7 @@ class GatewayInputReconcileUnsettledError(RecoverableRuntimeError):
             f"terminal_unknown_errors={int(summary.get('terminal_unknown_errors') or 0)} "
             f"errors={int(summary.get('errors') or 0)} "
             f"last={last.get('request_id', '')}:{last.get('error_type', '')}:{last.get('reason_code') or ''}"
+            + (f" reason={last['reason']}" if last.get("reason") else "")
         )
 
 

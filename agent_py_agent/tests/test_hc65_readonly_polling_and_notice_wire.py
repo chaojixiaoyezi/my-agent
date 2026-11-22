@@ -377,3 +377,42 @@ def test_recovery_directory_page_uses_shared_native_cursor(tmp_path):
         if complete:
             break
     assert complete and visited == expected
+
+
+@pytest.mark.parametrize("stage", ["discovery", "quarantine_count"])
+def test_reconcile_defers_projection_contention_without_hiding_corruption(tmp_path, monkeypatch, stage):
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root(tmp_path)
+    index = recovery.RecoveryPendingIndex(tmp_path)
+    index.begin("receipt", "existing")
+    if stage == "discovery":
+        target, method = delivery, "_reconcile_receipt_paths"
+    else:
+        monkeypatch.setattr(delivery, "_reconcile_receipt_paths", lambda *args, **kwargs: ())
+        target, method = recovery.RecoveryPendingIndex, "quarantined_count"
+
+    for retryable in (True, False):
+        reason = "projection_generation_changed" if retryable else "projection_path_unverified"
+        unavailable = recovery.ProjectionReadUnavailableError(reason)
+        unavailable.reason = reason
+        unavailable.effect_scope = "projection_read"
+        unavailable.retryable = retryable
+
+        def fail(*args, **kwargs):
+            raise unavailable
+
+        monkeypatch.setattr(target, method, fail)
+        summary = delivery.reconcile_gateway_input_receipts(paths, object())
+        if retryable:
+            assert summary["deferred_busy"] == 1
+            assert summary["last_deferred"]["stage"] == stage
+            assert summary["last_deferred"]["reason"] == reason
+            delivery.raise_if_input_reconcile_unsettled(summary)
+        else:
+            assert summary["deferred_busy"] == 0
+            assert summary["last_error"]["reason"] == reason
+            with pytest.raises(delivery.GatewayInputReconcileUnsettledError, match=reason):
+                delivery.raise_if_input_reconcile_unsettled(summary)
+    assert index.page("receipt")[0][0] == "existing"
