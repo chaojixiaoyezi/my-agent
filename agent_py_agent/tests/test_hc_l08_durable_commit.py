@@ -30,11 +30,29 @@ def _payload(request_id):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin 设备屏障")
-def test_two_actual_admissions_acknowledge_one_media_barrier(tmp_path, monkeypatch, record_property):
+@pytest.mark.parametrize("phase", ["admission", "terminal"])
+def test_two_actual_gateway_commits_acknowledge_one_media_barrier(tmp_path, monkeypatch, record_property, phase):
     import fcntl
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
     ensure_gateway_folders(paths)
+    claims = {}
+    if phase == "terminal":
+        for request_id in ("one", "two"):
+            pending, _ = write_gateway_request_once(paths, _payload(request_id))
+            claims[request_id] = claim_request(paths, pending)
+            assert claims[request_id] is not None
+
+    def commit(request_id):
+        if phase == "admission":
+            return write_gateway_request_once(paths, _payload(request_id))
+        claim = claims[request_id]
+        return archive_request(
+            paths, claim.path, paths.done, request_id,
+            terminal_response={"id": request_id, "ok": True, "status": "done", "response": "terminal reply"},
+            expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+        )
+
     arrived, proceed = threading.Event(), threading.Event()
     native_finish = durable_commit._finish_sync_group
     native_fcntl = fcntl.fcntl
@@ -58,10 +76,10 @@ def test_two_actual_admissions_acknowledge_one_media_barrier(tmp_path, monkeypat
     monkeypatch.setattr(durable_commit, "_finish_sync_group", await_actual_members)
     monkeypatch.setattr(fcntl, "fcntl", count_physical_barriers)
     with ThreadPoolExecutor(max_workers=2) as worker:
-        first = worker.submit(write_gateway_request_once, paths, _payload("one"))
+        first = worker.submit(commit, "one")
         try:
             assert arrived.wait(10)
-            second = worker.submit(write_gateway_request_once, paths, _payload("two"))
+            second = worker.submit(commit, "two")
             until = monotonic() + 10
             while monotonic() < until:
                 with durable_commit._groups_lock:
@@ -72,10 +90,16 @@ def test_two_actual_admissions_acknowledge_one_media_barrier(tmp_path, monkeypat
             assert not first.done() and not second.done()
         finally:
             proceed.set()
-        assert first.result(10) == (paths.inbox / "one.json", True)
-        assert second.result(10) == (paths.inbox / "two.json", True)
+        one, two = first.result(10), second.result(10)
+        if phase == "admission":
+            assert one == (paths.inbox / "one.json", True)
+            assert two == (paths.inbox / "two.json", True)
+        else:
+            assert one.disposition.value == two.disposition.value == "committed"
+            assert not (paths.processing / "one.json").exists()
+            assert not (paths.processing / "two.json").exists()
     group, physical = observed
-    assert group == ("group", 2, "admission")
+    assert group == ("group", 2, phase)
     assert physical[:2] == ("physical", 0)
     record_property("fullfsync_wall_seconds", physical[2])
 
