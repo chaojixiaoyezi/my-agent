@@ -370,9 +370,11 @@ def public_compact_attempt_facts(exc: BaseException) -> dict[str, object]:
     if not isinstance(attempt, CompactAttemptExhausted) or attempt.code != exc.code:
         return {}
     facts = attempt.attempt_facts
-    attempt_id = facts["compact_attempt_id"]
-    counts = facts["consumed_by_stage"]
-    cause = facts["exhausted_cause"]
+    if type(facts) is not dict:
+        return {}
+    attempt_id = facts.get("compact_attempt_id")
+    counts = facts.get("consumed_by_stage")
+    cause = facts.get("exhausted_cause")
     if (type(attempt_id) is not str or len(attempt_id) != 32
             or any(char not in "0123456789abcdef" for char in attempt_id)
             or type(cause) is not str or cause not in _COMPACT_EXHAUSTED_STAGES
@@ -380,7 +382,7 @@ def public_compact_attempt_facts(exc: BaseException) -> dict[str, object]:
             or any(key not in _COMPACT_SEND_STAGES or type(value) is not int or not 0 <= value < 2**63
                    for key, value in counts.items())):
         return {}
-    remaining, empty, frontier = (facts[key] for key in ("remaining", "empty_count", "source_frontier"))
+    remaining, empty, frontier = (facts.get(key) for key in ("remaining", "empty_count", "source_frontier"))
     if (type(remaining) is not int or not 0 <= remaining < 2**63
             or type(empty) is not int or not 0 <= empty <= sum(counts.values())
             or type(frontier) is not int or not -1 <= frontier < 2**63):
@@ -492,8 +494,7 @@ def _generate_cached_summary_response(request, attempt):
             raise compact_handoff_unavailable(f"{handoff_failure}，纠正请求超过输入预算")
         return response
     if handoff_failure and attempt.attempt_budget is not None and attempt.attempt_budget.remaining <= 0:
-        attempt.attempt_budget.exhausted_cause = "auxiliary"
-        raise compact_handoff_unavailable(f"{handoff_failure}，尝试预算已用完")
+        raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary")
     repaired = _generate_materialized_response(retry, attempt.message_source, attempt=attempt,
                                                stage="auxiliary", source_range=source_range)
     raise_if_compact_interrupted(attempt.interrupt_check)
