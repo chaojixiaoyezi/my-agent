@@ -391,7 +391,7 @@ _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "c
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
-_READY_INDEX_SITE = _LoopSite("dispatcher", "gateway_ready_index.reconcile", "ready-index")
+_READY_INDEX_SITE = _LoopSite("ready-index", "gateway_ready_index.reconcile", "ready-index")
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
 _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS = 3600.0
 # 独立清扫线程每片的墙钟预算：到点即让出，清扫永远不在派发线程上跑，也不长时间独占磁盘元数据 I/O。

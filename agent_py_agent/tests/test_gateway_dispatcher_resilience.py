@@ -722,3 +722,56 @@ def test_background_ready_writer_recovers_dirty_and_preserves_legacy_not_before(
     candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
     assert any(path.name == "later.json" and payload["not_before_at"] == due for path, payload in candidate.candidates)
     assert read_json_file(paths.inbox / "later.json")["admission_wait_reason"] == "retry_backoff"
+
+
+def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, monkeypatch, fresh_admission):
+    from agent_py_agent.agent.gateway_parts import request_ready_index
+
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
+    _enqueue(paths, "legacy-after-retry", "legacy")
+    claims: list[str] = []
+    stop = threading.Event()
+    dispatcher = _stub_dispatcher(paths, claims, stop)
+    dispatcher._scan_gate.ready_reconcile_in_background = True
+    reconcile = request_ready_index.reconcile_ready_slice
+    dispatch = gateway_loops.dispatch_pending_requests
+
+    def ready_busy(*args, **kwargs):
+        raise BlockingIOError("ready projection lock busy")
+
+    def dispatch_failed(*args, **kwargs):
+        raise RuntimeError("foreground dispatch failed")
+
+    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", ready_busy)
+    assert dispatcher._ready_index_lane_step(()) > 0
+    ready_only = loop_health.snapshot()
+    assert ready_only["dispatch_tick_errors"] == 0
+    assert ready_only["last_dispatch_tick_error"] == {}
+    assert ready_only["loop_error_counts"] == {"ready-index": 1}
+    assert ready_only["last_loop_errors"]["ready-index"]["context"] == "gateway_ready_index.reconcile"
+
+    monkeypatch.setattr(gateway_loops, "dispatch_pending_requests", dispatch_failed)
+    retry_delay = gateway_loops._guarded_dispatch_tick(dispatcher)
+    assert retry_delay > 0
+    front_error = loop_health.snapshot()["last_dispatch_tick_error"]
+    assert front_error["context"] == "gateway_request_dispatch.iteration"
+    assert front_error["type"] == "RuntimeError"
+
+    ready_delay = dispatcher._ready_index_lane_step(())
+    snapshot = loop_health.snapshot()
+    assert snapshot["dispatch_tick_errors"] == 1
+    assert snapshot["last_dispatch_tick_error"] == front_error
+    assert snapshot["loop_error_counts"] == {"ready-index": 2, "dispatcher": 1}
+    assert snapshot["last_loop_errors"]["dispatcher"] == front_error
+    assert snapshot["last_loop_errors"]["ready-index"]["type"] == "BlockingIOError"
+    assert not claims and (paths.inbox / "legacy-after-retry.json").exists()
+
+    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", reconcile)
+    monkeypatch.setattr(gateway_loops, "dispatch_pending_requests", dispatch)
+    assert not stop.wait(max(retry_delay, ready_delay))
+    dispatcher._ready_index_lane_step(())
+    assert gateway_loops._guarded_dispatch_tick(dispatcher) == 0
+    assert claims == ["legacy-after-retry"]
+    assert (paths.processing / "legacy-after-retry.json").exists()
+    assert loop_health.snapshot()["last_dispatch_tick_error"] == front_error
