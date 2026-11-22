@@ -1780,6 +1780,8 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
                     result = yield from _run_gateway_ask_steps(ask_context)
                 else:
                     result = _run_gateway_ask(ask_context)
+                if getattr(result, "runtime_reason", None) == "MODEL_STREAM_INCOMPLETE":
+                    context["provider_result_retry_plan"] = retry.retry_plan()
             finally:
                 context["provider_replay_allowed"] = getattr(retry, "replay_allowed", True)
     except ValueError as exc:
@@ -2104,6 +2106,7 @@ def _handle_gateway_request_steps(
                         _execute_gateway_request_body(execution_context, chunk_writer)
                 finally:
                     context["provider_replay_allowed"] = execution_context.get("provider_replay_allowed", True)
+                    context["provider_result_retry_plan"] = execution_context.get("provider_result_retry_plan")
         except Exception as exc:
             failure = exc
             # 取得车道前的让出（L01）与有进展的历史准备同属“业务未开始”：不记失败、不收口插话，交 worker 原代次回队。
@@ -2359,6 +2362,10 @@ def _provider_transient_turn_resume_marker(
         return None
 
     plan = provider_retry_plan(failure)
+    if plan is None and error_code == "MODEL_STREAM_INCOMPLETE":
+        incomplete_plan = context.get("provider_result_retry_plan")
+        if incomplete_plan is not None and incomplete_plan.first_failed_at > 0:
+            plan = incomplete_plan
     if plan is not None and getattr(plan, "eligible", True) is False:
         return None
     logical_call_id = plan.logical_call_id if plan is not None else ""
@@ -2375,7 +2382,7 @@ def _provider_transient_turn_resume_marker(
         first_failed_at = plan.first_failed_at if plan is not None else (0.0 if admission_deferred else now)
     if deadline_at is None:
         budget = _provider_retry_budget(agent)
-        deadline_at = (plan.deadline_at if plan is not None and plan.deadline_at
+        deadline_at = (plan.deadline_at if plan is not None and (plan.deadline_at or plan.logical_call_id)
                        else first_failed_at + budget if first_failed_at and budget else 0.0)
     not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
     if deadline_at and max(now, not_before) >= deadline_at:
