@@ -32,7 +32,14 @@ def _database(inbox: Path) -> Path:
 def _initialize(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA journal_size_limit=1048576")
     version, = db.execute("PRAGMA user_version").fetchone()
+    if version == 2:
+        return
     if version == 1:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("ALTER TABLE requests ADD pin_thread TEXT NOT NULL DEFAULT ''")
+        db.execute("ALTER TABLE requests ADD pin_attempt TEXT NOT NULL DEFAULT ''")
+        db.execute("ALTER TABLE requests ADD pin_epoch TEXT NOT NULL DEFAULT '0'")
+        db.execute("PRAGMA user_version=2")
         return
     if version != 0:
         raise ValueError(f"unsupported Gateway ready schema version {version}")
@@ -41,6 +48,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
         conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
+        pin_thread TEXT NOT NULL DEFAULT '', pin_attempt TEXT NOT NULL DEFAULT '',
+        pin_epoch TEXT NOT NULL DEFAULT '0',
         owner TEXT NOT NULL DEFAULT '',
         worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
@@ -68,7 +77,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL,
         dirty_after TEXT NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
-    db.execute("PRAGMA user_version=1")
+    db.execute("PRAGMA user_version=2")
 
 
 def _inbox_stamp(inbox: Path) -> str:
@@ -114,7 +123,11 @@ def _forget(db: sqlite3.Connection, name: str, revision: str) -> None:
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
-    from .request_worker import _pending_admission_attempt_id, request_conversation_key
+    from .request_worker import (
+        _pending_admission_attempt_id,
+        gateway_conversation_execution_identity,
+        request_conversation_key,
+    )
 
     is_recovery = str(payload.get("priority") or "").strip().lower() == "recovery" or bool(payload.get("requeued_at"))
     marker = payload.get("active_turn_recovery")
@@ -131,10 +144,13 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
         due = 0.0  # 已提交终态的补交优先于原退避。
     conversation = request_conversation_key(payload)
     binding = payload.get("conversation_claim")
-    pin = bool(conversation and (
-        isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
-        and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}"
-        or payload.get("id") == path.stem and _pending_admission_attempt_id(payload)))
+    claimed = (isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
+               and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}")
+    pin = bool(conversation and (claimed or (payload.get("id") == path.stem and _pending_admission_attempt_id(payload))))
+    identity = gateway_conversation_execution_identity(payload) if pin else {}
+    pin_thread = str(binding.get("thread_id") or "") if claimed else ""
+    pin_attempt = str(identity.get("execution_attempt_id") or "")
+    pin_epoch = str(identity.get("lease_epoch") or 0)
     route = payload.get("route")
     worker = route.get("worker") if isinstance(route, dict) else None
     if type(worker) is not int or not 0 <= worker < (1 << 63):
@@ -146,8 +162,10 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
     previous = _owner_lane(db, path.name)
     updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
-                    worker=?, work_due=?, owner=?, dirty=0 WHERE name=? AND revision=?""",
-               (stamp, due, rank, queued, conversation, pin, worker, work_due, owner, path.name, revision))
+                    pin_thread=?, pin_attempt=?, pin_epoch=?, worker=?, work_due=?, owner=?, dirty=0
+                    WHERE name=? AND revision=?""",
+               (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
+                worker, work_due, owner, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
 
@@ -235,7 +253,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
             audit_due = db.execute("SELECT next_at<=? FROM audit WHERE id=1", (now,)).fetchone()
-            if not stale_names and done and audit_due == (0,) and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
+            current_schema = db.execute("PRAGMA user_version").fetchone() == (2,)
+            if current_schema and not stale_names and done and audit_due == (0,) and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
                 return False
     with private_projection_connection(db_path, blocking=False) as db:
         _initialize(db)
@@ -316,6 +335,15 @@ class ReadyCursor:
 
 
 @dataclass(frozen=True)
+class ReadyConversationPin:
+    conversation: str
+    request_id: str
+    thread_id: str
+    execution_attempt_id: str
+    lease_epoch: int
+
+
+@dataclass(frozen=True)
 class ReadySelection:
     candidates: tuple[tuple[Path, dict], ...]
     more: bool
@@ -323,6 +351,7 @@ class ReadySelection:
     cursor: ReadyCursor | None = None
     stale_names: tuple[str, ...] = ()
     blocked_names: frozenset[str] = frozenset()
+    pins: tuple[ReadyConversationPin, ...] = ()
 
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,
@@ -337,6 +366,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     heads = []
     priority = []
     blocked = set()
+    pins = {}
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if worker is None:
             rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
@@ -368,13 +398,16 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         if include_pins and selected:
             names = tuple(row[0] for row in selected)
             placeholders = ",".join("?" for _ in names)
-            for name, previous, stamp in db.execute(f"""SELECT selected.name, pin.name, pin.stamp
+            for name, previous, stamp, conversation, thread, attempt, epoch in db.execute(f"""
+               SELECT selected.name, pin.name, pin.stamp, pin.conversation, pin.pin_thread, pin.pin_attempt, pin.pin_epoch
                FROM requests AS selected JOIN requests AS pin
                ON pin.name=(SELECT name FROM requests WHERE dirty=0 AND pin=1
                  AND conversation=selected.conversation AND conversation<>'' ORDER BY rank,queued,name LIMIT 1)
                WHERE pin.name<>selected.name AND selected.name IN ({placeholders})""", names):
-                if projection_file_stamp(inbox / projection_key(previous)) == stamp:
+                path = inbox / projection_key(previous)
+                if projection_file_stamp(path) == stamp:
                     blocked.add(name)
+                    pins[conversation] = ReadyConversationPin(conversation, path.stem, thread, attempt, int(epoch))
     candidates = []
     stale = []
     for name, stamp, *_ in sorted(selected, key=lambda row: (row[3], row[4], row[0])):
@@ -393,7 +426,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     queue_next = _next_cursor(rows)
     owners_next = _next_cursor(heads)
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
-    return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked))
+    return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked), tuple(pins.values()))
 
 
 def _next_cursor(rows: list[tuple]) -> tuple[float, int, float, str] | None:

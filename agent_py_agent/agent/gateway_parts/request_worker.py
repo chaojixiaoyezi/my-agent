@@ -248,7 +248,6 @@ class _PendingGatewayRequest:
     payload: dict
     # 扫描时记录锁忙（L02）：本轮不准入、不改写，留到下一轮重读。
     busy: bool = False
-    predecessor_pending: bool = False
 
 
 # LLM: L01 会话钉住只是调度提示，权威仍是持久 claim 文件；记录原请求、代次与会话线程，供准入在授槽前核对。
@@ -715,9 +714,6 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
         resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
-    if request.predecessor_pending:
-        _record_admission_wait(request, reason="conversation_busy")
-        return "blocked"
     if _request_deferred_until_later(request):
         # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
         _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
@@ -751,6 +747,13 @@ def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGat
 def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
     name = f"{request_id}.json"
     try:
+        # 已存在的原请求足以保留阻挡提示；仅确认双处缺失才尝试取原 T。
+        for directory in (paths.processing, paths.inbox):
+            try:
+                (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            return False
         with try_gateway_turn_transition(paths, request_id) as acquired:
             if not acquired:
                 return False
@@ -1135,8 +1138,12 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     if scan_gate is not None:
         scan_gate._ready_cursor = page.cursor
         scan_gate._next_due = page.next_due
-    requests = [_PendingGatewayRequest(path, payload, predecessor_pending=path.name in page.blocked_names)
-                for path, payload in page.candidates
+    for pin in page.pins:
+        admission.pin_conversation(
+            pin.conversation, ConversationPin(pin.request_id, pin.lease_epoch, pin.thread_id, pin.execution_attempt_id),
+            replace=False,
+        )
+    requests = [_PendingGatewayRequest(path, payload) for path, payload in page.candidates
                 if _lock_sidecar_is_safe(path)]
     if worker is None:
         requests.sort(key=_pending_request_entry_sort_key)
