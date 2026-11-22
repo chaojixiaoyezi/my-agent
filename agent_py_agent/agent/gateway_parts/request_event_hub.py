@@ -10,9 +10,9 @@ import sys
 import threading
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
@@ -21,6 +21,7 @@ from ..common.fast_dataclass import fast_frozen, slot_setter
 # 事件元数据里安全标识符、以及游标字段额外允许的版本化游标的完整匹配式。模块级预编译：模块级 re.fullmatch(str, ...)
 #   每次都按 (type, pattern, flags) 元组键查 re 的共享缓存，3.14t 关闭 GIL 时 128 线程吞吐只剩 16 线程时的约 0.11 倍。
 _SAFE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+_SCOPE_LOCK_COUNT = 16
 _SAFE_CURSOR_PATTERN = re.compile(r"[A-Za-z0-9_-]+|v1(?:[.:][A-Za-z0-9_-]+)+")
 
 
@@ -128,17 +129,20 @@ class Gap:
 @dataclass(slots=True)
 class _Topic:
     ring: deque[RequestEvent]
-    touched: float
     last_seq: int = 0
     dropped_through: int = 0
-    subscribers: weakref.WeakSet[Subscription] = field(default_factory=weakref.WeakSet)
+    subscribers: tuple[weakref.ReferenceType[Subscription], ...] = ()
+    reserved: bool = False
 
 
 class Subscription:
     # LLM: Allocate an initially detached subscription; the hub attaches it.
     # 函数用途: 创建订阅状态和唤醒事件，随后由事件中心完成绑定。
-    def __init__(self, hub: RequestEventHub) -> None:
+    def __init__(self, hub: RequestEventHub, key: tuple[str, ...] | None) -> None:
         self._hub = hub
+        self._key = key
+        self._lock = hub._scope_lock(key)
+        self._membership: weakref.ReferenceType[Subscription] | None = None
         self._state: _Topic | None = None
         self._cursor = 0
         self._gap: Gap | None = None
@@ -154,20 +158,17 @@ class Subscription:
     # LLM: Atomically drain metadata or acknowledge a reset; never perform I/O.
     # 函数用途: 读取尚未消费的通知，历史缺失时返回需要重置的标记。
     def read(self) -> tuple[RequestEvent | Gap, ...]:
-        now = time.monotonic()
-        with self._hub._lock:
+        with self._lock:
             state = self._state
             if self._gap is not None:
                 gap, self._gap = self._gap, None
                 if state is not None:
                     self._cursor = state.last_seq
-                    state.touched = now
                     gap = Gap(seq=state.last_seq, reason=gap.reason)
                 self._event.clear()
                 return (gap,)
             if self._closed or state is None:
                 return ()
-            state.touched = now
             if self._cursor < state.dropped_through:
                 result = (Gap(seq=state.last_seq, reason="overflow"),)
             else:
@@ -185,10 +186,11 @@ class Subscription:
         while True:
             if stop is not None and stop.is_set():
                 return False
-            with self._hub._lock:
+            with self._lock:
                 if self._closed and self._gap is None:
                     return False
-                if self._event.is_set():
+                if (self._gap is not None or self._event.is_set()
+                        or (self._state is not None and self._cursor < self._state.last_seq)):
                     return True
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
@@ -201,15 +203,14 @@ class Subscription:
     # LLM: Detach idempotently and wake waiters without invoking consumers.
     # 函数用途: 关闭订阅、释放主题名额，并唤醒正在等待的线程。
     def close(self) -> None:
-        now = time.monotonic()
-        with self._hub._lock:
+        with self._lock:
             if self._state is not None:
-                self._state.subscribers.discard(self)
-                self._state.touched = now
+                self._hub._detach(self._key, self._state, self._membership)
             self._state = None
+            self._membership = None
             self._gap = None
             self._closed = True
-            self._event.set()
+        self._event.set()
 
 
 class SignalView:
@@ -221,7 +222,10 @@ class SignalView:
     # LLM: Consume a successful wake atomically through the subscription.
     # 函数用途: 等待并消费一次唤醒，避免历史通知导致持续空转。
     def wait(self, timeout: float | None, stop=None) -> bool:
-        if self._subscription._closed and self._subscription._gap is None:
+        subscription = self._subscription
+        with subscription._lock:
+            detached = subscription._closed and subscription._gap is None
+        if detached:
             (stop if stop is not None else threading.Event()).wait(timeout)
             return False
         if not self._subscription.wait(timeout, stop):
@@ -232,9 +236,7 @@ class SignalView:
     # LLM: Wake transport waiters without publishing or calling consumer code.
     # 函数用途: 主动唤醒传输线程，供停止流程使用。
     def wake(self) -> None:
-        subscription = self._subscription
-        with subscription._hub._lock:
-            subscription._event.set()
+        self._subscription._event.set()
 
     # LLM: Release the underlying subscription idempotently.
     # 函数用途: 关闭信号视图并释放其订阅名额。
@@ -253,27 +255,75 @@ class RequestEventHub:
         self.subscribers_per_topic = max(1, _integer(subscribers_per_topic))
         self.idle_seconds = _seconds(idle_seconds)
         self.fallback_poll_seconds = _seconds(fallback_poll_seconds)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._scope_locks = tuple(threading.Lock() for _ in range(_SCOPE_LOCK_COUNT))
         self._topics: dict[tuple[str, ...], _Topic] = {}
+        self._idle: OrderedDict[tuple[str, ...], float] = OrderedDict()
         self._owner_hints: dict[str, str] = {}
         self._closed = False
 
-    # LLM: Under the hub lock, reuse a topic or evict only an idle unsubscribed one.
-    # 函数用途: 获取主题，在容量不足时仅淘汰无订阅且已空闲的主题。
-    def _topic_locked(self, key: tuple[str, ...], now: float) -> _Topic | None:
+    def _scope_lock(self, key: tuple[str, ...] | None):
+        return self._scope_locks[hash(key) % len(self._scope_locks)]
+
+    def _topic_locked(self, key: tuple[str, ...]) -> _Topic | None:
+        """调用方先持 scope 锁，再短持目录锁。正在提交的主题脱离到期队列。"""
         state = self._topics.get(key)
         if state is not None:
+            self._idle.pop(key, None)
+            state.reserved = True
             return state
         if len(self._topics) >= self.topic_capacity:
-            expired = next((name for name, item in self._topics.items()
-                            if not item.subscribers
-                            and now - item.touched >= self.idle_seconds), None)
-            if expired is None:
+            if not self._idle:
                 return None
-            del self._topics[expired]
-        state = _Topic(deque(maxlen=self.ring_events), now)
+            oldest = next(iter(self._idle))
+            if time.monotonic() - self._idle[oldest] < self.idle_seconds:
+                return None
+            self._idle.popitem(last=False)
+            del self._topics[oldest]
+        state = _Topic(deque(maxlen=self.ring_events), reserved=True)
         self._topics[key] = state
         return state
+
+    def _idle_if_empty_locked(self, key, state) -> None:
+        if not state.subscribers and not state.reserved and self._topics.get(key) is state:
+            self._idle[key] = time.monotonic()
+            self._idle.move_to_end(key)
+
+    def _release_topic(self, key, state) -> None:
+        with self._lock:
+            state.reserved = False
+            self._idle_if_empty_locked(key, state)
+
+    def _detach(self, key, state, membership) -> None:
+        with self._lock:
+            while True:
+                previous = state.subscribers
+                remaining = tuple(item for item in previous if item is not membership)
+                if state.subscribers is previous:
+                    break
+            if len(remaining) != len(previous):
+                state.subscribers = remaining
+                self._idle_if_empty_locked(key, state)
+
+    def _attach(self, key, state, subscription) -> None:
+        hub_ref = weakref.ref(self)
+
+        def forgotten(membership):
+            # GC 可打断另一个 scope，同步回调只能拿短目录锁。
+            hub = hub_ref()
+            if hub is not None:
+                hub._detach(key, state, membership)
+
+        membership = weakref.ref(subscription, forgotten)
+        with self._lock:
+            # 元组分配期间可能同步执行另一订阅的弱引用回调，不能写回旧快照。
+            while True:
+                previous = state.subscribers
+                attached = (*previous, membership)
+                if state.subscribers is previous:
+                    state.subscribers = attached
+                    break
+        subscription._membership = membership
 
     # LLM: Sanitize before locking; append metadata and signal without callbacks/I/O.
     # 函数用途: 非阻塞地发布安全元数据；关闭、容量不足或输入无效时返回零。
@@ -287,72 +337,74 @@ class RequestEventHub:
             if type(request_id) is not str:
                 return 0
             metadata = _safe_ref(ref)
-            now = time.monotonic()
-            with self._lock:
-                if self._closed:
-                    return 0
-                state = self._topic_locked(key, now)
+            with self._scope_lock(key):
+                with self._lock:
+                    state = None if self._closed else self._topic_locked(key)
+                    memberships = state.subscribers if state is not None else ()
                 if state is None:
                     return 0
-                sequence = state.last_seq + 1
-                event = RequestEvent(sequence, kind, request_id, metadata)
-                if len(state.ring) == self.ring_events:
-                    state.dropped_through = state.ring[0].seq
-                state.ring.append(event)
-                state.last_seq = sequence
-                state.touched = now
-                for subscription in state.subscribers:
-                    subscription._event.set()
-                return sequence
+                try:
+                    sequence = state.last_seq + 1
+                    event = RequestEvent(sequence, kind, request_id, metadata)
+                    if len(state.ring) == self.ring_events:
+                        state.dropped_through = state.ring[0].seq
+                    state.ring.append(event)
+                    state.last_seq = sequence
+                    wake = tuple(subscription._event for ref in memberships
+                                 if (subscription := ref()) is not None)
+                finally:
+                    self._release_topic(key, state)
         except Exception:
             return 0
+        _wake_events(wake)
+        return sequence
 
-    # LLM: Attach a bounded subscription or return an immediately readable Gap.
-    # 函数用途: 建立订阅并检查历史游标；拒绝订阅时也返回明确的重置标记。
     def subscribe(self, topic, after_seq: int | None = None, *, wake_event=None) -> Subscription:
+        """附着有界订阅并校验游标；拒绝以原 Gap 回执通知。"""
         key = _topic_key(topic)
         valid_cursor = after_seq is None or (type(after_seq) is int and after_seq >= 0)
-        subscription = Subscription(self)
+        subscription = Subscription(self, key)
         if type(wake_event) is threading.Event:
             subscription._event = wake_event
-        now = time.monotonic()
-        with self._lock:
-            reason = "closed" if self._closed else ""
-            if not reason and (key is None or not valid_cursor):
-                reason = "invalid"
-            fresh = key not in self._topics
-            state = None if reason else self._topic_locked(key, now)
+        with subscription._lock:
+            with self._lock:
+                reason = "closed" if self._closed else ""
+                if not reason and (key is None or not valid_cursor):
+                    reason = "invalid"
+                fresh = key not in self._topics
+                state = None if reason else self._topic_locked(key)
+                memberships = state.subscribers if state is not None else ()
             if not reason and state is None:
                 reason = "topic_capacity"
-            if state is not None and len(state.subscribers) >= self.subscribers_per_topic:
+            if len(memberships) >= self.subscribers_per_topic:
                 reason = "subscriber_capacity"
             if reason:
                 subscription._gap = Gap(reason=reason)
-                subscription._event.set()
-                return subscription
-            subscription._state = state
-            subscription._closed = False
-            subscription._cursor = state.last_seq if after_seq is None else after_seq
-            cursor = subscription._cursor
-            if cursor and (
-                fresh or cursor > state.last_seq
-            ):
-                subscription._gap = Gap(seq=state.last_seq, reason="restarted")
-            elif cursor < state.dropped_through:
-                subscription._gap = Gap(seq=state.last_seq, reason="overflow")
-            if subscription._gap is not None or cursor < state.last_seq:
-                subscription._event.set()
-            state.subscribers.add(subscription)
-            state.touched = now
-            return subscription
+                wake = True
+            else:
+                subscription._state = state
+                subscription._closed = False
+                subscription._cursor = state.last_seq if after_seq is None else after_seq
+                cursor = subscription._cursor
+                if cursor and (fresh or cursor > state.last_seq):
+                    subscription._gap = Gap(seq=state.last_seq, reason="restarted")
+                elif cursor < state.dropped_through:
+                    subscription._gap = Gap(seq=state.last_seq, reason="overflow")
+                wake = subscription._gap is not None or cursor < state.last_seq
+                self._attach(key, state, subscription)
+            if state is not None:
+                self._release_topic(key, state)
+        if wake:
+            subscription._event.set()
+        return subscription
 
-    # LLM: Read-only: never creates a topic or subscription; the topic object identity detects eviction/recreation.
-    # 函数用途: 返回 (主题对象, 最后序号)，供调用方 O(1) 判断“自上次读取后有无新提交事件”；主题不存在时为 (None, 0)。
     def topic_mark(self, topic) -> tuple[object | None, int]:
+        """只读主题代次和提交序号，用于发现驱逐后重建。"""
         key = _topic_key(topic)
-        with self._lock:
-            state = self._topics.get(key) if key is not None else None
-            return state, (state.last_seq if state is not None else 0)
+        with self._scope_lock(key):
+            with self._lock:
+                state = self._topics.get(key)
+                return state, (state.last_seq if state is not None else 0)
 
     # LLM: Return a persistent, independently closeable subscription-backed view.
     # 函数用途: 为传输层创建可长期等待并主动唤醒的信号视图。
@@ -364,15 +416,32 @@ class RequestEventHub:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            for state in self._topics.values():
-                for subscription in state.subscribers:
-                    subscription._closed = True
-                    subscription._state = None
-                    subscription._gap = None
-                    subscription._event.set()
-                state.subscribers.clear()
+            topics = tuple(self._topics.items())
             self._topics.clear()
+            self._idle.clear()
             self._owner_hints.clear()
+        wake = []
+        for key, state in topics:
+            with self._scope_lock(key):
+                with self._lock:
+                    memberships, state.subscribers = state.subscribers, ()
+                for membership in memberships:
+                    if (subscription := membership()) is not None:
+                        subscription._closed = True
+                        subscription._state = None
+                        subscription._membership = None
+                        subscription._gap = None
+                        wake.append(subscription._event)
+        _wake_events(wake)
+
+
+def _wake_events(events) -> None:
+    for event in events:
+        try:
+            event.set()
+        except Exception:
+            # 通知是提示；已提交序号和其他订阅不能因单个唤醒失败而回滚。
+            continue
 
 
 # LLM: Build only when enabled; derive capacities exclusively from existing config.
@@ -472,6 +541,8 @@ def notify_committed(paths, request_id: str, kind: str, *, payload=None, ref=Non
             if frozen_request_owner(payload) is not None:
                 owner_id = str(payload.get("owner_id") or "")
         with hub._lock:
+            if hub._closed:
+                return
             if owner_id:
                 if request_id not in hub._owner_hints and len(hub._owner_hints) >= hub.topic_capacity:
                     del hub._owner_hints[next(iter(hub._owner_hints))]
