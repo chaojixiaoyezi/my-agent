@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary
@@ -35,6 +35,8 @@ _CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
 _EXTERNAL_POOL_LOCK = threading.Lock()
 _EXTERNAL_POOLS = WeakSet()
 _ACTIVE_EXTERNAL_POOLS = set()
+_EXTERNAL_IDLE_CLOCK = None
+_EXTERNAL_IDLE_TICKET = None
 
 
 @dataclass(eq=False)
@@ -142,6 +144,7 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 
 def _after_fork() -> None:
     global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
+    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
@@ -149,6 +152,8 @@ def _after_fork() -> None:
     _EXTERNAL_POOL_LOCK = threading.Lock()
     _EXTERNAL_POOLS = WeakSet()
     _ACTIVE_EXTERNAL_POOLS = set()
+    _EXTERNAL_IDLE_CLOCK = None
+    _EXTERNAL_IDLE_TICKET = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -392,16 +397,57 @@ def register_connection_pool(pool) -> None:
 
 
 def retain_connection_pool(pool, *, active: bool) -> None:
+    global _EXTERNAL_IDLE_TICKET
+    canceled = None
     with _EXTERNAL_POOL_LOCK:
         if active:
             _ACTIVE_EXTERNAL_POOLS.add(pool)
         else:
             _ACTIVE_EXTERNAL_POOLS.discard(pool)
+            if not _ACTIVE_EXTERNAL_POOLS and _EXTERNAL_IDLE_TICKET is not None:
+                canceled, _EXTERNAL_IDLE_TICKET = _EXTERNAL_IDLE_TICKET[2], None
+    if canceled is not None:
+        canceled.cancel()
 
 
 def _external_pools():
     with _EXTERNAL_POOL_LOCK:
         return tuple(_EXTERNAL_POOLS)
+
+
+def schedule_external_pool_retirement(deadline: float) -> None:
+    """所有规模池共用一个到期任务，独立 worker 没有 Gateway 时也能回收。"""
+    from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+
+    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
+    with _EXTERNAL_POOL_LOCK:
+        pending = _EXTERNAL_IDLE_TICKET
+        if pending is not None and pending[0] <= deadline:
+            return
+        if _EXTERNAL_IDLE_CLOCK is None:
+            _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement")
+        clock = _EXTERNAL_IDLE_CLOCK
+        marker = object()
+        call = Context().run(DeferredCall, lambda: _retire_external_pools_due(marker))
+        _EXTERNAL_IDLE_TICKET = deadline, marker, call
+    if pending is not None:
+        pending[2].cancel()
+    clock.start(call, max(0.0, deadline - _now()))
+
+
+def _retire_external_pools_due(marker) -> None:
+    global _EXTERNAL_IDLE_TICKET
+    with _EXTERNAL_POOL_LOCK:
+        if _EXTERNAL_IDLE_TICKET is None or _EXTERNAL_IDLE_TICKET[1] is not marker:
+            return
+        _EXTERNAL_IDLE_TICKET = None
+    now = _now()
+    for pool in _external_pools():
+        pool.retire_idle(now)
+        deadline = pool.next_idle_deadline()
+        if deadline is not None:
+            # checkin 通知可能早于 SQLAlchemy 把连接放回空闲队列。
+            schedule_external_pool_retirement(max(deadline, now + FD_SAMPLE_INTERVAL_SECONDS))
 
 
 # 函数用途: 返回进程 FD 软上限；无上限或平台不支持时返回 None。

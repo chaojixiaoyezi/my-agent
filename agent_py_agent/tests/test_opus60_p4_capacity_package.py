@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
+from time import monotonic, sleep
 
 import pytest
 
@@ -150,7 +151,7 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
     assert Path(url.query["host"]).is_dir() and url.query["port"] == "55491"
     monkeypatch.setattr(storage_backend, "POSTGRES_CONNECTIONS_PER_DB_COUNT", 1)
     monkeypatch.setattr(storage_backend, "POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT", 1)
-    monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 3600)
     pools = [storage_backend.StorageBackend(
         url.set(query={**url.query, "application_name": f"k01-{index}"}).render_as_string(hide_password=False),
     ) for index in range(3)]
@@ -174,6 +175,7 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
         [snapshot] = [row for row in sqlite_pool.connection_budget_snapshot()["pools"].values()
                       if row["backend"] == "postgres"]
         assert snapshot["in_use"] == 0 and snapshot["idle"] == 1
+        monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
         assert sqlite_pool.retire_idle_connections() == 1
         assert pools[1].scalar("select 1") == 1
     finally:
@@ -235,3 +237,39 @@ def test_history_projection_read_attaches_original_short_close_without_side_effe
         assert sorted(p.name for p in tmp_path.iterdir()) == names
     finally:
         close_runtime_connection(first)
+
+
+def test_postgres_one_engine_gate_and_autonomous_idle_return(monkeypatch):
+    target = os.environ.get("ASTRA_K01_REAL_POSTGRES")
+    if not target:
+        pytest.skip("explicit isolated PostgreSQL K01 endpoint is required")
+    pytest.importorskip("sqlalchemy")
+    from agent_py_agent.agent import storage_backend
+
+    monkeypatch.setattr(storage_backend, "POSTGRES_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(storage_backend, "POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0.1)
+    pool = storage_backend.StorageBackend(target, pool_size=1, max_overflow=0)
+    try:
+        with ExitStack() as close:
+            first = close.enter_context(pool.begin())
+            from sqlalchemy import text
+
+            pid = first.execute(text("select pg_backend_pid()")).scalar_one()
+            for lane in ("renewal", "control"):
+                with sqlite_pool.sqlite_capacity_class(lane):
+                    reserved = close.enter_context(pool.connect())
+                    assert reserved.execute(text("select pg_backend_pid()")).scalar_one() != pid
+            with pytest.raises(RuntimeDatabaseDeferred, match="postgres_pool_capacity"):
+                pool.scalar("select 1")
+            assert first.execute(text("select pg_backend_pid()")).scalar_one() == pid
+        deadline = monotonic() + _WAIT
+        while True:
+            [row] = [item for item in sqlite_pool.connection_budget_snapshot()["pools"].values()
+                     if item["backend"] == "postgres"]
+            if row["in_use"] == 0 and row["idle"] == 0:
+                break
+            assert monotonic() < deadline
+            sleep(0.05)
+    finally:
+        pool.dispose()

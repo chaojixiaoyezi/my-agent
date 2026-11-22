@@ -25,6 +25,7 @@ import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -54,6 +55,23 @@ POSTGRES_CONNECTIONS_PER_PROCESS_COUNT = 96
 POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
 POSTGRES_RESERVED_CONNECTIONS_PER_PROCESS_COUNT = 8
 POSTGRES_POOL_TIMEOUT_SECONDS = 0
+
+
+@cache
+def _postgres_queue_pool():
+    from sqlalchemy.exc import TimeoutError
+    from sqlalchemy.pool import QueuePool
+
+    from .runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    class CapacityQueuePool(QueuePool):
+        def _do_get(self):
+            try:
+                return super()._do_get()
+            except TimeoutError as error:
+                raise RuntimeDatabaseDeferred("postgres_pool_capacity") from error
+
+    return CapacityQueuePool
 
 
 @dataclass
@@ -151,6 +169,11 @@ class _SqlAlchemyCapacity:
                 record.idle_since = None
 
     def checkin(self, connection, owner):
+        from .io.sqlite_pool import (
+            SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+            schedule_external_pool_retirement,
+        )
+
         if self.pid != os.getpid():
             return
         with self.lock:
@@ -163,6 +186,8 @@ class _SqlAlchemyCapacity:
         if close_reserved:
             # 预留连接不留给普通 checkout 复用。
             owner.invalidate()
+        elif not self.memory:
+            schedule_external_pool_retirement(record.idle_since + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
     def detach(self, connection, _owner):
         if self.pid != os.getpid():
@@ -218,6 +243,15 @@ class _SqlAlchemyCapacity:
             return {"backend": self.backend, "database": self.name, "in_use": len(self.records) - idle,
                     "idle": idle, "ordinary_limit": self.ordinary_limit}
 
+    def next_idle_deadline(self):
+        from .io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+        if self.memory:
+            return None
+        with self.lock:
+            oldest = min((item.idle_since for item in self.records.values() if item.idle_since is not None), default=None)
+        return None if oldest is None else oldest + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
     def retire_idle(self, now):
         from .io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 
@@ -271,7 +305,8 @@ class StorageBackend:
             retained = min(max(1, pool_size), ordinary_limit)
             reserve = 2 * POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT
             kwargs.update(pool_size=retained, max_overflow=ordinary_limit - retained + reserve, pool_pre_ping=True,
-                          pool_timeout=POSTGRES_POOL_TIMEOUT_SECONDS)
+                          pool_timeout=POSTGRES_POOL_TIMEOUT_SECONDS,
+                          **({"poolclass": _postgres_queue_pool()} if url.startswith("postgresql") else {}))
         self.engine: Engine = create_engine(url, **kwargs)
         if self.is_sqlite or self.is_postgres:
             capacity = _SqlAlchemyCapacity(self.engine, ordinary_limit)
