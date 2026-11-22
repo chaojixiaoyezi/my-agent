@@ -361,3 +361,20 @@ def test_local_store_passive_tree_cold_and_live_wal_reads_do_not_create_sidecars
         store.list_agent_tree(record.root_task_id)
     assert not shm.exists()
     assert wal.read_bytes() == committed_wal
+
+
+def test_recovery_directory_page_uses_shared_native_cursor(tmp_path):
+    from agent_py_agent.agent.io.bounded_directory import directory_page
+
+    assert recovery.directory_page is directory_page
+    expected = {f"legacy-{index}.json" for index in range(170)}
+    for name in expected:
+        (tmp_path / name).touch()
+    visited, cursor = set(), ""
+    for _ in range(4):
+        names, cursor, complete = recovery.directory_page(tmp_path, cursor)
+        assert len(names) <= 128 and not visited.intersection(names)
+        visited.update(names)
+        if complete:
+            break
+    assert complete and visited == expected

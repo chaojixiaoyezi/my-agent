@@ -1,20 +1,18 @@
 """可重建恢复投影的有界位置与写前责任；不授予业务执行、结算或文件删除权。"""
 from __future__ import annotations
 
-import base64
-import ctypes
 import errno
 import json
 import logging
 import os
 import sqlite3
 import stat
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline, locked_json_path
+from ..io.bounded_directory import directory_page as directory_page
 from ..io.readonly_sqlite import (
     ProjectionReadUnavailableError as ProjectionReadUnavailableError,
 )
@@ -121,59 +119,6 @@ def maintain_private_projection(db: sqlite3.Connection, *, max_pages: int = 16,
     result["checkpoint"] = {"state": "partial" if busy or frames != written else "complete",
                             "frames": frames, "written": written}
     return result
-
-
-# LLM: cookie保存内核块位置与至多32KiB未解码尾部；每页最多读取一个块、解码128项并关闭FD。
-#   尾部也随cookie落盘，目录插入锁侧车时不按旧字节位置重读已经变化的块，重启不丢进度。
-#   只支持已明确实现dirent ABI的Darwin/Linux，未知平台保守报错，绝不悄悄全量枚举或跳过N个前缀。
-# 函数用途: 按原生目录位置领取固定数量真实目录项，返回下一内核位置和EOF。
-def directory_page(directory: Path, cookie: str = "") -> tuple[tuple[str, ...], str, bool]:
-    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
-        raise OSError(errno.ENOTSUP, "bounded directory discovery requires a supported native cursor")
-    descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        state = json.loads(cookie) if cookie else {}
-        position = int(state.get("offset", 0))
-        data = base64.b64decode(state.get("tail", ""), validate=True)
-        if len(data) > 32768:
-            raise ValueError("native directory continuation exceeds bounded block")
-        count = len(data)
-        if not data:
-            os.lseek(descriptor, position, os.SEEK_SET)
-            library = ctypes.CDLL(None, use_errno=True)
-            buffer = ctypes.create_string_buffer(32768)
-            if sys.platform == "darwin":
-                read_dir = library.__getdirentries64
-                read_dir.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)]
-                read_dir.restype = ctypes.c_ssize_t
-                base = ctypes.c_int64()
-                count = read_dir(descriptor, buffer, len(buffer), ctypes.byref(base))
-            else:
-                read_dir = library.getdents64
-                read_dir.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
-                read_dir.restype = ctypes.c_ssize_t
-                count = read_dir(descriptor, buffer, len(buffer))
-            if count < 0:
-                raise OSError(ctypes.get_errno(), "cannot read bounded directory cursor", str(directory))
-            position = os.lseek(descriptor, 0, os.SEEK_CUR)
-            data = buffer.raw[:count]
-        names = []
-        consumed = 0
-        offset = 0
-        while offset < len(data) and consumed < 128:
-            length = int.from_bytes(data[offset + 16:offset + 18], sys.byteorder)
-            name_offset = 21 if sys.platform == "darwin" else 19
-            if length < 24 or offset + length > len(data):
-                raise ValueError("invalid native directory entry length")
-            name = os.fsdecode(data[offset + name_offset:offset + length].split(b"\0", 1)[0])
-            if name not in {".", ".."}:
-                names.append(name)
-            offset += length
-            consumed += 1
-        next_cookie = json.dumps({"offset": position, "tail": base64.b64encode(data[offset:]).decode("ascii")}, separators=(",", ":"))
-        return tuple(names), next_cookie, count == 0
-    finally:
-        os.close(descriptor)
 
 
 # LLM: 数据库键不授予路径权限；Unicode请求编号可保留，但只允许一个普通文件名片段。
