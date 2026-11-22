@@ -1753,9 +1753,9 @@ def test_r8_quota_disabled_and_enabled_continuation_cadence(tmp_path, monkeypatc
         assert reused is False and created['name'] == 'job-1'
         assert _r7_ledger(owner)['dirty_since'] is None
         assert (
-            quota._parse_quota_disk_mb('1') == 1
-            and quota._parse_quota_disk_mb(True) == 0
-            and quota._parse_quota_disk_mb(float('inf')) == 0
+            quota.parse_owner_quota_disk_mb('1') == 1
+            and quota.parse_owner_quota_disk_mb(True) is None
+            and quota.parse_owner_quota_disk_mb(float('inf')) is None
         )
 
 
