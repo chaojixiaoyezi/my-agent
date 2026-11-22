@@ -1,6 +1,6 @@
 ## 2026-11-21 X 高并发新增模块
 
-以原高并发基线 `c45e1eb4c` 至集成候选 `f9456cce5` 的新增维护模块为准。
+本节记录原高并发基线 `c45e1eb4c` 以来的新增维护模块，并收录功能试测后补充的回归入口。
 
 ```text
 agent_py_agent/agent/
@@ -8,6 +8,8 @@ agent_py_agent/agent/
 |-- backends/provider_backoff.py                             # 计算供应商退避并复用可中断等待
 |-- common/continuation.py                                   # 驱动同步入口可以立即完成的续作步骤
 |-- concurrency/lease_scheduler.py                           # 共享续租期限调度，跟踪撤销和到期
+|-- contracts/memory_vocabulary.py                           # 业务校验与 CLI 共用记忆候选和日记的持久值
+|-- contracts/skill_proposal_status.py                       # 校验和命令行共用技能提案状态
 |-- gateway_parts/
 |   |-- conversation_status_view.py                          # 生成带作用域的会话状态只读投影
 |   |-- durable_commit.py                                   # 受理和终态的文件同步及 Darwin 介质屏障
@@ -20,8 +22,12 @@ agent_py_agent/agent/
 |   |-- request_timeline.py                                  # 记录请求阶段和排队时间
 |   `-- terminal_closeout_intent.py                          # 保存并核对原请求的终态收尾意图
 |-- memory_archive/artifact/offset_index.py                  # 产物历史定位的偏移索引
+|-- runtime_db/operation_index_maintenance.py                # 在明确维护窗口为旧库安装操作身份索引
 |-- scale_delivery_outbox.py                                 # 分布式回复按分片持久记录发送、确认及对账
 `-- subagents/services/persistence/owner_capacity.py          # owner 跨工作区容量预留及回收核验
+agent_py_agent/tests/
+|-- test_b19_ready_metadata_probes.py                        # 核实就绪快照的元数据访问次数和读取期间换代
+`-- test_background_dispatch_history_retention.py            # 验证真实子进程退出和已完成派发历史的内存上限
 ```
 
 ## 2026-11-19 记忆系统第一波收口（Memory Wave-1：S1–S5）
@@ -1076,6 +1082,8 @@ agent_py_agent/
 `-- agent_py_agent/tests/test_local_ask_owner_transport.py # 两Count真实宿主准备及本地输入合同回归
 
 ### 关键文件说明
+
+- `agent_py_agent/agent/runtime_db/operation_index_maintenance.py` 是现存运行库的显式索引维护入口。它按文件代次核验目标并报告忙事务和不支持的库版本。
 
 - `docs/design/UWAVE_ADMIN_OPS.md`：当前 18 分片的统一边界；源码、组件测试、真实 LLM 与部署状态分开记录。原始故障和复验不能互相覆盖。
 - `io/readonly_sqlite.py`、`storage_lanes.py`：分别提供数据库只读连接边界与原维护预算/写门传递，不能因诊断或索引维护生成第二份权威。
