@@ -572,6 +572,7 @@ class _GatewayHostStop(threading.Event):
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
     _record_gil_state("startup")
     _tune_gateway_gil_switch_interval()
+    _configure_owner_capacity_maintenance(request.context, running=True)
     if getattr(request.context, "control_plane", None) is not None:
         from .gateway_coordinated_run import start_coordinated_loops
 
@@ -823,15 +824,18 @@ def _flush_decision_reach_counts(request: GatewayRunCleanupRequest) -> None:
 # 函数用途: Gateway 停止时收尾三条循环、结清在途模型调用、清理 pid/停止请求并写出是否完整排空的状态。
 # LLM: Count0必须同时核原loop、准确后台片finally与物理模型退出；两秒耗尽保incomplete，不关闭TaskLink或独立资源。
 # 函数用途: 汇总本次真实服务收尾，后台未退或未结时不能仅凭循环结束签排空。
-def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
+def _configure_owner_capacity_maintenance(context, *, running) -> bool:
     home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
-    if home_root is not None:
-        from ..agent.subagents.services.persistence.owner_capacity import (
-            shutdown_owner_capacity_maintenance,
-        )
+    if home_root is None:
+        return True
+    from ..agent.user_space.owner_maintenance import configure_owner_capacity_maintenance
 
-        if not shutdown_owner_capacity_maintenance(home_root, timeout=_NONBLOCKING_DRAIN_SECONDS):
-            alive_threads.append("subagent-owner-capacity")
+    return configure_owner_capacity_maintenance(home_root, running=running, timeout=_NONBLOCKING_DRAIN_SECONDS)
+
+
+def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
+    if not _configure_owner_capacity_maintenance(context, running=False):
+        alive_threads.append("subagent-owner-capacity")
 
 
 def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, object]:

@@ -103,6 +103,10 @@ def test_directory_recreation_rotates_capacity_indexes(tmp_path):
     new_writer = oc._capacity_index(directory)
     new_reader = oc._capacity_index(directory, read_only=True)
     assert new_writer is not writer and new_reader is not reader
+    with pytest.raises(SubagentRunIndexUnavailable), writer.connect(write=True):
+        pytest.fail("旧写者借用了新代连接")
+    with pytest.raises(SubagentRunIndexUnavailable), reader.committed():
+        pytest.fail("旧读者借用了新代连接")
     with new_writer.connect(write=True) as db:
         oc._register_project(db, "new", "generation")
     with new_reader.committed() as db:
@@ -116,7 +120,7 @@ def test_single_worker_reuses_deduplicates_and_scope_shutdown(tmp_path, monkeypa
     entered, release, ran_second = threading.Event(), threading.Event(), threading.Event()
     seen = []
 
-    def maintain(directory):
+    def maintain(directory, *, page_limit):
         seen.append((directory, threading.current_thread()))
         if directory == first:
             entered.set()
@@ -181,7 +185,7 @@ import sys
 from pathlib import Path
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
 entered, release = threading.Event(), threading.Event()
-def maintain(directory):
+def maintain(directory, *, page_limit):
     entered.set()
     assert release.wait(10)
     return False
@@ -193,7 +197,7 @@ pid = os.fork()
 if pid == 0:
     assert oc._MIGRATION_THREAD is None
     assert not oc._MIGRATION_ACTIVE
-    oc._run_owner_capacity_maintenance = lambda directory: False
+    oc._run_owner_capacity_maintenance = lambda directory, **options: False
     oc._start_owner_capacity_maintenance(directory)
     assert oc.shutdown_owner_capacity_maintenance(timeout=5)
     os._exit(0)
@@ -204,3 +208,124 @@ assert oc.shutdown_owner_capacity_maintenance(timeout=5)
     result = subprocess.run([sys.executable, "-W", "ignore::DeprecationWarning", "-c", code, str(tmp_path)],
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_capacity_queue_pressure_preserves_owner_continuation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space import owner_maintenance
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+    assert oc.shutdown_owner_capacity_maintenance()
+    home = ensure_my_agent_home(tmp_path / "home")
+    directory = oc.owner_capacity_dir(home)
+    directory.mkdir(mode=0o700, parents=True)
+    first = tmp_path / "waiting"
+    entered, release, second = threading.Event(), threading.Event(), threading.Event()
+
+    def maintain(candidate, *, page_limit):
+        if candidate == first:
+            entered.set()
+            assert release.wait(5)
+        elif candidate == directory:
+            second.set()
+        return False
+
+    monkeypatch.setattr(oc, "_MIGRATION_PAGE", 1)
+    monkeypatch.setattr(oc, "_run_owner_capacity_maintenance", maintain)
+    options = dict(now=200_000, state_locked=True)
+    retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
+    try:
+        assert oc._start_owner_capacity_maintenance(first)
+        assert entered.wait(5)
+        deferred = owner_maintenance.run_owner_storage_maintenance_slice(home, {}, retention, **options)
+        assert deferred["capacity_maintenance_deferred"] and deferred["continuation_pending"]
+        release.set()
+        with oc._MIGRATION_LOCK:
+            assert oc._MIGRATION_LOCK.wait_for(lambda: first not in oc._MIGRATION_ACTIVE, timeout=5)
+        retried = owner_maintenance.run_owner_storage_maintenance_slice(
+            home, {"storage_maintenance": deferred}, retention, **options,
+        )
+        assert not retried.get("capacity_maintenance_deferred")
+        assert second.wait(5)
+    finally:
+        release.set()
+        assert oc.shutdown_owner_capacity_maintenance()
+
+
+def test_scoped_stop_rejects_retired_host_until_next_generation(tmp_path, monkeypatch):
+    scope = tmp_path / "home"
+    directory = scope / "capacity"
+    finished = threading.Event()
+
+    def maintain(_directory, *, page_limit):
+        finished.set()
+        return False
+
+    monkeypatch.setattr(oc, "_run_owner_capacity_maintenance", maintain)
+    try:
+        oc.resume_owner_capacity_maintenance(scope)
+        assert oc.shutdown_owner_capacity_maintenance(scope, fence=True)
+        assert oc._start_owner_capacity_maintenance(directory)
+        with oc._MIGRATION_LOCK:
+            assert directory not in oc._MIGRATION_ACTIVE
+        oc.resume_owner_capacity_maintenance(scope)
+        assert oc._start_owner_capacity_maintenance(directory)
+        assert finished.wait(5)
+    finally:
+        assert oc.shutdown_owner_capacity_maintenance(scope)
+
+
+def test_durable_cursor_reaches_tail_after_page_budget(tmp_path, monkeypatch):
+    directory = tmp_path / "capacity"
+    directory.mkdir(mode=0o700)
+    projection = oc._capacity_index(directory)
+    page = oc._MIGRATION_PAGE
+    tail = page * page + 1
+    visited = []
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE coverage SET complete=1")
+
+    def batch(_projection, previous):
+        first = int(previous or 0)
+        last = min(tail, first + page)
+        visited.extend(range(first + 1, last + 1))
+        return (str(last) if last < tail else ""), False
+
+    monkeypatch.setattr(oc, "_maintenance_pass", batch)
+    assert oc._maintain_capacity_slice(projection)
+    with projection.committed() as db:
+        assert db.execute("SELECT after_project FROM capacity_maintenance_progress").fetchone() == (str(tail - 1),)
+    assert not oc._maintain_capacity_slice(oc._capacity_index(directory))
+    assert visited == list(range(1, tail + 1))
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_whole_unchanged_owner_tick_is_wal_idle(tmp_path, monkeypatch, fault):
+    workspace = tmp_path / "workspace"
+    directory = workspace / "runtime" / "services" / "subagent_capacity"
+    directory.mkdir(mode=0o700, parents=True)
+    project = workspace / "runtime" / "workspaces" / "project"
+    project.mkdir(parents=True)
+    index = project / oc.SubagentRunIndex.filename
+    index.touch()
+    generation = oc._index_generation(SimpleNamespace(path=index))
+    projection = oc._capacity_index(directory)
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE coverage SET complete=1")
+        oc._register_project(db, str(project), generation)
+        if not fault:
+            db.execute("UPDATE projects SET complete=1")
+
+    def unavailable(_directory, _path):
+        raise oc.OwnerCapacityUnavailable("unverified project source")
+
+    monkeypatch.setattr(oc, "_legacy_project_service", unavailable)
+    assert not oc._run_owner_capacity_maintenance(directory)
+    wal = directory / "capacity.sqlite3-wal"
+    before = wal.stat()
+    with projection.connect() as db:
+        changes = db.total_changes
+    assert not oc._run_owner_capacity_maintenance(directory)
+    with projection.connect() as db:
+        assert db.total_changes == changes
+    after = wal.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)

@@ -1187,6 +1187,8 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
     if (lanes_allowed and isinstance(coordinator_lanes, dict)
             and (coordinator_lanes.get('pending_kinds') or coordinator_lanes.get('errors'))):
         quota_only = False
+    if storage.get('capacity_maintenance_deferred'):
+        quota_only = False
     if (storage.get('retention_deletion_safe') is False
             and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
             and not previous.get('retention_scan_partial')
@@ -1281,6 +1283,19 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
 #   延期路径仍推进一片配额对账（C/W经原transition，普通维护经已持state锁），已开启有限配额或显式传入配额额度时，
 #   一轮未走完保留待续；配额关闭的owner不因对账未完把维护标成每拍待续。
 # 函数用途: 在普通维护周期分批核配额并安全封存旧回执，明确保留未接线和延期责任。
+def configure_owner_capacity_maintenance(root, *, running, timeout=0):
+    """连接 Gateway 的宿主运行边界与 owner 库存维护的有界工位。"""
+    from ..subagents.services.persistence.owner_capacity import (
+        resume_owner_capacity_maintenance,
+        shutdown_owner_capacity_maintenance,
+    )
+
+    if running:
+        resume_owner_capacity_maintenance(root)
+        return True
+    return shutdown_owner_capacity_maintenance(root, timeout=timeout, fence=True)
+
+
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coordinator=False,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
                                         commit_transition=None, config=None, include_global_indexes=False):
@@ -1312,11 +1327,13 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     def advance_creation_root_retirement(state):
         if retention.legal_hold or not (state_locked or (coordinator and commit_transition is not None)):
             return
+        state.pop('capacity_maintenance_deferred', None)
         from ..conversation.agent_activity import maintain_registered_creation_roots
         from ..subagents.services.persistence.owner_capacity import maintain_owner_capacity
 
         if _retention_policy_missing(retention):
-            maintain_owner_capacity(home)
+            if maintain_owner_capacity(home) is False:
+                state.update(capacity_maintenance_deferred=True, continuation_pending=True)
             return
 
         prior = previous.get('storage_maintenance', {}).get('creation_root_retirement', {})
@@ -1330,7 +1347,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
 
         state['creation_root_retirement'] = commit_transition(step) if coordinator else step()
         # 先完成本拍的已提交读取，再唤醒同一库存库的维护写者。
-        maintain_owner_capacity(home)
+        if maintain_owner_capacity(home) is False:
+            state.update(capacity_maintenance_deferred=True, continuation_pending=True)
 
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
     if isinstance(home, MyAgentHomePaths) and not home.owner_id:
