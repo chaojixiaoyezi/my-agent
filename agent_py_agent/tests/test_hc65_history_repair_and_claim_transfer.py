@@ -1,0 +1,230 @@
+"""原会话账本的 WAL 竞争、线程分片与历史准备证明。"""
+import os
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts import request_context, request_history
+from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
+
+
+def test_live_wal_checkpoint_keeps_original_read_snapshot(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    ledger = GatewayHistoryLedger(store)
+    with ledger.connection():
+        pass
+    with closing(sqlite3.connect(ledger.path)) as writer:
+        writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
+                       ("one", "thread", "request", 1, 0, "{}"))
+        writer.commit()
+        original = sqlite_pool.open_budgeted_sqlite
+        before = ledger.path.stat()
+
+        def checkpoint(*args, **kwargs):
+            conn = original(*args, **kwargs)
+            assert writer.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0] == 0
+            return conn
+
+        monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", checkpoint)
+        assert request_context._ledger_read_state(ledger.path, "thread") == (True, None)
+        after = ledger.path.stat()
+        assert before.st_ino == after.st_ino
+        assert before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size
+
+
+def test_safe_inode_immutable_to_wal_race_requeues_before_retry(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    thread_id = store.threads.create().thread_id
+    ledger = GatewayHistoryLedger(store)
+    with ledger.connection():
+        pass
+    assert not ledger.path.with_name(ledger.path.name + "-wal").exists()
+    original = sqlite_pool.open_budgeted_sqlite
+    writer = None
+
+    def publish(*args, **kwargs):
+        nonlocal writer
+        conn = original(*args, **kwargs)
+        if writer is None:
+            writer = sqlite3.connect(ledger.path)
+            writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
+                           ("foreign", "foreign", "request", 1, 0, "{}"))
+            writer.commit()
+        return conn
+
+    assert request_context._schedule_history_repair(store, thread_id)
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", publish)
+    try:
+        request_context.maintain_gateway_history_repairs()
+        report = request_context.history_repair_status(store, thread_id)
+        assert report["status"] == "backoff"
+        assert report["error_code"] == "GATEWAY_HISTORY_LEDGER_VERSION_BUSY"
+    finally:
+        if writer is not None:
+            writer.close()
+        monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", original)
+
+    deadline = time.monotonic() + 5
+    while report["status"] != "ready":
+        assert time.monotonic() < deadline, report
+        request_context.maintain_gateway_history_repairs()
+        report = request_context.history_repair_status(store, thread_id)
+        time.sleep(0.02)
+    assert report["required_revision"] == report["covered_revision"] == [None, None]
+
+
+def test_regular_file_replacement_never_returns_coverage(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path / "original")
+    ledger = GatewayHistoryLedger(store)
+    replacement = GatewayHistoryLedger(ConversationStore(tmp_path / "replacement"))
+    with ledger.connection(), replacement.connection():
+        pass
+    original = sqlite_pool.open_budgeted_sqlite
+
+    def replace(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        os.replace(replacement.path, ledger.path)
+        return conn
+
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", replace)
+    with pytest.raises(DataCorruptionError, match="GATEWAY_HISTORY_LEDGER_REPLACED"):
+        request_context._ledger_read_state(ledger.path, "thread")
+
+
+def _append(store, thread_id, text):
+    store.messages.append({"thread_id": thread_id, "role": "user", "content": text})
+
+
+def test_repair_preparation_reports_only_exact_committed_revision(tmp_path):
+    store = ConversationStore(tmp_path)
+    thread_id = store.threads.create().thread_id
+    agent = SimpleNamespace(conversation_store=store)
+    _append(store, thread_id, "已存在的用户消息")
+    revision = store.messages.history_revision(thread_id)
+    conversation = SimpleNamespace(thread_id=thread_id, history_revision=revision)
+    with pytest.raises(GatewayHistoryPreparationPending) as pending:
+        request_history.verify_gateway_history_preparation(agent, {"id": "original"}, conversation)
+    assert pending.value.progress["required_revision"][1] == list(revision[1])
+
+    assert request_context.maintain_gateway_history_repairs() >= 1
+    proof = request_history.verify_gateway_history_preparation(agent, {"id": "original"}, conversation)
+    assert proof["status"] == "ready"
+    assert proof["required_revision"] == proof["covered_revision"] == [None, list(revision[1])]
+    reopened = ConversationStore(tmp_path)
+    assert request_context.history_repair_status(reopened, thread_id, required_revision=revision)["status"] == "ready"
+
+    _append(store, thread_id, "索引尚未覆盖的用户消息")
+    assert request_context.history_repair_status(reopened, thread_id, required_revision=revision)["status"] != "ready"
+    with pytest.raises(GatewayHistoryPreparationPending):
+        request_history.verify_gateway_history_preparation(agent, {"id": "original"}, conversation)
+    request_context.maintain_gateway_history_repairs()
+
+
+def test_post_migration_same_owner_threads_read_history_concurrently(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    first, second = [store.threads.create().thread_id for _ in range(2)]
+    for thread_id in (first, second):
+        _append(store, thread_id, thread_id)
+    with GatewayHistoryLedger(store).connection():
+        pass
+    entered, second_read, release = (threading.Event() for _ in range(3))
+    snapshot = GatewayHistoryLedger._snapshot
+
+    def interleave(self, thread_id):
+        if thread_id == first and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        if thread_id == second:
+            second_read.set()
+        return snapshot(self, thread_id)
+
+    monkeypatch.setattr(GatewayHistoryLedger, "_snapshot", interleave)
+    assert request_context._schedule_history_repair(store, first)
+    assert request_context._schedule_history_repair(store, second)
+    worker = threading.Thread(target=request_context.maintain_gateway_history_repairs)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert second_read.wait(10)
+        assert request_context.history_repair_status(store, first)["status"] == "running"
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    deadline = time.monotonic() + 5
+    while not all(request_context.history_repair_status(store, thread)["status"] == "ready" for thread in (first, second)):
+        assert time.monotonic() < deadline
+        request_context.maintain_gateway_history_repairs()
+        time.sleep(0.02)
+
+
+def test_legacy_owner_migration_stays_single_flight_across_threads(tmp_path, monkeypatch):
+    monkeypatch.setattr(request_context, "_HISTORY_REPAIR_SLICE_SECONDS", 2)
+    store = ConversationStore(tmp_path)
+    first, second = [store.threads.create().thread_id for _ in range(2)]
+    for thread in (first, second):
+        request_history._queue_gateway_conversation_repair(
+            SimpleNamespace(conversation_store=store), {}, SimpleNamespace(thread_id=thread),
+            request_id=thread, role="assistant", content=thread,
+        )
+    discover = request_history.legacy_repair_page
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def interleave(*args, **kwargs):
+        calls.append(args[0])
+        entered.set()
+        assert release.wait(5)
+        return discover(*args, **kwargs)
+
+    monkeypatch.setattr(request_history, "legacy_repair_page", interleave)
+    assert request_context._schedule_history_repair(store, first)
+    worker = threading.Thread(target=request_context.maintain_gateway_history_repairs)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert request_context._schedule_history_repair(store, second)
+        assert request_context.maintain_gateway_history_repairs() >= 1
+        assert request_context.history_repair_status(store, second)["error_code"] in {
+            "BlockingIOError", "SQLITE_BUSY", "GATEWAY_HISTORY_LEDGER_VERSION_BUSY"}
+        assert len(calls) == 1
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    deadline = time.monotonic() + 5
+    while not all(request_context.history_repair_status(store, thread)["status"] == "ready" for thread in (first, second)):
+        assert time.monotonic() < deadline
+        request_context.maintain_gateway_history_repairs()
+        time.sleep(0.02)
+    assert len(calls) == 1
+    for thread in (first, second):
+        rows = store.messages.recent(thread)
+        assert [row.content for row in rows] == [thread]
+
+
+def test_bad_ledger_exposes_specific_hard_failure(tmp_path):
+    store = ConversationStore(tmp_path)
+    thread_id = store.threads.create().thread_id
+    ledger = GatewayHistoryLedger(store)
+    with ledger.connection():
+        pass
+    with closing(sqlite3.connect(ledger.path)) as writer:
+        writer.execute("DROP TABLE repairs")
+        writer.commit()
+    assert request_context._schedule_history_repair(store, thread_id)
+    request_context.maintain_gateway_history_repairs()
+    report = request_context.history_repair_status(store, thread_id)
+    assert report["status"] == "failed"
+    assert report["error_code"] == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING"
+    assert not request_context._schedule_history_repair(store, thread_id)
+    with closing(sqlite3.connect(ledger.path)) as reader:
+        assert reader.execute("SELECT name FROM sqlite_schema WHERE name='repairs'").fetchone() is None
