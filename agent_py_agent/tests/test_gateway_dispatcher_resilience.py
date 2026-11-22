@@ -777,17 +777,24 @@ def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, 
     assert loop_health.snapshot()["last_dispatch_tick_error"] == front_error
 
 
-def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(tmp_path, monkeypatch, fresh_admission):
+@pytest.mark.parametrize("ring_events", (0, 8))
+def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(
+    tmp_path, monkeypatch, fresh_admission, ring_events,
+):
     from agent_py_agent.agent.gateway_parts.request_event_hub import (
-        hub_for_paths,
+        SignalView,
+        bind_hub,
+        hub_from_config,
         subscribe_dispatch_ready,
+        unbind_hub,
     )
+    from agent_py_agent.agent.settings import AgentConfig
 
     paths = _paths(tmp_path)
     another = _paths(tmp_path / "different-root")
     ensure_gateway_folders(paths)
     ensure_gateway_folders(another)
-    assert hub_for_paths(paths) is None
+    hub = hub_from_config(AgentConfig(gateway_event_hub_ring_events=ring_events))
     claims: list[str] = []
     notifications = []
     waiting = threading.Event()
@@ -815,6 +822,19 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(tmp_pat
             super().set()
             if self.wake is not None:
                 self.wake()
+
+    if hub is not None:
+        bind_hub(paths, hub)
+        original_wait = SignalView.wait
+
+        def hold_ring_fallback(signal, _original_timeout, stop):
+            waiting.set()
+            signalled = original_wait(signal, 10, stop)
+            if not signalled and not stop.is_set():
+                fallback_released.set()
+            return signalled
+
+        monkeypatch.setattr(SignalView, "wait", hold_ring_fallback)
 
     stop = ControlledStop()
     dispatcher = _stub_dispatcher(paths, claims, stop)
@@ -849,4 +869,28 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(tmp_pat
         stop.set()
         worker.join(5)
         unregister()
+        if hub is not None:
+            unbind_hub(paths, hub)
+            hub.close()
     assert not worker.is_alive()
+
+
+def test_ready_hint_uses_committed_effective_due_for_future_cancel(tmp_path):
+    from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_event_hub import subscribe_dispatch_ready
+
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
+    notifications = []
+    unsubscribe = subscribe_dispatch_ready(paths, lambda: notifications.append("ready"))
+    try:
+        path = write_gateway_request(paths, {
+            "id": "later", "kind": "ask", "goal": "g", "user_id": "u", "not_before_at": time.time() + 600,
+        })
+        assert notifications == []
+        update_json_file_atomic(path, lambda row: {**row, "cancel_requested": True})
+        assert notifications == ["ready"]
+        update_json_file_atomic(path, lambda row: {**row, "admission_wait_at": time.time()})
+        assert notifications == ["ready"]
+    finally:
+        unsubscribe()
