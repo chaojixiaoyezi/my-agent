@@ -1592,8 +1592,8 @@ def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -
     def verified_inactive():
         with locked_json_path(task_store.storage.task_path(link.task_id), blocking=False,
                               category=LockLevel.TASK_STORE):
-            current = task_store.load(link.task_id)
-            valid = (current is not None and current.thread_id == link.thread_id
+            current, error = task_store.load_report(link.task_id)
+            valid = (error is None and current is not None and current.thread_id == link.thread_id
                      and current.run_epoch == link.run_epoch and conversation_task_link_is_terminal(current.status))
             yield valid and not SubagentRunIndex(Path(workspace), read_only=True).creation_root_has_live_references(link.task_id)
 
@@ -1665,8 +1665,8 @@ def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
                     source = Path(store_root)
                     if source.is_relative_to(owner) and source.resolve(strict=True) == source:
                         store = ConversationStore(source, initialize=False)
-                        link = store.tasks.load(task_id)
-                        if link is not None and link.thread_id == thread_id and link.run_epoch == epoch:
+                        link, error = store.tasks.load_report(task_id)
+                        if error is None and link is not None and link.thread_id == thread_id and link.run_epoch == epoch:
                             if not creation_root_sidecars_exist(project, task_id):
                                 next_attempt = None
                             elif conversation_task_link_is_terminal(link.status) and retire_terminal_creation_root(
