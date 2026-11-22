@@ -1528,7 +1528,6 @@ def _active_turn_recovery_marker(
         "schema_version": _ACTIVE_TURN_RECOVERY_SCHEMA,
         "request_id": request_id,
         "dead_execution_attempt_id": dead_attempt_id,
-        "dead_lease_epoch": _gateway_lease_epoch(fresh),
         "requeued_at": context.now,
         "first_eligible_at": _recovery_first_eligible_at(
             fresh, context.now + 10 if context.startup and not context.planned_restart else context.now,
@@ -1540,6 +1539,9 @@ def _active_turn_recovery_marker(
         "provider_resume_count": provider_resume_count(fresh),
     }
 
+    epoch = fresh.get("lease_epoch")
+    if dead_attempt_id and type(epoch) is int and epoch > 0:
+        marker["dead_lease_epoch"] = epoch
     first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
     if first_failed_at:
         marker["provider_first_failed_at"] = first_failed_at
