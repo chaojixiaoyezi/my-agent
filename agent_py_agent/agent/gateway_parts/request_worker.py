@@ -2275,16 +2275,19 @@ def _close_claimed_parent_capabilities(
         observed_parent = bound_root or str((runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
         root_guard = getattr(manager, "root_creation_guard", None)
         observed_children = None
-        if freeze_only and payload.get("capability_closeout") is None:
+        observe_inventory = freeze_only and payload.get("capability_closeout") is None
+        if observe_inventory:
             from ..subagents.capability_request_expiry import capability_request_selection_boundary
 
             # 使用同一事务的已提交根库存及 pending 事实，不等待其他根的创建写者。
-            inventory = manager.list_runs_for_root_report(observed_parent)
-            if not inventory.complete or inventory.load_errors or inventory.pending_ids:
-                raise SubagentCreationGuardBusy(str(processing_path))
-            observed_children = capability_request_selection_boundary(
-                inventory.runs, observed_parent, agent.home_paths.owner_id,
-            )
+            try:
+                inventory = manager.list_runs_for_root_report(observed_parent)
+                if inventory.complete and not inventory.load_errors and not inventory.pending_ids:
+                    observed_children = capability_request_selection_boundary(
+                        inventory.runs, observed_parent, agent.home_paths.owner_id,
+                    )
+            except (OSError, DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
+                pass  # 保留未知边界和原终答，后来新增的申请不能替代原始库存。
 
         def creation_guard():
             if freeze_only:
@@ -2327,12 +2330,13 @@ def _close_claimed_parent_capabilities(
                         # 库存读取无法核实时仍保存原响应，但以后不能把新库存当成旧边界。
                         proof["selection_boundary"] = None
                         if freeze_only:
-                            if observed_children is None:
+                            if not observe_inventory:
                                 raise SubagentCreationGuardBusy(str(processing_path))
-                            proof["selection_boundary"] = {"schema_version": "gateway_capability_selection.v1",
-                                "scope": _capability_selection_scope(proof), "children": observed_children}
-                            if not observed_children:
-                                proof.update(snapshot_pending=False, acknowledged=True)
+                            if observed_children is not None:
+                                proof["selection_boundary"] = {"schema_version": "gateway_capability_selection.v1",
+                                    "scope": _capability_selection_scope(proof), "children": observed_children}
+                                if not observed_children:
+                                    proof.update(snapshot_pending=False, acknowledged=True)
                         else:
                             for snapshot_attempt in range(2):
                                 try:

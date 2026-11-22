@@ -842,9 +842,8 @@ def test_retry_never_replaces_already_durable_original_terminal_response(tmp_pat
             assert case.agent.subagents.load(child).capability_requests[0].status == "OPEN"
 
 
-@pytest.mark.parametrize("with_child", [False, True])
-def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_path, with_child):
-    from contextlib import contextmanager
+@pytest.mark.parametrize("inventory", ["empty", "open", "pending"])
+def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_path, inventory):
     from threading import Event, Thread
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
@@ -881,8 +880,12 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
     assert claim is not None
     assert agent.subagents is not None
     foreign_child, _ = _blocked(agent, "unrelated-parent")
-    if with_child:
+    index = agent.subagents.persistence.run_index
+    if inventory != "empty":
         child, original_request = _blocked(agent, request_id)
+    if inventory == "pending":
+        index.mark_pending(child, task=agent.subagents.load(child))
+        assert agent.subagents.list_runs_for_root_report(request_id).pending_ids == [child]
     terminal_path = paths.terminal / claim.path.name
     finished = Event()
     errors = []
@@ -907,17 +910,26 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
         assert terminal["execution_attempt_id"] == claim.execution_attempt_id
         assert terminal["lease_epoch"] == claim.lease_epoch
         proof = terminal["capability_closeout"]
-        assert proof["acknowledged"] is (not with_child)
-        assert proof["snapshot_pending"] is with_child
-        assert set(proof["selection_boundary"]["children"]) == ({child} if with_child else set())
+        assert proof["acknowledged"] is (inventory == "empty")
+        assert proof["snapshot_pending"] is (inventory != "empty")
+        if inventory == "pending":
+            assert proof["selection_boundary"] is None
+        else:
+            assert set(proof["selection_boundary"]["children"]) == ({child} if inventory == "open" else set())
 
+    if inventory == "pending":
+        with agent.subagents.creation_guard():
+            index.upsert(agent.subagents.load(child))
     later_child, _ = _blocked(agent, request_id)
     repair_gateway_terminal_projections(paths, agent=agent)
     repaired = read_json_file(terminal_path)
     assert repaired["terminal_response"] == terminal["terminal_response"]
-    assert repaired["capability_closeout"]["acknowledged"] is True
+    assert repaired["capability_closeout"]["acknowledged"] is (inventory != "pending")
     assert agent.subagents.load(later_child).capability_requests[0].status == "OPEN"
     assert agent.subagents.load(foreign_child).capability_requests[0].status == "OPEN"
-    if with_child:
+    if inventory == "open":
         assert repaired["capability_closeout"]["requests"] == {child: [original_request]}
         assert agent.subagents.load(child).capability_requests[0].status == "CLOSED"
+    elif inventory == "pending":
+        assert repaired["capability_closeout"] == proof
+        assert agent.subagents.load(child).capability_requests[0].status == "OPEN"
