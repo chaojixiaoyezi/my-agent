@@ -519,15 +519,20 @@ def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
             or type(proof.get("acknowledged")) is not bool
             or not isinstance(proof.get("terminal_response"), dict)
             or proof["terminal_response"].get("id") != rid
-            or ("terminal_response" in payload
-                and not _same_terminal_response(None, rid, payload["terminal_response"], proof["terminal_response"])
-                and not (_terminal_lease_matches(payload, proof) and _same_terminal_response(
-                    paths, rid, payload["terminal_response"], proof["terminal_response"])))
             or type(proof.get("snapshot_pending", False)) is not bool
             or (proof.get("snapshot_pending") is True and proof["acknowledged"])
             or not isinstance(proof.get("requests"), dict)
             or (not proof["requests"] and not (proof["acknowledged"] or proof.get("snapshot_pending")))):
         raise _TerminalAuthorityCorruption("gateway capability closeout identity unavailable")
+    response = payload.get("terminal_response")
+    if "terminal_response" in payload and not _same_terminal_response(None, rid, response, proof["terminal_response"]):
+        if not (_terminal_lease_matches(payload, proof) and _same_terminal_response(
+            paths, rid, response, proof["terminal_response"],
+        )):
+            raise _TerminalAuthorityCorruption(
+                "gateway terminal_response differs from capability_closeout.terminal_response; "
+                "expected the same response or the exact legacy chunk_stream_path"
+            )
     for run_id, ids in proof["requests"].items():
         if (type(run_id) is not str or not run_id or not isinstance(ids, list) or not ids
                 or any(type(value) is not str or not value for value in ids) or len(ids) != len(set(ids))):
@@ -1182,6 +1187,8 @@ def repair_gateway_terminal_projections(
             if isinstance(exc, _TerminalAuthorityCorruption):
                 failure.update(
                     error_code="GATEWAY_TERMINAL_AUTHORITY_CORRUPT",
+                    phase="terminal_projection_validation",
+                    reason=str(exc),
                     effect_outcome="not_started",
                     next_action="核对原终态文件、同代请求与能力证明。纠正原文件后由维护复查，勿再次执行原请求。",
                 )
@@ -2543,9 +2550,11 @@ def repair_gateway_chunk_projection(
 ) -> Path | None:
     source = gateway_chunk_path(paths, request_id)
     target = _terminal_chunk_target(paths, request_id, terminal_response)
-    if ("chunk_stream_path" in terminal_response and terminal_response["chunk_stream_path"] != str(target)
-            or target.is_symlink() or target.parent.is_symlink() or source.is_symlink()):
-        raise _TerminalAuthorityCorruption("gateway chunk projection target is outside terminal folders")
+    if "chunk_stream_path" in terminal_response and terminal_response["chunk_stream_path"] != str(target):
+        raise _TerminalAuthorityCorruption("gateway terminal_response.chunk_stream_path has an incorrect target")
+    if (target.parent.is_symlink() or projection_file_stamp(target) == "invalid"
+            or projection_file_stamp(source) == "invalid"):
+        raise DataCorruptionError("gateway chunk projection source or destination is not a single-link regular file")
     if target.exists():
         if source.exists() and source.read_bytes() != target.read_bytes():
             raise DataCorruptionError("gateway chunk projection conflicts with source stream")
@@ -2670,6 +2679,8 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
             or current.get("request_id") != claim.request_id or current.get("thread_id") not in (None, thread_id)))):
         raise DataCorruptionError("history preparation observation changed request or thread identity")
     required = progress.get("required_revision")
+    if required is None:
+        required = current.get("required_revision")
     if required is not None and not _history_revision_valid(required):
         raise DataCorruptionError("invalid history preparation required_revision")
     return {"schema_version": "gateway_history_preparation_episode.v1", "request_id": claim.request_id,
