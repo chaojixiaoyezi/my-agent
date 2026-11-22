@@ -789,7 +789,11 @@ def read_capped_jsonl_snapshot_bytes_unlocked(path: Path) -> bytes:
     """调用者持原路径锁。旧单叶保留原始字节，分段提供可独立恢复的完整逻辑快照。"""
     snapshot = _read_capped_jsonl_segments(path)
     if snapshot is None:
-        return path.read_bytes()
+        info = _capped_info(path)
+        if info is None:
+            raise FileNotFoundError(path)
+        with _open_capped_file(path, info) as handle:
+            return handle.read()
     lines, cap = snapshot
     return "".join(line + "\n" for line in (lines[-cap:] if cap else lines)).encode("utf-8")
 
@@ -868,9 +872,6 @@ def _encode_capped_state(state: _CappedState) -> bytes:
     return ("[" + ",".join(f"{field:20d}" for field in fields) + "]").encode("ascii")
 
 
-_CAPPED_STATE_BYTES = len(_encode_capped_state(_CappedState(0, (0, 0), (0, 0), 0, 0)))
-
-
 def _publish_capped_state(marker: Path, state: _CappedState, *, replace_once: bool = False) -> None:
     stage = _capped_sidecar(marker, "next")
     _stage_capped_file(stage, _encode_capped_state(state), private=True)
@@ -883,6 +884,7 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
     link = _capped_sidecar(path, "link")  # 清理旧版轮转可能遗留的 staging 链接。
     marker = _capped_sidecar(path, "state")
     state_pending = _capped_sidecar(marker, "next")
+    marker_size = len(_encode_capped_state(_CappedState(max_records, (0, 0), (0, 0), 0, 0)))
     infos = {target: _capped_info(target) for target in (path, previous, pending, link, marker, state_pending)}
     physical = {target: info.st_size if info is not None else None for target, info in infos.items()}
     peak = physical.copy()
@@ -915,10 +917,10 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
                 _publish_capped_state(marker, state)
 
         operations.append(publish)
-        project(state_pending, _CAPPED_STATE_BYTES)
+        project(state_pending, marker_size)
         # rename 移动临时文件而非复制。接下来的投影同时反映两条路径变化。
         physical[state_pending] = None
-        project(marker, _CAPPED_STATE_BYTES)
+        project(marker, marker_size)
 
     def publish_active():
         operations.append(lambda: _replace_capped_file(
