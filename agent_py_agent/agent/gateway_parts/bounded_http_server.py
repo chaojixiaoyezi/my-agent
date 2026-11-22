@@ -181,6 +181,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                 max_workers=workers,
                 thread_name_prefix="gateway-http",
                 initializer=request_worker_initializer,
+                account_worker_start=drain_runtime is None,
                 # 正 count 的原 DrainResource 仍保留每次出生身份，沿原退役期限。
                 idle_timeout_seconds=_ORDINARY_HTTP_WORKER_IDLE_SECONDS if drain_runtime is None else None,
             )
