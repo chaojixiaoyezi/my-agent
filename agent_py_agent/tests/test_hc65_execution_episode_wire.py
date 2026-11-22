@@ -184,3 +184,26 @@ def test_projection_deferral_requires_concrete_unstarted_read_proof(gateway, mon
     else:
         assert raised.value is original
     assert read_json_file(claim.path) == request
+
+
+def test_body_read_failure_does_not_replay_ask(gateway, monkeypatch):
+    from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    request_id = "gwreq-body-effects"
+    claim = claim_request(gateway, _enqueue(gateway, request_id))
+    request = read_json_file(claim.path)
+    context = GatewayAskRunContext(None, request, claim.path, gateway.responses, request_id, None)
+    original = RuntimeDatabaseDeferred("generation_busy", effect_scope="projection_read", effect_outcome="not_started")
+    effects = []
+
+    def execute(_context, *, captured):
+        effects.append(claim.execution_attempt_id)
+        raise original
+
+    monkeypatch.setattr(request_execution.request_context, "preflight_gateway_conversation",
+                        lambda _load: SimpleNamespace(thread_id=""))
+    monkeypatch.setattr(request_execution, "_run_gateway_ask_with_model", execute)
+    with pytest.raises(RuntimeDatabaseDeferred) as raised:
+        request_execution._run_gateway_ask(context)
+    assert raised.value is original
+    assert effects == [claim.execution_attempt_id]
