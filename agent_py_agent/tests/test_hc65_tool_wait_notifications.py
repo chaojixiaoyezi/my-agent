@@ -291,14 +291,12 @@ def test_dispatch_ready_after_fork_drops_inherited_subscriptions_and_locks(tmp_p
     _, _, lock = _request_wake_key(tmp_path, "")
 
     def use_child_registry():
-        parent_close()
-        notify_dispatch_ready(tmp_path)
-        assert not stale.is_set()
         child = Event()
         close = subscribe_dispatch_ready(tmp_path, child.set)
         try:
+            parent_close()
             notify_dispatch_ready(tmp_path)
-            assert child.wait(0)
+            assert child.wait(0) and not stale.is_set()
         finally:
             close()
 
