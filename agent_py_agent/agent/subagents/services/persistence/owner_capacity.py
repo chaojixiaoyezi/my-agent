@@ -27,6 +27,11 @@ from ....common.nofollow_fs import read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.runtime_gate_registry import current_thread_holds_runtime_gate
 from ....concurrency.lock_order import LockLevel, held_locks
+from ....io.bounded_directory import (
+    directory_generation,
+    directory_page,
+    native_directory_cursor_supported,
+)
 from ...coordination import (
     holds_any_creation_guard,
     subagent_creation_guard,
@@ -40,6 +45,8 @@ _OWNER_RESERVATION_LEASE_SECONDS = 300
 _OWNER_CAPACITY_LOCK_WAIT_SECONDS = 5
 # 库存维护每次提交固定页，过期核验也有独立的单轮上限。
 _MIGRATION_PAGE = 64
+_DISCOVERY_TICK_SECONDS = 0.05
+_DISCOVERY_TICK_PAGES = 4
 _RECLAIM_BATCH = 16
 logger = logging.getLogger(__name__)
 _LEDGER_NAME = "ledger.json"
@@ -198,7 +205,8 @@ class _CapacityIndex(SubagentRunIndex):
                 WHEN OLD.active!=NEW.active
                 BEGIN UPDATE active_total SET value=value+NEW.active-OLD.active; END;
             CREATE TABLE IF NOT EXISTS coverage (
-                complete INTEGER NOT NULL, verified_after TEXT NOT NULL DEFAULT ''
+                complete INTEGER NOT NULL, verified_after TEXT NOT NULL DEFAULT '',
+                discovery_generation TEXT NOT NULL DEFAULT '', discovery_cursor TEXT NOT NULL DEFAULT ''
             );
             INSERT INTO coverage(complete) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM coverage);
             PRAGMA user_version=1;
@@ -345,43 +353,87 @@ def _inspect_project(path):
     return "" if stat.S_ISDIR(info.st_mode) else "untrusted"
 
 
-def _inventory_directory(projection, *, limit):
-    runtime_projects = projection.workspace.parent.parent / "workspaces"
-    try:
-        entries = os.scandir(runtime_projects)
-    except FileNotFoundError:
-        entries = None
-    if entries is None:
-        _publish_discovery_page(projection, (), finished=True)
-        return
-    with entries:
-        for page in _directory_pages(entries, limit):
-            # 小页模式在调用者线程只消费一次，完整模式由后台逐页调用。
-            _publish_discovery_page(projection, page, finished=len(page) < (_MIGRATION_PAGE if limit is None else limit))
-            if limit is not None:
-                return
+def _discovery_state(db):
+    return db.execute("SELECT complete,discovery_generation,discovery_cursor FROM coverage").fetchone()
 
 
-def _directory_pages(entries, limit):
-    from itertools import islice
-
-    page_size = _MIGRATION_PAGE if limit is None else limit
-    while True:
-        page = list(islice(entries, page_size))
-        yield page
-        if len(page) < page_size:
-            break
+def _project_source(projection):
+    return projection.workspace.parent.parent / "workspaces"
 
 
-def _publish_discovery_page(projection, page, *, finished):
-    # 文件系统核验在 SQLite 写锁外完成，页内只发布结构化证据。
+def _inventory_generation(source):
+    return json.dumps(directory_generation(source), separators=(",", ":"))
+
+
+def _advance_native_discovery(projection):
+    """单页检查不持 owner 锁。目录代次换了就从新目录重新起页。"""
+    source = _project_source(projection)
+    with projection.committed() as db:
+        previous = _discovery_state(db)
+    if previous[0]:
+        return True, False
+    generation = _inventory_generation(source)
+    cursor = previous[2] if previous[1] == generation else ""
+    if generation == "null":
+        names, next_cursor, finished = (), "", True
+    else:
+        names, next_cursor, finished = directory_page(source, cursor, limit=_MIGRATION_PAGE)
+    published = _publish_discovery_page(projection, source, previous, generation, next_cursor, names, finished)
+    return finished and published, published
+
+
+def _portable_discovery(projection, *, first_page_only=False):
+    """无原生续点的平台保持一次打开的扫描器，退出时仍保留已提交项目。"""
+    source = _project_source(projection)
+    generation = _inventory_generation(source)
+    if generation == "null":
+        with projection.committed() as db:
+            previous = _discovery_state(db)
+        return previous[0] or _publish_discovery_page(projection, source, previous, generation, "", (), True)
+    limit = 8 if first_page_only else _MIGRATION_PAGE
+    observed = 0
+    with os.scandir(source) as entries:
+        while True:
+            with projection.committed() as db:
+                previous = _discovery_state(db)
+            if previous[0]:
+                return True
+            deadline = time.monotonic() + _DISCOVERY_TICK_SECONDS
+            names = []
+            finished = False
+            while len(names) < limit and time.monotonic() < deadline:
+                entry = next(entries, None)
+                if entry is None:
+                    finished = True
+                    break
+                names.append(entry.name)
+            observed += len(names)
+            # 原生后续页需要保留自己的字节续点；便携扫描记录已发表项目本身。
+            if first_page_only and not finished:
+                return False
+            cursor = "" if finished else json.dumps({"portable_observed": observed}, separators=(",", ":"))
+            if not _publish_discovery_page(projection, source, previous, generation, cursor, names, finished):
+                return False
+            if finished:
+                return True
+
+
+def _publish_discovery_page(projection, source, previous, generation, cursor, names, finished):
+    # 文件核验在写锁外。目录代次或另一扫描者的续点变化时拒绝发布旧页。
     discovered = {}
-    for entry in page:
-        path = str(Path(entry.path) / "subagents")
-        if entry.is_symlink():
-            discovered[path] = "untrusted"
-        elif entry.is_dir(follow_symlinks=False):
-            discovered[path] = _inspect_project(path)
+    for name in names:
+        if name in {".", ".."} or Path(name).name != name:
+            raise OwnerCapacityUnavailable("项目目录游标包含无效条目")
+        project = source / name
+        child = str(project / "subagents")
+        try:
+            info = project.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            discovered[child] = "untrusted"
+        elif stat.S_ISDIR(info.st_mode):
+            discovered[child] = _inspect_project(child)
     registered = ()
     if finished:
         ledger = _read_ledger(projection.workspace)
@@ -393,6 +445,8 @@ def _publish_discovery_page(projection, page, *, finished):
             inspected = _inspect_project(path)
             discovered[path] = "missing_reservation_project" if inspected is None else inspected
     with projection.connect(write=True) as db:
+        if _discovery_state(db) != previous or _inventory_generation(source) != generation:
+            return False
         for path, observation in discovered.items():
             if observation:
                 _register_project(db, path, observation)
@@ -400,7 +454,9 @@ def _publish_discovery_page(projection, page, *, finished):
                 db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (path,))
         if finished:
             db.executemany("UPDATE projects SET retirement_registered=1 WHERE path=?", ((path,) for path in registered))
-            db.execute("UPDATE coverage SET complete=1")
+        db.execute("UPDATE coverage SET complete=?,discovery_generation=?,discovery_cursor=?",
+                   (int(finished), generation, "" if finished else cursor))
+    return True
 
 
 def _seed_project_capacity(projection, index):
@@ -455,7 +511,7 @@ def initialize_owner_capacity(service):
             return
         # 新 owner 的空目录可在固定小页内完成首次证明；旧库后台跑原迁移。
         if not discovered:
-            _inventory_directory(projection, limit=8)
+            _portable_discovery(projection, first_page_only=True)
         if _capacity_for_workspace(service.workspace.resolve()) != directory:
             service.run_index.bind_capacity_directory(directory)
         _seed_project_capacity(projection, service.run_index)
@@ -553,13 +609,17 @@ def _start_owner_capacity_maintenance(directory):
     def maintain():
         current = directory
         while True:
+            more = False
             try:
-                _run_owner_capacity_maintenance(current)
+                more = _run_owner_capacity_maintenance(current)
             except Exception as error:  # noqa: BLE001 后续 owner 仍需获得同一维护席位
                 logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
             finally:
                 with _MIGRATION_LOCK:
-                    _MIGRATION_ACTIVE.remove(current)
+                    if more:
+                        _MIGRATION_PENDING.append(current)
+                    else:
+                        _MIGRATION_ACTIVE.remove(current)
                     if _MIGRATION_PENDING:
                         current = _MIGRATION_PENDING.popleft()
                     else:
@@ -579,23 +639,39 @@ def _start_owner_capacity_maintenance(directory):
 
 
 def _run_owner_capacity_maintenance(directory):
+    workspace = directory.parent.parent.parent
+    if directory_generation(workspace) is None:
+        # 已删除 owner 由下一次真实请求初始化，过期维护线程不冒充该请求重建。
+        return False
     projection = _CapacityIndex(directory)
-    with locked_json_path(directory / ".capacity-inventory.guard", blocking=False):
-        with projection.committed() as db:
-            discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
-        if not discovered:
-            _inventory_directory(projection, limit=None)
-        else:
-            _verify_project_generations(projection)
-        after_project = ""
-        revisit = False
-        for _ in range(_MIGRATION_PAGE):
-            after_project, pending = _maintenance_pass(projection, after_project)
-            revisit |= pending
-            if not after_project:
-                if not revisit:
+    with projection.committed() as db:
+        discovered = bool(_discovery_state(db)[0])
+    if not discovered:
+        if native_directory_cursor_supported():
+            deadline = time.monotonic() + _DISCOVERY_TICK_SECONDS
+            progressed = False
+            for _ in range(_DISCOVERY_TICK_PAGES):
+                discovered, published = _advance_native_discovery(projection)
+                progressed |= published
+                if discovered or time.monotonic() >= deadline:
                     break
-                revisit = False
+            if not discovered:
+                # 连续源变化没有有效进度时等维护时钟，避免回队后空转。
+                return progressed
+        elif not _portable_discovery(projection):
+            return False
+    _verify_project_generations(projection)
+
+    after_project = ""
+    revisit = False
+    for _ in range(_MIGRATION_PAGE):
+        after_project, pending = _maintenance_pass(projection, after_project)
+        revisit |= pending
+        if not after_project:
+            if not revisit:
+                break
+            revisit = False
+    return False
 
 
 def _unindexed_locators(workspace, run_ids, known):

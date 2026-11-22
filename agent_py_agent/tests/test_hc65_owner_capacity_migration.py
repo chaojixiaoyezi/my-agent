@@ -236,3 +236,109 @@ def test_deferred_index_batch_also_updates_owner_capacity(tmp_path):
     with index.connect() as connection:
         index.upsert(replace(task, status="DONE"), connection=connection)
     assert oc.owner_active_count(manager) == 0
+
+
+def _populated_project_inventory(tmp_path, *, total):
+    projects = _legacy_projects(tmp_path)
+    legacy_paths = []
+    for number in range(total):
+        project = projects / f"old-{number:03d}"
+        project.mkdir(parents=True)
+        if number < 10:
+            _write_flat_legacy_run(project, f"run-{number}", "RUNNING" if number < 3 else "DONE")
+        elif number < 29:
+            subagents = project / "subagents"
+            subagents.mkdir()
+            (subagents / "existing.lock").touch()
+        if number < 29:
+            legacy_paths.append(project / "subagents" / ".run-index.sqlite3")
+    return projects.parent / "services" / "subagent_capacity", legacy_paths
+
+
+@pytest.mark.skipif(not oc.native_directory_cursor_supported(), reason="验证原生目录续点的跨进程持久化")
+def test_native_210_project_discovery_resumes_from_a_durable_page(tmp_path, monkeypatch):
+    directory, indexes = _populated_project_inventory(tmp_path, total=210)
+    flags = ["-X", "gil=0"] if os.getenv("PYTHON_GIL") == "0" else []
+    script = """
+import json
+import os
+import sys
+from pathlib import Path
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
+
+projection = oc._CapacityIndex(Path(sys.argv[1]))
+assert oc._advance_native_discovery(projection) == (False, True)
+with projection.committed() as db:
+    print(json.dumps(oc._discovery_state(db)), flush=True)
+os._exit(75)
+"""
+    crashed = subprocess.run([sys.executable, *flags, "-c", script, str(directory)],
+                             capture_output=True, text=True, timeout=60, check=False)
+    assert crashed.returncode == 75, crashed.stderr
+    complete, generation, durable_cursor = json.loads(crashed.stdout)
+    assert complete == 0 and generation and json.loads(durable_cursor)["offset"] > 0
+    original = oc.directory_page
+    used_cursors = []
+
+    def observe_checkpoint(source, cookie, **limits):
+        used_cursors.append(cookie)
+        return original(source, cookie, **limits)
+
+    monkeypatch.setattr(oc, "directory_page", observe_checkpoint)
+    for _ in range(24):
+        if not oc._run_owner_capacity_maintenance(directory):
+            break
+    assert used_cursors[0] == durable_cursor
+    assert all(index.is_file() for index in indexes)
+    agent = _agent(tmp_path, cap=4)
+    _wait_for_maintenance(agent.subagents)
+    assert oc.owner_active_count(agent.subagents) == 3
+    assert _create(agent, "跨进程续扫之后占用唯一剩余席位").ok
+    assert _create(agent, "超出迁移后的容量").error_code == "SUBAGENT_CAPACITY_EXCEEDED"
+
+
+@pytest.mark.skipif(not oc.native_directory_cursor_supported(), reason="原生目录代次与旧续点")
+def test_changed_project_directory_restarts_old_cookie(tmp_path, monkeypatch):
+    directory, _ = _populated_project_inventory(tmp_path, total=132)
+    projection = oc._CapacityIndex(directory)
+    assert oc._advance_native_discovery(projection) == (False, True)
+    previous_generation = oc._inventory_generation(_legacy_projects(tmp_path))
+    _write_flat_legacy_run(_legacy_projects(tmp_path) / "new-external", "new-run", "RUNNING")
+    assert oc._inventory_generation(_legacy_projects(tmp_path)) != previous_generation
+
+    original = oc.directory_page
+    starts = []
+
+    def observe_reset(source, cookie, **limits):
+        starts.append(cookie)
+        return original(source, cookie, **limits)
+
+    monkeypatch.setattr(oc, "directory_page", observe_reset)
+    assert oc._advance_native_discovery(projection) == (False, True)
+    assert starts == [""]
+    for _ in range(24):
+        if not oc._run_owner_capacity_maintenance(directory):
+            break
+    agent = _agent(tmp_path, cap=5)
+    _wait_for_maintenance(agent.subagents)
+    assert oc.owner_active_count(agent.subagents) == 4
+
+
+def test_portable_directory_inventory_uses_bounded_pages(tmp_path, monkeypatch):
+    directory, indexes = _populated_project_inventory(tmp_path, total=132)
+    monkeypatch.setattr(oc, "native_directory_cursor_supported", lambda: False)
+    published_sizes = []
+    publish = oc._publish_discovery_page
+
+    def record_page(projection, source, previous, generation, cursor, names, finished):
+        published_sizes.append(len(names))
+        return publish(projection, source, previous, generation, cursor, names, finished)
+
+    monkeypatch.setattr(oc, "_publish_discovery_page", record_page)
+    assert not oc._run_owner_capacity_maintenance(directory)
+    assert len(published_sizes) >= 3 and sum(published_sizes) == 132
+    assert max(published_sizes) <= oc._MIGRATION_PAGE
+    assert all(index.is_file() for index in indexes)
+    agent = _agent(tmp_path, cap=4)
+    _wait_for_maintenance(agent.subagents)
+    assert oc.owner_active_count(agent.subagents) == 3
