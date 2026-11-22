@@ -477,12 +477,12 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    # 摘要进度心跳归高级，后台日志容量归部署；计数覆盖全部正式目录项。
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 231, "deployment": 163}
+    # 宿主费用持久化加入部署项；全部层级、部署名单与运行守卫仍独立核验。
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 231, "deployment": 164}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 140
+    assert len(DEPLOYMENT_ONLY_KEYS) == 141
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 408
+    assert len(registry) == 409
     for key in ("gateway_restart_mode", "gateway_restart_fast_timeout_seconds"):
         assert registry[key].tier == "deployment" and not registry[key].user_editable
     for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled", "workflow_auto_dispatch_reviewers"):
