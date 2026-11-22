@@ -253,6 +253,9 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
                 _record_request_loop_exit(context, "gateway_control_admission.shutdown", None)
                 return
         dispatcher = _RequestDispatcher(context, paths)
+        bind_blockers = getattr(stop_event, "bind_foreground_blockers", None)
+        if callable(bind_blockers):
+            bind_blockers(dispatcher.foreground_drain_blockers)
         # 清扫线程寿命跟派发循环绑定：派发循环无论正常停止还是异常退出，都只停清扫线程，不替别的循环置全局停止。
         sweeper_stop = threading.Event()
         sweeper_thread = _start_lock_sidecar_sweeper(context, paths, sweeper_stop)
@@ -277,7 +280,10 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
                                           shutdown_error)
             raise
         stage = "gateway_request_pool.shutdown"
-        dispatcher.shutdown()
+        if getattr(stop_event, "cancel_active", False):
+            dispatcher.shutdown(cancel_active=True)
+        else:
+            dispatcher.shutdown()
     except Exception as exc:
         _record_request_loop_exit(context, stage, exc)
         return
@@ -1479,6 +1485,18 @@ class _RequestDispatcher:
     # 函数用途: 取得当前维护线程绑定的Agent，保留owner隔离实例。
     def _thread_agent(self) -> SimpleAgent:
         return self.bootstrap_agent
+
+    def foreground_drain_blockers(self) -> list[dict]:
+        """返回原在途领取的结构化证据，不在持锁时等待或读取工作结果。"""
+        with self._future_gate:
+            requests = tuple(self._request_futures.items())
+        return [
+            {"reason": "foreground_turn_unsettled", "ref": claim.request_id,
+             "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
+             "side_effect_state": "unknown"}
+            for future, (claim, _, _) in requests
+            if not future.done() or future.cancelled() or future.exception() is not None
+        ]
 
     def shutdown(self, *, cancel_active: bool = False) -> None:
         if self._continuations is not None:
