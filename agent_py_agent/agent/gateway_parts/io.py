@@ -1539,9 +1539,12 @@ def gateway_queue_ages(paths: GatewayPaths) -> dict[str, float]:
 #   已有宽权限文件下次入队即收紧）。读取方（TUI、适配器、派活工具、后台服务）都是同一个系统用户。
 # 函数用途: 把一个 Gateway 请求写进 inbox 队列并返回目标路径（仅本人可读写）。
 def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
+    from .inbox_fairness import reserve_gateway_inbox
+
     request_id = str(payload["id"])
     target = paths.inbox / f"{request_id}.json"
-    write_private_json_file_atomic_no_newline(target, payload, sort_keys=True)
+    with reserve_gateway_inbox(paths, payload, source="request"):
+        write_private_json_file_atomic_no_newline(target, payload, sort_keys=True)
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)

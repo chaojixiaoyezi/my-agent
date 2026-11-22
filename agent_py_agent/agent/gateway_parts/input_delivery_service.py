@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -350,7 +350,9 @@ def load_or_prepare_gateway_input_request_locked(paths: GatewayPaths, request: G
             guidance_dedupe_key=guidance_dedupe_key,
             updated_at=time.time(),
         )
-        return _commit_fresh_gateway_input(paths, receipt, prepared_request, prepare_request, commit_receipt), True
+        return _commit_fresh_gateway_input(
+            paths, receipt, prepared_request, prepare_request, commit_receipt, reserve_first=True,
+        ), True
     receipt = GatewayInputReceipt.from_dict(report.payload)
     if (
         receipt.request_id != request_id
@@ -373,8 +375,11 @@ def load_or_prepare_gateway_input_request_locked(paths: GatewayPaths, request: G
 # LLM: 调用者持原T；真正fresh/旧缺载荷修复才进入C末门，callback只能准备宿主快照，完整摘要校验先于唯一receipt写入。
 #   可选writer仅由原HTTP固定元数据source同步使用；None完整保原Count0 writer，不在这里捕获/授予来源。
 # 函数用途: 在同一真实C来源窗口内提交首次完整输入，准备异常不留下半份回执，Count0保持原writer。
-def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, commit_receipt=None):
+def _commit_fresh_gateway_input(
+    paths, receipt, payload, prepare_request, commit_receipt=None, *, reserve_first=False,
+):
     from .control_plane import prepare_coordinator_input
+    from .inbox_fairness import reserve_gateway_inbox
 
     # LLM: 仅由上方原C/Count0同步调用；不另选owner或改摘要，写入前必须核request/client digest的完整一致性。
     # 函数用途: 用已经冻结的完整输入原子保存唯一回执，写失败沿原异常上抛。
@@ -382,11 +387,13 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, commit
         updated = replace(receipt, prepared_request=dict(prepared),
                           prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
         _validate_prepared_request(updated)
-        if commit_receipt is None:
-            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
-            committed = updated
-        else:
-            committed = commit_receipt(updated)
+        reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
+        with reservation:
+            if commit_receipt is None:
+                write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+                committed = updated
+            else:
+                committed = commit_receipt(updated)
         bind_gateway_http_effect_reference(
             GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
         return committed
@@ -471,6 +478,9 @@ def bind_gateway_input_active_locked(
     )
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
     _write_active_turn_ref(paths, updated)
+    from .inbox_fairness import release_gateway_inbox
+
+    release_gateway_inbox(paths, receipt.request_id)
     return updated
 
 
