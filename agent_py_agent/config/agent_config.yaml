@@ -1339,6 +1339,9 @@ gateway_http_max_request_workers: 32
 # HTTP已接纳的排队和执行请求总量，默认256个，至少等于请求线程数；不等同业务inflight，重启加载。
 gateway_http_max_outstanding_requests: 256
 # 控制请求的VIP快速车道，默认10个独立线程，范围0..128；0关闭独立车道。
+# Gateway 的 HTTP、模型、工具及请求执行线程空闲达到此秒数后自然退出，范围 0..86400。
+# 设为 0 关闭空闲退出，已有工作仍会完成，关闭服务时仍会回收线程；由宿主管理员修改，重启 Gateway 加载。
+gateway_worker_idle_retire_seconds: 30.0
 # /stop、/cancel、健康检查和控制轮询不与繁忙的普通请求争抢工作线程，避免排在长请求后面。
 # 车道本身仍有容量上限，业务认证和权限不变；保存后重启Gateway生效。
 gateway_http_control_lane_workers: 10
