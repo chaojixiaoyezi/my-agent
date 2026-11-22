@@ -331,7 +331,8 @@ def _child_evidence(host, thread):
     else:
         workspace = Path(manager.workspace)
     owner_root = Path(host.home_paths.owner_home_dir)
-    if not workspace.absolute().is_relative_to(owner_root.absolute()):
+    if not (workspace.absolute().is_relative_to(owner_root.absolute())
+            and workspace.resolve().is_relative_to(owner_root.resolve())):
         raise ValueError("idle_child_workspace_scope_unknown")
     index = SubagentRunIndex(workspace, read_only=True)
     stamps = ((workspace, _stamp(workspace)), *_sqlite_stamps(index.path))
@@ -362,8 +363,8 @@ def idle_activity_evidence(host, thread, *, now, idle_seconds):
         identity = background_identity(thread)
         if (not owner or owner != thread.owner_id or identity is None
                 or thread.owner_home and Path(thread.owner_home) != Path(host.home_paths.owner_home_dir)
-                or not host.conversation_store.storage.root.absolute().is_relative_to(
-                    Path(host.home_paths.owner_home_dir).absolute())
+                or not host.conversation_store.storage.root.resolve().is_relative_to(
+                    Path(host.home_paths.owner_home_dir).resolve())
                 or identity.identity_state not in {"available", "suspended"}):
             return IdleActivityEvidence(False, "idle_scope_or_identity")
         created, updated = _timestamp(thread.created_at), _timestamp(thread.updated_at)
@@ -377,13 +378,14 @@ def idle_activity_evidence(host, thread, *, now, idle_seconds):
         tasks, task_activity = _task_evidence(store.session_tasks, thread, cutoff)
         if task_activity >= cutoff:
             return IdleActivityEvidence(False, "idle_session_task_recent")
+        claim_directory = store.storage.background_claims_dir
+        claim_version = _stamp(claim_directory)
         claim_state = claim_activity_state(store.storage, thread.thread_id)
         if claim_state:
             return IdleActivityEvidence(False, "idle_claim_" + claim_state)
         message_revision, message_activity = _message_evidence(store, thread, cutoff)
         policy_stamps, catalog, catalog_version = idle_policy_evidence(host, thread)
-        claim_directory = store.storage.background_claims_dir
-        stamps = (*policy_stamps, (claim_directory, _stamp(claim_directory)),
+        stamps = (*policy_stamps, (claim_directory, claim_version),
                   *_shelf_evidence(store.storage, thread), *_guidance_evidence(store, thread),
                   *_child_evidence(host, thread))
         refs, _ = identity_outstanding(host, thread, session_tasks_verified=True, idle_sources_verified=True)
