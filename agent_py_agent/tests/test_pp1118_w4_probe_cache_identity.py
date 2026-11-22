@@ -456,3 +456,45 @@ def test_route_header_identity_ignores_name_case_and_order(monkeypatch) -> None:
     assert first.probe_tool_capability().native_supported is True
     assert second.probe_tool_capability().native_supported is True
     assert len(probes) == 1
+
+
+def test_positive_publish_between_lookup_and_flight_admission_uses_same_wire_probe(monkeypatch, caplog):
+    first = _make_apikey_backend()
+    second = _make_apikey_backend()
+    first_at_admission = threading.Event()
+    allow_first = threading.Event()
+    real_flight = http._single_flight_probe
+    wire_calls = []
+
+    def wire(request):
+        wire_calls.append(request)
+        prompt = str(request.payload["messages"][-1]["content"])
+        nonce = re.search(r"nonce ([0-9a-f]+)", prompt).group(1)
+        return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {
+                "name": "my_agent_capability_probe", "arguments": json.dumps({"nonce": nonce}),
+            },
+        }]}, "finish_reason": "tool_calls"}]}
+
+    def delayed_admission(*args, **kwargs):
+        if threading.current_thread().name == "late-admission":
+            first_at_admission.set()
+            assert allow_first.wait(5)
+        return real_flight(*args, **kwargs)
+
+    monkeypatch.setattr(http, "_single_flight_probe", delayed_admission)
+    monkeypatch.setattr(http, "post_json", wire)
+    returned = []
+    late = threading.Thread(target=lambda: returned.append(first.probe_tool_capability()), name="late-admission")
+    late.start()
+    try:
+        assert first_at_admission.wait(5)
+        published = second.probe_tool_capability()
+    finally:
+        allow_first.set()
+        late.join(5)
+
+    assert not late.is_alive()
+    assert returned == [published]
+    assert published.native_supported and len(wire_calls) == 1
+    assert sum("PROVIDER_TOOL_PROBE_UNCACHED" in record.getMessage() for record in caplog.records) == 1

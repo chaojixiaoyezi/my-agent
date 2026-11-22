@@ -54,6 +54,7 @@ def build_memory_embedder_for_resources(config: object, home_paths: object, *,
                                         warning_once: Callable | None = None, logger=None):
     logger = logger if logger is not None else logging.getLogger(__name__)
     status = diagnostics if diagnostics is not None else {}
+    status.clear()
     status.update(state="disabled")
     if not getattr(config, "memory_semantic_recall", False):
         return None
@@ -67,7 +68,11 @@ def build_memory_embedder_for_resources(config: object, home_paths: object, *,
                       profile_id=exc.profile_id, profile_reason=exc.profile_reason)
         if (warning_once or (lambda reason: first_profile_warning_for_owner(
                 getattr(home_paths, "owner_id", ""), reason)))(str(exc.profile_reason)):
-            logger.warning("语义记忆档案不可用（%s）；当前使用关键词召回", exc.profile_reason)
+            logger.warning(
+                "语义记忆档案不可用（%s）；当前使用关键词召回。请用 /settings show embedding_model_profile "
+                "核对当前 owner 的档案，确认档案存在且支持嵌入。",
+                exc.profile_reason,
+            )
         return None
     except Exception as exc:
         status.update(state="degraded", error_code="MEMORY_EMBEDDING_INIT_FAILED", error_type=type(exc).__name__)

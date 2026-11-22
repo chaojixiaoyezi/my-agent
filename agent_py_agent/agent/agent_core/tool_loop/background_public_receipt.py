@@ -191,9 +191,8 @@ def _prepare_valid_receipt(params, response, payload, *, agent=None):
                'execution_source': source, 'public_source': source}
     prepared = fast_replace(response, text=sanitize_user_visible_text(payload['public_reply']).content,
                             internal_response=payload['internal_result'], public_receipt=receipt)
-    if payload['notification_intent'] == 'internal_only' and attachments_required:
-        return 'finish', _invalid_receipt(prepared, 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION')
-    if (reply_required and payload['notification_intent'] == 'internal_only') or (
+    attachment_conflict = attachments_required and payload['notification_intent'] == 'internal_only'
+    if ((reply_required or attachments_required) and payload['notification_intent'] == 'internal_only') or (
         payload['notification_intent'] == 'publish' and not prepared.text.strip() and not attachments_required
     ):
         facts = {
@@ -205,11 +204,15 @@ def _prepare_valid_receipt(params, response, payload, *, agent=None):
             'tool_result_facts': _tool_receipt_facts(params),
             'reply_is_interim': False, 'task_continues_without_more_user_input': False,
             'public_reply_required': True,
+            'attachments_required': attachments_required,
         }
-        original = {'internal_response': prepared.internal_response, 'public_receipt': dict(receipt)}
+        failure = ('BACKGROUND_RECEIPT_PUBLIC_OBLIGATION' if attachment_conflict
+                   else 'BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
+        original = {'internal_response': prepared.internal_response, 'public_receipt': dict(receipt),
+                    'repair_failure': failure}
         if _queue_background_repair(params, facts, original):
             return 'repair', prepared
-        return 'finish', _invalid_receipt(prepared, 'BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
+        return 'finish', _invalid_receipt(prepared, failure)
     if prepared.text.strip() and reply_required:
         satisfy_active_turn_user_reply(params)
     return 'finish', prepared
@@ -224,7 +227,8 @@ def finish_background_receipt_repair(params: object, response: object, *, accept
         return _invalid_receipt(response, 'BACKGROUND_RECEIPT_CONTRACT_INVALID')
     error = response_provenance_error(params, response, purposes=('background_receipt_repair',))
     if error or not accepted:
-        failed = _invalid_receipt(response, error or 'BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
+        failed = _invalid_receipt(response, error or original.get('repair_failure')
+                                  or 'BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
         return fast_replace(failed, internal_response=str(original.get('internal_response') or ''))
     if original.get('envelope_repair') is True:
         payload, invalid = parse_background_result(response.text)

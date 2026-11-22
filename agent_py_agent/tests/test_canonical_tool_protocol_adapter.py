@@ -207,3 +207,16 @@ def test_none_keeps_catalog_but_rejects_decoded_calls_before_execution() -> None
     assert [violation.code for violation in result.violations] == ["TOOL_CHOICE_VIOLATION"]
     assert tools_for_choice(None, choice) == []
     assert tools_for_choice([], choice) == []
+
+
+def test_stale_native_tool_name_fails_closed_and_gives_next_action() -> None:
+    result = canonical_tool_calls_from_response(
+        _request(SimpleNamespace(text="", tool_use_blocks=[
+            {"id": "call-1", "name": "a_previous_turn_tool", "input": {}},
+        ]), "native"),
+    )
+    assert not result.ok and not result.calls
+    violation, = result.violations
+    assert violation.code == "TOOL_UNAVAILABLE"
+    assert "exact tool name from this request" in violation.detail
+    assert violation.evidence_preview == "a_previous_turn_tool"

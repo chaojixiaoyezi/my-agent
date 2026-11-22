@@ -320,9 +320,19 @@ def _single_flight_probe(
     key: tuple[object, ...],
     probe: Callable[[], ProviderToolCapability],
     publish: Callable[[ProviderToolCapability | None, BaseException | None], None] | None = None,
+    *,
+    memo_identity: tuple[tuple[object, ...], tuple[int, _CapabilityValidity]] | None = None,
 ) -> ProviderToolCapability:
     while True:
         with _capability_probe_lock:
+            # 上一探针可能在外层缓存检查与在途登记之间发布。
+            if memo_identity is not None:
+                memo_key, generation = memo_identity
+                if _probe_generation_current_locked(generation):
+                    cached = _capability_probe_entries.get(memo_key)
+                    if cached is not None:
+                        _capability_probe_entries.move_to_end(memo_key)
+                        return cached
             flight = _capability_probe_flights.get(key)
             leader = flight is None or flight.expired()
             if leader:
@@ -896,30 +906,32 @@ class HttpBackend(BaseBackend):
             if memo_hit is not None:
                 return memo_hit
             miss_reason = self._resolve_capability_probe_miss_reason(key)
-            probe_started = time.monotonic()
-            self._active_probe_cache_miss_reason = miss_reason
+            def physical_probe() -> ProviderToolCapability:
+                probe_started = time.monotonic()
+                self._active_probe_cache_miss_reason = miss_reason
+                try:
+                    result = self._probe_tool_capability_uncached()
+                finally:
+                    self._active_probe_cache_miss_reason = None
+                if isinstance(result, ProviderToolCapability):
+                    _logger.warning(
+                        "PROVIDER_TOOL_PROBE_UNCACHED reason=%s model=%s duration_ms=%d native=%s",
+                        miss_reason, str(getattr(self, "model_name", "") or ""),
+                        max(0, int((time.monotonic() - probe_started) * 1000)), result.native_supported,
+                    )
+                return result
+
             try:
-                # X8：同一完整能力身份（后端、端点、模型、流式、传输身份、静态路由头、凭据指纹）且同一失效代次的冷探测单飞；
-                # 不同凭据或失效之后的调用不会并入旧的在途探测。C3：只有收尾时仍是当前在途的物理发起者才原子发布结论。
                 capability = _single_flight_probe(
-                    (*key, revocation_generation), self._probe_tool_capability_uncached,
+                    (*key, revocation_generation), physical_probe,
                     lambda result, error: _publish_capability_probe_locked(
-                        key, result, error, revocation_generation=revocation_generation, oauth=oauth))
+                        key, result, error, revocation_generation=revocation_generation, oauth=oauth),
+                    memo_identity=(key, revocation_generation),
+                )
             except ProviderConfigurationError:
-                # 全局摘除与原因已由当前发起者在 flight 收尾时原子完成；这里只清本实例旧诊断，下一次按全局原因计账。
                 self._provider_tool_capability_miss_reason = None
                 raise
-            finally:
-                self._active_probe_cache_miss_reason = None
             if isinstance(capability, ProviderToolCapability):
-                duration_ms = max(0, int((time.monotonic() - probe_started) * 1000))
-                _logger.warning(
-                    "PROVIDER_TOOL_PROBE_UNCACHED reason=%s model=%s duration_ms=%d native=%s",
-                    miss_reason,
-                    str(getattr(self, "model_name", "") or ""),
-                    duration_ms,
-                    capability.native_supported,
-                )
                 # 只有本结论已作为当前事实进入 memo 才缓存到实例；旧 flight 的结果只交给本次调用。
                 self._install_memo_capability(
                     key, expected=capability, revocation_generation=revocation_generation,

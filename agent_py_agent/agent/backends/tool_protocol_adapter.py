@@ -229,7 +229,8 @@ def _native_tool_calls(request: ProviderToolCallRequest) -> ProviderToolCallResu
             violations.append(
                 ToolProtocolViolation(
                     "TOOL_UNAVAILABLE",
-                    f"native block {index} names a tool outside the run snapshot",
+                    (f"native block {index} names a tool outside the run snapshot. "
+                     "Use an exact tool name from this request or reply without tools."),
                     "native",
                     tool_name[:160],
                 )
