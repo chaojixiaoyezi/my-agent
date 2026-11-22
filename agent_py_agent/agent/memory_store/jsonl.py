@@ -157,6 +157,8 @@ def _managed_learning_batch_guard(path: Path, operations):
 def _quota_admission(
     enforcer: OwnerQuotaEnforcer | None,
     admitted: OwnerQuotaAdmission | None = None,
+    *,
+    blocking: bool = True,
 ) -> Iterator[OwnerQuotaAdmission | None]:
     if admitted is not None:
         yield admitted
@@ -164,7 +166,8 @@ def _quota_admission(
     if enforcer is None:
         yield None
         return
-    with enforcer.admission() as admission:
+    options = {} if blocking else {"blocking": False}
+    with enforcer.admission(**options) as admission:
         yield admission
 
 
@@ -2202,7 +2205,9 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
     # LLM: 可选原claim短门只覆盖cache最终改写；原keep集合长读取在T外，四实际类型原对象透传不作0成功。
     # LLM: C当前scope/source native同对象优先，原physical四类透传仍保；keep扫描门外，不把回收0当落盘成功。
     # 函数用途: 按原active文本清理孤儿缓存并保普通错误诊断。
-    def reclaim_text_cache_orphans(self, *, commit_transition=None, _admission=None) -> tuple[int, str]:
+    def reclaim_text_cache_orphans(
+        self, *, commit_transition=None, _admission=None, quota_blocking: bool = True,
+    ) -> tuple[int, str]:
         cache = self._text_vector_cache_for_reclaim()
         if cache is None:
             return 0, "cache_unavailable"
@@ -2216,7 +2221,8 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
             }
             # LLM: keep集合已在门外按原记录算出；这里只复用原cache锁内改写，不含embedder/网络。
             # 函数用途: 在原短提交门里回收派生缓存键。
-            with _quota_admission(self.quota_enforcer, _admission) as admission:
+            # 已持维护状态锁的调用方不能反向等待 quota；长 keep 读取仍在 quota 之外。
+            with _quota_admission(self.quota_enforcer, _admission, blocking=quota_blocking) as admission:
                 options = _projection_quota(admission)
                 if commit_transition is not None:
                     options["commit"] = commit_transition
