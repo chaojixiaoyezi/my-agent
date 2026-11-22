@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..contracts.optimization_contracts import StoreSchemaNewerError
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_generation_guard,
@@ -74,16 +75,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         status = install_operation_index(args.db)
-    except (RuntimeDatabaseDeferred, OSError, ValueError, sqlite3.Error) as error:
+    except (sqlite3.Error, OSError, ValueError, StoreSchemaNewerError) as error:
         busy = isinstance(error, RuntimeDatabaseDeferred)
+        next_action = (
+            "关闭本库的 Gateway 与其他使用者。若存在恢复意图，先处理原恢复，再以相同 --db 重试。"
+            if busy else "核对 --db 是否为现存规范 RuntimeDB，再检查原错误和索引状态。"
+        )
+        if isinstance(error, StoreSchemaNewerError):
+            next_action = "使用支持该数据库代际的版本重新执行维护。"
         print(json.dumps({
             "status": "deferred" if busy else "failed",
-            "effect_outcome": "not_started" if busy or isinstance(error, (FileNotFoundError, ValueError)) else "unconfirmed",
-            "error_code": getattr(error, "error_code", None) or getattr(error, "sqlite_errorname", None)
-            or type(error).__name__,
+            "effect_outcome": "not_started" if busy or isinstance(error, (FileNotFoundError, ValueError, StoreSchemaNewerError))
+            else "unconfirmed",
+            "error_code": getattr(error, "error_code", None) or getattr(error, "code", None)
+            or getattr(error, "sqlite_errorname", None) or type(error).__name__,
             "reason": getattr(error, "reason", str(error)),
-            "next_action": "关闭本库的 Gateway 与其他使用者。若存在恢复意图，先处理原恢复，再以相同 --db 重试。"
-            if busy else "核对 --db 是否为现存规范 RuntimeDB，再检查原错误和索引状态。",
+            "next_action": next_action,
         }, ensure_ascii=False))
         return 2
     print(json.dumps({"status": status, "index": INDEX_NAME}, ensure_ascii=False))
