@@ -288,7 +288,7 @@ def _catalog_record(scan, section, key, row, catalog):
 
 
 def _catalog_finish(scan, catalog):
-    if not _CATALOG_VALIDATED <= scan.sections:
+    if not _CATALOG_VALIDATED.issubset(scan.sections):
         raise ValueError("idle_business_catalog_unknown")
     catalog._validate_catalog({**scan.header, **dict.fromkeys(_CATALOG_VALIDATED, {})})
     spaces = scan.joins.get("spaces", ())

@@ -6,7 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation.background_idle_policy_evidence import IdlePolicyEvidenceCache, idle_policy_evidence
+from agent_py_agent.agent.conversation.background_idle_policy_evidence import (
+    IdlePolicyEvidenceCache,
+    idle_policy_evidence,
+)
 from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 

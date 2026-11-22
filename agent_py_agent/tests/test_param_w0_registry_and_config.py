@@ -457,7 +457,9 @@ def test_managed_owner_idle_policy_refreshes_at_lease_without_changing_generatio
 
 
 def test_background_idle_live_policy_rejects_missing_and_malformed_yaml_then_recovers(tmp_path):
-    from agent_py_agent.agent.settings.live_switches import read_live_background_agent_idle_retire_hours
+    from agent_py_agent.agent.settings.live_switches import (
+        read_live_background_agent_idle_retire_hours,
+    )
 
     path = tmp_path / "idle-policy.yaml"
     key = "background_agent_idle_retire_hours"
