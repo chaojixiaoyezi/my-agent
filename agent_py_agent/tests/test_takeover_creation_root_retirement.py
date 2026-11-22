@@ -171,3 +171,91 @@ def test_deferred_hint_is_recovered_after_restart_for_only_the_registered_projec
     assert _root_guard_path(first / "subagents", "successor").exists()
     assert not _root_guard_path(first / "subagents", "root").exists()
     assert _root_guard_path(second / "subagents", "root").exists()
+
+
+def _pause_at_retirement_publication(workspace, store_root, boundary, reached):
+    from agent_py_agent.agent.conversation import agent_activity
+
+    store = ConversationStore(store_root, subagent_workspace=workspace)
+    if boundary == "before_terminal":
+        persist = agent_activity.persist_creation_root_retirement_intent
+
+        def persist_and_pause(*args):
+            persist(*args)
+            reached.set()
+            Event().wait(60)
+
+        agent_activity.persist_creation_root_retirement_intent = persist_and_pause
+    else:
+        def pause_after_commit(*_args):
+            reached.set()
+            Event().wait(60)
+
+        store.tasks.update_thread_index = pause_after_commit
+    store.tasks.update_status({"task_id": "crash-root", "status": "done", "expected_status": "active"})
+
+
+def _restarted_creation_retirement_maintenance(owner, store_root, result):
+    import time
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation.agent_activity import maintain_registered_creation_roots
+
+    link = ConversationStore(store_root, initialize=False).tasks.load("crash-root")
+    home = SimpleNamespace(owner_home_dir=owner, owner_workspace_dir=owner / "workspace")
+    report = maintain_registered_creation_roots(home, "", now=time.time(), deadline=time.monotonic() + 10, limit=24)
+    result.put((link.status, report))
+
+
+@pytest.mark.parametrize("boundary", ["before_terminal", "after_terminal"])
+def test_new_maintenance_recovers_killed_terminal_publisher_only_after_canonical_commit(tmp_path, boundary):
+    import time
+
+    from agent_py_agent.agent.subagents.manager import SubAgentManager
+    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+        release_owner_reservation,
+        reserve_owner_batch,
+    )
+
+    workspace = tmp_path / "subagents"
+    store_root = tmp_path / "conversations"
+    manager = SubAgentManager(workspace, owner_home_dir=tmp_path, workspace_root=tmp_path)
+    reservation = reserve_owner_batch(manager, count=1, run_ids=["registered"], caps={"owner_cap": 50}).reservation
+    release_owner_reservation(reservation)
+    store = ConversationStore(store_root, subagent_workspace=workspace)
+    thread = store.threads.create()
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "crash-root", "goal": "提交终态"})
+    with subagent_root_creation_guard(workspace, "crash-root"):
+        note_creation_commit(workspace)
+
+    ctx = get_context("spawn")
+    reached = ctx.Event()
+    worker = ctx.Process(target=_pause_at_retirement_publication, args=(workspace, store_root, boundary, reached))
+    worker.start()
+    try:
+        assert reached.wait(25), f"publisher exited before {boundary}: {worker.exitcode}"
+        index = SubagentRunIndex(workspace, read_only=True)
+        assert [row[0] for row in index.due_creation_root_retirements(time.time(), limit=4)] == ["crash-root"]
+    finally:
+        if worker.is_alive():
+            worker.kill()
+        worker.join(10)
+    assert worker.exitcode not in (None, 0)
+
+    result = ctx.Queue()
+    maintenance = ctx.Process(target=_restarted_creation_retirement_maintenance, args=(tmp_path, store_root, result))
+    maintenance.start()
+    try:
+        observed, report = result.get(timeout=25)
+    finally:
+        maintenance.join(10)
+        if maintenance.is_alive():
+            maintenance.kill()
+            maintenance.join(5)
+        result.close()
+    assert maintenance.exitcode == 0
+    expected = "done" if boundary == "after_terminal" else "active"
+    assert observed == expected
+    assert report["examined"] == 1
+    assert report["retired"] == (expected == "done")
+    assert _root_guard_path(workspace, "crash-root").exists() == (expected != "done")
