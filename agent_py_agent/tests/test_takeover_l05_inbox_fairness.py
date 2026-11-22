@@ -285,6 +285,7 @@ def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_p
     fresh = _payload("stable", "owner", "new payload with a different size")
     with reserve_gateway_inbox(paths, fresh, source="receipt"):
         scope = paths.root / "input_receipts" / "stable.json"
+        scope.parent.mkdir(exist_ok=True)
         scope.write_text("present", encoding="utf-8")
     with inbox_fairness._connect(paths) as conn:
         state = conn.execute("SELECT units, bytes FROM inbox_usage WHERE scope=''").fetchone()
