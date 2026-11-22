@@ -1194,6 +1194,10 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         return
     if not wait:
         prompt_queued(server, request_data)
+    if getattr(server, "control_plane", None) is None and getattr(server, "drain_runtime", None) is None:
+        from .conversation_status_view import note_accepted_conversation_status_input
+
+        note_accepted_conversation_status_input(server, request_data)
     handler._send_json(202, {"request_id": request_id, "status": "queued", **wait})
 
 
@@ -1368,6 +1372,10 @@ def _handle_idempotent_ordinary_ask(
             pass
     if created and receipt.state == 'queued' and not wait:
         prompt_queued(server, receipt.prepared_request)
+    if receipt.state == "queued":
+        from .conversation_status_view import note_accepted_conversation_status_input
+
+        note_accepted_conversation_status_input(server, receipt.prepared_request)
     handler._send_json(202, {**gateway_input_status_payload(receipt), **wait})
 
 
