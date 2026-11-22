@@ -58,8 +58,8 @@ def physical_empty(executor):
         return not executor._threads
 
 
-@pytest.mark.parametrize("via_http", [True, False], ids=["http-stop", "durable-watermark"])
-def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, via_http):
+@pytest.mark.parametrize("stop_mode", ["http-stop", "durable-watermark", "natural-host-stop"])
+def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, stop_mode):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -133,7 +133,21 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         assert marker and marker["phase"] == "prepared"
         assert server.server.effective_capacity()["max_request_workers"] == 128
 
-        if via_http:
+        if stop_mode == "natural-host-stop":
+            stop.set()
+            wait_for(lambda: dispatcher._continuations._draining, "stop did not close continuation admission")
+            assert read_model_wait_closeout(json.loads(path.read_text()))["phase"] == "prepared"
+            assert not gateway_terminal_exists(paths, path.name)
+            assert loop.is_alive()
+            release.set()
+            wait_for(lambda: gateway_terminal_exists(paths, path.name), "natural drain did not commit original response")
+            terminal = json.loads((paths.terminal / path.name).read_text())["terminal_response"]
+            assert terminal["status"] == "done"
+            assert terminal.get("runtime_reason") != "user_stop"
+            assert len(model_threads) == 1
+            return
+
+        if stop_mode == "http-stop":
             status, receipt = post(server, headers, "/client/turn-stop", {
                 "conversation_id": "slope-turn", "message_id": "slope-stop", "expected_turn_id": rid,
             })
@@ -326,7 +340,7 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
     home = tmp_path / "home"
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -343,6 +357,7 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     pending = paths.inbox / f"{request_id}.json"
     payload = {
         "id": request_id, "kind": "ask", "status": "pending", "goal": "ask",
+        "owner_id": resolve_owner_home(home, owner).owner_id,
         REQUEST_OWNER_KEY: asdict(owner),
         "history_preparation_episode": {
             "schema_version": "gateway_history_preparation_episode.v1",
@@ -361,5 +376,5 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
     episode = read_json_file(pending)["history_preparation_episode"]
     assert episode["status"] == "active" and episode["wait_generation"] == 1
-    assert episode["last_observation"] == {"status": "ready", "covered_revision": revision}
+    assert episode["last_observation"] == {"status": "ready", "covered_revision": revision, "wait_generation": 1}
     assert select_ready_requests(paths.inbox).candidates[0][0] == pending
