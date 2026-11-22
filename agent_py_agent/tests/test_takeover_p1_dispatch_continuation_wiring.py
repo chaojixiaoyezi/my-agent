@@ -58,6 +58,11 @@ def physical_empty(executor):
         return not executor._threads
 
 
+class _DrainObservedStop(threading.Event):
+    def bind_foreground_blockers(self, callback):
+        self.foreground_blockers = callback
+
+
 @pytest.mark.parametrize("stop_mode", ["http-stop", "durable-watermark", "natural-host-stop"])
 def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, stop_mode):
     home = tmp_path / "home"
@@ -78,7 +83,8 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
     run_context = GatewayRunContext(agent, paths, tmp_path / "config.yaml")
-    entered, release, stop = (threading.Event() for _ in range(3))
+    entered, release = threading.Event(), threading.Event()
+    stop = _DrainObservedStop()
     model_threads, controls, dispatchers = [], [], []
 
     def held_backend(*_args, **_kwargs):
@@ -136,7 +142,12 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         if stop_mode == "natural-host-stop":
             stop.set()
             wait_for(lambda: dispatcher._continuations._draining, "stop did not close continuation admission")
-            assert read_model_wait_closeout(json.loads(path.read_text()))["phase"] == "prepared"
+            pending = json.loads(path.read_text())
+            assert read_model_wait_closeout(pending)["phase"] == "prepared"
+            assert stop.foreground_blockers() == [{
+                "reason": "foreground_turn_unsettled", "ref": rid, "side_effect_state": "unknown",
+                "execution_attempt_id": pending["execution_attempt_id"], "lease_epoch": pending["lease_epoch"],
+            }]
             assert not gateway_terminal_exists(paths, path.name)
             assert loop.is_alive()
             release.set()
@@ -178,6 +189,7 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         loop.join(30)
         server.stop()
         assert not loop.is_alive()
+    assert not stop.foreground_blockers()
 
 
 def test_positive_count_keeps_original_p6_request_pool(context):
