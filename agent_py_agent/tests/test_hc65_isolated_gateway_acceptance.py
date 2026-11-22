@@ -468,7 +468,7 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence, expected_dra
             generations.append(request.get("model"))
             _event(evidence, event="local_model_generation", model=request.get("model"), stream=request.get("stream"))
             entered.set()
-            if not delivered.wait(10):
+            if not delivered.wait(20):
                 self.send_error(504)
                 return
             chunks = [
@@ -605,16 +605,22 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence, expected_dra
 
 
 def _assert_owned_drain_expiry(state, durable, before, identity_fields):
+    from agent_py_agent.agent.gateway_parts.gateway_state_bounds import refs_digest
+
     assert state["status"] == "failed" and state["error_code"] == "GATEWAY_DRAIN_INCOMPLETE"
     assert state["termination_kind"] == "drain_incomplete" and state["exit_code"] == 2
+    assert state["side_effect_state"] == "unknown"
     cleanup = state["cleanup_result"]
     assert cleanup["drain_complete"] is False
-    assert durable["status"] == "processing" and not durable.get("cancel_requested")
+    assert durable and durable["status"] == "processing" and not durable.get("cancel_requested")
     assert all(durable[key] == before[key] for key in identity_fields)
+    reason = "foreground_turn_unsettled"
+    digest = refs_digest([{
+        "reason": reason, "ref": before["id"],
+        "execution_attempt_id": before["execution_attempt_id"], "lease_epoch": before["lease_epoch"],
+        "side_effect_state": "unknown",
+    }])
     assert any(
-        ref.get("ref") == before["id"]
-        and ref.get("execution_attempt_id") == before["execution_attempt_id"]
-        and ref.get("lease_epoch") == before["lease_epoch"]
-        and ref.get("side_effect_state") == "unknown"
+        ref.get("reason") == reason and ref.get("count") == 1 and ref.get("digest") == digest
         for ref in cleanup["unresolved_operation_refs"]
     ), cleanup
