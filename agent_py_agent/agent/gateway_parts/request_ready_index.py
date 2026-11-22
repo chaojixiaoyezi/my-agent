@@ -1,0 +1,264 @@
+"""可重建的待派发索引。权威请求和领取资格仍在原队列文件。"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+import stat
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from .recovery_pending_index import directory_page, private_projection_connection, projection_file_stamp, projection_key
+
+_log = logging.getLogger(__name__)
+_PAGE = 128
+_RETRYABLE = (OSError, ValueError, sqlite3.Error)
+
+
+def _database(inbox: Path) -> Path:
+    return inbox.parent.parent / "request-ready.sqlite3"
+
+
+def _initialize(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS requests(
+        name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
+        rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
+        conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
+        revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
+    db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
+                  ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
+    db.execute("CREATE INDEX IF NOT EXISTS requests_dirty ON requests(name) WHERE dirty=1")
+    db.execute("""CREATE TABLE IF NOT EXISTS sweep(
+        id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, cookie TEXT NOT NULL, complete INTEGER NOT NULL)""")
+    db.execute("INSERT OR IGNORE INTO sweep VALUES(1, '', '', 0)")
+    db.execute("""CREATE TABLE IF NOT EXISTS audit(
+        id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL)""")
+    db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?)", (time.time() + 30,))
+
+
+def _inbox_stamp(inbox: Path) -> str:
+    info = inbox.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"invalid Gateway pending directory: {inbox}")
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _number(value: object) -> float:
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return 0.0 if math.isnan(number) else number
+
+
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
+    from .recovery import GATEWAY_SAFE_RESTART_CAUSE
+    from .request_worker import _pending_admission_attempt_id, request_conversation_key
+
+    is_recovery = str(payload.get("priority") or "").strip().lower() == "recovery" or bool(payload.get("requeued_at"))
+    marker = payload.get("active_turn_recovery")
+    planned = isinstance(marker, dict) and marker.get("cause") == GATEWAY_SAFE_RESTART_CAUSE
+    rank = (0 if planned else 2) if is_recovery else 1
+    queued = next((value for key in ("created_at", "submitted_at", "requeued_at")
+                   if (value := _number(payload.get(key)))), 0.0)
+    if not queued and stamp not in {"missing", "invalid"}:
+        queued = int(stamp.split(":")[3]) / 1e9
+    due = _number(payload.get("not_before_at"))
+    if projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing":
+        due = 0.0  # 已提交终态的补交优先于原退避。
+    conversation = request_conversation_key(payload)
+    binding = payload.get("conversation_claim")
+    pin = bool(conversation and (
+        isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
+        and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}"
+        or payload.get("id") == path.stem and _pending_admission_attempt_id(payload)))
+    db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?, dirty=0
+                  WHERE name=? AND revision=?""",
+               (stamp, due, rank, queued, conversation, pin, path.name, revision))
+
+
+@contextmanager
+def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True, deadline: float | None = None):
+    """先登记变更，再执行原写入。异常或进程退出留下可恢复的登记。"""
+    if path.suffix != ".json" or path.parent.parent.name != "requests" or path.parent.name not in {"pending", "terminal"}:
+        yield
+        return
+    terminal = path.parent.name == "terminal"
+    if terminal:
+        path = path.parent.with_name("pending") / path.name
+        payload = None
+        if not path.exists():
+            yield
+            return
+    db_path = _database(path.parent)
+    revision = uuid.uuid4().hex
+    with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
+        _initialize(db)
+        db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
+            ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
+    yield
+    # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
+    try:
+        with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
+            stamp = projection_file_stamp(path)
+            if stamp == "missing":
+                db.execute("DELETE FROM requests WHERE name=? AND revision=?", (path.name, revision))
+            elif payload is not None:
+                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
+                _publish(db, path, payload, revision, stamp)
+    except _RETRYABLE:
+        _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
+
+
+def move_pending_request(source: Path, target: Path, payload: dict | None = None) -> None:
+    path = target if target.parent.name == "pending" else source
+    with pending_ready_change(path, payload if path == target else None, blocking=False):
+        source.replace(target)
+
+
+def _observe(inbox: Path, path: Path) -> tuple[str, dict] | None:
+    from .io import read_json_snapshot
+
+    stamp = projection_file_stamp(path)
+    if stamp in {"invalid", "missing"}:
+        return stamp, {}
+    report = read_json_snapshot(path, context="gateway.ready.snapshot", trusted_root=inbox.parent.parent)
+    if projection_file_stamp(path) != stamp or report.lock_busy:
+        return None
+    return stamp, report.payload
+
+
+def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
+                          discovered_future=None) -> bool:
+    """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
+    db_path = _database(inbox)
+    current = _inbox_stamp(inbox)
+    now = time.time()
+    if db_path.exists():
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+            done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
+            audit_due = db.execute("SELECT next_at<=? FROM audit WHERE id=1", (now,)).fetchone()
+            if not stale_names and done and audit_due == (0,) and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
+                return False
+    with private_projection_connection(db_path, blocking=False) as db:
+        _initialize(db)
+        sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
+        dirty = db.execute("SELECT name FROM requests WHERE dirty=1 ORDER BY name LIMIT ?", (_PAGE,)).fetchall()
+        audit = db.execute("SELECT name, next_at FROM audit WHERE id=1").fetchone()
+        audit_names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
+                                 (audit[0], _PAGE)).fetchall() if audit[1] <= now else []
+    stamp, cookie, complete = sweep
+    if (complete and stamp != current) or not stamp:
+        stamp, cookie, complete = current, "", False
+    names, next_cookie, eof = directory_page(inbox, cookie) if not complete else ((), cookie, True)
+    names = tuple(dict.fromkeys((*stale_names, *(name for name, in dirty + audit_names),
+                                *(name for name in names if name.endswith(".json")))))
+    if names:
+        with private_projection_connection(db_path, blocking=False) as db:
+            rows = {row[0]: row[1:] for row in db.execute(
+                f"SELECT name, revision, stamp, dirty FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
+        observations = {}
+        for name in names:
+            path = inbox / projection_key(name)
+            row = rows.get(name)
+            if row is not None and not row[2] and row[1] == projection_file_stamp(path):
+                continue
+            observed = _observe(inbox, path)
+            if observed is not None:
+                observations[name] = observed
+    else:
+        rows, observations = {}, {}
+    deferred = []
+    with private_projection_connection(db_path, blocking=False) as db:
+        for name, (observed_stamp, payload) in observations.items():
+            path = inbox / name
+            if projection_file_stamp(path) != observed_stamp:
+                continue
+            old = rows.get(name)
+            if old is None:
+                if observed_stamp == "missing":
+                    continue
+                revision = uuid.uuid4().hex
+                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (name, revision))
+            else:
+                revision = old[0]
+                db.execute("UPDATE requests SET dirty=1 WHERE name=? AND revision=?", (name, revision))
+            if observed_stamp == "missing":
+                db.execute("DELETE FROM requests WHERE name=? AND revision=?", (name, revision))
+            else:
+                _publish(db, path, payload, revision, observed_stamp)
+                if discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
+                    deferred.append((path, payload))
+        latest = _inbox_stamp(inbox)
+        covered = eof and latest == stamp
+        if eof and not covered:
+            stamp, next_cookie = latest, ""
+        if audit[1] <= now:
+            next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
+            db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
+                       (next_name, now if next_name else now + 30, *audit))
+        db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
+          WHERE id=1 AND stamp=? AND cookie=? AND complete=?""",
+                   (stamp, next_cookie, covered, *sweep))
+    for path, payload in deferred:
+        discovered_future(path, payload)
+    return not covered or bool(dirty) or bool(audit_names)
+
+
+@dataclass(frozen=True)
+class ReadySelection:
+    candidates: tuple[tuple[Path, dict], ...]
+    more: bool
+    next_due: float | None
+    cursor: tuple[float, int, float, str] | None = None
+    stale_names: tuple[str, ...] = ()
+    blocked_names: frozenset[str] = frozenset()
+
+
+def select_ready_requests(inbox: Path, *, now: float | None = None,
+                          after: tuple[float, int, float, str] | None = None,
+                          include_pins: bool = False) -> ReadySelection:
+    """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
+    current = time.time() if now is None else now
+    bound = after if after is not None else (-math.inf, -1, -math.inf, "")
+    blocked = set()
+    with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+        rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
+              WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+              ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
+        future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
+        audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
+        wake_at = audit_at if future is None else min(future, audit_at)
+        if include_pins:
+            for name, previous, stamp in db.execute("""WITH selected AS (
+               SELECT name, conversation FROM requests
+               WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+               ORDER BY due, rank, queued, name LIMIT ?)
+               SELECT selected.name, pin.name, pin.stamp FROM selected JOIN requests AS pin
+               ON pin.name=(SELECT name FROM requests WHERE dirty=0 AND pin=1
+                 AND conversation=selected.conversation AND conversation<>'' ORDER BY rank,queued,name LIMIT 1)
+               WHERE pin.name<>selected.name""", (current, *bound, _PAGE)):
+                if projection_file_stamp(inbox / projection_key(previous)) == stamp:
+                    blocked.add(name)
+    candidates = []
+    stale = []
+    for name, stamp, *_ in rows[:_PAGE]:
+        path = inbox / projection_key(name)
+        if projection_file_stamp(path) != stamp:
+            stale.append(name)
+            continue
+        observed = _observe(inbox, path)
+        if observed is None or observed[0] != stamp:
+            stale.append(name)
+            continue
+        candidates.append((path, observed[1]))
+    cursor = None
+    if len(rows) > _PAGE:
+        name, _, due, rank, queued = rows[_PAGE - 1]
+        cursor = due, rank, queued, name
+    return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked))

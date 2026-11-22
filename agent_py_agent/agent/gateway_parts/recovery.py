@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .request_ready_index import move_pending_request
 from ..common.json_io import locked_json_path
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -368,7 +369,7 @@ def _finish_interrupted_queue_move(paths, request_path, payload, context):
         # 终态未知沿原异常路径保留 processing，不移动回可执行队列。
         if target.exists() or gateway_terminal_exists(paths, request_path.name):
             raise DataCorruptionError("interrupted queue move conflicts with pending or terminal request")
-        request_path.replace(target)
+        move_pending_request(request_path, target, fresh)
         return "requeued"
 
 
@@ -1363,7 +1364,7 @@ def _provider_transient_requeue_locked(
         return False
     _release_dead_attempt_guidance(resume.conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     write_json_file_atomic(processing_path, requeued)
-    processing_path.replace(target)
+    move_pending_request(processing_path, target, requeued)
     if isinstance(fresh.get("conversation_claim"), dict):
         from .request_worker import pin_gateway_conversation
 
@@ -2389,7 +2390,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
                 "lease_process_identity", "runtime_authority", "turn_phase", "conversation_claim"):
         requeued.pop(key, None)
     write_json_file_atomic(claim.path, requeued)
-    claim.path.replace(target)
+    move_pending_request(claim.path, target, requeued)
     from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
 
     # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
@@ -2460,7 +2461,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
     ):
         requeued.pop(key, None)
     write_json_file_atomic(request_path, requeued)
-    request_path.replace(paths.inbox / request_path.name)
+    move_pending_request(request_path, paths.inbox / request_path.name, requeued)
     return "requeued"
 
 

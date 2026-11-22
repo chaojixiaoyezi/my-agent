@@ -21,6 +21,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .request_ready_index import move_pending_request
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
@@ -358,7 +359,7 @@ def claim_request(
             if gateway_terminal_exists(paths, request_path.name):
                 return None
             try:
-                request_path.replace(processing_path)
+                move_pending_request(request_path, processing_path)
             except OSError as exc:
                 _report_gateway_side_effect_error("claim_gateway_request", request_path.stem, exc)
                 return None
@@ -400,7 +401,7 @@ def claim_request(
                 )
                 if transport_payload is not report.payload:
                     write_json_file_atomic(request_path, transport_payload)
-                request_path.replace(processing_path)
+                move_pending_request(request_path, processing_path)
                 claimed_payload = _gateway_claim_payload(
                     transport_payload,
                     processing_path,
@@ -414,7 +415,7 @@ def claim_request(
                 )
                 try:
                     if processing_path.exists() and not request_path.exists():
-                        processing_path.replace(request_path)
+                        move_pending_request(processing_path, request_path, transport_payload)
                     if transport_payload is not report.payload and request_path.exists():
                         write_json_file_atomic(request_path, report.payload)
                 except OSError as rollback_exc:
