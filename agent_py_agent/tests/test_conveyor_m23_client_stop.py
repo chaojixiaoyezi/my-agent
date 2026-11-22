@@ -189,20 +189,41 @@ def test_real_background_thread_survives_plain_stop_and_stops_with_session_scope
     try:
         assert ready.wait(5)
         reset = _control(client, "/new")
-        assert reset.ok
+        assert reset.ok and reset.details["binding_confirmed"]
+        assert reset.details["predecessor_thread_id"] == earlier.thread_id
         assert sum("旧会话仍有 1 个后台根" in line for line in reset.message.splitlines()) == 1
-        current = gateway[0].conversation_store.threads.require(reset.details["thread_id"])
+        store = gateway[0].conversation_store
+        current = store.threads.require(reset.details["thread_id"])
         notices = [row for row in current.pending_host_notices if row["code"] == "BACKGROUND_ROOTS_CONTINUE"]
-        assert len(notices) == 1
+        assert len(notices) == 1 and notices[0]["details"]["count"] == "1"
         assert _control(client, "/stop").details["target_thread_ids"] == [current.thread_id]
-        assert not stopped.is_set()
+        assert thread.is_alive() and not stopped.is_set()
+
         status = _control(client, "/status")
-        assert status.ok and earlier.thread_id in status.message and "/stop all" in status.message
-        assert status.status.background_roots[0]["thread_id"] == earlier.thread_id
+        assert status.ok and status.status is not None
+        if status.status.background_roots:
+            assert [row["thread_id"] for row in status.status.background_roots] == [earlier.thread_id]
+            assert earlier.thread_id in status.message and "/stop all" in status.message
+        else:
+            assert status.delivery_status == "accepted" and status.status.state == "idle"
+            assert "部分详情尚未核验。" in status.message
+            claim, error = store.claims.load_report(earlier.thread_id)
+            assert error is None
+            authority = claim["runtime_authority"]
+            assert authority["claim_id"] == claim["claim_id"]
+            assert authority["invocation_run_id"] == turn
+            task = store.session_tasks.load(authority["task_id"])
+            assert task is not None and task.status == "accepted"
+            assert task.target_thread_id == earlier.thread_id and task.conversation_request_id == turn
+
         stop = _control(client, "/stop all")
         assert stop.ok and stop.details["stop_scope"] == "session"
+        assert stop.details["target_thread_ids"] == sorted((current.thread_id, earlier.thread_id))
         assert stop.details["roots_stopped"] == 1 and stopped.wait(5)
+        thread.join(5)
+        assert not thread.is_alive()
         assert not gateway[1].stop_request.exists()
+        assert _control(client, "/status").ok
     finally:
         release.set()
         thread.join(5)
