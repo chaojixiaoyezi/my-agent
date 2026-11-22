@@ -311,3 +311,30 @@ def test_supported_stop_json_without_actual_variant_does_not_authorize(tmp_path,
         assert controller.launch_owner_writer(owner_digest(case.owner.identity),lambda:launched.append(1))["status"]!="started"
         assert launched==[]
         assert case.paths.state.read_bytes()==case.old_raw
+
+
+def test_native_archive_preserves_finished_exit_proof_and_listing_facility(tmp_path, monkeypatch):
+    case = stopped_home(tmp_path, monkeypatch)
+    store = ProcessSessionStore(case.native_root)
+    with store.transaction() as transaction:
+        assert transaction.archive_session(transaction.load("bg-history"))
+    archive = case.native_root / "finished"
+    projection = archive / ".list-projection" / "sessions-v1.sqlite3"
+    native = archive / "bg-history.json"
+    before = projection.read_bytes(), native.read_bytes()
+    captured = inventory.standalone_inventory(case.home, case.config, case.paths)
+    assert native.relative_to(case.home).as_posix() in captured["files"]
+    assert projection.relative_to(case.home).as_posix() not in captured["files"]
+    assert before == (projection.read_bytes(), native.read_bytes())
+    monkeypatch.setattr(inventory, "_process_instance_terminated", lambda *_: False)
+    with pytest.raises(migration.StandaloneMigrationRejected, match="native_instance_alive_or_unknown"):
+        inventory.standalone_inventory(case.home, case.config, case.paths)
+
+
+def test_native_listing_facility_rejects_unsafe_leaves(tmp_path, monkeypatch):
+    case = stopped_home(tmp_path, monkeypatch)
+    projection = case.native_root / "finished" / ".list-projection"
+    unexpected = projection / "unknown.json"
+    unexpected.write_text("{}")
+    with pytest.raises(migration.StandaloneMigrationRejected, match="native_list_facility_unknown"):
+        inventory.standalone_inventory(case.home, case.config, case.paths)

@@ -39,7 +39,8 @@ from ..runtime_db.schema import runtime_db_path
 from ..runtime_errors import DataCorruptionError
 from ..tooling.process_cleanup_evidence import confirm_cleanup_reference, process_cleanup_reference
 from ..tooling.process_registry import _process_instance_terminated
-from ..tooling.process_session_records import validate_process_record
+from ..tooling.process_session_commit import _PROCESS_LIST_DB, _PROCESS_LIST_DIR
+from ..tooling.process_session_records import PROCESS_TERMINAL_STATUSES, validate_process_record
 from ..tooling.process_session_store import process_session_store_root
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from .command_stream_protocol import command_approval_path
@@ -503,6 +504,19 @@ def _normal_stop_cleanup(paths):
     return False
 
 
+def _native_list_facility(home, parts, namespaces):
+    """列表投影只检查原设施形状，不读取 SQLite 或用它证明任务退出。"""
+    namespace = _directory(home, parts)
+    if namespace[0] is None:
+        _reject("native_list_facility_changed", "/".join(parts))
+    for name in namespace[1]:
+        ref = (*parts, name)
+        if name not in {_PROCESS_LIST_DB, _PROCESS_LIST_DB + "-journal"}:
+            _reject("native_list_facility_unknown", "/".join(ref))
+        os.close(open_readonly_file_beneath(home, ref))
+    namespaces["/".join(parts)] = namespace
+
+
 # LLM: 只用原纯codec/cleanup引用及registry自己的birth观察，绝不list/load/refresh/consume；原宿主在stop采样时尚存，launcher仅后继核。
 # 函数用途: 核一owner准确namespace内的native完整退出事实，保留记录；兼容叶也使用同一owner/退出校验。
 def _native_sources(home, owner, runtime, namespaces, files, check_launcher, *, root=None):
@@ -510,31 +524,53 @@ def _native_sources(home, owner, runtime, namespaces, files, check_launcher, *, 
     parts = tuple(root.relative_to(home).parts)
     namespace = _directory(home, parts)
     namespaces["/".join(parts)] = namespace
-    for name in namespace[1]:
-        if name == ".process-sessions.redo.json":
-            _reject("native_redo_requires_recovery", "/".join((*parts, name)))
-        if name == ".process-sessions.lock":
-            read_bytes_beneath(home, (*parts, name), max_bytes=16384, require_dir_fd=True)
-            continue
-        row = validate_process_record(_json(home, (*parts, name), files))
-        if (row["session_id"] + ".json" != name or row["access_scope"]["owner_home"] != str(owner.home_dir)
-                or row["access_scope"]["owner_id"] != owner.owner_id):
-            _reject("native_owner_or_filename_conflict", "/".join((*parts, name)))
-        reference = process_cleanup_reference(row)
-        confirm_cleanup_reference(reference, row)
-        if row.get("child_pid") and not reference["cleanup"]["instances"]:
-            _reject("native_tree_receipt_missing", row["session_id"])
-        keys = ("launcher", "pid", "child") if check_launcher else ("pid", "child")
-        for key in keys:
-            pid_key, birth_key = (("pid", "pid_birth_token") if key == "pid" else
-                                  (key + "_pid", key + "_pid_birth_token" if key == "child" else "launcher_birth_token"))
-            if row.get(pid_key) and not _process_instance_terminated(row[pid_key], row[birth_key]):
-                _reject("native_instance_alive_or_unknown", row["session_id"])
-        scope = row.get("execution_scope", {})
-        if scope.get("attempt_id"):
-            expected = runtime["executions"].get(scope["attempt_id"])
-            if expected is None or expected[:2] != (scope["run_id"], scope["root_task_id"]):
-                _reject("native_runtime_ref_conflict", row["session_id"])
+    history_name, projection_name = _PROCESS_LIST_DIR.split("/")
+    history = (*parts, history_name)
+    sections = [(parts, namespace[1])]
+    if history_name in namespace[1]:
+        history_namespace = _directory(home, history)
+        if history_namespace[0] is None:
+            _reject("native_archive_changed", "/".join(history))
+        namespaces["/".join(history)] = history_namespace
+        sections.append((history, history_namespace[1]))
+    seen = set()
+    for section, names in sections:
+        for name in names:
+            ref = "/".join((*section, name))
+            if section == parts and name == history_name:
+                continue
+            if section == history and name == projection_name:
+                _native_list_facility(home, (*history, projection_name), namespaces)
+                continue
+            if name == ".process-sessions.redo.json":
+                _reject("native_redo_requires_recovery", ref)
+            if section == parts and name == ".process-sessions.lock":
+                read_bytes_beneath(home, (*section, name), max_bytes=16384, require_dir_fd=True)
+                continue
+            row = validate_process_record(_json(home, (*section, name), files))
+            if (row["session_id"] + ".json" != name or row["access_scope"]["owner_home"] != str(owner.home_dir)
+                    or row["access_scope"]["owner_id"] != owner.owner_id):
+                _reject("native_owner_or_filename_conflict", "/".join((*section, name)))
+            if section == history and row["status"] not in PROCESS_TERMINAL_STATUSES:
+                _reject("native_archive_not_terminal", ref)
+            if row["session_id"] in seen:
+                _reject("native_duplicate_session_id", ref)
+            seen.add(row["session_id"])
+            reference = process_cleanup_reference(row)
+            confirm_cleanup_reference(reference, row)
+            if row.get("child_pid") and not reference["cleanup"]["instances"]:
+                _reject("native_tree_receipt_missing", row["session_id"])
+            keys = ("launcher", "pid", "child") if check_launcher else ("pid", "child")
+            for key in keys:
+                pid_key, birth_key = (("pid", "pid_birth_token") if key == "pid" else
+                                      (key + "_pid", key + "_pid_birth_token" if key == "child" else "launcher_birth_token"))
+                if row.get(pid_key) and not _process_instance_terminated(row[pid_key], row[birth_key]):
+                    _reject("native_instance_alive_or_unknown", row["session_id"])
+            scope = row.get("execution_scope", {})
+            if scope.get("attempt_id"):
+                expected = runtime["executions"].get(scope["attempt_id"])
+                if expected is None or expected[:2] != (scope["run_id"], scope["root_task_id"]):
+                    _reject("native_runtime_ref_conflict", row["session_id"])
 
 
 # LLM: 路径复用原owner/config resolver，不创建scope或Agent；当前与既有规范workspace store全部进入稳定源。
