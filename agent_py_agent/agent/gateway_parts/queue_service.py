@@ -399,6 +399,10 @@ def claim_request(
                 return None
             if settle_pending_stop_locked(paths, request_path, transport_payload):
                 return None
+            from .recovery import history_preparation_waiting
+
+            if history_preparation_waiting(transport_payload):
+                return None
             try:
                 transport_payload = _gateway_claim_transport_payload(
                     report.payload,
@@ -652,7 +656,7 @@ def archive_request(
 def _observe_pending_request_payload(paths, request_path, *, payload=None, blocking=False, deadline=None,
                                      claim_mode="queue_worker"):
     """只读精确单条待办元数据；不领取、修复、返回正文或依赖 age。"""
-    from .recovery import _same_gateway_request_identity
+    from .recovery import _same_gateway_request_identity, history_preparation_waiting
     request_path = Path(request_path)
     result = {'request_id': request_path.stem, 'status': 'pending',
               'reason': 'no_terminal_proof', 'coverage': 'exact'}
@@ -670,6 +674,8 @@ def _observe_pending_request_payload(paths, request_path, *, payload=None, block
     from .response_renderer import validate_gateway_terminal_envelope_report
     raw = _pending_observation_report(paths.terminal / request_path.name, deadline=deadline)
     if not raw.payload and raw.load_error is None:
+        if history_preparation_waiting(payload):
+            result["reason"] = "history_preparation_waiting"
         return result
     report = raw if raw.load_error else validate_gateway_terminal_envelope_report(
         raw.payload, request_id=request_path.stem)
