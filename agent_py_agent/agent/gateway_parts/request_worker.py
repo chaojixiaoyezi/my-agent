@@ -1883,7 +1883,7 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
                     or gateway_request_fingerprint(current, request_id) != gateway_request_fingerprint(request_payload, request_id)):
                 raise DataCorruptionError("owner capacity requeue claim changed")
             requeued = dict(current, status="pending")
-            for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at", "lease_process_identity", "turn_phase"):
+            for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at", "lease_process_identity", "lease_process", "turn_phase"):
                 requeued.pop(key, None)
             return requeued
 

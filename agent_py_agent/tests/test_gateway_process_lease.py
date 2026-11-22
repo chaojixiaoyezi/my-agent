@@ -1,0 +1,127 @@
+"""进程心跳、混合期请求续租与原执行栅栏的行为回归。"""
+from __future__ import annotations
+
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import lease_service
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_lock_retirement_scope,
+    read_json_file,
+    write_json_file_atomic,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.recovery import recover_gateway_processing_requests_report
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
+from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+
+def _agent(paths, timeout):
+    return SimpleNamespace(subagents=SimpleNamespace(workspace=paths.root),
+                           config=SimpleNamespace(gateway_processing_timeout_seconds=timeout))
+
+
+def _claim(paths):
+    _, path, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="进程租约回归", save=False))
+    return claim_request(paths, path)
+
+
+@pytest.mark.parametrize(("timeout", "interval"), [(900, 60.0), (30, 5.0)])
+def test_bridge_uses_original_heartbeat_and_fences_legacy_write(tmp_path, monkeypatch, timeout, interval):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    agent = _agent(paths, timeout)
+    _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+    claim = _claim(paths)
+    request = read_json_file(claim.path)
+    assert request["lease_process"] == {"worker": "C", "generation": "", "mode": "bridge"}
+    assert request["lease_process_identity"] == read_json_file(paths.heartbeat)["process_identity"]
+    scheduled = []
+    monkeypatch.setattr(lease_service.LEASE_TICKS, "start", lambda pending, delay: scheduled.append(delay))
+    stop, heartbeat = lease_service.start_lease_heartbeat(
+        agent, claim.path, request_id=claim.request_id, worker_id=claim.lease_owner,
+        execution_attempt_id=claim.execution_attempt_id, lease_epoch=claim.lease_epoch,
+        lease_process=request["lease_process"],
+    )
+    try:
+        assert scheduled == [interval]
+        current = lease_service.refresh_processing_lease_report(
+            claim.path, request_id=claim.request_id, worker_id=claim.lease_owner,
+            execution_attempt_id=claim.execution_attempt_id, lease_epoch=claim.lease_epoch,
+        )
+        assert current.ok
+        before = claim.path.read_bytes()
+        for owner, attempt, epoch in [
+            ("previous", claim.execution_attempt_id, claim.lease_epoch),
+            (claim.lease_owner, "previous", claim.lease_epoch),
+            (claim.lease_owner, claim.execution_attempt_id, claim.lease_epoch + 1),
+            ("", "", 0),
+        ]:
+            stale = lease_service.refresh_processing_lease_report(
+                claim.path, request_id=claim.request_id, worker_id=owner, execution_attempt_id=attempt, lease_epoch=epoch,
+            )
+            assert stale.outcome == lease_service.LeaseRefreshOutcome.FENCED
+            assert claim.path.read_bytes() == before
+    finally:
+        stop.set()
+        heartbeat.join(timeout=2)
+    assert not heartbeat.is_alive()
+
+
+def test_old_drain_required_to_retire_request_writes(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    agent = _agent(paths, 900)
+    _, old = _old_birth(True)
+    _write_stop_fact(paths, identity=old)
+    with standalone_lifecycle_guard(paths.root) as lifecycle, gateway_lock_retirement_scope(paths, lifecycle) as drained:
+        assert drained
+        write_json_file_atomic(paths.state, {"status": "running", "pid": os.getpid(), "started_at": time.time(),
+                                             "process_identity": build_process_identity()})
+        _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+        claim = _claim(paths)
+        request = read_json_file(claim.path)
+        assert request["lease_process"]["mode"] == "process"
+        before = claim.path.read_bytes()
+        scheduled = []
+        monkeypatch.setattr(lease_service.LEASE_TICKS, "start", lambda pending, delay: scheduled.append(delay))
+        stop, heartbeat = lease_service.start_lease_heartbeat(
+            agent, claim.path, request_id=claim.request_id, worker_id=claim.lease_owner,
+            execution_attempt_id=claim.execution_attempt_id, lease_epoch=claim.lease_epoch,
+            lease_process=request["lease_process"],
+        )
+        try:
+            assert not scheduled
+            assert heartbeat.is_alive()
+            assert claim.path.read_bytes() == before
+        finally:
+            stop.set()
+            heartbeat.join(timeout=2)
+    assert not heartbeat.is_alive()
+    _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+    assert read_json_file(paths.heartbeat)["request_lease_mode"] == "bridge"
+
+
+def test_missing_heartbeat_with_live_birth_preserves_original_turn(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    _write_gateway_heartbeat(paths, _agent(paths, 900), status="running", pid=os.getpid())
+    claim = _claim(paths)
+    request = read_json_file(claim.path)
+    assert request["lease_process"]
+    request["lease_heartbeat_at"] = time.time() - 1000
+    write_json_file_atomic(claim.path, request)
+    paths.heartbeat.unlink()
+    before = claim.path.read_bytes()
+    report = recover_gateway_processing_requests_report(paths, timeout_seconds=1)
+    assert not report.load_errors
+    assert report.summary["checked"] == 1
+    assert report.summary["requeued"] == report.summary["failed"] == 0
+    assert claim.path.read_bytes() == before
