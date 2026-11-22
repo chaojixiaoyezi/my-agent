@@ -189,7 +189,10 @@ class _FairRenewalExecutor(Executor):
     def _wait_for_work(self):
         idle_since = monotonic()
         while not self._runnable and not self._closed:
-            # 慢任务仍在执行时保留一个空余工位。没有堆积后，其余闲槽尽快归还。
+            # 下一次真实续租由期限堆唤起。全空时无需另留一个线程等待下一拍。
+            if not self._active and not self._queued:
+                return False
+            # 慢任务仍在执行时保留一个空余工位，其他 owner 可以立即推进。
             warm_workers = max(1, self._active + 1)
             idle_limit = self._idle_seconds
             if len(self._threads) > warm_workers:
