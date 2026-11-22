@@ -19,6 +19,7 @@ from threading import Event, Lock, local
 
 from ..backends import ModelResponse, ProviderRequestOptions
 from ..backends.errors import ProviderTimeoutError
+from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..capability import runtime_config_reload
@@ -91,7 +92,11 @@ from .tool_ir_history import (
     project_native_provider_messages,
     record_runtime_facts_turn_ir,
 )
-from .tool_loop.model_turn import ModelTurnRequest, _stream_incomplete_retryable
+from .tool_loop.model_turn import (
+    ModelTurnRequest,
+    _stream_incomplete_retryable,
+    provider_result_complete,
+)
 from .tool_stream import (
     LongToolContentStreamAbort,
     MalformedToolProtocolStreamAbort,
@@ -318,8 +323,9 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
     ledger = model_call_ledger(request.agent)
     scope = {"request_id": str(getattr(request.params, "request_id", "") or ""),
              "run_id": str(getattr(request.params, "run_id", "") or ""), "purpose": "main"}
-    request = replace(request, logical_call_id=ledger.open_logical_call(
-        **scope, identity=logical_model_call_id(request)))
+    managed_call_id = provider_logical_call_id()
+    logical_call_id = managed_call_id or ledger.open_logical_call(**scope, identity=logical_model_call_id(request))
+    request = replace(request, logical_call_id=logical_call_id)
     close_logical_group = False
     try:
         state = _start_model_generation(request)
@@ -329,8 +335,17 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
         _record_run_cost(request, response)  # 审计 #19/#2:真实 USD 成本累计到 owner/run 维度
         response = _finish_model_generation(request, final_state, response)
         # 外层仍可重试断流/上下文恢复；物理失败或超时本身不是逻辑组关闭证明。
-        close_logical_group = (getattr(response, "runtime_status", "") != "context_overflow"
-                               and not _stream_incomplete_retryable(ModelTurnRequest(request.prompt, response, request.params)))
+        if managed_call_id:
+            # 持久失败期仍可重放同一调用。只在原接纳路径确认成功后压实账本。
+            if provider_result_complete(response):
+                register_provider_logical_success(
+                    partial(ledger.close_logical_call, **scope, logical_call_id=managed_call_id),
+                )
+        else:
+            close_logical_group = (
+                getattr(response, "runtime_status", "") != "context_overflow"
+                and not _stream_incomplete_retryable(ModelTurnRequest(request.prompt, response, request.params))
+            )
         return response
     finally:
         if close_logical_group:
