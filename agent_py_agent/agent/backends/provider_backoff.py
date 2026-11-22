@@ -313,12 +313,12 @@ def provider_retry_scope(
         _RETRY_SCOPE.reset(token)
 
 
-def current_provider_retry_scope() -> ProviderRetryScope:
+def current_provider_retry_scope(*, unvalidated_call: bool = False) -> ProviderRetryScope:
     scope = _RETRY_SCOPE.get()
     if scope is None:
         return ProviderRetryScope()
-    if _ATTEMPT.get() is not None:
-        # 嵌套辅助采样有自己的连续失败预算，不确认父采样的持久期。
+    if _ATTEMPT.get() is not None or (unvalidated_call and scope.acknowledge_episode is not None):
+        # 辅助调用有自己的连续失败预算，不能占用带主采样确认权的恢复期。
         return ProviderRetryScope(budget_seconds=scope.budget_seconds, request_eligible=scope.request_eligible)
     return scope
 
@@ -485,6 +485,15 @@ def mark_provider_transport_started() -> None:
 
 def provider_gateway_retry_active() -> bool:
     return _RETRY_SCOPE.get() is not None
+
+
+def provider_logical_call_id() -> str:
+    """供原模型账本使用当前受管采样的持久身份。"""
+    attempt = _ATTEMPT.get()
+    if attempt is None or _RETRY_SCOPE.get() is None:
+        return ""
+    with attempt.retry_scope._lock:
+        return attempt.retry_scope.logical_call_id
 
 
 def provider_attempt_controls_transport_retries() -> bool:

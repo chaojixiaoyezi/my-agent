@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from inspect import Parameter, signature
 
 from ...backends import ModelResponse
+from ...backends.provider_backoff import provider_logical_call_id
 from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_frozen
 from ...settings.runtime_guard_config import RuntimeGuardPolicy
@@ -72,6 +73,16 @@ def _stream_incomplete_retryable(turn: ModelTurnRequest) -> bool:
     return True
 
 
+def provider_result_complete(response: ModelResponse) -> bool:
+    details = response.model_call_diagnostic
+    return (
+        response.runtime_status == "ok"
+        and not response.truncated
+        and not response.tool_protocol_violations
+        and not (isinstance(details, dict) and details.get("response_shape") == "empty_final")
+    )
+
+
 # LLM: 只复用原瞬断恢复器；先计量响应，再处理输入。provider_error超限恢复原批次，preflight不消费，其他响应才确认。
 #   响应级重试（should_retry_result）只放行"零工具执行、无对外文本的流未完整结束"这一种
 #   可原样重发的采样失败；已经有文本或工具痕迹的响应原样返回，走既有失败语义。
@@ -111,10 +122,16 @@ def sample_and_accept_model_response_steps(
         nonlocal accounted
         account_response(turn.params, turn.response)
         accounted = True
+        if not provider_result_complete(turn.response):
+            return False
+        call_id = provider_logical_call_id()
+        if not call_id:
+            return True
+        from ..model.response_provenance import response_call_purpose, response_provenance_error
+
         return (
-            turn.response.runtime_status == "ok"
-            and not turn.response.truncated
-            and not turn.response.tool_protocol_violations
+            not response_provenance_error(turn.params, turn.response, purposes=(response_call_purpose(turn.params),))
+            and turn.response.response_provenance.logical_call_id == call_id
         )
 
     callbacks = ProviderTransientRetryCallbacks(

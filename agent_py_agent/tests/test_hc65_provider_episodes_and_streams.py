@@ -11,6 +11,7 @@ from threading import Event, Thread
 import pytest
 
 from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+from agent_py_agent.agent.agent_core.model.response_provenance import stamp_response_provenance
 from agent_py_agent.agent.agent_core.tool_loop.model_turn import (
     ModelTurnRequest,
     sample_and_accept_model_response,
@@ -27,6 +28,11 @@ from agent_py_agent.agent.concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
     continuation_interrupt_scope,
+)
+from agent_py_agent.agent.contracts.model_call_ledger import (
+    ModelCallFinishParams,
+    ModelCallLedger,
+    ModelCallStartedParams,
 )
 
 
@@ -65,6 +71,16 @@ def _headers(handler):
     handler.end_headers()
 
 
+def _signed_response(response, logical_call_id):
+    ledger = ModelCallLedger()
+    ledger.started(ModelCallStartedParams(
+        "physical", "wire", "local", 1, metadata={"logical_call_id": logical_call_id},
+    ))
+    ledger.finished(ModelCallFinishParams("physical"))
+    stamp_response_provenance(None, ledger, "physical", response)
+    return response
+
+
 def _accept(response, events):
     return sample_and_accept_model_response(
         lambda: ModelTurnRequest("sample", response, None),
@@ -95,7 +111,9 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
         def operation():
             assert gateway.post_stream(request) == ["accepted", "[DONE]"]
             assert scope.remaining() < 0
-            return ModelTurnRequest("sample", ModelResponse("accepted", "wire"), None)
+            logical_id = backoff.provider_logical_call_id()
+            assert logical_id == "original"
+            return ModelTurnRequest("sample", _signed_response(ModelResponse("accepted", "wire"), logical_id), None)
 
         sample_and_accept_model_response(
             operation, retry_allowed=lambda: True,
@@ -113,14 +131,23 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
         assert scope.remaining() > 10
 
 
-def test_rejected_result_cannot_acknowledge_recovered_episode():
+@pytest.mark.parametrize("rejection", ["partial", "empty_final", "stale_identity", "missing_provenance"])
+def test_rejected_result_cannot_acknowledge_recovered_episode(rejection):
     events = []
     with backoff.provider_retry_scope(
         slot_release=True, deadline_wall=time.time() + 5, resumed=True,
         logical_call_id="original", episode_generation=2,
         acknowledge_episode=lambda *_: events.append("cleared") or True,
     ) as scope:
-        _accept(ModelResponse("partial", "wire", truncated=True, runtime_reason="MODEL_STREAM_INCOMPLETE"), events)
+        response = ModelResponse("provider text", "wire")
+        if rejection == "partial":
+            response.truncated = True
+            response.runtime_reason = "MODEL_STREAM_INCOMPLETE"
+        elif rejection == "empty_final":
+            response.model_call_diagnostic = {"response_shape": "empty_final"}
+        if rejection != "missing_provenance":
+            _signed_response(response, "obsolete" if rejection == "stale_identity" else "original")
+        _accept(response, events)
         assert events == ["accounted", "input"]
         assert scope.logical_call_id == "original" and scope.remaining() > 0
 
