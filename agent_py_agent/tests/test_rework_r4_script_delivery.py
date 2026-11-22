@@ -481,7 +481,10 @@ def test_registered_workflow_script_cannot_replace_frozen_delivery_identity(case
     assert not result.ok and 'SCRIPT_DELIVERY_REQUEST_INVALID' in result.output
     # 工作流自身的失败通知仍可发出；脚本投递没有上传、附件发送或持久受理。
     assert not case.io.uploads and all(body['msg_type'] != 'file' for _, body in case.io.sends)
-    assert _durable_records(case) == _EMPTY
+    store = GatewayReplyDeliveryStore(case.store_root)
+    script_refs = {_operation_ref(case), _operation_ref(case, **{field: 'forged'})}
+    assert all(store.terminal_receipt(ref) is None for ref in script_refs)
+    assert not script_refs.intersection(row.stable_id for row in store.pending())
 
 
 # LLM: 宿主显式注入的端口仍是覆盖入口；它只能来自宿主属性，不来自脚本或工具实参。
