@@ -264,10 +264,15 @@ def adopted_delivery_receipts(agent, params, adoption: dict) -> list[dict[str, o
 
 def deliverable_closeout_block(params: object, *, agent=None) -> str | None:
     targets = _declared_files(params, agent)
+    state = getattr(params, "live_archive_state", None)
     if not targets:
+        if isinstance(state, dict):
+            state[_REPORT_KEY] = {
+                "acceptance_state": "not_declared", "target_delivered": None,
+                "files_written": None, "missing": [],
+            }
         return None
     child_scope = getattr(params, "context_scope", "") in _CHILD_SCOPES
-    state = getattr(params, "live_archive_state", None)
     boundary = getattr(params, "write_boundary", None)
     workspace = workspace_ref_from_boundary(boundary)
     child_run = _read_run(agent, getattr(params, "run_id", "")) if child_scope and agent is not None else None
@@ -302,10 +307,12 @@ def deliverable_closeout_block(params: object, *, agent=None) -> str | None:
         if dest in outcomes:
             missing.append(dest)
     if isinstance(state, dict):
+        acceptance = "missing" if missing else "staged_pending_acceptance" if staged else "accepted"
         state[_REPORT_KEY] = {
+            "acceptance_state": acceptance,
             "files_written": bool(landed or any(row["files_written"] for row in staged)
                                   or any(row["source_digest"] for row in receipts)),
-            "target_delivered": not missing and not staged,
+            "target_delivered": acceptance == "accepted",
             "missing": missing, "landed_files": landed, "staged_files": staged, "apply_receipts": receipts,
             "file_outcomes": outcomes,
         }

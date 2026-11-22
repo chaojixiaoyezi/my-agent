@@ -2,12 +2,15 @@
 # 模块用途: 三宿主共用准备和唯一软错分类；无工具历史时严格按输入上限恢复种子，有工具时重计折叠，计量/CAS/取消仍走原链。
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 
+from ..backends.request_budget import RequestBudgetExceeded
 from ..common.cancellation import ToolCancelled
 from ..conversation.compact import ConversationCompactOptions, prepare_conversation_context
 from ..conversation.compact_calibration import (
@@ -24,18 +27,21 @@ from ..conversation.compact_guard import (
     raise_if_compact_interrupted,
 )
 from ..conversation.compact_media_policy import configured_media_policy, media_token_reserve
-from ..conversation.compact_progress import COMPACT_AUTHORITY_TURN_LOCAL
+from ..conversation.compact_progress import COMPACT_AUTHORITY_TURN_LOCAL, COMPACT_TRIGGER_PREFLIGHT
 from ..conversation.compact_projection import (
     ConversationCompactProjection,
     ConversationCompactSource,
     ConversationCompactView,
 )
 from ..conversation.compact_provider_surface import ConversationCompactProviderSurface
+from ..conversation.compact_request_budget import CompactAttemptExhausted
 from ..conversation.compact_tool_summary import sent_retained_ir
 from ..prompting_parts.builder import PromptBuilder, PromptRenderInput, render_prepared_prompt
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..prompting_parts.runtime_injection import replace_runtime_injection_text
+from .model.call_runtime import model_request_token_budget
 from .model.context_pressure import (
+    compact_continuation_fits,
     frozen_compact_request_calibration,
     invalidate_provider_context_observation,
     model_request_input_ceiling,
@@ -79,7 +85,7 @@ class PreparedCompactRecovery:
     interrupt_check: Callable[[], bool] | None = field(default=None, repr=False)
     on_commit: Callable[[int], object] | None = field(default=None, repr=False)
     force: bool = True
-    # LLM: 宿主给出的结构化触发来源（compact_progress.COMPACT_TRIGGER_*）：只透传给两条压缩链的进度事件。
+    # 结构化触发来源区分本地预检和供应商已拒绝的原请求。
     trigger_source: str = ""
     # LLM: select 在冻结完整请求后按 fingerprint/代次冻结的校准事实；自动判定、压缩前、候选门与提交后基线改写都只用它。
     calibration: CompactRequestCalibration | None = field(default=None, repr=False)
@@ -180,6 +186,7 @@ class PreparedCompactRecovery:
         # 解绑前先按自动判定同一口径量一次完整旧请求，作为 checkpoint 与进度里的“压缩前”大小：解绑后的冻结输入
         # 已不含历史，再量只剩系统提示和工具（2026-09-26 真机记成 35,915，实际约 31.3 万）。
         before_tokens = _full_request_tokens(agent, frozen)
+        history_digest = _continuation_history_digest(self, frozen, before_tokens)
         summary_surface, tool_source = _transcript_summary_surface(self, frozen, tool_source)
         self.active_cache_fork = None if source.messages else _active_turn_cache_fork(prompt, frozen)
         frozen = replace(frozen, provider_history_messages=())
@@ -237,7 +244,10 @@ class PreparedCompactRecovery:
             raise
         except Exception as exc:
             raise_if_compact_interrupted(interrupted)
-            if _restore_optional_preflight(self, params, frozen, before_tokens, exc):
+            if isinstance(exc, CompactAttemptExhausted):
+                if _restore_complete_preflight(self, params, frozen, history_digest, exc, interrupted):
+                    return params, prompt
+            elif _restore_optional_preflight(self, params, frozen, before_tokens, exc):
                 return params, prompt
             # 强制恢复、结构错误或仍超窗不得进入普通业务模型重试。
             raise _recovery_failure(self, params, before_tokens, exc) from exc
@@ -342,6 +352,88 @@ def _automatic_recovery_noop(recovery, frozen: ToolLoopRequestInput, tool_source
             and calibrated < model_request_input_ceiling(recovery.agent, recovery.source.policy.context_window_tokens)):
         return True
     return not recovery.source.messages and tool_source is None
+
+
+def _history_digest(messages: tuple) -> bytes:
+    # 复验原生消息和结构化工具内容，只保留摘要指纹，不延长旧历史的驻留。
+    digest = sha256()
+    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(messages):
+        digest.update(chunk.encode("ascii"))
+    return digest.digest()
+
+
+def _continuation_history_digest(recovery, frozen, raw_tokens: int) -> bytes | None:
+    # 真供应商超窗、工具结果溢出和已有临时桩均不能用本地估算覆盖。
+    if recovery.trigger_source != COMPACT_TRIGGER_PREFLIGHT and (recovery.force or recovery.trigger_source):
+        return None
+    ceiling = model_request_input_ceiling(recovery.agent, recovery.source.policy.context_window_tokens)
+    calibrated = calibrated_compact_request_tokens(raw_tokens, recovery.calibration)
+    if frozen.compact_degradation_stubs or not compact_continuation_fits(calibrated, ceiling):
+        return None
+    try:
+        return _history_digest(frozen.provider_history_messages)
+    except (TypeError, ValueError):
+        return None
+
+
+def _restore_complete_preflight(recovery, params, frozen, history_digest, exc, interrupted) -> bool:
+    """仅在重新投影的完整原请求通过同一准入时继续；旧检查点和工具效果仍由原账负责。"""
+    if history_digest is None:
+        return False
+    original_thread = recovery.source.thread
+    current_thread = recovery.agent.conversation_store.threads.load(original_thread.thread_id)
+    if (current_thread is None or current_thread.compact_generation != original_thread.compact_generation
+            or current_thread.compact_checkpoint_id != original_thread.compact_checkpoint_id
+            or current_thread.compacted_through_message_id != original_thread.compacted_through_message_id
+            or current_thread.compacted_through_byte_offset != original_thread.compacted_through_byte_offset):
+        return False
+    restored = _native_provider_history_messages(params, include_compact_summary=False)
+    history = tuple(restored)
+    try:
+        if _history_digest(history) != history_digest:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if (tuple(params.tool_ir_history) != frozen.tool_ir_history
+            or tuple(params.tool_context) != frozen.tool_context
+            or params.compact_degradation_stubs):
+        return False
+    original = replace(frozen, provider_history_messages=history)
+    raw_tokens = _full_request_tokens(recovery.agent, original)
+    current = calibrated_compact_request_tokens(raw_tokens, recovery.calibration)
+    window = recovery.source.policy.context_window_tokens
+    if not complete_request_fits(recovery.agent, params, current, window):
+        return False
+    raise_if_compact_interrupted(interrupted)
+    object.__setattr__(params, "provider_history_messages", restored)
+    record_lossless_compact_continuation(params, current, exc)
+    recovery.degraded = True
+    recovery.degraded_recovery_facts = _recovery_failure(recovery, params, raw_tokens, exc).recovery_facts
+    recovery.resolved_input = original
+    return True
+
+
+def complete_request_fits(agent, params, current: int, window: int) -> bool:
+    conservative_ceiling = model_request_input_ceiling(agent, window)
+    if not compact_continuation_fits(current, conservative_ceiling):
+        return False
+    try:
+        budget = model_request_token_budget(agent, input_tokens=current, params=params)
+    except RequestBudgetExceeded:
+        return False
+    return compact_continuation_fits(current, model_request_input_ceiling(agent, window, token_budget=budget))
+
+
+def record_lossless_compact_continuation(params, current: int, exc: CompactAttemptExhausted) -> None:
+    object.__setattr__(params, "compact_degradation_latched", True)
+    object.__setattr__(params, "compact_degradation_reason", exc.code)
+    object.__setattr__(params, "compact_degraded_baseline_tokens", current)
+    params.live_archive_state["compact_lossless_continuation"] = True
+    logging.getLogger(__name__).warning("摘要未提交，重算后继续原完整请求", extra={
+        "compact_attempt_budget": exc.attempt_facts,
+        "compact_original_request_tokens": current,
+        "compact_authority": COMPACT_AUTHORITY_TURN_LOCAL,
+    })
 
 
 # LLM: 只供select提交前失败；统一分类后恢复原种子，逼近容量/强制失败只接受更小的回合局部视图。
@@ -459,10 +551,17 @@ def _recovery_failure(recovery, params, before_tokens: int, exc: Exception) -> C
                    f"{action}tokens 当前{facts.current_tokens}/触发{facts.trigger_tokens}/恢复{facts.recovery_target_tokens}，"
                    f"窗口{window}/已知输出预留{facts.known_output_reserve_tokens}/输入上限{physical}；"
                    "物理余量不覆盖用户阈值。")
+    elif isinstance(exc, CompactAttemptExhausted):
+        message = (f"{code}：{exc} 本次业务请求未发送，已消费工具保留且不重放。"
+                   f"原请求为 {facts.current_tokens} tokens，输入上限 {physical} tokens。"
+                   "请缩小后续工作片、选择更大窗口或检查摘要服务后，从原检查点继续。")
     else:
         message = (f"压缩未提交：{code}（{type(exc).__name__}）；"
                    "本次业务请求未发送，已消费工具保留且不重放；请按具体原因修正后再继续")
-    return ConversationCompactError(message, code=code, capacity=capacity, recovery_facts=facts)
+    error = ConversationCompactError(message, code=code, capacity=capacity, recovery_facts=facts)
+    if isinstance(exc, CompactAttemptExhausted):
+        error.attempt_facts = exc.attempt_facts
+    return error
 
 
 # LLM: 宿主边界唯一的观测冻结点：按冻结请求的完整投影算稳定表面指纹（与预检 request_projection_surface_fingerprint

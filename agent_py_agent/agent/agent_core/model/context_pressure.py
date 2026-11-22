@@ -305,7 +305,7 @@ def preflight_context_pressure_response(request: object) -> ModelResponse | None
         params, media_policy=configured_media_policy(getattr(request, "agent", None)),
     )
     if (getattr(params, "compact_degradation_latched", False) and compact_chain_available
-            and prompt_tokens <= int(request_ceiling * 0.92) and prompt_tokens < request_ceiling):
+            and compact_continuation_fits(prompt_tokens, request_ceiling)):
         return None
     if overflow:
         return context_pressure_response(
@@ -374,6 +374,11 @@ def model_request_input_ceiling(agent: object, context_window_tokens: int, *,
     reserve = (token_budget.safety_tokens if token_budget is not None and token_budget.shared_window
                else _known_shared_window_output_reserve(agent))
     return max(0, context_window_tokens - reserve)
+
+
+def compact_continuation_fits(input_tokens: int, input_ceiling: int) -> bool:
+    """沿用预检的本轮续发余量，保证容量内的恢复请求能通过真实发送前的预检。"""
+    return 0 <= input_tokens <= input_ceiling * 92 // 100 and input_tokens < input_ceiling
 
 
 # LLM: 规划失败不是供应商 token 计数证明；无输出余量进入原恢复链，非法配置是单次终止而非重复压缩。

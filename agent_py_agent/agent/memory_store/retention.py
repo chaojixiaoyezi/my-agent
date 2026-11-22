@@ -16,6 +16,7 @@ from .candidates import CandidateService
 from .jsonl import JsonlMemory, MemoryRecord
 from .retention_apply import execute_retention_plan, record_retention_report
 from .retention_models import (
+    MEMORY_RETENTION_POLICY_MISSING,
     RETENTION_PLAN_SCHEMA_VERSION,
     RETENTION_SCHEMA_VERSION,
     MemoryRetentionAction,
@@ -33,6 +34,7 @@ from .retention_scan_budget import RetentionScanBudget
 
 # LLM: 这几类错误表示"读不懂策略/仓库本身"，此时不能动任何数据；其余错误都能定位到某棵子树并单独保护。
 _POLICY_LEVEL_ERROR_CODES = frozenset({
+    MEMORY_RETENTION_POLICY_MISSING,
     "MEMORY_RETENTION_POLICY_INVALID",
     "MEMORY_RETENTION_POLICY_UNREADABLE",
     "MEMORY_RETENTION_CANDIDATES_UNREADABLE",
