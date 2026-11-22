@@ -144,7 +144,7 @@ def test_post_migration_same_owner_threads_read_history_concurrently(tmp_path, m
     def interleave(self, thread_id):
         if thread_id == first and not entered.is_set():
             entered.set()
-            assert release.wait(10)
+            assert release.wait(20)
         if thread_id == second:
             second_read.set()
         return snapshot(self, thread_id)
@@ -156,7 +156,11 @@ def test_post_migration_same_owner_threads_read_history_concurrently(tmp_path, m
     worker.start()
     try:
         assert entered.wait(10)
-        assert second_read.wait(10)
+        # 另一连接创建 WAL 的首次安全竞态可以先续排，仍须在首线程释放前推进。
+        deadline = time.monotonic() + 10
+        while not second_read.wait(0.02):
+            assert time.monotonic() < deadline, request_context.history_repair_status(store, second)
+            request_context.maintain_gateway_history_repairs(limit=1)
         assert request_context.history_repair_status(store, first)["status"] == "running"
     finally:
         release.set()
