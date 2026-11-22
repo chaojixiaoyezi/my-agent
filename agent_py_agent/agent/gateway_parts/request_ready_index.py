@@ -221,6 +221,13 @@ def move_pending_request(source: Path, target: Path, payload: dict | None = None
             _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
         # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
         source.replace(target)
+    if (payload is not None and payload.get("id") == target.stem
+            and target.parent.name == "pending" and target.parent.parent.name == "requests"
+            and source.parent == target.parent.with_name("processing")):
+        from .inbox_fairness import track_gateway_inbox_requeue
+        from .paths import gateway_paths_from_root
+
+        track_gateway_inbox_requeue(gateway_paths_from_root(target.parents[2]), payload)
 
 
 def _observe(inbox: Path, path: Path) -> tuple[str, dict] | None:
