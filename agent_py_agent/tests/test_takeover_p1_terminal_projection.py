@@ -293,23 +293,50 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
     chunks = paths.processing / f"{request_id}.chunks.jsonl"
     assert not terminal.exists() and not (paths.responses / terminal.name).exists()
 
+    terminal_key = f"requests/terminal/{terminal.name}"
+    allowed_keys = {
+        terminal_key,
+        f"requests/done/{chunks.name}",
+        f"requests/failed/{chunks.name}",
+        f"responses/{chunks.name}",
+    }
+
+    def durable_files():
+        return {
+            path.relative_to(paths.root): (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
+            for path in paths.root.rglob("*")
+            if path.is_file()
+        }
+
+    before = durable_files()
     lookup = owner_retention.lookup_sealed_receipt
     observations = []
 
     def observe(root, relative, *, no_repair=False):
-        observations.append((relative, no_repair))
+        assert root.root == paths.root
+        assert relative in allowed_keys
+        assert no_repair is True
+        observations.append(relative)
         return lookup(root, relative, no_repair=no_repair)
 
+    def reject_writer(*args, **kwargs):
+        pytest.fail("CLI 观察器不应进入封存索引写入或重建入口")
+
     monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", observe)
+    monkeypatch.setattr(owner_retention, "_receipt_index", reject_writer)
+    monkeypatch.setattr(owner_retention, "_rebuild_receipt_index", reject_writer)
     ask_result = ask_client._wait_for_gateway_response(ask_client.GatewayPollRequest(
         chunks, terminal, time.time() + 0.3, ask_client.ThinkingSpinner(), False,
     ))
+    ask_observations = tuple(observations)
+    observations.clear()
     chat_result = chat_client.poll_gateway_chunks(chat_client.GatewayChunkPollRequest(
         chunks, terminal, time.time() + 0.3, lambda _text: None, [0],
     ))
     assert ask_result.payload == chat_result == expected
-    assert observations == [(f"requests/terminal/{terminal.name}", True)] * 2
-    assert not terminal.exists() and not (paths.responses / terminal.name).exists()
+    assert ask_observations.count(terminal_key) == 1
+    assert observations.count(terminal_key) == 1
+    assert durable_files() == before
 
 
 @pytest.mark.parametrize("folder", ["processing", "inbox"])
