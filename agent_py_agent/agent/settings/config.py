@@ -362,6 +362,18 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     gateway_control_operation_retention_days: int = field(
         default=_GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS, metadata={"bounds": (0, None), "unit": "天"},
     )
+    gateway_receipt_monthly_partitions: bool = field(
+        default=False, kw_only=True, metadata={"effect": "immediate", "model_read_only": True},
+    )
+    gateway_receipt_staging_retention_days: int = field(
+        default=0, kw_only=True, metadata={"bounds": (0, None), "unit": "天", "model_read_only": True},
+    )
+    gateway_receipt_staging_max_entries: int = field(
+        default=0, kw_only=True, metadata={"bounds": (0, None), "unit": "条", "model_read_only": True},
+    )
+    gateway_receipt_staging_max_bytes: int = field(
+        default=0, kw_only=True, metadata={"bounds": (0, None), "unit": "字节", "model_read_only": True},
+    )
     memory_reference_pin_chunk_bytes: int = field(default=65536, metadata={"bounds": (1024, None), "model_read_only": True})
     workflow_condition_max_subject_chars: int = field(
         default=DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS, kw_only=True,
@@ -380,6 +392,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         from .services._normalize import validate_central_parameters
 
         validate_central_parameters(self)
+        if type(self.gateway_receipt_monthly_partitions) is not bool:
+            raise ValueError("gateway_receipt_monthly_partitions: 必须是布尔值")
         if self.tui_default_verbose_level not in {"off", "on", "full", "stream"}:
             raise ValueError("tui_default_verbose_level 必须是 off/on/full/stream")
         validate_gateway_worker_process_count(self.gateway_worker_process_count)
@@ -597,6 +611,18 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 都是先设的限制值(不是吞吐目标),按机器/模型承载力调。执行线程按需起、用后驻留复用。
     gateway_user_inflight_limit: int = 128
     gateway_global_inflight_limit: int = 500
+    gateway_inbox_owner_pending_limit: int = field(
+        default=32, kw_only=True, metadata={"bounds": (0, None), "unit": "请求", "model_read_only": True},
+    )
+    gateway_inbox_global_pending_limit: int = field(
+        default=128, kw_only=True, metadata={"bounds": (0, None), "unit": "请求", "model_read_only": True},
+    )
+    gateway_inbox_owner_pending_max_bytes: int = field(
+        default=16777216, kw_only=True, metadata={"bounds": (0, None), "unit": "字节", "model_read_only": True},
+    )
+    gateway_inbox_global_pending_max_bytes: int = field(
+        default=67108864, kw_only=True, metadata={"bounds": (0, None), "unit": "字节", "model_read_only": True},
+    )
     # Gateway同时在途的不同Owner数量上限；0跟随owner_agent_pool_max_agents，实际准入由Gateway消费。
     gateway_owner_inflight_limit: int = 0
     # 显式诊断：带GIL时追踪分配；free-threaded仅输出RSS/GC/池计数及追踪不可用原因，默认关闭。

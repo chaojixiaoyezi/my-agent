@@ -597,6 +597,11 @@ gateway_user_inflight_limit: 128
 # 后台服务同时最多处理多少个请求（所有会话加在一起）。
 # 一般远远用不到；只有在同一台机器上跑很多并发任务、或想限制资源占用时才需要调小。
 gateway_global_inflight_limit: 500
+# Gateway 待领请求的准入容量，四个上限分别用 0 关闭。字节上限按已准入的待领请求合计算。
+gateway_inbox_owner_pending_limit: 32
+gateway_inbox_global_pending_limit: 128
+gateway_inbox_owner_pending_max_bytes: 16777216
+gateway_inbox_global_pending_max_bytes: 67108864
 # Gateway同时在途的不同Owner数量上限；0表示跟随owner_agent_pool_max_agents。
 gateway_owner_inflight_limit: 0
 # 显式诊断：启动前或原服务tick热启追踪，SIGUSR1输出位置/计数；默认关闭，热启只覆盖后续分配。
@@ -1365,6 +1370,13 @@ retention_scan_slice_bytes: 8388608
 retention_scan_slice_ms: 25
 # 终态控制回执留存天数，0 表示永久保留。被运行中代次引用的回执继续保留。
 gateway_control_operation_retention_days: 7
+# 启用后，下一维护轮新封存的回执按 UTC 月分区。开启前须升级所有参与读取的 Gateway。
+# 现行读者同时读取原平铺段及已写入的月段。停用仅影响新段，旧版本读者无法读取已写月段。
+gateway_receipt_monthly_partitions: false
+# 仅清理已证实废弃且从未发布的回执定位重建暂存目录，沿用维护批次预算。每项为 0 时不限制该项。
+gateway_receipt_staging_retention_days: 0
+gateway_receipt_staging_max_entries: 0
+gateway_receipt_staging_max_bytes: 0
 # 记忆引用 pin source 的分块读取尺寸，单位字节，至少1024，默认64 KiB；宿主参数，重启加载。
 memory_reference_pin_chunk_bytes: 65536
 # 工作流正则每次读取的最大字符数，超限且无法用前缀确认时记录未知，至少 1，重启加载。
