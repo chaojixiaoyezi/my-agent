@@ -52,7 +52,8 @@ class _Scan:
     section: str = ""
     budget: int = _PAGE_BYTES
     header: dict = field(default_factory=dict)
-    rows: dict = field(default_factory=dict)
+    sections: set = field(default_factory=set)
+    joins: dict = field(default_factory=dict)
     check: Iterator | None = None
     blocking: dict = field(default_factory=dict)
     aliases: dict = field(default_factory=dict)
@@ -92,7 +93,7 @@ def _host_cache(host):
         return cache
 
 
-def _consume_page(fd, scan, sections):
+def _consume_page(fd, scan, sections, fields, record):
     """仅在完整 JSON 项边界保存游标；分隔符和文件尾也必须通过语法核验。"""
     reader = _Reader(fd, scan.cursor, scan.budget)
     initial_cursor = scan.cursor
@@ -110,16 +111,18 @@ def _consume_page(fd, scan, sections):
                     scan.phase = "tail"
                     continue
                 field_name = reader.value()
-                if type(field_name) is not str or field_name in scan.header or field_name in scan.rows:
+                if type(field_name) is not str or field_name in scan.header or field_name in scan.sections:
                     raise ValueError("idle_policy_duplicate_or_invalid_field")
                 reader.expect(":")
                 if field_name in sections:
                     reader.expect("{")
-                    scan.rows[field_name] = {}
+                    scan.sections.add(field_name)
                     scan.section = field_name
                     scan.phase = "first_row"
                 else:
-                    scan.header[field_name] = reader.value()
+                    value = reader.value()
+                    if field_name in fields:
+                        scan.header[field_name] = fields[field_name](value)
                     scan.phase = "field_separator"
             elif phase in {"first_row", "next_row"}:
                 if phase == "first_row" and reader.peek() == "}":
@@ -127,11 +130,10 @@ def _consume_page(fd, scan, sections):
                     scan.phase = "field_separator"
                     continue
                 key = reader.value()
-                collection = scan.rows[scan.section]
-                if type(key) is not str or key in collection:
-                    raise ValueError("idle_policy_duplicate_or_invalid_row")
+                if type(key) is not str:
+                    raise ValueError("idle_policy_invalid_row")
                 reader.expect(":")
-                collection[key] = reader.value()
+                record(scan, scan.section, key, reader.value())
                 scan.phase = "row_separator"
             elif phase == "tail":
                 if reader.peek():
@@ -157,7 +159,7 @@ def _consume_page(fd, scan, sections):
             scan.budget = _PAGE_BYTES
 
 
-def _source_page(root, path, scan, sections):
+def _source_page(root, path, scan, sections, fields, record):
     parts = path.relative_to(root).parts
     before = nofollow_fs.inspect_file_snapshot_beneath(root, parts)
     if before is None or _signature(before.stat) != scan.stamp:
@@ -176,7 +178,7 @@ def _source_page(root, path, scan, sections):
                 or not nofollow_fs._snapshot_stat_fields_match(before.stat, opened, cross_windows=os.name == "nt")
                 or before.changed_ns != nofollow_fs.file_descriptor_change_ns(fd, opened)):
             raise ValueError("idle_policy_source_changed")
-        _consume_page(fd, scan, sections)
+        _consume_page(fd, scan, sections, fields, record)
         after = nofollow_fs.inspect_file_snapshot_beneath(root, parts)
         observed = os.fstat(fd)
         if (after is None or after.parents != before.parents or after.changed_ns != before.changed_ns
@@ -188,94 +190,159 @@ def _source_page(root, path, scan, sections):
         os.close(fd)
 
 
-def _scheduler_rows(scan, owner):
-    state = validate_scheduler_store({**scan.header, **scan.rows}, None, owner)
-    by_job = {}
-    for key, raw in state["jobs"].items():
+def _header(value):
+    if type(value) not in (str, int) or isinstance(value, str) and len(value) > 512:
+        raise ValueError("idle_policy_header_unknown")
+    return value
+
+
+def _scheduler_owner(value):
+    if type(value) is not dict or set(value) != {"provider", "kind", "id"}:
+        raise ValueError("idle_scheduler_scope_unknown")
+    return {key: _header(item) for key, item in value.items()}
+
+
+def _scheduler_record(scan, section, key, raw, owner):
+    if section == "jobs":
         job, error = parse_scheduler_job(raw, owner)
         if error or job["job_id"] != key:
             raise ValueError("idle_scheduler_job_unknown")
-        targets = by_job[key] = scheduler_job_thread_ids(job)
+        targets = scheduler_job_thread_ids(job)
+        jobs = scan.joins.setdefault("jobs", {})
+        if key in jobs:
+            raise ValueError("idle_scheduler_job_unknown")
+        jobs[key] = targets
         if has_open_obligation({**job, "state": job["status"]}):
-            for target in targets:
-                scan.blocking[target] = "idle_scheduler_job_outstanding"
-        yield
-    for run in state["runs"].values():
-        if (type(run) is not dict or run.get("owner") != owner
-                or run.get("status") not in _ACTIVE_RUN_STATUSES
-                or not isinstance(run.get("job_id"), str)
-                or run["job_id"] not in by_job):
-            raise ValueError("idle_scheduler_run_unknown")
-        explicit = (run.get(key) for key in ("thread_id", "source_thread_id", "origin_thread_id"))
-        for target in (*by_job[run["job_id"]], *(value for value in explicit if type(value) is str and value)):
+            scan.blocking.update(dict.fromkeys(targets, "idle_scheduler_job_outstanding"))
+        return
+    if (type(raw) is not dict or raw.get("owner") != owner
+            or raw.get("status") not in _ACTIVE_RUN_STATUSES or type(raw.get("job_id")) is not str):
+        raise ValueError("idle_scheduler_run_unknown")
+    scan.joins.setdefault("pending_jobs", set()).add(raw["job_id"])
+    for field_name in ("thread_id", "source_thread_id", "origin_thread_id"):
+        if isinstance(target := raw.get(field_name), str) and target:
             scan.blocking[target] = "idle_scheduler_run_outstanding"
+
+
+def _scheduler_finish(scan, owner):
+    validate_scheduler_store({**scan.header, **dict.fromkeys(scan.sections, {})}, None, owner)
+    jobs = scan.joins.get("jobs", {})
+    for key in scan.joins.get("pending_jobs", ()):
+        if key not in jobs:
+            raise ValueError("idle_scheduler_run_unknown")
+        scan.blocking.update(dict.fromkeys(jobs[key], "idle_scheduler_run_outstanding"))
         yield
 
 
-def _catalog_rows(scan, catalog):
-    # 用原校验器验证同一份规范目录。借用真实引用子集避免每行重扫全集。
-    required = ("spaces", "assets", "bindings", "receipts")
-    if any(name not in scan.rows for name in required):
-        raise ValueError("idle_business_catalog_unknown")
-    base = {**scan.header, **dict.fromkeys(required, {})}
-    catalog._validate_catalog(base)
-    spaces = scan.rows["spaces"]
-    for key, space in spaces.items():
-        catalog._validate_catalog({**base, "spaces": {key: space}})
-        yield
-    for collection in ("bindings", "assets", "receipts"):
-        for key, row in scan.rows[collection].items():
-            if type(row) is not dict:
-                raise ValueError("idle_business_catalog_unknown")
-            if collection == "bindings":
-                refs = row.get("space_ids")
-                if type(refs) is not list or any(type(ref) is not str for ref in refs):
-                    raise ValueError("idle_business_catalog_unknown")
-            elif collection == "assets":
-                refs = [row.get("space_id")]
-                if type(refs[0]) is not str:
-                    raise ValueError("idle_business_catalog_unknown")
-            else:
-                refs = ()
-            catalog._validate_catalog({**base, "spaces": {ref: spaces[ref] for ref in refs if ref in spaces},
-                                       collection: {key: row}})
-            yield
-    state = {"bindings": scan.rows["bindings"]}
-    service = ManagedSubscriptionService(catalog)
-    for key, row in scan.rows.get("subscriptions", {}).items():
-        service._rows({"subscriptions": {key: row}})
+class _SpaceMembership(dict):
+    """原 DTO 校验只借本行的引用形状，真实空间存在性在尾部核验。"""
+
+    def __bool__(self):
+        return False
+
+
+_CATALOG_SECTIONS = {"spaces", "bindings", "assets", "receipts", "subscriptions"}
+_CATALOG_VALIDATED = _CATALOG_SECTIONS - {"subscriptions"}
+
+
+def _catalog_record(scan, section, key, row, catalog):
+    if section == "subscriptions":
+        ManagedSubscriptionService(catalog)._rows({"subscriptions": {key: row}})
         if has_open_obligation(row):
-            target = (bound_subscription_controller(state, row, catalog.owner_id)
-                      or row.get("agent_id") or row.get("target_agent_id") or row.get("thread_id"))
-            if type(target) is not str or not target:
+            # 第一项是绑定属性，后三项的优先序沿用原目录读取。
+            fields = ("owner_id", "source_ref", "space_id", "agent_id", "target_agent_id", "thread_id")
+            link = {name: row[name] for name in fields if name in row}
+            if any(type(value) is not str for value in link.values()):
                 raise ValueError("idle_subscription_obligation_or_unknown")
-            reason = "idle_subscription_obligation_or_unknown"
-            scan.blocking[target] = reason
-            binding = state["bindings"].get(row.get("source_ref"), {})
-            if binding.get("controller_thread_id") != target:
-                scan.aliases[target] = reason
+            scan.joins.setdefault("subscriptions", []).append(link)
+        return
+    if type(row) is not dict:
+        raise ValueError("idle_business_catalog_unknown")
+    if section == "receipts":
+        # 回执正文的合法形状参与核验，原正文与其 KEY 不参与任何线程关联。
+        catalog._validate_records({**dict.fromkeys(_CATALOG_VALIDATED, {}), "receipts": {key: row}})
+        return
+    identity = {"spaces": "space_id", "bindings": "binding_id", "assets": "asset_id"}[section]
+    if (row.get("owner_id") != catalog.owner_id or row.get(identity) != key
+            or type(row.get("revision")) is not int or row["revision"] < 0):
+        raise ValueError("idle_business_catalog_unknown")
+    refs = row.get("space_ids") if section == "bindings" else [row.get("space_id")] if section == "assets" else []
+    if type(refs) is not list or any(type(ref) is not str for ref in refs):
+        raise ValueError("idle_business_catalog_unknown")
+    catalog._validate_records({**dict.fromkeys(_CATALOG_VALIDATED, {}), "spaces": _SpaceMembership.fromkeys(refs),
+                               section: {key: row}})
+    if section == "spaces":
+        scan.joins.setdefault("spaces", set()).add(key)
+    elif refs:
+        scan.joins.setdefault("required_spaces", set()).update(refs)
+    if section == "bindings" and row.get("state") == "bound":
+        controller = row.get("controller", {})
+        default = row.get("default_space_id")
+        if controller.get("mode") == "agent" and default in refs:
+            bindings = scan.joins.setdefault("bindings", {})
+            if key in bindings:
+                raise ValueError("idle_business_catalog_unknown")
+            bindings[key] = {"owner_id": catalog.owner_id, "state": "bound", "default_space_id": default,
+                             "space_ids": [default], "controller": {"mode": "agent", "agent_id": controller.get("agent_id")},
+                             **({"controller_thread_id": row["controller_thread_id"]} if "controller_thread_id" in row else {})}
+
+
+def _catalog_finish(scan, catalog):
+    if not _CATALOG_VALIDATED <= scan.sections:
+        raise ValueError("idle_business_catalog_unknown")
+    catalog._validate_catalog({**scan.header, **dict.fromkeys(_CATALOG_VALIDATED, {})})
+    spaces = scan.joins.get("spaces", ())
+    for required in scan.joins.get("required_spaces", ()):
+        if required not in spaces:
+            raise ValueError("idle_business_catalog_unknown")
+        yield
+    bindings = scan.joins.get("bindings", {})
+    for row in scan.joins.get("subscriptions", ()):
+        target = (bound_subscription_controller({"bindings": bindings}, row, catalog.owner_id)
+                  or row.get("agent_id") or row.get("target_agent_id") or row.get("thread_id"))
+        if type(target) is not str or not target:
+            raise ValueError("idle_subscription_obligation_or_unknown")
+        reason = "idle_subscription_obligation_or_unknown"
+        scan.blocking[target] = reason
+        if bindings.get(row.get("source_ref"), {}).get("controller_thread_id") != target:
+            scan.aliases[target] = reason
         yield
 
 
-def _monitor_rows(scan, monitor):
-    if not {"records", "receipts"} <= scan.rows.keys():
+def _monitor_record(scan, section, key, row, monitor):
+    if not key or type(row) is not dict:
+        raise ValueError("idle_monitor_catalog_unknown")
+    if section == "receipts":
+        monitor._validate_state({"schema_version": "business-v13.v1", "owner_id": monitor.owner_id,
+                                 "collection": "monitor_rules", "revision": 0, "records": {},
+                                 "receipts": {key: row}}, "monitor_rules")
+    elif section == "records" and "_scheduler_pending" in row:
+        pending = row["_scheduler_pending"]
+        if type(pending) is not dict or not isinstance(target := pending.get("agent_id"), str) or not target:
+            raise ValueError("idle_monitor_policy_publication_pending")
+        scan.blocking[target] = "idle_monitor_policy_publication_pending"
+
+
+def _monitor_finish(scan, monitor):
+    if not {"records", "receipts"} <= scan.sections:
         raise ValueError("idle_monitor_catalog_unknown")
     monitor._validate_state({**scan.header, "records": {}, "receipts": {}}, "monitor_rules")
-    for key, row in scan.rows["receipts"].items():
-        monitor._validate_state({**scan.header, "records": {}, "receipts": {key: row}}, "monitor_rules")
-        yield
-    for key, row in scan.rows["records"].items():
-        if not key or type(row) is not dict:
-            raise ValueError("idle_monitor_catalog_unknown")
-        if "_scheduler_pending" in row:
-            pending = row["_scheduler_pending"]
-            if type(pending) is not dict or not isinstance(target := pending.get("agent_id"), str) or not target:
-                raise ValueError("idle_monitor_policy_publication_pending")
-            scan.blocking[target] = "idle_monitor_policy_publication_pending"
-        yield
+    return iter(())
 
 
-def _proof(cache, root, path, stamp, owner_id, target, sections, validate, *, aliases=()):
+def _metadata(value):
+    if type(value) is not dict:
+        raise ValueError("idle_monitor_catalog_unknown")
+    return {}
+
+
+def _deleted_records(value):
+    if type(value) is not list or any(type(key) is not str or not key for key in value):
+        raise ValueError("idle_monitor_catalog_unknown")
+    return []
+
+
+def _proof(cache, root, path, stamp, owner_id, target, sections, fields, record, finish, *, aliases=()):
     if stamp is None:
         return
     key = path, owner_id
@@ -288,15 +355,15 @@ def _proof(cache, root, path, stamp, owner_id, target, sections, validate, *, al
         if not scan.complete:
             try:
                 if scan.phase != "validate":
-                    _source_page(root, path, scan, sections)
+                    _source_page(root, path, scan, sections, fields, record)
                 if scan.phase == "validate":
                     if scan.check is None:
-                        scan.check = validate(scan)
+                        scan.check = finish(scan)
                     for _ in range(_PAGE_RECORDS):
                         if next(scan.check, False) is False:
                             scan.complete = True
                             scan.check = None
-                            scan.rows.clear()
+                            scan.joins.clear()
                             scan.header.clear()
                             break
             except OSError as error:
@@ -305,7 +372,7 @@ def _proof(cache, root, path, stamp, owner_id, target, sections, validate, *, al
             except (KeyError, ValueError, TypeError, SchedulerStateError) as error:
                 reason = str(error)
                 scan.error = reason if reason.startswith("idle_") else "idle_policy_source_unknown"
-                scan.rows.clear()
+                scan.joins.clear()
                 scan.header.clear()
                 scan.check = None
                 raise ValueError(scan.error) from error
@@ -375,17 +442,25 @@ def idle_policy_evidence(host, thread):
     _quiet_journal(home_root, monitor_journal, observed[monitor_journal], "idle_monitor_policy_publication_pending")
     cache = _host_cache(host)
     _proof(cache, home_root, scheduler, observed[scheduler], owner_id, thread.thread_id, {"jobs", "runs"},
-           lambda scan: _scheduler_rows(scan, owner))
+           {"schema_version": _header, "owner": _scheduler_owner},
+           lambda scan, section, key, row: _scheduler_record(scan, section, key, row, owner),
+           lambda scan: _scheduler_finish(scan, owner))
     metadata = getattr(thread, "metadata", {}) or {}
     identity = metadata.get("background_agent", {})
     identity_name = identity.get("name") if isinstance(identity, dict) else None
     legacy_names = tuple(name for name in (getattr(thread, "title", None), identity_name)
                          if type(name) is str and name)
-    _proof(cache, home_root, catalog_path, observed[catalog_path], owner_id, thread.thread_id,
-           {"spaces", "bindings", "assets", "receipts", "subscriptions"},
-           lambda scan: _catalog_rows(scan, catalog), aliases=legacy_names)
-    _proof(cache, home_root, monitor_path, observed[monitor_path], owner_id, thread.thread_id, {"records", "receipts"},
-           lambda scan: _monitor_rows(scan, monitor))
+    _proof(cache, home_root, catalog_path, observed[catalog_path], owner_id, thread.thread_id, _CATALOG_SECTIONS,
+           dict.fromkeys(("schema_version", "owner_id", "revision"), _header),
+           lambda scan, section, key, row: _catalog_record(scan, section, key, row, catalog),
+           lambda scan: _catalog_finish(scan, catalog), aliases=legacy_names)
+    _proof(cache, home_root, monitor_path, observed[monitor_path], owner_id, thread.thread_id,
+           {"records", "receipts", "metadata_facts"},
+           {**dict.fromkeys(("schema_version", "owner_id", "collection", "revision"), _header),
+            "history_rows": lambda value: value if type(value) is bool else None,
+            "deleted_records": _deleted_records, "metadata": _metadata},
+           lambda scan, section, key, row: _monitor_record(scan, section, key, row, monitor),
+           lambda scan: _monitor_finish(scan, monitor))
     if (any(_stamp(path) != stamp for path, stamp in stamps)
             or catalog.reference_source_identity() != catalog_version):
         raise ValueError("idle_policy_source_changed")

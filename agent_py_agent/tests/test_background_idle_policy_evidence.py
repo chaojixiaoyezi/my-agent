@@ -121,3 +121,35 @@ def test_active_run_holds_paused_job_target_and_invalid_job_blocks_unknown(tmp_p
     _publish(repo.store_path, state)
     with pytest.raises(ValueError, match="idle_scheduler_job_unknown"):
         _settle(host, _thread())
+
+
+def test_large_receipt_history_does_not_retain_decoded_bodies_across_pages(tmp_path):
+    host, _, catalog = _fixture(tmp_path)
+    marker = "private-receipt-body-that-must-not-be-cached-"
+    data = {"schema_version": "business-catalog.v1", "owner_id": catalog.owner_id,
+            "revision": 1, "spaces": {}, "bindings": {}, "assets": {},
+            "receipts": {f"{index:064x}": {"fingerprint": f"{index:064x}",
+                      "result": {"text": marker * 1100}} for index in range(40)}}
+    catalog._validate_catalog(data)
+    _publish(catalog.state_path, data)
+    assert catalog.state_path.stat().st_size > 1024 * 1024
+    cache = IdlePolicyEvidenceCache()
+    observed_receipt_pages = 0
+    for _ in range(100):
+        current = SimpleNamespace(**vars(host), idle_policy_evidence_cache=cache)
+        try:
+            idle_policy_evidence(current, _thread())
+        except ValueError as error:
+            assert str(error) == "idle_policy_scan_pending"
+        else:
+            break
+        scan = cache.scans[catalog.state_path, catalog.owner_id]
+        if scan.section == "receipts":
+            observed_receipt_pages += 1
+        retained = json.dumps({"header": scan.header, "joins": scan.joins, "blocking": scan.blocking,
+                               "aliases": scan.aliases}, default=list)
+        assert marker not in retained and len(retained.encode()) < 4096
+        assert not hasattr(scan, "rows")
+    else:
+        pytest.fail("large receipt history never completed")
+    assert observed_receipt_pages >= 2
