@@ -574,36 +574,59 @@ def test_probe_reads_all_own_refs_beyond_consumed_prefix_without_shared_history_
         thread,
         _lane,
     ):
-        ids = []
-        for index in range(65):
-            code, status = send(server, message="prior-own-" + str(index).zfill(3))
-            assert code == 202
-            ids.append(status["request_id"])
-        params = params_for(agent, claim, thread)
-        assert guidance.inject_pending_turn_input(agent, params)
-        accepted = 0
-        while accepted < 65:
-            submitted = guidance.mark_injected_turn_input_submitted(
-                agent, params, provider_call_id="prior-fake-" + str(accepted)
-            )
-            assert submitted > 0
-            assert guidance.acknowledge_injected_turn_input(agent, params) == submitted
-            accepted += submitted
-            if accepted < 65:
-                assert guidance.inject_pending_turn_input(agent, params)
-        assert accepted == 65
-        for request_id in ids:
-            assert (
-                inputs.reconcile_gateway_input_request(
-                    gate.paths, request_id=request_id, conversation_store=agent.conversation_store
-                )
-                == "consumed"
-            )
         import hashlib
 
         from agent_py_agent.agent.gateway_parts.http_handlers import (
             _http_idempotent_request_identity,
         )
+
+        prefix_count = 65
+        owner_limit = agent.config.gateway_inbox_owner_pending_limit
+        assert 0 < owner_limit < prefix_count
+        ids = []
+        params = params_for(agent, claim, thread)
+        accepted = 0
+        for start in range(0, prefix_count, owner_limit):
+            end = min(start + owner_limit, prefix_count)
+            for index in range(start, end):
+                code, status = send(server, message="prior-own-" + str(index).zfill(3))
+                assert code == 202, status
+                ids.append(status["request_id"])
+            if start == 0:
+                overflow_message_id = "owner-pending-overflow-fixture"
+                code, status = send(server, message=overflow_message_id)
+                assert code == 503
+                assert status["error_code"] == "GATEWAY_INBOX_SATURATED"
+                assert status["effect_outcome"] == "not_started"
+                assert status["retryable"] is True
+                assert status["bound"] == "owner_count"
+                assert status["limit"] == status["occupied"] == owner_limit
+                assert status["requested"] == 1
+                refused_id, _digest = _http_idempotent_request_identity(
+                    {"goal": "补充：保留全部证据再说明结果", "conversation_id": "active-cid",
+                     "metadata": {"message_id": overflow_message_id}},
+                    goal="补充：保留全部证据再说明结果", user_id="local-agent", channel="chat",
+                )
+                assert inputs.read_gateway_input_receipt(gate.paths, refused_id) is None
+
+            # 历史引用保留，当前未消费的输入始终受原 owner 容量约束。
+            while accepted < end:
+                assert guidance.inject_pending_turn_input(agent, params)
+                submitted = guidance.mark_injected_turn_input_submitted(
+                    agent, params, provider_call_id="prior-fake-" + str(accepted)
+                )
+                assert submitted > 0
+                assert guidance.acknowledge_injected_turn_input(agent, params) == submitted
+                accepted += submitted
+            assert accepted == end
+            for request_id in ids[start:end]:
+                assert (
+                    inputs.reconcile_gateway_input_request(
+                        gate.paths, request_id=request_id, conversation_store=agent.conversation_store
+                    )
+                    == "consumed"
+                )
+        assert accepted == prefix_count
 
         boundary = max(hashlib.sha256(item.encode()).hexdigest() for item in ids)
         for candidate in range(100000):
