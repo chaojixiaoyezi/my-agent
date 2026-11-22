@@ -15,7 +15,7 @@ from agent_py_agent.agent.gateway_parts import hang_diagnostics, restart_service
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
 from agent_py_agent.agent.gateway_parts import loop_health as health_module
 from agent_py_agent.agent.gateway_parts import request_worker as rw
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.loop_health import evaluate_dispatcher_stall, loop_health
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.cli import gateway_loops
@@ -400,6 +400,13 @@ def test_claim_at_tick_start_does_not_cause_spurious_reconcile_yield(
     assert summaries[0]["yielded"] is False
 
 
+def _publish_ready_request(paths, request_id):
+    # 使用原子发布入口，保持规范收件箱和 ready 定位同步。
+    write_json_file_atomic(paths.inbox / f"{request_id}.json", {
+        "id": request_id, "kind": "ask", "goal": "g", "user_id": "user-a", "created_at": time.time(),
+    })
+
+
 def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_item_reconcile_and_redispatches(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
@@ -418,7 +425,13 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
     dispatcher._closing_deadline_once = lambda: os.utime(paths.inbox, (stale + 1.0, stale + 1.0))
     dispatcher._next_terminal_projection_at = float("inf")
     dispatcher._next_input_reconcile_at = 0.0
-    dispatcher._submit = lambda claim, _u, _c: claims.append(claim.request_id)
+    submitted = []
+
+    def submit(claim, _user_key, _conversation_key):
+        submitted.append(claim)
+        claims.append(claim.request_id)
+
+    dispatcher._submit = submit
     real_redispatch = dispatcher._redispatch_if_inbox_changed
 
     def probe_redispatch():
@@ -428,17 +441,20 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
 
     monkeypatch.setattr(dispatcher, "_redispatch_if_inbox_changed", probe_redispatch)
 
-    real_iter = rw._iter_pending_requests
-    scan_count = [0]
+    real_select = rw.select_ready_requests
+    scan_count = 0
 
-    def iter_publish_after_pre_reconcile_listing(paths_):
-        entries = real_iter(paths_)
-        scan_count[0] += 1
-        if scan_count[0] == 2:
-            _enqueue(paths_, "req-after-listing", "user-a")
-        return entries
+    def publish_after_pre_reconcile_page(inbox, **kwargs):
+        nonlocal scan_count
+        page = real_select(inbox, **kwargs)
+        assert inbox == paths.inbox
+        scan_count += 1
+        if scan_count == 2:
+            assert not page.candidates
+            _publish_ready_request(paths, "req-after-listing")
+        return page
 
-    monkeypatch.setattr(rw, "_iter_pending_requests", iter_publish_after_pre_reconcile_listing)
+    monkeypatch.setattr(rw, "select_ready_requests", publish_after_pre_reconcile_page)
 
     summaries: list[dict[str, object]] = []
     real_reconcile = gateway_loops.reconcile_gateway_input_receipts
@@ -458,6 +474,14 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
     # 对账前一次、对账后一次重派发：对账让出后到达的请求在对账段之后、本拍返回之前被认领。
     assert observed_at_cleanup == [[], ["req-after-listing"]]
     assert claims == ["req-after-listing"]
+    assert scan_count == 3
+    claim, = submitted
+    processing = read_json_file(claim.path)
+    assert processing["id"] == claim.request_id
+    assert processing["status"] == "processing"
+    assert processing["execution_attempt_id"] == claim.execution_attempt_id
+    assert processing["lease_epoch"] == claim.lease_epoch
+    assert not (paths.inbox / claim.path.name).exists()
 
 
 def test_initial_tick_dispatch_post_listing_arrival_preserves_pre_scan_watermark(
@@ -483,20 +507,26 @@ def test_initial_tick_dispatch_post_listing_arrival_preserves_pre_scan_watermark
     dispatcher._next_lock_cleanup_at = float("inf")
     dispatcher._submit = lambda claim, _u, _c: claims.append(claim.request_id)
 
-    real_iter = rw._iter_pending_requests
-    injected = [False]
+    real_select = rw.select_ready_requests
+    injected = False
 
-    def iter_publish_on_initial_dispatch(paths_):
-        entries = real_iter(paths_)
-        if not injected[0]:
-            injected[0] = True
-            _enqueue(paths_, "req-initial-race", "user-a")
-        return entries
+    def publish_after_initial_page(inbox, **kwargs):
+        nonlocal injected
+        page = real_select(inbox, **kwargs)
+        assert inbox == paths.inbox
+        if not injected:
+            assert not page.candidates
+            _publish_ready_request(paths, "req-initial-race")
+            injected = True
+        return page
 
-    monkeypatch.setattr(rw, "_iter_pending_requests", iter_publish_on_initial_dispatch)
+    monkeypatch.setattr(rw, "select_ready_requests", publish_after_initial_page)
 
     assert dispatcher.tick() == 0
+    assert injected
     assert claims == []
+    pending = read_json_file(paths.inbox / "req-initial-race.json")
+    assert pending["id"] == "req-initial-race" and "execution_attempt_id" not in pending
     assert changed_after_initial_dispatch == [True]
 
     summary = gateway_loops.reconcile_gateway_input_receipts(
