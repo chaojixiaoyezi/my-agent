@@ -59,6 +59,8 @@ class GatewayHistoryLedger:
             info = self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+            if repair_thread is None and stat.S_IMODE(info.st_mode) != 0o600:
+                os.chmod(self.path, 0o600, follow_symlinks=False)
 
             def connect():
                 uri = self.path.absolute().as_uri() + "?mode=rw"

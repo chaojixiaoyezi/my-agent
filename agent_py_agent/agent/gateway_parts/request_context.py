@@ -415,12 +415,13 @@ def _repair_gateway_history(store, thread_id, load_errors, *, revision=None, def
     with _HISTORY_REPAIR_LOCK:
         failed = _HISTORY_REPAIR_FAILURES.get(key)
     enqueued = not failed and _schedule_history_repair(store, thread_id)
+    projected_cause = "history_state_unreadable" if cause == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING" else cause
     _degrade(load_errors, {
         "code": "history_repair_pending", "context": "gateway.conversation.history_repair",
         "coverage": "partial", "reason": cause,
     })
     return {"repair_thread_id": thread_id, "repairs_remaining": True,
-            "verified_read_only": False, "history_repair_cause": cause,
+            "verified_read_only": False, "history_repair_cause": projected_cause,
             "required_revision": json.loads(json.dumps(revision)) if revision is not None else None,
             "covered_revision": None, "history_repair_enqueued": enqueued,
             "error_code": failed or cause}
