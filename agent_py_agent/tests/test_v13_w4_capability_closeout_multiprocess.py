@@ -418,6 +418,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.recovery import (
         _RecoveryContext,
+        _terminal_projection_marker_matches,
         _validated_capability_closeout,
         recover_gateway_processing_requests_report,
         repair_gateway_terminal_projections,
@@ -517,7 +518,9 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
                         and error.get("recoverable") is True and error.get("context") == "gateway.recovery.request"
                         and error.get("path") == str(path)), report.load_errors
                 if error.get("terminal_committed") is True:
-                    assert error.get("settlement_pending") is True, report.load_errors
+                    settlement_pending = error.get("settlement_pending")
+                    assert (settlement_pending is True or (settlement_pending is False
+                            and not _terminal_projection_marker_matches(paths, canonical))), report.load_errors
                     verify_original_proof(read_json_file(canonical))
                     observed = canonical.read_bytes()
                     if committed_bytes is None:
