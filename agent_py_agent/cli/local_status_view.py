@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..agent.subagents.reports import is_recent_board_item
+from ..agent.contracts.subagent_activity import is_recent_board_item
 from .common import format_local_time
 from .local_status_payload import SUBAGENT_BOARD_COUNT
 

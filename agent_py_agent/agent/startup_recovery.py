@@ -18,11 +18,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+from .contracts.subagent_activity import is_recent_board_item
 from .memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from .runtime_errors import runtime_error_report
 from .subagents.manager import SubAgentManager, SubagentRunIndexUnavailable, creation_run_index
 from .subagents.models import SubAgentBoardOptions, TaskStatus, task_status_in
-from .subagents.reports import is_recent_board_item
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
