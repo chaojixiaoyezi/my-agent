@@ -45,7 +45,6 @@ LIVE_SWITCH_KEYS = frozenset({
     "acp_bridge_enabled",
     "action_candidate_auto_execute_enabled", "agents_source_enabled", "agents_source_network_enabled",
     "anthropic_prompt_cache_enabled", "assistant_progress_updates_enabled", "auto_save_memory",
-    "background_agent_idle_retire_hours",
     "background_process_listen_scope_enforce", "background_process_notifications",
     "background_public_receipt_contract_enabled", "background_user_action_notice_enabled",
     "business_spaces_enabled", "capability_pack_host_verification_enabled", "capability_pack_mcp_enabled",
@@ -81,6 +80,9 @@ LIVE_SWITCH_KEYS = frozenset({
     "tui_follow_gateway_upgrade", "tui_mouse_capture_default", "web_terminal_enabled", "workflow_auto_dispatch_reviewers",
 }) | DEPLOY_LIVE_SWITCH_KEYS
 
+_BACKGROUND_IDLE_POLICY_KEY = "background_agent_idle_retire_hours"
+_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | frozenset({_BACKGROUND_IDLE_POLICY_KEY})
+
 _AUTH_KEYS = frozenset({"auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
                         "gateway_edge_identity_required"})
 _GUARD_KEYS = frozenset({"terminal_block_enabled", "hard_failure_halt_enabled"})
@@ -94,9 +96,9 @@ def _same_live_value(left: object, right: object) -> bool:
 
 
 def live_switch_snapshot(config: object) -> dict[str, bool | int | str]:
-    """提取配置对象上属于热刷新开关或自学习闭环策略的标量字段快照。"""
+    """提取配置对象上属于热刷新开关或策略的标量字段快照。"""
     snapshot: dict[str, bool | int | str] = {}
-    for key in sorted(LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS):
+    for key in sorted(LIVE_SWITCH_KEYS | _LIVE_POLICY_KEYS):
         value = getattr(config, key, _MISSING)
         if value is not _MISSING and type(value) in (bool, int, str):
             snapshot[key] = value
@@ -258,7 +260,7 @@ def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
     """读取当前宿主的退役策略，保留显式的作用域覆盖。"""
     if failure := getattr(config, "_background_agent_idle_policy_failure", ""):
         raise BackgroundAgentIdlePolicyUnavailable(f"background agent idle retirement policy unavailable: {failure}")
-    key = "background_agent_idle_retire_hours"
+    key = _BACKGROUND_IDLE_POLICY_KEY
     with _LOCK:
         binding = _register(config)
         current = config.background_agent_idle_retire_hours
