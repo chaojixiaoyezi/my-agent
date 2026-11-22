@@ -20,7 +20,7 @@ from contextvars import ContextVar
 
 from ..common.global_write_commit import execute_global_write
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_probe import require_plain_sqlite_files
@@ -34,6 +34,20 @@ from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import rotate_event_jsonl_if_due_unlocked
 
 logger = logging.getLogger(__name__)
+
+# LLM: ensure_private_dir 不改已存在目录，而 LocalStore 的被动只读门要求根目录 0700；存量 0755 根会让 TUI/CLI 的
+#   子代理树与时间线读取永久被拒。写端每次打开只收紧本人拥有的根（no-follow、不放松），失败只记日志不阻断原写入。
+# 函数用途: 把 LocalStore 根目录的存量宽权限收敛为 0700，并留下可核对的结构化日志。
+def _converge_store_root_permissions(root) -> None:
+    try:
+        previous = tighten_private_dir(root)
+    except OSError as exc:
+        logger.warning("LOCAL_STORE_PERMISSION_UNCONVERGED error_type=%s next_action=以本地存储属主身份把根目录权限改为 0700",
+                       type(exc).__name__)
+        return
+    if previous is not None:
+        logger.warning("LOCAL_STORE_PERMISSION_CONVERGED old_mode=%s new_mode=0o700", oct(previous))
+
 
 # 串行化本进程的新库出生，硬链接被拒时也只对尚未发表的库创建并关闭 FD。
 _SQLITE_BIRTH_LOCK = threading.Lock()
@@ -346,6 +360,7 @@ class LocalStoreSchemaMixin:
         if self.coordinator_io:
             return self._init_coordinator_schema()
         ensure_private_dir(self.root)
+        _converge_store_root_permissions(self.root)
         ensure_private_dir(self.files_dir)
         ensure_private_dir(self.events_path.parent)
         # 结构指纹只证明 DDL 完成；回填标记独立持久化，失败重开仍会重试。
@@ -593,6 +608,7 @@ class LocalStoreSchemaMixin:
     # 函数用途: 在固定初始化末门内执行原三处目录确保。
     def _prepare_coordinator_directories(self):
         ensure_private_dir(self.root)
+        _converge_store_root_permissions(self.root)
         ensure_private_dir(self.files_dir)
         ensure_private_dir(self.events_path.parent)
 

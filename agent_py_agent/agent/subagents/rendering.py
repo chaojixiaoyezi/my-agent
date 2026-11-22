@@ -340,10 +340,15 @@ def render_capability_route_markdown(report: CapabilityRouteReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+# 看板 Markdown 与持久化快照共用的目标预览：去换行后保留前 100 字符，快照体积不随目标原文增长。
+def board_goal_preview(goal: str) -> str:
+    return goal.replace("\n", " ")[:100]
+
+
 def _render_board_line(item: SubAgentBoardItem) -> str:
     flags = ",".join(item.risk_flags) if item.risk_flags else "ok"
     children = ",".join(f"{key}:{value}" for key, value in sorted(item.child_status_counts.items())) or "none"
-    goal = item.goal.replace("\n", " ")[:100]
+    goal = board_goal_preview(item.goal)
     return (
         f"- `{item.id}` role={item.role or 'unknown'} name={item.agent_name or 'unnamed'} "
         f"status={item.status} verify={item.verification_status} "

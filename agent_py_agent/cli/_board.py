@@ -12,6 +12,7 @@ from ..agent.common.display_width import display_width, truncate_display
 from ..agent.startup_recovery import is_recent_board_item
 from ..agent.subagents.models import SubAgentBoardOptions
 from .common import int_arg_or_default, make_agent
+from .local_status_snapshot import _STATUS_FILE_BYTES
 from .shared_progress import (
     format_shared_progress_lines,
     format_takeover_view_lines,
@@ -64,6 +65,8 @@ def cmd_subagents(args) -> int:
             owner=args.owner or "",
             root_id=args.root_id or "",
         ),
+        # 落盘快照不得超过 `my-agent status` 的读取上限；读写两端共用同一个数值来源。
+        max_bytes=_STATUS_FILE_BYTES,
     )
     current_hot = _current_hot_items(board.hot_list)
     items = _visible_board_items(args, board, current_hot)

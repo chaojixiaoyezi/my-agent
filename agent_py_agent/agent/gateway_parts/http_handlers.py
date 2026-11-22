@@ -2427,12 +2427,26 @@ def _notice_view_errors(messages_ok, activity=None):
         ):
             if activity.get(field) is False:
                 views.append(view)
-    return [{
+    return [_notice_view_error(view, activity) for view in views]
+
+
+# LLM: 只按 agent_activity 的结构化告警码区分；本地存储目录权限需属主修复时重读无效，须给出修复动作而非重试。
+# 函数用途: 生成单个子视图的错误回执，权限待修复的子代理视图使用专属错误码。
+def _notice_view_error(view, activity):
+    warnings = activity.get("subagent_projection_warnings") if view == "subagents" and activity is not None else None
+    if isinstance(warnings, list) and "projection_permission_repair_required" in warnings:
+        return {
+            "view": view,
+            "error_code": "PROJECTION_PERMISSION_REPAIR_REQUIRED",
+            "effect_outcome": "not_started",
+            "next_action": "本地存储目录对组或其他用户开放；重启 Gateway（写端打开时自动收紧为 0700）后再刷新，修复前子代理列表保持未知。",
+        }
+    return {
         "view": view,
         "error_code": "NOTICE_VIEW_UNAVAILABLE",
         "effect_outcome": "not_started",
         "next_action": "使用同一会话和该视图上次有效的游标重读。",
-    } for view in views]
+    }
 
 
 # LLM: 规范线程持有任务候选，每个类型化任务链接负责自己的生命周期。响应从规范run添加有界直属子任务显示投影；

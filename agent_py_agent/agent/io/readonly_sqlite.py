@@ -172,7 +172,7 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
         forbidden = 0o077 if require_private_directory else 0o022
         if parent.st_mode & forbidden:
             if read_only:
-                raise PermissionError("projection directory requires permission repair")
+                raise ProjectionPermissionRepairRequired("projection directory requires permission repair")
             os.fchmod(descriptor, 0o700)
 
         # LLM: 复核所有已打开父节点及相同信任门；不以旧路径stat替代持有FD上的权限事实。
@@ -192,6 +192,12 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
     finally:
         for _directory, held in reversed(chain):
             os.close(held)
+
+
+# LLM: 只读门不改权限；把“目录对组/其他用户开放、须属主写端收紧”与一般访问拒绝分开，调用方才能给出可执行的下一步。
+# 类用途: 投影父目录权限过宽、需由属主修复为 0700 时抛出的类型化拒绝（仍是 PermissionError）。
+class ProjectionPermissionRepairRequired(PermissionError):
+    reason = "projection_permission_repair_required"
 
 
 class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
@@ -230,6 +236,8 @@ def _read_failure(exc, path, stage):
                              else "projection_read_deadline"), True
     elif isinstance(exc, FileNotFoundError):
         reason = "projection_file_missing"
+    elif isinstance(exc, ProjectionPermissionRepairRequired):
+        reason = exc.reason
     elif isinstance(exc, PermissionError):
         reason = "projection_path_access_denied"
     elif isinstance(exc, ValueError):
@@ -241,6 +249,9 @@ def _read_failure(exc, path, stage):
     detail = " ".join(detail.split())[:160]
     action = ("retry existing projection after backoff" if retryable
               else "retain unknown and inspect projection read diagnostics")
+    if reason == ProjectionPermissionRepairRequired.reason:
+        action = ("retain unknown; the owner's writer open tightens the directory to 0700 "
+                  "(restart the gateway or run a my-agent write command), then read again")
     return ProjectionReadUnavailableError(
         f"PROJECTION_READ_UNAVAILABLE: {reason}: {type(exc).__name__}: {detail}; "
         f"effect_scope=projection_read; effect_outcome={stage}; next_action={action}",

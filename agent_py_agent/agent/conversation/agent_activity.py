@@ -1329,10 +1329,20 @@ def _related_subagent_tasks(
             tasks = list(report.runs or ())
             load_errors = list(getattr(report, "load_errors", ()) or ())
             return tasks, (["subagent_run_load_error"] if load_errors else [])
-        except Exception:
+        except Exception as exc:
             # 索引读口已装配时，读失败只把本次子代理投影标为未知；被动轮询绝不退回全历史扫描。
-            return None, ["subagent_runs_unavailable"]
+            # 目录权限需属主修复时另附类型化原因，界面据此给出可执行的下一步而不是无限重试。
+            return None, ["subagent_runs_unavailable", *_projection_repair_warning(exc)]
     return _all_subagent_tasks(agent)
+
+
+# LLM: 只认只读门抛出的结构化 reason（原异常或其包装/原因链），不解析异常文案。
+# 函数用途: 子代理树读口因投影目录权限过宽被拒时返回类型化告警码。
+def _projection_repair_warning(exc: BaseException) -> list[str]:
+    for error in (exc, exc.__cause__):
+        if getattr(error, "reason", None) == "projection_permission_repair_required":
+            return ["projection_permission_repair_required"]
+    return []
 
 
 # LLM: This helper reads each requested root through the bounded SQLite projection and delegates

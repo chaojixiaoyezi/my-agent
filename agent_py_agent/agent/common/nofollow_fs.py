@@ -698,6 +698,48 @@ def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | No
     os.close(open_directory_beneath(root, parts, create=True))
 
 
+# LLM: ensure_private_dir 按约定不改已存在目录；存量目录若按旧 umask 建成 0755，只读投影门（要求 0700）会永久拒读。
+#   本函数只供写端显式调用：叶目录逐段 no-follow 打开（父锚点是有效符号链接时与 ensure_private_dir 一样跟随一次），
+#   只对属于本人的普通目录 fchmod 收紧、绝不放松；属主不符抛 PermissionError 交调用方决定降级。
+#   Windows 的 POSIX 组/其他位不表达 ACL，与 open_private_lock_beneath_tightened 一样直接跳过。
+# 函数用途: 把已存在的私有目录收紧到 0700，返回收紧前的权限位；已私有或平台不适用时返回 None。
+def tighten_private_dir(directory: str | Path) -> int | None:
+    if os.name == "nt" or not hasattr(os, "fchmod"):
+        return None
+    target = Path(os.path.abspath(directory))
+    if _supports_dir_fd():
+        descriptor = open_directory_beneath(resolve_existing_symlink_anchor(target.parent), (target.name,))
+    else:
+        descriptor = _open_portable_directory_leaf(target)
+    try:
+        metadata = os.fstat(descriptor)
+        if metadata.st_uid != os.geteuid():
+            raise PermissionError("private directory belongs to another identity")
+        mode = stat.S_IMODE(metadata.st_mode)
+        if not mode & 0o077:
+            return None
+        os.fchmod(descriptor, 0o700)
+        return mode
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 缺 dir_fd 的 POSIX 平台仍拒绝链接叶，并用 lstat/fstat 身份核对打开窗口；父链竞态强度与其它 portable 分支相同。
+# 函数用途: 以 no-follow 方式打开一个已存在的普通目录并返回描述符。
+def _open_portable_directory_leaf(target: Path) -> int:
+    before = target.lstat()
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
+        raise NoFollowPathError("managed directory is a link or not a directory")
+    descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not _same_identity(before, os.fstat(descriptor)):
+            raise NoFollowPathError("managed directory changed during open")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 # LLM: 只供宿主规范种子创建；沿已开parent FD排他新建0600普通单链接叶，已有普通文件不打开不覆盖，危险叶拒绝。
 #   portable沿原目录校验但不承诺POSIX父链竞态强度；FileExistsError绝不回退打开已有文件，不取得锁或写锁账。
 # 函数用途: 返回一个刚创建的私有文件描述符，由调用方写内容并关闭；并发创建者已成功则原样抛已存在。
@@ -1232,6 +1274,7 @@ __all__ = [
     "append_text_beneath",
     "last_append_pre_stamp",
     "ensure_private_dir",
+    "tighten_private_dir",
     "create_private_file_beneath",
     "resolve_existing_symlink_anchor",
     "split_existing_anchor",

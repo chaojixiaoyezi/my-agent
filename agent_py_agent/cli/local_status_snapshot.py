@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..agent.common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
     NoFollowPathError,
     _portable_directory,
     open_directory_beneath,
@@ -48,6 +49,10 @@ def read_status_object(path: Path, context: str) -> tuple[dict, dict | None]:
         if not isinstance(payload, dict):
             raise ValueError("状态快照根节点须为 JSON 对象")
         return payload, None
+    except ManagedFileReadLimitExceeded as exc:
+        # 超限是可修复的体积问题，保留结构化字节事实，读端据此给出重建动作而不是笼统不可用。
+        return {}, {**runtime_error_report(exc, context=context), "path": str(path),
+                    "observed_bytes": exc.observed_bytes, "max_bytes": exc.max_bytes}
     except (OSError, ValueError, RecursionError) as exc:
         return {}, {**runtime_error_report(exc, context=context), "path": str(path)}
 
@@ -236,6 +241,13 @@ def _subagent_board(agent, limit, coverage):
     generated = snapshot.get("generated_at")
     valid = (isinstance(summary, dict) and isinstance(hot, list) and isinstance(recent, list)
              and type(generated) in (int, float) and math.isfinite(generated))
+    if not valid and error and "observed_bytes" in error:
+        coverage["subagents"] = snapshot_issue(
+            "unavailable", "STATUS_SUBAGENT_BOARD_OVERSIZED",
+            "旧版看板快照超过状态读取上限；运行 my-agent subagents-board 重新生成有界快照后再查询 status。",
+            source=str(path), observed_bytes=error["observed_bytes"], max_bytes=error["max_bytes"],
+        )
+        return SimpleNamespace(summary={}, hot_list=[], recent=[], shared_progress=[])
     if not valid:
         coverage["subagents"] = _status_load_issue(
             "STATUS_SUBAGENT_BOARD_UNAVAILABLE", error, source=str(path),
@@ -245,7 +257,7 @@ def _subagent_board(agent, limit, coverage):
     coverage["subagents"] = snapshot_issue(
         "partial", "STATUS_SUBAGENT_BOARD_HISTORICAL",
         "如需实时状态，在现有会话执行 /status 或显式生成子代理看板。",
-        source=str(path), generated_at=generated,
+        source=str(path), generated_at=generated, age_seconds=round(max(0.0, time.time() - generated), 1),
     )
     return SimpleNamespace(
         summary=summary, hot_list=_board_items(hot), recent=_board_items(recent[:limit]), shared_progress=[],

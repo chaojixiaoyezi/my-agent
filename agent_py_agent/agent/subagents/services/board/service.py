@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from ....common.json_io import write_private_text_file_atomic
 from ...models import SubAgentBoardOptions, SubAgentDueCheckOptions, SubAgentPlanActionsOptions
 from ...policies import (
     _action_for_issue,
@@ -19,6 +20,7 @@ from ...policies import (
     filter_board_items,
 )
 from ...rendering import (
+    board_goal_preview,
     render_action_plan_markdown,
     render_board_markdown,
     render_due_check_markdown,
@@ -129,17 +131,15 @@ class SubAgentBoardService:
         *,
         options: SubAgentBoardOptions | None = None,
         recent_limit: int = 20,
+        max_bytes: int | None = None,
     ) -> SubAgentBoard:
+        """构建完整看板返回给调用方；落盘快照有界且原子替换，max_bytes 由读端传入其读取上限。"""
         board_options = _board_options(options, recent_limit=recent_limit)
         board = self.build_board(options=board_options)
-        (self._manager.workspace / "subagent_board.json").write_text(
-            json.dumps(asdict(board), ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        write_private_text_file_atomic(
+            self._manager.workspace / "subagent_board.json", _board_snapshot_text(board, max_bytes=max_bytes),
         )
-        (self._manager.workspace / "SUBAGENT_BOARD.md").write_text(
-            render_board_markdown(board),
-            encoding="utf-8",
-        )
+        write_private_text_file_atomic(self._manager.workspace / "SUBAGENT_BOARD.md", render_board_markdown(board))
         return board
 
     def due_check(
@@ -287,6 +287,53 @@ def _plan_actions_options(
             raise TypeError("plan actions requires params: SubAgentPlanActionsOptions")
         return params
     return SubAgentPlanActionsOptions(config=config)
+
+
+# LLM: 快照只服务 `my-agent status` 的有界读取：完整 items 不落盘（只记总数），目标文本用共享预览；
+#   仍超过读端上限时按风险排序保留 hot_list 前缀（再不够才截 recent），用二分求最大可容纳条数并如实标注截断。
+# 函数用途: 把看板序列化为不超过读取上限的 JSON 文本，保持原字段形状与 indent=2 格式。
+def _board_snapshot_text(board: SubAgentBoard, *, max_bytes: int | None) -> str:
+    hot = [_snapshot_item(item) for item in board.hot_list]
+    recent = [_snapshot_item(item) for item in board.recent]
+    payload: dict[str, Any] = {
+        "generated_at": board.generated_at,
+        "summary": board.summary,
+        "hot_list": hot,
+        "recent": recent,
+        "items": [],
+        "items_total": len(board.items),
+        "items_truncated": bool(board.items),
+        "hot_list_total": len(hot),
+        "hot_list_truncated": False,
+    }
+    text = _snapshot_json(payload)
+    if max_bytes is None or len(text.encode("utf-8")) <= max_bytes:
+        return text
+    payload["hot_list_truncated"] = True
+    for key, rows in (("hot_list", hot), ("recent", recent)):
+        low, high = 0, len(rows)
+        while low < high:
+            middle = (low + high + 1) // 2
+            payload[key] = rows[:middle]
+            if len(_snapshot_json(payload).encode("utf-8")) <= max_bytes:
+                low = middle
+            else:
+                high = middle - 1
+        payload[key] = rows[:low]
+        text = _snapshot_json(payload)
+        if len(text.encode("utf-8")) <= max_bytes:
+            return text
+    raise ValueError("subagent board snapshot cannot fit the status read limit")
+
+
+def _snapshot_item(item: Any) -> dict[str, Any]:
+    row = asdict(item)
+    row["goal"] = board_goal_preview(str(row.get("goal") or ""))
+    return row
+
+
+def _snapshot_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def _board_options(
