@@ -42,6 +42,30 @@ def _prepare(path):
         close_runtime_connection(conn)
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_stable_projection_uses_committed_pages_in_both_journal_modes(tmp_path, journal):
+    path = tmp_path / "records.db"
+    _prepare(path)
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal
+    leaves = {item.name for item in tmp_path.iterdir()}
+    with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT value FROM proof").fetchone() == (17,)
+    assert {item.name for item in tmp_path.iterdir()} == leaves
+
+    if journal == "delete":
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(sqlite3.OperationalError) as busy:
+                with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as reader:
+                    reader.execute("SELECT value FROM proof").fetchone()
+            assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            writer.rollback()
+        with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as reader:
+            assert reader.execute("SELECT value FROM proof").fetchone() == (17,)
+
+
 @pytest.mark.parametrize(
     ("setting", "blocked_db", "reason"),
     [
