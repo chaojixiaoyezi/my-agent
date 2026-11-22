@@ -149,6 +149,16 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
             assert response.code == 503 and json.load(response)["bound"] == "owner_count"
 
         original = paths.inbox / f"{first}.json"
+        original.unlink()
+        release_gateway_inbox(GatewayPaths(**vars(paths)), first)
+        with offer("original", "user-one") as response:
+            assert response.status == 202 and json.load(response)["request_id"] == first
+        assert original.exists()
+        with pytest.raises(HTTPError) as still_full:
+            offer("new", "user-one")
+        with still_full.value as response:
+            assert response.code == 503 and json.load(response)["occupied"] == 1
+
         original.replace(paths.processing / original.name)
         release_gateway_inbox(GatewayPaths(**vars(paths)), first)
         with offer("new", "user-one") as response:
