@@ -7,6 +7,7 @@ import math
 import sqlite3
 import stat
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
         conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
-        revision INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 1)""")
+        revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
                   ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
@@ -55,7 +56,7 @@ def _number(value: object) -> float:
     return 0.0 if math.isnan(number) else number
 
 
-def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: int, stamp: str) -> None:
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
     from .request_worker import _pending_admission_attempt_id, request_conversation_key
 
@@ -95,11 +96,11 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             yield
             return
     db_path = _database(path.parent)
+    revision = uuid.uuid4().hex
     with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
         _initialize(db)
-        revision, = db.execute("""INSERT INTO requests(name, revision) VALUES(?, 1)
-            ON CONFLICT(name) DO UPDATE SET dirty=1, revision=revision+1 RETURNING revision""", (path.name,)).fetchone()
-        # 落盘到前一目录代次的页游标只能在受控对账中推进。
+        db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
+            ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
     yield
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:
@@ -108,6 +109,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             if stamp == "missing":
                 db.execute("DELETE FROM requests WHERE name=? AND revision=?", (path.name, revision))
             elif payload is not None:
+                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
                 _publish(db, path, payload, revision, stamp)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
@@ -181,8 +183,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             if old is None:
                 if observed_stamp == "missing":
                     continue
-                db.execute("INSERT OR IGNORE INTO requests(name) VALUES(?)", (name,))
-                revision = 0
+                revision = uuid.uuid4().hex
+                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (name, revision))
             else:
                 revision = old[0]
                 db.execute("UPDATE requests SET dirty=1 WHERE name=? AND revision=?", (name, revision))
@@ -192,7 +194,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                 _publish(db, path, payload, revision, observed_stamp)
                 if discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
                     deferred.append((path, payload))
-        covered = eof and _inbox_stamp(inbox) == stamp
+        latest = _inbox_stamp(inbox)
+        covered = eof and latest == stamp
+        if eof and not covered:
+            stamp, next_cookie = latest, ""
         if audit[1] <= now:
             next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
             db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
