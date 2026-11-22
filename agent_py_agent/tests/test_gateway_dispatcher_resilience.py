@@ -641,3 +641,82 @@ def test_loop_health_error_records_are_redacted() -> None:
     loop_health.mark_exited(RuntimeError("token=ghp_secret_value"), "gateway_request_pool.shutdown")
     exit_error = loop_health.snapshot()["dispatcher_exit_error"]
     assert exit_error["context"] == "gateway_request_pool.shutdown" and "ghp_secret_value" not in exit_error["message"]
+
+
+def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_path, monkeypatch, fresh_admission):
+    from agent_py_agent.agent.gateway_parts import request_ready_index
+    from agent_py_agent.agent.gateway_parts.io import read_json_file
+
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
+    _enqueue(paths, "already-published", "native", published=True)
+    _enqueue(paths, "legacy-unindexed", "legacy")
+    claims: list[str] = []
+    dispatcher = _stub_dispatcher(paths, claims, threading.Event())
+    for step in ("_closing_lane_step", "_retention_lane_step", "_recovery_lane_step",
+                 "_projection_lane_step", "_reconcile_lane_step", "_history_repair_lane_step"):
+        monkeypatch.setattr(dispatcher, step, lambda: 600.0)
+    lanes = dispatcher.maintenance_lanes = gateway_loops._DispatcherMaintenanceLanes(dispatcher)
+    entered, release, claim_done = threading.Event(), threading.Event(), threading.Event()
+    directory_page = request_ready_index.directory_page
+
+    def hold_legacy_page(*args):
+        entered.set()
+        assert release.wait(10)
+        return directory_page(*args)
+
+    monkeypatch.setattr(request_ready_index, "directory_page", hold_legacy_page)
+
+    def claim_published():
+        dispatcher.tick()
+        claim_done.set()
+
+    consumer = threading.Thread(target=claim_published, name="test-ready-consumer", daemon=True)
+    lanes.start()
+    try:
+        assert entered.wait(5)
+        consumer.start()
+        assert claim_done.wait(5), "持有后台旧目录页的线程不能阻塞已发布请求的领取"
+        assert claims == ["already-published"]
+        assert (paths.processing / "already-published.json").exists()
+        assert read_json_file(paths.inbox / "legacy-unindexed.json")["id"] == "legacy-unindexed"
+        release.set()
+
+        def advance_legacy():
+            dispatcher.tick()
+            return "legacy-unindexed" in claims
+
+        _wait_until(advance_legacy, "旧目录页发表后唤醒派发")
+        assert claims == ["already-published", "legacy-unindexed"]
+    finally:
+        release.set()
+        if consumer.ident is not None:
+            consumer.join(5)
+        lanes.stop(5)
+    assert not any(thread.is_alive() for thread in lanes._threads)
+
+
+def test_background_ready_writer_recovers_dirty_and_preserves_legacy_not_before(tmp_path, monkeypatch, fresh_admission):
+    from agent_py_agent.agent.gateway_parts import request_ready_index
+    from agent_py_agent.agent.gateway_parts.io import read_json_file
+
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
+    _enqueue(paths, "dirty", "former", published=True)
+    dirty = paths.inbox / "dirty.json"
+    replacement = {**read_json_file(dirty), "goal": "survives the failed publisher"}
+    # 模拟写前标记已耐久、原文件已替换、进程在确认投影前退出。
+    with pytest.raises(RuntimeError, match="publisher exited"):
+        with request_ready_index.pending_ready_change(dirty, replacement):
+            dirty.write_text(json.dumps(replacement))
+            raise RuntimeError("publisher exited")
+    due = time.time() + 600
+    later = {"id": "later", "kind": "ask", "goal": "legacy", "user_id": "future", "not_before_at": due}
+    (paths.inbox / "later.json").write_text(json.dumps(later))
+    dispatcher = _stub_dispatcher(paths, [], threading.Event())
+    dispatcher._scan_gate.ready_reconcile_in_background = True
+    dispatcher._ready_index_lane_step(())
+    assert request_ready_index.select_ready_requests(paths.inbox).candidates == ((dirty, replacement),)
+    candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
+    assert any(path.name == "later.json" and payload["not_before_at"] == due for path, payload in candidate.candidates)
+    assert read_json_file(paths.inbox / "later.json")["admission_wait_reason"] == "retry_backoff"
