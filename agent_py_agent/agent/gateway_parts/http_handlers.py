@@ -24,6 +24,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -1499,6 +1500,15 @@ def _route_ask_to_active_turn(
 
 # LLM: /control保main认证、global-write-v1缺服务拒绝及command优先prompt；合法控制与/ask共用分派，所有写仍须原HTTP/work/owner/lease来源。
 # 函数用途: 一次读取明确控制并解析原语法，把冷C模型元数据、规则/记忆管理与远端控制交给各自原领域，重送只读同一回执。
+def _authenticated_control_capacity(handler, *, enabled=True):
+    """只在原鉴权后为明确的生命周期控制使用短时预留。"""
+    if not enabled or getattr(handler, "_auth_middleware", None) is None:
+        return nullcontext()
+    from ..io.sqlite_pool import sqlite_capacity_class
+
+    return sqlite_capacity_class("control")
+
+
 def handle_client_turn_stop(handler, server) -> None:
     if require_trusted_source(handler):
         return
@@ -1509,7 +1519,9 @@ def handle_client_turn_stop(handler, server) -> None:
                                  "message": "停止服务未初始化，本次未执行。"})
         return
     try:
-        result = execute_client_turn_stop((handler, server), handler._read_json())
+        body = handler._read_json()
+        with _authenticated_control_capacity(handler):
+            result = execute_client_turn_stop((handler, server), body)
     except GatewayLockDeadlineExpired as error:
         send_gateway_lock_busy(handler, error)
         return
@@ -1573,7 +1585,9 @@ def handle_control(handler, server) -> None:
     if not _http_conversation_id(body):
         handler._send_json(400, {"error": "conversation_id is required"})
         return
-    _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel)
+    # 普通 /ask 虽共用下游分派，却不能获得明确 /control 的宿主配额预留。
+    with _authenticated_control_capacity(handler, enabled=command.kind in {"stop", "new", "approve", "deny"}):
+        _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel)
 
 
 # LLM: 两entry各保认证/一次正文读取和自己的词法权威，本叶只选择已解析合法控制；实际source仍原HTTP path/work/owner/lease/Root，Count0不借C权限。
@@ -1708,8 +1722,6 @@ def _handle_persistent_control_operation(
     model_body=None,
 ) -> None:
     try:
-        from contextlib import nullcontext
-
         from .agents_control_service import agents_http_ingress
         prepared = fast_replace(scope, event_hub=getattr(server, "plugin_event_hub", None))
         from .memory_candidate_control import memory_control_failure, memory_http_ingress
