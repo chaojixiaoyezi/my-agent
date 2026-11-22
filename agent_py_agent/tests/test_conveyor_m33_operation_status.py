@@ -32,6 +32,9 @@ from agent_py_agent.agent.gateway_parts.feishu_oauth_service import oauth_callba
 from agent_py_agent.agent.gateway_parts.turn_recovery_control import execute_turn_recovery_control
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.runtime_db.operation_reconciliation_authority import (
+    equivalent_managed_unknown,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
 from agent_py_agent.agent.tooling.feishu_auth_tool import (
@@ -238,6 +241,69 @@ def test_unknown_oauth_failure_is_independent_of_exception_text():
     _, effect, _, details = _classify_oauth_runtime_failure(None, "authorize", ValueError(message), {})
     assert effect == "unknown" and details["reason_code"] == "OAUTH_RUNTIME_ERROR"
 
+
+
+def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(ledger):
+    repo, run, *_ = ledger
+    request = SimpleNamespace(tool="fixture_write", args_hash="args-lookup",
+                              idempotency_scope="operation", idempotency_namespace="test")
+    index = "idx_tool_operations_equiv_unknown"
+    payload = {"idempotency_scope": "operation", "idempotency_namespace": "test", "args_hash": request.args_hash}
+    failed_unknown = json.dumps({**payload, "result": {"effect_outcome": "unknown"}})
+    candidates = [
+        ("unreadable-json", "UNKNOWN", "{", 1),
+        ("known-failure", "FAILED", json.dumps(payload), 2),
+        ("later-lexical-id", "UNKNOWN", json.dumps(payload), 3),
+        ("earlier-lexical-id", "FAILED", failed_unknown, 3),
+        ("later-created", "UNKNOWN", json.dumps(payload), 4),
+    ]
+    unrelated = [
+        (f"unrelated-{i}", "UNKNOWN", json.dumps({**payload, "args_hash": f"other-{i}"}), 0)
+        for i in range(1500)
+    ]
+
+    def index_exists(conn):
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone()
+
+    with repo._runtime_connection() as conn:
+        # 如旧库，仍有原记录，缺新索引且存旧结构凭证。
+        conn.execute(f"DROP INDEX {index}")
+        conn.execute("UPDATE metadata SET value='old-fixture' WHERE key='sqlite_schema_fingerprint'")
+        conn.executemany(
+            "INSERT INTO tool_operations (operation_id, agent_run_id, attempt_id, attempt_generation, "
+            "tool_operation_generation,operation_type,status,outcome_json,created_at,updated_at) "
+            "VALUES (?,?,?,1,1,'fixture_write',?,?,?,?)",
+            [(sid, run["agent_run_id"], run["attempt_id"], status, body, created, created)
+             for sid, status, body, created in unrelated + candidates],
+        )
+        conn.commit()
+
+    old = RuntimeRepository(repo.db_path, read_only=True)
+    with old._runtime_connection() as conn:
+        assert not index_exists(conn)
+        row = equivalent_managed_unknown(conn, run["agent_run_id"], request)
+        assert row["operation_id"] == "earlier-lexical-id"
+        assert not index_exists(conn)
+
+    upgraded = RuntimeRepository(repo.db_path)
+    with upgraded._runtime_connection() as conn:
+        assert index_exists(conn)
+        instruction_batches = []
+
+        def observe():
+            instruction_batches.append(True)
+            return 0
+
+        conn.set_progress_handler(observe, 200)
+        try:
+            row = equivalent_managed_unknown(conn, run["agent_run_id"], request)
+            assert row["operation_id"] == "earlier-lexical-id"
+            assert equivalent_managed_unknown(
+                conn, run["agent_run_id"], SimpleNamespace(**(vars(request) | {"args_hash": "absent"}))
+            ) is None
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert len(instruction_batches) <= 1
 
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="requires free-threaded Python")
 def test_c128_operation_status(ledger, monkeypatch):

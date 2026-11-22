@@ -134,6 +134,18 @@ def runtime_db_path(home_root: Path) -> Path:
     return Path(home_root) / RUNTIME_DB_FILENAME
 
 
+# 表达式索引和原操作查找共用 SQLite 表达式，存量坏记录依旧按无匹配处理。
+TOOL_OPERATION_EQUIVALENT_KEYS = (
+    "CASE WHEN json_valid(outcome_json) THEN json_extract(outcome_json, '$.args_hash') END",
+    "CASE WHEN json_valid(outcome_json) THEN json_extract(outcome_json, '$.idempotency_scope') END",
+    "CASE WHEN json_valid(outcome_json) THEN json_extract(outcome_json, '$.idempotency_namespace') END",
+)
+TOOL_OPERATION_EQUIVALENT_UNKNOWN = (
+    "(status='UNKNOWN' OR (status='FAILED' AND CASE WHEN json_valid(outcome_json) "
+    "THEN json_extract(outcome_json, '$.result.effect_outcome') END='unknown'))"
+)
+
+
 _BASE_RUNTIME_SQL = (
     """
     CREATE TABLE IF NOT EXISTS metadata (
@@ -319,6 +331,10 @@ _BASE_RUNTIME_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_resource_mutations_attempt ON resource_mutations(attempt_id, state)",
     # 工具调用认领只看本 run 仍在 CLAIMED/EXECUTING 的少数行，不逐行检查本 run 的全部历史操作。
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_run_status ON tool_operations(agent_run_id, status)",
+    # 只索引仍可能进入核对的历史。新操作认领在写事务内按等价键找原记录。
+    "CREATE INDEX IF NOT EXISTS idx_tool_operations_equiv_unknown ON tool_operations"
+    f"(agent_run_id, operation_type, {', '.join(TOOL_OPERATION_EQUIVALENT_KEYS)}, created_at, operation_id) "
+    f"WHERE {TOOL_OPERATION_EQUIVALENT_UNKNOWN}",
     # PublishOperation（H.2/H.7）：staging→共享唯一通道；崩溃只允许落
     # COMMITTED 或 DIRTY/UNKNOWN，不能谎称原子成功。
     """
