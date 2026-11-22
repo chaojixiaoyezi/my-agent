@@ -342,3 +342,32 @@ def test_portable_directory_inventory_uses_bounded_pages(tmp_path, monkeypatch):
     agent = _agent(tmp_path, cap=4)
     _wait_for_maintenance(agent.subagents)
     assert oc.owner_active_count(agent.subagents) == 3
+
+
+def test_owner_snapshot_retries_a_transient_sidecar_readback(tmp_path, monkeypatch):
+    manager = _agent(tmp_path, cap=1).subagents
+    _wait_for_maintenance(manager)
+    caps = {"owner": 1}
+    reserved = oc.reserve_owner_batch(manager, count=1, run_ids=["only-slot"], caps=caps).reservation
+    assert reserved is not None
+    original = oc.SubagentRunIndex.committed
+    checks = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def invalidate_first_completed_snapshot(index):
+        if isinstance(index, oc._CapacityIndex) and index.read_only:
+            checks.append(index.path)
+            if len(checks) == 1:
+                with original(index) as db:
+                    yield db
+                    raise oc.SubagentRunIndexUnavailable("controlled SQLite sidecar rollover on readback")
+                return
+        with original(index) as db:
+            yield db
+
+    monkeypatch.setattr(oc._CapacityIndex, "committed", invalidate_first_completed_snapshot)
+    assert oc.owner_active_count(manager) == 1
+    assert len(checks) == 2 and checks[0] == checks[1]
+    assert oc.release_owner_reservation(reserved)

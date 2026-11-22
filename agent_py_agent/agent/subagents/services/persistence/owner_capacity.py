@@ -294,6 +294,26 @@ def _settle_run_intent(db, project, generation, run_id, token, row):
         _set_run_occupancy(db, project, generation, run_id, row)
 
 
+def _read_capacity_snapshot(directory, reader):
+    """Sidecar 换接允许固定短重读，只重读同一个 owner 的已提交 SQLite 快照。"""
+    projection = _CapacityIndex(directory, read_only=True)
+    for attempt in range(3):
+        try:
+            with projection.committed() as db:
+                db.execute("BEGIN")
+                return reader(db)
+        except SubagentRunIndexUnavailable:
+            if attempt == 2:
+                raise
+            time.sleep(0.002)
+
+
+def _publication_evidence(db, workspace, generation, run_ids):
+    _require_owner_coverage(db, (workspace, generation))
+    settled = _known_ids(db, workspace, run_ids, settled=True)
+    return settled, _known_ids(db, workspace, run_ids) - settled
+
+
 def _require_owner_coverage(db, required_project=None):
     if required_project is not None:
         project, generation = required_project
@@ -701,15 +721,16 @@ def _reclaim_expired(directory, ledger, now):
             continue
         with try_subagent_creation_guard(workspace) as acquired:
             if not acquired:
+                logger.debug("subagent capacity expiry deferred: creation guard is busy")
                 continue
             try:
                 local = SubagentRunIndex(workspace, read_only=True)
-                with _CapacityIndex(directory, read_only=True).committed() as db:
-                    db.execute("BEGIN")
-                    _require_owner_coverage(db, (row["workspace"], _index_generation(local)))
-                    known = _known_ids(db, row["workspace"], run_ids, settled=True)
-                    in_flight = _known_ids(db, row["workspace"], run_ids) - known
-            except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, FileNotFoundError):
+                generation = _index_generation(local)
+                known, in_flight = _read_capacity_snapshot(
+                    directory, lambda db: _publication_evidence(db, row["workspace"], generation, run_ids),
+                )
+            except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, FileNotFoundError) as error:
+                logger.debug("subagent capacity expiry deferred: %s", error)
                 continue
             unresolved = sorted(set(_unindexed_locators(workspace, run_ids, known)) | in_flight)
             if row.get("published_pending_index") and len(known) != len(run_ids):
@@ -790,13 +811,12 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
         path = Path(reservation.workspace)
         local = (manager.persistence.run_index if manager is not None and _workspace_key(manager.workspace) == str(path)
                  else SubagentRunIndex(path, read_only=True))
-        with _CapacityIndex(reservation.directory, read_only=True).committed() as db:
-            db.execute("BEGIN")
-            _require_owner_coverage(db, (reservation.workspace, _index_generation(local)))
-            known = _known_ids(db, reservation.workspace, expected["run_ids"], settled=True)
-            if _known_ids(db, reservation.workspace, expected["run_ids"]) != known:
-                return False
-        if _unindexed_locators(path, expected["run_ids"], known):
+        generation = _index_generation(local)
+        known, in_flight = _read_capacity_snapshot(
+            reservation.directory,
+            lambda db: _publication_evidence(db, reservation.workspace, generation, expected["run_ids"]),
+        )
+        if in_flight or _unindexed_locators(path, expected["run_ids"], known):
             return False
         # token 持有者已离开创建门，核验在 owner 短锁外，与过期方靠原 row CAS 竞争。
         with _owner_transaction(reservation.directory):
@@ -806,7 +826,8 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
             del ledger["reservations"][reservation.reservation_id]
             write_private_json_file_atomic_unlocked(reservation.directory / _LEDGER_NAME, ledger)
         return True
-    except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError):
+    except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError) as error:
+        logger.debug("subagent capacity release deferred: %s", error)
         return False
 
 
@@ -828,11 +849,11 @@ def owner_active_count(manager: object) -> int | None:
         return None
     ledger = _read_ledger(directory)
     required_project = (_workspace_key(manager.workspace), _index_generation(manager.persistence.run_index))
-    with _CapacityIndex(directory, read_only=True).committed() as db:
-        db.execute("BEGIN")
-        active, reserved = _owner_occupancy(
+    active, reserved = _read_capacity_snapshot(
+        directory, lambda db: _owner_occupancy(
             db, ledger, exclude=_BOUND_RESERVATION.get(), required_project=required_project,
-        )
+        ),
+    )
     return active + reserved
 
 
