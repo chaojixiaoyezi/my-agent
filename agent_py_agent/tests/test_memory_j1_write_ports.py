@@ -183,7 +183,8 @@ def test_c_ops_matches_default_byte_format_and_original_4096_policy(tmp_path, mo
     with commits.global_write_commit_scope(door):
         for number in range(5):
             operations._append_operation_record(second, {"n": number}, max_records=3, coordinator_io=True)
-    assert [json.loads(line)["n"] for line in second.read_text().splitlines()] == [2, 3, 4]
+    assert [row["n"] for row in json_io.read_jsonl_objects(second)] == [2, 3, 4]
+    assert all(isinstance(json.loads(line), dict) for line in second.read_text().splitlines())
 
 
 @pytest.mark.parametrize("offset", [1, 2, 3])

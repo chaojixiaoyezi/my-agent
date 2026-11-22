@@ -9,18 +9,11 @@ from __future__ import annotations
 # 模块用途: 记录长期记忆新增、替换、删除的编号、哈希、范围、来源和结果，不保存正文。
 
 import hashlib
-import json
 import time
 from pathlib import Path
 
 from ..common.global_write_commit import execute_global_write
-from ..common.json_io import (
-    append_private_jsonl_capped,
-    locked_json_path,
-    read_jsonl_objects_report,
-    write_private_text_file_atomic_unlocked,
-)
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.json_io import append_private_jsonl_capped
 from ..common.text_norm import fold_key
 
 _MAX_OPERATION_EVENTS = 4096
@@ -119,31 +112,16 @@ __all__ = [
 ]
 
 
-# LLM: 默认严格委托原capped append；C保原读取/坏行跳过/裁剪/编码，在持原锁的Root外准备，仅raw写入门。
-# 函数用途: 将同一个ops事件按原上限写回原文件，不合并业务事件或新建状态。
 def _append_operation_record(path, record, *, max_records, coordinator_io=False, admission=None):
-    if not coordinator_io and admission is None:
-        return append_private_jsonl_capped(path, record, max_records=max_records)
-    if coordinator_io:
-        _coordinator_operation_write(lambda: ensure_private_dir(path.parent))
-    else:
-        ensure_private_dir(path.parent)
-    with locked_json_path(path, **({"birth_commit": _coordinator_operation_write} if coordinator_io else {})):
-        records = read_jsonl_objects_report(path).records
-        records.append(record)
-        if max_records > 0:
-            records = records[-max_records:]
-        content = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records)
-        if admission is not None:
-            from ..user_space.owner_quota import OwnerQuotaChange
+    # 配额锁由原写者持有，路径锁内计算计划并预留全部分段路径。C 只验证末写。
+    def admit(changes):
+        from ..user_space.owner_quota import OwnerQuotaChange
 
-            # 内容准备后精确预留原审计文件，自己的rename不能掩盖未登记增长。
-            admission.check([OwnerQuotaChange(path, len(content.encode("utf-8")))])
-        if coordinator_io:
-            _coordinator_operation_write(lambda: write_private_text_file_atomic_unlocked(
-                path, content, replace_once=True))
-        else:
-            write_private_text_file_atomic_unlocked(path, content)
+        return admission.check(OwnerQuotaChange(target, size) for target, size in changes.items())
+
+    append_private_jsonl_capped(path, record, max_records=max_records, segmented=True,
+                               admit=admit if admission is not None else None,
+                               write_commit=_coordinator_operation_write if coordinator_io else None)
 
 
 # LLM: 只消费当前原global scope，目录/FD出生与已准备raw叶逐次核，不持scan/锁等待/付费业务。

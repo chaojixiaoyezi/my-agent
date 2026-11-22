@@ -785,6 +785,32 @@ def _read_capped_jsonl_segments(path: Path):
     raise BlockingIOError(errno.EAGAIN, "capped JSONL rotated while reading")
 
 
+def read_capped_jsonl_snapshot_bytes_unlocked(path: Path) -> bytes:
+    """调用者持原路径锁。旧单叶保留原始字节，分段提供可独立恢复的完整逻辑快照。"""
+    snapshot = _read_capped_jsonl_segments(path)
+    if snapshot is None:
+        return path.read_bytes()
+    lines, cap = snapshot
+    return "".join(line + "\n" for line in (lines[-cap:] if cap else lines)).encode("utf-8")
+
+
+def restore_private_capped_jsonl_snapshot_unlocked(path: Path, content: bytes | None) -> None:
+    """调用者持原路径锁。发布一个可独立读取的单叶并移除先前分段，适合备份恢复。"""
+    if content is None:
+        path.unlink(missing_ok=True)
+    else:
+        write_private_text_file_atomic_unlocked(
+            path, content.decode("utf-8", "surrogateescape"), preserve_bytes=True,
+        )
+    marker = _capped_sidecar(path, "state")
+    for name in ("previous", "next", "link"):
+        _capped_sidecar(path, name).unlink(missing_ok=True)
+    _capped_sidecar(marker, "next").unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    if path.parent.is_dir():
+        _sync_parent_directory(path)
+
+
 def _inspect_legacy_capped_active(path: Path, info):
     with _open_capped_file(path, info) as handle:
         data = handle.read()
@@ -824,8 +850,8 @@ def _append_jsonl_capped_unlocked(
 def _stage_capped_file(path: Path, data: bytes, *, private: bool) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o600 if private else 0o666), "wb") as handle:
-        if private:
-            os.chmod(path, 0o600)
+        if private and hasattr(os, "fchmod"):
+            os.fchmod(handle.fileno(), 0o600)
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
