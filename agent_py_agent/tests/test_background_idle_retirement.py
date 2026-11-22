@@ -33,6 +33,7 @@ def idle_worker(business_host):
     host, actor = business_host
     host.config.background_agent_idle_retire_hours = 48
     host.config.max_background_agents = 1
+    host.config.max_background_agents_per_user = 1
     host.home_paths.owner_scheduler_dir = host.home_paths.owner_home_dir / "scheduler"
     host.idle_subagent_workspace = host.home_paths.owner_home_dir / "subagents"
     host.business_spaces_catalog = BusinessSpaceService(
