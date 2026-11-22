@@ -737,7 +737,11 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
         context.request_path, request_id, context.request,
         str(context.request.get("execution_attempt_id") or "").strip() or request_id,
     ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch)
-    from .request_worker import gateway_conversation_execution_identity, request_conversation_key
+    from .request_worker import (
+        gateway_conversation_execution_identity,
+        request_conversation_key,
+        request_user_key,
+    )
 
     execution_identity = gateway_conversation_execution_identity(context.request)
     config = getattr(agent, "config", None)
@@ -762,8 +766,10 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
             interrupt_check=is_interrupted,
             runtime_facts={"execution_source": "gateway", "request_id": request_id},
             recover_same_task_only=True,
-            acquire_transition=partial(_pinned_lane_acquire, transition, thread_id, execution_identity,
-                                       expected_conversation_key=request_conversation_key(context.request)),
+            acquire_transition=partial(
+                _pinned_lane_acquire, transition, thread_id, execution_identity,
+                expected_scope=(request_user_key(context.request), request_conversation_key(context.request)),
+            ),
             carries_user_input=True,
             wait_seconds=GATEWAY_CLAIM_WAIT_SECONDS,
             on_refused=partial(_gateway_lane_refused, context, thread_id),
@@ -776,11 +782,12 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
 #   权威仍是 claim 文件），后继在本请求终态前只能留在 inbox，不占准入名额。
 # 函数用途: 领取会话车道并在成功后登记会话钉住。
 def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, phase: str, operation,
-                         *, expected_conversation_key: str):
+                         *, expected_scope: tuple[str, str]):
     from .request_worker import (
         gateway_conversation_execution_identity,
         pin_gateway_conversation,
         request_conversation_key,
+        request_user_key,
     )
 
     with transition.scope(phase) as fresh:
@@ -789,7 +796,8 @@ def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, ph
         predecessor = gateway_runtime_recovery_predecessor(fresh, transition.request_id)
         binding = fresh.get("conversation_claim")
         outcome = fresh.get("execution_outcome")
-        if (predecessor and not (isinstance(outcome, dict) and outcome.get("status") == "unknown") and request_conversation_key(fresh) == expected_conversation_key
+        if (predecessor and not (isinstance(outcome, dict) and outcome.get("status") == "unknown")
+                and (request_user_key(fresh), request_conversation_key(fresh)) == expected_scope
                 and predecessor["lease_epoch"] < expected_identity["lease_epoch"]
                 and predecessor["execution_attempt_id"] != expected_identity["execution_attempt_id"]
                 and isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"

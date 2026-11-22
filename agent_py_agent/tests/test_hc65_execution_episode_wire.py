@@ -146,7 +146,9 @@ def test_gateway_history_exact_ready_revision_clears_legacy_anchor(gateway, tmp_
     agent = SimpleNamespace(conversation_store=store)
     context = GatewayAskRunContext(agent, request, claim.path, gateway.responses, request_id, None)
     conversation = SimpleNamespace(thread_id=thread_id, history_revision=store.messages.history_revision(thread_id))
-    request_execution._acknowledge_gateway_history_preparation(context, conversation)
+    with request_binding.gateway_conversation_execution_lane(context, thread_id) as lane:
+        assert lane is not None
+        request_execution._acknowledge_gateway_history_preparation(context, conversation)
     fresh = read_json_file(claim.path)
     assert "history_preparation_retry_count" not in fresh
     assert "history_preparation_first_deferred_at" not in fresh
