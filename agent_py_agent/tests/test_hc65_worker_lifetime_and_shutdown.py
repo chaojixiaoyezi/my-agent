@@ -189,13 +189,19 @@ def test_warm_worker_does_not_keep_creator_or_finished_item_context_alive():
         pool._executor.shutdown(wait=True)
 
 
-@pytest.mark.parametrize("termination_status,unfinished", [("stopped", False), ("stopped", True), ("failed", True)])
-def test_host_drain_observes_original_work_before_settling_model_ledger(monkeypatch, termination_status, unfinished):
+@pytest.mark.parametrize("termination_status,unfinished,planned_handover", [
+    ("stopped", False, False), ("stopped", True, False), ("failed", True, False), ("stopped", True, True),
+])
+def test_host_drain_observes_original_work_before_settling_model_ledger(
+    monkeypatch, termination_status, unfinished, planned_handover,
+):
     from agent_py_agent.agent.concurrency import restart_gate
     from agent_py_agent.agent.conversation import background_shutdown
     from agent_py_agent.agent.gateway_parts import request_worker
 
     stop_event = gateway_process._GatewayHostStop()
+    stop_event.planned_handover = planned_handover
+    natural_drain = termination_status == "stopped" and not planned_handover
     claim_ref = {"reason": "foreground_turn_unsettled", "ref": "request-1", "execution_attempt_id": "attempt-1",
                  "lease_epoch": 2, "side_effect_state": "unknown"}
     terminal_committed = threading.Event()
@@ -213,7 +219,7 @@ def test_host_drain_observes_original_work_before_settling_model_ledger(monkeypa
 
     def join(registered_request):
         assert registered_request is request and stop_event.is_set()
-        assert stop_event.cancel_active is (termination_status == "failed")
+        assert stop_event.cancel_active is (not natural_drain)
         order.append("join")
         if unfinished:
             return ["request"]
@@ -244,5 +250,11 @@ def test_host_drain_observes_original_work_before_settling_model_ledger(monkeypa
     context.process_started_at = 0
     report = gateway_process._cmd_gateway_run_cleanup(request)
     assert report["drain_complete"] is (not unfinished)
-    assert report["unresolved_operation_refs"] == ([claim_ref] if unfinished else [])
-    assert order == ["join", "snapshot", "settle"]
+    if unfinished and not natural_drain:
+        assert report["unresolved_operation_refs"] == [{
+            "reason": "foreground_turn_unsettled", "ref": "gateway_admission", "count": 1,
+        }]
+        assert order == ["join", "settle"]
+    else:
+        assert report["unresolved_operation_refs"] == ([claim_ref] if unfinished else [])
+        assert order == ["join", "snapshot", "settle"]
