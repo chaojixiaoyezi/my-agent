@@ -23,6 +23,7 @@ from ..io.readonly_sqlite import (
     _regular_identity,
     readonly_sqlite_connection,
 )
+from ..io.sqlite_pool import open_budgeted_sqlite
 
 _logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             os.chmod(path.name, 0o600, dir_fd=parent_fd, follow_symlinks=False)
             verify()
             timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else 5.0
-            db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout if blocking else 0.0)
+            db = open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=timeout if blocking else 0.0)
             verify()
             if _regular_identity(path) != identity:
                 raise ValueError("projection identity changed during connect")

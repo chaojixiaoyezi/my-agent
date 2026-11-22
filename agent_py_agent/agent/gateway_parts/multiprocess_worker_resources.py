@@ -2,6 +2,7 @@
 # 模块用途: 将共享scheduler数据库的existing-only初始化接到真实消费点。
 import sqlite3
 
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..scheduler.due_index import SchedulerDueIndex
 from ..user_space.worker_home import existing_resource
 from .multiprocess_bootstrap_resources import require_shared_resources
@@ -28,7 +29,11 @@ class WorkerSchedulerDueIndex(SchedulerDueIndex):
     # 函数用途: 为原scheduler索引操作提供mode=rw连接，不以缺库为新建许可。
     def _connect(self):
         self._require_existing()
-        conn = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        conn = open_budgeted_sqlite(self.path, self.path.as_uri() + "?mode=rw", uri=True, timeout=10.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000")
+            return conn
+        except BaseException:
+            conn.close()
+            raise

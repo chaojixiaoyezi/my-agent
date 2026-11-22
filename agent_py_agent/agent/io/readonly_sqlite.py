@@ -158,7 +158,11 @@ class ProjectionReadUnavailableError(OSError):
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0):
-    from .sqlite_pool import SQLITE_FDS_PER_CONNECTION_COUNT, reserve_sqlite_connection
+    from .sqlite_pool import (
+        SQLITE_FDS_PER_CONNECTION_COUNT,
+        physical_sqlite_close_confirmed,
+        reserve_sqlite_connection,
+    )
 
     check_io_deadline(deadline)
     path = Path(path).absolute()
@@ -201,10 +205,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 try:
                     db.close()
                 finally:
-                    try:
-                        sqlite3.Connection.in_transaction.__get__(db)
-                    except sqlite3.ProgrammingError:
-                        closed = True
+                    closed = physical_sqlite_close_confirmed(db)
     except (OSError, ValueError, sqlite3.Error) as exc:
         if caller_error:
             raise

@@ -60,6 +60,7 @@ from .common.nofollow_fs import read_text_beneath
 from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy, WakeSignal
 from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
+from .io.sqlite_pool import open_budgeted_sqlite
 from .io.sqlite_probe import _opened_sqlite_header, sqlite_readonly_probe_uri
 from .local_storage.owner_read_index import (
     OwnerReadIndex,
@@ -1365,11 +1366,11 @@ def _quiescent_probe_connection(owner_home: Path) -> Iterator[sqlite3.Connection
     address = sqlite_readonly_probe_uri(db_path)
     if not has_wal and not shm.exists():
         # 兼容冷 WAL 零旁文件合同：只借 SQLite 已管理的 FD 读头，DELETE 库仍保留正常读锁。
-        with closing(sqlite3.connect(address, uri=True, timeout=0.05)):
+        with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)):
             cold_wal = _opened_sqlite_header(db_path)[18:20] == b"\x02\x02"
         if cold_wal and not wal.exists() and not shm.exists():
             address += "&immutable=1"
-    with closing(sqlite3.connect(address, uri=True, timeout=0.05)) as conn:
+    with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         yield conn

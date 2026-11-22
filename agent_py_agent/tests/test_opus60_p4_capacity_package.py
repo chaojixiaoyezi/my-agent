@@ -182,7 +182,10 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
 
 
 def test_readonly_projection_shares_capacity_without_creating_sidecars(monkeypatch, tmp_path):
-    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+    from agent_py_agent.agent.io.readonly_sqlite import (
+        ProjectionReadUnavailableError,
+        readonly_sqlite_connection,
+    )
 
     monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
     path = tmp_path / "existing.sqlite"
@@ -208,3 +211,27 @@ def test_readonly_projection_shares_capacity_without_creating_sidecars(monkeypat
         assert _lanes() == before
     finally:
         close_runtime_connection(ordinary)
+
+
+def test_history_projection_read_attaches_original_short_close_without_side_effects(monkeypatch, tmp_path):
+    from agent_py_agent.agent.gateway_parts.request_context import _ledger_read_state
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "original-ledger.sqlite"
+    first = _open(path)
+    try:
+        first.execute("create table repairs(thread text)")
+        first.execute("create table coverage(thread text, identity text, cursor integer, stamp text)")
+        first.execute("insert into repairs values ('original')")
+        first.execute("insert into coverage values ('original', 'inode', 4, 'stamp')")
+        first.commit()
+        names = sorted(p.name for p in tmp_path.iterdir())
+        before = _lanes()
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+            _ledger_read_state(path, "original")
+        with sqlite_pool.sqlite_capacity_class("control"):
+            assert _ledger_read_state(path, "original") == (True, ("inode", 4, "stamp"))
+        assert _lanes() == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+    finally:
+        close_runtime_connection(first)
