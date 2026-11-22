@@ -88,17 +88,29 @@ def test_readiness_shard_count(workers, shards):
                and shard.wake_write.fileno() == -1 for shard in actual)
 
 
-def test_run_state_reflects_live_http_capacities(tmp_path):
-    with _make_server(128) as listener:
+def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    agent = SimpleAgent(AgentConfig(
+        my_agent_home=str(home), model_backend="echo", enable_plugins=False,
+        gateway_http_max_request_workers=128, gateway_http_control_lane_workers=2,
+    ), tmp_path / "workspace")
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    service = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
+    service.start()
+    try:
+        listener = service.server
+        listener_thread = service._thread
+        assert listener is not None and listener_thread is not None and listener_thread.is_alive()
         request = SimpleNamespace(
             context=SimpleNamespace(
-                paths=SimpleNamespace(root=tmp_path),
-                agent=SimpleNamespace(config=SimpleNamespace(), subagents=SimpleNamespace(workspace=tmp_path)),
+                paths=paths,
+                agent=agent,
                 config_path=tmp_path / "config", coordinator_worker_count=0,
                 log_start_offset_bytes=0, process_identity={}, process_started_at=1,
             ),
             requeued=0, failed=0, http_port=listener.server_port,
-            http_server=SimpleNamespace(server=listener),
+            http_server=service,
         )
         capacity = _build_run_state(request, 1)["http_capacity"]
         assert capacity["max_request_workers"] == 128
@@ -111,7 +123,6 @@ def test_run_state_reflects_live_http_capacities(tmp_path):
         assert capacity["gil_enabled"] is getattr(sys, "_is_gil_enabled", lambda: True)()
         assert capacity["free_threaded_build"] is bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
         assert _build_run_payload(request, 1)["http_capacity"] == capacity
-        paths = gateway_paths_from_root(tmp_path / "gateway")
         paths.root.mkdir(exist_ok=True)
         paths.state.write_text(json.dumps({"http_capacity": capacity}))
         *_, runtime = _gateway_status_from_files(request.context.agent, paths, True)
@@ -122,8 +133,13 @@ def test_run_state_reflects_live_http_capacities(tmp_path):
             gateway_heartbeat_load_error=None, http_capacity=runtime["http_capacity"],
         )
         assert _gateway_payload(status_context)["http_capacity"] == capacity
-        request.http_port = 0
-        assert _build_run_state(request, 1)["http_capacity"] == {}
+    finally:
+        service.stop()
+
+    assert service.server is None and listener.fileno() == -1
+    assert not listener_thread.is_alive()
+    assert _build_run_state(request, 1)["http_capacity"] == {}
+    assert _build_run_payload(request, 1)["http_capacity"] == {}
 
 
 def test_persisted_lane_delay_goes_into_its_request_stages(tmp_path, monkeypatch):
