@@ -440,10 +440,19 @@ class BusinessSpaceService:
         return self._transaction('spaces.update', {'space_id': space_id, **changes}, actor=actor,
             expected_revision=expected_revision, idempotency_key=idempotency_key, mutate=mutate)
 
-    def get(self, space_id: str, *, actor: object) -> dict:
+    def _read_authorized_space(self, space_id: str, *, actor: object) -> tuple[dict, dict]:
         params = validate_params('spaces.get', {'space_id': space_id})
         state = self.authorize_call('spaces.get', params, actor=actor)
-        row = self._space(state, space_id)
+        return self._space(state, space_id), state
+
+    def require_active_space_access(self, space_id: str, *, actor: object) -> None:
+        """核对当前空间及原读权限，不运行空间详情的展示投影。"""
+        row, _state = self._read_authorized_space(space_id, actor=actor)
+        if row['space_id'] != space_id or row['state'] != 'active':
+            raise BusinessError('RESOURCE_NOT_FOUND')
+
+    def get(self, space_id: str, *, actor: object) -> dict:
+        row, state = self._read_authorized_space(space_id, actor=actor)
         refs = [bid for bid, binding in state['bindings'].items() if binding['state'] == 'bound' and space_id in binding['space_ids']]
         if len(refs) > BUSINESS_LIST_MAX_ROWS:
             # 详情合同无分页字段，不能返回截断列表冒充完整反向关系；调用方改走interfaces.list。

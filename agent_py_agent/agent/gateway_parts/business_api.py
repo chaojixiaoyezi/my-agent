@@ -159,7 +159,7 @@ class _BusinessBackgroundService(BackgroundAgentService):
 
     # LLM: 上下文只保留本次发行身份，不写共享服务或扩张原Actor权限；完整宿主只属本次控制，调用结束即丢弃。
     # 函数用途: 为当前业务调用装配原后台服务和同一实时授权口。
-    def __init__(self, services, context, host=None, *, binding_id=None):
+    def __init__(self, services, context, host=None, *, binding_id=None, action: str | None = None):
         self.binding_id = binding_id
         super().__init__(services.host if host is None else host)
         self.services = services
@@ -169,6 +169,10 @@ class _BusinessBackgroundService(BackgroundAgentService):
         self.spaces = services.spaces
         self.call_context = context
         self.business_actor = services.actor(context)
+        self._projected_space_access = (action in _BUSINESS_VIEW_ACTIONS
+            and type(context.authorize) is _NativeOwnerAuthorization
+            and type(self.spaces) is BusinessSpaceService
+            and getattr(services.host, 'business_read_view', None) is not None)
 
     # LLM: 被动读取不构造Agent；运行详情只读同owner观察运行库，缺来源时沿原宿主路径失败而非伪报空闲。
     # 函数用途: 用规范只读RuntimeDB投影当前running claim的准确执行身份。
@@ -210,6 +214,9 @@ class _BusinessBackgroundService(BackgroundAgentService):
     def _space(self, space_id, actor):
         self._actor(actor)
         if space_id is None:
+            return None
+        if self._projected_space_access:
+            self.spaces.require_active_space_access(space_id, actor=self.business_actor)
             return None
         space = self.spaces.get(space_id, actor=self.business_actor)['space']
         if space['space_id'] != space_id or space['state'] != 'active':
@@ -319,7 +326,7 @@ class _BackgroundPort:
                 context.check(action, facts)
             if callable(context.actor_factory):
                 actor = context.actor_factory(action)
-            service = _BusinessBackgroundService(self.services, context, host=host)
+            service = _BusinessBackgroundService(self.services, context, host=host, action=action)
             call_entered = False
             try:
                 service._actor(actor)

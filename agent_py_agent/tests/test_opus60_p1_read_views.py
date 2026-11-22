@@ -396,6 +396,60 @@ def test_scoped_roster_checks_the_same_space_once_and_rechecks_on_next_read(tmp_
     assert purity.events == []
 
 
+def test_roster_space_gate_uses_canonical_space_and_both_original_acl_checks(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.business_access import BusinessActor, BusinessError
+    from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
+
+    home = tmp_path / "owner"
+    home.mkdir()
+    spaces = BusinessSpaceService(home, owner_id="current-owner", enabled=True)
+    owner = BusinessActor("current-owner", "current-session", spaces, lambda *_: True)
+    space_id = spaces.create({"name": "原规范空间"}, actor=owner, idempotency_key="fixture-space-create")['space_id']
+    space_views = []
+    original_view = spaces.space_view
+
+    def view(row, *, actor):
+        space_views.append(row['space_id'])
+        return original_view(row, actor=actor)
+
+    monkeypatch.setattr(spaces, 'space_view', view)
+    checked = []
+
+    def authorize(action, facts):
+        checked.append((action, facts))
+        return True
+
+    actor = BusinessActor("current-owner", "current-session", spaces, authorize)
+    original = spaces.state_path.read_bytes()
+    assert spaces.require_active_space_access(space_id, actor=actor) is None
+    assert checked == [('spaces.get', {'owner_id': 'current-owner', 'space_id': space_id})] * 2
+    assert space_views == []
+    assert spaces.get(space_id, actor=owner)['space']['space_id'] == space_id
+    assert space_views == [space_id, space_id], '原空间详情仍由自己的公开投影构建'
+
+    decisions = iter((True, False))
+    revoked = BusinessActor("current-owner", "current-session", spaces, lambda *_: next(decisions))
+    foreign = BusinessActor("foreign-owner", "current-session", spaces, lambda *_: True)
+    with pytest.raises(BusinessError, match='BUSINESS_ACCESS_DENIED'):
+        spaces.require_active_space_access(space_id, actor=revoked)
+    with pytest.raises(BusinessError, match='SPACE_SCOPE_MISMATCH'):
+        spaces.require_active_space_access(space_id, actor=foreign)
+    with pytest.raises(BusinessError, match='SPACE_NOT_FOUND'):
+        spaces.require_active_space_access('missing-space', actor=owner)
+    assert spaces.state_path.read_bytes() == original
+
+    catalog = json.loads(spaces.state_path.read_bytes())
+    catalog['spaces'][space_id]['state'] = 'archived'
+    gateway_io.write_json_file_atomic(spaces.state_path, catalog)
+    with pytest.raises(BusinessError, match='RESOURCE_NOT_FOUND'):
+        spaces.require_active_space_access(space_id, actor=owner)
+
+    spaces.state_path.write_text('{', encoding='utf-8')
+    with pytest.raises(BusinessError, match='STORE_UNAVAILABLE'):
+        spaces.require_active_space_access(space_id, actor=owner)
+    assert spaces.state_path.read_bytes() == b'{'
+
+
 def test_background_identity_checks_canonical_replacement_and_deletion_without_mutation(tmp_path, purity):
     from dataclasses import replace
 
