@@ -202,6 +202,26 @@ def test_stale_native_target_cannot_enqueue_after_retirement(idle_worker, ingres
     assert store.wakes.pending(limit=1) == []
 
 
+def test_native_message_to_suspended_background_retains_original_wake(idle_worker):
+    from agent_py_agent.agent.agent_core.orchestration.tools.send_session_message import (
+        _queue_and_wake,
+        _SendInput,
+    )
+
+    host, actor, service, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    stale = store.threads.require(identifier)
+    service.transition(identifier, "suspend", actor=actor, expected_revision=view["revision"],
+                       idempotency_key="suspend")
+    reply = _queue_and_wake(host, _SendInput(identifier, "暂停期间的新消息", "suspended-message"),
+                            sender_thread_id=actor.source_thread_id, target_thread=stale)
+    assert reply.ok
+    assert len(store.guidance.pending("thread", identifier, limit=1)) == 1
+    assert [wake.thread_id for wake in store.wakes.pending(limit=1)] == [identifier]
+    assert not retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
+
+
 def test_idle_partial_proof_reports_progress_after_releasing_admission(idle_worker):
     host, actor, _, view = idle_worker
     store = host.conversation_store

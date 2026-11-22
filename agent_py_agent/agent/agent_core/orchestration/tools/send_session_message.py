@@ -352,10 +352,6 @@ def _record_pair(store: object, sender_thread_id: str, target_thread_id: str) ->
 #   返回 wake_signal_id 供回执展示，不承诺目标已消费。
 # 函数用途: 目标会话仍活跃时发起一次来源明确的唤醒。
 def _maybe_wake(store: object, target_thread: object, sender_thread_id: str, message_key: str) -> str:
-    from ....conversation.background_team_lifecycle import background_identity_allows_work
-
-    if not background_identity_allows_work(target_thread):
-        return ""
     status = str(getattr(target_thread, "status", "") or "active").strip()
     if status != "active":
         return ""
