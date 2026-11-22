@@ -87,9 +87,13 @@ def test_gateway_provider_success_clears_old_persisted_budget_before_next_call(g
     claim = claim_request(gateway, _enqueue(gateway, request_id, active_turn_recovery=old, lease_epoch=1))
     request = read_json_file(claim.path)
     agent = SimpleNamespace(config=SimpleNamespace(provider_transient_turn_resume_max_count=2))
-    context = {"agent": agent, "request": request, "request_path": claim.path, "request_id": request_id}
+    response = {"kind": "ask", "ok": False, "error_code": "PROVIDER_UNAVAILABLE"}
+    context = {"agent": agent, "request": request, "request_path": claim.path, "request_id": request_id,
+               "response_path": gateway.responses / claim.path.name, "response": response}
     monkeypatch.setattr(request_execution, "_provider_retry_budget", lambda _agent: 101.0)
-    with request_execution._provider_retry_scope_for(context, request_eligible=lambda: True):
+    observed = {}
+
+    def ask(_ask_context):
         scope = current_provider_retry_scope()
         previous = scope.begin_call()
         assert 0 < scope.remaining() <= 30
@@ -110,9 +114,16 @@ def test_gateway_provider_success_clears_old_persisted_budget_before_next_call(g
         scope.note_failure(failed_at)
         error = ProviderTransientError("后续调用的受控供应商错误")
         scope.annotate(error, wait=0.1)
+        observed.update(identity=identity, failed_at=failed_at)
+        raise error
 
-    response = {"ok": False, "error_code": "PROVIDER_UNAVAILABLE"}
-    marker = request_execution._provider_transient_turn_resume_marker(agent, context, response, None, failure=error)
+    monkeypatch.setattr(request_execution, "_run_gateway_ask", ask)
+    with pytest.raises(ProviderTransientError) as raised:
+        request_execution._execute_gateway_request_body(context, None)
+    identity, failed_at = observed["identity"], observed["failed_at"]
+    marker = request_execution._provider_transient_turn_resume_marker(
+        agent, context, response, None, failure=raised.value)
+
     assert marker["resume_count"] == 1
     assert (marker["logical_call_id"], marker["episode_generation"]) == identity
     assert marker["first_failed_at"] == failed_at
