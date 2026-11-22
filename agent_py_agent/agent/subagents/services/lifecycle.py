@@ -408,18 +408,23 @@ class SubAgentLifecycleService:
     # LLM: 条件比较与窄 mutation 同在 creation guard；launch/attempt/status 三者匹配才写，停止后的回执不得重新标 running。
     # 函数用途: 两种后台执行方式共用一个启动记录写入口，保留新任务字段和新进程身份。
     def update_background_start(
-        self, run_id: str, update: BackgroundStartUpdate, *, channel_failure: bool = False,
+        self, run_id: str, update: BackgroundStartUpdate, *, channel_failure: bool = False, root_id: str = "",
     ) -> None:
-        from ..runner_start import assert_expected_runner_attempt
+        from ..runner_start import (
+            assert_expected_runner_attempt,
+            assert_runner_launch_root,
+            runner_launch_creation_guard,
+        )
         from ..task_control import task_control_blocks_execution
 
         manager = self.manager
-        with manager.creation_guard():
+        with runner_launch_creation_guard(manager, root_id):
             assert_expected_runner_attempt(manager, run_id, update.attempt_id, pending_only=update.replace_launch)
 
             # LLM: reducer 只读锁内最新 canonical 任务；抛错时不写文件，不能恢复旧 task 整体快照。
             # 函数用途: 原子校验这份回执的归属，并合并它负责的启动字段。
             def apply(task):
+                assert_runner_launch_root(task, root_id)
                 previous = (task.attributes or {}).get("background_start") or {}
                 if task_status_in(task.status, {"CANCELLED", "ABANDONED", "TAKEN_OVER"}):
                     raise RuntimeConflictError("任务已关闭，拒绝旧启动回执")

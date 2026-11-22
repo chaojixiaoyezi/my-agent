@@ -7,6 +7,16 @@ from .models import task_status_in
 from .process_control import background_start_record_stale, reclaim_background_start
 
 
+def runner_launch_creation_guard(manager: object, root_id: str):
+    """已知业务根共享项目屏障；未知或跨根批次沿用原项目排他。"""
+    return manager.root_creation_guard(root_id) if root_id else manager.creation_guard()
+
+
+def assert_runner_launch_root(task: object, root_id: str) -> None:
+    if root_id and getattr(task, "root_id", None) != root_id:
+        raise RuntimeConflictError("子代理的原业务根与启动锁范围不符")
+
+
 # LLM: 调用方持 creation guard；这里只确认原启动接纳尚属当前执行轮，不把启动回执当进程存活证明。
 #   宿主已死的旧启动（process_control.background_start_record_stale，与派工候选同一权威）不算现存接纳，并在锁内先收掉旧记录
 #   （lifecycle.update_background_start 不许 replace_launch 覆盖仍是 launching/running 的记录）：受管模式标成 reclaimed，
@@ -14,8 +24,11 @@ from .process_control import background_start_record_stale, reclaim_background_s
 #   能在 RuntimeDB 原子激活）；文件模式撤销旧预留（旧执行轮进放弃名单，旧宿主再也激活不了），随后重新预留。
 #   否则冻住的记录会被原样复用、什么都不派，永久卡住。
 # 函数用途: 重复创建或投递时复用仍在进行的后台接纳，避免为同一轮再开线程；宿主已死的旧启动不复用，并写盘收掉它的记录。
-def existing_runner_launch(manager: object, run_id: str, expected_attempt_id: str | None) -> bool:
+def existing_runner_launch(
+    manager: object, run_id: str, expected_attempt_id: str | None, *, root_id: str = "",
+) -> bool:
     task = manager.load(run_id)
+    assert_runner_launch_root(task, root_id)
     record = (task.attributes or {}).get("background_start") or {}
     if (task_status_in(task.status, {"DONE", "CANCELLED", "ABANDONED", "TAKEN_OVER"})
             or not record.get("launch_id") or record.get("status") not in {"launching", "running"}):
@@ -42,13 +55,14 @@ def existing_runner_launch(manager: object, run_id: str, expected_attempt_id: st
 # 函数用途: 在原写边界给排队工作绑定执行轮；合法时写pending，坏历史不改文件或数据库。
 def reserve_runner_start(
     manager: object, run_id: str, *, expected_attempt_id: str | None = None,
-    resume_user_stop: bool = False, launch_id: str = "",
+    resume_user_stop: bool = False, launch_id: str = "", root_id: str = "",
 ) -> str:
     from .recovery_eligibility import user_stopped_run_is_resumable
     from .services.lifecycle_runner_attempts import _assert_runner_attempt_start_allowed
 
-    with manager.creation_guard():
+    with runner_launch_creation_guard(manager, root_id):
         task = manager.load(run_id)
+        assert_runner_launch_root(task, root_id)
         _assert_runner_attempt_start_allowed(
             task, resumable_user_stop=resume_user_stop and user_stopped_run_is_resumable(task),
         )
@@ -65,6 +79,7 @@ def reserve_runner_start(
             # LLM: 原canonical锁内再核计数与停止资格，不能把creation锁前后的旧load当作写权；实际预留仍走原reducer。
             # 函数用途: 对最新文件任务验证后预留，拒绝时不写启动标记。
             def reserve(current):
+                assert_runner_launch_root(current, root_id)
                 _assert_runner_attempt_start_allowed(
                     current, resumable_user_stop=resume_user_stop and user_stopped_run_is_resumable(current),
                 )
