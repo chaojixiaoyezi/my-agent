@@ -490,11 +490,16 @@ def _promote_conversation_task_for_work_tool(
         if isinstance(attrs, dict)
         else ""
     )
+    from ..common.cancellation import ToolCancelled
     from ..conversation.task_promotion import promote_conversation_task_for_run
+    from ..runtime_db.recovery_guard import (
+        classify_sqlite_operational_error,
+        is_retryable_projection_read,
+    )
 
     try:
         promoted = promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
-    except (InterruptedError, KeyboardInterrupt):
+    except (InterruptedError, KeyboardInterrupt, ToolCancelled):
         return ToolHandlerOutcome(
             tool_name or "conversation_task_binding",
             False,
@@ -503,6 +508,9 @@ def _promote_conversation_task_for_work_tool(
             effect_outcome="not_started",
         )
     except Exception as exc:
+        # 这个步骤尚未进入工具处理器。交给原请求收口核已有账本，保留读取阶段和完整性事实。
+        if is_retryable_projection_read(exc) or classify_sqlite_operational_error(exc) == "integrity_review":
+            raise
         _LOGGER.warning("promote conversation task failed: %s", exc, exc_info=True)
         promoted = None
     if promoted is not None:

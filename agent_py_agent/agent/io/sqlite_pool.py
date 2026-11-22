@@ -128,6 +128,20 @@ class _Registry:
             retired += 1
         return retired
 
+    def evict_idle(self, *, lane, path=None):
+        """压力下只退一条同车道的空闲实体；在全局登记锁外关闭。"""
+        with self.lock:
+            groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
+            candidates = tuple(entry for group in groups for entry in group)
+        for entry in candidates:
+            with entry.lock:
+                if entry.closed or entry.leased or entry.capacity.lane != lane:
+                    continue
+                entry.closed = True
+            self.close(entry)
+            return True
+        return False
+
     def invalidate(self, state: _PathState) -> int:
         with state.lock:
             state.generation += 1
@@ -223,8 +237,10 @@ class _CapacityLedger:
 
     def _refusal(self, ticket, db_limit, process_limit, source_limit):
         backend, database, lane = ticket.backend, ticket.database, ticket.lane
-        if self.by_type[backend, lane] >= process_limit or self.by_db[backend, database, lane] >= db_limit:
-            return backend + "_connection_capacity"
+        if self.by_type[backend, lane] >= process_limit:
+            return backend + "_connection_capacity_process"
+        if self.by_db[backend, database, lane] >= db_limit:
+            return backend + "_connection_capacity_database"
         if ticket.source is not None and self.by_source[ticket.source, lane] >= source_limit:
             return backend + "_pool_capacity"
         if not ticket.fds:
@@ -304,32 +320,41 @@ class _CapacityLedger:
         with self.changed:
             return self.changed.wait_for(lambda: self.sequence != previous, timeout=timeout)
 
-    def has_waiters(self, database):
+    def waiter_refusal(self, database):
         with self.lock:
-            return database in self.waiters
+            queue = self.waiters.get(database)
+            return queue[0][1] if queue else None
 
     @contextmanager
-    def fifo_turn(self, database, deadline):
-        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+    def fifo_turn(self, database, deadline, refusal, *, cancellable=False):
+        from ..common.cancellation import register_cancellation_callback
+        from ..concurrency.interrupt import register_interrupt_wakeup
 
         ready = threading.Event()
         with self.lock:
             queue = self.waiters.setdefault(database, deque())
             if not queue:
                 ready.set()
-            queue.append(ready)
+            queue.append((ready, refusal.reason))
         try:
-            if not ready.wait(max(0.0, deadline - _now())):
-                raise RuntimeDatabaseDeferred("sqlite_connection_capacity")
+            remaining = max(0.0, deadline - _now())
+            if cancellable:
+                with register_interrupt_wakeup(ready), register_cancellation_callback(ready.set):
+                    acquired = ready.wait(remaining)
+                    check_read_cancelled()
+            else:
+                acquired = ready.wait(remaining)
+            if not acquired:
+                raise refusal
             yield
         finally:
             with self.lock:
-                first = queue[0] is ready
-                queue.remove(ready)
+                first = queue[0][0] is ready
+                queue.remove((ready, refusal.reason))
                 if not queue:
                     del self.waiters[database]
                 elif first:
-                    queue[0].set()
+                    queue[0][0].set()
 
     def release(self, ticket):
         with self.changed:
@@ -398,8 +423,79 @@ def reserve_connection(backend, database, *, db_limit, process_limit, fds, sourc
     if refusal:
         from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-        raise RuntimeDatabaseDeferred(refusal)
+        raise RuntimeDatabaseDeferred(refusal, effect_scope="database_connection_admission",
+                                      effect_outcome="not_started")
     return ticket
+
+
+SQLITE_CONNECTION_CAPACITY_REASONS = frozenset({
+    "sqlite_connection_capacity_process", "sqlite_connection_capacity_database",
+})
+SQLITE_READ_CAPACITY_REASONS = SQLITE_CONNECTION_CAPACITY_REASONS | {
+    "fd_reserve_exhausted", "control_fd_capacity", "renewal_fd_capacity",
+}
+
+
+def check_read_cancelled():
+    from ..common.cancellation import raise_if_cancelled
+    from ..concurrency.interrupt import is_interrupted
+
+    raise_if_cancelled()
+    if is_interrupted():
+        raise InterruptedError("SQLite projection read interrupted")
+
+
+def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
+    """沿原物理预算等真实归还；先试一次，零预算读保持非阻塞。"""
+    from ..common.cancellation import register_cancellation_callback
+    from ..concurrency.interrupt import register_interrupt_callback
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    path = _absolute(path)
+
+    def reserve():
+        check_read_cancelled()
+        if directory_fds:
+            return reserve_connection("projection_directory", path, fds=directory_fds,
+                                      db_limit=float("inf"), process_limit=float("inf"))
+        return reserve_sqlite_connection(path)
+
+    sequence = _CAPACITY.progress()
+    try:
+        return reserve()
+    except RuntimeDatabaseDeferred as initial:
+        if initial.reason not in SQLITE_READ_CAPACITY_REASONS:
+            raise
+        from .sqlite_scope import evict_idle_scope_connection
+
+        pressured_path = path if initial.reason == "sqlite_connection_capacity_database" else None
+        if not evict_idle_scope_connection(pressured_path):
+            _REGISTRY.evict_idle(lane=capacity_class(), path=pressured_path)
+        if _CAPACITY.progress() != sequence:
+            try:
+                return reserve()
+            except RuntimeDatabaseDeferred as refreshed:
+                refusal = refreshed
+        else:
+            refusal = initial
+        if deadline <= _now():
+            raise refusal from None
+    with (_CAPACITY.fifo_turn((path, "projection_directory") if directory_fds else path,
+                             deadline, refusal, cancellable=True),
+          register_interrupt_callback(_CAPACITY.note_progress),
+          register_cancellation_callback(_CAPACITY.note_progress)):
+        while True:
+            sequence = _CAPACITY.progress()
+            try:
+                return reserve()
+            except RuntimeDatabaseDeferred as error:
+                remaining = deadline - _now()
+                if error.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
+                    raise
+                ready = _CAPACITY.wait_for_progress(sequence, remaining)
+                check_read_cancelled()
+                if not ready:
+                    raise
 
 
 def reserve_sqlite_connection(path, *, fds=None):
@@ -769,7 +865,7 @@ class PooledSqlite:
         try:
             fresh = self._open(registry, state)
         except RuntimeDatabaseDeferred as error:
-            if error.reason == "sqlite_connection_capacity":
+            if error.reason in SQLITE_CONNECTION_CAPACITY_REASONS:
                 shared = self._take_shared_idle(registry, state, entry)
                 if shared is not None:
                     return shared, True
@@ -787,21 +883,25 @@ class PooledSqlite:
         entry = cache.get(key)
         if entry is not None and self._reuse(registry, state, entry):
             return entry, True
-        if not _CAPACITY.has_waiters(self.path):
+        queued_reason = _CAPACITY.waiter_refusal(self.path)
+        if queued_reason is None:
             try:
                 return self._open_or_share(registry, state, cache, key, entry)
             except RuntimeDatabaseDeferred as error:
-                if error.reason != "sqlite_connection_capacity":
+                if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS:
                     raise
+                refusal = error
+        else:
+            refusal = RuntimeDatabaseDeferred(queued_reason)
         deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
-        with _CAPACITY.fifo_turn(self.path, deadline):
+        with _CAPACITY.fifo_turn(self.path, deadline, refusal):
             while True:
                 sequence = _CAPACITY.progress()
                 try:
                     return self._open_or_share(registry, state, cache, key, entry)
                 except RuntimeDatabaseDeferred as error:
                     remaining = deadline - _now()
-                    if error.reason != "sqlite_connection_capacity" or remaining <= 0:
+                    if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS or remaining <= 0:
                         raise
                     if not _CAPACITY.wait_for_progress(sequence, remaining):
                         raise

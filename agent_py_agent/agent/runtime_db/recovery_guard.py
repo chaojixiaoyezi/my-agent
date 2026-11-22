@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 from contextlib import AbstractContextManager as ContextManager
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
@@ -37,8 +37,15 @@ class RuntimeDatabaseDeferred(sqlite3.OperationalError):
     code = "RUNTIME_DB_RECOVERY_DEFERRED"
     error_code = "RUNTIME_DB_RECOVERY_DEFERRED"
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, effect_scope="runtime_database", effect_outcome="unknown", retryable=None):
         self.reason = reason
+        self.effect_scope = effect_scope
+        self.effect_outcome = effect_outcome
+        self.retryable = self.status == "deferred" and (
+            reason not in {"physical_close_unconfirmed", "generation_lock_unavailable",
+                           "connection_generation_conflict", "recovery_intent_requires_original_controller"}
+            if retryable is None else retryable
+        )
         self.error_code = self.code
         super().__init__(self.code + ": " + reason)
 
@@ -50,6 +57,19 @@ class RuntimeDatabaseRecoveryRequired(RuntimeDatabaseDeferred):
     status = "requires_recovery"
     code = "RUNTIME_DB_RECOVERY_REQUIRED"
     error_code = "RUNTIME_DB_RECOVERY_REQUIRED"
+
+
+def is_retryable_projection_read(error: BaseException) -> bool:
+    """只允许推迟异常明确证明未开始的读阶段。"""
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+    return (
+        isinstance(error, (ProjectionReadUnavailableError, RuntimeDatabaseDeferred))
+        and error.retryable
+        and error.effect_scope == "projection_read"
+        and error.effect_outcome == "not_started"
+        and classify_sqlite_operational_error(error) != "integrity_review"
+    )
 
 
 def _runtime_sqlite_error_details(error: BaseException) -> dict[str, object]:
@@ -83,7 +103,14 @@ def classify_sqlite_operational_error(
     """只根据 SQLite 主结果码分类，恢复报告的 status 由原状态机决定。"""
     if isinstance(exc, RuntimeDatabaseDeferred) and hasattr(exc, "runtime_db_recovery"):
         return _sqlite_operational_classification(exc.runtime_db_recovery.get("error"))
-    return _sqlite_operational_classification(_runtime_sqlite_error_details(exc))
+    classification = _sqlite_operational_classification(_runtime_sqlite_error_details(exc))
+    cause = exc.__cause__
+    if (isinstance(exc, RuntimeDatabaseDeferred) and isinstance(cause, sqlite3.Error)
+            and _sqlite_operational_classification(_runtime_sqlite_error_details(cause)) == "integrity_review"):
+        return "integrity_review"
+    if isinstance(exc, RuntimeDatabaseDeferred) and not exc.retryable and classification == "bounded_backoff":
+        return "uncertain"
+    return classification
 
 
 def runtime_db_recovery_error(report: dict) -> RuntimeDatabaseDeferred:
@@ -176,7 +203,10 @@ def _lock_windows_generation(descriptor, *, exclusive, blocking):
 
 
 @contextmanager
-def runtime_db_generation_guard(path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True) -> ContextManager[None]:
+def runtime_db_generation_guard(
+    path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
+    readonly_parent_fd: int | None = None, readonly_existing: bool = False,
+) -> ContextManager[None]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
     owner = (os.getpid(), threading.current_thread())
@@ -206,7 +236,17 @@ def runtime_db_generation_guard(path: Path, *, exclusive: bool = False, blocking
         # 须等待而不是报 generation_busy。是否阻塞仍只由下面的 flock 按 blocking 决定。
         handle.lock.acquire()
         try:
-            descriptor = json_io._open_private_lock_descriptor(lock)
+            if readonly_existing:
+                # 只借已有门。只读路径不创建锁、不修权限，POSIX 从原受信父 FD 打开。
+                target = lock if readonly_parent_fd is None else lock.name
+                options = {} if readonly_parent_fd is None else {"dir_fd": readonly_parent_fd}
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                descriptor = os.open(target, flags, **options)
+                info = os.fstat(descriptor)
+                if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                    raise PermissionError("projection generation lock is not private")
+            else:
+                descriptor = json_io._open_private_lock_descriptor(lock)
             try:
                 if json_io.fcntl is not None:
                     mode = json_io.fcntl.LOCK_EX if exclusive else json_io.fcntl.LOCK_SH
@@ -217,7 +257,7 @@ def runtime_db_generation_guard(path: Path, *, exclusive: bool = False, blocking
                 raise RuntimeDatabaseDeferred("generation_busy") from error
         finally:
             handle.lock.release()
-        if not json_io._descriptor_matches_lock_path(descriptor, lock):
+        if not json_io._descriptor_matches_lock_path(descriptor, lock, directory_fd=readonly_parent_fd):
             raise RuntimeDatabaseDeferred("generation_lock_changed")
         if exclusive:
             state = [path, owner, descriptor, True]
@@ -247,13 +287,20 @@ def _records():
     return _CONNECTIONS.by_id, _CONNECTIONS.by_path
 
 
-def guarded_runtime_connect(path, connect):
+def guarded_runtime_connect(
+    path, connect, *, readonly_parent_fd=None, readonly_reservation=None, generation_present=True,
+):
     """在打开代次门和物理库前预约，并随原连接关闭证明归还。"""
     from ..io.sqlite_pool import reserve_sqlite_connection
 
-    capacity = reserve_sqlite_connection(_path(path))
+    readonly = readonly_reservation is not None
+    if not generation_present and not readonly:
+        raise ValueError("only an existing read-only projection may lack a generation sidecar")
+    capacity = readonly_reservation() if readonly else reserve_sqlite_connection(_path(path))
     try:
-        guard = runtime_db_generation_guard(path)
+        guard = (runtime_db_generation_guard(
+            path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
+        ) if generation_present else nullcontext())
         guard.__enter__()
     except BaseException:
         capacity.release()
@@ -270,7 +317,7 @@ def guarded_runtime_connect(path, connect):
             else:
                 capacity.opened()
                 try:
-                    _register_runtime_connection(path, unclosed, guard, capacity, idle=True)
+                    _register_runtime_connection(path, unclosed, guard, capacity, idle=True, readonly=readonly)
                 except RuntimeDatabaseDeferred as conflict:
                     error.sqlite_guard_error = conflict
                 raise
@@ -280,10 +327,10 @@ def guarded_runtime_connect(path, connect):
             capacity.release()
         raise
     capacity.opened()
-    return _register_runtime_connection(path, conn, guard, capacity)
+    return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly)
 
 
-def _register_runtime_connection(path, conn, guard, capacity, *, idle=False):
+def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, readonly=False):
     """工厂成功与初始化关闭失败共用同一物理寿命登记。"""
     by_id, by_path = _records()
     existing = by_id.get(id(conn))
@@ -296,7 +343,7 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False):
             raise RuntimeDatabaseDeferred("connection_generation_conflict")
         return conn
     record = dict(conn=conn, path=_path(path), guard=guard, pid=os.getpid(),
-                  thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity)
+                  thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity, readonly=readonly)
     by_id[id(conn)] = record
     by_path.setdefault(record["path"], {})[id(conn)] = record
     # 线程退出不是物理关闭证明，未确认的连接及容量保留。
@@ -358,7 +405,8 @@ def close_runtime_connection(conn):
 
 def record_runtime_corruption(conn):
     record = _records()[0].get(id(conn))
-    if record is not None and record["pid"] == os.getpid() and record["thread"] is threading.current_thread():
+    if (record is not None and not record["readonly"]
+            and record["pid"] == os.getpid() and record["thread"] is threading.current_thread()):
         request_runtime_db_recovery(record["path"], reason="sqlite_structural_error")
 
 
