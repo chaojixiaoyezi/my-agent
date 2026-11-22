@@ -305,6 +305,11 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False):
     return conn
 
 
+def offer_runtime_connection_cache(conn) -> bool:
+    record = _records()[0].get(id(conn))
+    return bool(record is not None and record.get("capacity") is not None and record["capacity"].offer_cache())
+
+
 def mark_runtime_connection_idle(conn, idle, detach=None):
     record = _records()[0].get(id(conn))
     if record is not None:

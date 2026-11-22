@@ -19,6 +19,7 @@ from ..runtime_db.recovery_guard import (
     close_runtime_connection,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
+    offer_runtime_connection_cache,
     request_runtime_db_recovery,
     retire_idle_runtime_connections,
     runtime_db_corruption_recovery_pending,
@@ -119,10 +120,6 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
 
 # 一个 WAL 库约三个句柄；每作用域八条仅限制闲置缓存，不是进程上限，也不限制在用的嵌套短连接。
 _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT = 8
-# 进程内全部作用域合计：单库已持有的受管连接达到此数后，该库新连接不再缓存（用完即关），不限制在用连接数。
-SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT = 16
-# 进程内受管 SQLite 连接合计达到此数后，任何库的新连接都不再缓存（用完即关）。
-SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT = 96
 
 
 # LLM: 每项只持有一条物理连接及打开时文件身份；在用时绝不能再次借出，避免内层提交外层事务。
@@ -132,6 +129,7 @@ class _ConnectionEntry:
     conn: sqlite3.Connection
     file_identity: tuple[int, int]
     in_use: bool = True
+    cacheable: bool = False
 
 
 # LLM: 复制Context不转移PID/Thread所有权或延长寿命；closed由创建者结束时永久置位，entries/uncached都由原scope回收。
@@ -208,15 +206,6 @@ def _retire_stale_entries(scope: _ConnectionScope) -> None:
             _discard_entry(scope, key)
 
 
-# LLM: 4.1 进程级预算：按代次门登记的本进程受管连接（含其它作用域与在用短连接）计数；到单库或合计上限就不再缓存，
-#   新连接改为用完即关，闲置 FD 随租期归还。只决定缓存与否，不拒绝、不等待，也不关闭别的作用域的连接。
-# 函数用途: 判断进程是否还容得下为该库再缓存一条连接。
-def _process_cache_room(path: Path) -> bool:
-    return sqlite_pool.sqlite_cache_has_room(
-        path, per_db=SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT, total=SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT,
-    )
-
-
 # LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满（本作用域或进程级预算）或同库正在用时退回短连接。
 # 函数用途: 找到或建立本作用域可独占借用的缓存项。
 def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], connect: Callable[[], sqlite3.Connection]) -> _ConnectionEntry | None:
@@ -230,7 +219,7 @@ def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], co
     if entry is not None:
         _discard_entry(scope, key)
     _retire_stale_entries(scope)
-    if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT or not _process_cache_room(key[2]):
+    if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT or not sqlite_pool.sqlite_cache_has_room(key[2]):
         return None
     before = _file_identity(key[2])
     conn = connect()
@@ -238,7 +227,7 @@ def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], co
     if after is None or (before is not None and before != after):
         _close_connection(conn)
         return None
-    entry = _ConnectionEntry(conn, after)
+    entry = _ConnectionEntry(conn, after, cacheable=offer_runtime_connection_cache(conn))
     scope.entries[key] = entry
     mark_runtime_connection_idle(conn, False,
         lambda: scope.entries.pop(key, None) if scope.entries.get(key) is entry else None)
@@ -255,7 +244,7 @@ def _release_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], en
     try:
         if entry.conn.in_transaction:
             entry.conn.rollback()
-        if not isinstance(entry.conn, TrackedSQLiteConnection):
+        if not entry.cacheable or not isinstance(entry.conn, TrackedSQLiteConnection):
             _discard_entry(scope, key)
             return
         # 业务捕获的语句错误也不能洗掉物理连接的失效事实。普通业务 ValueError

@@ -183,6 +183,15 @@ def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkey
 
 
 def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
+    # 保留高容量线程复用合同，默认较低的共用容量由 K01 饱和验证。
+    workers = 128
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_DB_COUNT", workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_PROCESS_COUNT", 2 * workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 2 * workers)
+    fds = sqlite_pool.connection_budget_snapshot()["fds"]
+    if fds["headroom"] is not None:
+        assert fds["headroom"] >= workers * sqlite_pool.SQLITE_FDS_PER_CONNECTION_COUNT + sqlite_pool.SQLITE_FD_RESERVE_COUNT
     index = SubagentRunIndex(tmp_path)
     sqlite_pool.invalidate(index.path)
     real_connect = sqlite3.connect
@@ -195,7 +204,6 @@ def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", observed_connect)
-    workers = 128
     ready = Barrier(workers)
 
     def checkouts():

@@ -7,10 +7,10 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary
@@ -27,6 +27,9 @@ SQLITE_CONNECTIONS_PER_PROCESS_COUNT = 128
 SQLITE_CONNECTIONS_PER_DB_COUNT = 24
 SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT = 8
 SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
+SQLITE_CACHE_PER_PROCESS_COUNT = 96
+SQLITE_CACHE_PER_DB_COUNT = 16
+SQLITE_POOLED_CAPACITY_WAIT_SECONDS = 0.5
 FD_SAMPLE_INTERVAL_SECONDS = 0.25
 
 # 4.1：当前执行段的容量类别；renewal/control 可动用保留的 FD 余量，ordinary 不能。
@@ -35,6 +38,8 @@ _CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
 _EXTERNAL_POOL_LOCK = threading.Lock()
 _EXTERNAL_POOLS = WeakSet()
 _ACTIVE_EXTERNAL_POOLS = set()
+_EXTERNAL_IDLE_CLOCK = None
+_EXTERNAL_IDLE_TICKET = None
 
 
 @dataclass(eq=False)
@@ -59,6 +64,7 @@ class _Entry:
     closed: bool = False
     idle_since: float = 0.0
     capacity: _ConnectionTicket | None = None
+    cache_kind: object = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -142,6 +148,7 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 
 def _after_fork() -> None:
     global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
+    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
@@ -149,6 +156,8 @@ def _after_fork() -> None:
     _EXTERNAL_POOL_LOCK = threading.Lock()
     _EXTERNAL_POOLS = WeakSet()
     _ACTIVE_EXTERNAL_POOLS = set()
+    _EXTERNAL_IDLE_CLOCK = None
+    _EXTERNAL_IDLE_TICKET = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -198,6 +207,11 @@ def capacity_class() -> str:
 class _CapacityLedger:
     def __init__(self):
         self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
+        self.sequence = 0
+        self.cached = Counter()
+        self.waiters = {}
+        self.cache_total = 0
         self.by_type = Counter()
         self.by_db = Counter()
         self.by_source = Counter()
@@ -263,8 +277,61 @@ class _CapacityLedger:
                 self.live_fd += ticket.fds
                 ticket.state = "open"
 
-    def release(self, ticket):
+    def offer_cache(self, ticket):
         with self.lock:
+            if ticket.cached:
+                return True
+            if (ticket.state != "open" or ticket.lane != "ordinary"
+                    or self.cache_total >= SQLITE_CACHE_PER_PROCESS_COUNT
+                    or self.cached[ticket.database] >= SQLITE_CACHE_PER_DB_COUNT):
+                return False
+            ticket.cached = True
+            self.cached[ticket.database] += 1
+            self.cache_total += 1
+            return True
+
+    def note_progress(self):
+        with self.changed:
+            self.sequence += 1
+            self.changed.notify_all()
+
+    def progress(self):
+        with self.lock:
+            return self.sequence
+
+    def wait_for_progress(self, previous, timeout):
+        with self.changed:
+            return self.changed.wait_for(lambda: self.sequence != previous, timeout=timeout)
+
+    def has_waiters(self, database):
+        with self.lock:
+            return database in self.waiters
+
+    @contextmanager
+    def fifo_turn(self, database, deadline):
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+        ready = threading.Event()
+        with self.lock:
+            queue = self.waiters.setdefault(database, deque())
+            if not queue:
+                ready.set()
+            queue.append(ready)
+        try:
+            if not ready.wait(max(0.0, deadline - _now())):
+                raise RuntimeDatabaseDeferred("sqlite_connection_capacity")
+            yield
+        finally:
+            with self.lock:
+                first = queue[0] is ready
+                queue.remove(ready)
+                if not queue:
+                    del self.waiters[database]
+                elif first:
+                    queue[0].set()
+
+    def release(self, ticket):
+        with self.changed:
             if ticket.state not in {"pending", "open"}:
                 return
             if ticket.state == "pending":
@@ -272,12 +339,17 @@ class _CapacityLedger:
             else:
                 self.live_fd -= ticket.fds
             ticket.state = "released"
+            if ticket.cached:
+                self._decrement(self.cached, ticket.database)
+                self.cache_total -= 1
             self._decrement(self.by_type, (ticket.backend, ticket.lane))
             self._decrement(self.by_db, (ticket.backend, ticket.database, ticket.lane))
             if ticket.source is not None:
                 self._decrement(self.by_source, (ticket.source, ticket.lane))
             if ticket.fds:
                 self._decrement(self.fd_by_lane, ticket.lane, ticket.fds)
+            self.sequence += 1
+            self.changed.notify_all()
 
     @staticmethod
     def _decrement(counter, key, amount=1):
@@ -289,7 +361,9 @@ class _CapacityLedger:
         with self.lock:
             return {"pending_open_fds": self.pending_fd, "tracked_fds": self.live_fd,
                     "fds_by_lane": {lane: self.fd_by_lane[lane] for lane in sorted(_CAPACITY_CLASSES)},
-                    "sqlite_by_lane": {lane: self.by_type["sqlite", lane] for lane in sorted(_CAPACITY_CLASSES)}}
+                    "sqlite_by_lane": {lane: self.by_type["sqlite", lane] for lane in sorted(_CAPACITY_CLASSES)},
+                    "sqlite_cached": self.cache_total,
+                    "sqlite_cached_by_db": {str(path): count for path, count in self.cached.items()}}
 
 
 @dataclass
@@ -301,6 +375,10 @@ class _ConnectionTicket:
     fds: int
     source: Hashable | None = None
     state: str = ""
+    cached: bool = False
+
+    def offer_cache(self):
+        return self.ledger.offer_cache(self)
 
     def opened(self):
         self.ledger.opened(self)
@@ -378,12 +456,12 @@ def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **opt
     return connection
 
 
-def sqlite_cache_has_room(path, *, per_db, total):
+def sqlite_cache_has_room(path):
     if capacity_class() != "ordinary":
         return False
     with _CAPACITY.lock:
-        return (_CAPACITY.by_type["sqlite", "ordinary"] < total
-                and _CAPACITY.by_db["sqlite", _absolute(path), "ordinary"] < per_db)
+        return (_CAPACITY.cache_total < SQLITE_CACHE_PER_PROCESS_COUNT
+                and _CAPACITY.cached[_absolute(path)] < SQLITE_CACHE_PER_DB_COUNT)
 
 
 def register_connection_pool(pool) -> None:
@@ -392,16 +470,57 @@ def register_connection_pool(pool) -> None:
 
 
 def retain_connection_pool(pool, *, active: bool) -> None:
+    global _EXTERNAL_IDLE_TICKET
+    canceled = None
     with _EXTERNAL_POOL_LOCK:
         if active:
             _ACTIVE_EXTERNAL_POOLS.add(pool)
         else:
             _ACTIVE_EXTERNAL_POOLS.discard(pool)
+            if not _ACTIVE_EXTERNAL_POOLS and _EXTERNAL_IDLE_TICKET is not None:
+                canceled, _EXTERNAL_IDLE_TICKET = _EXTERNAL_IDLE_TICKET[2], None
+    if canceled is not None:
+        canceled.cancel()
 
 
 def _external_pools():
     with _EXTERNAL_POOL_LOCK:
         return tuple(_EXTERNAL_POOLS)
+
+
+def schedule_external_pool_retirement(deadline: float) -> None:
+    """所有规模池共用一个到期任务，独立 worker 没有 Gateway 时也能回收。"""
+    from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+
+    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
+    with _EXTERNAL_POOL_LOCK:
+        pending = _EXTERNAL_IDLE_TICKET
+        if pending is not None and pending[0] <= deadline:
+            return
+        if _EXTERNAL_IDLE_CLOCK is None:
+            _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement")
+        clock = _EXTERNAL_IDLE_CLOCK
+        marker = object()
+        call = Context().run(DeferredCall, lambda: _retire_external_pools_due(marker))
+        _EXTERNAL_IDLE_TICKET = deadline, marker, call
+    if pending is not None:
+        pending[2].cancel()
+    clock.start(call, max(0.0, deadline - _now()))
+
+
+def _retire_external_pools_due(marker) -> None:
+    global _EXTERNAL_IDLE_TICKET
+    with _EXTERNAL_POOL_LOCK:
+        if _EXTERNAL_IDLE_TICKET is None or _EXTERNAL_IDLE_TICKET[1] is not marker:
+            return
+        _EXTERNAL_IDLE_TICKET = None
+    now = _now()
+    for pool in _external_pools():
+        pool.retire_idle(now)
+        deadline = pool.next_idle_deadline()
+        if deadline is not None:
+            # checkin 通知可能早于 SQLAlchemy 把连接放回空闲队列。
+            schedule_external_pool_retirement(max(deadline, now + FD_SAMPLE_INTERVAL_SECONDS))
 
 
 # 函数用途: 返回进程 FD 软上限；无上限或平台不支持时返回 None。
@@ -603,7 +722,7 @@ class PooledSqlite:
                 with state.lock:
                     if generation != state.generation:
                         raise sqlite3.OperationalError("SQLite pool generation changed during open")
-                    entry = _Entry(state, conn, identity, generation, capacity=capacity)
+                    entry = _Entry(state, conn, identity, generation, capacity=capacity, cache_kind=self._cache_kind)
                     registry.add(entry)
                 return entry
             except BaseException:
@@ -611,35 +730,80 @@ class PooledSqlite:
                 capacity.release()
                 raise
 
+    def _reuse(self, registry: _Registry, state: _PathState, entry: _Entry) -> bool:
+        with entry.lock:
+            if entry.leased or entry.closed:
+                return False
+            reusable = entry.identity == self._identity() and entry.generation == state.current_generation()
+            entry.leased = reusable
+            entry.closed = not reusable
+        if not reusable:
+            registry.close(entry)
+            return False
+        try:
+            if self._cached_schema_current(entry.conn):
+                return True
+        except BaseException:
+            self._release(registry, entry, keep=False)
+            raise
+        self._release(registry, entry, keep=False)
+        return False
+
+    def _take_shared_idle(self, registry, state, local_entry):
+        with registry.lock:
+            peers = tuple(registry.entries.get(self.path, ()))
+        for entry in peers:
+            if (entry is not local_entry and entry.cache_kind == self._cache_kind
+                    and entry.capacity.cached and self._reuse(registry, state, entry)):
+                return entry
+        return None
+
+    def _open_or_share(self, registry, state, cache, key, entry):
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+        if not sqlite_cache_has_room(self.path):
+            shared = self._take_shared_idle(registry, state, entry)
+            if shared is not None:
+                return shared, True
+        try:
+            fresh = self._open(registry, state)
+        except RuntimeDatabaseDeferred as error:
+            if error.reason == "sqlite_connection_capacity":
+                shared = self._take_shared_idle(registry, state, entry)
+                if shared is not None:
+                    return shared, True
+            raise
+        cacheable = (entry is None or entry.closed) and fresh.capacity.offer_cache()
+        if cacheable:
+            cache[key] = fresh
+        return fresh, cacheable
+
     def _acquire(self, registry: _Registry, state: _PathState) -> tuple[_Entry, bool]:
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
         cache = registry.cache()
         key = self.path, self._cache_kind
         entry = cache.get(key)
-        cacheable = sqlite_cache_has_room(self.path, per_db=16, total=96)
-        if entry is not None:
-            with entry.lock:
-                cacheable = cacheable and not entry.leased
-                reusable = (not entry.leased and not entry.closed and entry.identity == self._identity()
-                            and entry.generation == state.current_generation())
-                if reusable:
-                    entry.leased = True
-                retire = not entry.leased and not reusable and not entry.closed
-                if retire:
-                    entry.closed = True
-            if reusable:
-                try:
-                    if self._cached_schema_current(entry.conn):
-                        return entry, cacheable
-                except BaseException:
-                    self._release(registry, entry, keep=False)
+        if entry is not None and self._reuse(registry, state, entry):
+            return entry, True
+        if not _CAPACITY.has_waiters(self.path):
+            try:
+                return self._open_or_share(registry, state, cache, key, entry)
+            except RuntimeDatabaseDeferred as error:
+                if error.reason != "sqlite_connection_capacity":
                     raise
-                self._release(registry, entry, keep=False)
-            elif retire:
-                registry.close(entry)
-        entry = self._open(registry, state)
-        if cacheable:
-            cache[key] = entry
-        return entry, cacheable
+        deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+        with _CAPACITY.fifo_turn(self.path, deadline):
+            while True:
+                sequence = _CAPACITY.progress()
+                try:
+                    return self._open_or_share(registry, state, cache, key, entry)
+                except RuntimeDatabaseDeferred as error:
+                    remaining = deadline - _now()
+                    if error.reason != "sqlite_connection_capacity" or remaining <= 0:
+                        raise
+                    if not _CAPACITY.wait_for_progress(sequence, remaining):
+                        raise
 
     @staticmethod
     def _release(registry: _Registry, entry: _Entry, *, keep: bool) -> None:
@@ -650,6 +814,8 @@ class PooledSqlite:
             closed = entry.closed
         if closed:
             registry.close(entry)
+        else:
+            _CAPACITY.note_progress()
 
     @contextmanager
     def checkout(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
