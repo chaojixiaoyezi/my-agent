@@ -423,27 +423,46 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
             return actual_requeue(context, paths, pending)
         monkeypatch.setattr(request_worker, '_requeue_history_preparation', stop_then_requeue)
     deferred = 0
-    for _ in range(6):
+    previous_pending = None
+    retries_deadline = time.monotonic() + 12
+    while deferred < 6:
+        assert time.monotonic() < retries_deadline, (request_id, previous_pending)
         step_start = len(steps)
-        _process_gateway_requests(agent, paths)
+        processed = _process_gateway_requests(agent, paths)
         if response.exists():
             break
+        pending = json.loads(request_path.read_text())
+        assert pending['status'] == 'pending' and pending['id'] == request_id
+        assert not pending.get('execution_attempt_id')
         preparation = steps[step_start:]
+        if not processed:
+            # 空的候选页或尚未到期不计为准备轮，也不能改写原请求或开始业务。
+            assert not preparation and not calls
+            if previous_pending is not None:
+                assert pending == previous_pending
+            time.sleep(min(.01, max(0, retries_deadline - time.monotonic())))
+            continue
+        assert processed == 1
         assert preparation and not any(step['business_started'] or step['ready'] for step in preparation)
         assert len(request_user_rows()) == baseline_user_count, '未就绪片不能追加新用户消息'
         for step in preparation:
             progress = step['progress']
             assert 0 < progress['cursor_after'] - progress['cursor_before'] <= 1024 * 1024
             assert progress['cursor_after'] <= progress['source_end']
-        pending = json.loads((paths.inbox / (request_id + '.json')).read_text())
-        assert pending['status'] == 'pending' and pending['id'] == request_id
         assert pending['deferred_reason'] == 'GATEWAY_HISTORY_INDEX_PENDING'
         assert _pending_request_entry_sort_key(_PendingGatewayRequest(paths.inbox / (request_id + '.json'), pending))[0] == 1
         assert not calls and not (paths.failed / (request_id + '.json')).exists()
         if named_audit:
             assert not [link for link in store.tasks.list(thread.thread_id) if link.work_name == '冷索引准备']
         deferred += 1
-        time.sleep(0.11)
+        assert pending['history_preparation_retry_count'] == deferred
+        if previous_pending is not None:
+            assert pending['lease_epoch'] > previous_pending['lease_epoch']
+        previous_pending = pending
+        delay = max(0, pending['not_before_at'] - time.time())
+        assert delay < retries_deadline - time.monotonic()
+        time.sleep(delay)
+    assert response.is_file(), (request_id, previous_pending)
     result = json.loads(response.read_text())
     if cancel_before_requeue:
         assert result['status'] == 'interrupted', result
