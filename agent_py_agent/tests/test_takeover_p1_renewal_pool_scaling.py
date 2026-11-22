@@ -31,22 +31,36 @@ def test_short_renewal_bursts_drain_on_same_worker_before_growth(monkeypatch):
     monkeypatch.setattr(lease_scheduler.LEASE_TICKS, "start", schedule)
 
     with _new_pool() as pool:
-        reused_workers = set()
+        born = []
+        start_worker = pool._start_worker
+
+        def observe_birth():
+            start_worker()
+            born.append(len(pool._threads))
+
+        monkeypatch.setattr(pool, "_start_worker", observe_birth)
+        previous_workers = set()
         for _ in range(3):
             # 固定到期批次，worker 在整个提交批之后才能领取。
             with pool._cv:
                 burst = [pool.try_submit("same-owner", threading.current_thread) for _ in range(10)]
                 assert pool.snapshot()["workers"] == 1
-            workers = [future.result(2) for future in burst]
-            reused_workers.update(workers)
-            assert len(reused_workers) == 1
-            _wait_until(lambda: pool.snapshot()["active"] == 0)
+            workers = {future.result(2) for future in burst}
+            assert len(workers) == 1, "同一到期批次使用了额外续租工位"
+            worker, = workers
+            assert worker not in previous_workers
+            previous_workers.add(worker)
+            # 全空的独立批次会物理退场。同一批仍必须只出生一个工位。
+            worker.join(2)
+            assert not worker.is_alive()
+            assert pool.snapshot()["workers"] == pool.snapshot()["active"] == 0
             assert len(deadlines) == 1
             callback, delay = deadlines.pop()
             assert 0 < delay <= lease_scheduler._LEASE_RENEW_SCALE_SECONDS * 1.01
             now[0] += delay
             callback.context.run(callback.fn)
-            assert pool.snapshot()["workers"] == 1
+            assert pool.snapshot()["workers"] == 0
+        assert born == [1, 1, 1]
         assert pool.snapshot()["queue_high_water"] == 10
 
 
@@ -72,14 +86,21 @@ def test_real_blocked_work_keeps_cross_owner_capacity_then_retires_surplus():
             others = [pool.try_submit(owner, str, owner) for owner in ("second-owner", "third-owner")]
         assert [future.result(2) for future in others] == ["second-owner", "third-owner"]
         assert not release.is_set()
+        _wait_until(lambda: pool.snapshot()["active"] == 8, limit=2)
         assert pool.snapshot()["workers"] == 9
-        assert pool.snapshot()["active"] == 8
+        with pool._cv:
+            cohort = tuple(pool._threads)
         release.set()
         assert [future.result(2) for future in slow] == list(range(8))
-        _wait_until(lambda: pool.snapshot()["workers"] == 1, limit=1.5)
-        _wait_until(lambda: pool.snapshot()["workers"] == 0, limit=3)
+        _wait_until(lambda: pool.snapshot()["workers"] == 0
+                    and all(not worker.is_alive() for worker in cohort), limit=1.5)
         state = pool.snapshot()
         assert state["min_workers"] == state["active"] == state["queued"] == state["owners"] == 0
+        restarted = pool.try_submit("later-owner", threading.current_thread).result(2)
+        assert restarted not in cohort
+        restarted.join(2)
+        assert not restarted.is_alive()
+        assert pool.snapshot()["workers"] == 0
     finally:
         release.set()
         pool.shutdown()
