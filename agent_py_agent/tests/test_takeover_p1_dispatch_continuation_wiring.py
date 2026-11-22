@@ -189,7 +189,7 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         loop.join(30)
         server.stop()
         assert not loop.is_alive()
-    assert not stop.foreground_blockers()
+        assert not stop.foreground_blockers()
 
 
 def test_positive_count_keeps_original_p6_request_pool(context):
