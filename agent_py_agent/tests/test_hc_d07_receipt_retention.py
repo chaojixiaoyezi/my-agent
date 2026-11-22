@@ -10,7 +10,7 @@ import pytest
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.tests.test_gateway_receipt_archive import _settled
 
 
@@ -153,7 +153,7 @@ def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path)
     os.link(index, draft)
     options = {'now': when, 'max_entries': 1, 'max_ms': 1000}
     policy = archive.GatewayReceiptStagingRetention(max_bytes=1)
-    with pytest.raises(DataCorruptionError):
+    with pytest.raises(ProjectionReadUnavailableError):
         archive.prune_gateway_receipt_staging_slice(paths, policy, **options)
     assert draft.read_bytes() == saved and index.read_bytes() == saved
     draft.unlink()
