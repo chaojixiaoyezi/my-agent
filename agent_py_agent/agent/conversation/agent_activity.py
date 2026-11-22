@@ -1574,6 +1574,20 @@ def reconcile_parent_capability_requests(workspace, parent_task_id, reason, requ
     return existing_capability_closeout_confirmed(workspace, parent_task_id, request_ids, selection_metadata=selection_metadata)
 
 
+def persist_creation_root_retirement_intent(workspace, task_store, link) -> None:
+    """在原 TaskLink 发布前保存维护定位。仅规范终态可授权删除。"""
+    from ..subagents.coordination import creation_root_sidecars_exist
+    from ..subagents.services.persistence.run_index import SubagentRunIndex
+
+    if workspace is None or not creation_root_sidecars_exist(workspace, link.task_id):
+        return
+    # 缺库不会从终态路径重建；有待退役资源时，提示提交失败由原状态更新调用方重试。
+    SubagentRunIndex(Path(workspace), read_only=True).readiness()
+    SubagentRunIndex(Path(workspace)).defer_creation_root_retirement(
+        link.task_id, link.thread_id, link.run_epoch, str(task_store.storage.root.resolve()),
+    )
+
+
 def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -> bool:
     """在原业务任务和项目屏障内核验关闭，清退不可再被旧等待者使用的创建锁。"""
     import sqlite3
@@ -1581,7 +1595,7 @@ def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -
 
     from ..common.json_io import locked_json_path
     from ..concurrency.lock_order import LockLevel
-    from ..subagents.coordination import creation_root_sidecars_exist, retire_subagent_creation_root
+    from ..subagents.coordination import retire_subagent_creation_root
     from ..subagents.services.persistence.run_index import (
         SubagentRunIndex,
         SubagentRunIndexUnavailable,
@@ -1602,13 +1616,9 @@ def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -
     except (OSError, SubagentRunIndexUnavailable):
         retired = False
     try:
-        if retired or not defer or not creation_root_sidecars_exist(workspace, link.task_id):
+        if retired or not defer:
             return retired
-        # 已登记项目的既有索引才承接维护提示。缺库不在任务返回路径重建。
-        SubagentRunIndex(Path(workspace), read_only=True).readiness()
-        SubagentRunIndex(Path(workspace)).defer_creation_root_retirement(
-            link.task_id, link.thread_id, link.run_epoch, str(task_store.storage.root.resolve()),
-        )
+        persist_creation_root_retirement_intent(workspace, task_store, link)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
         # 原任务终态已成立。索引、路径或锁不能核实则保留，不能回写终态。
         pass

@@ -1304,6 +1304,11 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         if str(link_current.status or "") == requested_status:
             already_satisfied = True
             return data
+        if (store._subagent_workspace is not None
+                and requested_status.strip().lower() in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES):
+            from .agent_activity import persist_creation_root_retirement_intent
+
+            persist_creation_root_retirement_intent(store._subagent_workspace, store, link_current)
         updated = True
         return replace(link_current, status=requested_status).to_dict()
 
