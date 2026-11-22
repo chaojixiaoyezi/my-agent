@@ -653,7 +653,7 @@ def dispatch_pending_requests(
     内部多进程模式由 admission_gate 接管准入(持久预留+盖章);默认 None 时进程内两层限流一字不变。"""
     ensure_gateway_folders(paths)
     if hold_reason:
-        requests, _ = _ready_dispatch_page(paths, scan_gate)
+        requests, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
         for request in requests:
             if request.busy:
                 continue
@@ -1096,7 +1096,12 @@ def _process_gateway_requests(
         if request.busy or _request_deferred_until_later(request):
             deferred_present = True
             continue
-        if _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload):
+        try:
+            claimed = _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload)
+        except GatewayLockDeadlineExpired:
+            deferred_present = True
+            continue
+        if claimed:
             processed += 1
     if scan_gate is not None:
         scan_gate.record_scan(paths.inbox, processed=processed, deferred_present=deferred_present)
