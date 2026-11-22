@@ -849,8 +849,10 @@ def _write_control_operation_json(path, payload, *, model_transaction=None, owne
         owner_management_source.commit_control_receipt(payload)
     elif model_transaction is None:
         from .durable_commit import control_receipt_durability
+        from .io import gateway_durability_write_scope
 
-        write_json_file_atomic(path, payload, durability=control_receipt_durability(payload))
+        with gateway_durability_write_scope(path, control_receipt_durability(payload)):
+            write_json_file_atomic(path, payload)
     else:
         from .multiprocess_local_control import _write_original_control_receipt
 

@@ -136,6 +136,19 @@ def validated_gateway_request_fingerprint(payload: dict, request_id: str) -> str
 
 # LLM: 兼容旧名称但不保留无栅栏写者；与原私有原子入口同编码，遇高代际在原文件锁内拒写。
 # 函数用途: 将旧直接写名称收敛到同一R1安全写入口。
+_GATEWAY_DURABILITY_WRITE = ContextVar[tuple[Path, str] | None]("gateway_durability_write", default=None)
+
+
+@contextmanager
+def gateway_durability_write_scope(path: Path, phase: str):
+    """保留原 writer 调用形状，耐久阶段只作用于当前同步调用的准确文件。"""
+    token = _GATEWAY_DURABILITY_WRITE.set((path, phase))
+    try:
+        yield
+    finally:
+        _GATEWAY_DURABILITY_WRITE.reset(token)
+
+
 def write_json_file(path: Path, payload: dict) -> None:
     write_json_file_atomic(path, payload)
 
@@ -177,6 +190,9 @@ def write_json_file_atomic(
         _mark_gateway_request_started()
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
+        scoped = _GATEWAY_DURABILITY_WRITE.get()
+        if not durability and scoped is not None and path == scoped[0]:
+            durability = scoped[1]
         if durability:
             from .durable_commit import durable_writer_options
 
