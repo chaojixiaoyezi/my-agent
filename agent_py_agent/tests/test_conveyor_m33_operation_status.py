@@ -32,9 +32,11 @@ from agent_py_agent.agent.gateway_parts.feishu_oauth_service import oauth_callba
 from agent_py_agent.agent.gateway_parts.turn_recovery_control import execute_turn_recovery_control
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.runtime_db.operation_index_maintenance import install_operation_index
 from agent_py_agent.agent.runtime_db.operation_reconciliation_authority import (
     equivalent_managed_unknown,
 )
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
 from agent_py_agent.agent.tooling.feishu_auth_tool import (
@@ -243,7 +245,7 @@ def test_unknown_oauth_failure_is_independent_of_exception_text():
 
 
 
-def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(ledger):
+def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_in_maintenance(ledger):
     repo, run, *_ = ledger
     request = SimpleNamespace(tool="fixture_write", args_hash="args-lookup",
                               idempotency_scope="operation", idempotency_namespace="test")
@@ -285,9 +287,20 @@ def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(l
         assert row["operation_id"] == "earlier-lexical-id"
         assert not index_exists(conn)
 
-    upgraded = RuntimeRepository(repo.db_path)
-    with upgraded._runtime_connection() as conn:
+    existing_writer = RuntimeRepository(repo.db_path)
+    with existing_writer._runtime_connection() as conn:
+        assert not index_exists(conn)
+        conn.execute("INSERT INTO metadata VALUES ('fixture-first-write', 'kept')")
+        conn.commit()
+        with pytest.raises(RuntimeDatabaseDeferred, match="generation_busy"):
+            install_operation_index(repo.db_path)
+        assert not index_exists(conn)
+
+    assert install_operation_index(repo.db_path) == "installed"
+    assert install_operation_index(repo.db_path) == "already_present"
+    with existing_writer._runtime_connection() as conn:
         assert index_exists(conn)
+        assert conn.execute("SELECT value FROM metadata WHERE key='fixture-first-write'").fetchone()[0] == "kept"
         instruction_batches = []
 
         def observe():
@@ -304,6 +317,7 @@ def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(l
         finally:
             conn.set_progress_handler(None, 0)
         assert len(instruction_batches) <= 1
+
 
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="requires free-threaded Python")
 def test_c128_operation_status(ledger, monkeypatch):

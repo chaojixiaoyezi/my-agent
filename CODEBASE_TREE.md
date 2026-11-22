@@ -1415,6 +1415,7 @@ agent_py_agent/
 ```text
 |-- agent_py_agent/agent/agent_core/runtime/minimal_tool_audit.py # 与聊天保存解耦的原owner最小工具事实
 |-- agent_py_agent/agent/runtime_db/operation_reconciliation_authority.py # 当前attempt只读核对接管和原操作CAS
+|-- agent_py_agent/agent/runtime_db/operation_index_maintenance.py # 停机窗口安装存量 RuntimeDB 工具去重索引
 |-- agent_py_agent/agent/tooling/feishu_cloud_recovery.py # 原写操作精确目标只读核验，不重复追加
 |-- agent_py_agent/agent/tooling/nested_dispatch.py # 原身份派生的有限只读工具派发
 |-- agent_py_agent/agent/tooling/program_data.py # 有界JSON引用与筛选去重统计分页

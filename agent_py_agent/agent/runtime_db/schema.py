@@ -145,6 +145,12 @@ TOOL_OPERATION_EQUIVALENT_UNKNOWN = (
     "THEN json_extract(outcome_json, '$.result.effect_outcome') END='unknown'))"
 )
 
+TOOL_OPERATION_EQUIVALENT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_tool_operations_equiv_unknown ON tool_operations"
+    f"(agent_run_id, operation_type, {', '.join(TOOL_OPERATION_EQUIVALENT_KEYS)}, created_at, operation_id) "
+    f"WHERE {TOOL_OPERATION_EQUIVALENT_UNKNOWN}"
+)
+
 
 _BASE_RUNTIME_SQL = (
     """
@@ -331,10 +337,6 @@ _BASE_RUNTIME_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_resource_mutations_attempt ON resource_mutations(attempt_id, state)",
     # 工具调用认领只看本 run 仍在 CLAIMED/EXECUTING 的少数行，不逐行检查本 run 的全部历史操作。
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_run_status ON tool_operations(agent_run_id, status)",
-    # 只索引仍可能进入核对的历史。新操作认领在写事务内按等价键找原记录。
-    "CREATE INDEX IF NOT EXISTS idx_tool_operations_equiv_unknown ON tool_operations"
-    f"(agent_run_id, operation_type, {', '.join(TOOL_OPERATION_EQUIVALENT_KEYS)}, created_at, operation_id) "
-    f"WHERE {TOOL_OPERATION_EQUIVALENT_UNKNOWN}",
     # PublishOperation（H.2/H.7）：staging→共享唯一通道；崩溃只允许落
     # COMMITTED 或 DIRTY/UNKNOWN，不能谎称原子成功。
     """
@@ -839,8 +841,12 @@ class RuntimeSchemaMixin:
         if schema_is_current(conn, fingerprint):
             conn.rollback()
             return False
+        new_database = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
         self._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
         self._apply_runtime_migrations(conn)
+        # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
+        if new_database:
+            conn.execute(TOOL_OPERATION_EQUIVALENT_INDEX_SQL)
         stamp_schema(conn, fingerprint)
         conn.commit()
         return True

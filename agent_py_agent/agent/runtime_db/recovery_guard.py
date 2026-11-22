@@ -231,7 +231,7 @@ def runtime_db_generation_guard(path: Path, *, exclusive: bool = False, blocking
             state[3] = False
             _EXCLUSIVE.reset(token)
         try:
-            if exclusive and completed:
+            if exclusive and completed and create_intent:
                 intent = _intent_path(path)
                 with json_io.locked_json_path(intent, blocking=False):
                     intent.unlink(missing_ok=True)
