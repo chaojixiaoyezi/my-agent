@@ -604,7 +604,7 @@ def test_published_pages_keep_generation_and_cursor_while_writer_holds_gate(tmp_
         (root / f"{name}.json").write_text(json.dumps(_make_task_payload(name, position)), encoding="utf-8")
     before = index.refresh_page(budget=RetentionScanBudget(128, 1048576, time.monotonic() + 5))
     assert before["coverage"] == "complete"
-    with locked_json_path(index.path), ThreadPoolExecutor(1) as readers:
+    with ThreadPoolExecutor(1) as readers, locked_json_path(index.path):
         schema_time = index.path.stat().st_mtime_ns
         first = readers.submit(index.page, projection_only=True, limit=1).result(timeout=1)
         assert first["coverage"] == "complete"
