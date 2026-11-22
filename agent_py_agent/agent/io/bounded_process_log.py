@@ -14,7 +14,6 @@ from pathlib import Path
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import read_bytes_beneath
-from ..tooling.process_output_capture import ProcessOutputCapture
 from ..tooling.process_pipe_pump import ProcessPipePump
 
 BOUNDED_STDIO_LIMIT_ENV = 'MY_AGENT_BOUNDED_STDIO_MAX_BYTES'
@@ -203,8 +202,14 @@ def bounded_stdio_from_environment():
 
             def collect():
                 try:
-                    # Windows 两流合一，继续使用原阻塞 reader。
-                    ProcessOutputCapture._read(capture, 'stdout', stream, blocking=True)
+                    # Windows 两流共用进程自己的阻塞读端，持续排空至真实 EOF。
+                    with stream:
+                        while data := stream.read(65536):
+                            capture.record_data('stdout', data)
+                except (OSError, ValueError) as error:
+                    capture.record_error('stdout', error)
+                else:
+                    capture.record_eof('stdout')
                 finally:
                     capture.close()
 
