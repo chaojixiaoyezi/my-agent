@@ -466,6 +466,7 @@ _RUNTIME_BOOL_FIELDS = (
     "conversation_terminal_tool_fold_enabled", "compact_recall_hint_enabled",
     "enable_subagents", "enable_self_learning", "enable_self_map", "self_learning_include_background",
     "audit_enabled", "gateway_edge_identity_required", "owner_epoch_fence_enabled",
+    "gateway_receipt_monthly_partitions",
 )
 
 

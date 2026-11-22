@@ -53,6 +53,14 @@ _HOST_CAPACITY_KEYS = frozenset({
     "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds", "gateway_http_birth_gate_timeout_seconds",
     "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes", "retention_scan_slice_ms",
     "memory_reference_pin_chunk_bytes",
+    "gateway_receipt_monthly_partitions",
+    "gateway_receipt_staging_retention_days",
+    "gateway_receipt_staging_max_entries",
+    "gateway_receipt_staging_max_bytes",
+    "gateway_inbox_owner_pending_limit",
+    "gateway_inbox_global_pending_limit",
+    "gateway_inbox_owner_pending_max_bytes",
+    "gateway_inbox_global_pending_max_bytes",
 })
 DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。

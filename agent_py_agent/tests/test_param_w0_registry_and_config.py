@@ -302,6 +302,73 @@ def test_host_capacity_keys_are_static_and_match_schema():
         "gateway_http_queue_timeout_seconds", "gateway_http_birth_gate_timeout_seconds",
         "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes",
         "retention_scan_slice_ms", "memory_reference_pin_chunk_bytes",
+        "gateway_receipt_monthly_partitions",
+        "gateway_receipt_staging_retention_days",
+        "gateway_receipt_staging_max_entries",
+        "gateway_receipt_staging_max_bytes",
+        "gateway_inbox_owner_pending_limit",
+        "gateway_inbox_global_pending_limit",
+        "gateway_inbox_owner_pending_max_bytes",
+        "gateway_inbox_global_pending_max_bytes",
     }
     assert expected == _HOST_CAPACITY_KEYS
     assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == _HOST_CAPACITY_KEYS
+
+
+@pytest.mark.parametrize(
+    ("key", "default", "override"),
+    [
+        ("gateway_receipt_monthly_partitions", False, True),
+        ("gateway_receipt_staging_retention_days", 0, 7),
+        ("gateway_receipt_staging_max_entries", 0, 11),
+        ("gateway_receipt_staging_max_bytes", 0, 65536),
+        ("gateway_inbox_owner_pending_limit", 32, 0),
+        ("gateway_inbox_global_pending_limit", 128, 19),
+        ("gateway_inbox_owner_pending_max_bytes", 16777216, 0),
+        ("gateway_inbox_global_pending_max_bytes", 67108864, 1024),
+    ],
+)
+def test_receipt_and_inbox_host_settings_load_and_are_model_read_only(tmp_path, key, default, override):
+    assert getattr(load_config(packaged_config_path()), key) == default
+    spec = parameter_registry()[key]
+    assert spec.default == default and spec.tier == "deployment"
+    assert not spec.writable and not spec.user_editable
+
+    cfg = tmp_path / "agent_config.yaml"
+    cfg.write_text(f"{key}: {json.dumps(override)}\n", encoding="utf-8")
+    actual = getattr(load_config(cfg), key)
+    assert type(actual) is type(default)
+    assert actual == override
+
+    invalid = ("yes-please", 1) if type(default) is bool else ("true", True)
+    cfg.write_text(f"{key}: {invalid[0]}\n", encoding="utf-8")
+    config = load_config(cfg)
+    assert getattr(config, key) == default
+    assert any(key in warning for warning in config.config_warnings)
+    with pytest.raises(ValueError, match=key):
+        replace(AgentConfig(), **{key: invalid[1]})
+    if type(default) is int:
+        with pytest.raises(ValueError, match=key):
+            replace(AgentConfig(), **{key: -1})
+
+
+def test_deployment_cli_refreshes_receipt_partition_policy_and_model_cannot_write(tmp_path):
+    from agent_py_agent.agent.settings.live_switches import refresh_live_switches
+    from agent_py_agent.cli.parser import main
+
+    key = "gateway_receipt_monthly_partitions"
+    cfg = tmp_path / "agent_config.yaml"
+    cfg.write_text(f"{key}: false\n", encoding="utf-8")
+    running = load_config(cfg)
+    refresh_live_switches(running)
+    assert running.gateway_receipt_monthly_partitions is False
+
+    model = changes.set_parameter(
+        key, "true", paths=changes.WritePaths(user_path=cfg), origin=changes.ChangeOrigin("model"),
+    )
+    assert (model["ok"], model["code"]) == (False, "PARAMETER_SOURCE_READ_ONLY")
+    assert cfg.read_text(encoding="utf-8") == f"{key}: false\n"
+    assert main(["--config", str(cfg), "config-set", key, "true"]) == 0
+    assert key in refresh_live_switches(running)
+    assert running.gateway_receipt_monthly_partitions is True
+    assert parameter_registry()[key].effect == "immediate"
