@@ -23,10 +23,10 @@ from agent_py_agent.agent.tooling import process_session_store as process_store_
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
 from agent_py_agent.tests.test_background_tick_cheap_checks import (
     _age_path,
+    _ProcessScanCounter,
     _repository,
     _reservation,
     _store_with_waiting,
-    _TransactionCounter,
     _wanting_ids,
     _write_store,
 )
@@ -75,11 +75,11 @@ def test_cached_process_directory_rechecks_link_through_original_transaction(tmp
     moved = store.root.with_name("moved-processes")
     store.root.replace(moved)
     store.root.symlink_to(moved.name, target_is_directory=True)
-    counter = _TransactionCounter()
-    counter.install(monkeypatch)
+    counter = _ProcessScanCounter(monkeypatch)
     records, errors = store.list_records(cheap_checks=True)
     assert len(records) == 1 and errors == []
-    assert counter.calls == 1
+    counter.assert_reads(1)
+    assert process_store_module._lookup_process_records_projection(store.root) is None
 
 
 def test_same_inode_same_size_coarse_timestamp_rewrite_is_read_in_guard_window(tmp_path, projections):

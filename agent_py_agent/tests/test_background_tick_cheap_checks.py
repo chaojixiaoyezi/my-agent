@@ -205,12 +205,33 @@ class _TransactionCounter:
         original = ProcessSessionStore.transaction
 
         @contextlib.contextmanager
-        def counting(self):  # noqa: ANN001
+        def counting(self, **kwargs):  # noqa: ANN001
             counter.calls += 1
-            with original(self) as transaction:
+            with original(self, **kwargs) as transaction:
                 yield transaction
 
         monkeypatch.setattr(ProcessSessionStore, "transaction", counting)
+
+
+class _ProcessScanCounter:
+    """只观察原扫描入口，同时核实读取从未领取写事务。"""
+
+    def __init__(self, monkeypatch) -> None:
+        self.budgets = []
+        self.writer = _TransactionCounter()
+        self.writer.install(monkeypatch)
+        scan = ProcessSessionTransaction.list_records
+
+        def counting(transaction, **budget):
+            self.budgets.append(budget["max_ms"])
+            return scan(transaction, **budget)
+
+        monkeypatch.setattr(ProcessSessionTransaction, "list_records", counting)
+
+    def assert_reads(self, count):
+        assert len(self.budgets) == count
+        assert all(0 < ms <= process_store_module._PROCESS_SESSION_SCAN_BASE_MS for ms in self.budgets)
+        assert self.writer.calls == 0
 
 
 def _prime_scheduler_hit(repository: SchedulerRepository, store_path: Path) -> tuple:
@@ -719,9 +740,29 @@ def test_process_projection_observes_write_delete_and_redo(tmp_path, process_pro
     receipt = _pending_stop(store, monkeypatch)
     redo = store.root / ".process-sessions.redo.json"
     assert redo.exists() and receipt.committed and receipt.recovery_required
+    before_redo = redo.read_bytes()
+    current_path = store.record_path("bg-redo")
+    before_current = current_path.read_bytes()
+    with monkeypatch.context() as patch:
+        writer = _TransactionCounter()
+        writer.install(patch)
+        rows, errors = store.list_records(**options)
+        assert writer.calls == 0
+    assert not rows and len(errors) == 1
+    error = errors[0]
+    assert (error["error_code"], error["coverage"], error["read_side_effects"]) == (
+        "PROCESS_SESSION_AUTHORITY_UNREADABLE", "partial", "none",
+    )
+    assert error["stage"] == "redo_pending"
+    assert error["committed"] is True and error["recovery_required"] is True
+    assert error["transaction_id"] == receipt.transaction_id
+    assert redo.read_bytes() == before_redo and current_path.read_bytes() == before_current
+
+    with store.transaction() as transaction:
+        assert transaction.load("bg-redo") == receipt.records[0]
+    assert not redo.exists()
     assert store.list_records(**options) == (list(receipt.records), [])
     assert all(row["stop_requested"] for row in receipt.records)
-    assert not redo.exists()
 
 
 def test_process_records_new_record_invalidates_cache(tmp_path, process_projections) -> None:
@@ -778,13 +819,13 @@ def test_process_records_trust_window_refuses_fresh_cache(
     _age_path(store.root)
     store.list_records(cheap_checks=True)  # 冷读 → 写缓存
 
-    counter = _TransactionCounter()
-    counter.install(monkeypatch)
+    counter = _ProcessScanCounter(monkeypatch)
     rows, errors = store.list_records(cheap_checks=True)
 
-    assert counter.calls == 1  # 窗口内 → 原路径
+    counter.assert_reads(1)  # 窗口内 → 追加一次有界只读核验
     assert errors == []
     assert _session_ids(rows) == ["bg-a"]
+    assert str(store.root) not in process_store_module._PROCESS_RECORDS_PROJECTION_CACHE
 
 
 def test_process_records_full_read_fallback_after_interval(
@@ -801,13 +842,12 @@ def test_process_records_full_read_fallback_after_interval(
         entry, verified_at=entry.verified_at - 61.0
     )
 
-    counter = _TransactionCounter()
-    counter.install(monkeypatch)
+    counter = _ProcessScanCounter(monkeypatch)
     store.list_records(cheap_checks=True)
-    assert counter.calls == 1
+    counter.assert_reads(1)
 
     store.list_records(cheap_checks=True)
-    assert counter.calls == 1  # 重核后立即恢复命中
+    counter.assert_reads(1)  # 重核后立即恢复命中
 
 
 def test_process_records_missing_dir_and_stat_failure_fall_back(
@@ -918,19 +958,28 @@ def test_process_records_late_publish_after_window_stays_uncached(
     assert not process_store_module.cache_entry_trustworthy(store.root.stat().st_mtime_ns)
 
     original = ProcessSessionTransaction.list_records
-    slept = {"done": False}
+    read_started_in_window = {"value": True}
+    scans = []
 
-    def slow(self):  # noqa: ANN001
-        records, errors = original(self)
-        if not slept["done"]:
-            slept["done"] = True
-            time.sleep(2.1)  # 模拟读取方暂停: 发布时已跨出 2 秒窗口
+    def within_window(mtime_ns):
+        return not read_started_in_window["value"]
+
+    def slow(transaction, **budget):
+        assert read_started_in_window["value"]
+        assert 0 < budget["max_ms"] <= process_store_module._PROCESS_SESSION_SCAN_BASE_MS
+        records, errors = original(transaction, **budget)
+        scans.append(budget["max_ms"])
+        # 模拟目录年龄越过信任窗，但整个读取仍在扫描墙钟预算内。
+        read_started_in_window["value"] = False
         return records, errors
 
+    monkeypatch.setattr(process_store_module, "cache_entry_trustworthy", within_window)
     monkeypatch.setattr(ProcessSessionTransaction, "list_records", slow)
+    writer = _TransactionCounter()
+    writer.install(monkeypatch)
     records, errors = store.list_records(cheap_checks=True)
     assert _session_ids(records) == ["bg-a"]
-    assert errors == []
+    assert errors == [] and len(scans) == 1 and writer.calls == 0
     assert len(process_store_module._PROCESS_RECORDS_PROJECTION_CACHE) == 0
 
 

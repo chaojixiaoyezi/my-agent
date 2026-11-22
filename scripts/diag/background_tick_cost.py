@@ -23,7 +23,10 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import RuntimeSchemaMixin
 from agent_py_agent.agent.scheduler import repository as scheduler_module
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
-from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+from agent_py_agent.agent.tooling.process_session_store import (
+    ProcessSessionStore,
+    ProcessSessionTransaction,
+)
 
 
 # LLM: 每个句柄只指向本次临时根；不构造SimpleAgent，不解析任何默认owner或私人凭据。
@@ -44,6 +47,7 @@ class _Counters:
     scheduler_reads: int = 0
     scheduler_read_bytes: int = 0
     process_transactions: int = 0
+    process_scans: int = 0
     wall_seconds: float = 0.0
     cpu_seconds: float = 0.0
     active: bool = False
@@ -89,12 +93,13 @@ def _build_stores(root: Path, owners: int, ledger_runs: int) -> list[_OwnerStore
     return stores
 
 
-# LLM: 只透明包装两个固定签名的读入口，finally恢复原对象；不修改生产文件或持久状态。
-# 函数用途: 在测量区间累计scheduler真实读取字节和process原事务进入次数。
+# LLM: 透明包装原读写入口，finally恢复原对象；不修改生产文件或持久状态。
+# 函数用途: 在测量区间累计scheduler真实读取字节和process只读扫描与写事务次数。
 @contextmanager
 def _observe_reads(counters: _Counters) -> Iterator[None]:
     read = scheduler_module._read_store_bytes
     transaction = ProcessSessionStore.transaction
+    scan = ProcessSessionTransaction.list_records
     runtime_connect = RuntimeSchemaMixin._runtime_connect
 
     # LLM: 完整物理连接返回后才安装trace；不替换工厂或参数，SQL口径不含连接初始化PRAGMA。
@@ -120,14 +125,20 @@ def _observe_reads(counters: _Counters) -> Iterator[None]:
         with transaction(store, wait_check=wait_check) as current:
             yield current
 
+    def counted_scan(transaction: ProcessSessionTransaction, **budget):
+        counters.process_scans += 1
+        return scan(transaction, **budget)
+
     scheduler_module._read_store_bytes = counted_read
     ProcessSessionStore.transaction = counted_transaction
+    ProcessSessionTransaction.list_records = counted_scan
     RuntimeSchemaMixin._runtime_connect = counted_runtime_connect
     try:
         yield
     finally:
         scheduler_module._read_store_bytes = read
         ProcessSessionStore.transaction = transaction
+        ProcessSessionTransaction.list_records = scan
         RuntimeSchemaMixin._runtime_connect = runtime_connect
 
 

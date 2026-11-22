@@ -41,6 +41,7 @@ def test_storage_diagnostic_measures_actual_calls_and_preserves_facts(tmp_path):
     assert off["scheduler_reads"] == on["scheduler_reads"] == 0
     assert off["scheduler_read_bytes"] == on["scheduler_read_bytes"] == 0
     assert off["process_transactions"] == on["process_transactions"] == 0
+    assert off["process_scans"] == on["process_scans"] == 0
     assert off["facts_sha256"] == on["facts_sha256"]
     assert all(row["wall_seconds"] > 0 and row["cpu_seconds"] >= 0 for row in (off, on))
 
@@ -56,17 +57,18 @@ def test_storage_diagnostic_observer_counts_real_cold_reads(tmp_path):
     scheduler = diagnostic.scheduler_module
     process = diagnostic.ProcessSessionStore
     runtime = diagnostic.RuntimeSchemaMixin
-    originals = (scheduler._read_store_bytes, process.transaction, runtime._runtime_connect)
+    scan = diagnostic.ProcessSessionTransaction
+    originals = (scheduler._read_store_bytes, process.transaction, scan.list_records, runtime._runtime_connect)
     cold = diagnostic._Counters()
     with diagnostic._observe_reads(cold):
         diagnostic._storage_round(stores, False)
     assert cold.scheduler_reads == 1 and cold.scheduler_read_bytes > 0
-    assert cold.process_transactions == 1
+    assert cold.process_scans == 1 and cold.process_transactions == 0
     before = diagnostic._facts(stores)
     warm = diagnostic._Counters()
     with diagnostic._observe_reads(warm):
         diagnostic._storage_round(stores, False)
         diagnostic._storage_round(stores, True)
-    assert warm.scheduler_reads == warm.scheduler_read_bytes == warm.process_transactions == 0
+    assert warm.scheduler_reads == warm.scheduler_read_bytes == warm.process_transactions == warm.process_scans == 0
     assert diagnostic._facts(stores) == before
-    assert originals == (scheduler._read_store_bytes, process.transaction, runtime._runtime_connect)
+    assert originals == (scheduler._read_store_bytes, process.transaction, scan.list_records, runtime._runtime_connect)
