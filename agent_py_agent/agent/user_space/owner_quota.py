@@ -754,11 +754,16 @@ class OwnerQuotaEnforcer:
             yield projection
 
 
-_INVALID_QUOTA_DISK_LIMIT_DETAIL = "quota.json 的 max_disk_mb 必须为非负整数。未写入，请修正该字段后重试。"
+_INVALID_QUOTA_DISK_LIMIT_DETAIL = "quota.json 的 max_disk_mb 必须是非负整数或兼容的整数字符串。未写入，请修正该字段后重试。"
 
 
 def parse_owner_quota_disk_mb(raw: object) -> int | None:
-    """已声明的配额只接受非负整数。调用者保留缺字段与错类型的区别。"""
+    """保留旧整数字符串。显式错误值和缺省由调用方分别处理。"""
+    if isinstance(raw, str):
+        try:
+            raw = int(raw)
+        except ValueError:
+            return None
     return raw if type(raw) is int and raw >= 0 else None
 
 

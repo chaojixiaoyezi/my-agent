@@ -9,12 +9,13 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.agent.user_space.owner_quota import (
     OwnerQuotaChange,
+    OwnerQuotaExceeded,
     OwnerQuotaUnavailable,
     owner_quota_enforcer_from_policy,
 )
 
 
-@pytest.mark.parametrize("disk_mb", [True, False, "0", "32", 1.0, 1.5, None, {}, [], -1])
+@pytest.mark.parametrize("disk_mb", [True, False, "", "one", "-1", "1.0", 1.0, 1.5, None, {}, [], -1])
 def test_present_invalid_disk_limit_is_unavailable_before_mutation(tmp_path, disk_mb):
     home = ensure_my_agent_home(tmp_path)
     policy = home.owner_quota_json
@@ -30,8 +31,12 @@ def test_present_invalid_disk_limit_is_unavailable_before_mutation(tmp_path, dis
     assert not target.exists()
 
 
-@pytest.mark.parametrize("form", ["missing_field", "missing_file", "integer_zero", "positive_integer"])
-def test_legacy_absence_zero_and_valid_finite_int_remain_available(tmp_path, form):
+@pytest.mark.parametrize(
+    ("form", "bytes_limit"),
+    [("missing_field", 0), ("missing_file", 0), (0, 0), (1, 2**20),
+     ("0", 0), ("1", 2**20), (2**100, 2**120), (str(2**100), 2**120)],
+)
+def test_legacy_absence_zero_and_valid_finite_limits_remain_available(tmp_path, form, bytes_limit):
     home = ensure_my_agent_home(tmp_path)
     policy = home.owner_quota_json
     current = json.loads(policy.read_text())
@@ -41,20 +46,25 @@ def test_legacy_absence_zero_and_valid_finite_int_remain_available(tmp_path, for
         current.pop("max_disk_mb")
         policy.write_text(json.dumps(current))
     else:
-        policy.write_text(json.dumps({**current, "max_disk_mb": int(form == "positive_integer")}))
+        policy.write_text(json.dumps({**current, "max_disk_mb": form}))
     gate = owner_quota_enforcer_from_policy(home.owner_home_dir)
     assert gate.policy_available
-    assert gate.max_bytes == (1024 * 1024 if form == "positive_integer" else 0)
+    assert gate.max_bytes == bytes_limit
     target = home.owner_home_dir / "candidate-bytes"
+    if bytes_limit:
+        with pytest.raises(OwnerQuotaExceeded):
+            with gate.reserve([OwnerQuotaChange(target, bytes_limit + 1)]):
+                target.write_bytes(b"must not write")
+        assert not target.exists()
     with gate.reserve([OwnerQuotaChange(target, 1)]) as projection:
-        assert bool(projection) == (form == "positive_integer")
+        assert bool(projection) == (bytes_limit > 0)
         target.write_bytes(b"x")
     assert target.read_bytes() == b"x"
 
 
 @pytest.mark.parametrize(
     ("parent_mb", "child_mb", "effective_mb", "has_quota_error"),
-    [(8, 0, 8, False), (8, 32, 8, False), (8, 1, 1, False),
+    [(8, 0, 8, False), ("8", "32", 8, False), (8, "1", 1, False),
      (8, True, 8, True), (True, 1, 1, True)],
 )
 def test_effective_owner_keeps_caps_and_reports_inherited_quota_failure(
