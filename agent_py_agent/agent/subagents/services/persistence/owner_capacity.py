@@ -473,7 +473,8 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
         return 0
     # 非请求项目由原有分页代次巡检核对。正常写者在本地提交前先通过 owner 库登记代次。
     fault = db.execute(
-        "SELECT path,issue FROM projects WHERE complete=0 AND capacity_slots IS NULL ORDER BY path LIMIT 1",
+        "SELECT path,issue FROM projects INDEXED BY projects_capacity_unproven "
+        "WHERE complete=0 AND capacity_slots IS NULL ORDER BY path LIMIT 1",
     ).fetchone()
     if fault:
         path, issue = fault
@@ -638,8 +639,9 @@ def _capacity_inventory_page(local, after):
     # 两个稀疏索引按同一个 seq 上界推进。封闭名单中未知项结项后的占用只会减少。
     rows = local.execute(
         "SELECT seq,done,error_type FROM ("
-        "SELECT seq,done,error_type FROM inventory WHERE done=0 AND seq>? ORDER BY seq LIMIT ?) "
-        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory "
+        "SELECT seq,done,error_type FROM inventory INDEXED BY inventory_remaining "
+        "WHERE done=0 AND seq>? ORDER BY seq LIMIT ?) "
+        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory INDEXED BY inventory_skipped "
         "WHERE done=1 AND error_type!='' AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
         (after, _MIGRATION_PAGE, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
     ).fetchall()
@@ -682,7 +684,8 @@ def _seed_project_capacity(projection, index):
     with index.connect(write=True) as local, projection.connect(write=True) as db:
         _register_project(db, project, generation)
         intents = db.execute(
-            "SELECT run_id,intent FROM occupancy WHERE project=? AND generation=? AND intent IS NOT NULL "
+            "SELECT run_id,intent FROM occupancy INDEXED BY occupancy_intents "
+            "WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, generation, _MIGRATION_PAGE),
         ).fetchall()
         for run_id, token in intents:
@@ -727,8 +730,10 @@ def _seed_project_capacity(projection, index):
         if seeded and cursor == -1:
             # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
             uncovered_prior = db.execute(
-                "SELECT 1 FROM occupancy WHERE project=? AND generation!=? AND active=1 "
-                "UNION ALL SELECT 1 FROM occupancy WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
+                "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
+                "WHERE project=? AND generation!=? AND active=1 UNION ALL "
+                "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
+                "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
                 (project, generation, project, generation),
             ).fetchone()
             bound = slots
