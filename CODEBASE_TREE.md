@@ -1,3 +1,18 @@
+## 2026-11-21 HC65 并发回归入口
+
+与冻结基线 `7b940d827` 相比，集成候选 `07818d3d4` 的生产模块继续沿原路径维护。以下入口记录新增或关键共享的行为回归。
+
+```text
+agent_py_agent/tests/
+|-- test_hc65_ready_input_fairness.py             # 就绪推进、物理槽和输入唤醒
+|-- test_hc65_tool_wait_notifications.py          # 工具完成、持久输入与取消唤醒
+|-- test_hc65_worker_lifetime_and_shutdown.py      # 工作池复用、空闲退休和自然退出
+|-- test_hc65_terminal_replay_and_request_episodes.py # 终态意图补交与连续请求预算
+|-- test_hc65_isolated_gateway_acceptance.py       # 隔离 Gateway、协议与 PTY 验收入口
+|-- test_tla_formal_state_machines.py              # 状态机有限域穷举
+`-- test_deterministic_simulation_replay.py        # 固定种子的 Gateway 和工作流回放
+```
+
 ## 2026-11-21 Gateway 空闲线程配置入口
 
 ```text
