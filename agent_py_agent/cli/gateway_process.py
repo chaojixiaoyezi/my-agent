@@ -1853,7 +1853,8 @@ def cmd_gateway_status(args) -> int:
     print(f"gateway status={status} pid={observed_pid} state={state_status}")
     print(f"  workspace={paths.root}")
     configured = getattr(agent.config, "gateway_worker_process_count", None)
-    observed = state.get("worker_count", 0) if state and "c_run_id" not in state else state.get("worker_count")
+    current_state = snapshot.state if pid is not None else {}
+    observed = current_state.get("worker_count", 0 if current_state and "c_run_id" not in current_state else None)
     print("  拓扑=" + json.dumps({
         "configured_worker_process_count": configured if type(configured) is int and configured >= 0 else None,
         "observed_state_worker_count": observed if type(observed) is int and observed >= 0 else None,
@@ -1894,7 +1895,7 @@ def _gateway_state_detail_for_display(running: bool, state: dict) -> dict:
     detail = dict(state)
     if not running and detail.get("status") == "running":
         detail["stale_state"] = True
-        detail["stale_state_reason"] = "pid_not_alive"
+        detail["stale_state_reason"] = "gateway_generation_not_observed"
     return detail
 
 

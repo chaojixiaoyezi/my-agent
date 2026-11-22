@@ -231,10 +231,12 @@ class TestCmdGatewayStatus:
 
     def test_gateway_status_marks_running_state_without_pid_as_stale(self, status_cli):
         paths, run = status_cli
-        paths.state.write_text('{"status": "running", "pid": 123}', encoding="utf-8")
+        paths.state.write_text('{"status": "running", "pid": 123, "worker_count": 23}', encoding="utf-8")
         out = run()
         assert "gateway status=stopped pid=none state=stale-running" in out
         assert '"stale_state": true' in out
+        assert '"stale_state_reason": "gateway_generation_not_observed"' in out
+        assert '"observed_state_worker_count": null' in out
 
     def test_gateway_status_counts_only_request_json_files(self, live_status):
         paths, run, state = live_status
