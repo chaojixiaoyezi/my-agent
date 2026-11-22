@@ -369,18 +369,22 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
     initial = (-math.inf, -1, -math.inf, "")
-    bound = after.queue if after and after.queue is not None else initial
-    owner_bound = after.owners if after and after.owners is not None else initial
+    # 某一路游标为 None 表示已读完本轮，等另一条路追齐后才重新从头观察。
+    bound = after.queue if after is not None else initial
+    owner_bound = after.owners if after is not None else initial
+    rows = []
     heads = []
     priority = []
     blocked = set()
     pins = {}
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if worker is None:
-            rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
+            if bound is not None:
+                rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
                   WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
                   ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
-            heads = db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
+            if owner_bound is not None:
+                heads = db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
                 FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
                 WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
                 ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
@@ -392,7 +396,8 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     (rank, current)))
             future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         else:
-            rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
+            if bound is not None:
+                rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
                 WHERE dirty=0 AND worker=? AND work_due<=? AND (work_due, rank, queued, name)>(?,?,?,?)
                 ORDER BY work_due, rank, queued, name LIMIT ?""", (worker, current, *bound, _PAGE + 1)).fetchall()
             priority.extend(db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
@@ -402,7 +407,10 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                                   WHERE dirty=0 AND worker=? AND work_due>?""", (worker, current)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        selected = list({row[0]: row for row in (*priority, *heads[:_PAGE], *rows[:_PAGE])}.values())[:_PAGE]
+        selected_by_name = {row[0]: row for row in priority}
+        owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2)
+        queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE)
+        selected = selected_by_name.values()
         if include_pins and selected:
             names = tuple(row[0] for row in selected)
             placeholders = ",".join("?" for _ in names)
@@ -432,14 +440,18 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
             stale.append(name)
             continue
         candidates.append((path, observed[1]))
-    queue_next = _next_cursor(rows)
-    owners_next = _next_cursor(heads)
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
     return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked), tuple(pins.values()))
 
 
-def _next_cursor(rows: list[tuple]) -> tuple[float, int, float, str] | None:
-    if len(rows) <= _PAGE:
-        return None
-    name, _, due, rank, queued = rows[_PAGE - 1]
-    return due, rank, queued, name
+def _include_ready_prefix(rows: list[tuple], selected: dict, *, capacity: int) -> tuple[float, int, float, str] | None:
+    """只越过本页实际选中的前缀，给队列与 owner 首项都预留扫描位。"""
+    previous = None
+    for row in rows:
+        name, _, due, rank, queued = row
+        if name not in selected:
+            if len(selected) >= capacity:
+                return previous
+            selected[name] = row
+        previous = due, rank, queued, name
+    return None

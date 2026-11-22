@@ -7,12 +7,11 @@ import heapq
 import itertools
 import logging
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
-from threading import Condition, Event
+from threading import Condition, Event, Thread
 
-from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
 from ..concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
@@ -28,7 +27,7 @@ from .queue_service import GatewayClaim
 _READ_RETRY_SECONDS = 0.05
 _DEADLINE_HEAP_SLACK = 16
 _RESUME_SUBMIT_RETRY_COUNT = 3
-_READY_DISPATCH_BATCH = 4
+_DUE_PROMOTION_BATCH = 4
 _OWNER_COMPLETED_BURST = 2
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
@@ -129,6 +128,14 @@ class _RequestContinuation:
     signalled: bool = False
     submit_failures: int = 0
     submit_retry_at: float = 0.0
+    create_steps: object = None
+    park_generation: int = 0
+    notified_generation: int = 0
+    wake_cleanup: object = None
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        return self.claim.request_id, self.claim.execution_attempt_id, self.claim.lease_epoch
 
     def _record(self, phase: str) -> bool:
         status = _record_model_wait(self.claim, self.parked.model_call_id, phase, shutdown=self.shutdown_requested)
@@ -162,7 +169,7 @@ class _RequestContinuation:
         self.outcome = True
         return True
 
-    def _prepare(self) -> bool:
+    def _prepare(self, *, may_start: bool) -> bool:
         self.retry_at = 0.0
         if isinstance(self.parked, ParkedFutureGroup):
             return self._prepare_tool_wait()
@@ -177,6 +184,8 @@ class _RequestContinuation:
             elif not _claim_matches(self.claim, report.payload) or report.payload.get("cancel_requested") is True:
                 self.interrupt.cancel()
         if not self.parked.started:
+            if not may_start:
+                return False
             self._release_physical_item()
             if not self.parked.started:
                 return False
@@ -195,20 +204,24 @@ class _RequestContinuation:
 
     def probe(self) -> bool:
         with continuation_interrupt_scope(self.interrupt):
-            return self._prepare()
+            return self._prepare(may_start=True)
 
     def advance(self) -> None:
         with continuation_interrupt_scope(self.interrupt), sqlite_connection_scope(True):
-            if self.parked is not None and not self._prepare():
+            if self.parked is not None and not self._prepare(may_start=False):
                 return
             outcome, self.outcome = self.outcome, None
             self.recorded_failure = False
+            if self.steps is None:
+                self.steps = self.create_steps()
+                self.create_steps = None
             self.parked = self.steps.send(outcome)
-            self._release_physical_item()
+            self.park_generation += 1
 
     def close(self) -> None:
         try:
-            self.context.run(self.steps.close)
+            if self.steps is not None:
+                self.context.run(self.steps.close)
         finally:
             close_continuation_interrupt(self.interrupt)
 
@@ -233,8 +246,10 @@ class _OwnerBodyQueue:
 class GatewayRequestContinuations:
     """活跃请求共享进程期限堆，原执行池分别推进探针片和业务片。"""
 
-    def __init__(self, executor, *, max_running=None, max_owner_running=None, ready_executor=None) -> None:
-        for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running)):
+    def __init__(self, executor, *, max_running=None, max_owner_running=None, ready_executor=None,
+                 max_ready_running=1, subscribe_parked=None) -> None:
+        for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running),
+                            ("max_ready_running", max_ready_running)):
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} 必须是正整数或 None")
         self._executor = executor
@@ -242,27 +257,34 @@ class GatewayRequestContinuations:
         self._max_running = max_running
         self._max_owner_running = max_owner_running
         self._body_running = 0
-        self._probe_running = False
+        self._max_ready_running = max_ready_running
+        self._subscribe_parked = subscribe_parked
+        self._probe_running = 0
+        self._probe_owner_running: dict[str, int] = {}
         self._owner_running: dict[str, int] = {}
         self._body_by_owner: dict[str, _OwnerBodyQueue] = {}
         self._eligible: OrderedDict[str, None] = OrderedDict()
         self._gate = Condition()
-        self._active: set[_RequestContinuation] = set()
-        self._ready = deque()
+        self._active: dict[tuple[str, str, int], _RequestContinuation] = {}
+        self._ready: dict[str, OrderedDict[_RequestContinuation, None]] = {}
+        self._ready_eligible: OrderedDict[str, None] = OrderedDict()
         self._deadlines: list[tuple[float, int]] = []
         self._timed: dict[int, _RequestContinuation] = {}
         self._sequence = itertools.count()
         self._observer = None
-        self._observer_at = None
         self._drained: Future = Future()
         self._draining = False
 
     def submit(self, claim: GatewayClaim, create_steps, *, owner_key="") -> Future:
-        continuation = _RequestContinuation(claim, create_steps(), owner_key)
+        continuation = _RequestContinuation(claim, None, owner_key, create_steps=create_steps)
         with self._gate:
+            original = self._active.get(continuation.key)
+            if original is not None:
+                return original.result
             if self._draining:
                 raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
-            self._active.add(continuation)
+            continuation.result.set_running_or_notify_cancel()
+            self._active[continuation.key] = continuation
             if self._eligible or not self._has_body_slot() or not self._owner_eligible(owner_key):
                 self._enqueue(continuation, "body")
                 self._schedule_observer()
@@ -295,13 +317,14 @@ class GatewayRequestContinuations:
     def drain(self) -> Future:
         with self._gate:
             self._draining = True
-            continuations = tuple(self._active)
+            continuations = tuple(self._active.values())
             for continuation in continuations:
                 continuation.shutdown_requested = True
             empty = not continuations
             self._schedule_observer()
         for continuation in continuations:
             continuation.interrupt.cancel()
+            self._signal(continuation, continuation.notified_generation)
         if empty:
             self._finish_drain()
         return self._drained
@@ -314,12 +337,16 @@ class GatewayRequestContinuations:
 
     def _finish(self, continuation, *, value=None, error=None) -> None:
         try:
-            continuation.close()
+            try:
+                if continuation.wake_cleanup is not None:
+                    continuation.wake_cleanup()
+            finally:
+                continuation.close()
         except BaseException as close_error:
             if error is None:
                 error = close_error
         with self._gate:
-            self._active.remove(continuation)
+            del self._active[continuation.key]
             self._release(continuation)
             self._clear_timer(continuation)
             drained = self._draining and not self._active
@@ -355,7 +382,7 @@ class GatewayRequestContinuations:
                           continuation.claim.request_id, type(error).__name__)
 
     def _advance(self, continuation, lane) -> None:
-        previous = continuation.parked
+        generation = continuation.park_generation
         runnable = completed = False
         try:
             if lane == "probe":
@@ -377,8 +404,12 @@ class GatewayRequestContinuations:
                 self._finish(continuation, error=error)
             return
         parked = continuation.parked
-        if parked is not previous:
-            parked.notify_when_ready(lambda: self._signal(continuation, parked))
+        try:
+            if continuation.park_generation != generation:
+                self._register_wake(continuation, parked)
+        except Exception as error:
+            self._defer_failed_slice(continuation, error)
+            return
         with self._gate:
             self._release(continuation)
             continuation.submit_failures = 0
@@ -387,41 +418,49 @@ class GatewayRequestContinuations:
             deadline = continuation.retry_at or (parked.deadline if continuation.outcome is None else None)
             if deadline is not None:
                 self._arm_timer(continuation, deadline)
-            if continuation.signalled:
-                self._enqueue(continuation, "probe")
-            elif runnable:
+            if runnable:
                 self._enqueue(continuation, "body", completed=completed)
+            elif continuation.signalled:
+                self._enqueue(continuation, "probe")
             self._schedule_observer()
 
-    def _signal(self, continuation, parked) -> None:
-        # Callback 可能来自中断登记锁，只做轻量入队，绝不在此调度或调用其它业务。
+    def _register_wake(self, continuation, parked) -> None:
+        if continuation.wake_cleanup is not None:
+            continuation.wake_cleanup()
+            continuation.wake_cleanup = None
+        generation = continuation.park_generation
         with self._gate:
-            if continuation not in self._active or continuation.parked is not parked:
+            continuation.notified_generation = generation
+            continuation.signalled = False
+
+        def wake():
+            self._signal(continuation, generation)
+
+        parked.notify_when_ready(wake)
+        if self._subscribe_parked is not None:
+            continuation.wake_cleanup = self._subscribe_parked(continuation.claim, parked, wake)
+        # 注册后再读取原领取与等待事实。只有探针车道会启动未发出的模型调用。
+        wake()
+
+    def _signal(self, continuation, generation) -> None:
+        # Callback 可能来自中断登记锁，只登记已发布代次并唤醒独立消费者。
+        with self._gate:
+            if (self._active.get(continuation.key) is not continuation or not generation
+                    or continuation.notified_generation != generation):
                 return
             continuation.signalled = True
-            self._enqueue(continuation, "probe")
-            self._schedule_observer()
+            if continuation.enqueued != "body":
+                self._enqueue(continuation, "probe")
+            self._gate.notify()
 
     def _schedule_observer(self) -> None:
-        delay = None
-        if self._active:
-            delay = self._timer_delay()
-            if ((self._ready and not self._probe_running)
-                    or (self._eligible and self._has_body_slot())):
-                delay = 0.0
-        if delay is None:
-            if self._observer is not None:
-                self._observer.cancel()
-                self._observer = self._observer_at = None
-            return
-        due = time.monotonic() + delay
-        if self._observer is not None:
-            if self._observer_at <= due:
+        if self._observer is None:
+            if not self._ready_eligible and not self._eligible and not self._deadlines:
                 return
-            self._observer.cancel()
-        call = contextvars.Context().run(DeferredCall, lambda: self._observe(call))
-        self._observer, self._observer_at = call, due
-        RUNTIME_DEADLINES.start(call, delay)
+            self._observer = Thread(target=contextvars.Context().run, args=(self._observe,),
+                                    name="gw-ready-consumer", daemon=True)
+            self._observer.start()
+        self._gate.notify()
 
     def _has_body_slot(self) -> bool:
         return self._max_running is None or self._body_running < self._max_running
@@ -434,7 +473,11 @@ class GatewayRequestContinuations:
         continuation.signalled = False
         continuation.running = lane
         if lane == "probe":
-            self._probe_running = True
+            self._probe_running += 1
+            owner = continuation.owner_key
+            self._probe_owner_running[owner] = self._probe_owner_running.get(owner, 0) + 1
+            if not self._owner_probe_eligible(owner):
+                self._ready_eligible.pop(owner, None)
         else:
             self._body_running += 1
             owner = continuation.owner_key
@@ -444,7 +487,15 @@ class GatewayRequestContinuations:
         lane = continuation.running
         continuation.running = ""
         if lane == "probe":
-            self._probe_running = False
+            self._probe_running -= 1
+            owner = continuation.owner_key
+            remaining = self._probe_owner_running[owner] - 1
+            if remaining:
+                self._probe_owner_running[owner] = remaining
+            else:
+                del self._probe_owner_running[owner]
+            if owner in self._ready and self._owner_probe_eligible(owner):
+                self._ready_eligible.setdefault(owner, None)
         elif lane == "body":
             self._body_running -= 1
             owner = continuation.owner_key
@@ -470,7 +521,9 @@ class GatewayRequestContinuations:
                 if not pending:
                     del self._body_by_owner[owner]
                     self._eligible.pop(owner, None)
-            self._ready.append(continuation)
+            self._ready.setdefault(owner, OrderedDict())[continuation] = None
+            if self._owner_probe_eligible(owner):
+                self._ready_eligible.setdefault(owner, None)
         else:
             pending = self._body_by_owner.get(owner)
             if pending is None:
@@ -481,12 +534,19 @@ class GatewayRequestContinuations:
                 self._eligible.setdefault(owner, None)
         continuation.enqueued = lane
 
+    def _owner_probe_eligible(self, owner) -> bool:
+        return self._probe_owner_running.get(owner, 0) < max(1, self._max_ready_running - 1)
+
     def _pick(self):
-        if not self._probe_running:
-            while self._ready:
-                continuation = self._ready.popleft()
-                if continuation.enqueued == "probe":
-                    return continuation, "probe"
+        if self._ready_eligible and self._probe_running < self._max_ready_running:
+            owner, _ = self._ready_eligible.popitem(last=False)
+            pending = self._ready[owner]
+            continuation, _ = pending.popitem(last=False)
+            if pending:
+                self._ready_eligible[owner] = None
+            else:
+                del self._ready[owner]
+            return continuation, "probe"
         if not self._has_body_slot():
             return None
         while self._eligible:
@@ -517,7 +577,9 @@ class GatewayRequestContinuations:
 
     def _timer_delay(self) -> float | None:
         now = time.monotonic()
-        while self._deadlines:
+        for _ in range(_DUE_PROMOTION_BATCH):
+            if not self._deadlines:
+                return None
             deadline, ticket = self._deadlines[0]
             if ticket in self._timed and deadline > now:
                 return deadline - now
@@ -526,22 +588,21 @@ class GatewayRequestContinuations:
             if continuation is not None:
                 continuation.timer = None
                 continuation.signalled = True
-                self._enqueue(continuation, "body" if continuation.parked is None else "probe")
-        return None
+                if continuation.enqueued != "body":
+                    self._enqueue(continuation, "body" if continuation.parked is None else "probe")
+        return 0.0 if self._deadlines else None
 
-    def _observe(self, call) -> None:
-        with self._gate:
-            if self._observer is not call:
-                return
-            self._observer = self._observer_at = None
-        for _ in range(_READY_DISPATCH_BATCH):
+    def _observe(self) -> None:
+        while True:
             with self._gate:
-                self._timer_delay()
+                if not self._active:
+                    self._observer = None
+                    return
+                delay = self._timer_delay()
                 ready = self._pick()
                 if ready is None:
-                    break
+                    self._gate.wait(delay)
+                    continue
                 continuation, lane = ready
                 self._reserve(continuation, lane)
             self._submit(continuation, lane)
-        with self._gate:
-            self._schedule_observer()
