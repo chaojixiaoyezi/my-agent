@@ -107,3 +107,21 @@ def test_large_finite_deadline_does_not_stop_other_runtime_waiters():
     finally:
         near.cancel()
         far.cancel()
+
+
+
+def test_quiescent_renewal_pool_releases_last_worker_and_accepts_next_lease():
+    pool = _FairRenewalExecutor(max_workers=9, owner_workers=8, max_queued=32, owner_queue=16, idle_seconds=30)
+    try:
+        first = pool.try_submit("first", lambda: threading.current_thread().name)
+        first_name = first.result(timeout=5)
+        deadline = time.monotonic() + 2
+        while pool.snapshot()["workers"]:
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        second = pool.try_submit("second", lambda: threading.current_thread().name)
+        second_name = second.result(timeout=5)
+        assert first_name.startswith("lease-renew") and second_name.startswith("lease-renew")
+        assert second_name != first_name
+    finally:
+        pool.shutdown()
