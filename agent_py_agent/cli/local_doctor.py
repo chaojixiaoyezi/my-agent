@@ -256,7 +256,7 @@ def rebuild_local_store(agent: SimpleAgent, *, sources: set[str], reset: bool = 
 
 # LLM: Suggestions may expose observation and repair commands, but child execution stays host-owned.
 # 函数用途: 根据本地健康事实给普通用户可执行建议，不要求用户手动催跑子代理。
-def build_status_suggestions(agent: SimpleAgent, payload: dict) -> list[str]:
+def build_status_suggestions(payload: dict) -> list[str]:
 
     suggestions: list[str] = []
     gateway = payload["gateway"]
@@ -270,12 +270,15 @@ def build_status_suggestions(agent: SimpleAgent, payload: dict) -> list[str]:
         suggestions.append("需要后台值班时运行 `my-agent gateway start`，或直接执行 `my-agent`。")
     if gateway["status"] == "stale":
         suggestions.append("gateway heartbeat 已过期：运行 `my-agent gateway restart --force`。")
-    if counts.get("failed", 0):
+    if archive_counts.get("failed", counts.get("failed", 0)):
         suggestions.append("gateway failed 队列非空：运行 `my-agent gateway logs` 和 `my-agent timeline --source-type gateway_request` 排查。")
-    if local_store["record_count"] == 0 and (_memory_record_count(agent) or agent.subagents.list_runs() or any(counts.values()) or any(archive_counts.values())):
+    coverage = payload.get("coverage", {})
+    if local_store["record_count"] == 0 and (
+        any(counts.values()) or any(archive_counts.values()) or payload["subagents"].get("summary", {}).get("total")
+    ):
         suggestions.append("LocalStore 为空但已有文件事实源：运行 `my-agent local-rebuild`。")
     if hot_count:
         suggestions.append("存在红灯 subagent：运行 `my-agent subagents-due-check` 查看事实；启动和可恢复重试由系统自动处理。")
-    if not payload["timeline"] and local_store["record_count"]:
+    if not payload["timeline"] and local_store["record_count"] and "timeline" not in coverage:
         suggestions.append("LocalStore 有记录但 timeline 为空：运行 `my-agent local-rebuild --reset` 从文件事实源重建事件索引。")
     return suggestions

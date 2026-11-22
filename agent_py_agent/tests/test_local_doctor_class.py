@@ -311,7 +311,6 @@ def test_rebuild_local_store_all_sources():
 
 def test_build_status_suggestions_gateway_stopped_with_requests():
     """测试 gateway 停止但队列有请求时的建议。"""
-    mock_agent = MagicMock()
     payload = {
         "gateway": {"status": "stopped", "request_counts": {"pending": 5}},
         "local_store": {"record_count": 10},
@@ -319,14 +318,13 @@ def test_build_status_suggestions_gateway_stopped_with_requests():
         "timeline": True,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("gateway start" in s for s in suggestions)
 
 
 def test_build_status_suggestions_stale_gateway():
     """测试 stale gateway 的建议。"""
-    mock_agent = MagicMock()
     payload = {
         "gateway": {"status": "stale", "request_counts": {}},
         "local_store": {"record_count": 10},
@@ -334,14 +332,13 @@ def test_build_status_suggestions_stale_gateway():
         "timeline": True,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("restart" in s for s in suggestions)
 
 
 def test_build_status_suggestions_failed_requests():
     """测试有失败请求时的建议。"""
-    mock_agent = MagicMock()
     payload = {
         "gateway": {"status": "running", "request_counts": {"failed": 3}},
         "local_store": {"record_count": 10},
@@ -349,31 +346,27 @@ def test_build_status_suggestions_failed_requests():
         "timeline": True,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("gateway logs" in s or "timeline" in s for s in suggestions)
 
 
 def test_build_status_suggestions_empty_local_store():
     """测试本地存储为空时的建议。"""
-    mock_agent = MagicMock()
-    mock_agent.subagents.list_runs.return_value = [MagicMock()]
-    mock_agent.memory.path = Path("/tmp/memory")
     payload = {
         "gateway": {"status": "stopped", "request_counts": {}},
         "local_store": {"record_count": 0},
-        "subagents": {"hot_count": 0},
+        "subagents": {"hot_count": 0, "summary": {"total": 1}},
         "timeline": True,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("local-rebuild" in s for s in suggestions)
 
 
 def test_build_status_suggestions_hot_subagents():
     """测试存在热子代理时的建议。"""
-    mock_agent = MagicMock()
     payload = {
         "gateway": {"status": "running", "request_counts": {}},
         "local_store": {"record_count": 10},
@@ -381,15 +374,13 @@ def test_build_status_suggestions_hot_subagents():
         "timeline": True,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("subagents-due-check" in s for s in suggestions)
 
 
 def test_build_status_suggestions_no_timeline():
     """测试无时间线但有记录时的建议。"""
-    mock_agent = MagicMock()
-    mock_agent.subagents.list_runs.return_value = []
     payload = {
         "gateway": {"status": "running", "request_counts": {}},
         "local_store": {"record_count": 100},
@@ -397,7 +388,7 @@ def test_build_status_suggestions_no_timeline():
         "timeline": None,
     }
 
-    suggestions = build_status_suggestions(mock_agent, payload)
+    suggestions = build_status_suggestions(payload)
 
     assert any("timeline" in s and "rebuild" in s for s in suggestions)
 

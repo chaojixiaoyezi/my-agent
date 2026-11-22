@@ -94,64 +94,34 @@ def test_pip_vcs_metadata_is_bound_to_this_install(runtime, monkeypatch):
     assert build.get_build_identity()['git_sha'] == 'd'*40
 
 
-@pytest.mark.parametrize('mode', ['current', 'legacy', 'wrong_pid', 'http_error'])
-def test_status_cli_reads_original_gateway_route_over_http(tmp_path, mode):
-    import os
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
+@pytest.mark.parametrize('mode', ['current', 'legacy', 'wrong_pid', 'wrong_birth'])
+def test_status_cli_reads_committed_gateway_build_identity(mode):
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.cli.local_commands import _read_gateway_build_identity
+    from agent_py_agent.cli.local_status_snapshot import _gateway_build_identity
 
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    paths.root.mkdir(parents=True)
-    paths.state.write_text(json.dumps({'pid': os.getpid(), 'status': 'running'}))
-    context = SimpleNamespace(paths=paths)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            assert self.path == '/status'
-            handle_status(self, context)
-
-        def _send_json(self, status, body):
-            # 原server响应产生后才做旧版/错进程运输刺激，客户端不得拿本地版本补齐。
-            if mode == 'legacy':
-                body.pop('build_identity', None)
-            elif mode == 'wrong_pid':
-                body['pid'] += 1
-            if mode == 'http_error':
-                status = 403
-            data = json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *_):
-            pass
-
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    worker = Thread(target=server.serve_forever)
-    worker.start()
-    try:
-        agent = SimpleNamespace(config=SimpleNamespace(gateway_port=server.server_port))
-        result = _read_gateway_build_identity(agent, os.getpid(), True)
-        if mode == 'current':
-            assert result['source'] == 'gateway_status'
-            assert result['version'] == build.get_build_identity()['version']
-            assert result['runtime_prefix'] == build.get_build_identity()['runtime_prefix']
-        else:
-            assert result['git_sha'] == 'unknown'
-            assert result['reason'] == {'legacy': 'server_build_identity_unavailable',
-                'wrong_pid': 'gateway_pid_mismatch', 'http_error': 'gateway_status_http_error'}[mode]
-            if mode == 'http_error':
-                assert result['http_status'] == 403
-    finally:
-        server.shutdown()
-        server.server_close()
-        worker.join()
+    birth = {'pid': 47, 'host_id': 'host-fixture', 'start_time': 612}
+    running = SimpleNamespace(pid=47, process_identity=birth)
+    state = {'pid': 47, 'status': 'running', 'process_identity': dict(birth),
+             'build_identity': build.get_build_identity()}
+    if mode == 'legacy':
+        del state['build_identity']
+    elif mode == 'wrong_pid':
+        state['pid'] += 1
+    elif mode == 'wrong_birth':
+        state['process_identity']['start_time'] += 1
+    result = _gateway_build_identity(state, running)
+    if mode == 'current':
+        assert result['source'] == 'gateway_state'
+        assert result['version'] == state['build_identity']['version']
+        assert result['runtime_prefix'] == state['build_identity']['runtime_prefix']
+    else:
+        assert result['git_sha'] == 'unknown'
+        assert result['reason'] == {
+            'legacy': 'server_build_identity_unavailable',
+            'wrong_pid': 'gateway_pid_mismatch',
+            'wrong_birth': 'gateway_generation_unverified',
+        }[mode]
 
 
 def _source_checkout(tmp_path, name):

@@ -191,7 +191,7 @@ def _interactive_command(argv: Sequence[str]) -> str:
     _, remaining = bootstrap.parse_known_args(list(argv))
     if not remaining:
         return "chat"
-    return remaining[0] if remaining[0] in {"chat", "resume"} else ""
+    return remaining[0] if remaining[0] in {"chat", "resume", "status"} else ""
 
 
 # LLM: 与路由预解析共用目录别名；只给无命令启动补chat，保留顶层显式目录字段与位置。
@@ -235,7 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if worker_code is not None:
         return worker_code
     interactive_command = _interactive_command(effective_argv)
-    if interactive_command:
+    if interactive_command in {"chat", "resume"}:
         parser = build_interactive_parser()
         args = parser.parse_args(_interactive_argv(effective_argv, interactive_command))
         args.app_scrollback = not bool(getattr(args, "plain", False))
@@ -245,6 +245,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # H3：在模型命令的沙箱里宿主状态只读，CLI 起不来时给结构化错误码（只看宿主设的标记和错误码，见 host_state_guard）。
     with host_state_read_only_guard():
+        if interactive_command == "status":
+            from .subcommands_basic import add_status_subcommand
+
+            # 内置诊断无需初始化任何配置扩展。参数仍由同一注册函数提供。
+            parser = _build_root_parser()
+            add_status_subcommand(parser.add_subparsers(dest="command"))
+            try:
+                args = parser.parse_args(effective_argv)
+                return args.func(args)
+            except SystemExit as exc:
+                return int(exc.code or 0)
+
         # BIZ-010: Help and version flags must succeed without loading external config.
         if _is_help_or_version_invocation(effective_argv):
             parser = build_parser(None)

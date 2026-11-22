@@ -3,7 +3,7 @@
 # 模块用途: 执行本地 CLI 命令并在一次性请求外层统一收口计时。
 from __future__ import annotations
 
-"""implements status, timeline, run, memory, local-search, local-doctor, and local-rebuild CLI commands.
+"""implements timeline, run, memory, local-search, local-doctor, and local-rebuild CLI commands.
 
 给人看的解释：
 这个文件只放和'本地状态/记忆/LocalStore'相关的命令。
@@ -11,38 +11,20 @@ from __future__ import annotations
 """
 
 import json
-import time
 from typing import Any
 
 from ..agent.agent_core.cli_run_conversation import (
     CliRunConversationPersistenceError,
 )
 from ..agent.backends import ProviderConfigurationError, ProviderRecoverableError
-from ..agent.gateway_parts import (
-    gateway_paths,
-    gateway_request_counts,
-    gateway_running,
-    recover_gateway_processing_requests,
-)
-from ..agent.gateway_parts.io import read_json_file, read_json_file_report
-from ..agent.gateway_parts.status_rendering import GATEWAY_STALE_SECONDS
-from ..agent.subagents.models import SubAgentBoardOptions
 from .common import format_local_time, int_arg_or_default, make_agent, resume_context_override
 from .delivery_contracts import delivery_contract_from_file
-from .local_doctor import build_status_suggestions
 from .local_repair_commands import (
     build_local_doctor_report,
     cmd_local_doctor,
     cmd_local_rebuild,
     rebuild_local_store,
 )
-from .local_status_payload import (
-    GatewayStatusRequest,
-    StatusPayloadContext,
-    build_status_payload,
-    resolve_gateway_status,
-)
-from .local_status_view import StatusPrintContext, print_status_human
 from .models import LocalSearchOptions, TimelineOptions
 from .run_output import (
     make_run_chunk_writer,
@@ -52,8 +34,6 @@ from .run_output import (
 )
 from .thinking_spinner import ThinkingSpinner
 
-# 参数减量第 3 批（2026-09-27）：这些命令的默认条数/预览字数不再是配置项；命令行显式 --limit / --preview-chars 仍优先。
-_CLI_STATUS_LIMIT = 5
 # timeline 默认最多返回 20 条，--limit 优先
 _CLI_TIMELINE_COUNT = 20
 # memory list 默认最多返回 20 条，--limit 优先
@@ -64,148 +44,6 @@ _CLI_MEMORY_SEARCH_COUNT = 5
 _CLI_LOCAL_SEARCH_COUNT = 5
 # 本地搜索命令结果预览 500 字符
 _CLI_LOCAL_SEARCH_PREVIEW_CHARS = 500
-
-
-def cmd_status(args) -> int:
-
-    agent = make_agent(args)
-    limit = int_arg_or_default(args, "limit", _CLI_STATUS_LIMIT)
-    paths = gateway_paths(agent)
-    local_stats = agent.local_store.stats()
-    board = agent.subagents.board.build_board(
-        options=SubAgentBoardOptions(
-            recent_limit=limit,
-            include_child_status_counts=False,
-        )
-    )
-    timeline = agent.local_store.timeline(limit=limit)
-    pid, alive = gateway_running(paths)
-    gateway_status, heartbeat_age, state_load_error, heartbeat_load_error, state_counts = _gateway_status_from_files(
-        agent, paths, alive,
-    )
-
-    active_work_summary = _detect_active_work_summary(agent)
-    request_counts = gateway_request_counts(paths, include_archives=False)
-    archive_request_counts = gateway_request_counts(paths, include_archives=True)
-    payload_ctx = StatusPayloadContext(
-        agent,
-        paths,
-        local_stats,
-        board,
-        timeline,
-        pid,
-        alive,
-        gateway_status,
-        heartbeat_age,
-        active_work_summary,
-        request_counts,
-        archive_request_counts,
-        state_load_error,
-        heartbeat_load_error,
-        unidentified_stale_attempts=state_counts["unidentified_stale_attempts"],
-        surviving_background_sessions=state_counts["surviving_background_sessions"],
-        http_capacity=state_counts.get("http_capacity"),
-    )
-    payload = build_status_payload(payload_ctx)
-    payload['gateway']['build_identity'] = _read_gateway_build_identity(agent, pid, alive)
-    payload["suggestions"] = build_status_suggestions(agent, payload)
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
-        return 0
-
-    print_ctx = StatusPrintContext(
-        agent, paths, local_stats, board, timeline, gateway_status, pid, alive, heartbeat_age, active_work_summary,
-        request_counts, archive_request_counts, payload["suggestions"], state_load_error, heartbeat_load_error,
-        unidentified_stale_attempts=state_counts["unidentified_stale_attempts"],
-        surviving_background_sessions=state_counts["surviving_background_sessions"],
-        gateway_build_identity=payload['gateway']['build_identity'],
-    )
-    print_status_human(print_ctx)
-    return 0
-
-
-def _read_gateway_build_identity(agent, pid, alive):
-    """有界只读正在回答的服务；不以本地CLI版本替代Gateway构建身份。"""
-    unknown = {'version': 'unknown', 'git_sha': 'unknown', 'runtime_prefix': 'unknown'}
-    if not alive or type(pid) is not int:
-        return {**unknown, 'status': 'unavailable', 'reason': 'gateway_not_running'}
-    import urllib.request
-    from urllib.error import HTTPError
-
-    from ..agent.common.authenticated_http import open_authenticated_request
-
-    try:
-        port = int(agent.config.gateway_port)
-        if not 0 < port < 65536:
-            raise ValueError('gateway port unavailable')
-        request = urllib.request.Request(f'http://127.0.0.1:{port}/status')
-        with open_authenticated_request(request, timeout=2) as response:
-            raw = response.read(1048577)
-        if len(raw) > 1048576:
-            raise ValueError('gateway status exceeds bounded response')
-        body = json.loads(raw)
-        if not isinstance(body, dict) or body.get('pid') != pid:
-            return {**unknown, 'status': 'unavailable', 'reason': 'gateway_pid_mismatch'}
-        identity = body.get('build_identity')
-        if not isinstance(identity, dict):
-            return {**unknown, 'status': 'unknown', 'reason': 'server_build_identity_unavailable'}
-        values = {key: value if isinstance(value := identity.get(key), str) and 0 < len(value) <= 4096 else 'unknown'
-                  for key in unknown}
-        return {**values, 'status': 'available', 'source': 'gateway_status'}
-    except HTTPError as exc:
-        status = exc.code
-        exc.close()
-        return {**unknown, 'status': 'unavailable', 'reason': 'gateway_status_http_error',
-                'error_type': 'HTTPError', 'http_status': status}
-    except (OSError, ValueError, TypeError) as exc:
-        return {**unknown, 'status': 'unavailable', 'reason': 'gateway_status_unavailable',
-                'error_type': type(exc).__name__}
-
-
-# LLM: status 的 Gateway 事实只来自 state.json/heartbeat.json 与进程存活；第五项是 state 里两个计数的投影：
-#   unidentified_stale_attempts（Gateway 启动写入，无 runner 身份、不自动结清的悬挂运行轮）和
-#   surviving_background_sessions（Gateway 停机写入，停机后仍在运行的后台进程会话）。只投影，不查 runtime.db、不结清、不停进程。
-# 函数用途: 读取 Gateway 状态文件，给 status 提供状态、心跳年龄、两份读取错误和两个提醒计数。
-def _gateway_status_from_files(agent, paths, alive: bool) -> tuple[str, float, dict | None, dict | None, dict[str, Any]]:
-    gateway_state_report = read_json_file_report(paths.state, context="cli.status.gateway_state.read")
-    heartbeat_report = read_json_file_report(paths.heartbeat, context="cli.status.gateway_heartbeat.read")
-    gateway_status, heartbeat_age = resolve_gateway_status(
-        GatewayStatusRequest(
-            alive=alive,
-            gateway_state=gateway_state_report.payload,
-            heartbeat=heartbeat_report.payload,
-            stale_seconds=GATEWAY_STALE_SECONDS,
-            now=time.time(),
-        )
-    )
-    counts = {
-        key: _state_count(gateway_state_report.payload, key)
-        for key in ("unidentified_stale_attempts", "surviving_background_sessions")
-    }
-    capacity = gateway_state_report.payload.get("http_capacity")
-    if isinstance(capacity, dict):
-        counts["http_capacity"] = capacity
-    return gateway_status, heartbeat_age, gateway_state_report.load_error, heartbeat_report.load_error, counts
-
-
-# LLM: 计数字段缺失、非法或状态文件读坏（payload 为空）都按 0，不抛错；status 是只读诊断，不能因一个计数字段失败。
-# 函数用途: 从 Gateway state 载荷里安全取一个非负整数计数。
-def _state_count(state: object, key: str) -> int:
-    if not isinstance(state, dict):
-        return 0
-    try:
-        return max(0, int(state.get(key) or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-# LLM: `status` is an explicit read-only diagnostic command. It always projects current durable
-# facts and must not share a toggle with TUI startup or perform recovery mutations.
-# 函数用途: 为 status 读取 Gateway、队列和子代理概况；是否查看由用户运行 status 本身决定。
-def _detect_active_work_summary(agent):
-    from ..agent.startup_recovery import detect_active_work
-
-    return detect_active_work(agent)
 
 
 def cmd_timeline(args) -> int:

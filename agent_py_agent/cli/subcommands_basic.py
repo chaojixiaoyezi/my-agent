@@ -44,13 +44,16 @@ def _add_context_bundle_command(sub: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=cmd_context_bundle, context_bundle_action="latest")
 
 
-def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
+def add_status_subcommand(sub: argparse._SubParsersAction) -> None:
     status = sub.add_parser("status", help="查看 my-agent 全局状态")
     status.add_argument("--limit", type=int, default=None, help="最多显示多少条 hot/recent/timeline 项；默认读配置")
     status.add_argument("--recent", action="store_true", help="显示最近子代理列表")
     status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    status.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_status"))
+    status.set_defaults(func=deferred_cli_handler(".local_status_snapshot", "cmd_status"))
 
+
+def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
+    add_status_subcommand(sub)
     timeline = sub.add_parser("timeline", help="查看本地事实源最近事件")
     timeline.add_argument("--limit", type=int, default=None, help="最多显示多少条事件；默认读配置")
     timeline.add_argument("--source-type", help="按来源过滤，如 gateway_request/subagent_run")

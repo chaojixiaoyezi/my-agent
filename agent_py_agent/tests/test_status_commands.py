@@ -18,41 +18,31 @@ import pytest
 from agent_py_agent.tests.support.ci_cli_owner_fixtures import isolated_cli_owner_paths
 
 
-@pytest.fixture(autouse=True)
-def _stub_active_work_projection(monkeypatch):
-    """这些测试聚焦 status 其他区块；活跃工作投影由 startup_recovery 专测覆盖。"""
-    from agent_py_agent.agent.startup_recovery import ActiveWorkSummary
-    from agent_py_agent.cli import local_commands
+def _status_fixture(tmp_path, *, json_mode=False):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.cli.common import make_lightweight_cli_agent_context
 
-    monkeypatch.setattr(
-        local_commands,
-        "_detect_active_work_summary",
-        lambda _agent: ActiveWorkSummary(),
-    )
-
-
-def _status_args(tmp_path: Path, *, json_mode: bool = False) -> MagicMock:
-    args = MagicMock()
-    args.config = str(tmp_path / "config.yaml")
-    args.limit = 5
-    args.recent = False
-    args.json = json_mode
-    return args
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "config.yaml"
+    config.write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\n'
+                      f'workspace_root: "{workspace}"\nagent_name: test_agent\n', encoding="utf-8")
+    args = SimpleNamespace(config=str(config), limit=5, recent=False, json=json_mode)
+    agent = make_lightweight_cli_agent_context(args)
+    return args, agent, gateway_paths(agent)
 
 
-def _status_mock_agent(tmp_path: Path) -> MagicMock:
-    mock_agent = MagicMock()
-    mock_agent.config.agent_name = "test_agent"
-    mock_agent.root = tmp_path
-    mock_agent.local_store.stats.return_value = {
-        "record_count": 100,
-        "event_count": 50,
-        "fts5_enabled": True,
-        "db_path": str(tmp_path / "store.db"),
-    }
-    mock_agent.subagents.board.build_board.return_value = MagicMock(summary={"total": 0}, hot_list=[], recent=[])
-    mock_agent.local_store.timeline.return_value = []
-    return mock_agent
+def _status_body(args, capsys):
+    from agent_py_agent.cli.local_status_snapshot import cmd_status
+
+    assert cmd_status(args) == 0
+    output = capsys.readouterr().out
+    return json.loads(output) if args.json else output
+
+
+def _status_write(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def test_gateway_status_renderer_keeps_archive_totals(tmp_path):
@@ -73,175 +63,58 @@ def test_gateway_status_renderer_keeps_archive_totals(tmp_path):
 
 
 class TestCmdStatus:
-    """测试 cmd_status 命令。"""
+    def test_status_basic(self, tmp_path, capsys):
+        args, _, _ = _status_fixture(tmp_path)
+        text = _status_body(args, capsys)
+        assert "MY-AGENT STATUS" in text and "agent=test_agent" in text
+        assert "Local Store" in text and "records=未知" in text
 
-    def test_status_basic(self, tmp_path: Path):
-        """正常显示状态。"""
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.limit = 5
-        args.recent = False
-        args.json = False
-
-        mock_agent = MagicMock()
-        mock_agent.config.agent_name = "test_agent"
-        mock_agent.root = tmp_path
-        mock_agent.local_store.stats.return_value = {"record_count": 100, "event_count": 50, "fts5_enabled": True, "db_path": str(tmp_path / "store.db")}
-        mock_agent.subagents.board.build_board.return_value = MagicMock(summary={"total": 0}, hot_list=[], recent=[])
-        mock_agent.local_store.timeline.return_value = []
-
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_commands.gateway_paths", return_value=MagicMock(root=tmp_path, state=tmp_path / "state.json", heartbeat=tmp_path / "heartbeat.json")), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]):
-            result = cmd_status(args)
-            assert result == 0
-
-    def test_status_json_does_not_report_running_when_gateway_process_is_dead(self, tmp_path: Path):
-        """旧 state 写着 running，但进程已不在时，状态应以进程存活为准。"""
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.limit = 5
-        args.recent = False
-        args.json = True
-
-        mock_agent = MagicMock()
-        mock_agent.config.agent_name = "test_agent"
-        mock_agent.root = tmp_path
-        mock_agent.local_store.stats.return_value = {
-            "record_count": 100,
-            "event_count": 50,
-            "fts5_enabled": True,
-            "db_path": str(tmp_path / "store.db"),
-        }
-        mock_agent.subagents.board.build_board.return_value = MagicMock(
-            summary={"total": 0},
-            hot_list=[],
-            recent=[],
-        )
-        mock_agent.local_store.timeline.return_value = []
-
-        state_path = tmp_path / "state.json"
-        heartbeat_path = tmp_path / "heartbeat.json"
-        state_path.write_text(json.dumps({"status": "running"}), encoding="utf-8")
-        heartbeat_path.write_text("{}", encoding="utf-8")
-
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_commands.gateway_paths", return_value=MagicMock(root=tmp_path, state=state_path, heartbeat=heartbeat_path)), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            result = cmd_status(args)
-
-        assert result == 0
-        payload = json.loads(stdout.getvalue())
+    def test_status_json_does_not_report_running_when_gateway_process_is_dead(self, tmp_path, capsys):
+        args, _, paths = _status_fixture(tmp_path, json_mode=True)
+        _status_write(paths.state, {"status": "running"})
+        payload = _status_body(args, capsys)
         assert payload["gateway"]["alive"] is False
         assert payload["gateway"]["status"] == "stopped"
 
-    def test_status_json_reports_bad_gateway_state_files(self, tmp_path: Path):
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        state_path = tmp_path / "state.json"
-        heartbeat_path = tmp_path / "heartbeat.json"
-        state_path.write_text("{bad state", encoding="utf-8")
-        heartbeat_path.write_text("{bad heartbeat", encoding="utf-8")
-
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=_status_mock_agent(tmp_path)), \
-             patch(
-                 "agent_py_agent.cli.local_commands.gateway_paths",
-                 return_value=MagicMock(root=tmp_path, state=state_path, heartbeat=heartbeat_path),
-             ), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            result = cmd_status(_status_args(tmp_path, json_mode=True))
-
-        assert result == 0
-        payload = json.loads(stdout.getvalue())
+    def test_status_json_reports_bad_gateway_state_files(self, tmp_path, capsys):
+        args, _, paths = _status_fixture(tmp_path, json_mode=True)
+        paths.root.mkdir(parents=True)
+        paths.state.write_text("{bad state", encoding="utf-8")
+        paths.heartbeat.write_text("{bad heartbeat", encoding="utf-8")
+        payload = _status_body(args, capsys)
         assert payload["gateway"]["state_load_error"]["context"] == "cli.status.gateway_state.read"
         assert payload["gateway"]["heartbeat_load_error"]["context"] == "cli.status.gateway_heartbeat.read"
+        assert payload["coverage"]["gateway_state"]["status"] == "unavailable"
 
-    def test_status_json_truncates_subagent_goals(self, tmp_path: Path):
-        from agent_py_agent.cli.local_commands import cmd_status
-
+    def test_status_json_truncates_subagent_goals(self, tmp_path, capsys):
+        args, agent, _ = _status_fixture(tmp_path, json_mode=True)
         long_goal = "读取很多项目并输出详细报告。" * 80
-        mock_agent = _status_mock_agent(tmp_path)
-        mock_agent.subagents.board.build_board.return_value = MagicMock(
-            summary={"total": 1},
-            hot_list=[],
-            recent=[
-                SimpleNamespace(
-                    id="sub-long",
-                    status="DONE",
-                    verification_status="VERIFIED",
-                    goal=long_goal,
-                    artifact_registry_refs=[{"path": "/tmp/full-registry-entry.json"}],
-                    artifact_refs=["/tmp/a.md", "/tmp/b.md", "/tmp/c.md", "/tmp/d.md"],
-                    updated_at=1.0,
-                    seconds_since_progress=1.0,
-                )
-            ],
-        )
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch(
-                 "agent_py_agent.cli.local_commands.gateway_paths",
-                 return_value=MagicMock(root=tmp_path, state=tmp_path / "state.json", heartbeat=tmp_path / "heartbeat.json"),
-             ), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            result = cmd_status(_status_args(tmp_path, json_mode=True))
-
-        assert result == 0
-        item = json.loads(stdout.getvalue())["subagents"]["recent"][0]
+        _status_write(Path(agent.runtime_paths["subagent_workspace"]) / "subagent_board.json", {
+            "generated_at": 5, "summary": {"total": 1}, "hot_list": [], "recent": [{
+                "id": "sub-long", "status": "DONE", "verification_status": "VERIFIED", "goal": long_goal,
+                "artifact_registry_refs": [{"path": "/tmp/full-registry-entry.json"}],
+                "artifact_refs": ["/tmp/a.md", "/tmp/b.md", "/tmp/c.md", "/tmp/d.md"],
+                "updated_at": 1.0,
+            }],
+        })
+        payload = _status_body(args, capsys)
+        item = payload["subagents"]["recent"][0]
         assert item["goal_truncated"] is True
         assert len(item["goal"]) < len(long_goal)
         assert item["goal"].endswith("...")
         assert "artifact_registry_refs" not in item
         assert item["artifact_refs"] == ["/tmp/a.md", "/tmp/b.md", "/tmp/c.md"]
+        assert payload["coverage"]["subagents"]["generated_at"] == 5
 
-    def test_status_with_recent_flag(self, tmp_path: Path):
-        """带 --recent 标志显示最近项。"""
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.limit = 5
+    def test_status_with_recent_flag(self, tmp_path, capsys):
+        args, agent, _ = _status_fixture(tmp_path)
         args.recent = True
-        args.json = False
-
-        mock_item = MagicMock()
-        mock_item.id = "run_001"
-        mock_item.status = "RUNNING"
-        mock_item.verification_status = "pending"
-        mock_item.risk_flags = []
-        mock_item.goal = "测试任务"
-
-        mock_agent = MagicMock()
-        mock_agent.config.agent_name = "test_agent"
-        mock_agent.root = tmp_path
-        mock_agent.local_store.stats.return_value = {"record_count": 100, "event_count": 50, "fts5_enabled": True, "db_path": str(tmp_path / "store.db")}
-        mock_agent.subagents.board.build_board.return_value = MagicMock(summary={"total": 1}, hot_list=[], recent=[mock_item])
-        mock_agent.local_store.timeline.return_value = []
-
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_commands.gateway_paths", return_value=MagicMock(root=tmp_path, state=tmp_path / "state.json", heartbeat=tmp_path / "heartbeat.json")), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]):
-            result = cmd_status(args)
-            assert result == 0
+        _status_write(Path(agent.runtime_paths["subagent_workspace"]) / "subagent_board.json", {
+            "generated_at": 5, "summary": {"total": 1}, "hot_list": [], "recent": [{
+                "id": "run_001", "status": "RUNNING", "verification_status": "pending", "goal": "测试任务",
+            }],
+        })
+        assert "run_001 RUNNING/pending" in _status_body(args, capsys)
 
 
 class TestCmdTimeline:
@@ -651,87 +524,182 @@ class TestCmdRun:
         mock_agent.run.assert_called_once()
 
 
-class TestStatusUnidentifiedStaleAttempts:
-    """Gateway 启动写进 state.json 的无身份悬挂运行轮计数要在 status 两种输出里可见。"""
-
-    def _run(self, tmp_path: Path, *, json_mode: bool) -> str:
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        state_path = tmp_path / "state.json"
-        heartbeat_path = tmp_path / "heartbeat.json"
-        state_path.write_text(json.dumps({"status": "stopped", "unidentified_stale_attempts": 9}), encoding="utf-8")
-        heartbeat_path.write_text("{}", encoding="utf-8")
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=_status_mock_agent(tmp_path)), \
-             patch(
-                 "agent_py_agent.cli.local_commands.gateway_paths",
-                 return_value=MagicMock(root=tmp_path, state=state_path, heartbeat=heartbeat_path),
-             ), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            assert cmd_status(_status_args(tmp_path, json_mode=json_mode)) == 0
-        return stdout.getvalue()
-
-    def test_json_payload_carries_the_count(self, tmp_path: Path):
-        payload = json.loads(self._run(tmp_path, json_mode=True))
-        assert payload["gateway"]["unidentified_stale_attempts"] == 9
-
-    def test_human_output_points_to_the_explicit_settle_command(self, tmp_path: Path):
-        text = self._run(tmp_path, json_mode=False)
-        assert "- unidentified_stale_attempts=9" in text
-        assert "runtime-stale-attempts" in text
-
-    def test_zero_or_missing_count_prints_no_line(self, tmp_path: Path):
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        state_path = tmp_path / "state.json"
-        state_path.write_text(json.dumps({"status": "stopped"}), encoding="utf-8")
-        (tmp_path / "heartbeat.json").write_text("{}", encoding="utf-8")
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=_status_mock_agent(tmp_path)), \
-             patch(
-                 "agent_py_agent.cli.local_commands.gateway_paths",
-                 return_value=MagicMock(root=tmp_path, state=state_path, heartbeat=tmp_path / "heartbeat.json"),
-             ), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            assert cmd_status(_status_args(tmp_path, json_mode=False)) == 0
-        assert "unidentified_stale_attempts" not in stdout.getvalue()
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_status_unidentified_stale_attempts(tmp_path, capsys, json_mode):
+    args, _, paths = _status_fixture(tmp_path, json_mode=json_mode)
+    _status_write(paths.state, {"status": "stopped", "unidentified_stale_attempts": 9})
+    output = _status_body(args, capsys)
+    if json_mode:
+        assert output["gateway"]["unidentified_stale_attempts"] == 9
+    else:
+        assert "- unidentified_stale_attempts=9" in output
+        assert "runtime-stale-attempts" in output
 
 
-class TestStatusSurvivingBackgroundSessions:
-    """Gateway 停机写进 state.json 的存活后台会话数要在 status 两种输出里可见。"""
+def test_status_zero_unidentified_stale_attempts_prints_no_line(tmp_path, capsys):
+    args, _, paths = _status_fixture(tmp_path)
+    _status_write(paths.state, {"status": "stopped"})
+    assert "unidentified_stale_attempts" not in _status_body(args, capsys)
 
-    def _run(self, tmp_path: Path, *, json_mode: bool, state: dict) -> str:
-        from agent_py_agent.cli.local_commands import cmd_status
 
-        state_path = tmp_path / "state.json"
-        heartbeat_path = tmp_path / "heartbeat.json"
-        state_path.write_text(json.dumps(state), encoding="utf-8")
-        heartbeat_path.write_text("{}", encoding="utf-8")
-        stdout = StringIO()
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=_status_mock_agent(tmp_path)), \
-             patch(
-                 "agent_py_agent.cli.local_commands.gateway_paths",
-                 return_value=MagicMock(root=tmp_path, state=state_path, heartbeat=heartbeat_path),
-             ), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]), \
-             redirect_stdout(stdout):
-            assert cmd_status(_status_args(tmp_path, json_mode=json_mode)) == 0
-        return stdout.getvalue()
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_status_surviving_background_sessions(tmp_path, capsys, json_mode):
+    args, _, paths = _status_fixture(tmp_path, json_mode=json_mode)
+    _status_write(paths.state, {"status": "stopped", "surviving_background_sessions": 2})
+    output = _status_body(args, capsys)
+    if json_mode:
+        assert output["gateway"]["surviving_background_sessions"] == 2
+    else:
+        assert "- background_sessions_after_stop=2" in output and "background_process" in output
 
-    def test_json_payload_and_human_line(self, tmp_path: Path):
-        state = {"status": "stopped", "surviving_background_sessions": 2}
-        assert json.loads(self._run(tmp_path, json_mode=True, state=state))["gateway"]["surviving_background_sessions"] == 2
-        text = self._run(tmp_path, json_mode=False, state=state)
-        assert "- background_sessions_after_stop=2" in text and "background_process" in text
 
-    def test_zero_prints_no_line(self, tmp_path: Path):
-        text = self._run(tmp_path, json_mode=False, state={"status": "stopped"})
-        assert "background_sessions_after_stop" not in text
+def test_status_zero_surviving_background_sessions_prints_no_line(tmp_path, capsys):
+    args, _, paths = _status_fixture(tmp_path)
+    _status_write(paths.state, {"status": "stopped"})
+    assert "background_sessions_after_stop" not in _status_body(args, capsys)
+
+
+def _file_receipt(root):
+    return {
+        leaf.relative_to(root): (leaf.stat().st_mtime_ns, leaf.read_bytes())
+        for leaf in root.rglob("*") if leaf.is_file()
+    }
+
+
+def test_status_public_parser_reads_committed_store_without_initializing_or_mutating(tmp_path, capsys, monkeypatch):
+    from agent_py_agent.agent.local_storage.store import LocalStore
+    from agent_py_agent.cli import common, parser
+
+    args, agent, paths = _status_fixture(tmp_path, json_mode=True)
+    db_path = Path(agent.runtime_paths["local_store_path"])
+    store = LocalStore(db_path)
+    store.record_event("fixture_done", payload={"source_type": "fixture", "title": "已提交"})
+    _status_write(paths.state, {"status": "stopped"})
+    _status_write(paths.done / "request.json", {})
+    with Path(args.config).open("a", encoding="utf-8") as config:
+        config.write('extension_plugins: ["missing_status_test_plugin:init"]\n')
+
+    monkeypatch.setitem(vars(common), "SimpleAgent", lambda *args, **kw: pytest.fail("status initialized Agent"))
+    before = _file_receipt(tmp_path)
+    assert parser.main(["--config", args.config, "status", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_store"]["record_count"] == 0
+    assert result["local_store"]["event_count"] == 1
+    assert result["timeline"][0]["title"] == "已提交"
+    assert result["gateway"]["archive_request_counts"]["done"] == 1
+    assert result["coverage"]["active_work"]["status"] == "unavailable"
+    assert "local_store" not in result["coverage"]
+    assert _file_receipt(tmp_path) == before
+
+
+def test_status_caps_queue_and_event_scan_and_reports_unavailable_counts(tmp_path, capsys, monkeypatch):
+    from agent_py_agent.agent.local_storage.store import LocalStore
+    from agent_py_agent.cli import local_status_snapshot
+
+    args, agent, paths = _status_fixture(tmp_path, json_mode=True)
+    monkeypatch.setattr(local_status_snapshot, "_STATUS_SCAN_ENTRIES", 3)
+    args.limit = 10000
+    store = LocalStore(agent.runtime_paths["local_store_path"])
+    for index in range(5):
+        store.record_event("fixture_done", payload={"index": index})
+        _status_write(paths.done / f"req-{index}.json", {})
+    payload = _status_body(args, capsys)
+    assert payload["local_store"]["event_count"] is None
+    assert len(payload["timeline"]) == 3
+    assert [item["payload"]["index"] for item in payload["timeline"]] == [4, 3, 2]
+    assert payload["gateway"]["archive_request_counts"]["done"] is None
+    assert payload["coverage"]["gateway_queues"]["queues"]["done"]["lower_bound"] == 3
+    assert payload["coverage"]["local_store"]["count_lower_bounds"] == {"event_count": 4}
+    assert payload["coverage"]["timeline"]["status"] == "partial"
+    assert payload["coverage"]["limit"]["applied"] == 100
+
+
+def test_status_does_not_open_oversized_or_linked_snapshot(tmp_path, capsys, monkeypatch):
+    from agent_py_agent.cli import local_status_snapshot
+
+    args, _, paths = _status_fixture(tmp_path, json_mode=True)
+    monkeypatch.setattr(local_status_snapshot, "_STATUS_FILE_BYTES", 32)
+    _status_write(paths.state, {"unidentified_stale_attempts": 20, "status": "running"})
+    paths.heartbeat.symlink_to(paths.state)
+    result = _status_body(args, capsys)
+    assert result["gateway"]["state_load_error"]["error_type"] == "ManagedFileReadLimitExceeded"
+    assert result["gateway"]["heartbeat_load_error"]["error_type"] == "NoFollowPathError"
+    assert result["coverage"]["gateway_state"]["effect_outcome"] == "not_started"
+
+
+def test_status_preserves_missing_owner_and_gateway_paths(tmp_path, capsys):
+    args, agent, paths = _status_fixture(tmp_path, json_mode=True)
+    assert not (tmp_path / "home").exists()
+    assert not paths.root.exists()
+    result = _status_body(args, capsys)
+    assert result["local_store"]["record_count"] is None
+    assert result["coverage"]["local_store"]["status"] == "unavailable"
+    assert not (tmp_path / "home").exists()
+    assert not paths.root.exists()
+    assert not Path(agent.runtime_paths["local_store_path"]).exists()
+
+
+@pytest.mark.parametrize("status,heartbeat_current,expected", [
+    ("running", False, "running"),
+    ("running", True, "stale"),
+    ("failed", True, "failed"),
+    ("replaced", False, "starting"),
+    ("replaced", True, "stale"),
+    ("malformed_birth", False, "starting"),
+])
+def test_status_applies_same_generation_to_phase_and_fields(tmp_path, capsys, status, heartbeat_current, expected):
+    import os
+    import time
+
+    from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+        complete_process_identity,
+        process_host_id,
+    )
+    from agent_py_agent.agent.gateway_parts.multiprocess_executor_identity import process_birth
+
+    args, _, paths = _status_fixture(tmp_path, json_mode=True)
+    pid = os.getpid()
+    born = {"pid": pid, "host_id": process_host_id(), "start_time": process_birth(pid)}
+    assert complete_process_identity(born) == born
+    started_at = time.time() - 300
+    write_pid_record(paths.pid, process_identity=born, started_at=started_at)
+    replaced = {**born, "start_time": "old-generation"}
+    state_birth = replaced if status == "replaced" else born
+    if status == "malformed_birth":
+        state_birth = {**born, "start_time": True}
+    _status_write(paths.state, {
+        "pid": born["pid"], "status": "running" if status not in {"running", "failed"} else status,
+        "started_at": started_at, "process_identity": state_birth, "http_capacity": {"fixture": 3},
+        "unidentified_stale_attempts": 7,
+        "build_identity": {"version": "fixture-release", "git_sha": "fixture-source", "runtime_prefix": "/fixture"},
+    })
+    _status_write(paths.heartbeat, {
+        "pid": born["pid"], "status": "running", "started_at": started_at, "updated_at": started_at,
+        "process_identity": born if heartbeat_current else replaced,
+    })
+    initial_files = _file_receipt(tmp_path)
+    result = _status_body(args, capsys)
+    gateway = result["gateway"]
+    assert gateway["alive"] is True
+    assert gateway["status"] == expected
+    assert bool(gateway["heartbeat_age_seconds"]) is heartbeat_current
+    if status in {"replaced", "malformed_birth"}:
+        assert "http_capacity" not in gateway
+        assert gateway["unidentified_stale_attempts"] == 0
+        assert gateway["build_identity"]["status"] == "unavailable"
+        assert result["coverage"]["gateway_state"]["error_code"] == "STATUS_GATEWAY_GENERATION_UNVERIFIED"
+    else:
+        assert gateway["http_capacity"] == {"fixture": 3}
+        assert gateway["unidentified_stale_attempts"] == 7
+        assert gateway["build_identity"]["version"] == "fixture-release"
+    assert _file_receipt(tmp_path) == initial_files
+
+
+def test_status_keeps_invalid_pid_receipt(tmp_path, capsys):
+    args, _, paths = _status_fixture(tmp_path, json_mode=True)
+    _status_write(paths.pid, {"pid": -1})
+    original = paths.pid.read_bytes()
+    result = _status_body(args, capsys)
+    assert result["gateway"]["alive"] is False
+    assert paths.pid.read_bytes() == original

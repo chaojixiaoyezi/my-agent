@@ -15,8 +15,7 @@ from agent_py_agent.cli import local_status_payload
 
 
 @pytest.fixture
-def status_context(tmp_path, monkeypatch):
-    monkeypatch.setattr(local_status_payload, "shared_progress_for_board", lambda *a, **k: {})
+def status_context(tmp_path):
     return local_status_payload.StatusPayloadContext(
         agent=SimpleNamespace(config=SimpleNamespace(agent_name="ft-test"), root=tmp_path),
         paths=SimpleNamespace(root=tmp_path),

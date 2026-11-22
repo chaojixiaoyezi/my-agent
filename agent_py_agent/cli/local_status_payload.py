@@ -3,6 +3,7 @@ from __future__ import annotations
 
 """JSON payload helpers for the local status command."""
 
+import math
 import sys
 import sysconfig
 import time
@@ -10,7 +11,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..agent.startup_recovery import is_recent_board_item
-from .shared_progress import shared_progress_for_board
 
 # 子代理看板里 goal 文本预览最多 180 字符
 _SUBAGENT_GOAL_PREVIEW_CHARS = 180
@@ -28,11 +28,16 @@ class GatewayStatusRequest:
 
 
 def resolve_gateway_status(request: GatewayStatusRequest) -> tuple[str, float]:
-    heartbeat_at = float(request.heartbeat.get("updated_at", 0) or 0)
+    try:
+        heartbeat_at = float(request.heartbeat.get("updated_at", 0) or 0)
+    except (ValueError, TypeError, OverflowError):
+        heartbeat_at = 0
+    if not math.isfinite(heartbeat_at):
+        heartbeat_at = 0
     heartbeat_age = request.now - heartbeat_at if heartbeat_at else 0
     state_status = request.gateway_state.get("status", "stopped")
-    gateway_status = "running" if request.alive else ("stopped" if state_status == "running" else state_status)
-    if request.alive and heartbeat_at and heartbeat_age > request.stale_seconds:
+    gateway_status = "stopped" if not request.alive and state_status == "running" else state_status
+    if gateway_status == "running" and request.alive and heartbeat_at and heartbeat_age > request.stale_seconds:
         gateway_status = "stale"
     return gateway_status, heartbeat_age
 
@@ -123,7 +128,7 @@ def _subagents_payload(ctx: StatusPayloadContext) -> dict:
         "recent_count": len(ctx.board.recent),
         "hot": [_board_item_payload(item) for item in hot[: SUBAGENT_BOARD_COUNT]],
         "recent": [_board_item_payload(item) for item in recent],
-        "shared_progress": shared_progress_for_board(ctx.agent, ctx.board, purpose="status"),
+        "shared_progress": getattr(ctx.board, "shared_progress", []),
     }
 
 
@@ -185,14 +190,14 @@ def _goal_preview(value: object) -> str:
 def _int_attr(item: Any, name: str) -> int:
     try:
         return int(getattr(item, name, 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
 def _float_attr(item: Any, name: str) -> float:
     try:
         return float(getattr(item, name, 0.0) or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 

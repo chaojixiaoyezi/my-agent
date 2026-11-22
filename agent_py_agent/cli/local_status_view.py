@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..agent.startup_recovery import is_recent_board_item
@@ -45,6 +45,7 @@ class StatusPrintContext:
     unidentified_stale_attempts: int = 0
     surviving_background_sessions: int = 0
     gateway_build_identity: dict | None = None
+    coverage: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -85,20 +86,47 @@ def print_status_human(ctx: StatusPrintContext):
         print('- build_identity=' + json.dumps(ctx.gateway_build_identity, ensure_ascii=False, sort_keys=True))
     print("")
     print("Local Store")
-    print(f"- records={ctx.local_stats['record_count']} events={ctx.local_stats['event_count']} fts5={ctx.local_stats['fts5_enabled']}")
+    stats = ctx.local_stats
+    records, events, fts = (stats[key] if stats[key] is not None else "未知"
+                            for key in ("record_count", "event_count", "fts5_enabled"))
+    print(f"- records={records} events={events} fts5={fts}")
     print(f"- db={ctx.local_stats['db_path']}")
     print("")
-    _format_active_work_block(ctx.active_work_summary)
+    if "active_work" in ctx.coverage:
+        print("进行中任务")
+        print("- 状态不可用")
+    else:
+        _format_active_work_block(ctx.active_work_summary)
     print("")
-    _format_subagents_section(ctx.board, SUBAGENT_BOARD_COUNT)
+    if ctx.coverage.get("subagents", {}).get("status") == "unavailable":
+        print("Subagents")
+        print("- 状态不可用")
+    else:
+        _format_subagents_section(ctx.board, SUBAGENT_BOARD_COUNT)
     print("")
-    _format_shared_progress_section(getattr(ctx.board, "shared_progress", []))
+    if "shared_progress" in ctx.coverage:
+        print("Shared Progress")
+        print("- 状态不可用")
+        print("")
+        print("Takeover View")
+        print("- 状态不可用")
+    else:
+        _format_shared_progress_section(getattr(ctx.board, "shared_progress", []))
+        print("")
+        _format_takeover_view_section(getattr(ctx.board, "shared_progress", []))
     print("")
-    _format_takeover_view_section(getattr(ctx.board, "shared_progress", []))
-    print("")
-    _format_timeline(ctx.timeline)
+    if ctx.coverage.get("timeline", {}).get("status") == "unavailable":
+        print("Timeline")
+        print("- 状态不可用")
+    else:
+        _format_timeline(ctx.timeline)
     print("")
     _format_suggested_actions(ctx.suggested_actions)
+    if ctx.coverage:
+        print("")
+        print("快照覆盖")
+        for section, detail in sorted(ctx.coverage.items()):
+            print(f"- {section}=" + json.dumps(detail, ensure_ascii=False, sort_keys=True))
 
 
 def _format_gateway_section(request: _GatewaySectionRequest, request_counts: dict, archive_request_counts: dict) -> None:
@@ -158,7 +186,8 @@ def _format_subagents_section(board, limit: int) -> None:
         print("- history_summary=" + json.dumps(board.summary, ensure_ascii=False, sort_keys=True))
         print(f"- hot={len(hot)} historical_hot={historical_hot}")
         for item in hot[: limit]:
-            flags = ",".join(item.risk_flags) if item.risk_flags else "ok"
+            risks = getattr(item, "risk_flags", [])
+            flags = ",".join(str(risk) for risk in risks) if isinstance(risks, list) and risks else "ok"
             print(f"  - {item.id} {item.status}/{item.verification_status} flags={flags} :: {_status_preview(item.goal)}")
     else:
         print("- current_summary=" + json.dumps(_visible_subagent_summary(board.recent[:limit]), ensure_ascii=False, sort_keys=True))
@@ -182,7 +211,11 @@ def _format_timeline(timeline) -> None:
         print("- 暂无事件")
     for item in timeline:
         source = f"{item.source_type}/{item.source_id}".strip("/")
-        print(f"- {format_local_time(item.created_at)} {item.event_type} {source} :: {item.title}")
+        try:
+            created_at = format_local_time(item.created_at)
+        except (OverflowError, OSError, ValueError):
+            created_at = "-"
+        print(f"- {created_at} {item.event_type} {source} :: {item.title}")
 
 
 def _format_suggested_actions(suggested_actions: list) -> None:

@@ -10,21 +10,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-
-@pytest.fixture(autouse=True)
-def _stub_active_work_projection(monkeypatch):
-    """工作流状态测试不重复覆盖 active-work 读取。"""
-    from agent_py_agent.agent.startup_recovery import ActiveWorkSummary
-    from agent_py_agent.cli import local_commands
-
-    monkeypatch.setattr(
-        local_commands,
-        "_detect_active_work_summary",
-        lambda _agent: ActiveWorkSummary(),
-    )
-
 
 # 由于没有独立的 workstream_commands.py，测试 local_commands 中的相关功能
 class TestLocalStoreCommandsForWorkstream:
@@ -51,59 +36,21 @@ class TestLocalStoreCommandsForWorkstream:
 
 
 class TestStatusCommandsForWorkstream:
-    """测试状态命令（workstream 需要这些来显示任务状态）。"""
+    def test_status_shows_work_coverage(self, tmp_path, capsys):
+        from agent_py_agent.tests.test_status_commands import _status_body, _status_fixture
 
-    def test_status_shows_active_work(self, tmp_path: Path):
-        """状态命令显示进行中的工作。"""
-        from agent_py_agent.cli.local_commands import cmd_status
+        args, _, _ = _status_fixture(tmp_path)
+        output = _status_body(args, capsys)
+        assert "进行中任务\n- 状态不可用" in output
+        assert "STATUS_ACTIVE_WORK_SNAPSHOT_UNAVAILABLE" in output
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.limit = 5
-        args.recent = False
-        args.json = False
+    def test_status_json_output(self, tmp_path, capsys):
+        from agent_py_agent.tests.test_status_commands import _status_body, _status_fixture
 
-        mock_agent = MagicMock()
-        mock_agent.config.agent_name = "test_agent"
-        mock_agent.root = tmp_path
-        mock_agent.local_store.stats.return_value = {"record_count": 100, "event_count": 50, "fts5_enabled": True, "db_path": str(tmp_path / "store.db")}
-        mock_agent.subagents.board.build_board.return_value = MagicMock(summary={"total": 0}, hot_list=[], recent=[])
-        mock_agent.local_store.timeline.return_value = []
-
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_commands.gateway_paths", return_value=MagicMock(root=tmp_path, state=tmp_path / "state.json", heartbeat=tmp_path / "heartbeat.json")), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.read_json_file", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]):
-            result = cmd_status(args)
-            assert result == 0
-
-    def test_status_json_output(self, tmp_path: Path):
-        """JSON 格式输出用于脚本处理。"""
-        from agent_py_agent.cli.local_commands import cmd_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.limit = 5
-        args.recent = False
-        args.json = True
-
-        mock_agent = MagicMock()
-        mock_agent.config.agent_name = "test_agent"
-        mock_agent.root = tmp_path
-        mock_agent.local_store.stats.return_value = {"record_count": 100, "event_count": 50, "fts5_enabled": True, "db_path": str(tmp_path / "store.db")}
-        mock_agent.subagents.board.build_board.return_value = MagicMock(summary={"total": 0}, hot_list=[], recent=[])
-        mock_agent.local_store.timeline.return_value = []
-
-        with patch("agent_py_agent.cli.local_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_commands.gateway_paths", return_value=MagicMock(root=tmp_path, state=tmp_path / "state.json", heartbeat=tmp_path / "heartbeat.json")), \
-             patch("agent_py_agent.cli.local_commands.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.local_commands.read_json_file", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.gateway_request_counts", return_value={}), \
-             patch("agent_py_agent.cli.local_commands.build_status_suggestions", return_value=[]):
-            result = cmd_status(args)
-            assert result == 0
+        args, _, _ = _status_fixture(tmp_path, json_mode=True)
+        payload = _status_body(args, capsys)
+        assert "active_work" in payload and payload["active_work"] is None
+        assert payload["coverage"]["active_work"]["effect_outcome"] == "not_started"
 
 
 class TestLocalDoctorForWorkstream:
