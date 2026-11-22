@@ -1296,7 +1296,8 @@ def _tool_runtime_evidence(
             "source": str(getattr(final_response, "runtime_source", "") or ""),
             "open_required_action_count": open_count,
             "completed": (open_count == 0 and final_status == "ok" and not foreground
-                          and (not isinstance(delivery, dict) or delivery.get("target_delivered") is True)),
+                          and (not isinstance(delivery, dict) or delivery.get("acceptance_state") == "not_declared"
+                               or delivery.get("target_delivered") is True)),
         },
     }
 

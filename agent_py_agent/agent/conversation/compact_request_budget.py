@@ -211,7 +211,10 @@ def generate_bounded_compact_response(
         attempt = _CompactAttemptContext(single_budget, interrupt_check, preserve_complete_fallback, message_source,
                                          calibration=calibration, attempt_budget=attempt_budget,
                                          handoff_validator=handoff_validator)
-        cached_source = _single_request_source(request, message_source, _SurfaceBudget(single_budget, calibration))
+        cached_source = _single_request_source(
+            request, message_source, _SurfaceBudget(single_budget, calibration),
+            preserve_complete=preserve_complete_fallback,
+        )
         result = (_try_cached_compact_requests(request, replace(attempt, message_source=cached_source.source, budget=single_budget))
                   if cached_source is not None else None)
         if result is not None:
@@ -267,14 +270,14 @@ def _single_request_source(
     request: AuxiliaryModelCallRequest,
     message_source: CompactMessageSource | None,
     budget: _SurfaceBudget,
+    *,
+    preserve_complete: bool = False,
 ) -> _SingleRequestSource | None:
     raw = _request_tokens(request, message_source)
     tokens = budget.measure(raw)
     if tokens <= budget.tokens:
         return _SingleRequestSource(message_source)
-    if message_source is None:
-        return None
-    if message_source.preserve_prefix:
+    if message_source is None or preserve_complete or message_source.preserve_prefix:
         return None
     shrunk = shrink_tool_outputs(message_source, raw_token_excess(raw, tokens, budget.tokens))
     if shrunk is None or budget.measure(_request_tokens(request, shrunk.source)) > budget.tokens:
@@ -332,20 +335,67 @@ def _new_compact_attempt_budget(agent: object) -> CompactAttemptBudget:
     return CompactAttemptBudget(2 + _SEGMENT_REPAIR_LIMIT_COUNT + len(provider_transient_retry_delays(policy)), {})
 
 
-def _compact_attempt_exhausted(budget: CompactAttemptBudget, cause: str) -> ConversationCompactError:
+class CompactAttemptExhausted(ConversationCompactError):
+    """仅记录已知尝试事实，混合失败不能归因为全空。"""
+
+    def __init__(self, budget: CompactAttemptBudget, stage: str) -> None:
+        self.attempt_facts = {
+            "compact_attempt_id": budget.attempt_id,
+            "remaining": budget.remaining,
+            "consumed_by_stage": dict(budget.consumed_by_stage),
+            "empty_count": budget.empty_count,
+            "exhausted_cause": stage,
+            "source_frontier": budget.source_frontier,
+        }
+        all_empty = 0 < budget.empty_count == sum(budget.consumed_by_stage.values())
+        code = "COMPACT_EMPTY_BUDGET_EXHAUSTED" if all_empty else "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+        super().__init__(
+            f"摘要尝试结束（{stage}，已观察空回复 {budget.empty_count} 次）。"
+            "旧检查点及其覆盖游标保留；请缩小待摘要来源或核查摘要模型后继续。",
+            code=code,
+        )
+
+
+_COMPACT_SEND_STAGES = frozenset({"cached", "auxiliary", "segment", "segment_repair", "transient"})
+_COMPACT_EXHAUSTED_STAGES = _COMPACT_SEND_STAGES | {
+    "cached_fallback", "cached_empty_no_variant", "segment_empty_no_variant", "vision_empty_no_variant",
+}
+
+
+def public_compact_attempt_facts(exc: BaseException) -> dict[str, object]:
+    """允许原恢复包装透传同码事实；仅发布摘要尝试编号、阶段和计数。"""
+    if not isinstance(exc, ConversationCompactError):
+        return {}
+    attempt = exc if isinstance(exc, CompactAttemptExhausted) else exc.__cause__
+    if not isinstance(attempt, CompactAttemptExhausted) or attempt.code != exc.code:
+        return {}
+    facts = attempt.attempt_facts
+    attempt_id = facts["compact_attempt_id"]
+    counts = facts["consumed_by_stage"]
+    cause = facts["exhausted_cause"]
+    if (type(attempt_id) is not str or len(attempt_id) != 32
+            or any(char not in "0123456789abcdef" for char in attempt_id)
+            or type(cause) is not str or cause not in _COMPACT_EXHAUSTED_STAGES
+            or type(counts) is not dict or len(counts) > len(_COMPACT_SEND_STAGES)
+            or any(key not in _COMPACT_SEND_STAGES or type(value) is not int or not 0 <= value < 2**63
+                   for key, value in counts.items())):
+        return {}
+    remaining, empty, frontier = (facts[key] for key in ("remaining", "empty_count", "source_frontier"))
+    if (type(remaining) is not int or not 0 <= remaining < 2**63
+            or type(empty) is not int or not 0 <= empty <= sum(counts.values())
+            or type(frontier) is not int or not -1 <= frontier < 2**63):
+        return {}
+    return {
+        "compact_attempt_id": attempt_id, "remaining": remaining, "consumed_by_stage": dict(counts),
+        "empty_count": empty, "exhausted_cause": cause, "source_frontier": frontier,
+    }
+
+
+def _compact_attempt_exhausted(budget: CompactAttemptBudget, cause: str) -> CompactAttemptExhausted:
     budget.exhausted_cause = cause
-    logging.getLogger(__name__).warning(
-        "Compact 摘要尝试结束",
-        extra={"compact_attempt_budget": {
-            "compact_attempt_id": budget.attempt_id, "remaining": budget.remaining, "consumed_by_stage": dict(budget.consumed_by_stage),
-            "empty_count": budget.empty_count, "exhausted_cause": cause, "source_frontier": budget.source_frontier,
-        }},
-    )
-    return ConversationCompactError(
-        "摘要尝试预算已用完或没有可用的空回复纠正方案，旧检查点与其覆盖游标已保留。"
-        "请缩小待摘要的来源或检查模型服务后，从原检查点继续。",
-        code="COMPACT_EMPTY_BUDGET_EXHAUSTED",
-    )
+    error = CompactAttemptExhausted(budget, cause)
+    logging.getLogger(__name__).warning("Compact 摘要尝试结束", extra={"compact_attempt_budget": error.attempt_facts})
+    return error
 
 
 def compact_handoff_unavailable(reason: str) -> ConversationCompactError:
@@ -659,7 +709,7 @@ def _send_compact_attempt(request, dispatch, budget, stage):
         with provider_attempt_admission(admit):
             response = generate_auxiliary_model_response(request)
     except Exception as exc:
-        if not isinstance(exc, ConversationCompactError) or exc.code != "COMPACT_EMPTY_BUDGET_EXHAUSTED":
+        if not isinstance(exc, CompactAttemptExhausted):
             _record_compact_attempt(request, dispatch, stage, attempt_id, failure=exc)
         if not is_empty_provider_response_error(exc):
             raise
@@ -815,8 +865,6 @@ def _summarize_source(
                                          calibration=calibration, attempt_budget=attempt_budget)
         outcome = _summarize_segment(base, source, offset, summary, attempt)
         summary = outcome.text
-        if outcome.degraded_text and preserve_complete_fallback:
-            raise ConversationCompactError("分段摘要失败，不能用截短摘录覆盖原始来源", code="COMPACT_SEGMENT_SUMMARY_UNAVAILABLE")
         if outcome.degraded_text:
             digests.append(outcome.degraded_text)
         offset = outcome.end
@@ -913,6 +961,11 @@ def _summarize_segment(
             if previous_reason == "EMPTY":
                 end = shrink_floor
         if repairs >= _SEGMENT_REPAIR_LIMIT_COUNT:
+            if attempt.preserve_complete_fallback:
+                raise ConversationCompactError(
+                    f"分段摘要失败（{reason}），原始来源保留；请核查摘要模型或缩小来源。",
+                    code="COMPACT_SEGMENT_SUMMARY_UNAVAILABLE",
+                )
             return _SegmentOutcome(
                 summary, end, budget, response, _mechanical_segment_text(source, offset, end, reason)
             )

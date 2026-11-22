@@ -125,7 +125,8 @@ def test_transport_retries_spend_the_allowance_while_segments_progress(monkeypat
         compact.generate_bounded_compact_response(request)
     [budget] = created
     allowance = 2 + compact._SEGMENT_REPAIR_LIMIT_COUNT + 2
-    assert failure.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED" and budget.exhausted_cause == "transient"
+    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED" and budget.exhausted_cause == "transient"
+    assert failure.value.attempt_facts["empty_count"] == 0
     # 每段推进都不回补配额：六次重试全部来自初始配额，第七段首发失败后不再重发。
     assert budget.remaining == 0 and budget.consumed_by_stage == {"segment": allowance + 1, "transient": allowance}
     assert len(sent) == 2 * allowance + 1 and len(waits) == allowance
@@ -150,7 +151,8 @@ def test_empty_repairs_spend_the_allowance_and_progress_never_refills_it(monkeyp
         compact.generate_bounded_compact_response(request)
     [budget] = created
     allowance = 2 + compact._SEGMENT_REPAIR_LIMIT_COUNT
-    assert failure.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED" and budget.exhausted_cause == "segment_repair"
+    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED" and budget.exhausted_cause == "segment_repair"
+    assert failure.value.attempt_facts["empty_count"] == allowance + 1
     assert budget.consumed_by_stage == {"segment": allowance + 1, "segment_repair": allowance}
     assert budget.empty_count == allowance + 1 and len(sent) == 2 * allowance + 1 and budget.remaining == 0
     assert all(first.prompt != repair.prompt for first, repair in zip(sent[0::2], sent[1::2]))
@@ -204,7 +206,9 @@ def test_transport_retries_spend_the_same_budget(monkeypatch, caplog, transport)
 
     with caplog.at_level(logging.INFO), pytest.raises(ConversationCompactError) as failure:
         compact.generate_bounded_compact_response(_request("history"))
-    assert failure.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+    assert failure.value.attempt_facts["exhausted_cause"] == "transient"
+    assert failure.value.attempt_facts["empty_count"] == 0
     assert len(sent) == 2
     assert budget.remaining == 0 and budget.consumed_by_stage == {"cached": 1, "transient": 1}
     facts = [record.compact_request_attempt for record in caplog.records if hasattr(record, "compact_request_attempt")]
@@ -348,7 +352,8 @@ def test_large_store_history_commits_one_checkpoint_after_many_segments(tmp_path
     monkeypatch.setattr(compact, "generate_auxiliary_model_response", stalled)
     with pytest.raises(ConversationCompactError) as failure:
         prepare_conversation_context(agent, store, before, options=options)
-    assert failure.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED" and len(sent) > initial + 2
+    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED" and len(sent) > initial + 2
+    assert failure.value.attempt_facts["empty_count"] == len(sent) - initial - 2
     after_failure = store.threads.require(thread.thread_id)
     assert after_failure.compact_generation == before.compact_generation == 0
     assert after_failure.compact_checkpoint_id == before.compact_checkpoint_id

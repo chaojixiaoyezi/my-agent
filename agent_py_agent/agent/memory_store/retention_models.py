@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 RETENTION_SCHEMA_VERSION = "my-agent.memory-retention.v2"
 RETENTION_PLAN_SCHEMA_VERSION = "my-agent.memory-retention-plan.v2"
+MEMORY_RETENTION_POLICY_MISSING = "MEMORY_RETENTION_POLICY_MISSING"
 
 # 已终态并完成交付的子代理线程默认保留三天；普通用户会话仍保留365天。
 DEFAULT_SUBAGENT_THREAD_DAYS = 3

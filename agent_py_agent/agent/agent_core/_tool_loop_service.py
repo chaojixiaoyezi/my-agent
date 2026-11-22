@@ -639,6 +639,11 @@ def _fit_native_ir_to_shared_budget(
     if not native_tool_use_active(params):
         return 0
     from ..conversation.compact_calibration import calibrated_compact_request_tokens
+    from ..conversation.compact_request_budget import CompactAttemptExhausted
+    from .compact_request_recovery import (
+        complete_request_fits,
+        record_lossless_compact_continuation,
+    )
     from .model.context_pressure import (
         compact_request_calibration_for_request,
         model_visible_context_snapshot,
@@ -656,15 +661,30 @@ def _fit_native_ir_to_shared_budget(
     if params.compact_degradation_latched:
         baseline = params.compact_degraded_baseline_tokens
         # 用整数上取整守住精确15%边界；没有可靠基线时不解锁付费调用。
-        if baseline <= 0 or estimator() < (baseline * 115 + 99) // 100:
-            return _continue_after_compact_failure(agent, params, estimator, reason=params.compact_degradation_reason,
-                                                   force=force, fresh_failure=False, calibration=calibration, prompt=prompt)
+        current = estimator()
+        if baseline <= 0 or current < (baseline * 115 + 99) // 100:
+            if not params.live_archive_state.get("compact_lossless_continuation"):
+                return _continue_after_compact_failure(agent, params, estimator, reason=params.compact_degradation_reason,
+                                                       force=force, fresh_failure=False, calibration=calibration, prompt=prompt)
+            if not force and complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
+                return 0
+        params.live_archive_state.pop("compact_lossless_continuation", None)
         object.__setattr__(params, "compact_degradation_latched", False)
         object.__setattr__(params, "compact_degraded_baseline_tokens", 0)
     try:
         plan = _prepare_native_compact_plan(
             agent, params, prompt, estimator=estimator, force=force,
         )
+    except CompactAttemptExhausted as exc:
+        # 供应商已经明确拒绝原请求时，估算不能签发相同请求的重发资格。
+        if force or params.compact_degradation_stubs:
+            raise
+        current = estimator()
+        if not complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
+            raise
+        raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
+        record_lossless_compact_continuation(params, current, exc)
+        return 0
     except Exception as exc:
         from ..conversation.compact_guard import compact_failure_is_degradable
 

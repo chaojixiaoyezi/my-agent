@@ -70,6 +70,7 @@ from .curator_models import MemoryCuratorState
 from .curator_run_log import _CURSOR_CHECKPOINT, _CURSOR_DELTA
 from .reference_pins import target_pin_read, target_pin_read_enabled, watch_pin_source
 from .retention_models import (
+    MEMORY_RETENTION_POLICY_MISSING,
     TASK_TERMINAL_STATUSES,
     MemoryRetentionAction,
     MemoryRetentionError,
@@ -2728,25 +2729,36 @@ def _symlink_error(path: Path) -> MemoryRetentionError:
 def _load_policy(
     path: Path,
 ) -> tuple[MemoryRetentionPolicy | None, MemoryRetentionError | None]:
-    # 只读一次原始字节并交引用快照绑定，解析的正是被比对的字节；缺失/坏JSON/非对象分类同read_json_object_report。
+    # 只读取原 owner 的策略。缺失只报告，由已有的 owner 初始化入口决定是否创建。
     try:
-        body = path.read_bytes() if path.exists() else None
+        body = read_bytes_beneath(path.parent, (path.name,))
     except OSError as exc:
-        return None, MemoryRetentionError("MEMORY_RETENTION_POLICY_UNREADABLE", str(path), type(exc).__name__)
+        return None, MemoryRetentionError(
+            "MEMORY_RETENTION_POLICY_UNREADABLE", str(path),
+            f"{type(exc).__name__}：留存策略无法读取，本轮拒绝删除；请核实原文件类型和访问权限。",
+        )
     reference_pins.record_parsed_pin_bytes(path, body)
+    if body is None:
+        return None, MemoryRetentionError(
+            MEMORY_RETENTION_POLICY_MISSING, str(path),
+            "该 owner 尚无留存策略，本轮拒绝删除；请经该 owner 的初始化入口创建策略或恢复其原策略。",
+        )
     try:
-        payload = json.loads(body.decode("utf-8")) if body is not None else {}
+        payload = json.loads(body.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError(f"JSON root is {type(payload).__name__}, expected object")
     except ValueError as exc:
-        return None, MemoryRetentionError("MEMORY_RETENTION_POLICY_UNREADABLE", str(path), type(exc).__name__)
+        return None, MemoryRetentionError(
+            "MEMORY_RETENTION_POLICY_UNREADABLE", str(path),
+            f"{type(exc).__name__}：留存策略 JSON 无法解析，本轮拒绝删除；请恢复原策略文件。",
+        )
     try:
         return MemoryRetentionPolicy.from_payload(payload), None
     except (TypeError, ValueError) as exc:
         return None, MemoryRetentionError(
             "MEMORY_RETENTION_POLICY_INVALID",
             str(path),
-            str(exc),
+            f"{exc}；本轮拒绝删除，请校验当前 schema 或经原迁移入口更新策略。",
         )
 
 

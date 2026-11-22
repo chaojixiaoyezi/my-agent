@@ -6616,6 +6616,13 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
+    'COMPACT_ATTEMPT_BUDGET_EXHAUSTED': ErrorContract(
+        code='COMPACT_ATTEMPT_BUDGET_EXHAUSTED',
+        category='compact',
+        retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint='查看结束阶段和已观察空回复次数，核查摘要模型或拆小待摘要来源；从原检查点继续，已执行工具保留。',
+    ),
     'COMPACT_EMPTY_BUDGET_EXHAUSTED': ErrorContract(
         code='COMPACT_EMPTY_BUDGET_EXHAUSTED',
         category='compact',

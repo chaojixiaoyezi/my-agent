@@ -24,6 +24,7 @@ from ...tooling.content_recovery_mode import (
     long_content_recovery_context,
 )
 from ...tooling.runtime_contracts import ToolCall, ToolChoice
+from ...turn_end import infer_turn_end_reason
 from .._runtime_params import ToolLoopExecuteParams
 from ..runtime.guidance import (
     active_turn_user_reply_required,
@@ -1187,7 +1188,7 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
             request.params.tool_context.append(deliverable_block)
             return ToolLoopResponseDecision("continue", None, [], request.counters)
         delivery = deliverable_report(request.params)
-        if delivery and delivery["missing"] and not length_truncated:
+        if delivery and delivery.get("acceptance_state") == "missing" and not length_truncated:
             outcomes = delivery.get("file_outcomes") or {}
             # 每项附带具体核验结果（missing/mismatch/unresolved/digest_conflict 等），不只给路径。
             preview = "、".join(f"{path}（{outcomes[path]}）" if path in outcomes else path
@@ -1196,6 +1197,12 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
                 final_response, text=f"声明的交付文件未通过落盘核验（{len(delivery['missing'])} 项）。\n{preview}",
                 runtime_status="unfinished", runtime_reason="DECLARED_DELIVERABLE_MISSING",
                 runtime_source="tool_loop",
+                turn_end_reason=infer_turn_end_reason(
+                    explicit=getattr(final_response, "turn_end_reason", ""),
+                    runtime_status=getattr(final_response, "runtime_status", ""),
+                    runtime_reason=getattr(final_response, "runtime_reason", ""),
+                    stop_reason=getattr(final_response, "stop_reason", ""),
+                ),
             )
             return ToolLoopResponseDecision("break", final_response, [], request.counters)
         if length_truncated:
