@@ -16,6 +16,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -405,9 +406,13 @@ def preflight_gateway_conversation(
     )
 
 
-def _repair_gateway_history(store, thread_id, load_errors, *, revision=None, defer_projection_read=False):
-    verified, cause = _verified_history_progress(
-        store, thread_id, revision=revision, defer_projection_read=defer_projection_read)
+class HistoryReadPurpose(Enum):
+    STATUS = "status"
+    PRE_EXECUTION = "pre_execution"
+
+
+def _repair_gateway_history(store, thread_id, load_errors, *, revision, purpose: HistoryReadPurpose):
+    verified, cause = _verified_history_progress(store, thread_id, revision=revision, purpose=purpose)
     if verified is not None:
         if not verified["index_ready"]:
             _schedule_history_repair(store, thread_id)
@@ -428,7 +433,8 @@ def _repair_gateway_history(store, thread_id, load_errors, *, revision=None, def
             "error_code": failed or cause}
 
 
-def _verified_history_progress(store, thread_id, *, revision=None, defer_projection_read=False):
+def _verified_history_progress(store, thread_id, *, revision=None,
+                               purpose: HistoryReadPurpose = HistoryReadPurpose.STATUS):
     root = getattr(getattr(store, "storage", None), "root", None)
     if root is None or not thread_id:
         return None, "history_state_unreadable"
@@ -465,7 +471,7 @@ def _verified_history_progress(store, thread_id, *, revision=None, defer_project
         if store.messages.history_revision(thread_id) != revision:
             return None, "canonical_history_changed"
     except (OSError, sqlite3.Error, DataCorruptionError) as exc:
-        if (defer_projection_read and isinstance(exc, RuntimeDatabaseDeferred)
+        if (purpose is HistoryReadPurpose.PRE_EXECUTION and isinstance(exc, RuntimeDatabaseDeferred)
                 and getattr(exc, "effect_scope", None) == "projection_read"
                 and getattr(exc, "retryable", False)):
             raise
@@ -808,7 +814,7 @@ def gateway_conversation_context(
         revision = store.messages.history_revision(thread.thread_id)
         repair_progress = _repair_gateway_history(
             store, thread.thread_id, load_errors, revision=revision,
-            defer_projection_read=inputs.allow_history_defer,
+            purpose=HistoryReadPurpose.PRE_EXECUTION if inputs.allow_history_defer else HistoryReadPurpose.STATUS,
         )
     scope = conversation_scope(agent, thread, spec)
     with _measure_context_prep_step(steps, "compact_load"):
