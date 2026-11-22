@@ -239,3 +239,48 @@ def test_partition_rebuild_persists_a_bounded_checkpoint_until_final_publication
     assert len(reads) == 3 and len(set(reads)) == 3
     for key, value in expected.items():
         assert _original_response(paths, key) == value
+
+
+def test_deployment_cli_switch_changes_next_owner_maintenance_and_keeps_mixed_reads(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings import AgentConfig, load_config
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
+    from agent_py_agent.cli.parser import main
+
+    if 'gateway_receipt_monthly_partitions' not in AgentConfig.__dataclass_fields__:
+        pytest.skip('随独立部署配置字段集成后运行真实 CLI 往返')
+    home = ensure_my_agent_home(tmp_path / 'home')
+    monkeypatch.setenv('MY_AGENT_HOME', str(home.root))
+    deployment = tmp_path / 'deployment.yaml'
+    deployment.write_text(f'my_agent_home: {home.root}\ngateway_receipt_monthly_partitions: false\n')
+    config = load_config(deployment)
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
+
+    def maintenance_cycle(key, now):
+        _, response, _ = _settled(paths, key=key)
+        for offset in range(len(LANE_BINDINGS) + 4):
+            result = run_owner_retention_if_due(home, now=now + offset, config=config,
+                                                include_global_indexes=False, quota_max_ms=1000, quota_max_entries=4096)
+            assert result.ran
+            state = json.loads((home.owner_data_dir / 'maintenance.json').read_bytes())
+            if not state['maintenance_partial']:
+                break
+        else:
+            pytest.fail('同轮授权维护在有界车道数内未完成')
+        assert _original_response(paths, key) == response
+
+    maintenance_cycle('initial-flat', _time(2026, 1, 2))
+    assert not config.gateway_receipt_monthly_partitions
+    args = ['--config', str(deployment), 'config-set', 'gateway_receipt_monthly_partitions']
+    assert main([*args, 'true']) == 0
+    maintenance_cycle('enabled-monthly', _time(2026, 2, 2))
+    assert config.gateway_receipt_monthly_partitions
+    assert (paths.root / 'archive/receipts-by-month/202602/receipts-seg-000000000002.jsonl').is_file()
+    assert main([*args, 'false']) == 0
+    maintenance_cycle('disabled-flat-again', _time(2026, 3, 2))
+    assert not config.gateway_receipt_monthly_partitions
+    assert (paths.root / 'archive/receipts-seg-000000000003.jsonl').is_file()
+    for key in ('initial-flat', 'enabled-monthly', 'disabled-flat-again'):
+        assert _original_response(paths, key)['id'] == key
