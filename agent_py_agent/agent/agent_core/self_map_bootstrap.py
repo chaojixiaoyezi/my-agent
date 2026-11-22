@@ -351,6 +351,23 @@ def _workflow_runtime_ports(agent):
     return _WorkflowToolDispatcher(agent, params, invoke), invoke
 
 
+def _workflow_script_runtime_options(agent, *, invoke=None):
+    """工作流叶可在异线程收尾，投递仍经捕获宿主身份的原调用端口。"""
+    options = _script_runtime_options(agent)
+    if invoke is None:
+        _, invoke = _workflow_runtime_ports(agent)
+    admit = options['delivery_handler']
+
+    def deliver(**intent):
+        if getattr(agent, '_current_run_params', None) is not None:
+            return admit(**intent)
+        # 原投递入口仍验证 Gateway 执行生命周期、目标、取消和宿主运行身份。
+        return invoke(lambda: admit(**intent), executor_checks_authority=True)
+
+    options['delivery_handler'] = deliver
+    return options
+
+
 @contextmanager
 def _workflow_execution_scope(agent, caller_params, engine, record):
     """已有caller复用原轮；无模型的原生运行在实际执行期进入同一core宿主生命周期。"""
@@ -406,7 +423,7 @@ def _workflow_bound_execution_scope(agent, caller_params, engine, record):
                 native_authorize._workflow_original_authorizer = authorize
                 bound.run_authorizer = native_authorize
             bound.runner = ScriptRunner(bound.owner_home, workspace_root=bound.workspace_root,
-                **_script_runtime_options(agent))
+                **_workflow_script_runtime_options(agent, invoke=invoke))
             yield bound
             current = bound.store.load_run(record.workflow_run_id)
             turn.runtime_status = 'ok' if current.status == 'succeeded' else 'cancelled' if current.status == 'cancelled' else 'failed'
@@ -630,7 +647,7 @@ def register_self_map(agent):
                 review_governance_provider=functools.partial(_workflow_native_governance, agent),
                 execution_scope_provider=lambda params: functools.partial(_workflow_execution_scope, agent, params),
                 run_params_provider=lambda: getattr(agent, '_current_run_params', None),
-                im_notifier=im_notifier, runner_options_provider=runner_options))
+                im_notifier=im_notifier, runner_options_provider=functools.partial(_workflow_script_runtime_options, agent)))
             if is_permission_admin(getattr(agent, 'home_paths', None)):
                 agent.tools.register(RuntimeGovernanceTool(agent, is_admin=True))
     if not getattr(agent.config, "enable_self_map", True):
