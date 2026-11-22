@@ -243,30 +243,31 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
                             refs.append(f"child_agent_run:{row['agent_run_id']}")
             except Exception:
                 refs.append("runtime_db:unreadable")
-    # 启用的 ManagedSubscriptionService 订阅核验
-    catalog = getattr(host, "business_spaces_catalog", None)
-    if catalog is None:
-        try:
-            from .business_spaces import BusinessSpaceService
-            owner_home = getattr(getattr(host, "home_paths", None), "owner_home_dir", None)
-            owner_id = str(getattr(getattr(host, "home_paths", None), "owner_id", "") or "")
-            if owner_home and owner_id:
-                catalog = BusinessSpaceService(owner_home, owner_id=owner_id, enabled=True)
-        except Exception:
-            catalog = None
-    if catalog is not None and callable(getattr(catalog, "_read", None)):
-        try:
-            cstate = catalog._read()
-            subs = cstate.get("subscriptions", {}) if isinstance(cstate, dict) else {}
-            for sub_id, sub in subs.items():
-                if isinstance(sub, dict) and sub.get("state") == "active":
-                    target_id = sub.get("agent_id") or sub.get("target_agent_id") or sub.get("thread_id")
-                    # 正式订阅只保存source_ref；复用已读catalog的精确绑定，不扫描线程或历史补猜控制器。
-                    target_id = bound_subscription_controller(cstate, sub, thread.owner_id) or target_id
-                    if target_id == thread.thread_id:
-                        refs.append(f"subscription:{sub_id}")
-        except Exception:
-            refs.append("subscriptions:unreadable")
+    if not idle_sources_verified:
+        # 启用的 ManagedSubscriptionService 订阅核验
+        catalog = getattr(host, "business_spaces_catalog", None)
+        if catalog is None:
+            try:
+                from .business_spaces import BusinessSpaceService
+                owner_home = getattr(getattr(host, "home_paths", None), "owner_home_dir", None)
+                owner_id = str(getattr(getattr(host, "home_paths", None), "owner_id", "") or "")
+                if owner_home and owner_id:
+                    catalog = BusinessSpaceService(owner_home, owner_id=owner_id, enabled=True)
+            except Exception:
+                catalog = None
+        if catalog is not None and callable(getattr(catalog, "_read", None)):
+            try:
+                cstate = catalog._read()
+                subs = cstate.get("subscriptions", {}) if isinstance(cstate, dict) else {}
+                for sub_id, sub in subs.items():
+                    if isinstance(sub, dict) and sub.get("state") == "active":
+                        target_id = sub.get("agent_id") or sub.get("target_agent_id") or sub.get("thread_id")
+                        # 正式订阅只保存source_ref；复用已读catalog的精确绑定，不扫描线程或历史补猜控制器。
+                        target_id = bound_subscription_controller(cstate, sub, thread.owner_id) or target_id
+                        if target_id == thread.thread_id:
+                            refs.append(f"subscription:{sub_id}")
+            except Exception:
+                refs.append("subscriptions:unreadable")
     # 根任务来自同线程已读取的active TaskLink，不把thread_id当root，也不扫描历史补找。
     # 各根共用一次50ms/128条预算；不完整仍保留未知义务，不签空。
     try:
