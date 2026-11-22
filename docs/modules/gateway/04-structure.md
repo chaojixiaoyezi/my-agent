@@ -4024,3 +4024,13 @@ private_interaction_service原503 catch调用同叶_report_private_interaction_f
 ### 请求修订去重与上下文用量来源（2026-10-23）
 
 `gateway_parts/request_prompt.py` 按结构化版本指纹省略重复修订块；`gateway_parts/stream_events.py` 的 `public_context_usage_payload` 直接委托 `conversation/context_usage.py:public_context_usage`。`gateway_parts/stream_writer.py` 的 `_commit_model_response` 经实例级 `_commit_lock` 串行化 `_committed_model_calls` 去重与 `assistant_commentary` 落盘，消除并行工具 Worker 同时发出 `started` 事件时的说明文本重复提交竞态；`flush_thinking_delta` 支持 `final=False` 保留末尾敏感前缀并在 `_thinking_publishing_tid` 发布窗口内暂存并发非 thinking 事件以保持流式事件顺序，`gateway_parts/request_worker.py` 在 `_PENDING_SCAN_CACHE` 热命中分支通过 `_lock_sidecar_is_safe` 二次核对伴随 `.lock` 安全性。
+
+### 存量 RuntimeDB 的工具去重索引
+
+新建空库随原 schema 事务创建等价操作索引。已有库继续由原操作账查找等价的 UNKNOWN 或结果明确未知的 FAILED，普通读取和写入均不会为此建索引。需要为现有库加速时，先安排维护窗口并关闭使用该库的 Gateway、工作进程和其他客户端，再从安装目录执行：
+
+```bash
+python -m agent_py_agent.agent.runtime_db.operation_index_maintenance --db /绝对规范路径/runtime.db
+```
+
+命令只接受有原身份的现存库，复用运行库代次排他锁，原地使用 SQLite 事务安装。需要平台支持逐段打开目录 FD（例如 macOS、Linux）。`installed` 或 `already_present` 表示可以恢复服务。若返回 `deferred` 和 `effect_outcome=not_started`，根据原因结束该库的使用或查看原恢复意图，再用同一路径重试。命令只增加索引，不改操作账记录。维护期间可能扫描完整历史，停机窗口应涵盖该次安装。
