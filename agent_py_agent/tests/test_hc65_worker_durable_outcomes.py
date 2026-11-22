@@ -52,7 +52,7 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
 
     monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
     claims = []
-    limits = worker.AdmissionLimits(4, 1)
+    limits = worker.AdmissionLimits(user_inflight=1, global_inflight=4)
 
     def dispatch():
         return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
@@ -76,6 +76,10 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
     assert {claim.request_id for claim in claims} == {"published", "stale", "legacy"}
     stale = next(claim for claim in claims if claim.request_id == "stale")
     assert read_json_file(stale.path)["prompt"] == "new file revision"
+    direct = paths.inbox / "one-shot.json"
+    direct.write_text(json.dumps(_ask("one-shot", now, owner="owner-once", session="once")), encoding="utf-8")
+    assert worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim)) == 1
+    assert claims[-1].request_id == "one-shot"
 
 
 @pytest.mark.parametrize("deferred", ["history", "history_failure", "projection"])
