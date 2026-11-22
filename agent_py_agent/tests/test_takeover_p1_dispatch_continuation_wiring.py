@@ -170,3 +170,68 @@ def test_positive_count_keeps_original_p6_request_pool(context):
         assert runtime._admission_origins[0][0] is dispatcher._admission_gate
     finally:
         dispatcher.shutdown()
+
+
+def test_completed_continuations_get_bounded_preference_per_owner(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    from agent_py_agent.agent.concurrency.work_item_pool import ParkedFutureGroup
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import (
+        GatewayRequestContinuations,
+        _RequestContinuation,
+    )
+
+    reactor = GatewayRequestContinuations(None, max_running=2, max_owner_running=1)
+    monkeypatch.setattr(reactor, "_schedule_observer", lambda: None)
+
+    def request(name, owner="active", parked=None):
+        path = tmp_path / f"{name}.json"
+        claim = GatewayClaim(path, name, f"attempt-{name}", 1, f"lease-{name}")
+        path.write_text(json.dumps({
+            "id": name, "status": "processing", "execution_attempt_id": claim.execution_attempt_id,
+            "lease_epoch": claim.lease_epoch, "lease_owner": claim.lease_owner,
+        }), encoding="utf-8")
+        return _RequestContinuation(claim, None, owner, parked=parked)
+
+    def ready_probe(item):
+        reactor._enqueue(item, "probe")
+        assert reactor._pick() == (item, "probe")
+        reactor._reserve(item, "probe")
+        reactor._advance(item, "probe")
+
+    held = request("held")
+    reactor._reserve(held, "body")
+    fresh_first, fresh_second = request("fresh-first"), request("fresh-second")
+    other = request("other-owner", owner="other")
+    for item in (fresh_first, fresh_second, other):
+        reactor._enqueue(item, "body")
+
+    unfinished = Future()
+    timer = ParkedFutureGroup((unfinished,))
+    timer.deadline = time.monotonic() - 1
+    timer_item = request("timer-only", parked=timer)
+    ready_probe(timer_item)
+    completed = []
+    for i in range(3):
+        future = Future()
+        group = ParkedFutureGroup((future,))
+        future.set_result(object())
+        item = request(f"complete-{i}", parked=group)
+        completed.append(item)
+        ready_probe(item)
+
+    # 即使业务位已满，第二个 owner 仍有同一个原全局 runnable 位可用。
+    assert reactor._pick() == (other, "body")
+    reactor._reserve(other, "body")
+    assert reactor._pick() is None
+    reactor._release(other)
+    assert reactor._pick() is None
+    reactor._release(held)
+    for expected in (*completed[:2], fresh_first, completed[2], fresh_second, timer_item):
+        assert reactor._pick() == (expected, "body")
+        reactor._reserve(expected, "body")
+        assert reactor._pick() is None
+        reactor._release(expected)
+    assert not reactor._body_by_owner and not reactor._eligible
+    assert not unfinished.done()
