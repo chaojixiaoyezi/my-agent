@@ -359,6 +359,10 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     ensure_gateway_folders(paths)
     config = AgentConfig(gateway_event_hub_ring_events=0)
     control = GatewayControlPlane(config, home, paths, 1, "cold")
+    # 空网关和重启中的空观察都走被动读；投影只由之后的原请求写者发布。
+    for _ in range(2):
+        gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+        assert not (paths.root / "request-ready.sqlite3").exists()
     owner = OwnerIdentity.provider_user("feishu", "original")
     cold = authenticated_control_store(config, home, owner)
     store = ConversationStore(cold.storage.root)

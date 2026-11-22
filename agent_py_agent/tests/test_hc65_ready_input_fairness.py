@@ -184,6 +184,7 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
     from agent_py_agent.agent.gateway_parts.request_ready_index import (
         pending_ready_change,
+        reconcile_ready_slice,
         select_ready_requests,
         waiting_history_page,
     )
@@ -199,12 +200,20 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
         },
     }
     path = paths.inbox / "held.json"
+    projection = paths.root / "request-ready.sqlite3"
+    assert waiting_history_page(paths.inbox) == ((), "")
+    assert not projection.exists()
 
     def publish(revision):
         with pending_ready_change(path, revision):
             path.write_text(json.dumps(revision))
 
-    publish(payload)
+    # 旧文件仍由原写侧对账发现，等待观察不创库。
+    path.write_text(json.dumps(payload))
+    assert waiting_history_page(paths.inbox) == ((), "")
+    assert not projection.exists()
+    reconcile_ready_slice(paths.inbox)
+    assert projection.is_file()
     # 即使原重试时间或审计窗口已过，也只出现在独立的等待页。
     assert not select_ready_requests(paths.inbox, now=10**12).candidates
     assert not select_ready_requests(paths.inbox, worker=3, now=10**12).candidates
