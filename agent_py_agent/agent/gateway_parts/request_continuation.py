@@ -29,6 +29,7 @@ _READ_RETRY_SECONDS = 0.05
 _DEADLINE_HEAP_SLACK = 16
 _RESUME_SUBMIT_RETRY_COUNT = 3
 _READY_DISPATCH_BATCH = 4
+_OWNER_COMPLETED_BURST = 2
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
 _MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
@@ -212,6 +213,23 @@ class _RequestContinuation:
             close_continuation_interrupt(self.interrupt)
 
 
+@dataclass
+class _OwnerBodyQueue:
+    waiting: OrderedDict[_RequestContinuation, None] = field(default_factory=OrderedDict)
+    completed: OrderedDict[_RequestContinuation, None] = field(default_factory=OrderedDict)
+    completed_streak: int = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.waiting or self.completed)
+
+    def take(self) -> _RequestContinuation:
+        if self.completed and (not self.waiting or self.completed_streak < _OWNER_COMPLETED_BURST):
+            self.completed_streak = min(self.completed_streak + 1, _OWNER_COMPLETED_BURST)
+            return self.completed.popitem(last=False)[0]
+        self.completed_streak = 0
+        return self.waiting.popitem(last=False)[0]
+
+
 class GatewayRequestContinuations:
     """活跃请求共享进程期限堆，原执行池分别推进探针片和业务片。"""
 
@@ -226,7 +244,7 @@ class GatewayRequestContinuations:
         self._body_running = 0
         self._probe_running = False
         self._owner_running: dict[str, int] = {}
-        self._body_by_owner: dict[str, OrderedDict[_RequestContinuation, None]] = {}
+        self._body_by_owner: dict[str, _OwnerBodyQueue] = {}
         self._eligible: OrderedDict[str, None] = OrderedDict()
         self._gate = Condition()
         self._active: set[_RequestContinuation] = set()
@@ -338,10 +356,12 @@ class GatewayRequestContinuations:
 
     def _advance(self, continuation, lane) -> None:
         previous = continuation.parked
-        runnable = False
+        runnable = completed = False
         try:
             if lane == "probe":
                 runnable = continuation.context.run(continuation.probe)
+                # 仅消费原物理调用的退出证明。输入探测计时器也能唤醒业务片，但仍排普通队列。
+                completed = runnable and continuation.parked.exited()
             else:
                 gateway_worker_busy(1)
                 try:
@@ -370,7 +390,7 @@ class GatewayRequestContinuations:
             if continuation.signalled:
                 self._enqueue(continuation, "probe")
             elif runnable:
-                self._enqueue(continuation, "body")
+                self._enqueue(continuation, "body", completed=completed)
             self._schedule_observer()
 
     def _signal(self, continuation, parked) -> None:
@@ -436,19 +456,30 @@ class GatewayRequestContinuations:
             if owner in self._body_by_owner and self._owner_eligible(owner):
                 self._eligible.setdefault(owner, None)
 
-    def _enqueue(self, continuation, lane) -> None:
+    def _enqueue(self, continuation, lane, *, completed=False) -> None:
         if (continuation.running or continuation.enqueued == lane
                 or continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
                 or time.monotonic() < continuation.submit_retry_at):
             return
-        continuation.enqueued = lane
+        owner = continuation.owner_key
         if lane == "probe":
+            if continuation.enqueued == "body":
+                pending = self._body_by_owner[owner]
+                pending.waiting.pop(continuation, None)
+                pending.completed.pop(continuation, None)
+                if not pending:
+                    del self._body_by_owner[owner]
+                    self._eligible.pop(owner, None)
             self._ready.append(continuation)
         else:
-            owner = continuation.owner_key
-            self._body_by_owner.setdefault(owner, OrderedDict())[continuation] = None
+            pending = self._body_by_owner.get(owner)
+            if pending is None:
+                pending = self._body_by_owner[owner] = _OwnerBodyQueue()
+            queue = pending.completed if completed else pending.waiting
+            queue[continuation] = None
             if self._owner_eligible(owner):
                 self._eligible.setdefault(owner, None)
+        continuation.enqueued = lane
 
     def _pick(self):
         if not self._probe_running:
@@ -463,15 +494,12 @@ class GatewayRequestContinuations:
             if not self._owner_eligible(owner):
                 continue
             pending = self._body_by_owner[owner]
-            while pending:
-                continuation, _ = pending.popitem(last=False)
-                if continuation.enqueued == "body":
-                    if pending:
-                        self._eligible[owner] = None
-                    else:
-                        del self._body_by_owner[owner]
-                    return continuation, "body"
-            del self._body_by_owner[owner]
+            continuation = pending.take()
+            if pending:
+                self._eligible[owner] = None
+            else:
+                del self._body_by_owner[owner]
+            return continuation, "body"
         return None
 
     def _arm_timer(self, continuation, deadline: float) -> None:
