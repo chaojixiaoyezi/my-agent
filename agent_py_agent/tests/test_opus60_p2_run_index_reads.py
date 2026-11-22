@@ -17,8 +17,11 @@ from agent_py_agent.agent.subagents.services.persistence.run_index import (
 )
 
 
-def _task(run_id: str, root: str) -> SubAgentTask:
-    return SubAgentTask(id=run_id, goal="work", thought="", plan=[], status="RUNNING", root_id=root, parent_id=root)
+def _task(workspace, run_id: str, root: str) -> SubAgentTask:
+    return SubAgentTask(
+        id=run_id, goal="work", thought="", plan=[], status="RUNNING", root_id=root, parent_id=root,
+        task_workspace_dir=str(workspace), agent_run_workspace_dir=str(workspace / "agents" / run_id),
+    )
 
 
 def _published_pending_run(tmp_path, monkeypatch):
@@ -69,13 +72,17 @@ def _join_maintenance(manager):
 
 def test_request_ids_with_pending_splits_committed_pending_and_unknown_scope(tmp_path):
     index = SubagentRunIndex(tmp_path)
-    for run_id, root in (("run-a1", "root-a"), ("run-a2", "root-a"), ("run-b1", "root-b")):
-        index.upsert(_task(run_id, root))
-    index.mark_pending("run-a2")  # 本作用域在途更新
-    index.mark_pending("run-b1")  # 其它作用域在途更新：不影响本作用域
-    index.mark_pending("brand-new")  # 尚无成员行、归属未知的新 run
+    tasks = {run_id: _task(tmp_path, run_id, root) for run_id, root in (
+        ("run-a1", "root-a"), ("run-a2", "root-a"), ("run-b1", "root-b"), ("legacy-b", "root-b"),
+    )}
+    for task in tasks.values():
+        index.upsert(task)
+    index.mark_pending("run-a2", task=tasks["run-a2"])
+    index.mark_pending("run-b1", task=tasks["run-b1"])
+    index.mark_pending("brand-new")
+    index.mark_pending("legacy-b")  # 旧成员在其它根，但待提交写入的归属未获证明。
     committed, pending = index.request_ids_with_pending(("root-a",), "", None)
-    assert committed == ["run-a1"] and pending == ["brand-new", "run-a2"]
+    assert committed == ["run-a1"] and pending == ["brand-new", "legacy-b", "run-a2"]
     with index.connect() as db:
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     with pytest.raises(SubagentRunIndexUnavailable, match="coverage is partial"):
