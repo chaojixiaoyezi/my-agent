@@ -20,6 +20,11 @@ from ..agent.common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
 )
+from ..agent.contracts.owner_capacity_residual import (
+    OWNER_CAPACITY_DATABASE_NAME,
+    owner_capacity_directory,
+    read_unsupervised_residual,
+)
 from ..agent.gateway_parts.daemon_control import RunningPidReport
 from ..agent.gateway_parts.daemon_metadata import complete_process_identity
 from ..agent.gateway_parts.paths import gateway_paths
@@ -264,6 +269,41 @@ def _subagent_board(agent, limit, coverage):
     )
 
 
+# LLM: RF-W8 只读 owner 容量投影里被维护标为 unsupervised_active_runs 的项目，经轻量合同与只读 SQLite，
+#   不加载子代理持久化栈、不触发维护、不建库；容量库未建时不展示，读失败按区块报告。这些占用不会被自动释放。
+# 函数用途: 把无人监管的残留容量占用放进 status 覆盖区块 capacity_residual_unsupervised。
+def _capacity_residual(agent, coverage):
+    workspace = getattr(getattr(agent, "home_paths", None), "owner_workspace_dir", None)
+    if not isinstance(workspace, str | Path) or not str(workspace).strip():
+        return
+    path = owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
+    if not path.is_file():
+        return
+    deadline = time.monotonic() + _STATUS_SQLITE_SECONDS
+    try:
+        with readonly_sqlite_connection(path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as connection:
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            try:
+                connection.execute("BEGIN")
+                residual = read_unsupervised_residual(connection)
+            finally:
+                connection.set_progress_handler(None, 0)
+                connection.rollback()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        error = runtime_error_report(exc, context="cli.status.capacity_residual.read")
+        coverage["capacity_residual_unsupervised"] = _status_load_issue(
+            "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", error, source=str(path),
+        )
+        return
+    if residual["active_runs"]:
+        coverage["capacity_residual_unsupervised"] = snapshot_issue(
+            "partial", "CAPACITY_RESIDUAL_UNSUPERVISED",
+            "这些活跃占用没有存活 runner、也无人续写，维护不会自动释放名额；确认对应项目已无进程在用后，"
+            "在该项目内取消或接管这些运行。",
+            **residual,
+        )
+
+
 def _board_items(rows):
     items = []
     for row in rows:
@@ -414,6 +454,7 @@ def cmd_status(args) -> int:
     active_counts, archive_counts = read_gateway_status_counts(paths, coverage)
     stats, timeline = _local_store_status(agent, limit, coverage)
     board = _subagent_board(agent, limit, coverage)
+    _capacity_residual(agent, coverage)
     state = gateway.state
     identity = _gateway_build_identity(state, gateway.running)
     unidentified = _state_count(state, "unidentified_stale_attempts")

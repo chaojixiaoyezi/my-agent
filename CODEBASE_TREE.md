@@ -22,6 +22,7 @@ agent_py_agent/
 ```text
 agent_py_agent/
 |-- agent/contracts/subagent_activity.py            # 状态查询与启动恢复共享的活动时间判据
+|-- agent/contracts/owner_capacity_residual.py      # owner 容量投影“无人监管残留占用”只读合同：维护标记与 status 共用
 |-- cli/local_status_snapshot.py                    # 组装已提交 Gateway、队列、本地存储及子代理看板快照，标明分项覆盖
 `-- tests/
     |-- test_p0_background_agent_quota_tiers.py      # 各 owner 档位、身份占用与创建、恢复及状态口径

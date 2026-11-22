@@ -920,6 +920,9 @@ daemon_runner_instruction: ""
 # 审计来源采集 worker（/audit 保证档里负责采集来源的子代理）的时间上限，单位秒：
 # 单次模型尝试最多跑这么久（实际按 60～900 秒夹取），即使普通 runner 超时关闭也照样分片；
 # 同一值也是该 worker 租约文件的有效期（至少 30 秒），过期没续约就判定原 worker 已停、可以被接管。
+# 子代理容量维护也拿它判“无人监管”：某项目的运行索引连续这么久没人写（runner 心跳也会写），才核对其活跃占用——
+# 已结束的运行照常结清名额；未结束且 runner 心跳已过期的只标记并在 my-agent status 里列为
+# capacity_residual_unsupervised，不会自动释放名额。
 lease_stale_without_heartbeat_seconds: 300
 
 # 日志级别：重新加载配置后会应用到 agent_py_agent 包内 logger

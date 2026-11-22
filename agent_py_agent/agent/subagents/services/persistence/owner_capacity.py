@@ -29,6 +29,12 @@ from ....common.nofollow_fs import read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.runtime_gate_registry import current_thread_holds_runtime_gate
 from ....concurrency.lock_order import LockLevel, held_locks
+from ....contracts.owner_capacity_residual import (
+    OWNER_CAPACITY_DATABASE_NAME,
+    UNSUPERVISED_ACTIVE_RUNS_ISSUE,
+    UNSUPERVISED_LISTED_IDS,
+    owner_capacity_directory,
+)
 from ....io.bounded_directory import (
     directory_generation,
     directory_page,
@@ -39,6 +45,8 @@ from ...coordination import (
     subagent_creation_guard,
     try_subagent_creation_guard,
 )
+from ...models import SUBAGENT_ENDED_STATUSES, task_status_in
+from ...runner_session_liveness import has_fresh_runner_session
 from .run_index import (
     CAPACITY_INVENTORY_CONTRIBUTORS,
     SubagentRunIndex,
@@ -105,7 +113,7 @@ def owner_capacity_dir(manager: object) -> Path | None:
         if not isinstance(owner_home, str | Path) or not str(owner_home).strip():
             return None
         workspace = Path(owner_home) / "workspace"
-    return Path(workspace) / "runtime" / "services" / "subagent_capacity"
+    return owner_capacity_directory(workspace)
 
 
 def _workspace_key(workspace: str | Path) -> str:
@@ -210,7 +218,7 @@ def _owner_transaction(directory: Path):
 
 
 class _CapacityIndex(SubagentRunIndex):
-    filename = "capacity.sqlite3"
+    filename = OWNER_CAPACITY_DATABASE_NAME
 
     def _require_bound_generation(self):
         expected = getattr(self, "_bound_generation", None)
@@ -574,6 +582,22 @@ _MIGRATION_CURRENT = None
 _MIGRATION_STOP = False
 _MIGRATION_GATEWAY_ROOTS = WeakValueDictionary()
 _PROJECT_DEFERRALS = OrderedDict()
+# RF-W8：本进程开始维护各容量目录的单调时刻。观察满一个陈旧阈值前不判无人监管，重启后待恢复的项目不被误报。
+_SUPERVISION_SINCE = OrderedDict()
+# RF-W8：各项目上次核查后的源戳与结论；源戳不变时不重读规范记录，自身结清写入也不算有人监管。
+_SUPERVISION_CHECKED = OrderedDict()
+
+
+# 类用途: 一个项目最近一次无人监管核查的结论，以及跨页核查时的续点与已累计的无人监管运行。
+@dataclass(frozen=True)
+class _SupervisionCheck:
+    stamp: tuple
+    quiet_since: float
+    marked: bool
+    recheck_at: float
+    after_run: str = ""
+    unsupervised_count: int = 0
+    unsupervised_ids: tuple = ()
 
 
 def _inspect_project(path):
@@ -908,18 +932,27 @@ def _project_source_stamp(path):
 
 def _maintenance_pass(projection, after_project):
     with projection.committed() as db:
+        # RF-W8：库存已完成、仍有活跃占用的项目也进页，只做无人监管核查；子查询自带上限，页成本不随活跃行数增长。
         projects = db.execute(
             "SELECT q.path,coalesce(p.issue,''),"
-            "EXISTS(SELECT 1 FROM occupancy o WHERE o.project=q.path AND o.intent IS NOT NULL) "
+            "EXISTS(SELECT 1 FROM occupancy o WHERE o.project=q.path AND o.intent IS NOT NULL),"
+            "coalesce(p.complete,0) "
             "FROM (SELECT path FROM projects WHERE complete=0 AND path>? "
-            "UNION SELECT project FROM occupancy WHERE intent IS NOT NULL AND project>? ORDER BY 1 LIMIT ?) q "
+            "UNION SELECT project FROM occupancy WHERE intent IS NOT NULL AND project>? "
+            "UNION SELECT project FROM (SELECT DISTINCT project FROM occupancy INDEXED BY occupancy_active "
+            "WHERE active=1 AND project>? ORDER BY project LIMIT ?) ORDER BY 1 LIMIT ?) q "
             "LEFT JOIN projects p ON p.path=q.path ORDER BY q.path",
-            (after_project, after_project, _MIGRATION_PAGE + 1),
+            (after_project, after_project, after_project, _MIGRATION_PAGE + 1, _MIGRATION_PAGE + 1),
         ).fetchall()
     page = projects[:_MIGRATION_PAGE]
     pending = False
     owner_generation = _capacity_generation(projection.workspace)
-    for path, old_issue, has_intent in page:
+    window = None
+    for path, old_issue, has_intent, complete in page:
+        if complete and not has_intent:
+            window = window or _supervision_window(projection)
+            pending |= _supervise_project(projection, path, old_issue, window)
+            continue
         key = projection.workspace, path
         now = time.monotonic()
         stamp = _project_source_stamp(path) if old_issue and not has_intent else None
@@ -969,6 +1002,135 @@ def _set_project_issue(projection, path, issue):
                                (issue, path, issue)).rowcount)
 
 
+# LLM: 阈值复用部署键 lease_stale_without_heartbeat_seconds：Gateway 宿主恢复维护时带入部署值，无宿主的进程用缺省值。
+#   观察时长从本进程首次维护该容量目录起算，进程刚启动时一律不判无人监管。
+# 函数用途: 返回本页无人监管核查用的（陈旧阈值秒，本进程已观察秒）。
+def _supervision_window(projection):
+    directory = projection.workspace
+    now = time.monotonic()
+    with _MIGRATION_LOCK:
+        host = next((owner for owner in tuple(_MIGRATION_GATEWAY_ROOTS.values())
+                     if not owner.closed and directory.is_relative_to(owner.root)), None)
+        since = _SUPERVISION_SINCE.setdefault(directory, now)
+        _SUPERVISION_SINCE.move_to_end(directory)
+        if len(_SUPERVISION_SINCE) > _MIGRATION_PAGE:
+            _SUPERVISION_SINCE.popitem(last=False)
+    configured = getattr(host, "stale_after_seconds", None)
+    if type(configured) not in (int, float) or not configured > 0:
+        from ....settings.defaults import default_config_int
+
+        configured = default_config_int("lease_stale_without_heartbeat_seconds")
+    return float(configured), now - since
+
+
+# LLM: 只在本项目自身规范守卫内读权威记录；终态经本地索引提交、退出事务时由原 stage/settle 结清投影占用，
+#   与正常保存同一锁序（规范守卫→本地索引→owner 投影）。规范记录缺失或不可读时不能证明终态，占用保留。
+# 函数用途: 结清一个已终态的活跃占用，或判定它是否仍有存活 runner；返回 settled/supervised/unsupervised。
+def _settle_or_classify_run(service, run_id, now):
+    from .service import _canonical_state_guard_path
+
+    if not (service.workspace / run_id / "task.json").is_file():
+        return "unsupervised"
+    with locked_json_path(_canonical_state_guard_path(service.workspace, SimpleNamespace(id=run_id))):
+        try:
+            task = service.load(run_id)
+        except Exception:  # noqa: BLE001 坏/缺规范记录不能证明终态，按无人监管保留并列出
+            return "unsupervised"
+        if task.id != run_id:
+            return "unsupervised"
+        if not task_status_in(task.status, SUBAGENT_ENDED_STATUSES):
+            return "supervised" if has_fresh_runner_session(task, now=now) else "unsupervised"
+        with service.run_index.connect(write=True) as local:
+            service.run_index.upsert(task, connection=local)
+            # 本地索引早已是终态时 upsert 不记容量变化；按同一已提交行补记，交给事务出口的正常 settle。
+            local.owner_capacity_changes.setdefault(
+                run_id, local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone(),
+            )
+    return "settled"
+
+
+# LLM: 只处理库存已完成、无未结 intent 的项目。未标记项目须本进程已观察满阈值且运行索引静默满阈值才读规范记录；
+#   已标记项目在源戳变化（有人写过索引）时复核，全部转为有人监管或已结清才清除标记。
+#   自身结清会改动源戳，记下写后源戳并沿用原静默起点，自己的写入不冒充监管心跳。
+# 函数用途: 对一个项目做一页无人监管核查，终态结清、非终态陈旧只标记告警；返回本项目是否还有下一页。
+def _supervise_project(projection, path, old_issue, window):
+    stale_after, observed_for = window
+    key = projection.workspace, path
+    marked = old_issue == UNSUPERVISED_ACTIVE_RUNS_ISSUE
+    stamp = _project_source_stamp(path)
+    if stamp is None or stamp[1] is None:
+        # 运行索引缺失或不可读：由代次核验与原库存维护处理，这里不下结论。
+        return False
+    with _MIGRATION_LOCK:
+        prior = _SUPERVISION_CHECKED.get(key)
+    unchanged = prior is not None and prior.stamp == stamp
+    quiet_since = prior.quiet_since if unchanged else max(
+        info[3] for info in stamp[1:] if info is not None) / 1e9
+    resume = unchanged and bool(prior.after_run)
+    if not resume:
+        if unchanged and (prior.marked or time.monotonic() < prior.recheck_at):
+            return False
+        if not marked and (time.time() - quiet_since < stale_after or observed_for < stale_after):
+            return False
+    after_run = prior.after_run if resume else ""
+    count = prior.unsupervised_count if resume else 0
+    listed = list(prior.unsupervised_ids) if resume else []
+    settled = 0
+    changed = False
+    try:
+        service = _legacy_project_service(projection.workspace, path)
+        with projection.committed() as db:
+            run_ids = [run_id for (run_id,) in db.execute(
+                "SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
+                "WHERE active=1 AND project=? AND run_id>? AND intent IS NULL ORDER BY run_id LIMIT ?",
+                (path, after_run, _MIGRATION_PAGE),
+            )]
+        now = time.time()
+        for run_id in run_ids:
+            verdict = _settle_or_classify_run(service, run_id, now)
+            settled += verdict == "settled"
+            if verdict == "unsupervised":
+                count += 1
+                if len(listed) < UNSUPERVISED_LISTED_IDS:
+                    listed.append(run_id)
+        more = len(run_ids) == _MIGRATION_PAGE
+        if not more and bool(count) != marked:
+            changed = _set_unsupervised_issue(projection, path, bool(count))
+    except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable, SubagentRunIndexUnavailable) as error:
+        logger.warning("subagent capacity supervision deferred: %s", type(error).__name__)
+        return False
+    if settled:
+        logger.info("CAPACITY_RESIDUAL_SETTLED project=%s settled=%d effect=occupancy_released_terminal_runs",
+                    Path(path).parent.name, settled)
+    if not more and changed and count:
+        logger.warning(
+            "CAPACITY_RESIDUAL_UNSUPERVISED reason_code=capacity_residual_unsupervised project=%s "
+            "unsupervised=%d run_ids=%s effect=occupancy_kept_not_released next_action=%s",
+            Path(path).parent.name, count, ",".join(listed) + (f",+{count - len(listed)}" if count > len(listed) else ""),
+            "confirm no process still uses the project, then cancel or take over these runs inside that project",
+        )
+    after = _project_source_stamp(path) or stamp
+    check = _SupervisionCheck(after, quiet_since, bool(count) and not more,
+                              time.monotonic() + _PROJECT_DEFERRAL_RECHECK_SECONDS,
+                              run_ids[-1] if more else "", count if more else 0, tuple(listed) if more else ())
+    with _MIGRATION_LOCK:
+        _SUPERVISION_CHECKED[key] = check
+        _SUPERVISION_CHECKED.move_to_end(key)
+        if len(_SUPERVISION_CHECKED) > _MIGRATION_PAGE:
+            _SUPERVISION_CHECKED.popitem(last=False)
+    return more
+
+
+def _set_unsupervised_issue(projection, path, unsupervised):
+    with projection.connect(write=True) as db:
+        if unsupervised:
+            # 只占用空问题位；库存维护写下的其它问题码优先保留。
+            return bool(db.execute("UPDATE projects SET issue=? WHERE path=? AND complete=1 AND issue=''",
+                                   (UNSUPERVISED_ACTIVE_RUNS_ISSUE, path)).rowcount)
+        return bool(db.execute("UPDATE projects SET issue='' WHERE path=? AND issue=?",
+                               (path, UNSUPERVISED_ACTIVE_RUNS_ISSUE)).rowcount)
+
+
 def maintain_owner_capacity(home):
     """返回 False 表示队列满，owner 维护保留下一片唤回责任。"""
     directory = owner_capacity_dir(home)
@@ -981,15 +1143,19 @@ def maintain_owner_capacity(home):
 class _GatewayCapacityHost:
     root: Path
     closed: bool = False
+    # RF-W8：部署键 lease_stale_without_heartbeat_seconds 的取值；None 时无人监管核查用缺省值。
+    stale_after_seconds: float | None = None
 
 
-def resume_owner_capacity_maintenance(root):
+def resume_owner_capacity_maintenance(root, *, stale_after_seconds=None):
     root = Path(os.path.abspath(root))
     with _MIGRATION_LOCK:
         host = _MIGRATION_GATEWAY_ROOTS.get(root)
         if host is None or host.closed:
             host = _GatewayCapacityHost(root)
             _MIGRATION_GATEWAY_ROOTS[root] = host
+        if stale_after_seconds is not None:
+            host.stale_after_seconds = stale_after_seconds
         return host
 
 
@@ -1085,6 +1251,12 @@ def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LO
         for key in tuple(_PROJECT_DEFERRALS):
             if selected(key[0]):
                 del _PROJECT_DEFERRALS[key]
+        for key in tuple(_SUPERVISION_CHECKED):
+            if selected(key[0]):
+                del _SUPERVISION_CHECKED[key]
+        for directory in tuple(_SUPERVISION_SINCE):
+            if selected(directory):
+                del _SUPERVISION_SINCE[directory]
         worker = _MIGRATION_THREAD
         stop_worker = worker is not None and not _MIGRATION_ACTIVE
         if stop_worker:
@@ -1114,6 +1286,7 @@ def _reset_capacity_after_fork():
     global _CAPACITY_INDEX_LOCK, _CAPACITY_INDEXES
     global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
+    global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
     _MIGRATION_LOCK = threading.Condition()
@@ -1124,6 +1297,8 @@ def _reset_capacity_after_fork():
     _MIGRATION_STOP = False
     _MIGRATION_GATEWAY_ROOTS = WeakValueDictionary()
     _PROJECT_DEFERRALS = OrderedDict()
+    _SUPERVISION_SINCE = OrderedDict()
+    _SUPERVISION_CHECKED = OrderedDict()
 
 
 atexit.register(shutdown_owner_capacity_maintenance, timeout=0)

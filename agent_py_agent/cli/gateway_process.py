@@ -836,7 +836,10 @@ def _configure_owner_capacity_maintenance(context, *, running) -> bool:
     from ..agent.user_space.owner_maintenance import configure_owner_capacity_maintenance
 
     if running:
-        context.agent._owner_capacity_maintenance_host = configure_owner_capacity_maintenance(home_root, running=True)
+        # RF-W8：无人监管的活跃占用沿用部署键 lease_stale_without_heartbeat_seconds 作陈旧阈值。
+        stale_after = getattr(getattr(context.agent, "config", None), "lease_stale_without_heartbeat_seconds", None)
+        context.agent._owner_capacity_maintenance_host = configure_owner_capacity_maintenance(
+            home_root, running=True, stale_after_seconds=stale_after)
         return True
     host = getattr(context.agent, "_owner_capacity_maintenance_host", None)
     return configure_owner_capacity_maintenance(home_root, running=False, host=host,
