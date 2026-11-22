@@ -1,4 +1,5 @@
 """原会话账本的 WAL 竞争、线程分片与历史准备证明。"""
+import json
 import os
 import sqlite3
 import threading
@@ -40,13 +41,29 @@ def test_live_wal_checkpoint_keeps_original_read_snapshot(tmp_path, monkeypatch)
         assert before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size
 
 
+def _drive_history_coverage(probe, *, waiting_errors):
+    deadline = time.monotonic() + 5
+    report = probe()
+    while report["status"] != "ready":
+        assert report["status"] in {"queued", "backoff"}, report
+        assert report["error_code"] in waiting_errors, report
+        assert report["covered_revision"] is None, report
+        assert time.monotonic() < deadline, report
+        if request_context.maintain_gateway_history_repairs() == 0:
+            time.sleep(0.02)
+        report = probe()
+    return report
+
+
 def test_safe_inode_immutable_to_wal_race_requeues_before_retry(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path)
     thread_id = store.threads.create().thread_id
     ledger = GatewayHistoryLedger(store)
     with ledger.connection():
         pass
-    assert not ledger.path.with_name(ledger.path.name + "-wal").exists()
+    wal = ledger.path.with_name(ledger.path.name + "-wal")
+    assert not wal.exists()
+    before = ledger.path.stat()
     original = sqlite_pool.open_budgeted_sqlite
     writer = None
     injection_lock = threading.Lock()
@@ -64,24 +81,35 @@ def test_safe_inode_immutable_to_wal_race_requeues_before_retry(tmp_path, monkey
                     writer.commit()
         return conn
 
+    def probe():
+        return request_context.history_repair_status(store, thread_id, required_revision=[None, None])
+
     assert request_context._schedule_history_repair(store, thread_id)
     monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", publish)
     try:
-        request_context.maintain_gateway_history_repairs()
-        report = request_context.history_repair_status(store, thread_id)
-        assert report["status"] == "backoff"
-        assert report["error_code"] == "GATEWAY_HISTORY_LEDGER_VERSION_BUSY"
+        deadline = time.monotonic() + 5
+        while writer is None:
+            report = probe()
+            assert report["status"] == "queued" and report["covered_revision"] is None, report
+            assert time.monotonic() < deadline, report
+            if request_context.maintain_gateway_history_repairs() == 0:
+                time.sleep(0.02)
+        report = probe()
+        assert report["status"] in {"queued", "backoff"}, report
+        assert report["error_code"] == "GATEWAY_HISTORY_LEDGER_VERSION_BUSY", report
+        assert report["thread_id"] == thread_id and report["required_revision"] == [None, None]
+        assert report["covered_revision"] is None and wal.is_file()
+        after = ledger.path.stat()
+        assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+        assert writer.execute("SELECT source FROM repairs WHERE thread='foreign'").fetchall() == [("foreign",)]
+        assert writer.execute("SELECT 1 FROM coverage WHERE thread=?", (thread_id,)).fetchone() is None
     finally:
         if writer is not None:
             writer.close()
         monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", original)
 
-    deadline = time.monotonic() + 5
-    while report["status"] != "ready":
-        assert time.monotonic() < deadline, report
-        request_context.maintain_gateway_history_repairs()
-        report = request_context.history_repair_status(store, thread_id)
-        time.sleep(0.02)
+    report = _drive_history_coverage(probe, waiting_errors={"GATEWAY_HISTORY_LEDGER_VERSION_BUSY"})
+    assert report["thread_id"] == thread_id
     assert report["required_revision"] == report["covered_revision"] == [None, None]
 
 
@@ -280,37 +308,48 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
         },
     }
 
-    def probe():
-        return request_context.waiting_history_preparation_proof(paths, payload, agent=control)
+    owner_id = resolve_owner_home(home, owner).owner_id
+    waiting_errors = {"", "GATEWAY_HISTORY_INDEX_PENDING", "GATEWAY_HISTORY_LEDGER_VERSION_BUSY",
+                      "SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT", "SQLITE_LOCKED"}
+
+    def bound_probe():
+        # 每次都用无业务 Agent 的新控制面读取同一份等待记录。
+        restarted = GatewayControlPlane(control.config, home, paths, 1, "restarted")
+        result = request_context.waiting_history_preparation_proof(paths, payload, agent=restarted)
+        assert result["thread_id"] == thread and result["wait_generation"] == 2, result
+        assert result["owner_id"] == owner_id and result["episode_id"] == "wait-episode", result
+        assert result["waiting_required_revision"] == required, result
+        return result
 
     before = sorted(p.relative_to(home) for p in home.rglob("*"))
-    assert probe()["status"] == "queued"
-    assert probe()["status"] == "queued"
+    for _ in range(2):
+        unready = bound_probe()
+        assert unready["status"] == "queued" and unready["covered_revision"] is None, unready
     assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
 
-    assert request_context.maintain_gateway_history_repairs() >= 1
-    proof = probe()
-    assert proof["status"] == "ready"
-    assert proof["required_revision"] == proof["covered_revision"] == proof["waiting_required_revision"] == required
-    assert proof["thread_id"] == thread and proof["wait_generation"] == 2
-    assert proof["owner_id"] == resolve_owner_home(home, owner).owner_id
-    assert proof["episode_id"] == "wait-episode" and len(proof["coverage_watermark"]) == 64
+    proof = _drive_history_coverage(bound_probe, waiting_errors=waiting_errors)
+    assert proof["required_revision"] == proof["covered_revision"] == required
+    assert len(proof["coverage_watermark"]) == 64
+    ledger = GatewayHistoryLedger(store)
+    assert json.loads(request_context._ledger_read_state(ledger.path, thread, include_revision=True)[2]) == required
 
     _append(store, thread, "后来加入的原文")
-    assert probe()["status"] == "queued"
-    request_context.maintain_gateway_history_repairs()
-    changed = probe()
-    assert changed["status"] == "ready"
-    assert changed["waiting_required_revision"] == required
-    assert changed["required_revision"] == changed["covered_revision"] != required
+    later_revision = json.loads(json.dumps(store.messages.history_revision(thread)))
+    assert later_revision != required
+    unready = bound_probe()
+    assert unready["status"] == "queued" and unready["covered_revision"] is None, unready
+    changed = _drive_history_coverage(bound_probe, waiting_errors=waiting_errors)
+    assert changed["required_revision"] == changed["covered_revision"] == later_revision
     assert changed["coverage_watermark"] != proof["coverage_watermark"]
+    assert json.loads(request_context._ledger_read_state(ledger.path, thread, include_revision=True)[2]) == changed["covered_revision"]
 
     payload["conversation_claim"] = {
         "schema_version": "gateway_conversation_claim.v1",
         "request_id": "original-request",
         "thread_id": "foreign-thread",
     }
-    assert probe()["error_code"] == "GATEWAY_HISTORY_WAIT_THREAD_INVALID"
+    invalid = request_context.waiting_history_preparation_proof(paths, payload, agent=control)
+    assert invalid == {"status": "unknown", "error_code": "GATEWAY_HISTORY_WAIT_THREAD_INVALID"}
 
 
 def test_wait_registration_notifies_when_repair_already_finished(tmp_path):
