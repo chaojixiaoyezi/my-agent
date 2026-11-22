@@ -27,6 +27,7 @@ import sysconfig
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -515,6 +516,31 @@ def _restart_state_fields(marker) -> dict:
         "unresolved_operation_refs": list(marker.get("unresolved_operation_refs") or [])}
 
 
+class _GatewayHostStop(threading.Event):
+    """携带本代停机方式以及原派发器提供的前台未结证明。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancel_active = True
+        self._snapshot_lock = threading.Lock()
+        self._foreground_snapshot: Callable[[], list[dict[str, object]]] | None = None
+
+    def begin(self, *, cancel_active: bool) -> None:
+        self.cancel_active = cancel_active
+        self.set()
+
+    def bind_foreground_blockers(self, snapshot: Callable[[], list[dict[str, object]]]) -> None:
+        with self._snapshot_lock:
+            if self._foreground_snapshot is not None:
+                raise RuntimeError("本代 Gateway 停机已绑定原前台派发器")
+            self._foreground_snapshot = snapshot
+
+    def foreground_blockers(self) -> list[dict[str, object]]:
+        with self._snapshot_lock:
+            snapshot = self._foreground_snapshot
+        return snapshot() if snapshot is not None else []
+
+
 # LLM: 入口先调GIL，Count0保原三循环/端口顺序；实际control才走原C设施producer，不以字符串或None Agent制造就绪。
 # 函数用途: 启动本代请求、后台和心跳循环，协调者的原资源由独立同生命周期入口保留。
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
@@ -527,7 +553,7 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
     context = request.context
     paths = context.paths
     agent = context.agent
-    stop_event = threading.Event()
+    stop_event = _GatewayHostStop()
     heartbeat_thread = threading.Thread(
         target=_gateway_heartbeat_loop,
         args=(context, stop_event),
@@ -772,26 +798,32 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     background = getattr(request.context, "background_shutdown", None)
     if background is not None:
         background.stop()
-    request.stop_event.set()
+    stop_event = request.stop_event
+    if isinstance(stop_event, _GatewayHostStop):
+        # 正常宿主停止只关领取入口，在活跃回合的排空预算内保留原请求取消权。
+        stop_event.begin(cancel_active=request.termination_status != "stopped")
+    else:
+        stop_event.set()
     _cancel_active_decisions(request)
     if request.http_server:
         request.http_server.stop()
     alive_threads = _join_gateway_loops(request)
     background_blockers = background.wait() if background is not None else []
-    drain_complete = not alive_threads and not background_blockers
-    interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
     from ..agent.conversation.background_shutdown import model_shutdown_blockers
 
     background_blockers.extend(model_shutdown_blockers())
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.gateway_parts.request_worker import admission
 
-    unresolved_refs = executing_tool_snapshot(limit=None)
-    foreground = admission.snapshot()
-    if foreground.get("total"):
+    foreground_refs = stop_event.foreground_blockers() if isinstance(stop_event, _GatewayHostStop) else []
+    unresolved_refs = [*executing_tool_snapshot(limit=None), *foreground_refs]
+    unidentified = int(admission.snapshot().get("total") or 0) - len(foreground_refs)
+    if unidentified > 0:
         unresolved_refs.append({"reason": "foreground_turn_unsettled", "ref": "gateway_admission",
-                                "count": int(foreground["total"])})
+                                "count": unidentified, "side_effect_state": "unknown"})
+    # 先核对原物理执行职责，再关模型账本准入；账本结清不能代替执行结束证明。
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
+    interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
     host_shutdown_executors = _mark_host_shutdown_executors(request)
     surviving_background_sessions = _record_surviving_background_sessions(request)
     _flush_decision_reach_counts(request)
@@ -1297,7 +1329,9 @@ def _record_gateway_drain_failure(
         "pid": pid,
         "error_code": "GATEWAY_DRAIN_INCOMPLETE",
         "termination_kind": "drain_incomplete",
-        "termination_reason": "gateway worker threads did not stop within the drain deadline",
+        "termination_reason": "gateway execution was still unsettled at the drain deadline",
+        "side_effect_state": "unknown",
+        "next_step": "启动同一 Gateway 配置后按原请求与尝试身份核对恢复回执，避免重放未确认的副作用",
         "alive_threads": list(cleanup.get("alive_threads") or []),
         "cleanup_result": dict(cleanup),
         "updated_at": time.time(),
