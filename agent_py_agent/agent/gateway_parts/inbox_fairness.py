@@ -280,7 +280,8 @@ def _forbidden(policy, conn, owner, size):
             return GatewayInboxRefused("GATEWAY_INBOX_SATURATED", bound=f"{owner_scope}_count",
                                        limit=count_limit, occupied=units, requested=1)
         if bytes_limit and total_bytes + size > bytes_limit:
-            return GatewayInboxRefused("GATEWAY_INBOX_SATURATED", bound=f"{owner_scope}_bytes",
+            code = "GATEWAY_INBOX_PAYLOAD_TOO_LARGE" if size > bytes_limit else "GATEWAY_INBOX_SATURATED"
+            return GatewayInboxRefused(code, bound=f"{owner_scope}_bytes",
                                        limit=bytes_limit, occupied=total_bytes, requested=size)
     return None
 

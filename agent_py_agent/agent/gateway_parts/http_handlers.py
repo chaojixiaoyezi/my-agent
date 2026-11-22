@@ -311,11 +311,21 @@ def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = N
 
 
 def _send_inbox_refused(handler, error: GatewayInboxRefused) -> None:
-    message = ("Gateway inbox 暂无额度，请稍后用同一请求重试。"
-               if error.retryable else "请求超过 inbox 字节上限，请缩小请求后重新发送。")
+    if error.error_code == "GATEWAY_INBOX_ADMISSION_BUSY":
+        message = "Gateway 入队账本正忙，本次未受理。"
+        next_action = "等待 Retry-After 后用同一请求 ID 重试。"
+    elif error.error_code == "GATEWAY_INBOX_ADMISSION_UNAVAILABLE":
+        message = "Gateway 入队账本无法核验，本次未受理。"
+        next_action = "如再次失败，请检查 Gateway 运行日志中的账本错误后再试。"
+    elif error.retryable:
+        message = "Gateway 待处理队列已达到本次适用的容量，本次未受理。"
+        next_action = "等待 Retry-After 后用同一请求 ID 重试。"
+    else:
+        message = "请求超过入队字节上限，本次未受理。"
+        next_action = "缩小请求后以新请求 ID 发送。"
     payload = {"ok": False, "error_code": error.error_code, "effect": error.effect_outcome,
                "effect_outcome": error.effect_outcome, "retryable": error.retryable,
-               "message": message, "bound": error.bound, "limit": error.limit,
+               "message": message, "next_action": next_action, "bound": error.bound, "limit": error.limit,
                "occupied": error.occupied, "requested": error.requested}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.close_connection = True
