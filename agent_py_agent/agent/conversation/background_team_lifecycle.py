@@ -102,7 +102,7 @@ def bound_subscription_controller(state, row, owner_id):
     return None
 
 
-# 只缓存无义务前缀的原续点，关闭状态由下次读取或原事务重新证明。
+# 缓存同一规范目录代次的无义务前缀或完整证明，正式身份提交仍复核原代次。
 _RETIREMENT_CURSORS = OrderedDict()
 _RETIREMENT_CURSOR_LOCK = Lock()
 
@@ -113,13 +113,19 @@ def _retirement_task_scan(task_store, thread_id, config):
     version = task_store.obligation_source_version()
     key = (str(task_store.storage.session_tasks_dir), thread_id)
     with _RETIREMENT_CURSOR_LOCK:
-        saved = _RETIREMENT_CURSORS.pop(key, None)
+        saved = _RETIREMENT_CURSORS.get(key)
+        if saved is not None and saved[0] == version and saved[2]:
+            _RETIREMENT_CURSORS.move_to_end(key)
+            return None, True, version
+        _RETIREMENT_CURSORS.pop(key, None)
     cursor = saved[1] if saved is not None and saved[0] == version else None
     budget = RetentionScanBudget.default(config)
+    complete = False
     while not budget.exhausted():
         page = task_store.list_page(limit=min(100, budget.max_entries - budget.entries),
                                     cursor=cursor, target_thread_id=thread_id, read_only=True)
-        if page["coverage"] != "complete" or page["load_errors"]:
+        if (page["coverage"] != "complete" or page["load_errors"]
+                or task_store.obligation_source_version() != version):
             raise SessionTaskCoverageUnknown("SESSION_TASK_COVERAGE_UNKNOWN")
         for task in page["items"]:
             if session_task_has_open_obligation(task.to_dict()):
@@ -127,15 +133,19 @@ def _retirement_task_scan(task_store, thread_id, config):
         budget.charge(entries=max(1, page["read_count"]))
         following = page["next_cursor"]
         if following is None:
-            return None, True, version
+            cursor = None
+            complete = True
+            break
         if following == cursor:
             raise SessionTaskCoverageUnknown("SESSION_TASK_CURSOR_CYCLE")
         cursor = following
+    # 状态探测扫到末页时保留证明，后续CAS可复用同一代次而无需从头重扫。
     with _RETIREMENT_CURSOR_LOCK:
-        _RETIREMENT_CURSORS[key] = version, cursor
+        _RETIREMENT_CURSORS[key] = version, cursor, complete
+        _RETIREMENT_CURSORS.move_to_end(key)
         while len(_RETIREMENT_CURSORS) > 100:
             _RETIREMENT_CURSORS.popitem(last=False)
-    return None, False, version
+    return None, complete, version
 
 
 def _task_obligation_refs(task):
