@@ -38,11 +38,11 @@ def _host(home, hours):
     return SimpleNamespace(home_paths=home, config=config, conversation_store=ConversationStore(root))
 
 
-def _thread(host, thread_id, *, now=100, state="available", owner_bound=True):
+def _thread(host, thread_id, *, now=100, state="available", owner_home=None):
     identity = BackgroundAgentIdentity(thread_id, None, None, None, state, "reuse", 1)
     return create_thread_atomic(host.conversation_store.threads, ConversationThread(
         thread_id, "test", owner_id=host.home_paths.owner_id,
-        owner_home=str(host.home_paths.owner_home_dir) if owner_bound else "",
+        owner_home=str(host.home_paths.owner_home_dir) if owner_home is None else owner_home,
         created_at=now, updated_at=now,
         metadata={lifecycle.BACKGROUND_IDENTITY_KEY: identity.to_dict()},
     ))
@@ -77,16 +77,22 @@ def test_gateway_owner_tick_does_not_open_idle_quota_when_disabled(tmp_path, mon
     assert lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id)).identity_state == "available"
 
 
-@pytest.mark.parametrize("obligation", [None, "task", "scheduler", "owner_unknown"])
-def test_gateway_owner_tick_checks_real_obligation_before_freeing_slot(tmp_path, obligation):
+@pytest.mark.parametrize("condition", ["idle", "task", "scheduler", "legacy_owner_home", "foreign_owner_home"])
+def test_gateway_owner_tick_checks_real_obligation_before_freeing_slot(tmp_path, condition):
     host = _host(ensure_my_agent_home(tmp_path / "home"), 24)
-    identity = _thread(host, "old-background", state="suspended", owner_bound=obligation != "owner_unknown")
+    owner_home = None
+    if condition == "legacy_owner_home":
+        owner_home = ""
+    elif condition == "foreign_owner_home":
+        foreign = ensure_owner_home(host.home_paths.root, OwnerIdentity.local_user("other-owner"))
+        owner_home = str(foreign.home_dir)
+    identity = _thread(host, "old-background", state="suspended", owner_home=owner_home)
     quota = _tracked(host, [identity.thread_id])
-    if obligation == "task":
+    if condition == "task":
         source = host.conversation_store.threads.create(owner_id=host.home_paths.owner_id)
         host.conversation_store.session_tasks.create(SessionTaskDraft(source.thread_id, identity.thread_id, "open work"),
                                                      now=200)
-    elif obligation == "scheduler":
+    elif condition == "scheduler":
         from agent_py_agent.agent.scheduler.repository import (
             SchedulerJobCreateRequest,
             SchedulerRepository,
@@ -110,8 +116,9 @@ def test_gateway_owner_tick_checks_real_obligation_before_freeing_slot(tmp_path,
     assert idle["examined"] == 1
 
     current = lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id))
-    assert current.identity_state == ("suspended" if obligation else "retired")
-    assert quota.snapshot()["used"] == int(obligation is not None)
+    blocked = condition in {"task", "scheduler", "foreign_owner_home"}
+    assert current.identity_state == ("suspended" if blocked else "retired")
+    assert quota.snapshot()["used"] == int(blocked)
 
 
 def test_storage_maintenance_keeps_exact_owner_page_cursor_after_bad_item(tmp_path, monkeypatch):
