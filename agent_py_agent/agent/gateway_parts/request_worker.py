@@ -67,7 +67,7 @@ from .io import (
     write_json_file_atomic,
 )
 from .owner_retention import gateway_terminal_exists
-from .paths import GatewayPaths
+from .paths import GatewayPaths, gateway_paths_from_root
 from .queue_service import (
     GatewayClaim,
     archive_request,
@@ -1030,7 +1030,7 @@ def _admission_wait_since(payload: dict, request_path: Path) -> float:
         return 0.0
 
 
-# LLM: 内部C显式传冻结paths及原gate，原T→controller→lease在JSON之前；退出C不再写等待。默认0仍只原JSON，已认领/移动/取消/终态不能复活。
+# LLM: 排队路径统一持原T后再进JSON；C仍在原T内经过controller与lease。processing容量回队已持原T。
 # 函数用途: 锁内复读当前排队记录再写等待，失败仅放弃信号，不产生执行许可。
 def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *, expected_payload: dict | None = None, paths: GatewayPaths | None = None, admission_gate=None) -> bool:
     identity_keys = ("id", "request_id", "kind", "user_id", REQUEST_OWNER_KEY, "owner_id", "metadata", "route", "execution_attempt_id", "lease", "cancel_requested")
@@ -1046,7 +1046,12 @@ def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *
 
     try:
         if paths is None:
-            update_json_file_atomic(request_path, apply, require_existing=True)
+            if request_path.parent.name == "pending" and request_path.parent.parent.name == "requests":
+                local_paths = gateway_paths_from_root(request_path.parent.parent.parent)
+                with gateway_turn_transition(local_paths, request_path.stem):
+                    update_json_file_atomic(request_path, apply, require_existing=True)
+            else:
+                update_json_file_atomic(request_path, apply, require_existing=True)
             return True
         if request_path.parent != paths.inbox:
             return False
