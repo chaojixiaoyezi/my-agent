@@ -359,7 +359,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                 try:
                     reply(request)
                 except Exception as error:
-                    input_error = _report_input_reply_error(error)
+                    input_error = _report_input_reply_error(request, error)
                     failed = True
                     signals.stop_input()
                     inputs.close()
@@ -391,12 +391,29 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                 worker.join()
 
 
-def _report_input_reply_error(error):
+# LLM: RF-W7（R29）：失败记录带上 request/run/thread 与本轮工具调用 ID，便于和 Gateway 请求日志对账；ID 只保留安全字符并截断，
+#   多个调用逗号连接（最多 8 个，其余记 +N），不记录插话正文。
+# 函数用途: 记录等待期间答复插话失败（工具仍在运行），返回须向上传播的异常或 None。
+def _report_input_reply_error(request, error):
     from .round_execution import _must_propagate_round_exception
 
-    _LOG.warning('TOOL_WAIT_INPUT_REPLY_FAILED effect=tool_still_running error_type=%s error=%s',
+    params = getattr(request, 'params', None)
+    attributes = getattr(params, 'task_attributes', None)
+    attributes = attributes if isinstance(attributes, dict) else {}
+    call_ids = [_log_id(getattr(call, 'call_id', '')) for call in (getattr(request, 'calls', None) or ())]
+    tool_call_id = ','.join(call_ids[:8]) + (f',+{len(call_ids) - 8}' if len(call_ids) > 8 else '')
+    _LOG.warning('TOOL_WAIT_INPUT_REPLY_FAILED effect=tool_still_running request_id=%s run_id=%s thread_id=%s '
+                 'tool_call_id=%s error_type=%s error=%s',
+                 _log_id(getattr(params, 'request_id', '')), _log_id(getattr(params, 'run_id', '')),
+                 _log_id(attributes.get('conversation_thread_id')), tool_call_id or 'none',
                  type(error).__name__, str(error)[:240])
     return error if _must_propagate_round_exception(error) else None
+
+
+# 函数用途: 把关联 ID 收敛成日志安全的短串：只留字母数字与 _.:-，最长 128，空值记 none。
+def _log_id(value) -> str:
+    text = ''.join(char if char.isascii() and (char.isalnum() or char in '_.:-') else '?' for char in str(value or ''))
+    return text[:128] or 'none'
 
 
 def _reply_params(params):

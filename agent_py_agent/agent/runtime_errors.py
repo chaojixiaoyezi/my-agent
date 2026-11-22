@@ -233,6 +233,8 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
         return report
     if isinstance(exc, sqlite3.OperationalError) or type(exc) is sqlite3.DatabaseError:
         return _sqlite_operational_report(exc, context=context)
+    if isinstance(exc, RuntimeError) and getattr(exc, "error_code", None) == "BACKGROUND_HISTORY_UNAVAILABLE":
+        return _background_history_unavailable_report(exc, context=context)
     report = _report(
         exc,
         RuntimeErrorTemplate(
@@ -505,6 +507,28 @@ def _provider_diagnostic_fields(exc: BaseException, category: str) -> dict[str, 
 
 # LLM: Error templates carry an explicit recoverability bit so permanent provider/configuration facts cannot inherit the recoverable default by accident.
 # 函数用途: 构造统一错误报告模板；只有调用方明确传入时才把错误标为不可恢复。
+# LLM: RF-W7（20-TUI P2-1）：后台权威历史不可读按错误合同报 state、可重试，只改报告不改控制流（唤醒是否确认、是否计入
+#   毒丸次数仍由 wake_poison 按结构化 error_code 判定）。按 error_code 鸭子类型识别，避免与 conversation 层互相导入；
+#   来源只取异常构造时已净化的 load_error_sources（白名单键、ASCII 安全值），最多 16 条，不读正文或路径。
+# 函数用途: 为后台历史不可用错误生成带错误码、恢复提示与有界来源的报告。
+def _background_history_unavailable_report(exc: BaseException, *, context: str) -> dict[str, Any]:
+    contract = error_contract("BACKGROUND_HISTORY_UNAVAILABLE")
+    report = _report(
+        exc,
+        _template(
+            contract.category,
+            contract.recovery_hint,
+            "background authoritative history unreadable; wake kept pending for retry",
+        ),
+        context=context,
+    )
+    report["error_code"] = contract.code
+    sources = getattr(exc, "load_error_sources", ())
+    sources = sources if isinstance(sources, (list, tuple)) else ()
+    report["load_error_sources"] = [dict(item) for item in sources[:16] if type(item) is dict]
+    return report
+
+
 def _template(
     category: str,
     model_message: str,

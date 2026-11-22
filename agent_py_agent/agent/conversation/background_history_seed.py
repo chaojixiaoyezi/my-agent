@@ -129,6 +129,8 @@ class BackgroundHistoryUnavailableError(RuntimeError):
             if type(code) is int and 0 <= code <= 65535:
                 source["sqlite_error_code"] = code
             sources.append(source)
+        # RF-W7：已净化来源同时留在属性上，runtime_error_report 据此报出（最多 16 条），不必解析 note 文本。
+        self.load_error_sources = tuple(sources)
         self.add_note("后台历史读取诊断: " + json.dumps({
             "error_code": self.error_code,
             "load_error_count": len(self.load_errors),
