@@ -291,3 +291,22 @@ def test_review_lanes_wake_on_dedicated_commit_topics(tmp_path):
             worker.join(5)
         unbind_hub(paths, hub)
         hub.close()
+
+
+def test_missing_policy_and_real_maintenance_failures_have_separate_counts():
+    from agent_py_agent.agent.user_space.owner_maintenance import OwnerMaintenanceResult
+
+    missing = OwnerMaintenanceResult(
+        True, "policy_missing", apply_outcome="refused", reasons=("MEMORY_RETENTION_POLICY_MISSING@policy",),
+    )
+    storage = OwnerMaintenanceResult(
+        True, "policy_unavailable", apply_outcome="refused", reasons=("OWNER_STORAGE_UNREADABLE@entry",),
+    )
+    mixed = OwnerMaintenanceResult(
+        True, "policy_missing", apply_outcome="refused",
+        reasons=(*missing.reasons, *storage.reasons),
+    )
+    summary = gateway_loops._maintenance_summary([missing, storage, mixed], 3)
+    assert summary["policy_missing"] == 2
+    assert summary["refused"] == 3
+    assert summary["failed"] == 2

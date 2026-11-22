@@ -177,3 +177,42 @@ def test_ready_pages_cover_overlapping_owner_heads_and_queue_without_skipping(tm
             break
     assert cursor is None
     assert seen == names
+
+
+def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+    from agent_py_agent.agent.gateway_parts.request_ready_index import (
+        pending_ready_change,
+        select_ready_requests,
+        waiting_history_page,
+    )
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    payload = {
+        "id": "held", "route": {"worker": 3},
+        "history_preparation_episode": {
+            "schema_version": "gateway_history_preparation_episode.v1",
+            "request_id": "held", "thread_id": "thread", "episode_id": "episode",
+            "wait_generation": 1, "status": "waiting",
+        },
+    }
+    path = paths.inbox / "held.json"
+
+    def publish(revision):
+        with pending_ready_change(path, revision):
+            path.write_text(json.dumps(revision))
+
+    publish(payload)
+    # 即使原重试时间或审计窗口已过，也只出现在独立的等待页。
+    assert not select_ready_requests(paths.inbox, now=10**12).candidates
+    assert not select_ready_requests(paths.inbox, worker=3, now=10**12).candidates
+    assert waiting_history_page(paths.inbox, limit=1) == (((path, payload),), "")
+
+    publish(dict(payload, cancel_requested=True))
+    assert select_ready_requests(paths.inbox).candidates[0][0] == path
+    assert not waiting_history_page(paths.inbox)[0]
+    active = dict(payload["history_preparation_episode"], status="active")
+    publish(dict(payload, history_preparation_episode=active))
+    assert select_ready_requests(paths.inbox, worker=3).candidates == ((path, {}),)

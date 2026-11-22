@@ -628,6 +628,36 @@ class _LockSidecarSweeper:
             logging.getLogger(__name__).info("GATEWAY_LOCK_SIDECAR_CURSOR_CLOSE_SKIPPED error=%s", type(exc).__name__)
 
 
+class _GatewayHistoryWaitSweep:
+    """独立维护片只复查持久等待的依赖；证明满足后由原请求事务重新发布。"""
+
+    def __init__(self):
+        self._after = ""
+        self._next_at = 0.0
+
+    def step(self, paths, agent):
+        if agent is None or time.monotonic() < self._next_at:
+            return
+        from ..agent.gateway_parts.recovery import rearm_history_preparation
+        from ..agent.gateway_parts.request_context import waiting_history_preparation_proof
+        from ..agent.gateway_parts.request_ready_index import waiting_history_page
+
+        candidates, next_page = waiting_history_page(paths.inbox, after=self._after)
+        budget_end = time.monotonic() + 0.05
+        for path, payload in candidates:
+            if time.monotonic() >= budget_end and self._after:
+                next_page = self._after
+                break
+            # 推进已观察的候选，即使单个请求的规范证明读取失败，下一轮仍可轮转。
+            self._after = path.name
+            episode = payload["history_preparation_episode"]
+            proof = waiting_history_preparation_proof(paths, payload, agent=agent)
+            if proof.get("status") == "ready":
+                rearm_history_preparation(paths, path, episode_id=episode["episode_id"], proof=proof)
+        self._after = next_page
+        self._next_at = time.monotonic() + (0.5 if self._after else random.uniform(3.0, 5.0))
+
+
 class _GatewayViewMaintenance:
     """在既有后台车道按基础、活跃与磁盘 owner 轮转，只推进一组有界投影片。"""
 
@@ -638,7 +668,9 @@ class _GatewayViewMaintenance:
         self.config = getattr(self.agent, "config", None)
         self.control = getattr(context, "background_shutdown", None)
         self.ready = getattr(context, "cold_start_ready_event", None)
-        self.coordinated = getattr(context, "control_plane", None) is not None
+        self._control_plane = getattr(context, "control_plane", None)
+        self.coordinated = self._control_plane is not None
+        self._history_wait = _GatewayHistoryWaitSweep()
         self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
         self._turn = 0
         self._active = deque()
@@ -668,7 +700,7 @@ class _GatewayViewMaintenance:
         if self.coordinated:
             try:
                 _commit_gateway_background(
-                    self.control, _maintain_gateway_history_repairs,
+                    self.control, self._maintain_history,
                     owner="local/main", watermark=_HISTORY_REPAIR_SITE.context,
                 )
             except BackgroundCommitRefused:
@@ -682,6 +714,10 @@ class _GatewayViewMaintenance:
             self._tick_owner(stop_event)
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.tick", "owner", exc)
+
+    def _maintain_history(self):
+        _maintain_gateway_history_repairs()
+        self._history_wait.step(self.paths, self._control_plane if self.agent is None else self.agent)
 
     def _tick_owner(self, stop_event):
         turn = self._turn
@@ -997,6 +1033,7 @@ class _RequestDispatcher:
             self._admission_gate = coordinator_admission_gate(self.bootstrap_agent, self.paths, context)
             if self._drain_runtime is not None:
                 self._drain_runtime.retain_admission(self._admission_gate)
+        self._history_wait = _GatewayHistoryWaitSweep()
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
         # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。
@@ -1166,7 +1203,12 @@ class _RequestDispatcher:
 
     def _history_repair_lane_step(self) -> float:
         backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())
-        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, _maintain_gateway_history_repairs, lane=True)
+        def maintain():
+            _maintain_gateway_history_repairs()
+            if "_history_wait" in self.__dict__:
+                self._history_wait.step(self.paths, self.bootstrap_agent)
+
+        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True)
         return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
 
     # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
@@ -4167,6 +4209,12 @@ class _GatewayOwnerMaintenanceController:
 #   按 epoch 计数：续扫片（carried）只沿用上一 epoch 的结论，不再计入 failed/refused/isolated，另记 carried 与
 #   carried_refused；两键只在有续扫片时出现，无续扫时输出与旧摘要逐字相同。
 # 函数用途: 把一拍里各 owner 的维护结果汇总成扫描数、跑了几个、失败、被拒、隔离五个计数。
+def _only_retention_policy_missing(report: OwnerMaintenanceResult) -> bool:
+    reasons = getattr(report, "reasons", ())
+    return (getattr(report, "status", "") == "policy_missing"
+            and all(reason.partition("@")[0] == "MEMORY_RETENTION_POLICY_MISSING" for reason in reasons))
+
+
 def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) -> dict[str, int]:
     fresh = list(_fresh_maintenance_decisions(reports))
     carried = [report for report in reports if getattr(report, "carried", False)]
@@ -4174,7 +4222,8 @@ def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) ->
         "scanned": scanned,
         "ran": sum(report.ran for report in reports),
         "failed": sum(
-            report.apply_outcome == "refused" or report.failed_action_count > 0
+            (report.apply_outcome == "refused" and not _only_retention_policy_missing(report))
+            or report.failed_action_count > 0
             for report in fresh
         ),
         "refused": sum(report.apply_outcome == "refused" for report in fresh),
@@ -4183,6 +4232,9 @@ def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) ->
             for report in fresh
         ),
     }
+    missing = sum(getattr(report, "status", "") == "policy_missing" for report in fresh)
+    if missing:
+        summary["policy_missing"] = missing
     if carried:
         summary["carried"] = len(carried)
         summary["carried_refused"] = sum(report.apply_outcome == "refused" for report in carried)
@@ -4212,7 +4264,8 @@ def _print_maintenance_refusals(reports: list[OwnerMaintenanceResult]) -> None:
             continue
         try:
             print(
-                "[gateway-owner-maintenance-refused] "
+                ("[gateway-owner-maintenance-policy-missing] " if _only_retention_policy_missing(report)
+                 else "[gateway-owner-maintenance-refused] ")
                 + hot_json.dumps(
                     {"epoch": getattr(report, "epoch", 0), "target": getattr(report, "target", ""),
                      "reasons": list(getattr(report, "reasons", ()))},
