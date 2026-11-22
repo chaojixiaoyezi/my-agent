@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1776,
+  "count": 1777,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5846,10 +5846,10 @@
     {
       "name": "_ORDINARY_HTTP_WORKER_IDLE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/bounded_http_server.py",
-      "value": 2.0,
+      "value": 0.2,
       "unit": "秒",
       "category": "其它",
-      "description": "普通池处理短请求。原队列空闲时优先淘汰冷线程，常规连续轮询仍复用最近的热线程。"
+      "description": "独立宿主的普通池只为连续请求保温，已结束的突发工位及时归还。"
     },
     {
       "name": "_BUSINESS_VIEW_REFRESH_SECONDS",
@@ -6209,7 +6209,7 @@
       "value": 2,
       "unit": "个",
       "category": "其它",
-      "description": "状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
+      "description": ""
     },
     {
       "name": "HTTP_REQUEST_DEADLINE_SECONDS",
@@ -6218,6 +6218,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
+    },
+    {
+      "name": "_CONTROL_HTTP_WORKER_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 0.2,
+      "unit": "秒",
+      "category": "其它",
+      "description": "独立宿主的短工位仅为密集连接保温，空闲后将线程还给系统。"
     },
     {
       "name": "_EMPTY_PAGE_CAPACITY_COUNT",
