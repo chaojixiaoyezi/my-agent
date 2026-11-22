@@ -134,21 +134,34 @@ def test_scheduler_due_loop_backs_off_and_throttles_prints(printed) -> None:
 
 
 def test_orphan_reconcile_loop_backs_off_and_releases_executors(printed) -> None:
-    reconciler = object.__new__(gateway_loops._GatewayOrphanReconciler)
-    reconciler.interval = 2.0  # poll_interval = 0.2
-    reconciler._owner_worker_limit = 1
-    reconciler._base_executor = None
-    reconciler._owner_executor = None
+    config = SimpleNamespace(orphan_supervision_interval_seconds=2.0, background_owner_workers=1)
+    reconciler = gateway_loops._GatewayOrphanReconciler(SimpleNamespace(agent=SimpleNamespace(config=config)))
     calls = {"n": 0}
-    reconciler._async_tick = _always_failing(calls)
-    stop = _RecordingStop(limit=11)
+    fail = _always_failing(calls)
+    workers = []
 
+    def failing_tick():
+        if not workers:
+            for executor in (reconciler._base_executor, reconciler._owner_executor):
+                assert executor is not None
+                worker = executor.submit(threading.current_thread).result(timeout=5)
+                workers.append((executor, worker))
+        fail()
+
+    reconciler._async_tick = failing_tick
+    stop = _RecordingStop(limit=11)
     reconciler.run(stop)
 
     assert calls["n"] == 11 and stop.waits == _ELEVEN_ERRORS_FROM_0_2
     assert len(printed) == 2, loop_health.snapshot()
     assert loop_health.snapshot()["loop_error_counts"] == {"orphan-reconcile": 11}
-    assert reconciler._base_executor is None and reconciler._owner_executor is None  # finally 仍回收线程池
+    assert reconciler._base_executor is None and reconciler._owner_executor is None
+    assert [worker.name.split("_", 1)[0] for _, worker in workers] == ["orphan-base", "orphan-owner"]
+    for executor, worker in workers:
+        with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+            executor.submit(threading.current_thread)
+        worker.join(timeout=5)
+        assert not worker.is_alive()
 
 
 def test_heartbeat_loop_keeps_cadence_but_throttles_prints(printed, monkeypatch) -> None:
