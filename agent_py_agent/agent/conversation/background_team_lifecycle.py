@@ -138,6 +138,17 @@ def _retirement_task_scan(task_store, thread_id, config):
     return None, False, version
 
 
+def _task_obligation_refs(task):
+    control = task.metadata.get("cancellation_control")
+    owed = list(control.get("outstanding_refs", [])) if isinstance(control, Mapping) else []
+    learning = task.metadata.get("task_learning_enqueue")
+    if isinstance(learning, Mapping) and learning.get("status") == "pending":
+        completion = task.metadata.get("trusted_task_completion")
+        ref = completion.get("completion_ref") if isinstance(completion, Mapping) else None
+        owed.append(str(ref or task.task_id))
+    return owed or [task.task_id]
+
+
 def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_first_task=False,
                          idle_sources_verified=False) -> tuple[list[str], list]:
     """原存储的当前义务；partial/坏账/未知副作用都阻止retired，不拿PID/TTL猜已结束。"""
@@ -147,9 +158,8 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
         if stop_on_first_task and not session_tasks_verified:
             task, complete, _ = _retirement_task_scan(store.session_tasks, thread.thread_id, getattr(host, "config", None))
             if task is not None:
-                control = task.metadata.get("cancellation_control") or {}
-                owed = control.get("outstanding_refs", [])
-                return owed or [task.task_id], [task] if task.status not in SESSION_TASK_TERMINAL_STATUSES else []
+                refs = _task_obligation_refs(task)
+                return refs, [task] if task.status not in SESSION_TASK_TERMINAL_STATUSES else []
             if not complete:
                 return ["session_tasks:scan_pending"], []
             session_tasks_verified = True
@@ -160,14 +170,7 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
             for task in items:
                 if not session_task_has_open_obligation(task.to_dict()):
                     continue
-                control = task.metadata.get("cancellation_control", {})
-                owed = control.get("outstanding_refs", []) if isinstance(control, dict) else []
-                refs.extend(owed)
-                learning = task.metadata.get("task_learning_enqueue", {})
-                if learning.get("status") == "pending":
-                    refs.append(str(task.metadata.get("trusted_task_completion", {}).get("completion_ref") or task.task_id))
-                elif not owed:
-                    refs.append(task.task_id)
+                refs.extend(_task_obligation_refs(task))
                 if task.status not in SESSION_TASK_TERMINAL_STATUSES:
                     tasks.append(task)
     except (OSError, ValueError, TypeError, KeyError, SessionTaskCoverageUnknown):

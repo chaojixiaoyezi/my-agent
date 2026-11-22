@@ -603,6 +603,18 @@ def retire(service, actor, view, **options):
         expected_revision=view["revision"], idempotency_key="retire", **options)
 
 
+def finish_manual_retirement(service, actor, view, **options):
+    # 同键重放原公开动作，允许实际默认预算推进，不刷新或伪造规范游标。
+    for _ in range(20):
+        result = retire(service, actor, view, **options)
+        if result["agent"]["identity_state"] == "retired":
+            assert result["outstanding_refs"] == []
+            return result
+        assert result["agent"]["identity_state"] == "retiring"
+        assert "session_tasks:scan_pending" in result["outstanding_refs"]
+    pytest.fail("bounded retirement did not converge")
+
+
 def chain(service, actor):
     root = service.submit({"space_id": "space-A", "instruction": "root"}, actor=actor, idempotency_key="root")["task_id"]
     child = service.follow_up({"task_id": root, "instruction": "child"}, actor=actor, idempotency_key="child")["new_task_id"]
@@ -615,9 +627,8 @@ def test_terminal_history_retires_and_restores_same_identity(business_host, coun
     service, host, actor, view = worker(business_host)
     terminal_history(host.conversation_store, actor.source_thread_id, view["agent_id"], count)
     ready_index(host.conversation_store)
-    result = retire(service, actor, view)
-    assert result["agent"]["identity_state"] == "retired"
-    assert result["outstanding_refs"] == []
+    result = finish_manual_retirement(service, actor, view)
+    assert retire(service, actor, view) == result
     restored = service.transition(view["agent_id"], "restore", actor=actor,
         expected_revision=result["agent"]["revision"], idempotency_key="restore")
     assert restored["agent"]["identity_state"] == "available"
@@ -741,16 +752,24 @@ def test_partial_and_unreadable_history_remain_unresolved(business_host):
     service, host, actor, view = worker(business_host)
     store = host.conversation_store
     terminal_history(store, actor.source_thread_id, view["agent_id"], 205)
-    refs, _ = identity_outstanding(host, store.threads.require(view["agent_id"]))
-    assert "session_tasks:coverage_unknown" in refs
+    # 直接令原扫描预算只有一条，确定得到实际未完成续点，不依赖索引预热时序。
+    host.config.retention_scan_slice_entries = 1
+    refs, _ = identity_outstanding(host, store.threads.require(view["agent_id"]), stop_on_first_task=True)
+    assert refs == ["session_tasks:scan_pending"]
+    del host.config.retention_scan_slice_entries
     ready_index(store)
     broken = store.session_tasks._dir() / "broken.json"
     broken.write_text("not-json")
     ready_index_with_error = store.session_tasks.list_page(limit=100)
     assert ready_index_with_error["coverage"] in {"partial", "complete"}
-    result = retire(service, actor, view)
-    assert result["agent"]["identity_state"] == "retiring"
-    assert "session_tasks:coverage_unknown" in result["outstanding_refs"]
+    for _ in range(20):
+        result = retire(service, actor, view)
+        assert result["agent"]["identity_state"] == "retiring"
+        if "session_tasks:coverage_unknown" in result["outstanding_refs"]:
+            break
+        assert result["outstanding_refs"] == ["session_tasks:scan_pending"]
+    else:
+        pytest.fail("bounded retirement did not reach canonical corrupt record")
 
 
 @pytest.mark.parametrize("terminal", ["done", "failed", "cancelled"])
@@ -869,7 +888,7 @@ def test_lifecycle_action_reaches_queued_task_after_page_one(business_host, acti
         assert any(w.metadata.get("session_task_id") == queued for w in store.wakes.pending(limit=0))
         assert store.session_tasks.require(queued).status == "queued"
     else:
-        result = retire(service, actor, view, disposition="cancel_tasks")
+        result = finish_manual_retirement(service, actor, view, disposition="cancel_tasks")
         assert store.session_tasks.require(queued).status == "cancelled"
         assert store.guidance.receipt(store.session_tasks.require(queued).body_dedupe_key).status == "rejected"
         assert result["agent"]["identity_state"] == "retired"
