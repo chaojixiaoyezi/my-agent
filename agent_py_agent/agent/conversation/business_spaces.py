@@ -85,7 +85,7 @@ class BusinessSpaceService:
     reference_resolver(kind, ref, actor)只返回已核Owner/范围的原对象元数据，不返回正文。
     """
     def __init__(self, owner_root, *, owner_id, reference_resolver=None, active_references=None,
-                 governance=None, enabled=False, package_reference_resolver=None):
+                 governance=None, enabled=False, package_reference_resolver=None, conversation_store=None):
         if type(owner_id) is not str or not owner_id or type(enabled) is not bool:
             raise BusinessError('ACTOR_REQUIRED')
         self.owner_root = Path(os.path.abspath(owner_root))
@@ -93,6 +93,7 @@ class BusinessSpaceService:
         self.reference_resolver, self.active_references = reference_resolver, active_references
         self.package_reference_resolver = package_reference_resolver
         self.governance = governance
+        self.conversation_store = conversation_store
         self.state_parts = ('data', 'business', 'catalog.json')
         self.state_path = self.owner_root.joinpath(*self.state_parts)
         # 只保护只读分页，不是授权/持久状态；服务重建后旧游标明确过期。
@@ -165,7 +166,7 @@ class BusinessSpaceService:
         """坏业务记录不能变成KeyError、空成功或静默清库；只复用冻结DTO做纯形状校验。"""
         routes = (
             ('spaces', 'spaces.list', 'items', ('owner_id',)),
-            ('bindings', 'interfaces.get', 'binding', ('owner_id', 'state')),
+            ('bindings', 'interfaces.get', 'binding', ('owner_id', 'state', 'controller_thread_id')),
             ('assets', 'assets.get', 'asset', ('owner_id', 'state', 'versions')),
         )
         try:
@@ -176,6 +177,12 @@ class BusinessSpaceService:
                 for row in value[collection].values():
                     validate_object({k: v for k, v in row.items() if k not in private}, schema)
                     if collection == 'bindings':
+                        if 'controller_thread_id' in row:
+                            from ..common.opaque_id import validate_opaque_id
+
+                            validate_opaque_id(row['controller_thread_id'], kind='thread_id')
+                            if row['controller']['mode'] != 'agent':
+                                raise ValueError('binding controller thread')
                         if row['state'] not in ('bound', 'unbound') or any(sid not in value['spaces'] for sid in row['space_ids']):
                             raise ValueError('binding structure')
                     if collection == 'assets':
@@ -233,7 +240,7 @@ class BusinessSpaceService:
                     require_access(actor, action, service=self, space_id=selected, binding_id=row['binding_id'])
         return state
 
-    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None):
+    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None, allow_retired_controller=False):
         require_actor(actor, self)
         _identifier(ref)
         resolver = self.reference_resolver
@@ -249,11 +256,13 @@ class BusinessSpaceService:
         if (space_id is not None and row.get('space_id') not in (None, space_id)
                 or project_ref is not None and row.get('project_ref') not in (None, project_ref)):
             raise BusinessError('SPACE_SCOPE_MISMATCH')
-        if row.get('state') not in ('available', 'disabled', 'not_connected'):
+        if row.get('state') not in ('available', 'disabled', 'not_connected') and not (
+                allow_retired_controller and kind == 'agent' and row.get('state') == 'retired'
+                and row.get('controller_thread_id')):
             raise BusinessError('REFERENCE_NOT_FOUND')
         # 仅取定位字段，绝不复制path、Base64或插件任意metadata到业务账。
         projection = {key: row[key] for key in ('owner_id', 'space_id', 'project_ref', 'state', 'ref',
-            'version_ref', 'artifact_id', 'content_sha256', 'package_ref', 'activation_id') if key in row}
+            'version_ref', 'artifact_id', 'content_sha256', 'package_ref', 'activation_id', 'controller_thread_id') if key in row}
         name = row.get('name')
         if kind == 'package' and isinstance(name, str) and 0 < len(name) <= 160:
             projection['name'] = name

@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from .background_team_lifecycle import bound_subscription_controller
 from .business_access import (
     BusinessError,
     require_access,
@@ -18,6 +19,7 @@ from .business_access import (
     validate_params,
     validate_result,
 )
+from .business_bindings import commit_background_obligation
 from .business_observability import _copy, _digest
 
 
@@ -118,7 +120,7 @@ class ManagedSubscriptionService:
             self.catalog.authorize_call(action, params, actor=actor)
             return validate_result(action, result)
 
-        def mutate(state, request):
+        def mutate(state, request, *, reference=None):
             rows = state.setdefault('subscriptions', {})
             self._rows(state)
             if action == 'subscriptions.create':
@@ -151,8 +153,23 @@ class ManagedSubscriptionService:
             else:
                 result = {'subscription': view, 'state': row['state']}
             return result, True
-        return self.catalog._transaction(action, params, actor=actor, expected_revision=expected_revision,
-            idempotency_key=idempotency_key, mutate=mutate)
+        arguments = dict(actor=actor, expected_revision=expected_revision, idempotency_key=idempotency_key, mutate=mutate)
+        if action not in {'subscriptions.create', 'subscriptions.resume'}:
+            return self.catalog._transaction(action, params, **arguments)
+
+        def target(state, request):
+            if action == 'subscriptions.create':
+                row = {**request, 'owner_id': self.owner_id}
+            else:
+                row = self._require(state, request['subscription_id'], actor, action)
+                if row['state'] != 'paused':
+                    return None
+            if not bound_subscription_controller(state, row, self.owner_id):
+                return None
+            binding = state['bindings'][row['source_ref']]
+            return binding['controller']['agent_id'], binding.get('controller_thread_id')
+
+        return commit_background_obligation(self.catalog, action, params, target=target, **arguments)
 
     def prepare_event(self, subscription_id, event, *, actor, source_identity):
         require_actor(actor, self.catalog)

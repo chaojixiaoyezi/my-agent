@@ -544,7 +544,8 @@ class BusinessServices:
                     reference_resolver=space_resolver,
                     package_reference_resolver=build_default_business_package_reference_resolver(self.host),
                     active_references=getattr(self.host, 'business_active_references', None),
-                    governance=getattr(self.host, 'business_governance', None))
+                    governance=getattr(self.host, 'business_governance', None),
+                    conversation_store=getattr(self.host, 'conversation_store', None))
             else:
                 self._spaces.enabled = enabled
         return self._spaces

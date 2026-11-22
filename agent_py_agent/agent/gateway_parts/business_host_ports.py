@@ -274,7 +274,8 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                             'ref': str(ref_id),
                             'state': 'retired' if is_retired else 'available',
                             'space_id': bg.get('space_id') if isinstance(bg, dict) else None,
-                            'kind': 'agent'
+                            'kind': 'agent',
+                            **({'controller_thread_id': thread.thread_id} if identity_state and thread.owner_id == owner_id else {}),
                         }
                     for th in _iter_reference_threads(store.threads):
                         th_title = getattr(th, 'title', '')
@@ -289,7 +290,8 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                                 'ref': str(ref_id),
                                 'state': 'retired' if is_retired else 'available',
                                 'space_id': th_bg.get('space_id') if isinstance(th_bg, dict) else None,
-                                'kind': 'agent'
+                                'kind': 'agent',
+                                **({'controller_thread_id': th.thread_id} if identity_state and th.owner_id == owner_id else {}),
                             }
                 except (OSError, ValueError, RuntimeError):
                     pass
