@@ -160,7 +160,7 @@ def capture_terminal_mode(app: object) -> tuple[int, list] | None:
     try:
         fd = app.input.fileno()
         return (fd, termios.tcgetattr(fd)) if os.isatty(fd) else None
-    except (OSError, termios.error, ValueError, AttributeError):
+    except (OSError, termios.error, ValueError, AttributeError, NotImplementedError):
         return None
 
 
@@ -196,7 +196,7 @@ def release_tui_mouse_input(app: object) -> None:
         if not os.isatty(fd):
             return
         _drain_exit_input(input_stream, fd)
-    except (ImportError, OSError, ValueError, AttributeError):
+    except (ImportError, OSError, ValueError, AttributeError, NotImplementedError):
         pass
 
 

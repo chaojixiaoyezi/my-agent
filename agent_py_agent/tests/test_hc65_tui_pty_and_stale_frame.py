@@ -146,17 +146,18 @@ def test_tui_signal_reattaches_terminal_without_leaking_mouse_bytes(tmp_path, ph
             env={**os.environ, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"},
         )
 
-        def read_until(marker, deadline):
-            while marker not in observed and time.monotonic() < deadline:
-                if not select.select([master], [], [], 0.05)[0]:
-                    if process.poll() is not None:
-                        break
-                    continue
+        def pump():
+            if select.select([master], [], [], 0.05)[0]:
                 try:
                     observed.extend(os.read(master, 65536))
                 except OSError as exc:
                     if exc.errno != errno.EIO:
                         raise
+
+        def read_until(marker, deadline):
+            while marker not in observed and time.monotonic() < deadline:
+                pump()
+                if process.poll() is not None:
                     break
             assert marker in observed, observed[-2500:].decode("utf-8", "replace")
 
@@ -182,7 +183,11 @@ def test_tui_signal_reattaches_terminal_without_leaking_mouse_bytes(tmp_path, ph
             # 第二个信号和最后一条终端鼠标报告都在复原期间进入真实 PTY。
             process.send_signal(signal.SIGTERM)
         os.write(master, b"\x1b[<35;43;2M")
-        assert process.wait(timeout=5) == expected
+        # 真实终端持续读取，进程不会因最后的恢复提示填满 PTY 输出缓冲区而阻塞。
+        deadline = time.monotonic() + 5
+        while process.poll() is None and time.monotonic() < deadline:
+            pump()
+        assert process.poll() == expected, observed[-2500:].decode("utf-8", "replace")
         assert termios.tcgetattr(slave) == original
         # 换行使任何残留的 canonical 输入可读，模拟 shell 取下一条命令。
         os.write(master, b"echo shell-ready\r")
