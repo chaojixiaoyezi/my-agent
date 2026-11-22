@@ -241,7 +241,10 @@ def runtime_db_generation_guard(
                 target = lock if readonly_parent_fd is None else lock.name
                 options = {} if readonly_parent_fd is None else {"dir_fd": readonly_parent_fd}
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                descriptor = os.open(target, flags, **options)
+                try:
+                    descriptor = os.open(target, flags, **options)
+                except FileNotFoundError as error:
+                    raise RuntimeDatabaseDeferred("generation_lock_changed") from error
                 info = os.fstat(descriptor)
                 if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
                     raise PermissionError("projection generation lock is not private")
