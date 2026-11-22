@@ -450,6 +450,21 @@ def _compact_diagnostic_fields(exc: BaseException) -> dict[str, Any]:
             elif type(raw) is int and raw >= 0:
                 safe[item.name] = raw
         output[name] = safe
+    cause = exc.__cause__
+    has_attempt = getattr(exc, "attempt_facts", None) is not None or (
+        isinstance(cause, ConversationCompactError) and getattr(cause, "attempt_facts", None) is not None
+    )
+    if has_attempt:
+        from .conversation.compact_request_budget import public_compact_attempt_facts
+
+        attempt = public_compact_attempt_facts(exc)
+        if attempt:
+            output.update(
+                compact_attempt=attempt,
+                error_code=exc.error_code,
+                reason=attempt["exhausted_cause"],
+                next_action=error_contract(exc.error_code).recovery_hint,
+            )
     return output
 
 
