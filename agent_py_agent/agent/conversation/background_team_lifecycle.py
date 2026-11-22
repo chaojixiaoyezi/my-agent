@@ -351,18 +351,19 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float, report=
     quota = BackgroundAgentQuota(BackgroundAgentService(host))
     pending_reason = None
     try:
-        with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
-            thread = store.threads.load(thread_id)
-            if thread is None or thread.owner_id != quota.owner_id:
-                return False
-            identity = background_identity(thread)
-            if identity is None or identity.identity_state not in {"available", "suspended"}:
-                return False
-            evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
-            if not evidence.eligible:
-                pending_reason = evidence.reason
-                return False
+        # 分页与冷索引证据先在锁外推进；只有完整快照才进入正式提交。
+        thread = store.threads.load(thread_id)
+        if thread is None or thread.owner_id != quota.owner_id:
+            return False
+        identity = background_identity(thread)
+        if identity is None or identity.identity_state not in {"available", "suspended"}:
+            return False
+        evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
+        if not evidence.eligible:
+            pending_reason = evidence.reason
+            return False
 
+        with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
             def apply(latest):
                 nonlocal pending_reason
                 if (getattr(config, "background_agent_idle_retire_hours", 0) != hours
@@ -392,6 +393,7 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float, report=
     finally:
         if report is not None and pending_reason in {
             "idle_session_task_scan_pending", "idle_current_obligation_scan_pending",
+            "idle_policy_scan_pending", "idle_child_inventory_scan_pending",
         }:
             report({"scan_pending": True, "reason": pending_reason})
 
