@@ -9,8 +9,10 @@ from agent_py_agent.agent.agent_core.tool_loop.model_turn import (
     ModelTurnRequest,
     sample_and_accept_model_response,
 )
+from agent_py_agent.agent.backends import usage_metadata
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.backends.provider_backoff import provider_retry_scope
+from agent_py_agent.agent.backends.stream_parsers import StreamCompletion
 from agent_py_agent.agent.capability import runtime_config_reload
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
@@ -154,3 +156,56 @@ def test_managed_provider_episode_stamps_and_closes_one_logical_model_turn(monke
     summary = ledger.cumulative_summary(request_id=params.request_id)
     assert summary["logical_model_turn_count"] == 1
     assert summary["physical_model_attempt_count"] == 2
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_stream_collectors_preserve_optional_descriptor_contract(monkeypatch, provider):
+    lookups = []
+
+    class DynamicEvent:
+        @property
+        def tool_input_progress(self):
+            lookups.append("progress_descriptor")
+            raise AttributeError("工具进度未设置")
+
+        @property
+        def usage(self):
+            lookups.append("usage_descriptor")
+            return {"output_tokens": 4}
+
+        def __getattr__(self, name):
+            lookups.append(name)
+            if name == "content":
+                return "custom text"
+            raise AttributeError(name)
+
+    def stream_events(_lines):
+        yield DynamicEvent()
+        return StreamCompletion(saw_message_stop=True)
+
+    monkeypatch.setattr(usage_metadata, f"{provider}_stream_events", stream_events)
+    collect = getattr(usage_metadata, f"collect_{provider}_stream_with_completion")
+    chunks = []
+    text, usage, tools, completion = collect((), chunks.append)
+    assert text == "custom text"
+    assert chunks == [text]
+    assert usage == {"output_tokens": 4}
+    assert tools == []
+    assert completion.saw_message_stop is True
+    assistant_block_field = ["assistant_content_block"] if provider == "anthropic" else []
+    assert lookups == [
+        "progress_descriptor", "tool_input_progress", "tool_use_block",
+        *assistant_block_field, "usage_descriptor", "thinking_content", "content",
+    ]
+
+    class BrokenEvent(DynamicEvent):
+        @property
+        def usage(self):
+            raise RuntimeError("使用量读取失败")
+
+    def broken_stream(_lines):
+        yield BrokenEvent()
+
+    monkeypatch.setattr(usage_metadata, f"{provider}_stream_events", broken_stream)
+    with pytest.raises(RuntimeError, match="使用量读取失败"):
+        collect(())

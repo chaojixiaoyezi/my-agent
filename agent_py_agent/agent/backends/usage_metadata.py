@@ -69,18 +69,25 @@ def collect_openai_stream_with_completion(
     thinking_complete = getattr(on_thinking_delta, "complete", None)
     tool_input_emitter = _ToolInputProgressEmitter(on_tool_input_progress)
     events = openai_stream_events(lines)
+    # 固定属性名可特化原生事件的槽位读。动态事件继续按 AttributeError 采用相同默认值。
     completion = StreamCompletion()
     while True:
         event, completion, done = _next_stream_event(events, completion)
         if done:
             break
-        progress = getattr(event, "tool_input_progress", None)
+        try:
+            progress = event.tool_input_progress
+        except AttributeError:
+            progress = None
         if progress is not None:
             thinking_closed = _complete_openai_thinking(
                 thinking_parts, thinking_complete, already_closed=thinking_closed,
             )
             tool_input_emitter.accept(progress)
-        block = getattr(event, "tool_use_block", None)
+        try:
+            block = event.tool_use_block
+        except AttributeError:
+            block = None
         if block is not None:
             thinking_closed = _complete_openai_thinking(
                 thinking_parts,
@@ -89,10 +96,17 @@ def collect_openai_stream_with_completion(
             )
             blocks.append(block)
             continue
-        event_usage = getattr(event, "usage", None)
+        try:
+            event_usage = event.usage
+        except AttributeError:
+            event_usage = None
         if event_usage:
             usage = merge_usage(usage, event_usage)
-        thinking = str(getattr(event, "thinking_content", "") or "")
+        try:
+            thinking = event.thinking_content
+        except AttributeError:
+            thinking = ""
+        thinking = str(thinking or "")
         if thinking:
             thinking_parts.append(thinking)
             if callable(on_thinking_delta):
@@ -101,7 +115,11 @@ def collect_openai_stream_with_completion(
                 except Exception:
                     pass
             continue
-        content = str(getattr(event, "content", "") or "")
+        try:
+            content = event.content
+        except AttributeError:
+            content = ""
+        content = str(content or "")
         if not content:
             continue
         thinking_closed = _complete_openai_thinking(
@@ -194,14 +212,23 @@ def collect_anthropic_stream_with_completion(
         event, completion, done = _next_stream_event(events, completion)
         if done:
             break
-        progress = getattr(event, "tool_input_progress", None)
+        try:
+            progress = event.tool_input_progress
+        except AttributeError:
+            progress = None
         if progress is not None:
             tool_input_emitter.accept(progress)
-        block = getattr(event, "tool_use_block", None)
+        try:
+            block = event.tool_use_block
+        except AttributeError:
+            block = None
         if block is not None:
             blocks.append(block)
             continue
-        assistant_block = getattr(event, "assistant_content_block", None)
+        try:
+            assistant_block = event.assistant_content_block
+        except AttributeError:
+            assistant_block = None
         if (
             isinstance(assistant_block, dict)
             and assistant_block.get("type") == "thinking"
@@ -213,14 +240,25 @@ def collect_anthropic_stream_with_completion(
                     thinking_complete(thinking_text)
                 except Exception:
                     pass
-        event_usage = getattr(event, "usage", None)
+        try:
+            event_usage = event.usage
+        except AttributeError:
+            event_usage = None
         if event_usage:
             usage = merge_usage(usage, event_usage)
-        thinking = str(getattr(event, "thinking_content", "") or "")
+        try:
+            thinking = event.thinking_content
+        except AttributeError:
+            thinking = ""
+        thinking = str(thinking or "")
         if thinking and callable(on_thinking_delta):
             on_thinking_delta(thinking)
             continue
-        content = str(getattr(event, "content", "") or "")
+        try:
+            content = event.content
+        except AttributeError:
+            content = ""
+        content = str(content or "")
         if not content:
             continue
         parts.append(content)
