@@ -248,3 +248,19 @@ def test_legacy_alias_new_obligation_uses_one_bounded_page_and_canonical_lock(ca
     subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding},
                           actor=actor, idempotency_key="legacy-alias-subscription")
     assert pages == [{"limit": 100}]
+
+
+def test_managed_source_cannot_activate_through_catalog_without_canonical_store(catalog_host):
+    host, catalog, _, original_actor, space, worker = catalog_host
+    binding, _ = _scenario(catalog_host, "create")
+    detached = business_spaces.BusinessSpaceService(catalog.owner_root, owner_id=catalog.owner_id, enabled=True)
+    actor = BusinessActor(catalog.owner_id, original_actor.subject_id, detached, lambda action, scope: True)
+    subscriptions = ManagedSubscriptionService(detached, source_resolver=lambda ref, actor: {
+        "source_ref": ref, "owner_id": "owner", "connection_state": "connected",
+    })
+    baseline = catalog._read()
+    with pytest.raises(BusinessError, match="HOST_NOT_READY"):
+        subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding},
+                              actor=actor, idempotency_key="detached-managed")
+    assert catalog._read() == baseline
+    assert retire_idle_background_identity(host, worker, now=time.time() + 49 * 3600)

@@ -27,7 +27,14 @@ def commit_background_obligation(catalog, action, params, *, actor, expected_rev
     store = getattr(catalog, "conversation_store", None)
     arguments = dict(actor=actor, expected_revision=expected_revision, idempotency_key=idempotency_key)
     if store is None:
-        return catalog._transaction(action, params, mutate=mutate, **arguments)
+        def require_host_for_managed_reference(state, request):
+            desired = target(state, request)
+            if desired is not None and desired[1]:
+                raise BusinessError('HOST_NOT_READY', effect_outcome='not_started', details={
+                    'next_action': '由绑定该 owner 规范会话库的宿主提交原订阅或绑定操作。'})
+            return mutate(state, request)
+
+        return catalog._transaction(action, params, mutate=require_host_for_managed_reference, **arguments)
 
     for _ in range(3):
         desired = target(catalog.authorize_call(action, params, actor=actor), params)
