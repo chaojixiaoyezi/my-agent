@@ -7,7 +7,9 @@ import json
 import os
 import secrets
 import sys
+from contextlib import contextmanager
 from functools import lru_cache
+from threading import Lock
 
 from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
@@ -17,6 +19,24 @@ from .multiprocess_executor_ledger import _durable_namespace
 from .multiprocess_generation_metadata import _publish_generation_path, _write_complete_generation
 
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
+_ATTEMPTS_LOCK = Lock()
+_ACTIVE_ATTEMPTS = set()
+
+
+@contextmanager
+def terminal_closeout_attempt(paths, request_id, attempt_id):
+    """相同原执行代次的初次收尾与本进程恢复只能有一个在执行。"""
+    key = (paths.root.resolve(), request_id, attempt_id)
+    with _ATTEMPTS_LOCK:
+        acquired = key not in _ACTIVE_ATTEMPTS
+        if acquired:
+            _ACTIVE_ATTEMPTS.add(key)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _ATTEMPTS_LOCK:
+                _ACTIVE_ATTEMPTS.remove(key)
 
 
 def _digest(value) -> str:
@@ -157,11 +177,22 @@ def read_terminal_closeout(paths, request):
 def clear_committed_terminal_closeout(paths, request, intent_path):
     request_id, attempt_id, epoch, owner = _identity(request)
     terminal = read_json_object_report(paths.terminal / f"{request_id}.json", context="gateway.terminal_closeout.committed")
-    if (terminal.load_error is None and terminal.payload.get("schema_version") == "gateway_terminal_request.v1"
-            and _identity(terminal.payload) == (request_id, attempt_id, epoch, owner)):
-        intent_path.unlink(missing_ok=True)
-        return True
-    return False
+    if (terminal.load_error is not None or terminal.payload.get("schema_version") != "gateway_terminal_request.v1"
+            or _identity(terminal.payload) != (request_id, attempt_id, epoch, owner)):
+        return False
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .recovery import _same_terminal_response
+
+    if (not terminal.payload.get(TERMINAL_COMMIT_TOKEN)
+            or validated_gateway_request_fingerprint(terminal.payload, request_id)
+            != validated_gateway_request_fingerprint(request, request_id)):
+        return False
+    retained = read_terminal_closeout(paths, request)
+    if retained is not None and (retained[0] != intent_path
+            or not _same_terminal_response(paths, request_id, terminal.payload.get("terminal_response"), retained[1])):
+        return False
+    intent_path.unlink(missing_ok=True)
+    return True
 
 
 def reap_terminal_closeout(paths, request):

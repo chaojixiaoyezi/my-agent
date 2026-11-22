@@ -194,6 +194,8 @@ def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
     durability: str = "",
 ) -> None:
+    if (cleanup_deadline := gateway_cleanup_deadline()) is not None:
+        deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     require_schema_generation(payload)
     with _private_json_lock(path, blocking=blocking):
@@ -203,16 +205,13 @@ def write_json_file_atomic(
         from .recovery_pending_index import record_canonical_change
 
         armed = _armed_request_deadline() if blocking else None
-        if armed is not None and armed.http:
+        if armed is not None and (armed.http or armed.cleanup):
             projection_deadline = armed.deadline if deadline is None else min(armed.deadline, deadline)
             try:
                 record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
             except BlockingIOError as error:
                 # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
                 raise GatewayLockDeadlineExpired() from error
-        elif armed is not None and armed.cleanup:
-            # 已经有可恢复的原终答时，只尝试本次投影登记，不在执行工位等待它。
-            record_canonical_change(path, blocking=False, deadline=deadline)
         else:
             record_canonical_change(path, blocking=blocking, deadline=deadline)
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline):
@@ -563,6 +562,11 @@ def gateway_request_remaining_seconds() -> float | None:
     if record is None or (not (record.http or record.cleanup) and record.started):
         return None
     return max(0.0, record.deadline - time.monotonic())
+
+
+def gateway_terminal_cleanup_scope():
+    """原终答落盘后，给写前登记和终态提交同一个独立期限。"""
+    return gateway_request_deadline_scope(2.0, cleanup=True)
 
 
 def gateway_cleanup_deadline() -> float | None:

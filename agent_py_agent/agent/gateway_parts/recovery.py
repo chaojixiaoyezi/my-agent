@@ -35,6 +35,7 @@ from .io import (
     append_gateway_history_once,
     gateway_request_fingerprint,
     gateway_response_path,
+    gateway_terminal_cleanup_scope,
     gateway_turn_transition,
     read_json_file_report,
     read_json_snapshot,
@@ -293,17 +294,26 @@ def _recover_one_processing_request(
         or payload.get("schema_version") == "gateway_terminal_request.v1"
         or payload.get("capability_closeout") is not None
     ):
-        action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
-        if action == "archived":
-            from .terminal_closeout_intent import reap_terminal_closeout
+        from .terminal_closeout_intent import reap_terminal_closeout, terminal_closeout_attempt
 
-            reap_terminal_closeout(paths, payload)
-        return action
+        with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
+            if not acquired:
+                return ""
+            action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
+            if action == "archived":
+                reap_terminal_closeout(paths, payload)
+            return action
     if payload.get("status") == "processing":
         from .terminal_closeout_intent import read_terminal_closeout
 
         if read_terminal_closeout(paths, payload) is not None:
-            return recover_stale_processing(paths, request_path, payload, context, _recover_terminal_closeout)
+            from .terminal_closeout_intent import terminal_closeout_attempt
+
+            with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
+                if not acquired:
+                    return ""
+                with gateway_terminal_cleanup_scope():
+                    return recover_stale_processing(paths, request_path, payload, context, _recover_terminal_closeout)
     if not _processing_request_stale(payload, request_path, context):
         return ""
     if payload.get("status") == "pending":
@@ -335,10 +345,6 @@ def _recover_terminal_closeout(paths, path, payload, context):
         if isinstance(outcome, dict) and outcome.get("status") == "unknown":
             return ""
         intent_path, response = intent
-        if current.get("cancel_requested"):
-            from .request_execution import _apply_cancelled_gateway_response
-
-            _apply_cancelled_gateway_response(response)
 
     from ..common.request_execution_ports import current_request_execution_source
     from .request_worker import _resolve_request_agent
@@ -483,7 +489,11 @@ def _non_negative_int(value: object, *, default: int) -> int:
 
 # LLM: 证明不授执行权；新库存边界须绑定原claim与原响应。旧已选集合沿旧合同，旧pending缺边界必须保持未确认。
 # 函数用途: 校验清理清单仍精确绑定原owner/request/parent/claim。
-def _validated_capability_closeout(payload, *, owner_id=None):
+class _TerminalAuthorityCorruption(DataCorruptionError):
+    """确定性终态源文件损坏，可对当前索引版本隔离。"""
+
+
+def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
     proof = payload.get("capability_closeout")
     if proof is None:
         return None
@@ -504,16 +514,17 @@ def _validated_capability_closeout(payload, *, owner_id=None):
             or type(proof.get("acknowledged")) is not bool
             or not isinstance(proof.get("terminal_response"), dict)
             or proof["terminal_response"].get("id") != rid
-            or ("terminal_response" in payload and payload["terminal_response"] != proof["terminal_response"])
+            or ("terminal_response" in payload and not _same_terminal_response(
+                paths, rid, payload["terminal_response"], proof["terminal_response"]))
             or type(proof.get("snapshot_pending", False)) is not bool
             or (proof.get("snapshot_pending") is True and proof["acknowledged"])
             or not isinstance(proof.get("requests"), dict)
             or (not proof["requests"] and not (proof["acknowledged"] or proof.get("snapshot_pending")))):
-        raise DataCorruptionError("gateway capability closeout identity unavailable")
+        raise _TerminalAuthorityCorruption("gateway capability closeout identity unavailable")
     for run_id, ids in proof["requests"].items():
         if (type(run_id) is not str or not run_id or not isinstance(ids, list) or not ids
                 or any(type(value) is not str or not value for value in ids) or len(ids) != len(set(ids))):
-            raise DataCorruptionError("gateway capability closeout request identity unavailable")
+            raise _TerminalAuthorityCorruption("gateway capability closeout request identity unavailable")
     boundary = proof.get("selection_boundary")
     if boundary is not None:
         if (not isinstance(boundary, dict) or boundary.get("schema_version") != "gateway_capability_selection.v1"
@@ -643,13 +654,13 @@ def _reconcile_capability_closeout(workspace, proof, *, close=None, publish=None
 
 # LLM: 冷C只取已认证source原workspace及同claim证明，Count0只用已有同owner Agent；pending沿共享转换，不补建manager。
 # 函数用途: 在合法恢复短窗中补精确孩子清理，不重跑模型或更换终答。
-def _recover_parent_capability_closeout(payload, agent, *, publish=None):
+def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=None):
     import copy
 
     from .multiprocess_processing_recovery import current_processing_recovery
 
     source = current_processing_recovery()
-    proof = _validated_capability_closeout(payload, owner_id=source.home.owner_id if source is not None else None)
+    proof = _validated_capability_closeout(payload, owner_id=source.home.owner_id if source is not None else None, paths=paths)
     if proof is None or proof["acknowledged"]:
         return payload
     proof = copy.deepcopy(proof)
@@ -706,7 +717,7 @@ def _recover_committed_terminal_processing(
             terminal_payload = report.payload
         else:
             terminal_payload = dict(payload)
-            proof = _validated_capability_closeout(terminal_payload)
+            proof = _validated_capability_closeout(terminal_payload, paths=paths)
             if proof is not None and terminal_payload.get("schema_version") != "gateway_terminal_request.v1":
                 terminal_payload = _terminal_gateway_request_payload(request_id, terminal_payload, proof["terminal_response"])
         terminal_response = terminal_payload.get("terminal_response")
@@ -716,9 +727,16 @@ def _recover_committed_terminal_processing(
             or not isinstance(terminal_response, dict)
             or not terminal_response
         ):
-            raise DataCorruptionError(
+            raise _TerminalAuthorityCorruption(
                 f"gateway terminal archive is incomplete: {request_id}"
             )
+        proof = _validated_capability_closeout(terminal_payload, paths=paths)
+        if proof is not None and terminal_response != proof["terminal_response"]:
+            # 旧 v1 只迁移已核实的派生 chunk 字段。原 proof/hash 与 commit token 保持原值。
+            terminal_response = dict(proof["terminal_response"])
+            terminal_payload = dict(terminal_payload, terminal_response=terminal_response)
+            write_json_file_atomic(canonical if canonical_committed else request_path,
+                                   terminal_payload, durability="terminal" if canonical_committed else "state")
         conversation_store = _recovery_conversation_store(agent, terminal_payload)
         terminal_payload, settlement_ok = _settle_recovered_guidance(
             request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
@@ -733,7 +751,7 @@ def _recover_committed_terminal_processing(
             write_json_file_atomic(canonical if canonical_committed else request_path,
                                    dict(terminal_payload, capability_closeout=proof))
 
-        reconciled = _recover_parent_capability_closeout(terminal_payload, agent, publish=publish_selection)
+        reconciled = _recover_parent_capability_closeout(terminal_payload, agent, publish=publish_selection, paths=paths)
         if reconciled != terminal_payload:
             # 只发表原证明的确认，不改变终答、claim或请求指纹；投影随后沿原幂等链修复。
             write_json_file_atomic(canonical if canonical_committed else request_path, reconciled)
@@ -765,8 +783,9 @@ def _recover_committed_terminal_processing(
         conversation_store=conversation_store,
     )
     repair_gateway_chunk_projection(paths, request_id, terminal_response)
-    write_json_file_atomic(gateway_response_path(paths, request_id), terminal_response)
-    append_gateway_history_once(paths, terminal_response)
+    projection = gateway_terminal_response_projection(paths, request_id, terminal_response)
+    write_json_file_atomic(gateway_response_path(paths, request_id), projection)
+    append_gateway_history_once(paths, projection)
     mark_gateway_terminal_projection_complete(paths, request_id, terminal_response,
                                               settlement_pending=not settlement_ok or bool(summary.get("errors")))
     return "archived"
@@ -795,7 +814,9 @@ def mark_gateway_terminal_projection_complete(
         raise DataCorruptionError(
             f"canonical gateway terminal archive is unreadable: {selected}"
         )
-    if canonical_report.payload.get("terminal_response") != terminal_response:
+    if not _same_terminal_response(
+        paths, selected, canonical_report.payload.get("terminal_response"), terminal_response,
+    ):
         raise DataCorruptionError(
             f"gateway terminal response conflicts with canonical archive: {selected}"
         )
@@ -811,6 +832,7 @@ def mark_gateway_terminal_projection_complete(
         or not _same_gateway_terminal_outcome(
             canonical_report.payload,
             projection_report.payload,
+            paths=paths,
         )
     ):
         raise DataCorruptionError(
@@ -822,7 +844,9 @@ def mark_gateway_terminal_projection_complete(
         response_path,
         context="gateway.recovery.terminal_marker.response",
     )
-    if response_report.load_error is not None or response_report.payload != terminal_response:
+    if response_report.load_error is not None or not _same_terminal_response(
+        paths, selected, response_report.payload, terminal_response,
+    ):
         raise DataCorruptionError(
             f"gateway terminal response projection is incomplete: {selected}"
         )
@@ -1040,29 +1064,28 @@ def repair_gateway_terminal_projections(
     settlement_pending = False
     for canonical in selected:
         version = versions[canonical.stem]
-        if projection_file_stamp(canonical) == "missing":
+        observed_stamp = projection_file_stamp(canonical)
+        if observed_stamp == "missing":
             _ack_terminal_projection(paths, canonical, index, version)
             continue
         if _terminal_projection_marker_matches(paths, canonical):
             _ack_terminal_projection(paths, canonical, index, version)
             continue
-        report = read_json_file_report(
-            canonical,
-            context="gateway.recovery.terminal_projector.read",
-        )
-        request_id = str(report.payload.get("id") or canonical.stem).strip()
-        if report.load_error is not None or not report.payload or request_id != canonical.stem:
-            error = DataCorruptionError(
-                f"canonical gateway terminal archive is invalid: {canonical.stem}"
-            )
-            failure = runtime_error_report(
-                error,
-                context="gateway.recovery.terminal_projector",
-            )
-            failure["path"] = str(canonical)
-            errors.append(failure)
-            continue
         try:
+            report = read_json_snapshot(
+                canonical, context="gateway.recovery.terminal_projector.read",
+            )
+            if report.load_error is not None:
+                if report.load_error.get("error_type") not in {"JSONDecodeError", "ValueError", "UnicodeDecodeError"}:
+                    errors.append(dict(report.load_error, path=str(canonical)))
+                    continue
+                raise _TerminalAuthorityCorruption(
+                    f"canonical gateway terminal archive is invalid: {canonical.stem}"
+                )
+            if report.payload.get("id") != canonical.stem:
+                raise _TerminalAuthorityCorruption(
+                    f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
+                )
             from .multiprocess_processing_recovery import recover_stale_processing
 
             context = recovery_context or _RecoveryContext(time.time(), 1, 1, False, agent, None)
@@ -1073,6 +1096,12 @@ def repair_gateway_terminal_projections(
                 context="gateway.recovery.terminal_projector",
             )
             failure["path"] = str(canonical)
+            if isinstance(exc, _TerminalAuthorityCorruption):
+                with locked_json_path(canonical):
+                    if projection_file_stamp(canonical) == observed_stamp:
+                        failure["quarantined"] = index.quarantine(
+                            "terminal", canonical.stem, version, observed_stamp,
+                        )
             errors.append(failure)
             continue
         projected += 1
@@ -1086,7 +1115,8 @@ def repair_gateway_terminal_projections(
             full_scan_at=now_epoch if full_due else last_full_scan_at,
             caught_up=(not settlement_pending and not errors and index.caught_up("terminal")
                        and directory_stamp == _terminal_directory_stamp(paths.terminal)),
-            settlement_pending=not index.caught_up("terminal") or settlement_pending or bool(errors),
+            settlement_pending=not index.caught_up("terminal") or settlement_pending or bool(errors)
+            or index.quarantined_count("terminal") > 0,
         ),
     )
     return projected, errors
@@ -1776,7 +1806,7 @@ def _commit_gateway_terminal_request(
         )
         if (
             existing_report.load_error is not None
-            or not _same_gateway_terminal_outcome(existing_report.payload, terminal_payload)
+            or not _same_gateway_terminal_outcome(existing_report.payload, terminal_payload, paths=paths)
         ):
             raise RuntimeError(f"conflicting gateway terminal outcome: {request_id}")
         display_source = existing_report.payload
@@ -1832,7 +1862,7 @@ def _commit_gateway_terminal_request(
         )
         if (
             other_report.load_error is not None
-            or not _same_gateway_terminal_outcome(other_report.payload, terminal_payload)
+            or not _same_gateway_terminal_outcome(other_report.payload, terminal_payload, paths=paths)
         ):
             raise RuntimeError(f"conflicting gateway terminal projection: {request_id}")
         other_projection.unlink()
@@ -1846,7 +1876,7 @@ def _commit_gateway_terminal_request(
         )
         if (
             projection_report.load_error is not None
-            or not _same_gateway_terminal_outcome(projection_report.payload, terminal_payload)
+            or not _same_gateway_terminal_outcome(projection_report.payload, terminal_payload, paths=paths)
         ):
             raise RuntimeError(f"conflicting gateway terminal projection: {request_id}")
         _refresh_terminal_display_projection(projection, display_source, projection_report.payload)
@@ -1868,7 +1898,7 @@ def _refresh_terminal_display_projection(projection: Path, canonical: dict, curr
 # LLM: Idempotent terminal replay requires both the immutable request fingerprint and complete
 # terminal response to match. Equal prose alone never proves that two request executions are one.
 # 函数用途: 判断两份终态记录是否属于同一请求内容且有完全相同的答复。
-def _same_gateway_terminal_outcome(left: dict, right: dict) -> bool:
+def _same_gateway_terminal_outcome(left: dict, right: dict, *, paths=None) -> bool:
     left_response = left.get("terminal_response") if isinstance(left, dict) else None
     right_response = right.get("terminal_response") if isinstance(right, dict) else None
     if isinstance(left_response, dict) and isinstance(right_response, dict):
@@ -1881,7 +1911,12 @@ def _same_gateway_terminal_outcome(left: dict, right: dict) -> bool:
                 right,
                 request_id=request_id,
             )
-            and left_response == right_response
+            and (
+                left_response == right_response
+                or (all(left.get(key) == right.get(key) for key in
+                        ("execution_attempt_id", "lease_epoch", "lease_owner"))
+                    and _same_terminal_response(paths, request_id, left_response, right_response))
+            )
         )
     return left == right
 
@@ -2112,7 +2147,9 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
             raise FileNotFoundError(
                 f"gateway processing and canonical terminal request are missing: {turn_id}"
             )
-        if terminal_response is not None and canonical_response != terminal_response:
+        if terminal_response is not None and not _same_terminal_response(
+            paths, turn_id, canonical_response, terminal_response,
+        ):
             # LLM: 规范终态由另一执行代次（回收副本或租约过期终结）提交时，迟到旧代次只是过期认领，不是数据冲突。
             expected_attempt = str(expected["expected_execution_attempt_id"] or "").strip()
             if expected_attempt and expected_attempt != str(canonical_report.payload.get("execution_attempt_id") or "").strip():
@@ -2122,8 +2159,12 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
             )
         terminal_payload = dict(canonical_report.payload)
     elif terminal_response is not None:
-        _prepare_gateway_chunk_projection(paths, target_dir, turn_id, terminal_response)
         assert request_report is not None
+        current = request_report.payload
+        proof = _validated_capability_closeout(current, paths=paths)
+        sealed = (proof["terminal_response"] if proof is not None else current.get("terminal_response"))
+        if sealed is not None and not _same_terminal_response(paths, turn_id, sealed, terminal_response):
+            raise DataCorruptionError(f"gateway terminal response conflicts with the frozen answer: {turn_id}")
         if request_report.load_error is not None:
             terminal_response.setdefault(
                 "final_request_load_error",
@@ -2143,8 +2184,9 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         if request_report.load_error is not None or not request_report.payload:
             raise RuntimeError(f"gateway terminal request is unreadable: {turn_id}")
         terminal_payload = dict(request_report.payload)
+    frozen = terminal_payload.get("capability_closeout") is not None
     if conversation_store is not None and _settle_terminal_guidance(
-        conversation_store, turn_id, terminal_response, terminal_response is not None and path_exists,
+        conversation_store, turn_id, terminal_response, terminal_response is not None and path_exists and not frozen,
         settlement_observation=settlement,
     ):
         terminal_payload = _terminal_gateway_request_payload(turn_id, terminal_payload, terminal_response)
@@ -2276,34 +2318,52 @@ def _require_expected_gateway_execution_attempt(
 # LLM: Chunk data is a repairable terminal projection. The intended stable destination is embedded
 # before the canonical terminal commit, while the actual rename happens only after that commit.
 # 函数用途: 在封存最终答复前登记流式记录的稳定归档位置，但不提前移动文件。
-def _prepare_gateway_chunk_projection(
-    paths: GatewayPaths,
-    target_dir: Path,
-    request_id: str,
-    terminal_response: dict,
-) -> None:
-    source = gateway_chunk_path(paths, request_id)
-    target = target_dir / source.name
-    if source.exists() or target.exists():
-        terminal_response["chunk_stream_path"] = str(target)
+def _terminal_chunk_target(paths: GatewayPaths, request_id: str, response: dict) -> Path:
+    return gateway_terminal_projection_folder(paths, response) / gateway_chunk_path(paths, request_id).name
 
 
-# LLM: Canonical terminal data owns the planned chunk destination. Projector/recovery may repeat
-# this rename after any crash; conflicting destinations fail without changing the authority.
-# 函数用途: 根据终态答复把遗留流式记录幂等移动到完成或失败目录。
+def _same_terminal_response(paths, request_id, left, right) -> bool:
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    if left == right and json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True):
+        return True
+    if paths is None:
+        return False
+    if left.get("id") != request_id or right.get("id") != request_id:
+        return False
+    if ("chunk_stream_path" in left) == ("chunk_stream_path" in right):
+        return False
+    with_path, without_path = (left, right) if "chunk_stream_path" in left else (right, left)
+    target = _terminal_chunk_target(paths, request_id, without_path)
+    return (
+        with_path.get("chunk_stream_path") == str(target)
+        and not target.is_symlink()
+        and not target.parent.is_symlink()
+        and json.dumps({key: value for key, value in with_path.items() if key != "chunk_stream_path"},
+                       sort_keys=True) == json.dumps(without_path, sort_keys=True)
+    )
+
+
+def gateway_terminal_response_projection(paths, request_id, response):
+    """流文件位置是由请求和终态目录推导的展示字段。"""
+    projection = dict(response)
+    projection.pop("chunk_stream_path", None)
+    target = _terminal_chunk_target(paths, request_id, response)
+    if target.is_file():
+        projection["chunk_stream_path"] = str(target)
+    return projection
+
+
 def repair_gateway_chunk_projection(
     paths: GatewayPaths,
     request_id: str,
     terminal_response: dict,
 ) -> Path | None:
-    raw_target = str(terminal_response.get("chunk_stream_path") or "").strip()
-    if not raw_target:
-        return None
     source = gateway_chunk_path(paths, request_id)
-    target = Path(raw_target)
-    allowed_roots = {paths.done.resolve(), paths.failed.resolve()}
-    if target.parent.resolve() not in allowed_roots or target.name != source.name:
-        raise DataCorruptionError("gateway chunk projection target is outside terminal folders")
+    target = _terminal_chunk_target(paths, request_id, terminal_response)
+    if ("chunk_stream_path" in terminal_response and terminal_response["chunk_stream_path"] != str(target)
+            or target.is_symlink() or target.parent.is_symlink() or source.is_symlink()):
+        raise _TerminalAuthorityCorruption("gateway chunk projection target is outside terminal folders")
     if target.exists():
         if source.exists() and source.read_bytes() != target.read_bytes():
             raise DataCorruptionError("gateway chunk projection conflicts with source stream")
@@ -2633,8 +2693,9 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
     if report.load_error is not None or not isinstance(response, dict):
         raise DataCorruptionError("canonical recovery response is unavailable")
     repair_gateway_chunk_projection(paths, turn_id, response)
-    write_json_file_atomic(gateway_response_path(paths, turn_id), response)
-    append_gateway_history_once(paths, response)
+    projection = gateway_terminal_response_projection(paths, turn_id, response)
+    write_json_file_atomic(gateway_response_path(paths, turn_id), projection)
+    append_gateway_history_once(paths, projection)
     mark_gateway_terminal_projection_complete(paths, turn_id, response, settlement_pending=not settlement_ok)
 
 
@@ -2643,13 +2704,14 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
 # 函数用途: 返回原结算实际结果供投影记欠账，失败不重做模型或更换owner。
 def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, conversation_store, canonical_committed):
     settlement_ok = True
+    immutable_response = canonical_committed or terminal_payload.get("capability_closeout") is not None
     if conversation_store is not None:
         try:
             mailbox_summary = _settle_turn_guidance(conversation_store, request_id, terminal_response)
             settlement_ok = not mailbox_summary.get("errors")
-            if not canonical_committed:
+            if not immutable_response:
                 _apply_limit_settlement(terminal_response, mailbox_summary)
-            if mailbox_summary.get("errors") and not canonical_committed:
+            if mailbox_summary.get("errors") and not immutable_response:
                 terminal_response["input_settlement_errors"] = int(
                     mailbox_summary.get("errors") or 0
                 )
@@ -2663,7 +2725,7 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
 
             raise_if_transport_uncertain(exc)
             settlement_ok = False
-            if canonical_committed:
+            if immutable_response:
                 _report_gateway_side_effect_error(
                     "gateway_recovery_guidance_settlement",
                     request_id,
