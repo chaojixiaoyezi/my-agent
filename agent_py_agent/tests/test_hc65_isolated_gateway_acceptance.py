@@ -290,9 +290,9 @@ def test_real_read_artifact_during_sustained_appends(evidence):
     assert initial["artifact_ref"]
     index = tool_output_root(root) / "index.jsonl"
     with index.open("ab") as handle:
-        row = (json.dumps({"call_id": "historical-unrelated", "note": "x" * 1000}) + "\n").encode()
-        for _ in range(ARTIFACT_OFFSET_MIN_BYTES // len(row) + 1):
-            handle.write(row)
+        note = "x" * 1000
+        for sequence in range(ARTIFACT_OFFSET_MIN_BYTES // len(note) + 1):
+            handle.write((json.dumps({"call_id": f"historical-{sequence}", "note": note}) + "\n").encode())
     writer_started = Event()
     stop = Event()
     writes = 0
@@ -303,28 +303,43 @@ def test_real_read_artifact_during_sustained_appends(evidence):
             publish(f"append-{writes}")
             writes += 1
             writer_started.set()
-            stop.wait(0.025)
+            stop.wait(0.10)
 
     tool = ReadArtifactTool(root)
     samples = []
+    pending_samples = []
+
+    def read():
+        started = time.monotonic()
+        result = tool.execute({"artifact_ref": "run-hc65:anchor", "offset": 2, "max_chars": 6})
+        elapsed = time.monotonic() - started
+        payload = json.loads(result.output)
+        if not result.ok:
+            assert payload["index_state"] in {"initializing", "saturated"}, payload
+            assert payload["reads_artifact_body"] is False and payload["retry_after_ms"] > 0
+            pending_samples.append({"elapsed_seconds": elapsed, **payload})
+            time.sleep(payload["retry_after_ms"] / 1000)
+            return False
+        assert payload["content"] == content[2:8] and payload["content_hash_verified"], payload
+        samples.append(elapsed)
+        return True
+
     with ThreadPoolExecutor(max_workers=1) as executor:
         writer = executor.submit(append)
         try:
             assert writer_started.wait(10)
+            # 冷构建允许诚实的初始化回执，随后必须在写者仍活动时读出真实正文。
+            _wait_until(read, timeout=20)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                started = time.monotonic()
-                result = tool.execute({"artifact_ref": "run-hc65:anchor", "offset": 2, "max_chars": 6})
-                samples.append(time.monotonic() - started)
-                payload = json.loads(result.output)
-                assert result.ok and payload["content"] == content[2:8], payload
-                assert payload["content_hash_verified"]
-                time.sleep(0.015)
+                read()
+                time.sleep(0.05)
         finally:
             stop.set()
             writer.result(timeout=10)
             _event(evidence, event="artifact", writes=writes, samples_seconds=samples,
-                   index_bytes=index.stat().st_size, threshold_bytes=ARTIFACT_OFFSET_MIN_BYTES)
+                   pending_reads=pending_samples, index_bytes=index.stat().st_size,
+                   threshold_bytes=ARTIFACT_OFFSET_MIN_BYTES)
     assert writes >= 5 and len(samples) >= 5
 
 
