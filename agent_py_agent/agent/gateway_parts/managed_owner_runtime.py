@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import threading
 import time
 from collections import OrderedDict
@@ -43,6 +44,7 @@ _BACKGROUND_IDLE_POLICY = "background_agent_idle_retire_hours"
 _OWNER_FIELDS = ("my_agent_home", "my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
 _MISSING = object()
 _ACCESSOR_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 
 
 # LLM: 与原普通池拒绝条件同一集合：local/user、非main、合法UID且已在账号库登记；冷读不创建账号或目录，坏账号库原样报错。
@@ -194,12 +196,26 @@ class ManagedOwnerPool:
 
     def _refresh_background_idle_policy(self, agent) -> None:
         from ..settings.config import AgentConfig
-        from ..settings.live_switches import read_live_background_agent_idle_retire_hours
+        from ..settings.live_switches import (
+            BackgroundAgentIdlePolicyUnavailable,
+            read_live_background_agent_idle_retire_hours,
+        )
         from ..settings.model_scope import deployment_model_config
 
         if isinstance(self._host_options, AgentConfig):
-            hours = read_live_background_agent_idle_retire_hours(self._host_options)
-            deployment_model_config(agent).background_agent_idle_retire_hours = hours
+            scoped = deployment_model_config(agent)
+            try:
+                hours = read_live_background_agent_idle_retire_hours(self._host_options)
+            except (OSError, BackgroundAgentIdlePolicyUnavailable) as error:
+                failure = type(error).__name__
+                previous = getattr(scoped, "_background_agent_idle_policy_failure", "")
+                scoped._background_agent_idle_policy_failure = failure
+                scoped.background_agent_idle_retire_hours = 0
+                if previous != failure:
+                    _LOG.warning("BACKGROUND_AGENT_IDLE_POLICY_UNAVAILABLE error_type=%s", failure)
+            else:
+                scoped.background_agent_idle_retire_hours = hours
+                scoped._background_agent_idle_policy_failure = ""
 
     # LLM: 兼容原池查询口；返回前已归还本次租用，执行方必须另经acquire_pinned或pin。
     # 函数用途: 取得受管Agent并保持缓存，不持有租用。

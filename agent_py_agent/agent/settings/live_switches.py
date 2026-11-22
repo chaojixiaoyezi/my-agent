@@ -250,8 +250,14 @@ def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
     return enabled, profile.strip(), signature
 
 
+class BackgroundAgentIdlePolicyUnavailable(ValueError):
+    """本次退役策略来源未知，维护不能据此退役身份。"""
+
+
 def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
     """读取当前宿主的退役策略，保留显式的作用域覆盖。"""
+    if failure := getattr(config, "_background_agent_idle_policy_failure", ""):
+        raise BackgroundAgentIdlePolicyUnavailable(f"background agent idle retirement policy unavailable: {failure}")
     key = "background_agent_idle_retire_hours"
     with _LOCK:
         binding = _register(config)
@@ -262,7 +268,7 @@ def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
         _refresh_file_generation(source)
         fresh = source.fresh
         if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
-            raise ValueError("background agent idle retirement configuration has parse errors")
+            raise BackgroundAgentIdlePolicyUnavailable("background agent idle retirement configuration has parse errors")
         if (config.config_sources.get(key, {}) in ({}, *fresh.config_layers)
                 and _same_live_value(current, binding.applied[key])):
             return fresh.background_agent_idle_retire_hours
