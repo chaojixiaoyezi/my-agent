@@ -212,11 +212,9 @@ def _retire_stale_entries(scope: _ConnectionScope) -> None:
 #   新连接改为用完即关，闲置 FD 随租期归还。只决定缓存与否，不拒绝、不等待，也不关闭别的作用域的连接。
 # 函数用途: 判断进程是否还容得下为该库再缓存一条连接。
 def _process_cache_room(path: Path) -> bool:
-    by_db = sqlite_pool.held_connections_by_db()
-    group = by_db.get(str(path), {})
-    total = sum(item["in_use"] + item["idle"] for item in by_db.values())
-    return (group.get("in_use", 0) + group.get("idle", 0) < SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT
-            and total < SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT)
+    return sqlite_pool.sqlite_cache_has_room(
+        path, per_db=SQLITE_SCOPE_CACHED_PER_DB_MAX_COUNT, total=SQLITE_SCOPE_CACHED_TOTAL_MAX_COUNT,
+    )
 
 
 # LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满（本作用域或进程级预算）或同库正在用时退回短连接。
@@ -496,13 +494,6 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
     if runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")
-    factory = connect
-
-    # 4.1：每次新开物理连接前（缓存未命中、溢出或短连接）先确认普通请求不占用续租/控制的保留 FD；缓存命中不经过这里。
-    def connect() -> sqlite3.Connection:
-        sqlite_pool.require_fd_headroom()
-        return factory()
-
     try:
         scope = _SQLITE_ACTIVE_SCOPE.get()
         if scope is not None and _scope_owned(scope):
