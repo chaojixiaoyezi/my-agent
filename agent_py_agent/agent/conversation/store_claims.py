@@ -454,10 +454,26 @@ class ClaimStore:
     #   request["refusal_observer"] 若给出，被拒时在锁外收到持有者摘要（见 _refusal_summary），只作调度提示。
     # 函数用途: 领取执行权；普通后台维持租约接管，尚未收尾的前台请求不因超时被另一执行者抢走。
     def acquire(self, request: dict) -> dict[str, Any] | None:
+        from .background_team_lifecycle import (
+            background_identity,
+            background_identity_allows_work,
+            background_identity_transition,
+        )
+
+        thread = self._require_thread(str(request.get("thread_id") or ""))
+        if background_identity(thread) is None:
+            return self._acquire(request, thread)
+
+        # 原准入锁先于 claim → SessionTask，身份提交后禁止晚到领取。
+        with background_identity_transition(self, thread.thread_id):
+            thread = self._require_thread(thread.thread_id)
+            if not background_identity_allows_work(thread, existing=True):
+                return None
+            return self._acquire(request, thread)
+
+    def _acquire(self, request: dict, thread: ConversationThread) -> dict[str, Any] | None:
         from .session_tasks import SessionTaskStore
 
-        thread_id = str(request.get("thread_id") or "")
-        thread = self._require_thread(thread_id)
         claim_scope_id = str(request.get("claim_scope_id") or thread.thread_id).strip()
         current = now(request.get("now"))
         lease = _claim_lease_seconds(request.get("lease_seconds"))
