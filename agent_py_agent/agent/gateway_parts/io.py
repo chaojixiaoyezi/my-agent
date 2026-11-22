@@ -161,7 +161,7 @@ def write_json_file(path: Path, payload: dict) -> None:
 #   canonical终态/输入回执先登记可重放变更，再沿同一writer发布；索引不决定业务状态或确认结算。
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
 @contextmanager
-def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None):
+def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None, after_ready):
     from .request_ready_index import pending_ready_change
 
     armed = _armed_request_deadline()
@@ -169,7 +169,7 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
     if armed is not None:
         effective = armed.deadline if deadline is None else min(deadline, armed.deadline)
     try:
-        with pending_ready_change(path, payload, blocking=blocking, deadline=effective):
+        with pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready):
             yield
     except BlockingIOError as exc:
         if armed is None or not armed.http or isinstance(exc, GatewayLockDeadlineExpired):
@@ -198,6 +198,7 @@ def write_json_file_atomic(
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     require_schema_generation(payload)
+    ready = ExitStack()
     with _private_json_lock(path, blocking=blocking):
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
@@ -214,7 +215,7 @@ def write_json_file_atomic(
                 raise GatewayLockDeadlineExpired() from error
         else:
             record_canonical_change(path, blocking=blocking, deadline=deadline)
-        with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline):
+        with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback):
             # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
             _mark_gateway_request_started()
             check_io_deadline(deadline)
@@ -227,6 +228,8 @@ def write_json_file_atomic(
 
                 options.update(durable_writer_options(durability))
             write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+    # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
+    ready.close()
     _return_inbox_after_receipt(path, payload)
 
 
@@ -394,6 +397,7 @@ def update_json_file_atomic(
     deadline: float | None = None,
 ) -> dict:
     check_io_deadline(deadline)
+    ready = ExitStack()
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         if require_existing and not path.is_file():
@@ -410,9 +414,10 @@ def update_json_file_atomic(
             return updated
         options = {} if deadline is None else {"deadline": deadline}
         check_io_deadline(deadline)
-        with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline):
+        with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback):
             _mark_gateway_request_started()
             write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+    ready.close()
     _return_inbox_after_receipt(path, updated)
     return updated
 
