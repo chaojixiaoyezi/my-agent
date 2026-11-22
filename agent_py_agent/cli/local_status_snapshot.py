@@ -23,7 +23,6 @@ from ..agent.gateway_parts.daemon_control import RunningPidReport
 from ..agent.gateway_parts.daemon_metadata import complete_process_identity
 from ..agent.gateway_parts.paths import gateway_paths
 from ..agent.io.readonly_sqlite import readonly_sqlite_connection
-from ..agent.local_storage.models import LocalTimelineItem
 from ..agent.runtime_errors import runtime_error_report
 
 _STATUS_FILE_BYTES = 1024 * 1024
@@ -153,6 +152,10 @@ def _local_timeline(connection, limit):
         """,
         (_STATUS_TIMELINE_PAYLOAD_BYTES, _STATUS_SCAN_ENTRIES, limit),
     ).fetchall()
+    if not rows:
+        return [], False
+    from ..agent.local_storage.models import LocalTimelineItem
+
     timeline = []
     partial = False
     for row in rows:
