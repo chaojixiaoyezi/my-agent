@@ -12,7 +12,7 @@ from typing import Any
 from ..common.fast_dataclass import fast_frozen
 from ..runtime_errors import DataCorruptionError
 from .daemon_metadata import process_identity_is_live
-from .io import locked_file_transition, read_json_file_report
+from .io import locked_file_transition, read_json_file_report, read_json_snapshot
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
 
@@ -101,6 +101,7 @@ def _valid_staged_delivery(item: object) -> bool:
 # 函数用途: 找到当前会话真正持有执行车道的前台请求或后台任务。
 def read_gateway_execution_target(
     paths: GatewayPaths, store: object, thread_id: str, *, blocking: bool = True, deadline: float | None = None,
+    _request_reader=None,
 ) -> GatewayExecutionTarget | None:
     from ..common.json_io import check_io_deadline
     try:
@@ -111,6 +112,8 @@ def read_gateway_execution_target(
             return None
         if claim.get("reason") == "gateway_foreground_turn":
             options = {} if blocking and deadline is None else {'blocking': blocking, 'deadline': deadline}
+            if _request_reader is not None:
+                options["request_reader"] = _request_reader
             target = _foreground_target(paths, claim, thread_id, **options)
         else:
             target = _background_target(store, claim, thread_id)
@@ -172,7 +175,8 @@ def _claim_is_current(claim: object, thread_id: str) -> bool:
 # LLM: gateway:<request_id> 是原前台 claim 协议；同时核对请求中 write-ahead 绑定，等待者不能借别人的 claim。
 #   显式资源参数仅透传同一原JSON读锁；默认调用形状和目标选择不变，忙不能伪装为target缺失。
 # 函数用途: 从真实前台租约读取对应请求代次和 core 已发布的运行绑定，不枚举或读取任务内容。
-def _foreground_target(paths: GatewayPaths, claim: dict, thread_id: str, *, blocking=True, deadline=None) -> GatewayExecutionTarget | None:
+def _foreground_target(paths: GatewayPaths, claim: dict, thread_id: str, *, blocking=True, deadline=None,
+                       request_reader=None) -> GatewayExecutionTarget | None:
     from .request_binding import gateway_runtime_authority
 
     task_id = str(claim.get("task_id") or "")
@@ -187,8 +191,12 @@ def _foreground_target(paths: GatewayPaths, claim: dict, thread_id: str, *, bloc
     except DataCorruptionError:
         # 终态未知时不投影为活动执行者，沿原无可用目标路径拒绝控制。
         return None
-    options = {} if blocking and deadline is None else {'blocking': blocking, 'deadline': deadline}
-    report = read_json_file_report(paths.processing / f"{request_id}.json", context="gateway.execution_target.request", **options)
+    request_path = paths.processing / f"{request_id}.json"
+    if request_reader is None:
+        options = {} if blocking and deadline is None else {'blocking': blocking, 'deadline': deadline}
+        report = read_json_file_report(request_path, context="gateway.execution_target.request", **options)
+    else:
+        report = request_reader(request_path, context="gateway.execution_target.request")
     if (not blocking or deadline is not None) and report.lock_busy:
         raise BlockingIOError('gateway execution target request is busy')
     payload = report.payload
@@ -238,7 +246,9 @@ def _background_target(store: object, claim: dict, thread_id: str) -> GatewayExe
 # LLM: HTTP 轮询缺少 Gateway 原路径时不猜请求位置；空目标明确清除客户端旧快照。
 # 函数用途: 将实际执行绑定转换成客户端轮询载荷，不创建执行状态。
 def execution_target_payload(paths, store, thread_id) -> dict | None:
-    target = read_gateway_execution_target(paths, store, thread_id) if paths is not None else None
+    target = read_gateway_execution_target(
+        paths, store, thread_id, _request_reader=read_json_snapshot
+    ) if paths is not None else None
     return target.to_dict() if target is not None else None
 
 
