@@ -63,6 +63,11 @@ def _notify_claim_release(path: Path) -> None:
                 wake.set()
 
 
+def _is_gateway_claim(claim: dict) -> bool:
+    # 早期 Gateway 记录只保存规范任务键，没有运输代次。
+    return "gateway_execution_identity" in claim or str(claim.get("task_id") or "").startswith("gateway:")
+
+
 def _gateway_claim_generation(identity: object) -> tuple[str, int] | None:
     if not isinstance(identity, dict):
         return None
@@ -400,7 +405,7 @@ class ClaimStore:
     # 函数用途: 为调用方的拒绝观察者生成持有者摘要（任务、claim_id、钉住标记、是否仍有存活执行体）。
     def _refusal_summary(self, data: dict[str, Any], current: float) -> dict[str, Any]:
         owner_live = _safe_process_identity_is_live(data.get("owner_process"))
-        if data.get("recover_same_task_only") is True:
+        if data.get("recover_same_task_only") is True and _is_gateway_claim(data):
             holder_live = (
                 not data.get("claim_id")
                 or (data.get("lane_exited_claim_id") != data["claim_id"] and owner_live is not False)
@@ -463,7 +468,12 @@ class ClaimStore:
             nonlocal refused_by
             if data.get('status') == 'running':
                 running_claim_expiry(data)
-            if data.get("status") == "running" and data.get("recover_same_task_only") is True:
+            running = data.get("status") == "running"
+            pinned = running and data.get("recover_same_task_only") is True
+            if pinned and (not recover_same_task_only or data.get("task_id") != task_id):
+                refused_by = data
+                return data
+            if pinned and _is_gateway_claim(data):
                 transfer = _claim_transfer_receipt(data, claim, request.get("claim_transfer"))
                 if transfer is not None:
                     old_owner = data.get("owner_process")
@@ -473,11 +483,7 @@ class ClaimStore:
                         return accept(data, "same_task_released" if exited else "owner_process_stale", transfer)
                 refused_by = data
                 return data
-            active = (
-                str(data.get("status") or "") == "running"
-                and float_value(data.get("expires_at")) > current
-            )
-            running = str(data.get("status") or "") == "running"
+            active = running and float_value(data.get("expires_at")) > current
             owner_live = (
                 _safe_process_identity_is_live(data.get("owner_process"))
                 if running
@@ -489,10 +495,19 @@ class ClaimStore:
                 and not active
                 and self._expired_running_claim_holder_live(data, owner_live)
             )
-            if (active and not owner_stale) or expired_live_holder:
+            # 保留非 Gateway 的旧同任务租约规则。
+            same_task_released = (
+                pinned and active and not owner_stale
+                and _is_current_process_identity(data.get("owner_process"))
+                and not _current_process_lane_registered(data)
+            )
+            if ((active and not owner_stale) or expired_live_holder) and not same_task_released:
                 refused_by = data
                 return data
-            reason = "owner_process_stale" if owner_stale else _claim_acquisition_reason(data, current)
+            reason = (
+                "owner_process_stale" if owner_stale else
+                "same_task_released" if same_task_released else _claim_acquisition_reason(data, current)
+            )
             return accept(data, reason)
 
         def accept(data: dict, reason: str, transfer: dict | None = None) -> dict:
