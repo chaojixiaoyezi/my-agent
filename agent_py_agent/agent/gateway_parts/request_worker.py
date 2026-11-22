@@ -1925,6 +1925,7 @@ def _requeue_history_preparation(context, paths, pending):
 def _register_deferred_history_wait(paths, claim, store, thread_id):
     from .io import read_json_snapshot
     from .logging import _report_gateway_side_effect_error
+    from .recovery import history_preparation_waiting
     from .request_context import register_waiting_history_repair
 
     # 回队已提交。只登记同一 lease 的依赖等待，后台还能从原待领记录重建通知。
@@ -1940,9 +1941,9 @@ def _register_deferred_history_wait(paths, claim, store, thread_id):
     episode = fresh.get("history_preparation_episode")
     if (fresh.get("id") != claim.request_id or fresh.get("status") != "pending"
             or fresh.get("lease_epoch") != claim.lease_epoch or fresh.get("cancel_requested") is True
-            or not isinstance(episode, dict) or episode.get("schema_version") != "gateway_history_preparation_episode.v1"
+            or not history_preparation_waiting(fresh) or episode.get("schema_version") != "gateway_history_preparation_episode.v1"
             or episode.get("request_id") != claim.request_id or episode.get("thread_id") != thread_id
-            or episode.get("status") != "waiting"):
+    ):
         return
     try:
         register_waiting_history_repair(store, thread_id, required_revision=episode.get("required_revision"))
@@ -2041,6 +2042,46 @@ def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, pat
     return finish_immediate_steps(_execute_claimed_gateway_request_steps(context, paths, timing, expected, park=False))
 
 
+def _parked_history_failure(context):
+    """只消费本轮被明确重新唤醒的原历史等待失败。"""
+    episode = context.request_payload.get("history_preparation_episode")
+    if (not isinstance(episode, dict) or episode.get("schema_version") != "gateway_history_preparation_episode.v1"
+            or episode.get("status") != "active" or episode.get("request_id") != context.request_id
+            or not episode.get("episode_id") or not episode.get("thread_id")):
+        return None
+    observation = episode.get("last_observation")
+    generation = episode.get("wait_generation")
+    if (not isinstance(observation, dict) or observation.get("status") != "failed"
+            or type(generation) is not int or generation <= 0 or observation.get("wait_generation") != generation):
+        return None
+    code = observation.get("error_code")
+    if not isinstance(code, str) or not 0 < len(code) <= 128:
+        raise DataCorruptionError("history preparation failure observation has no exact error code")
+    from .request_context import history_repair_status
+
+    progress = history_repair_status(context.agent.conversation_store, episode["thread_id"])
+    if progress.get("status") == "ready":
+        # 最近一次失败唤醒后修复亦可完成；新正文仍须在同一个会话 lane 核对。
+        return None
+    return code
+
+
+def _history_preparation_failure_response(context, code):
+    from .request_execution import (
+        _build_gateway_response_base,
+        _GatewayResponseBaseContext,
+    )
+
+    now = time.time()
+    response = _build_gateway_response_base(_GatewayResponseBaseContext(
+        context.request_payload, context.processing_path, context.request_id, context.request_payload["kind"], now,
+    ))
+    response.update(ok=False, status="failed", error_code=code,
+                    error="会话历史修复失败。请核对原线程的历史维护回执后恢复请求。",
+                    effect_scope="history_preparation", effect_outcome="not_started", ended_at=now, updated_at=now)
+    return response
+
+
 def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
     from ..conversation.run_claim import ConversationLaneDeferred
     from .request_binding import record_gateway_request_stage
@@ -2070,7 +2111,10 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
         try:
             try:
-                if park:
+                history_failure = _parked_history_failure(context)
+                if history_failure is not None:
+                    response = _history_preparation_failure_response(context, history_failure)
+                elif park:
                     response = yield from _process_claimed_gateway_request_steps(context)
                 else:
                     response = _process_claimed_gateway_request(context)
@@ -2084,18 +2128,9 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                         return _requeue_projection_read(context, paths, pending)
                     if pending.progress.get("status") != "failed":
                         return _requeue_history_preparation(context, paths, pending)
-                    from .request_execution import (
-                        _build_gateway_response_base,
-                        _GatewayResponseBaseContext,
+                    response = _history_preparation_failure_response(
+                        context, pending.progress.get("error_code") or "GATEWAY_HISTORY_REPAIR_FAILED",
                     )
-
-                    now = time.time()
-                    response = _build_gateway_response_base(_GatewayResponseBaseContext(
-                        request_payload, processing_path, request_id, request_payload["kind"], now))
-                    response.update(ok=False, status="failed",
-                                    error_code=pending.progress.get("error_code") or "GATEWAY_HISTORY_REPAIR_FAILED",
-                                    error="会话历史修复已报告失败。请检查原线程的历史维护回执后恢复请求。",
-                                    effect_outcome="not_started", ended_at=now, updated_at=now)
                 except GatewayHistoryRecoveryProofUnavailable as error:
                     from .request_execution import (
                         _build_gateway_response_base,
