@@ -8,6 +8,9 @@ from types import SimpleNamespace
 from agent_py_agent.agent.concurrency.work_item_pool import ParkedFutureGroup
 from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import (
+    setup as worker_setup,  # noqa: F401
+)
 
 _WAIT = 8
 
@@ -225,3 +228,346 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
     active = dict(payload["history_preparation_episode"], status="active")
     publish(dict(payload, history_preparation_episode=active))
     assert select_ready_requests(paths.inbox, worker=3).candidates == ((path, {}),)
+
+
+def _claim_fixture(tmp_path, request_id="first", user_id="owner"):
+    from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    path = write_gateway_request(paths, {"id": request_id, "user_id": user_id, "channel": "chat"})
+    return paths, path
+
+
+def _claim_row(db_path, sql, name):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute(sql, (name,)).fetchone()
+
+
+def test_claim_uses_one_ready_writer_and_returns_admission_quota(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    paths, path = _claim_fixture(tmp_path)
+    _, same_owner = _claim_fixture(tmp_path, "same-owner")
+    _, other_owner = _claim_fixture(tmp_path, "other-owner", "sparse-owner")
+    legacy = paths.inbox / "legacy.json"
+    legacy.write_text(json.dumps({"id": "legacy", "user_id": "legacy", "channel": "chat"}))
+    ledger = paths.inbox.parent / "inbox-admission.sqlite3"
+    reserved = "SELECT request_id FROM inbox_reservations WHERE request_id=?"
+    assert _claim_row(ledger, reserved, path.stem) == (path.stem,)
+
+    original = ready.private_projection_connection
+    writes = []
+
+    @contextmanager
+    def counted(db_path, **kwargs):
+        with original(db_path, **kwargs) as db:
+            if not kwargs.get("read_only"):
+                writes.append(db_path)
+            yield db
+
+    monkeypatch.setattr(ready, "private_projection_connection", counted)
+    claim = queue_service.claim_request(paths, path)
+    assert claim is not None and claim.path == paths.processing / path.name
+    assert claim.path.is_file() and not path.exists()
+    assert writes == [ready._database(paths.inbox)]
+    assert _claim_row(ledger, reserved, path.stem) is None
+    assert _claim_row(ledger, reserved, same_owner.stem) == (same_owner.stem,)
+    index = ready._database(paths.inbox)
+    row = "SELECT dirty FROM requests WHERE name=?"
+    assert _claim_row(index, row, path.name) == (1,)
+    assert {item for item, _ in ready.select_ready_requests(paths.inbox).candidates} == {same_owner, other_owner}
+    ready.reconcile_ready_slice(paths.inbox, stale_names=(path.name, legacy.name))
+    assert _claim_row(index, row, path.name) is None
+    assert {item for item, _ in ready.select_ready_requests(paths.inbox).candidates} == {
+        same_owner, other_owner, legacy,
+    }
+
+
+def test_claim_remains_reconcilable_on_either_side_of_rename(tmp_path, monkeypatch):
+    import pytest
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    for moved in (False, True):
+        paths, path = _claim_fixture(tmp_path / str(moved))
+        target = paths.processing / path.name
+        replace = type(path).replace
+
+        def crash(source, destination):
+            if (source, destination) != (path, target):
+                return replace(source, destination)
+            if moved:
+                replace(source, destination)
+            raise SystemExit("simulated process exit at canonical rename")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(path), "replace", crash)
+            with pytest.raises(SystemExit, match="simulated process exit"):
+                queue_service.claim_request(paths, path)
+
+        index = ready._database(paths.inbox)
+        row = "SELECT dirty FROM requests WHERE name=?"
+        assert _claim_row(index, row, path.name) == (1,)
+        assert target.exists() is moved
+        assert path.exists() is not moved
+        ledger = paths.inbox.parent / "inbox-admission.sqlite3"
+        assert _claim_row(ledger, "SELECT request_id FROM inbox_reservations WHERE request_id=?",
+                          path.stem) == (path.stem,)
+        ready.reconcile_ready_slice(paths.inbox, stale_names=(path.name,))
+        assert _claim_row(index, row, path.name) == (None if moved else (0,))
+        assert bool(ready.select_ready_requests(paths.inbox).candidates) is not moved
+        assert target.exists() is moved
+
+
+def test_claim_observation_before_rename_and_same_name_requeue(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+    from agent_py_agent.agent.gateway_parts.recovery import requeue_current_processing_request
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayActiveTurnTransition
+
+    paths, path = _claim_fixture(tmp_path)
+    target = paths.processing / path.name
+    replace = type(path).replace
+    index = ready._database(paths.inbox)
+    row = "SELECT revision, dirty FROM requests WHERE name=?"
+
+    def check_before_rename(source, destination):
+        if (source, destination) == (path, target):
+            assert _claim_row(index, row, path.name)[1] == 1
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "replace", check_before_rename)
+        claim = queue_service.claim_request(paths, path)
+    assert claim is not None
+    old_revision, dirty = _claim_row(index, row, path.name)
+    assert dirty == 1
+    assert not ready.select_ready_requests(paths.inbox).candidates
+
+    observed, resume = Event(), Event()
+    observe = ready._observe
+
+    def pause_missing(inbox, candidate, stamp):
+        result = observe(inbox, candidate, stamp)
+        if candidate == path and stamp == "missing":
+            observed.set()
+            assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(ready, "_observe", pause_missing)
+    due = time.time() + 60
+    transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
+    with ThreadPoolExecutor(1) as pool:
+        repair = pool.submit(ready.reconcile_ready_slice, paths.inbox, stale_names=(path.name,))
+        try:
+            assert observed.wait(5)
+            assert requeue_current_processing_request(paths, claim, transition, not_before_at=due,
+                                                      preserve_priority=True)
+            new_revision, dirty = _claim_row(index, row, path.name)
+            assert dirty == 0 and new_revision != old_revision
+        finally:
+            resume.set()
+        repair.result()
+    assert _claim_row(index, row, path.name) == (new_revision, 0)
+    assert not ready.select_ready_requests(paths.inbox).candidates
+    assert [item for item, _ in ready.select_ready_requests(paths.inbox, now=due + 1).candidates] == [path]
+
+
+def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.gateway_parts import queue_service, request_worker
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    paths, path = _claim_fixture(tmp_path)
+    target = paths.processing / path.name
+    write = queue_service.write_json_file_atomic
+    index = ready._database(paths.inbox)
+    row = "SELECT revision, dirty FROM requests WHERE name=?"
+    before_projection, resume = Event(), Event()
+    revisions = []
+
+    move = queue_service.move_pending_request
+
+    def pause_before_projection(source, destination, *args):
+        if (source, destination) == (path, target):
+            before_projection.set()
+            assert resume.wait(5)
+        return move(source, destination, *args)
+
+    def fail_claim_write(destination, *args, **kwargs):
+        if destination == target:
+            revisions.append(_claim_row(index, row, path.name)[0])
+            assert not request_worker._write_admission_wait_field(
+                path, {"admission_wait_at": time.time(), "admission_wait_reason": "after_move"},
+            )
+            raise OSError("injected failure writing the original processing lease")
+        return write(destination, *args, **kwargs)
+
+    monkeypatch.setattr(queue_service, "move_pending_request", pause_before_projection)
+    monkeypatch.setattr(queue_service, "write_json_file_atomic", fail_claim_write)
+    with ThreadPoolExecutor(1) as pool:
+        claim = pool.submit(queue_service.claim_request, paths, path)
+        try:
+            assert before_projection.wait(5)
+            assert request_worker._write_admission_wait_field(
+                path, {"admission_wait_at": time.time(), "admission_wait_reason": "queued"},
+            )
+            revisions.append(_claim_row(index, row, path.name)[0])
+        finally:
+            resume.set()
+        assert claim.result() is None
+    assert path.is_file() and not target.exists()
+    restored_revision, dirty = _claim_row(index, row, path.name)
+    assert dirty == 0 and len({*revisions, restored_revision}) == 3
+    assert [item for item, _ in ready.select_ready_requests(paths.inbox).candidates] == [path]
+
+
+def test_partition_worker_claim_separates_pending_route_stamp_and_move_writers(worker_setup, monkeypatch):  # noqa: F811
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.gateway_parts import multiprocess_worker_dispatch as worker
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import enqueue
+
+    path = enqueue(worker_setup, worker_setup.request)
+    original_claim = worker.claim_request
+    connect = ready.private_projection_connection
+    writes = []
+
+    @contextmanager
+    def counted(db_path, **kwargs):
+        with connect(db_path, **kwargs) as db:
+            if not kwargs.get("read_only"):
+                writes.append(db_path)
+            yield db
+
+    def claim(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(ready, "private_projection_connection", counted)
+            return original_claim(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "claim_request", claim)
+    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request",
+                        lambda context: {"id": context.request_id, "ok": True, "status": "done"})
+    pump = worker.WorkerRequestPump(worker_setup.frozen, worker_setup.pool, 1)
+    try:
+        assert pump.poll() == 1
+    finally:
+        pump.close()
+    assert writes == [ready._database(worker_setup.paths.inbox)] * 3
+    assert (worker_setup.paths.terminal / path.name).is_file()
+
+
+def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path, monkeypatch):
+    import time
+
+    import pytest
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+    from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+
+    paths, sparse = _claim_fixture(tmp_path, "unrelated", "sparse")
+    due = time.time() + 600
+    conversation = {"canonical_user_id": "u", "channel": "local", "channel_conversation_id": "shared"}
+    first, second, eligible = [
+        write_gateway_request(paths, {
+            "id": request_id, "kind": "ask", "status": "pending", "user_id": "u",
+            "conversation": conversation, "created_at": order,
+            **({"not_before_at": due, "lease_epoch": 1, "pending_admission_attempt": {
+                "request_id": request_id, "execution_attempt_id": f"attempt-{request_id}", "lease_epoch": 1,
+            }} if order < 3 else {}),
+        })
+        for order, request_id in enumerate(("first-pin", "second-pin", "ready"), 1)
+    ]
+    before = ready.select_ready_requests(paths.inbox, include_pins=True)
+    assert [pin.request_id for pin in before.pins] == [first.stem]
+    replace = type(first).replace
+    row = "SELECT dirty FROM requests WHERE name=?"
+    index = ready._database(paths.inbox)
+    in_rename, release = Event(), Event()
+    rename_ns = []
+
+    def hold_before_rename(source, destination):
+        if (source, destination) != (first, paths.processing / first.name):
+            return replace(source, destination)
+        in_rename.set()
+        assert release.wait(5)
+        then = time.perf_counter_ns()
+        moved = replace(source, destination)
+        rename_ns.append(time.perf_counter_ns() - then)
+        return moved
+
+    monkeypatch.setattr(type(first), "replace", hold_before_rename)
+    with ThreadPoolExecutor(1) as pool:
+        claiming = pool.submit(queue_service.claim_request, paths, first)
+        try:
+            assert in_rename.wait(5)
+            # 另一个真实连接已经看见 FULL commit，但维护写门仍被 rename 持有。
+            assert _claim_row(index, row, first.name) == (1,)
+            with pytest.raises(BlockingIOError):
+                ready.reconcile_ready_slice(paths.inbox, stale_names=(first.name,))
+            during = ready.select_ready_requests(paths.inbox, include_pins=True)
+            assert eligible.name in during.blocked_names
+            assert [pin.request_id for pin in during.pins] == [second.stem]
+        finally:
+            release.set()
+        assert claiming.result() is not None
+
+    assert _claim_row(index, row, first.name) == (1,)
+    assert ready.reconcile_ready_slice(paths.inbox, stale_names=(first.name,))
+    assert _claim_row(index, row, first.name) is None
+    after = ready.select_ready_requests(paths.inbox, include_pins=True)
+    assert {path for path, _ in after.candidates} == {sparse, eligible}
+    assert eligible.name in after.blocked_names
+    assert [pin.request_id for pin in after.pins] == [second.stem]
+    assert len(rename_ns) == 1
+    print(f"claim_ready_lock_native_rename_ms={rename_ns[0] / 1e6:.3f}")
+
+
+def test_claim_still_renames_once_when_ready_writer_is_busy_or_rename_fails(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    paths, path = _claim_fixture(tmp_path)
+    target = paths.processing / path.name
+    spare_paths, spare = _claim_fixture(tmp_path / "failed")
+    spare_target = spare_paths.processing / spare.name
+    replace = type(path).replace
+    moves = []
+
+    def observe(source, destination):
+        if (source, destination) in {(path, target), (spare, spare_target)}:
+            moves.append(source)
+        if (source, destination) == (spare, spare_target):
+            raise OSError("injected failure before canonical rename")
+        return replace(source, destination)
+
+    monkeypatch.setattr(type(path), "replace", observe)
+    with ThreadPoolExecutor(1) as pool:
+        with ready.private_projection_connection(ready._database(paths.inbox)):
+            assert pool.submit(queue_service.claim_request, paths, path).result(timeout=5) is not None
+    assert moves == [path] and target.is_file() and not path.exists()
+    assert queue_service.claim_request(spare_paths, spare) is None
+    assert moves == [path, spare] and spare.is_file() and not spare_target.exists()
+    row = "SELECT dirty FROM requests WHERE name=?"
+    index = ready._database(spare_paths.inbox)
+    assert _claim_row(index, row, spare.name) == (1,)
+    ready.reconcile_ready_slice(spare_paths.inbox, stale_names=(spare.name,))
+    assert _claim_row(index, row, spare.name) == (0,)

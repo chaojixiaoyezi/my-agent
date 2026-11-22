@@ -190,6 +190,24 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     return None
 
 
+def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
+                             *, observe_readiness: bool = False):
+    _initialize(db)
+    previous_readiness = None
+    if observe_readiness:
+        previous = db.execute(
+            "SELECT owner, rank, due, dirty FROM requests WHERE name=?", (path.name,),
+        ).fetchone()
+        if previous is not None:
+            previous_readiness, previous = previous[2:], previous[:2]
+    else:
+        previous = _owner_lane(db, path.name)
+    db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
+        ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
+    _refresh_owner_heads(db, previous)
+    return previous_readiness
+
+
 @contextmanager
 def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
                          deadline: float | None = None, after_ready=None):
@@ -206,23 +224,13 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             return
     # 原写入者在释放规范 JSON 锁后通知。仅从不可见或退避状态转为就绪才需要唤醒。
     observe_readiness = after_ready is not None and payload is not None
-    previous_readiness = None
     db_path = _database(path.parent)
     revision = uuid.uuid4().hex
     try:
         with private_projection_connection(db_path, blocking=blocking and not terminal, deadline=deadline) as db:
-            _initialize(db)
-            if observe_readiness:
-                previous = db.execute(
-                    "SELECT owner, rank, due, dirty FROM requests WHERE name=?", (path.name,),
-                ).fetchone()
-                if previous is not None:
-                    previous_readiness, previous = previous[2:], previous[:2]
-            else:
-                previous = _owner_lane(db, path.name)
-            db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
-                ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
-            _refresh_owner_heads(db, previous)
+            previous_readiness = _register_pending_change(
+                db, path, revision, observe_readiness=observe_readiness,
+            )
     except _RETRYABLE:
         if not terminal:
             raise
@@ -251,7 +259,28 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             after_ready(notify_dispatch_ready, path.parents[2])
 
 
+def _move_claimed_pending_request(source: Path, target: Path) -> None:
+    """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。"""
+    committed = False
+    try:
+        with private_projection_connection(_database(source.parent), blocking=False) as db:
+            _register_pending_change(db, source, uuid.uuid4().hex)
+            db.commit()
+            committed = True
+            source.replace(target)
+    except _RETRYABLE:
+        if committed:
+            raise  # 规范 rename 失败沿原调用方恢复，不能重试搬运。
+        _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
+        source.replace(target)
+
+
 def move_pending_request(source: Path, target: Path, payload: dict | None = None) -> None:
+    if (source.suffix == ".json" and source.parent.name == "pending"
+            and source.parent.parent.name == "requests"
+            and target == source.parent.with_name("processing") / source.name):
+        _move_claimed_pending_request(source, target)
+        return
     path = target if target.parent.name == "pending" else source
     with ExitStack() as recorded:
         try:
