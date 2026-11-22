@@ -182,124 +182,99 @@ class TestCmdGatewayStop:
 class TestCmdGatewayStatus:
     """测试 cmd_gateway_status 命令。"""
 
-    def test_gateway_status_no_process(self, tmp_path: Path):
-        """Gateway 无进程时显示状态。"""
-        from agent_py_agent.cli.gateway_process import cmd_gateway_status
+    @pytest.fixture
+    def status_cli(self, tmp_path, monkeypatch, capsys):
+        from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+        from agent_py_agent.cli import gateway_process
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        paths.root.mkdir()
+        args = SimpleNamespace(config=str(tmp_path / "config.yaml"))
+        agent = SimpleNamespace(config=SimpleNamespace(gateway_port=0, gateway_worker_process_count=0))
+        monkeypatch.setattr(gateway_process, "make_lightweight_cli_agent_context", lambda *_args, **_kwargs: agent)
+        monkeypatch.setattr(gateway_process, "gateway_paths", lambda _: paths)
 
-        mock_agent = MagicMock()
-        mock_agent.config = MagicMock()
-        type(mock_agent.config).gateway_port = PropertyMock(return_value=0)
+        def run():
+            assert gateway_process.cmd_gateway_status(args) == 0
+            return capsys.readouterr().out
 
-        mock_paths = MagicMock()
-        mock_paths.root = tmp_path
-        mock_paths.pid = tmp_path / "gateway.pid"
-        mock_paths.state = tmp_path / "gateway_state.json"
-        mock_paths.heartbeat = tmp_path / "gateway_heartbeat.json"
-        mock_paths.log = tmp_path / "gateway.log"
+        return paths, run
 
-        with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=mock_paths), \
-             patch("agent_py_agent.cli.gateway_process.read_pid_record", return_value=None), \
-             patch("agent_py_agent.cli.gateway_process.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.gateway_process.gateway_request_counts", return_value={}):
-            result = cmd_gateway_status(args)
-            assert result == 0
+    @pytest.fixture
+    def live_status(self, status_cli):
+        import time
 
-    def test_gateway_status_reports_bad_state_json(self, tmp_path: Path, capsys):
-        from agent_py_agent.cli.gateway_process import cmd_gateway_status
+        from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        state_path = tmp_path / "gateway_state.json"
-        state_path.write_text("{bad state", encoding="utf-8")
+        paths, run = status_cli
+        identity = build_process_identity()
+        started = time.time()
+        record = {**identity, "started_at": started}
+        paths.pid.write_text(json.dumps(record), encoding="utf-8")
+        state = {
+            "pid": identity["pid"], "process_identity": identity,
+            "status": "running", "started_at": started, "updated_at": started,
+        }
+        return paths, run, state
 
-        mock_agent = MagicMock()
-        mock_agent.config = MagicMock()
-        type(mock_agent.config).gateway_port = PropertyMock(return_value=0)
-        mock_paths = MagicMock(
-            root=tmp_path,
-            pid=tmp_path / "gateway.pid",
-            state=state_path,
-            heartbeat=tmp_path / "gateway_heartbeat.json",
-        )
+    def test_gateway_status_no_process(self, status_cli):
+        _, run = status_cli
+        assert "gateway status=stopped pid=none" in run()
 
-        with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=mock_paths), \
-             patch("agent_py_agent.cli.gateway_process.read_pid_record", return_value=None), \
-             patch("agent_py_agent.cli.gateway_process.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.gateway_process.gateway_request_counts", return_value={}):
-            assert cmd_gateway_status(args) == 0
+    def test_gateway_status_reports_bad_json(self, status_cli):
+        paths, run = status_cli
+        paths.state.write_text("{bad state", encoding="utf-8")
+        paths.heartbeat.write_text("{bad heartbeat", encoding="utf-8")
+        out = run()
+        assert "state_load_error=" in out
+        assert "heartbeat_load_error=" in out
 
-        assert "state_load_error=" in capsys.readouterr().out
-
-    def test_gateway_status_marks_running_state_without_pid_as_stale(self, tmp_path: Path, capsys):
-        from agent_py_agent.cli.gateway_process import cmd_gateway_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        state_path = tmp_path / "gateway_state.json"
-        state_path.write_text('{"status": "running", "pid": 123}', encoding="utf-8")
-
-        mock_agent = MagicMock()
-        mock_agent.config = MagicMock()
-        type(mock_agent.config).gateway_port = PropertyMock(return_value=0)
-        mock_paths = MagicMock(
-            root=tmp_path,
-            pid=tmp_path / "gateway.pid",
-            state=state_path,
-            heartbeat=tmp_path / "gateway_heartbeat.json",
-        )
-
-        with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=mock_paths), \
-             patch("agent_py_agent.cli.gateway_process.read_pid_record", return_value=None), \
-             patch("agent_py_agent.cli.gateway_process.gateway_running", return_value=(None, False)), \
-             patch("agent_py_agent.cli.gateway_process.gateway_request_counts", return_value={}):
-            assert cmd_gateway_status(args) == 0
-
-        out = capsys.readouterr().out
+    def test_gateway_status_marks_running_state_without_pid_as_stale(self, status_cli):
+        paths, run = status_cli
+        paths.state.write_text('{"status": "running", "pid": 123}', encoding="utf-8")
+        out = run()
         assert "gateway status=stopped pid=none state=stale-running" in out
         assert '"stale_state": true' in out
 
-    def test_gateway_status_counts_only_request_json_files(self, tmp_path: Path, capsys):
-        from agent_py_agent.cli.gateway_process import cmd_gateway_status
-
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        state_path = tmp_path / "gateway_state.json"
-        state_path.write_text('{"status": "running"}', encoding="utf-8")
-        inbox = tmp_path / "requests" / "pending"
-        processing = tmp_path / "requests" / "processing"
-        inbox.mkdir(parents=True)
-        processing.mkdir(parents=True)
-        (inbox / "gw-1.json").write_text("{}", encoding="utf-8")
-        (inbox / "gw-1.chunks.jsonl").write_text("{}", encoding="utf-8")
-        (processing / "gw-2.json").write_text("{}", encoding="utf-8")
-        (processing / "gw-2.json.lock").write_text("", encoding="utf-8")
-
-        mock_agent = MagicMock()
-        mock_agent.config = MagicMock()
-        type(mock_agent.config).gateway_port = PropertyMock(return_value=0)
-        mock_paths = MagicMock(
-            root=tmp_path,
-            pid=tmp_path / "gateway.pid",
-            state=state_path,
-            heartbeat=tmp_path / "gateway_heartbeat.json",
-        )
-        mock_paths.inbox = inbox
-        mock_paths.processing = processing
-
-        with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=mock_paths), \
-             patch("agent_py_agent.cli.gateway_process.read_pid_record", return_value={"pid": 123}), \
-             patch("agent_py_agent.cli.gateway_process.is_pid_alive", return_value=True):
-            assert cmd_gateway_status(args) == 0
-
-        out = capsys.readouterr().out
+    def test_gateway_status_counts_only_request_json_files(self, live_status):
+        paths, run, state = live_status
+        paths.state.write_text(json.dumps(state), encoding="utf-8")
+        paths.inbox.mkdir(parents=True)
+        paths.processing.mkdir(parents=True)
+        (paths.inbox / "gw-1.json").write_text("{}", encoding="utf-8")
+        (paths.inbox / "gw-1.chunks.jsonl").write_text("{}", encoding="utf-8")
+        (paths.processing / "gw-2.json").write_text("{}", encoding="utf-8")
+        (paths.processing / "gw-2.json.lock").write_text("", encoding="utf-8")
+        out = run()
         assert "inbox=1 processing=1" in out
+        assert f'gateway status=running pid={state["pid"]} state=running' in out
+
+    def test_gateway_status_does_not_promote_old_state_for_live_pid(self, live_status):
+        paths, run, state = live_status
+        old_identity = {**state["process_identity"], "start_time": "prior-process-birth"}
+        stale = {**state, "process_identity": old_identity, "worker_count": 8}
+        paths.state.write_text(json.dumps(stale), encoding="utf-8")
+        paths.heartbeat.write_text(json.dumps(stale), encoding="utf-8")
+        out = run()
+        assert "gateway status=running" not in out
+        assert "STATUS_GATEWAY_GENERATION_UNVERIFIED" in out
+        assert '"observed_state_worker_count": null' in out
+        assert "status_detail=" not in out
+        assert "last_heartbeat=" not in out
+
+    def test_gateway_status_reports_queue_bound(self, live_status, monkeypatch):
+        from agent_py_agent.cli import local_status_snapshot
+
+        paths, run, state = live_status
+        paths.state.write_text(json.dumps(state), encoding="utf-8")
+        paths.inbox.mkdir(parents=True)
+        (paths.inbox / "gw-1.json").write_text("{}", encoding="utf-8")
+        (paths.inbox / "gw-2.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(local_status_snapshot, "_STATUS_SCAN_ENTRIES", 1)
+        out = run()
+        assert "inbox=unknown processing=0" in out
+        assert "STATUS_QUEUE_ENTRY_BUDGET" in out
+        assert '"lower_bound": 1' in out
 
 
 class TestCmdGatewayRestart:

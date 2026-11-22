@@ -157,18 +157,23 @@ def test_restart_topology_change_refuses_before_stop_or_safe_restart(tmp_path, m
 
 def test_status_separates_yaml_target_from_observed_state(tmp_path, monkeypatch, capsys):
     import json
+    import time
 
-    from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
     path = _config(tmp_path, 0)
     paths = gateway_paths_from_root(tmp_path / "gateway")
     monkeypatch.setattr(gateway_process, "make_agent", lambda _: SimpleNamespace(config=load_config(path)))
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda _: paths)
-    monkeypatch.setattr(gateway_process, "read_pid_record", lambda _: {"pid": 123})
-    monkeypatch.setattr(gateway_process, "is_pid_alive", lambda _: True)
-    monkeypatch.setattr(gateway_process, "read_json_file_report", lambda p, **_: GatewayJsonReadReport(
-        {"pid": 123, "status": "running", "worker_count": 2, "c_run_id": "old-c"} if p == paths.state else {}))
+    paths.root.mkdir()
+    identity = build_process_identity()
+    started = time.time()
+    paths.pid.write_text(json.dumps({**identity, "started_at": started}), encoding="utf-8")
+    paths.state.write_text(json.dumps({
+        "pid": identity["pid"], "process_identity": identity, "started_at": started,
+        "status": "running", "worker_count": 2, "c_run_id": "observed-coordinator",
+    }), encoding="utf-8")
     assert gateway_process.cmd_gateway_status(Namespace(config=path)) == 0
     line = next(line for line in capsys.readouterr().out.splitlines() if "拓扑=" in line)
     assert json.loads(line.split("拓扑=", 1)[1]) == {

@@ -1831,18 +1831,21 @@ def _run_standalone_gateway(args, lifecycle) -> int:
 # LLM: status仅用轻上下文，分别展示配置和state拓扑，未知保持unknown，不改变原存活/就绪判据或构造业务Agent。
 # 函数用途: 查看Gateway运行事实与配置目标，避免把改YAML说成运行拓扑已切换。
 def cmd_gateway_status(args) -> int:
+    from .local_status_snapshot import read_gateway_status_counts, read_gateway_status_snapshot
+
     args._defer_mcp_connect = True
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     paths = gateway_paths(agent)
-    pid_record = read_pid_record(paths.pid)
-    running = is_pid_alive(pid_record["pid"]) if pid_record else False
-    state_report = read_json_file_report(paths.state, context="gateway.cli.status.state.read")
-    state = state_report.payload
-    http_port = getattr(agent.config, "gateway_port", 0)
-
-    status = "running" if running else "stopped"
-    state_status = _gateway_state_status_for_display(running, state)
-    print(f"gateway status={status} pid={pid_record.get('pid') if pid_record else 'none'} state={state_status}")
+    snapshot = read_gateway_status_snapshot(paths)
+    pid = snapshot.running.pid
+    stopped = pid is None and "gateway_pid" not in snapshot.coverage
+    # 仅在没有可验证的存活记录时展示历史快照，且显式标记旧 running。
+    state = snapshot.raw_state if stopped else snapshot.state
+    heartbeat = snapshot.raw_heartbeat if stopped else snapshot.heartbeat
+    state_status = _gateway_state_status_for_display(not stopped, state) if state else snapshot.phase
+    observed_pid = pid if pid is not None else snapshot.record.get("pid", "none")
+    status = "stopped" if stopped else snapshot.phase
+    print(f"gateway status={status} pid={observed_pid} state={state_status}")
     print(f"  workspace={paths.root}")
     configured = getattr(agent.config, "gateway_worker_process_count", None)
     observed = state.get("worker_count", 0) if state and "c_run_id" not in state else state.get("worker_count")
@@ -1850,28 +1853,28 @@ def cmd_gateway_status(args) -> int:
         "configured_worker_process_count": configured if type(configured) is int and configured >= 0 else None,
         "observed_state_worker_count": observed if type(observed) is int and observed >= 0 else None,
     }, ensure_ascii=False))
-    if state_report.load_error:
-        print("  state_load_error=" + json.dumps(state_report.load_error, ensure_ascii=False, sort_keys=True))
+    if snapshot.state_error:
+        print("  state_load_error=" + json.dumps(snapshot.state_error, ensure_ascii=False, sort_keys=True))
+    http_port = getattr(agent.config, "gateway_port", 0)
     if http_port > 0:
         print(f"  http_port={http_port}")
 
-    if running:
-        inbox_count = len(list(paths.inbox.glob("*.json"))) if paths.inbox.exists() else 0
-        processing_count = len(list(paths.processing.glob("*.json"))) if paths.processing.exists() else 0
-        print(f"  inbox={inbox_count} processing={processing_count}")
+    if pid is not None:
+        counts, _ = read_gateway_status_counts(paths, snapshot.coverage, active_only=True)
+        print(f"  inbox={counts['pending'] if counts['pending'] is not None else 'unknown'} "
+              f"processing={counts['processing'] if counts['processing'] is not None else 'unknown'}")
         print(f"  pid_file={paths.pid}")
         print(f"  state_file={paths.state}")
 
     if state:
-        print(f"  status_detail={json.dumps(_gateway_state_detail_for_display(running, state), ensure_ascii=False)}")
-
-    heartbeat_report = read_json_file_report(paths.heartbeat, context="gateway.cli.status.heartbeat.read")
-    heartbeat = heartbeat_report.payload
+        print(f"  status_detail={json.dumps(_gateway_state_detail_for_display(not stopped, state), ensure_ascii=False)}")
     if heartbeat:
         print(f"  last_heartbeat={heartbeat.get('updated_at', 'none')}")
-        print(f"  last_status={_gateway_state_status_for_display(running, heartbeat)}")
-    if heartbeat_report.load_error:
-        print("  heartbeat_load_error=" + json.dumps(heartbeat_report.load_error, ensure_ascii=False, sort_keys=True))
+        print(f"  last_status={_gateway_state_status_for_display(not stopped, heartbeat)}")
+    if snapshot.heartbeat_error:
+        print("  heartbeat_load_error=" + json.dumps(snapshot.heartbeat_error, ensure_ascii=False, sort_keys=True))
+    if snapshot.coverage:
+        print("  coverage=" + json.dumps(snapshot.coverage, ensure_ascii=False, sort_keys=True))
     return 0
 
 
