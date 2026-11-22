@@ -310,3 +310,56 @@ def test_missing_policy_and_real_maintenance_failures_have_separate_counts():
     assert summary["policy_missing"] == 2
     assert summary["refused"] == 3
     assert summary["failed"] == 2
+
+
+def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
+    from dataclasses import asdict
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.multiprocess_control_target import (
+        authenticated_control_store,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    home = tmp_path / "home"
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    config = AgentConfig(gateway_event_hub_ring_events=0)
+    control = GatewayControlPlane(config, home, paths, 1, "cold")
+    owner = OwnerIdentity.provider_user("feishu", "original")
+    cold = authenticated_control_store(config, home, owner)
+    store = ConversationStore(cold.storage.root)
+    thread = store.threads.create().thread_id
+    store.messages.append({"thread_id": thread, "role": "user", "content": "必须先覆盖的原文"})
+    revision = [None, list(store.messages.history_revision(thread)[1])]
+    request_id = "cold-wait"
+    pending = paths.inbox / f"{request_id}.json"
+    payload = {
+        "id": request_id, "kind": "ask", "status": "pending", "goal": "ask",
+        REQUEST_OWNER_KEY: asdict(owner),
+        "history_preparation_episode": {
+            "schema_version": "gateway_history_preparation_episode.v1",
+            "request_id": request_id, "thread_id": thread, "status": "waiting",
+            "wait_generation": 1, "episode_id": "episode", "required_revision": revision,
+        },
+    }
+    write_json_file_atomic(pending, payload)
+    gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+    assert read_json_file(pending)["history_preparation_episode"]["status"] == "waiting"
+    assert not select_ready_requests(paths.inbox).candidates
+    assert claim_request(paths, pending) is None
+
+    assert maintain_gateway_history_repairs() >= 1
+    # 新实例没有前一轮的 cursor、通知或内存请求。覆盖证明和停放请求均由原盘恢复。
+    gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+    episode = read_json_file(pending)["history_preparation_episode"]
+    assert episode["status"] == "active" and episode["wait_generation"] == 1
+    assert episode["last_observation"] == {"status": "ready", "covered_revision": revision}
+    assert select_ready_requests(paths.inbox).candidates[0][0] == pending
