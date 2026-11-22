@@ -2745,7 +2745,7 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
                     or episode.get("required_revision") != proof["waiting_required_revision"]):
                 return False
             validated_gateway_request_fingerprint(current, request_id)
-            observation = {"status": status}
+            observation = {"status": status, "wait_generation": generation}
             if status == "failed":
                 observation["error_code"] = code
             else:
