@@ -2595,6 +2595,10 @@ def _steer_active_request(
         or _linked_request_target_state(active.linked_request, request_id) == "retired"
     ):
         _wake_for_task_guidance(owner_agent, active, entry.guidance_id, scope)
+    if target_type == "request":
+        from .request_event_hub import publish_request_wake
+
+        publish_request_wake(paths, turn_id, "input")
     return ConversationControlResult(
         "steer",
         True,
@@ -3240,6 +3244,9 @@ def _mark_request_stopping_locked(
     request_root = active.path.parent.parent
     paths = gateway_paths_from_root(request_root.parent if request_root.name == "requests" else request_root)
     _control_command_decision(paths, scope, "stop_committed", request_id)
+    from .request_event_hub import publish_request_wake
+
+    publish_request_wake(paths, request_id, "cancel")
     return True, "", committed
 
 
