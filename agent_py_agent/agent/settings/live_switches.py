@@ -260,9 +260,12 @@ def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
             return current
         source = binding.source
         _refresh_file_generation(source)
-        if (config.config_sources.get(key, {}) in ({}, *source.fresh.config_layers)
+        fresh = source.fresh
+        if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
+            raise ValueError("background agent idle retirement configuration has parse errors")
+        if (config.config_sources.get(key, {}) in ({}, *fresh.config_layers)
                 and _same_live_value(current, binding.applied[key])):
-            return source.fresh.background_agent_idle_retire_hours
+            return fresh.background_agent_idle_retire_hours
         return current
 
 

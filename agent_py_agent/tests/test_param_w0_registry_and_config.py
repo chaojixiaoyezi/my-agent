@@ -454,3 +454,27 @@ def test_managed_owner_idle_policy_refreshes_at_lease_without_changing_generatio
         assert refreshed.config.background_agent_idle_retire_hours == 0
         assert not refreshed.config.config_path
     assert pool.gauges()["pinned"] == 0
+
+
+def test_background_idle_live_policy_rejects_missing_and_malformed_yaml_then_recovers(tmp_path):
+    from agent_py_agent.agent.settings.live_switches import read_live_background_agent_idle_retire_hours
+
+    path = tmp_path / "idle-policy.yaml"
+    key = "background_agent_idle_retire_hours"
+    path.write_text(f"{key}: 0\n", encoding="utf-8")
+    running = load_config(path)
+    assert read_live_background_agent_idle_retire_hours(running) == 0
+
+    path.write_text(f"{key}: [\n", encoding="utf-8")
+    assert any(fact.severity == "error" for fact in load_config(path).config_parse_diagnostics)
+    with pytest.raises(ValueError, match="idle retirement configuration has parse errors"):
+        read_live_background_agent_idle_retire_hours(running)
+    assert running.background_agent_idle_retire_hours == 0
+
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        read_live_background_agent_idle_retire_hours(running)
+
+    path.write_text(f"{key}: 12\n", encoding="utf-8")
+    assert read_live_background_agent_idle_retire_hours(running) == 12
+    assert running.background_agent_idle_retire_hours == 0
