@@ -181,7 +181,7 @@ def test_cli_deployment_allowlist_has_one_canonical_definition():
 
     expected = frozenset({"feishu_app_id", "feishu_app_secret", "feishu_verification_token",
                           "feishu_encrypt_key", "feishu_callback_port", "gateway_edge_identity_required",
-                          "owner_epoch_fence_enabled"})
+                          "owner_epoch_fence_enabled", "gateway_receipt_monthly_partitions"})
     assert getattr(changes, "CLI_DEPLOYMENT_WRITABLE_KEYS", None) == expected
     assert config_cmd.CLI_DEPLOYMENT_WRITABLE_KEYS is changes.CLI_DEPLOYMENT_WRITABLE_KEYS
 

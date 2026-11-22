@@ -372,3 +372,24 @@ def test_deployment_cli_refreshes_receipt_partition_policy_and_model_cannot_writ
     assert key in refresh_live_switches(running)
     assert running.gateway_receipt_monthly_partitions is True
     assert parameter_registry()[key].effect == "immediate"
+
+
+def test_deployment_cli_cannot_set_gateway_worker_idle_retire_seconds(tmp_path, capsys):
+    from agent_py_agent.agent.settings.live_switches import refresh_live_switches
+    from agent_py_agent.cli.parser import main
+
+    key = "gateway_worker_idle_retire_seconds"
+    cfg = tmp_path / "agent_config.yaml"
+    initial = f"{key}: 30.0\n"
+    cfg.write_text(initial, encoding="utf-8")
+    running = load_config(cfg)
+
+    assert main(["--config", str(cfg), "config-set", key, "10.0"]) == 1
+    assert key in capsys.readouterr().out
+    assert cfg.read_text(encoding="utf-8") == initial
+    assert not changes.ledger_path(cfg).exists()
+
+    cfg.write_text(f"{key}: 0\n", encoding="utf-8")
+    assert key not in refresh_live_switches(running)
+    assert running.gateway_worker_idle_retire_seconds == 30.0
+    assert load_config(cfg).gateway_worker_idle_retire_seconds == 0.0
