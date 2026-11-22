@@ -175,8 +175,16 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
         [snapshot] = [row for row in sqlite_pool.connection_budget_snapshot()["pools"].values()
                       if row["backend"] == "postgres"]
         assert snapshot["in_use"] == 0 and snapshot["idle"] == 1
-        monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
-        assert sqlite_pool.retire_idle_connections() == 1
+        with pools[0].begin() as held:
+            held_pid = held.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one()
+            # 第二库/引擎的真正闲连接退场，不影响 held pool 账与业务事务。
+            monkeypatch.setattr(storage_backend, "POSTGRES_CONNECTIONS_PER_DB_COUNT", 2)
+            assert pools[1].scalar("select 1") == 1
+            monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
+            assert sqlite_pool.retire_idle_connections() == 1
+            assert pools[0].engine.pool.checkedout() == 1
+            assert held.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one() == held_pid
+        assert sqlite_pool.retire_idle_connections() in (0, 1)
         assert pools[1].scalar("select 1") == 1
     finally:
         for backend in pools:

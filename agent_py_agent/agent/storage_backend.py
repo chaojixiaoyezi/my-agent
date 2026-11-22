@@ -58,9 +58,10 @@ POSTGRES_POOL_TIMEOUT_SECONDS = 0
 
 
 @cache
-def _postgres_queue_pool():
+def _capacity_queue_pool():
     from sqlalchemy.exc import TimeoutError
     from sqlalchemy.pool import QueuePool
+    from sqlalchemy.util.queue import Empty
 
     from .runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
@@ -69,7 +70,28 @@ def _postgres_queue_pool():
             try:
                 return super()._do_get()
             except TimeoutError as error:
-                raise RuntimeDatabaseDeferred("postgres_pool_capacity") from error
+                backend = "postgres" if self._dialect.name == "postgresql" else "sqlite"
+                raise RuntimeDatabaseDeferred(backend + "_pool_capacity") from error
+
+        def retire_idle_records(self, expired, closed):
+            retired = 0
+            # 原 QueuePool 队列取出即归本轮独占，不能关闭 checked-out record。
+            for _ in range(self.checkedin()):
+                try:
+                    owner = self._pool.get(False)
+                except Empty:
+                    break
+                connection = owner.dbapi_connection
+                if connection is not None and not expired(connection):
+                    self._return_conn(owner)
+                    continue
+                try:
+                    owner.close()
+                finally:
+                    self._dec_overflow()
+                if connection is not None and closed(connection):
+                    retired += 1
+            return retired
 
     return CapacityQueuePool
 
@@ -253,21 +275,24 @@ class _SqlAlchemyCapacity:
         return None if oldest is None else oldest + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 
     def retire_idle(self, now):
-        from .io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-
+        deadline = self.next_idle_deadline()
         engine = self.engine()
-        if engine is None or self.memory:
+        if engine is None or deadline is None or deadline > now:
             return 0
-        with self.lock:
-            before = len(self.records)
-            if not any(record.idle_since is not None and now - record.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-                       for record in self.records.values()):
-                return 0
-        # Pool.dispose 只取原队列已经归还的连接，保持租出事务和同一个 engine/pool。
-        engine.pool.dispose()
-        with self.lock:
-            return max(0, before - len(self.records))
 
+        def expired(connection):
+            from .io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+            with self.lock:
+                record = self.records.get(id(connection))
+                return bool(record is not None and record.idle_since is not None
+                            and now - record.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+
+        def closed(connection):
+            with self.lock:
+                return id(connection) not in self.records
+
+        return engine.pool.retire_idle_records(expired, closed)
 
 class StorageBackend:
     """一个 SQLAlchemy engine + 连接/事务助手。SQLite=本地默认,PostgreSQL=规模(同代码)。
@@ -298,6 +323,8 @@ class StorageBackend:
                 from sqlalchemy.pool import StaticPool
 
                 kwargs["poolclass"] = StaticPool
+            else:
+                kwargs["poolclass"] = _capacity_queue_pool()
         else:
             # PG 连接池调优(研究发现 参考实现 `db.py` 零调优、默认仅 5+10,撑不住 10k-100k):每实例池 +
             # 溢出 + pre_ping 预检活连接(防 PgBouncer/PG 掐死的陈连接复用直接报错)。前面再放 PgBouncer。
@@ -306,7 +333,7 @@ class StorageBackend:
             reserve = 2 * POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT
             kwargs.update(pool_size=retained, max_overflow=ordinary_limit - retained + reserve, pool_pre_ping=True,
                           pool_timeout=POSTGRES_POOL_TIMEOUT_SECONDS,
-                          **({"poolclass": _postgres_queue_pool()} if url.startswith("postgresql") else {}))
+                          **({"poolclass": _capacity_queue_pool()} if url.startswith("postgresql") else {}))
         self.engine: Engine = create_engine(url, **kwargs)
         if self.is_sqlite or self.is_postgres:
             capacity = _SqlAlchemyCapacity(self.engine, ordinary_limit)
