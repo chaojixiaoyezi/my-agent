@@ -539,7 +539,8 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
                     context_assembly_ms=round(max(0.0, float(record.metadata.get("context_assembly_ms") or 0.0)), 3),
                     inter_round_gap_ms=record.metadata.get("inter_round_gap_ms"),
                     estimated_input_tokens=record.metadata.get("estimated_input_tokens", record.input_tokens),
-                    first_token_wait_ms=round(max(0.0, float(record.first_token_latency_seconds or 0.0)) * 1000, 3),
+                    first_token_wait_ms=(round(_number(record.first_token_latency_seconds) * 1000, 3)
+                                         if record.first_token_latency_seconds is not None else None),
                     prompt_tokens=prompt_tokens,
                     completion_tokens=max(0, int(record.output_tokens)), cached_tokens=cached_tokens,
                     uncached_tokens=max(0, prompt_tokens - cached_tokens),

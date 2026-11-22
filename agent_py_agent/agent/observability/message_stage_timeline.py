@@ -253,10 +253,10 @@ def runtime_rows(owner_home: Path, request_id: str, *, summary_only: bool = Fals
                 return runs, totals, ""
             runs = [dict(zip(("status", "created_at", "closed_at"), row)) for row in conn.execute(
                 "SELECT status, created_at, closed_at FROM task_runs WHERE task_id=? ORDER BY created_at", (request_id,))]
-            operations = [dict(zip(("operation_type", "status", "created_at", "handler_started_at", "settled_at"), row))
+            operations = [dict(zip(("operation_id", "agent_run_id", "operation_type", "status", "created_at", "handler_started_at", "settled_at"), row))
                           for row in conn.execute(
-                "SELECT op.operation_type, op.status, op.created_at, op.handler_started_at, op.settled_at "
-                + _TOOL_QUERY + " ORDER BY op.created_at", (request_id,))]
+                "SELECT op.operation_id, op.agent_run_id, op.operation_type, op.status, op.created_at, op.handler_started_at, op.settled_at "
+                + _TOOL_QUERY + " ORDER BY op.created_at, op.operation_id", (request_id,))]
     except (OSError, ValueError, sqlite3.Error) as error:
         if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
             return [], [], "partial:runtime_summary_budget"
@@ -341,7 +341,11 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
         points.append(("turn_started", turn_started, {}))
     for index, row in rows:
         started = _instant(row.get("started_at"))
-        extra: dict = {"round": index, "model": str(row.get("model") or "")}
+        identity = {"round": index}
+        for source, target in (("round_id", "model_call_id"), ("run_id", "run_id")):
+            if isinstance(row.get(source), str) and row[source]:
+                identity[target] = row[source]
+        extra = {**identity, "model": str(row.get("model") or "")}
         extra.update({key: value for key in _round_ms_fields if (value := _millis(row.get(key))) is not None})
         stages_ms = row.get("stages_ms") if isinstance(row.get("stages_ms"), dict) else {}
         sub = {str(key): value for key, raw in stages_ms.items() if (value := _millis(raw)) is not None}
@@ -349,9 +353,9 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
             extra["stages_ms"] = sub
         points.append(("model_call_started", started, extra))
         if "first_token_wait_ms" in extra:
-            points.append(("first_token", started + extra["first_token_wait_ms"] / 1000.0, {"round": index}))
+            points.append(("first_token", started + extra["first_token_wait_ms"] / 1000.0, dict(identity)))
         if "duration_ms" in extra:
-            points.append(("model_call_finished", started + extra["duration_ms"] / 1000.0, {"round": index}))
+            points.append(("model_call_finished", started + extra["duration_ms"] / 1000.0, dict(identity)))
     if isinstance(operations, dict):
         tool_count, tool_seconds = operations["count"], operations["seconds"]
         operations = []
@@ -359,7 +363,11 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
         tool_count, tool_seconds = len(operations), 0.0
     for operation in operations:
         created, settled = _instant(operation.get("created_at")), _instant(operation.get("settled_at"))
-        extra = {"tool": str(operation.get("operation_type") or ""), "status": str(operation.get("status") or "")}
+        extra = {"tool": str(operation.get("operation_type") or ""), "status": str(operation.get("status") or ""),
+                 "operation_id": operation["operation_id"], "agent_run_id": operation["agent_run_id"]}
+        handler_started = _instant(operation.get("handler_started_at"))
+        if handler_started is not None:
+            extra["handler_started_at"] = handler_started
         if created is not None:
             points.append(("tool_claimed", created, extra))
         if settled is not None:

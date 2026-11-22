@@ -671,6 +671,7 @@ def test_model_rounds_auto_lifecycle(tmp_path, status, source):
     row = detail["rounds"][0]
     assert (row["round_id"], row["run_id"], row["parent_run_id"], row["status"]) == (call_id, "child", "parent", status)
     assert (row["model"], row["backend"], row["purpose"], row["duration_ms"]) == ("test-model", "test-backend", "main", 2000)
+    assert row["first_token_wait_ms"] is None
     assert detail["token_usage"] == (dict(prompt_tokens=10, completion_tokens=3, cached_tokens=4, total_tokens=13) if status == "finished" else dict(prompt_tokens=17, completion_tokens=0, cached_tokens=0, total_tokens=17))
     assert detail["runs"][0]["parent_run_id"] == "parent" and detail["runs"][0]["root_run_id"] == "root"
     assert ledger.records()[0].metadata == metadata and getattr(ledger, "_telemetry_call_scopes", {}) == {}
