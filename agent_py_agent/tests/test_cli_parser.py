@@ -29,6 +29,11 @@ else:
     raise AssertionError("argparse did not exit")
 assert 'agent_py_agent.cli.gateway_client' not in sys.modules
 assert 'agent_py_agent.cli.local_commands' not in sys.modules
+assert 'agent_py_agent.agent.capability.router' not in sys.modules
+assert 'agent_py_agent.agent.capability.skill_proposals' not in sys.modules
+assert 'agent_py_agent.agent.capability.skill_learning_store' not in sys.modules
+assert 'agent_py_agent.agent.memory_api' not in sys.modules
+assert 'agent_py_agent.agent.adapter.feishu_app_registration' not in sys.modules
 """
     result = subprocess.run(
         [sys.executable, "-c", script],

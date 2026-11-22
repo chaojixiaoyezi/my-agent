@@ -7,26 +7,12 @@ from __future__ import annotations
 
 import argparse
 
-from ..agent.memory_api import (
+from ..agent.contracts.memory_vocabulary import (
     CANDIDATE_STATUSES,
     PROMOTION_TARGETS,
     PROPOSED_ACTIONS,
 )
-from .memory_admin_commands import (
-    cmd_memory_agents_cleanup,
-    cmd_memory_candidates_list,
-    cmd_memory_candidates_promote,
-    cmd_memory_candidates_review,
-    cmd_memory_curator_recover,
-    cmd_memory_curator_run,
-    cmd_memory_curator_status,
-    cmd_memory_migrate,
-    cmd_memory_retention_apply,
-    cmd_memory_retention_plan,
-    cmd_memory_v2_doctor,
-    cmd_memory_vectors_rebuild,
-    cmd_memory_vectors_status,
-)
+from .bootstrap import deferred_cli_handler
 
 _CANDIDATE_STATUS_HELP = (
     "状态：observed=已观察，pending_review=待审核，approved=已批准，promoted=已晋升；"
@@ -80,7 +66,7 @@ def _add_candidate_commands(areas: argparse._SubParsersAction) -> None:
     )
     listing.add_argument("--limit", type=int, default=50, help="最多返回多少条；0 表示不限制，默认 50")
     listing.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    listing.set_defaults(func=cmd_memory_candidates_list)
+    listing.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_candidates_list"))
 
     review = actions.add_parser(
         "review",
@@ -99,7 +85,7 @@ def _add_candidate_commands(areas: argparse._SubParsersAction) -> None:
     )
     _add_review_metadata(review)
     review.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    review.set_defaults(func=cmd_memory_candidates_review)
+    review.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_candidates_review"))
 
     promote = actions.add_parser("promote", help="经唯一 PromotionService 晋升已批准候选")
     promote.add_argument("candidate_id", help="候选稳定编号 candidate_id")
@@ -115,7 +101,7 @@ def _add_candidate_commands(areas: argparse._SubParsersAction) -> None:
         help="确认受保护的 SOUL 变更；USER/AGENTS 由所属 Agent 自主维护",
     )
     promote.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    promote.set_defaults(func=cmd_memory_candidates_promote)
+    promote.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_candidates_promote"))
 
 
 # LLM: agents 清理是一次性迁移入口：默认 dry-run，--apply 才动文件；会话名单只追加不覆盖。
@@ -144,7 +130,7 @@ def _add_agents_commands(areas: argparse._SubParsersAction) -> None:
         help="dry-run 输出的计划摘要；apply 必须携带且与当前计划一致，否则拒绝执行",
     )
     cleanup.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    cleanup.set_defaults(func=cmd_memory_agents_cleanup)
+    cleanup.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_agents_cleanup"))
 
 
 # LLM: 审核元数据只补充 typed action/target，不允许用自由文本覆盖状态机。
@@ -182,7 +168,7 @@ def _add_curator_commands(areas: argparse._SubParsersAction) -> None:
     actions = parser.add_subparsers(dest="memory_curator_action", required=True)
     status = actions.add_parser("status", help="查看配置、游标、待处理 reason 和 active lease")
     status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    status.set_defaults(func=cmd_memory_curator_status)
+    status.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_curator_status"))
     run = actions.add_parser("run", help="登记 admin reason 并立即尝试执行一个有界批次")
     run.add_argument(
         "--force",
@@ -190,7 +176,7 @@ def _add_curator_commands(areas: argparse._SubParsersAction) -> None:
         help="即使 memory_curator_enabled=false 也执行；仍遵守 Schema、证据和权限边界",
     )
     run.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    run.set_defaults(func=cmd_memory_curator_run)
+    run.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_curator_run"))
     recover = actions.add_parser(
         "recover",
         help="人工恢复损坏隔离的 Curator state（凭权威审计链重建游标）",
@@ -201,7 +187,7 @@ def _add_curator_commands(areas: argparse._SubParsersAction) -> None:
         ),
     )
     recover.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    recover.set_defaults(func=cmd_memory_curator_recover)
+    recover.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_curator_recover"))
 
 
 # LLM: plan/apply 是同一 RetentionService 的只读和执行阶段，不能保留另一套 scanner。
@@ -218,10 +204,10 @@ def _add_retention_commands(areas: argparse._SubParsersAction) -> None:
     actions = parser.add_subparsers(dest="memory_retention_action", required=True)
     plan = actions.add_parser("plan", help="只读生成清理计划，不修改任何文件")
     plan.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    plan.set_defaults(func=cmd_memory_retention_plan)
+    plan.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_retention_plan"))
     apply = actions.add_parser("apply", help="显式执行当前计划；目标会在执行前重新验证")
     apply.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    apply.set_defaults(func=cmd_memory_retention_apply)
+    apply.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_retention_apply"))
 
 
 # LLM: doctor 汇总正式仓库健康，不修复、不迁移也不执行 retention。
@@ -230,7 +216,7 @@ def _add_doctor_command(areas: argparse._SubParsersAction) -> None:
     parser = areas.add_parser("doctor", help="只读诊断 Candidate、Curator、迁移和保留期状态")
     parser.add_argument("--index", help="可选：指定 routing/INDEX.md；相对路径按工作区解析")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    parser.set_defaults(func=cmd_memory_v2_doctor)
+    parser.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_v2_doctor"))
 
 
 # LLM: migrate 默认必须 dry-run，只有显式 --apply 才备份并迁移旧数据。
@@ -243,7 +229,7 @@ def _add_migrate_command(areas: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--apply", action="store_true", help="显式应用迁移；不传时只生成报告")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    parser.set_defaults(func=cmd_memory_migrate)
+    parser.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_migrate"))
 
 
 # LLM: 向量重建是管理员显式动作：status 只读预览数量与身份，rebuild 必须先看预览、显式 --confirmed 才清库重嵌。
@@ -260,11 +246,11 @@ def _add_vectors_commands(areas: argparse._SubParsersAction) -> None:
     actions = parser.add_subparsers(dest="memory_vectors_action", required=True)
     status = actions.add_parser("status", help="只读预览向量库数量、元数据身份与可重建记忆数")
     status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    status.set_defaults(func=cmd_memory_vectors_status)
+    status.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_vectors_status"))
     rebuild = actions.add_parser("rebuild", help="清空并全量重嵌记忆向量；先预览再确认")
     rebuild.add_argument("--confirmed", action="store_true", help="确认执行；不传只输出预览与所需操作")
     rebuild.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    rebuild.set_defaults(func=cmd_memory_vectors_rebuild)
+    rebuild.set_defaults(func=deferred_cli_handler(".memory_admin_commands", "cmd_memory_vectors_rebuild"))
 
 
 __all__ = ["add_memory_admin_subcommands"]

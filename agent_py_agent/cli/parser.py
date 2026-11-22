@@ -40,13 +40,13 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     from .commands import (
         add_bench_model_command,
         add_collaboration_subcommands,
+        add_feishu_subcommands,
         add_guidance_subcommand,
         add_operations_subcommands,
         add_task_subcommands,
     )
     from .config_cmd import add_config_subcommands
     from .contracts_commands import add_contracts_subcommand
-    from .feishu_cmd import add_feishu_subcommands
     from .skill_proposal_commands import add_skill_subcommands
     from .subagents import add_subagents_subcommands
     from .subcommands_basic import (

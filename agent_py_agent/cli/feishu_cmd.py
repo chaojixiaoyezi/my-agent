@@ -13,7 +13,6 @@ from __future__ import annotations
 但做成 agent 可自调的 CLI(agent 能 run_command 跑它),而不是只给人用的向导。
 """
 
-import argparse
 import os
 import subprocess
 import tempfile
@@ -40,31 +39,6 @@ from agent_py_agent.agent.settings.parameter_changes import (
     set_feishu_connection,
 )
 from agent_py_agent.agent.settings.secret_ref import resolve_secret_ref
-
-
-# LLM: 新 CAS 选项默认不提供，既有手动凭据/扫码命令形状与 parser 分派不变。
-# 函数用途: 注册飞书接入选项，不执行配置或网络操作。
-def add_feishu_subcommands(sub: argparse._SubParsersAction) -> None:
-    feishu = sub.add_parser("feishu", help="飞书接入:扫码自助建应用 / 设凭据并连接")
-    feishu_sub = feishu.add_subparsers(dest="feishu_command")
-    connect = feishu_sub.add_parser(
-        "connect", help="接入飞书:--scan 扫码自动建应用,或 --app-id/--app-secret 直接给凭据"
-    )
-    connect.add_argument("--scan", action="store_true", help="扫码自助建应用(飞书自动建并回传密钥)")
-    connect.add_argument("--app-id", help="直接提供 feishu app_id")
-    connect.add_argument("--app-secret", help="直接提供 feishu app_secret")
-    connect.add_argument("--expected-revision", help="只在配置 SHA-256 版本仍一致时提交")
-    connect.add_argument(
-        "--domain", choices=["feishu", "lark"], default="feishu", help="域名:feishu(国内)/lark(国际)"
-    )
-    connect.add_argument(
-        "--secret-file",
-        help="同时把凭据写进 systemd 部署用的密钥 env 文件(如 /etc/my-agent/feishu.env)",
-    )
-    connect.add_argument(
-        "--restart", action="store_true", help="写完直接重启 systemd 服务(my-agent-gateway/feishu)连上飞书"
-    )
-    connect.set_defaults(func=cmd_feishu_connect)
 
 
 def _mask(secret: str) -> str:
@@ -217,4 +191,4 @@ def cmd_feishu_connect(args) -> int:
     return 0
 
 
-__all__ = ["add_feishu_subcommands", "cmd_feishu_connect"]
+__all__ = ["cmd_feishu_connect"]

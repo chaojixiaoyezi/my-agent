@@ -8,29 +8,15 @@ import argparse
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..agent.capability.skill_proposals import (
-    CODE_COMMITTED,
-    CODE_INVALID_ID,
-    CODE_NOT_FOUND,
-    PROPOSAL_PENDING,
-    PROPOSAL_STATUSES,
-    SkillProposalError,
-    SkillProposalOutcome,
-    SkillProposalService,
-)
 from ..agent.contracts.error_taxonomy import error_contract
-from ..agent.settings import load_config
-from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
-from ..agent.user_space.home_layout import home_paths
-from ..agent.user_space.home_root import configured_home_root
-from ..agent.user_space.owner_resolver import (
-    home_paths_with_owner,
-    owner_identity_from_config,
-    resolve_owner_home,
-)
+from ..agent.contracts.skill_proposal_status import PROPOSAL_PENDING, PROPOSAL_STATUSES
 from .skill_learning_commands import add_learned_skill_subcommands
+
+if TYPE_CHECKING:
+    from ..agent.capability.skill_proposals import SkillProposalOutcome, SkillProposalService
+
 
 _STATUS_HELP = "状态：pending_confirmation=待确认，committed=已确认并安装，rejected=已拒绝。"
 _STATUS_LABELS = {"pending_confirmation": "待确认", "committed": "已确认并安装", "rejected": "已拒绝"}
@@ -134,6 +120,8 @@ def _run(
     command: str,
     operation: Callable[[_ProposalCommandContext, Any], dict[str, object]],
 ) -> int:
+    from ..agent.capability.skill_proposals import SkillProposalError
+
     try:
         payload = operation(_owner_context(args), args)
     except SkillProposalError as exc:
@@ -149,6 +137,17 @@ def _run(
 #   决策宿主沿 Gateway 设置服务同一形状（owner 路径 + 配置），读取决策设置和模型目录时不写文件。
 # 函数用途: 按配置找到当前 owner 的提案服务和决策宿主。
 def _owner_context(args: Any) -> _ProposalCommandContext:
+    from ..agent.capability.skill_proposals import SkillProposalService
+    from ..agent.settings import load_config
+    from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
+    from ..agent.user_space.home_layout import home_paths
+    from ..agent.user_space.home_root import configured_home_root
+    from ..agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+
     config = apply_runtime_config_environment(load_config(args.config))
     base = home_paths(configured_home_root(config))
     owner = resolve_owner_home(base.root, owner_identity_from_config(config))
@@ -216,6 +215,8 @@ def _print_payload(payload: dict[str, object], *, json_output: bool) -> None:
 # LLM: 只做展示分派，不改变结果；失败时附已登记错误码的恢复提示，编号类错误再给出编号格式和查看命令。
 # 函数用途: 按命令结果选择中文展示内容。
 def _human_lines(payload: dict[str, object]) -> list[str]:
+    from ..agent.capability.skill_proposals import CODE_INVALID_ID, CODE_NOT_FOUND
+
     if not payload.get("ok"):
         code = str(payload.get("error_code") or "")
         detail = json.dumps(payload.get("detail") or {}, ensure_ascii=False, sort_keys=True)
@@ -271,6 +272,8 @@ def _proposal_lines(proposal: dict) -> list[str]:
 # LLM: 只按结构化结果码选择文案。
 # 函数用途: 生成确认或拒绝成功后的一行结果。
 def _resolution_line(code: object, proposal: dict) -> str:
+    from ..agent.capability.skill_proposals import CODE_COMMITTED
+
     if code == CODE_COMMITTED:
         return f"已确认并安装 Skill：{proposal.get('receipt', {}).get('skill_path')}"
     return f"已拒绝提案 {proposal.get('proposal_id')}"
