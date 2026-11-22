@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common.json_io import locked_json_path
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
     CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION,
@@ -690,7 +691,14 @@ def _catch_up_history_index(store, thread_id):
         legacy_verified = stamp is None or _HISTORY_LEGACY_VERIFIED.get(str(ledger.path.parent)) == stamp
     present = _ledger_member(ledger.path)
     if present is not None and present.st_size:
-        _ledger_read_state(ledger.path, thread_id)
+        try:
+            _ledger_read_state(ledger.path, thread_id)
+        except DataCorruptionError as exc:
+            if request_history.history_repair_error_code(exc) != "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING":
+                raise
+            # 新账本在 WAL 事务提交前也可能尚未看到表；先排除同 owner 正在初始化。
+            with locked_json_path(ledger.path, blocking=False):
+                _ledger_read_state(ledger.path, thread_id)
     if not legacy_verified or present is None or not present.st_size:
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
             if not legacy_verified:

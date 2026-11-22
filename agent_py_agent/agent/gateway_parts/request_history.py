@@ -571,6 +571,11 @@ def verify_gateway_history_preparation(agent, request, conversation):
     store = agent.conversation_store
     thread_id = conversation.thread_id
     revision = conversation.history_revision
+    if revision is None:
+        raise GatewayHistoryPreparationPending(request, thread_id, {
+            "preflight_reason": "canonical_history_changed",
+            "error_code": "GATEWAY_HISTORY_REQUIRED_REVISION_MISSING",
+        })
     report, cause = request_context._verified_history_progress(
         store, thread_id, revision=revision, defer_projection_read=True)
     if report is not None and report["index_ready"]:
