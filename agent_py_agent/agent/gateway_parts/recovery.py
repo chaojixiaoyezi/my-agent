@@ -339,21 +339,25 @@ def _recover_terminal_closeout(paths, path, payload, context):
                 or current.get("execution_attempt_id") != payload.get("execution_attempt_id")
                 or current.get("lease_epoch") != payload.get("lease_epoch")):
             return ""
-        intent = read_terminal_closeout(paths, current)
+        intent = read_terminal_closeout(paths, current, include_owner_epoch=True)
         if intent is None:
             return ""
         outcome = current.get("execution_outcome")
         if isinstance(outcome, dict) and outcome.get("status") == "unknown":
             return ""
-        intent_path, response = intent
+        intent_path, response, owner_epoch = intent
+        binding = _terminal_closeout_owner_epoch(current, context.agent, owner_epoch)
 
     from ..common.request_execution_ports import current_request_execution_source
+    from ..user_space.owner_epoch import request_epoch_scope
     from .request_worker import _resolve_request_agent
 
     with ExitStack() as stack:
         agent = context.agent
         if agent is not None and current_request_execution_source("release") is None:
             agent = _resolve_request_agent(agent, current, stack)
+        if binding is not None:
+            stack.enter_context(request_epoch_scope(*binding))
         _finish_claimed_gateway_request_impl(paths, path, path.stem, response,
             execution_agent=agent, conversation_store=(getattr(agent, 'conversation_store', None)
                 or _recovery_conversation_store(context.agent, current)),
@@ -680,6 +684,38 @@ def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=N
     return dict(payload, capability_closeout=proof)
 
 
+def _terminal_closeout_owner_epoch(payload, agent, owner_epoch):
+    """按原 owner 读取已有代次，恢复器不激活或补写 owner epoch。"""
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import runtime_db_path
+    from ..user_space.owner_epoch import require_current
+    from .multiprocess_processing_recovery import current_processing_recovery
+
+    if agent is None and owner_epoch is not None:
+        raise BlockingIOError("gateway terminal owner-epoch validation awaits the original owner")
+    config = getattr(agent, "config", None)
+    if not getattr(config, "owner_epoch_fence_enabled", False):
+        return None
+    if owner_epoch is None:
+        raise DataCorruptionError(
+            "GATEWAY_TERMINAL_OWNER_EPOCH_UNAVAILABLE: original terminal intent has no owner epoch; "
+            "canonical write not_started; verify original owner generation")
+    source = current_processing_recovery()
+    if source is not None:
+        home = source.home
+    else:
+        from ..user_space.owner_resolver import resolve_owner_home
+        from .request_worker import _resolve_request_owner_identity
+
+        home = resolve_owner_home(agent.home_paths.root, _resolve_request_owner_identity(agent, payload))
+    db_path = runtime_db_path(home.home_dir)
+    if not db_path.is_file():
+        raise FileNotFoundError("original owner epoch database is unavailable")
+    repository = RuntimeRepository(db_path, read_only=True)
+    require_current(repository, owner_epoch)
+    return repository, owner_epoch, config
+
+
 def _terminal_recovery_owner_id(payload, agent):
     from .multiprocess_processing_recovery import current_processing_recovery
 
@@ -735,6 +771,11 @@ def _recover_committed_terminal_processing(
             terminal_payload = report.payload
         else:
             terminal_payload = dict(payload)
+            from .terminal_closeout_intent import read_terminal_closeout
+
+            retained = read_terminal_closeout(paths, terminal_payload, include_owner_epoch=True)
+            if retained is not None:
+                _terminal_closeout_owner_epoch(terminal_payload, agent, retained[2])
             proof = _validated_capability_closeout(terminal_payload, paths=paths)
             if proof is not None and terminal_payload.get("schema_version") != "gateway_terminal_request.v1":
                 terminal_payload = _terminal_gateway_request_payload(request_id, terminal_payload, proof["terminal_response"])
@@ -760,8 +801,18 @@ def _recover_committed_terminal_processing(
                 raise BlockingIOError("gateway terminal chunk migration awaits the original owner")
             if proof["owner_id"] != owner_id:
                 raise _TerminalAuthorityCorruption("gateway terminal chunk migration owner differs from original owner")
+            from hashlib import sha256
+
+            original_response = terminal_response
             terminal_response = dict(proof["terminal_response"])
-            terminal_payload = dict(terminal_payload, terminal_response=terminal_response)
+            terminal_payload = dict(terminal_payload, terminal_response=terminal_response,
+                terminal_response_migration={
+                    "schema_version": "gateway_terminal_response_migration.v1",
+                    "source_schema_version": terminal_payload["schema_version"],
+                    "previous_sha256": sha256(json.dumps(original_response, sort_keys=True).encode()).hexdigest(),
+                    "verified_sha256": sha256(json.dumps(terminal_response, sort_keys=True).encode()).hexdigest(),
+                    "chunk_stream_path": original_response.get("chunk_stream_path", terminal_response.get("chunk_stream_path")),
+                })
             # 封存段中的旧文件仍是原权威，只在本轮内解释其派生字段。
             if not canonical_committed or canonical.is_file():
                 write_json_file_atomic(canonical if canonical_committed else request_path,
@@ -1127,11 +1178,19 @@ def repair_gateway_terminal_projections(
             )
             failure["path"] = str(canonical)
             if isinstance(exc, _TerminalAuthorityCorruption):
-                with locked_json_path(canonical):
-                    if projection_file_stamp(canonical) == observed_stamp:
-                        failure["quarantined"] = index.quarantine(
-                            "terminal", canonical.stem, version, observed_stamp,
-                        )
+                failure.update(
+                    error_code="GATEWAY_TERMINAL_AUTHORITY_CORRUPT",
+                    effect_outcome="not_started",
+                    next_action="核对原终态文件、同代请求与能力证明。纠正原文件后由维护复查，勿再次执行原请求。",
+                )
+                try:
+                    with locked_json_path(canonical, blocking=False):
+                        if projection_file_stamp(canonical) == observed_stamp:
+                            failure["quarantined"] = RecoveryPendingIndex(paths.root, blocking=False).quarantine(
+                                "terminal", canonical.stem, version, observed_stamp,
+                            )
+                except BlockingIOError:
+                    failure["quarantined"] = False
             errors.append(failure)
             continue
         projected += 1

@@ -24,6 +24,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     acknowledge_provider_retry_episode,
     provider_retry_episode,
     recover_gateway_processing_requests,
+    recover_gateway_processing_requests_report,
     repair_gateway_terminal_projections,
     requeue_current_processing_request,
     requeue_provider_transient_processing,
@@ -122,6 +123,7 @@ def test_legacy_chunk_migration_keeps_proof_and_commit_token(tmp_path):
     assert migrated[TERMINAL_COMMIT_TOKEN] == original[TERMINAL_COMMIT_TOKEN]
     assert migrated["capability_closeout"] == proof
     assert migrated["terminal_response"] == response
+    assert migrated["terminal_response_migration"]["previous_sha256"] != migrated["terminal_response_migration"]["verified_sha256"]
     assert chunk.read_text(encoding="utf-8") == '{"seq":1}\n'
     assert read_json_file(paths.responses / claim.path.name)["chunk_stream_path"] == str(chunk)
 
@@ -176,6 +178,7 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     assert second is not None
     payload = read_json_file(second.path)
     assert payload["first_claimed_at"] == source["first_claimed_at"]
+    assert payload["attempt_ready_at"] >= now
     assert payload["history_preparation_episode"]["episode_id"]
     write_json_file_atomic(second.path, dict(payload, conversation_claim={"thread_id": "thread-a"}))
     proof = dict(progress, status="ready", covered_revision=required)
@@ -186,3 +189,23 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     assert "history_preparation_episode" not in result
     assert "history_preparation_retry_count" not in result
     assert "history_preparation_first_deferred_at" not in result
+
+
+def test_closeout_does_not_reuse_a_stale_owner_epoch(tmp_path):
+    from agent_py_agent.agent.user_space.owner_epoch import activate_owner_epoch
+
+    agent, paths, claim = _claim(tmp_path)
+    agent.config.owner_epoch_fence_enabled = True
+    repository = agent.subagents.runtime_db
+    original_epoch = activate_owner_epoch(repository)
+    request = read_json_file(claim.path)
+    response = {"id": claim.request_id, "ok": True, "status": "done", "response": "旧执行代次的结果"}
+    retain_terminal_closeout(paths, request, response, owner_epoch=original_epoch)
+    assert activate_owner_epoch(repository) > original_epoch
+    recovered = recover_gateway_processing_requests_report(paths, agent=agent)
+    assert recovered.summary["archived"] == 0
+    assert recovered.summary["requeued"] == 0
+    assert recovered.load_errors[0]["error_type"] == "StaleOwnerEpoch"
+    assert claim.path.is_file()
+    assert not (paths.terminal / claim.path.name).exists()
+    assert read_terminal_closeout(paths, request, include_owner_epoch=True)[1:] == (response, original_epoch)
