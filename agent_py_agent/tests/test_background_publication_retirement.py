@@ -213,6 +213,8 @@ def test_independent_nonblocking_wake_uses_same_admission_file(idle_worker):
 import sys
 from agent_py_agent.agent.conversation.store import ConversationStore
 store = ConversationStore(sys.argv[1], initialize=False)
+print("ready", flush=True)
+assert input() == "publish"
 try:
     store.wakes.raise_signal({"thread_id": sys.argv[2]}, blocking=False)
 except BlockingIOError:
@@ -220,10 +222,19 @@ except BlockingIOError:
 else:
     raise SystemExit("wake published while another process holds admission")
 """
-    with lifecycle.background_identity_transition(store, thread_id):
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", writer, str(store.storage.root), thread_id],
-            capture_output=True, text=True, timeout=25, check=True,
-        )
-    assert result.stdout.strip() == "admission busy"
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", writer, str(store.storage.root), thread_id],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as child, ThreadPoolExecutor(max_workers=1) as reader:
+        try:
+            ready = reader.submit(child.stdout.readline)
+            assert ready.result(timeout=120).strip() == "ready"
+            with lifecycle.background_identity_transition(store, thread_id):
+                stdout, stderr = child.communicate("publish\n", timeout=15)
+            assert child.returncode == 0, stderr
+            assert stdout.strip() == "admission busy"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
     _assert_empty(store, thread_id)
