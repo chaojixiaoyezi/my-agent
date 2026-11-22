@@ -33,6 +33,9 @@ _RECOVERY_RECHECK_DELAY = 5.0
 _LEDGER_WAIT_SECONDS = 2.0
 _LEDGER_RETURN_WAIT_SECONDS = 0.12
 _PROCESS_IDENTITY_LOCK = threading.Lock()
+_ABORTED_TICKETS_LOCK = threading.Lock()
+_ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
+_ABORTED_TICKETS_LIMIT = 4096
 _INBOX_RETRY_AFTER = 2  # 健康 D09 完成吞吐约 0.59 请求/秒，跨一个完成窗口后再重试。
 
 
@@ -149,6 +152,22 @@ def _is_regular(path: Path) -> bool:
     return True
 
 
+def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
+    from ..io.readonly_sqlite import _reject_reparse
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    _reject_reparse(info)
+    if stat.S_ISREG(info.st_mode):
+        if info.st_nlink == 1:
+            return info.st_dev, info.st_ino
+        if accept_birth_wait and info.st_nlink == 2:
+            return None  # 仍须通过原出生锁并核回单链接后才打开。
+    raise ValueError("gateway inbox ledger requires a single-link regular file")
+
+
 @contextmanager
 def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS):
     from ..common.json_io import check_io_deadline
@@ -157,7 +176,9 @@ def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER
     from .recovery_pending_index import private_projection_connection
 
     path = _ledger(paths)
-    if not _is_regular(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
         if not create:
             yield None
             return
@@ -171,7 +192,7 @@ def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER
     for _ in range(2):
         check_io_deadline(deadline)
         with _projection_directory(path) as (_, verify):
-            identity = _regular_identity(path)
+            identity = _hot_identity(path, accept_birth_wait=create)
             if identity is not None:
                 for suffix in ("-journal", "-wal", "-shm"):
                     _regular_identity(path.with_name(path.name + suffix))
@@ -276,8 +297,11 @@ def _admit(paths, policy, request_id, owner, size, source):
         if prior is not None:
             if prior != (owner, size, source):
                 raise DataCorruptionError("gateway inbox reservation identity or payload size mismatch")
-            # 同一个原入口 T 下的重试复用原额度，不能多扣，也不能替它撤销。
-            return None
+            # 幂等重试接过同一额度；旧调用的迟到撤销通过 ticket CAS 失效。
+            conn.execute("""
+                UPDATE inbox_reservations SET ticket=?, pid=?, process_start=?, probe_at=? WHERE request_id=?
+            """, (ticket, pid, started, time.time() + _PROBE_DELAY, request_id))
+            return ticket
         refusal = _forbidden(policy, conn, owner, size)
         if refusal is not None:
             raise refusal
@@ -311,6 +335,13 @@ def _receipt_path(paths, request_id):
 def _has_source(paths, request_id, source):
     path = _receipt_path(paths, request_id) if source == "receipt" else paths.inbox / f"{request_id}.json"
     return _is_regular(path)
+
+
+def _remember_aborted(ticket: str) -> None:
+    with _ABORTED_TICKETS_LOCK:
+        _ABORTED_TICKETS[ticket] = None
+        if len(_ABORTED_TICKETS) > _ABORTED_TICKETS_LIMIT:
+            _ABORTED_TICKETS.popitem(last=False)
 
 
 def _original_process_is_gone(pid: int, started: str | None) -> bool:
@@ -349,7 +380,11 @@ def _reap(paths) -> bool:
         try:
             pending = _is_regular(paths.inbox / name)
             transitioned = not pending and (_is_regular(paths.processing / name) or _is_regular(paths.terminal / name))
-            abandoned = not pending and not _has_source(paths, request_id, source) and _original_process_is_gone(pid, started)
+            with _ABORTED_TICKETS_LOCK:
+                aborted = ticket in _ABORTED_TICKETS
+            abandoned = not pending and not _has_source(paths, request_id, source) and (
+                aborted or _original_process_is_gone(pid, started)
+            )
         except OSError:
             transitioned = abandoned = False
         if transitioned or abandoned:
@@ -361,7 +396,11 @@ def _reap(paths) -> bool:
             return False
         conn.executemany("UPDATE inbox_reservations SET probe_at=? WHERE request_id=? AND ticket=?", defer)
         retired = conn.executemany("DELETE FROM inbox_reservations WHERE request_id=? AND ticket=?", retire)
-        return retired.rowcount > 0
+        released = retired.rowcount > 0
+    with _ABORTED_TICKETS_LOCK:
+        for _, ticket in retire:
+            _ABORTED_TICKETS.pop(ticket, None)
+    return released
 
 
 @contextmanager
@@ -393,11 +432,14 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
     try:
         yield
     except BaseException:
-        if ticket is not None:
+        try:
+            absent = not _has_source(paths, request_id, source)
+        except OSError:
+            absent = False  # 读不明不等于已确认未提交。
+        if absent:
             try:
-                # 已进入持久来源或已被领取的请求不能当成从未受理。
-                if not _has_source(paths, request_id, source):
-                    _remove(paths, request_id, ticket)
+                _remove(paths, request_id, ticket)
             except (sqlite3.Error, OSError, ValueError):
-                pass  # 保留预约，后续有界对账按原来源和真实进程代次核验。
+                # 本调用已退出且明确没有原承诺。后续对账带同一 ticket 验证撤销。
+                _remember_aborted(ticket)
         raise
