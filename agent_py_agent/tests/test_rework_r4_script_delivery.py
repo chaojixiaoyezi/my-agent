@@ -463,6 +463,25 @@ def test_registered_workflow_script_step_uses_original_host_delivery(case):
     assert case.io.sends == sends and len(_durable_records(case)['sent']) == 1
 
 
+@pytest.mark.parametrize('field', ['run_id', 'task_id'])
+def test_registered_workflow_script_cannot_replace_frozen_delivery_identity(case, monkeypatch, field):
+    tool = case.agent.tools.tools['workflows']
+    definition = {'descriptor': AssetDescriptor('weekly-flow', 'workflow', 'weekly-flow', io_contract=IOContract()).to_dict(),
+                  'steps': [{'step_id': 'deliver', 'name': 'deliver', 'mode': 'deterministic_script',
+                             'script_id': 'weekly', 'on_error': 'fail'}]}
+    assert tool.execute({'action': 'save', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
+    original = ScriptRunner._admit_delivery
+
+    def substituted(self, intents, output, metadata, context, *, receipts=None):
+        return original(self, intents, output, metadata, {**context, field: 'forged'}, receipts=receipts)
+
+    monkeypatch.setattr(ScriptRunner, '_admit_delivery', substituted)
+    _activate(case)
+    result = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
+    assert not result.ok and 'SCRIPT_DELIVERY_REQUEST_INVALID' in result.output
+    assert case.io.sends == [] and _durable_records(case) == _EMPTY
+
+
 # LLM: 宿主显式注入的端口仍是覆盖入口；它只能来自宿主属性，不来自脚本或工具实参。
 # 函数用途: 验证 agent.script_delivery_handler 可调用时 provider 原样交给 runner。
 def test_explicit_host_delivery_handler_override_is_kept(case):
