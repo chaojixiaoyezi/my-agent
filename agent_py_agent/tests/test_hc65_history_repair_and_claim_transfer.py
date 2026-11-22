@@ -254,7 +254,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.settings.config import AgentConfig
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
     home = tmp_path / "home"
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -293,6 +293,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     assert proof["status"] == "ready"
     assert proof["required_revision"] == proof["covered_revision"] == proof["waiting_required_revision"] == required
     assert proof["thread_id"] == thread and proof["wait_generation"] == 2
+    assert proof["owner_id"] == resolve_owner_home(home, owner).owner_id
     assert proof["episode_id"] == "wait-episode" and len(proof["coverage_watermark"]) == 64
 
     _append(store, thread, "后来加入的原文")
