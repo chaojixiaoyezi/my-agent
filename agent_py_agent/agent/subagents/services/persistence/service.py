@@ -857,6 +857,8 @@ def _pending_canonical_task(service, record):
     binding = json.loads(encoded)
     if not isinstance(binding, dict) or binding.get("id") != run_id:
         raise ValueError("pending recovery identity unavailable")
+    # scope 用于筛选未结候选。恢复仍用原物理定位和创建身份逐字段核对规范记录。
+    binding.pop("scope", None)
     canonical = canonical_state_path_from_payload(binding)
     if canonical is None:
         raise ValueError("pending canonical path unavailable")
