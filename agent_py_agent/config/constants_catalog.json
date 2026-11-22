@@ -4140,52 +4140,52 @@
       "description": "BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT 也被 runtime.py 的唤醒合批选择读取，只在这里定义。"
     },
     {
-      "name": "_PAGE_LIMIT",
+      "name": "_IDLE_ACTIVITY_PAGE_MAX_ENTRIES",
       "file": "agent_py_agent/agent/conversation/background_idle_evidence.py",
       "value": 16,
-      "unit": "",
+      "unit": "条",
       "category": "上限预算",
-      "description": ""
+      "description": "限制一页任务、运行或旧目录的核验条目数，未追平前保留原身份。"
     },
     {
-      "name": "_PAGE_SIZE",
-      "file": "agent_py_agent/agent/conversation/background_idle_maintenance.py",
-      "value": 8,
-      "unit": "个",
-      "category": "其它",
-      "description": ""
-    },
-    {
-      "name": "_POLICY_CACHE_OWNERS",
+      "name": "_IDLE_POLICY_CACHE_MAX_OWNER_COUNT",
       "file": "agent_py_agent/agent/conversation/background_idle_maintenance.py",
       "value": 16,
-      "unit": "",
-      "category": "其它",
+      "unit": "个",
+      "category": "上限预算",
       "description": "每份只保存当前 owner 的有限策略来源。已在分页的证明不被新 owner 挤出。"
     },
     {
-      "name": "_HOST_SOURCE_LIMIT",
-      "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
-      "value": 3,
-      "unit": "",
+      "name": "_IDLE_RETIREMENT_CANDIDATE_PAGE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/conversation/background_idle_maintenance.py",
+      "value": 8,
+      "unit": "条",
       "category": "上限预算",
-      "description": ""
+      "description": "限制一次候选定位的页长，维护按原游标继续处理后页。"
     },
     {
-      "name": "_PAGE_BYTES",
+      "name": "_IDLE_POLICY_PAGE_MAX_BYTES",
       "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
       "value": 262144,
       "unit": "字节",
-      "category": "其它",
-      "description": ""
+      "category": "上限预算",
+      "description": "限制单次策略原文读取及发表日志核验的字节数，超额时保留原身份。"
     },
     {
-      "name": "_PAGE_RECORDS",
+      "name": "_IDLE_POLICY_PAGE_MAX_RECORDS",
       "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
       "value": 32,
       "unit": "条",
-      "category": "其它",
-      "description": ""
+      "category": "上限预算",
+      "description": "限制单次 JSON 扫描或关系校验消耗的记录数，剩余工作在下一拍接续。"
+    },
+    {
+      "name": "_IDLE_POLICY_SOURCE_CACHE_MAX_SOURCES",
+      "file": "agent_py_agent/agent/conversation/background_idle_policy_evidence.py",
+      "value": 3,
+      "unit": "个来源",
+      "category": "上限预算",
+      "description": "同一 owner 只保留调度、业务名册和监控策略三份来源的续点。"
     },
     {
       "name": "_CACHE_RECHECK_SECONDS",
@@ -11132,12 +11132,12 @@
       "description": "库存维护每次提交固定页，过期核验也有独立的单轮上限。"
     },
     {
-      "name": "_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT",
+      "name": "_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES",
       "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
       "value": 4194304,
-      "unit": "",
+      "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "容量投影库的日志回收目标，WAL 超过该字节数时由维护尝试检查点。"
     },
     {
       "name": "_OWNER_CAPACITY_LOCK_WAIT_SECONDS",
@@ -11169,7 +11169,7 @@
       "value": 60,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "项目容量来源无变化时按秒推迟重验，避免重复读写同一未决记录。"
     },
     {
       "name": "_RECLAIM_BATCH",
