@@ -755,6 +755,7 @@ def _recover_committed_terminal_processing(
     )
 
     conversation_store, settlement_ok = None, True
+    retained = None
     with processing_metadata_scope(paths, request_id):
         canonical = paths.terminal / f"{request_id}.json"
         # 终态未知向原恢复故障上报，不把旧 processing 当作新的终态来源。
@@ -820,6 +821,7 @@ def _recover_committed_terminal_processing(
         conversation_store = _recovery_conversation_store(agent, terminal_payload)
         terminal_payload, settlement_ok = _settle_recovered_guidance(
             request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
+            retained=retained is not None,
         )
         if not canonical_committed:
             terminal_payload = _terminal_gateway_request_payload(
@@ -2274,6 +2276,7 @@ def terminalize_gateway_request_file(
 def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conversation_store, terminal_response, expected):
     canonical_path = paths.terminal / f"{turn_id}.json"
     terminal_payload, settlement = {}, []
+    retained = None
     canonical = canonical_path
     path_exists = path.is_file()
     request_report = (
@@ -2326,11 +2329,15 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         terminal_payload = dict(canonical_report.payload)
     elif terminal_response is not None:
         assert request_report is not None
+        from .terminal_closeout_intent import read_terminal_closeout
+
         current = request_report.payload
         proof = _validated_capability_closeout(current, paths=paths)
-        sealed = (proof["terminal_response"] if proof is not None else current.get("terminal_response"))
-        if sealed is not None and not _same_terminal_response(paths, turn_id, sealed, terminal_response):
-            raise DataCorruptionError(f"gateway terminal response conflicts with the frozen answer: {turn_id}")
+        retained = read_terminal_closeout(paths, current)
+        for sealed in (proof["terminal_response"] if proof is not None else None, current.get("terminal_response"),
+                       retained[1] if retained is not None else None):
+            if sealed is not None and not _same_terminal_response(paths, turn_id, sealed, terminal_response):
+                raise DataCorruptionError(f"gateway terminal response conflicts with the frozen answer: {turn_id}")
         if request_report.load_error is not None:
             terminal_response.setdefault(
                 "final_request_load_error",
@@ -2350,7 +2357,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         if request_report.load_error is not None or not request_report.payload:
             raise RuntimeError(f"gateway terminal request is unreadable: {turn_id}")
         terminal_payload = dict(request_report.payload)
-    frozen = terminal_payload.get("capability_closeout") is not None
+    frozen = retained is not None or terminal_payload.get("capability_closeout") is not None
     if conversation_store is not None and _settle_terminal_guidance(
         conversation_store, turn_id, terminal_response, terminal_response is not None and path_exists and not frozen,
         settlement_observation=settlement,
@@ -2960,9 +2967,10 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
 
 # LLM: 调用方持原T；只复用main原guidance结算和首次热封存规则，canonical不改写；typed未知不能伪作普通收尾错误。
 # 函数用途: 返回原结算实际结果供投影记欠账，失败不重做模型或更换owner。
-def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, conversation_store, canonical_committed):
+def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
+                               *, retained=False):
     settlement_ok = True
-    immutable_response = canonical_committed or terminal_payload.get("capability_closeout") is not None
+    immutable_response = retained or canonical_committed or terminal_payload.get("capability_closeout") is not None
     if conversation_store is not None:
         try:
             mailbox_summary = _settle_turn_guidance(conversation_store, request_id, terminal_response)

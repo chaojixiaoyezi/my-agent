@@ -6,7 +6,10 @@ import time
 from contextlib import closing
 
 from agent_py_agent.agent.gateway_parts import GatewayAskParams, gateway_paths, submit_gateway_ask
-from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
+from agent_py_agent.agent.gateway_parts.durable_commit import (
+    TERMINAL_COMMIT_TOKEN,
+    terminal_confirmation_path,
+)
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_request_deadline_scope,
     read_json_file,
@@ -32,6 +35,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayActiveTurnTransition
 from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
+    clear_committed_terminal_closeout,
     read_terminal_closeout,
     retain_terminal_closeout,
     terminal_closeout_attempt,
@@ -209,3 +213,34 @@ def test_closeout_does_not_reuse_a_stale_owner_epoch(tmp_path):
     assert claim.path.is_file()
     assert not (paths.terminal / claim.path.name).exists()
     assert read_terminal_closeout(paths, request, include_owner_epoch=True)[1:] == (response, original_epoch)
+
+
+def test_original_intent_outlives_visible_canonical_until_sync_confirmation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import recovery
+
+    agent, paths, claim = _claim(tmp_path)
+    request = read_json_file(claim.path)
+    rid = claim.request_id
+    response = {"id": rid, "ok": True, "status": "done", "response": "同一份终态"}
+    intent = retain_terminal_closeout(paths, request, response)
+    expected = {"expected_execution_attempt_id": claim.execution_attempt_id,
+                "expected_lease_epoch": claim.lease_epoch}
+    conflict = archive_request(paths, claim.path, paths.done, rid, terminal_response=dict(response, response="改写"), **expected)
+    assert conflict.disposition == GatewayArchiveDisposition.CONFLICT
+    assert read_json_file(claim.path) == request
+
+    def fail_sync(*args, **kwargs):
+        raise BlockingIOError("模拟规范终态可见、持久确认尚未落盘")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_confirm_terminal_durability", fail_sync)
+        pending = archive_request(paths, claim.path, paths.done, rid, terminal_response=response, **expected)
+    assert pending.disposition == GatewayArchiveDisposition.RETRYABLE_IO
+    canonical = paths.terminal / claim.path.name
+    token = read_json_file(canonical)[TERMINAL_COMMIT_TOKEN]
+    assert not clear_committed_terminal_closeout(paths, request, intent)
+    assert intent.is_file() and not terminal_confirmation_path(canonical).exists()
+    assert recover_gateway_processing_requests(paths, agent=agent)["archived"] == 1
+    assert read_json_file(canonical)[TERMINAL_COMMIT_TOKEN] == token
+    assert read_json_file(terminal_confirmation_path(canonical))[TERMINAL_COMMIT_TOKEN] == token
+    assert not intent.exists()
