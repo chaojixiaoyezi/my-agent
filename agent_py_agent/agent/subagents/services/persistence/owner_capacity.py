@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -177,7 +178,8 @@ class _CapacityIndex(SubagentRunIndex):
             PRAGMA journal_size_limit=4194304;
             CREATE TABLE IF NOT EXISTS projects (
                 path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
-                after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0
+                after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
+                issue TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS projects_incomplete ON projects(complete,path);
             CREATE TABLE IF NOT EXISTS occupancy (
@@ -222,7 +224,8 @@ def _capacity_for_workspace(workspace):
 def _register_project(db, project, generation):
     db.execute(
         "INSERT INTO projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
-        "generation=excluded.generation,complete=0,after_run='' WHERE projects.generation!=excluded.generation",
+        "generation=excluded.generation,complete=0,after_run='',issue='' "
+        "WHERE projects.generation!=excluded.generation",
         (project, generation),
     )
 
@@ -241,12 +244,14 @@ def stage_capacity_changes(index, local, changes):
     workspace = index.workspace.resolve()
     if isinstance(index, _CapacityIndex):
         return None
-    directory = index.capacity_directory or _capacity_for_workspace(workspace)
+    directory = index.capacity_directory
     if directory is None and local.execute(
         "SELECT 1 FROM sqlite_master WHERE name='owner_capacity_binding' AND type='table'",
     ).fetchone():
         binding = local.execute("SELECT directory FROM owner_capacity_binding").fetchone()
         directory = Path(binding[0]) if binding else None
+    if directory is None:
+        directory = _capacity_for_workspace(workspace)
     if directory is None:
         return None
     project = str(workspace)
@@ -288,9 +293,14 @@ def _require_owner_coverage(db, required_project=None):
         if registered != (generation,):
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
     state = db.execute("SELECT complete FROM coverage").fetchone()
-    project = db.execute("SELECT path FROM projects WHERE complete=0 ORDER BY path LIMIT 1").fetchone()
+    project = db.execute("SELECT path,issue FROM projects WHERE complete=0 ORDER BY path LIMIT 1").fetchone()
     if state != (1,) or project:
         current = Path(project[0]).parent.name if project else "项目清单"
+        if project and project[1]:
+            raise OwnerCapacityUnavailable(
+                f"项目 {current} 的旧运行库存尚无法核实（{project[1]}）；"
+                "请先核查该项目的运行索引与规范 task.json，再运行 owner 维护"
+            )
         raise OwnerCapacityUnavailable(
             f"owner 子代理容量迁移未完成（{current}）；请等待 owner 维护核实项目库存后再试"
         )
@@ -320,27 +330,19 @@ def _owner_occupancy(db, ledger, *, exclude="", required_project=None):
 # Owner 枚举和跨库核验只在构造的固定小页或维护车道执行。
 _MIGRATION_WORKERS = threading.BoundedSemaphore(4)
 _MIGRATION_ACTIVE = set()
+_MIGRATION_PENDING = deque()
 _MIGRATION_LOCK = threading.Lock()
 
 
-def _capacity_projection(directory):
-    return _CapacityIndex(directory)
-
-
-def _discover_project(db, path):
+def _inspect_project(path):
     path = Path(path)
     if path.resolve() != path:
-        _register_project(db, str(path), "untrusted")
-        return
+        return "untrusted"
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(info.st_mode):
-        _register_project(db, str(path), "untrusted")
-        return
-    # 新发现的目录只登记身份，已登记项目不因扫描重置进度。
-    db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (str(path),))
+        return None
+    return "" if stat.S_ISDIR(info.st_mode) else "untrusted"
 
 
 def _inventory_directory(projection, *, limit):
@@ -372,44 +374,53 @@ def _directory_pages(entries, limit):
 
 
 def _publish_discovery_page(projection, page, *, finished):
-    # 先复核路径，再在单一数据库事务发布本页；敞开式项目目录下只认原 runtime 路径。
-    ledger = _read_ledger(projection.workspace) if finished else None
+    # 文件系统核验在 SQLite 写锁外完成，页内只发布结构化证据。
+    discovered = {}
+    for entry in page:
+        path = str(Path(entry.path) / "subagents")
+        if entry.is_symlink():
+            discovered[path] = "untrusted"
+        elif entry.is_dir(follow_symlinks=False):
+            discovered[path] = _inspect_project(path)
+    registered = ()
+    if finished:
+        ledger = _read_ledger(projection.workspace)
+        registered = ledger["workspaces"]
+        for path in registered:
+            discovered[path] = _inspect_project(path)
+        for row in ledger["reservations"].values():
+            path = row["workspace"]
+            inspected = _inspect_project(path)
+            discovered[path] = "missing_reservation_project" if inspected is None else inspected
     with projection.connect(write=True) as db:
-        for entry in page:
-            if entry.is_symlink():
-                _register_project(db, str(Path(entry.path) / "subagents"), "untrusted")
-            elif entry.is_dir(follow_symlinks=False):
-                _discover_project(db, Path(entry.path) / "subagents")
+        for path, observation in discovered.items():
+            if observation:
+                _register_project(db, path, observation)
+            elif observation == "":
+                db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (path,))
         if finished:
-            for path in ledger["workspaces"]:
-                _discover_project(db, path)
-                db.execute("UPDATE projects SET retirement_registered=1 WHERE path=?", (path,))
-            for row in ledger["reservations"].values():
-                if not Path(row["workspace"]).is_dir():
-                    _register_project(db, row["workspace"], "missing_reservation_project")
-                else:
-                    _discover_project(db, row["workspace"])
+            db.executemany("UPDATE projects SET retirement_registered=1 WHERE path=?", ((path,) for path in registered))
             db.execute("UPDATE coverage SET complete=1")
 
 
 def _seed_project_capacity(projection, index):
     project = _workspace_key(index.workspace)
+    generation = _index_generation(index)
     with index.connect(write=True) as local, projection.connect(write=True) as db:
-        generation = _index_generation(index)
         _register_project(db, project, generation)
-        for run_id, token in db.execute(
+        intents = db.execute(
             "SELECT run_id,intent FROM occupancy WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, generation, _MIGRATION_PAGE),
-        ).fetchall():
+        ).fetchall()
+        for run_id, token in intents:
             row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
             _settle_run_intent(db, project, generation, run_id, token, row)
         complete, after_run = db.execute(
             "SELECT complete,after_run FROM projects WHERE path=?", (project,),
         ).fetchone()
-        if complete:
-            return True
-        if local.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
-            return False
+        more_intents = len(intents) == _MIGRATION_PAGE
+        if complete or local.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+            return more_intents
         if local.execute("SELECT 1 FROM inventory WHERE done=1 AND error_type!='' LIMIT 1").fetchone():
             # 旧的列表投影可隔离坏行，容量覆盖仍保留真实未知。
             raise OwnerCapacityUnavailable(f"项目 {index.workspace.parent.name} 有未核实的旧运行记录")
@@ -422,9 +433,10 @@ def _seed_project_capacity(projection, index):
             (project, generation),
         ).fetchone()
         complete = len(rows) < _MIGRATION_PAGE and not uncovered_prior
-        db.execute("UPDATE projects SET complete=?,after_run=? WHERE path=?",
-                   (int(complete), rows[-1][0] if rows else after_run, project))
-        return complete
+        issue = "previous_generation_active_unconfirmed" if uncovered_prior and len(rows) < _MIGRATION_PAGE else ""
+        db.execute("UPDATE projects SET complete=?,after_run=?,issue=? WHERE path=?",
+                   (int(complete), rows[-1][0] if rows else after_run, issue, project))
+        return more_intents or len(rows) == _MIGRATION_PAGE
 
 
 def initialize_owner_capacity(service):
@@ -432,7 +444,7 @@ def initialize_owner_capacity(service):
     if directory is None:
         return
     try:
-        projection = _capacity_projection(directory)
+        projection = _CapacityIndex(directory)
         with projection.committed() as db:
             discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
             registered = db.execute("SELECT generation,complete FROM projects WHERE path=?",
@@ -505,13 +517,20 @@ def _maintenance_pass(projection, after_project):
             if not state["complete"] or state["pending"]:
                 report = service.backfill_run_index(batch_size=_MIGRATION_PAGE)
                 if report["errors"]:
+                    _set_project_issue(projection, path, report["errors"][0]["error_type"])
                     continue
-            if not _seed_project_capacity(projection, service.run_index):
-                pending = True
+                pending |= not report["complete"] or bool(report["pending"])
+            pending |= _seed_project_capacity(projection, service.run_index)
         except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable,
                 SubagentRunIndexUnavailable) as error:
+            _set_project_issue(projection, path, type(error).__name__)
             logger.warning("subagent owner inventory deferred: %s", type(error).__name__)
     return (projects[-1][0] if projects else ""), pending
+
+
+def _set_project_issue(projection, path, issue):
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE projects SET issue=? WHERE path=? AND complete=0", (issue, path))
 
 
 def maintain_owner_capacity(home):
@@ -522,36 +541,32 @@ def maintain_owner_capacity(home):
 
 def _start_owner_capacity_maintenance(directory):
     with _MIGRATION_LOCK:
-        if directory in _MIGRATION_ACTIVE or not _MIGRATION_WORKERS.acquire(blocking=False):
+        if directory in _MIGRATION_ACTIVE:
+            return
+        if not _MIGRATION_WORKERS.acquire(blocking=False):
+            if len(_MIGRATION_PENDING) < _MIGRATION_PAGE:
+                _MIGRATION_ACTIVE.add(directory)
+                _MIGRATION_PENDING.append(directory)
             return
         _MIGRATION_ACTIVE.add(directory)
 
     def maintain():
-        try:
-            projection = _capacity_projection(directory)
-            with locked_json_path(directory / ".capacity-inventory.guard", blocking=False):
-                with projection.committed() as db:
-                    discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
-                if not discovered:
-                    _inventory_directory(projection, limit=None)
-                else:
-                    _verify_project_generations(projection)
-                after_project = ""
-                revisit = False
-                for _ in range(_MIGRATION_PAGE):
-                    after_project, pending = _maintenance_pass(projection, after_project)
-                    revisit |= pending
-                    if not after_project:
-                        if not revisit:
-                            break
-                        revisit = False
-        except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable,
-                SubagentRunIndexUnavailable) as error:
-            logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
-        finally:
-            with _MIGRATION_LOCK:
-                _MIGRATION_ACTIVE.remove(directory)
-                _MIGRATION_WORKERS.release()
+        current = directory
+        while True:
+            try:
+                _run_owner_capacity_maintenance(current)
+            except Exception as error:  # noqa: BLE001 后续 owner 仍需获得同一维护席位
+                logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
+            finally:
+                with _MIGRATION_LOCK:
+                    _MIGRATION_ACTIVE.remove(current)
+                    if _MIGRATION_PENDING:
+                        current = _MIGRATION_PENDING.popleft()
+                    else:
+                        current = None
+                        _MIGRATION_WORKERS.release()
+            if current is None:
+                return
 
     worker = threading.Thread(target=maintain, name="subagent-owner-capacity", daemon=True)
     try:
@@ -561,6 +576,26 @@ def _start_owner_capacity_maintenance(directory):
             _MIGRATION_ACTIVE.remove(directory)
             _MIGRATION_WORKERS.release()
         raise
+
+
+def _run_owner_capacity_maintenance(directory):
+    projection = _CapacityIndex(directory)
+    with locked_json_path(directory / ".capacity-inventory.guard", blocking=False):
+        with projection.committed() as db:
+            discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
+        if not discovered:
+            _inventory_directory(projection, limit=None)
+        else:
+            _verify_project_generations(projection)
+        after_project = ""
+        revisit = False
+        for _ in range(_MIGRATION_PAGE):
+            after_project, pending = _maintenance_pass(projection, after_project)
+            revisit |= pending
+            if not after_project:
+                if not revisit:
+                    break
+                revisit = False
 
 
 def _unindexed_locators(workspace, run_ids, known):
@@ -586,7 +621,7 @@ def _reclaim_expired(directory, ledger, now):
         if len(set(run_ids)) != row["count"]:
             continue
         workspace = Path(row["workspace"])
-        if not workspace.is_dir():
+        if workspace.resolve() != workspace or not workspace.is_dir():
             continue
         with try_subagent_creation_guard(workspace) as acquired:
             if not acquired:
