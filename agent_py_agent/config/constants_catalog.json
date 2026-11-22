@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1777,
+  "count": 1779,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -418,6 +418,14 @@
       "unit": "个节点",
       "category": "上限预算",
       "description": "一次身份核对最多4096节点；宽容器不能先线性装箱再判预算。"
+    },
+    {
+      "name": "_BACKGROUND_DISPATCH_HISTORY_LIMIT",
+      "file": "agent_py_agent/agent/agent_core/orchestration/background/dispatch.py",
+      "value": 64,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_PROGRESS_MAX_BYTES",
@@ -6959,6 +6967,14 @@
       "name": "_DEADLINE_HEAP_SLACK",
       "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
       "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_OWNER_COMPLETED_BURST",
+      "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
+      "value": 2,
       "unit": "",
       "category": "其它",
       "description": ""
