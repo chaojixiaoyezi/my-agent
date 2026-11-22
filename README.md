@@ -268,6 +268,18 @@ my-agent skills proposals list            # 查看子代理经验 Skill 提案�
   daemon、subagents 等 CLI 子命令默认直接读模板，可用 `--capability-config` 覆盖。
 - 用户级配置：`~/.my-agent/config/`，模型目录在 `config/model-profiles/`（0700 目录、0600 文件），权限模式在各用户的 `tool_policy.json`。
 
+### 后台代理额度与空闲退役
+
+| 参数 | 默认值 | 修改与生效 |
+| --- | --- | --- |
+| `max_background_agents_per_user` | 每个普通 owner 2 个 | 由部署管理员编辑宿主实际加载的 `agent_config.yaml`，重启 Gateway 后生效。0 表示不限制该档的后台身份数。 |
+| `max_background_agents` | 管理员或本机主身份 8 个 | 同样由部署管理员通过宿主配置修改并重启。0 表示不限制该档的后台身份数。 |
+| `background_agent_idle_retire_hours` | 48 小时 | 宿主管理员可在参数中心使用 `/settings set background_agent_idle_retire_hours 48`，或通过管理员会话的 `user_config` 修改。接受非负整数小时，设为 0 关闭自动退役。保存后热生效，后续 owner 维护轮次使用新值。 |
+
+普通用户和群会话无权改动宿主退役时限。两个额度参数由部署配置维护，`/settings` 和 `user_config` 均不提供写入。档位以已认证的 owner 为准，绑定至 `local/main` 的管理员私聊沿用管理员档。额度统计尚未退役的身份，空闲和暂停身份仍占名额。调低额度时，已有身份和任务继续保留，新建与恢复退役身份仍需通过配额检查。身份数设为不限时，其他执行并发上限仍生效。
+
+自动退役由后台维护分批执行。只有空闲已超过时限且能够确认没有未决工作、结果或持久计划责任的身份才会退役。状态不明时保留身份。退役写入原会话的身份状态，保留会话记录、正式记忆和已交付产物。需要继续使用时，可由有权限的调用者按原入口恢复，恢复时重新核对配额。[后台维护和准入合同](DESIGN_LEDGER.md#2026-11-22-后台代理额度与空闲退役)
+
 ## 安全边界
 
 - 密钥不进仓库：模型密钥只在用户私有目录或环境变量里；工具回执、归档和日志按字段名脱敏。

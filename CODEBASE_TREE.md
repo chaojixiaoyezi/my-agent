@@ -1,9 +1,25 @@
+## 2026-11-22 后台代理配置与自动退役
+
+```text
+agent_py_agent/
+|-- agent/conversation/
+|   |-- background_idle_evidence.py                 # 有界核对原活动、未决义务与来源修订
+|   `-- background_idle_maintenance.py              # 按 owner 维护计划和续点定位并处理候选
+`-- tests/
+    |-- test_background_idle_evidence.py             # 规范活动、未决义务与未知覆盖
+    |-- test_background_idle_owner_maintenance.py    # 原维护轮次、热配置及有界候选推进
+    `-- test_background_idle_retirement.py           # 原身份退役、并发写入与资料保留
+```
+
+候选发现复用原后台身份定位索引。活动证据来自原会话、任务、运行与计划记录，`background_team_lifecycle.py` 负责提交原身份状态。配置与运维入口见 [后台代理额度与空闲退役](README.md#后台代理额度与空闲退役)。
+
 ## 2026-11-22 Gateway 就绪、容量与终态回归
 
 ```text
 agent_py_agent/
 |-- cli/local_status_snapshot.py                    # 组装已提交 Gateway、队列、本地存储及子代理看板快照，标明分项覆盖
 `-- tests/
+    |-- test_p0_background_agent_quota_tiers.py      # 各 owner 档位、身份占用与创建、恢复及状态口径
     |-- test_p0_gateway_birth_readiness.py           # 进程出生、启动交错、重启接班与监督器就绪
     |-- test_p0_owner_capacity_bounds.py             # 项目容量上界、跨代责任、旧库存与真实预留
     |-- test_p0_owner_capacity_maintenance.py        # 注册读序、持久翻页、写放大、WAL 和维护线程退出
