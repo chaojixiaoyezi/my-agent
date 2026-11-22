@@ -132,7 +132,7 @@ def _history_dependency_waiting(payload: dict) -> bool:
     return payload.get("cancel_requested") is not True and history_preparation_waiting(payload)
 
 
-def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> bool:
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> float | None:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
     from .request_worker import (
@@ -186,7 +186,8 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                 worker, work_due, owner, history_wait, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
-    return bool(updated.rowcount)
+        return due
+    return None
 
 
 @contextmanager
@@ -231,21 +232,20 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     yield
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:
-        published = False
+        published_due = None
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
             stamp = projection_file_stamp(path)
             if stamp == "missing":
                 _forget(db, path.name, revision)
             elif payload is not None:
                 db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
-                published = _publish(db, path, payload, revision, stamp)
+                published_due = _publish(db, path, payload, revision, stamp)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
     else:
         now = time.time()
         previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
-        if (observe_readiness and not previously_ready and published and stamp != "invalid"
-                and _number(payload.get("not_before_at")) <= now and not _history_dependency_waiting(payload)):
+        if observe_readiness and not previously_ready and published_due is not None and published_due <= now:
             from .request_event_hub import notify_dispatch_ready
 
             after_ready(notify_dispatch_ready, path.parents[2])
@@ -353,10 +353,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             if observed_stamp == "missing":
                 changed |= _forget(db, name, revision)
             else:
-                published = _publish(db, path, payload, revision, observed_stamp)
+                published_due = _publish(db, path, payload, revision, observed_stamp)
+                published = published_due is not None
                 changed |= published
-                if (on_ready is not None and published and observed_stamp != "invalid"
-                        and _number(payload.get("not_before_at")) <= now and not _history_dependency_waiting(payload)):
+                if on_ready is not None and published and published_due <= now:
                     ready_published = True
                 if published and discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
                     deferred.append((path, payload))

@@ -307,17 +307,21 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
         signal = hub.signal(("dispatch",)) if hub is not None else None
         if signal is not None:
             subscriptions.callback(signal.close)
-        elif paths is not None and scan_gate is not None:
-            ready = threading.Event()
+        if paths is not None and scan_gate is not None:
+            if signal is None:
+                ready = threading.Event()
+                wake = ready.set
+            else:
+                wake = signal.wake
 
             def published() -> None:
                 scan_gate.mark_ready_index_changed()
-                ready.set()
+                wake()
 
             subscriptions.callback(subscribe_dispatch_ready(paths, published))
             subscribe_stop = getattr(stop_event, "subscribe_dispatch_stop", None)
-            if callable(subscribe_stop):
-                subscriptions.callback(subscribe_stop(ready.set))
+            if ready is not None and callable(subscribe_stop):
+                subscriptions.callback(subscribe_stop(wake))
         while not stop_event.is_set():
             if ready is not None:
                 # 扫描前消耗旧通知；扫中或扫后发布会留给下一拍。
@@ -328,7 +332,11 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
             if wait_seconds <= 0:
                 continue
             if signal is not None:
-                signal.wait(hub.fallback_poll_seconds or wait_seconds, stop_event)
+                interval = hub.fallback_poll_seconds or wait_seconds
+                if dispatcher.backoff.consecutive_failures:
+                    stop_event.wait(interval)
+                else:
+                    signal.wait(interval, stop_event)
             elif ready is not None and not dispatcher.backoff.consecutive_failures:
                 ready.wait(wait_seconds)
             else:
