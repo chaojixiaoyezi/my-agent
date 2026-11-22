@@ -64,3 +64,92 @@ def test_record_background_job_caps_registry(tmp_path: Path) -> None:
     recs = read_jsonl_objects(jobs / "registry.jsonl")
     assert len(recs) == shell._MAX_BACKGROUND_JOB_RECORD_COUNT  # 登记台账封顶
     assert recs[-1]["pid"] == 1000 + n - 1  # 最近的后台任务在册
+
+
+def test_segmented_capped_append_writes_constant_bytes_at_capacity(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import json_io
+
+    real_fdopen = json_io.os.fdopen
+    bytes_written = 0
+
+    class CountedFile:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.handle.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def write(self, data):
+            nonlocal bytes_written
+            result = self.handle.write(data)
+            bytes_written += result
+            return result
+
+    def counted_fdopen(fd, *args, **kwargs):
+        return CountedFile(real_fdopen(fd, *args, **kwargs))
+
+    monkeypatch.setattr(json_io.os, "fdopen", counted_fdopen)
+    for size in (10, 100, 1000, 4096):
+        path = tmp_path / f"events-{size}.jsonl"
+        path.write_text("".join(f'{{"n": {index}}}\n' for index in range(size)), encoding="utf-8")
+        path.chmod(0o644)
+        bytes_written = 0
+        json_io.append_private_jsonl_capped(path, {"n": size}, max_records=size, segmented=True)
+        assert 0 < bytes_written < 256
+        assert [row["n"] for row in read_jsonl_objects(path)] == list(range(1, size + 1))
+        assert path.read_text(encoding="utf-8") == f'{{"n": {size}}}\n'
+        if json_io.os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o600
+        bytes_written = 0
+        json_io.append_private_jsonl_capped(path, {"n": size + 1}, max_records=size, segmented=True)
+        assert 0 < bytes_written < 256
+        assert [row["n"] for row in read_jsonl_objects(path)] == list(range(2, size + 2))
+
+
+def test_segmented_capped_append_recovers_unpublished_append_and_rotation(tmp_path, monkeypatch):
+    import pytest
+
+    from agent_py_agent.agent.common import json_io
+
+    path = tmp_path / "events.jsonl"
+    append = json_io.append_private_jsonl_capped
+    append(path, {"n": 0}, max_records=2, segmented=True)
+    publish_state = json_io._publish_capped_state
+
+    def fail_state(*args):
+        raise OSError("injected after data sync")
+
+    with monkeypatch.context() as context:
+        context.setattr(json_io, "_publish_capped_state", fail_state)
+        with pytest.raises(OSError, match="injected"):
+            append(path, {"n": -1}, max_records=2, segmented=True)
+    assert read_jsonl_objects(path) == [{"n": 0}]
+    append(path, {"n": 1}, max_records=2, segmented=True)
+    assert read_jsonl_objects(path) == [{"n": 0}, {"n": 1}]
+
+    replace = json_io._replace_with_retry
+
+    def fail_active(temporary, destination, **kwargs):
+        if destination == path:
+            raise OSError("injected after prior publication")
+        return replace(temporary, destination, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(json_io, "_replace_with_retry", fail_active)
+        with pytest.raises(OSError, match="injected"):
+            append(path, {"n": -2}, max_records=2, segmented=True)
+    assert json_io._publish_capped_state is publish_state
+    assert read_jsonl_objects(path) == [{"n": 0}, {"n": 1}]
+    append(path, {"n": 2}, max_records=2, segmented=True)
+    assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}]
+    path.unlink()
+    assert read_jsonl_objects(path) == []
+    append(path, {"n": 3}, max_records=2, segmented=True)
+    assert read_jsonl_objects(path) == [{"n": 3}]

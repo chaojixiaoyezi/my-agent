@@ -234,7 +234,7 @@ class LearnpackStore:
     # 函数用途: 追加一条安装或退回记录（只留最近 2000 条）。
     def record_install(self, entry: dict[str, object]) -> None:
         append_private_jsonl_capped(self.root / "installs.jsonl", {"at": _now(), "seq": self._next_seq(), **entry},
-                                    max_records=_MAX_INSTALL_RECORD_COUNT)
+                                    max_records=_MAX_INSTALL_RECORD_COUNT, segmented=True)
 
     # LLM: 在 learnpack 存储目录锁里读改写 seq.json，返回严格递增的序号（跨线程、跨进程唯一）。seq.json 不存在（第一次用，或
     #   被删、备份漏掉）或读坏了，都从已有单子与安装记录里的最大序号接着往上（全新存储为 0），不会倒退（复审 5 轮）。有写文件副作用。
