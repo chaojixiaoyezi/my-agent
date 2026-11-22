@@ -280,12 +280,16 @@ def read_jsonl_objects(path: Path) -> list[dict[str, Any]]:
 def read_jsonl_objects_report(path: Path, *, context: str = "json_io.read_jsonl_objects") -> JsonlObjectsReadReport:
     """Read JSONL objects and preserve recoverable diagnostics for bad rows."""
 
-    if not path.exists():
-        return JsonlObjectsReadReport([], [])
     records: list[dict[str, Any]] = []
     load_errors: list[dict[str, object]] = []
     try:
-        lines = list(read_jsonl_text_lines(path))
+        snapshot = _read_capped_jsonl_segments(path)
+        if snapshot is None:
+            if not path.exists():
+                return JsonlObjectsReadReport([], [])
+            lines, cap = read_jsonl_text_lines(path), 0
+        else:
+            lines, cap = snapshot
     except (OSError, UnicodeDecodeError) as exc:
         return JsonlObjectsReadReport([], [_jsonl_load_error(path, exc, context, line_no=0)])
     for line_no, line in enumerate(lines, start=1):
@@ -307,7 +311,7 @@ def read_jsonl_objects_report(path: Path, *, context: str = "json_io.read_jsonl_
                 line_no=line_no,
             )
         )
-    return JsonlObjectsReadReport(records, load_errors)
+    return JsonlObjectsReadReport(records[-cap:] if cap else records, load_errors)
 
 
 def _jsonl_load_error(path: Path, exc: BaseException, context: str, *, line_no: int) -> dict[str, object]:
@@ -343,21 +347,11 @@ def append_jsonl_records(path: Path, records: list[dict[str, object]], *, sort_k
             handle.write(_encode_text(blob))
 
 
-def append_jsonl_capped(path: Path, record: dict[str, object], *, max_records: int) -> None:
-    """有界 append:追加一条后仅保留最近 max_records 条,防 append-only 台账无界增长(审计 #16)。
-
-    全程持同一把 per-path 锁做读-改-写,与并发 append/trim 串行不丢记录不撕行;旧文件损坏行被
-    跳过(read_jsonl_objects_report 容错语义)。max_records<=0 退化为不裁剪的整文件重写。
-    background_jobs 登记等"只增不回收"的观测台账走这里,长跑磁盘恒定。
-    """
+def append_jsonl_capped(path: Path, record: dict[str, object], *, max_records: int, segmented: bool = False) -> None:
+    """保留最近 N 条。只有使用对象读口的台账可显式启用分段。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked_json_path(path):
-        records = read_jsonl_objects_report(path).records
-        records.append(record)
-        if max_records > 0:
-            records = records[-max_records:]
-        content = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records)
-        _atomic_write_text_unlocked(path, content)
+        _append_jsonl_capped_unlocked(path, record, max_records=max_records, private=False, segmented=segmented)
 
 
 def _atomic_write_text_unlocked(path: Path, content: str) -> None:
@@ -686,20 +680,216 @@ def append_private_jsonl_records(path: Path, records: list[dict[str, object]], *
         append_private_jsonl_records_unlocked(path, records, sort_keys=sort_keys, **options)
 
 
-# LLM: 有界 append 的私有版：与 append_jsonl_capped 同一锁协议与读-改-写语义（只留最近 max_records 条、
-#   坏行跳过、max_records<=0 退化为不裁剪整文件重写），权限走私有——目录 0700、新文件出生 0600、
-#   已有宽权限文件在整文件重写时被收紧（write_private_text_file_atomic_unlocked 不抄回旧权限）。
-#   写入格式与 append_jsonl_capped 逐字节一致（ensure_ascii=False、无 sort_keys、每行尾换行）。
-# 函数用途: 以仅本人可读写的权限有界追加一条 JSONL 记录（只保留最近 max_records 条）。
-def append_private_jsonl_capped(path: Path, record: dict[str, object], *, max_records: int) -> None:
+def append_private_jsonl_capped(
+    path: Path, record: dict[str, object], *, max_records: int, segmented: bool = False,
+) -> None:
+    """私有台账默认保留完整原始文件。采用共用对象读口的台账可显式启用分段。"""
     ensure_private_dir(path.parent)
     with _locked_json_path(path):
-        records = read_jsonl_objects_report(path).records
-        records.append(record)
-        if max_records > 0:
-            records = records[-max_records:]
-        content = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records)
-        write_private_text_file_atomic_unlocked(path, content)
+        _append_jsonl_capped_unlocked(path, record, max_records=max_records, private=True, segmented=segmented)
+
+
+def _capped_sidecar(path: Path, name: str) -> Path:
+    return path.with_name(f".{path.name}.capped-{name}")
+
+
+def _capped_info(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "capped JSONL path must be a regular file")
+    return info
+
+
+def _capped_identity(info):
+    return (info.st_dev, info.st_ino) if info is not None else None
+
+
+@contextmanager
+def _open_capped_file(path: Path, info, *, append: bool = False):
+    flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "r+b" if append else "rb") as handle:
+        seen = os.fstat(handle.fileno())
+        if not stat.S_ISREG(seen.st_mode) or _capped_identity(seen) != _capped_identity(info):
+            raise OSError(errno.EAGAIN, "capped JSONL file identity changed")
+        yield handle
+
+
+@dataclass(frozen=True, slots=True)
+class _CappedState:
+    cap: int
+    active: tuple[int, int]
+    previous: tuple[int, int]
+    committed_size: int
+    active_count: int
+
+
+def _read_capped_state(marker: Path, info) -> _CappedState:
+    with _open_capped_file(marker, info) as handle:
+        values = json.loads(handle.read(512))
+    if (not isinstance(values, list) or len(values) != 7
+            or any(type(item) is not int or item < 0 for item in values) or not values[0]):
+        raise ValueError("invalid capped JSONL state")
+    cap, device, inode, previous_device, previous_inode, size, count = values
+    active, previous = (device, inode), (previous_device, previous_inode)
+    if count > min(cap, size) or active == previous:
+        raise ValueError("invalid capped JSONL count or segment identity")
+    return _CappedState(cap, active, previous, size, count)
+
+
+def _publish_capped_state(marker: Path, state: _CappedState) -> None:
+    write_private_text_file_atomic_unlocked(marker, json.dumps([
+        state.cap, *state.active, *state.previous, state.committed_size, state.active_count,
+    ]))
+
+
+def _read_capped_jsonl_segments(path: Path):
+    marker = _capped_sidecar(path, "state")
+    previous = _capped_sidecar(path, "previous")
+    for _ in range(4):
+        state = _capped_info(marker)
+        if state is None:
+            return None
+        active, prior = _capped_info(path), _capped_info(previous)
+        if active is None:
+            return (), 0
+        try:
+            committed = _read_capped_state(marker, state)
+            known_active = _capped_identity(active) == committed.active and active.st_size >= committed.committed_size
+            active_size = committed.committed_size if known_active else active.st_size
+            snapshots = [(path, active, active_size)]
+            if known_active and prior is not None and _capped_identity(prior) == committed.previous:
+                snapshots.insert(0, (previous, prior, prior.st_size))
+            lines = []
+            for segment, info, size in snapshots:
+                with _open_capped_file(segment, info) as handle:
+                    data = handle.read(size)
+                # 仅消费完整 LF 记录。并发追加或崩溃残尾都不会被误读成已提交对象。
+                data = data[:data.rfind(b"\n") + 1]
+                lines.extend(jsonl_lines(data.decode("utf-8")))
+        except UnicodeDecodeError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise OSError(errno.EINVAL, "invalid capped JSONL state") from exc
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.EAGAIN):
+                raise
+            continue
+        current = (_capped_identity(_capped_info(item)) for item in (marker, path, previous))
+        if tuple(current) == tuple(map(_capped_identity, (state, active, prior))):
+            return lines, committed.cap
+    raise BlockingIOError(errno.EAGAIN, "capped JSONL rotated while reading")
+
+
+def _inspect_legacy_capped_active(path: Path, info):
+    with _open_capped_file(path, info) as handle:
+        data = handle.read()
+    lines = data.split(b"\n")
+    good = []
+    for line in lines:
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            good.append(value)
+    clean = not lines[-1] and len(good) == len(lines) - 1
+    return len(good), None if clean else good
+
+
+def _append_jsonl_capped_unlocked(path: Path, record, *, max_records: int, private: bool, segmented: bool) -> None:
+    write = write_private_text_file_atomic_unlocked if private else _atomic_write_text_unlocked
+    marker = _capped_sidecar(path, "state")
+    if not segmented or max_records <= 0:
+        records = read_jsonl_objects_report(path).records + [record]
+        records = records[-max_records:] if max_records > 0 else records
+        write(path, "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records))
+        if marker.exists():
+            _unlink_tmp_file(marker)
+            _unlink_tmp_file(_capped_sidecar(path, "previous"))
+        return
+
+    blob = json.dumps(record, ensure_ascii=False) + "\n"
+    previous = _capped_sidecar(path, "previous")
+    pending = _capped_sidecar(path, "next")
+    link = _capped_sidecar(path, "link")
+    marker_info = _capped_info(marker)
+    for scratch in (pending, link):
+        _unlink_tmp_file(scratch)
+    info = _capped_info(path)
+    if info is None:
+        # 主文件被删除时，旧分段也退出当前台账。
+        _unlink_tmp_file(previous)
+        _unlink_tmp_file(marker)
+        write(path, blob)
+        active = path.lstat()
+        _publish_capped_state(marker, _CappedState(max_records, _capped_identity(active), (0, 0), active.st_size, 1))
+        return
+    prior = _capped_info(previous)
+    if info.st_nlink != 1 and not (
+        info.st_nlink == 2 and _capped_identity(info) == _capped_identity(prior)
+    ):
+        raise OSError(errno.EINVAL, "capped JSONL active file has an unexpected hard link")
+    if private and hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) != 0o600:
+        with _open_capped_file(path, info) as handle:
+            os.fchmod(handle.fileno(), 0o600)
+    state = _read_capped_state(marker, marker_info) if marker_info is not None else None
+    active_id = _capped_identity(info)
+    known_active = state is not None and state.active == active_id and info.st_size >= state.committed_size
+    prior_id = _capped_identity(prior)
+    if known_active:
+        count, repair = state.active_count, None
+        if info.st_size > state.committed_size:
+            with _open_capped_file(path, info, append=True) as handle:
+                handle.truncate(state.committed_size)
+                handle.flush()
+                if private:
+                    os.fsync(handle.fileno())
+    else:
+        count, repair = _inspect_legacy_capped_active(path, info)
+    if repair is not None or (state is not None and state.cap != max_records):
+        # 旧坏行或显式改 cap 时才重写，正常追加与转段只写新记录。
+        repaired = read_jsonl_objects_report(path).records if state is not None else repair
+        repaired = (repaired + [record])[-max_records:]
+        write(path, "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in repaired))
+        active = path.lstat()
+        _publish_capped_state(marker, _CappedState(max_records, _capped_identity(active), (0, 0),
+                                                active.st_size, len(repaired)))
+        _unlink_tmp_file(previous)
+        return
+    if count < max_records and active_id != prior_id:
+        if not known_active:
+            state = _CappedState(max_records, active_id, (0, 0), info.st_size, count)
+            _publish_capped_state(marker, state)
+        with _open_capped_file(path, info, append=True) as handle:
+            handle.write(_encode_text(blob, newline=""))
+            handle.flush()
+            if private:
+                os.fsync(handle.fileno())
+            end = os.fstat(handle.fileno()).st_size
+        _publish_capped_state(marker, _CappedState(max_records, active_id, state.previous, end, count + 1))
+        return
+
+    # 链接先发布原活跃段，活跃路径始终存在。直到最后一个 rename，读者仍看到旧尾部。
+    # 当两个名字同 inode 时，共用读口只计算一次。掉电恢复也沿相同规则。
+    try:
+        write(pending, blob)
+        if _capped_identity(info) != _capped_identity(prior):
+            os.link(path, link, follow_symlinks=False)
+            if _capped_identity(_capped_info(link)) != _capped_identity(info):
+                raise OSError(errno.EAGAIN, "capped JSONL rotation identity changed")
+            os.replace(link, previous)
+        new = pending.lstat()
+        _publish_capped_state(marker, _CappedState(max_records, _capped_identity(new), active_id, new.st_size, 1))
+        _replace_with_retry(pending, path, keep_mode=not private)
+        if private:
+            _sync_parent_directory(path)
+    finally:
+        _unlink_tmp_file(link)
+        _unlink_tmp_file(pending)
 
 
 # LLM: 出生即 0600（os.open 的 mode 不靠 umask 保证）；并发下目标已存在时直接返回，由收紧步骤处理权限。
