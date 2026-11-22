@@ -64,7 +64,7 @@ def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monke
     assert peer_recovery["provider_first_failed_at"] == 0
     assert peer_recovery["provider_retry_deadline_at"] == 0
     assert wire.endpoint.attempts == ["alpha-wire"]
-    wire.stop(peer_id, peer)
+    wire.stop(peer_id, peer, conversation="peer-chat")
 
     wire.restart(monkeypatch)
     wire.clock.advance_to(deadline + 0.01)

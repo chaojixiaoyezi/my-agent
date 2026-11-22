@@ -18,12 +18,22 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
+    from .inbox_fairness import GatewayInboxPolicy
+
+
+class _GatewayInboxPolicySlot:
+    # C/W 原路径认证使用 vars(paths) 复核规范目录。运行策略不属于路径身份。
+    __slots__ = ("_inbox_policy",)
+
+    @property
+    def inbox_policy(self) -> GatewayInboxPolicy | None:
+        return getattr(self, "_inbox_policy", None)
 
 
 # LLM: 新角色位置用只读属性派生，保原构造字段兼容；任何路径不等于执行身份。
 # 类用途: 保存同一Gateway根的规范文件地址，监护状态独立于业务状态。
 @dataclass
-class GatewayPaths:
+class GatewayPaths(_GatewayInboxPolicySlot):
 
     root: Path
     pid: Path
@@ -92,14 +102,23 @@ class AdapterPaths:
 # LLM: 路径来自已解析Agent及其配置，不另选home或初始化业务。
 # 函数用途: 取得当前Agent的Gateway规范路径。
 def gateway_paths(agent: SimpleAgent) -> GatewayPaths:
-    return gateway_paths_from_root(agent.root / agent.config.gateway_workspace)
+    from .inbox_fairness import GatewayInboxPolicy
+
+    return gateway_paths_from_root(
+        agent.root / agent.config.gateway_workspace, inbox_policy=GatewayInboxPolicy.from_config(agent.config),
+    )
 
 
 # LLM: Gateway 的 owner 代理可能处理基础网关领取的请求；已有权威队列路径时须沿该队列 root 构造，不能改用代理 home 另猜归属。
 # 函数用途: 根据已经确认的 Gateway 根目录构造完整路径合同。
-def gateway_paths_from_root(root: Path) -> GatewayPaths:
+def gateway_paths_from_root(root: Path, *, inbox_policy: GatewayInboxPolicy | None = None) -> GatewayPaths:
+    if inbox_policy is None:
+        from ..settings.config import AgentConfig
+        from .inbox_fairness import GatewayInboxPolicy
+
+        inbox_policy = GatewayInboxPolicy.from_config(AgentConfig)
     root = _canonical_gateway_root(Path(root))
-    return GatewayPaths(
+    paths = GatewayPaths(
         root=root,
         pid=root / "gateway.pid",
         adapter_pid=root / "adapter.pid",
@@ -114,6 +133,8 @@ def gateway_paths_from_root(root: Path) -> GatewayPaths:
         responses=root / "responses",
         history=root / "gateway_requests.jsonl",
     )
+    paths._inbox_policy = inbox_policy
+    return paths
 
 
 def _canonical_gateway_root(root: Path) -> Path:

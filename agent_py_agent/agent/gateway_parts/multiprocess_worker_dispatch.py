@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .multiprocess_admission import _read_reservation, reservation_file
-from .multiprocess_admission_fs import released_cache_is_stable, reservation_signature
 from .multiprocess_bootstrap import WorkerBootstrapError, require_worker_bootstrap
 from .multiprocess_control_worker import WorkerControlPump
 from .multiprocess_dispatch_claim import ClaimCandidate, _read_locked_request, freeze_claim_snapshot
@@ -20,7 +19,7 @@ from .queue_service import claim_request
 # LLM: poll/stop/close由worker主循环串行调用；执行线程只运行原请求，不修改调度表或准入权威。
 # 类用途: 用原有限槽位执行本分区任务；核收失败附安全摘要，心跳/未结Future与责任保持。
 class WorkerRequestPump:
-    # LLM: 先核P4冻结事实；原池/槽/出生观察不变；目录门与外分区缓存仅省读，失败Future另外标记但保留原责任。
+    # LLM: 先核P4冻结事实；原池/槽/出生观察不变；目录门与持久元数据仅省读，失败Future另外标记但保留原责任。
     # 函数用途: 保存本次worker的队列根、owner池和本地执行槽。
     def __init__(self, frozen, pool, capacity):
         require_worker_bootstrap(frozen, frozen.launch)
@@ -35,7 +34,6 @@ class WorkerRequestPump:
         self._drain_resource.bind_executor(self._executor)
         self._active = {}
         self._faulted = set()
-        self._foreign = {}
         from .request_worker import GatewayInboxScanGate
 
         self._scan_gate = GatewayInboxScanGate()
@@ -47,7 +45,7 @@ class WorkerRequestPump:
     def inflight(self):
         return len(self._active) + self.controls.inflight
 
-    # LLM: 原控制/claim/优先级不变；稳定外分区在排序读取前过滤；本分区/延迟/槽满仍强制重扫，失败Future不占槽，submit故障仍传播。
+    # LLM: 原控制/claim/优先级不变；外分区在索引定位时过滤；本分区/延迟/槽满仍强制重扫，失败Future不占槽，submit故障仍传播。
     # 函数用途: 收取原执行结果，按原请求优先级填充本分区空闲槽位。
     def poll(self):
         self._reap()
@@ -55,17 +53,19 @@ class WorkerRequestPump:
             return 0
         require_worker_bootstrap(self.frozen, self.frozen.launch)
         submitted = self.controls.poll()
-        from .request_worker import _pending_request_sort_key
+        from .request_worker import _ready_dispatch_page
 
         directory = self.paths.inbox
         if not self._scan_gate.should_scan(directory):
             return submitted
-        pending = list(directory.glob("*.json"))
-        seen = {path.name for path in pending}
-        self._foreign = {name: row for name, row in self._foreign.items() if name in seen}
-        candidates = [path for path in pending if not self._stable_foreign(path)]
-        for path in sorted(candidates, key=_pending_request_sort_key):
+        before = self._scan_gate._ready_cursor
+        candidates, incomplete = _ready_dispatch_page(
+            self.paths, self._scan_gate, worker=self.frozen.launch.partition.index,
+        )
+        for candidate in candidates:
+            path = candidate.path
             if sum(not future.done() for future in self._active) >= self.capacity:
+                self._scan_gate._ready_cursor = before
                 break
             snapshot = self._candidate(path)
             if snapshot is None:
@@ -84,38 +84,17 @@ class WorkerRequestPump:
                 raise
             self._active[future] = claim
             submitted += 1
-        self._scan_gate.record_scan(directory, processed=submitted, deferred_present=bool(candidates))
+        self._scan_gate.record_scan(directory, processed=submitted, deferred_present=incomplete or bool(candidates))
         return submitted
 
-    # LLM: 稳定性仍沿原五元组/ctime判据；stat失败或原件变化就移除结论，原排序/认领读取负责诊断，缓存不授信。
-    # 函数用途: 在优先级正文读取前排除已确认未变的外分区原件。
-    def _stable_foreign(self, path):
-        cached = self._foreign.get(path.name)
-        if cached is None:
-            return False
-        try:
-            stable = released_cache_is_stable(cached, path.lstat())
-        except OSError:
-            stable = False
-        if not stable:
-            self._foreign.pop(path.name, None)
-        return stable
-
-    # LLM: 只有稳定五元组证明的外分区省锁读，原路由一改立即失效；本分区时间/预留/指纹/P5与诊断不变，不物化owner。
-    # 函数用途: 从原文件构造已到期的认领候选，不加载用户资料或解析显示时间。
+    # 函数用途: 从原文件构造已到期的认领候选，索引仅定位，原路由、预留、指纹与P5逐条复核。
     def _candidate(self, path):
         try:
-            info = path.lstat()
-            cached = self._foreign.get(path.name)
-            if cached is not None and released_cache_is_stable(cached, info):
-                return None
-            self._foreign.pop(path.name, None)
             request = _read_locked_request(path)
             route = request.get("route")
             if not isinstance(route, dict):
                 return None
             if route.get("worker") != self.frozen.launch.partition.index:
-                self._foreign[path.name] = (reservation_signature(info), time.time_ns())
                 return None
             if request.get("status", "pending") != "pending" or request.get("cancel_requested") is True:
                 return None

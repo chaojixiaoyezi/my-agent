@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
+from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     GatewayLockDeadlineExpired,
@@ -39,6 +40,7 @@ from .recovery import (
     _gateway_request_attempts,
     terminalize_gateway_request_file,
 )
+from .request_ready_index import move_pending_request
 from .status_rendering import (
     GatewayRunningReport,
     gateway_running,
@@ -360,7 +362,7 @@ def claim_request(
             if gateway_terminal_exists(paths, request_path.name):
                 return None
             try:
-                request_path.replace(processing_path)
+                move_pending_request(request_path, processing_path)
                 sync_moved_source(processing_path)
                 sync_moved_source(request_path)
             except OSError as exc:
@@ -404,7 +406,7 @@ def claim_request(
                 )
                 if transport_payload is not report.payload:
                     write_json_file_atomic(request_path, transport_payload, durability="state")
-                request_path.replace(processing_path)
+                move_pending_request(request_path, processing_path)
                 claimed_payload = _gateway_claim_payload(
                     transport_payload,
                     processing_path,
@@ -421,7 +423,7 @@ def claim_request(
                 )
                 try:
                     if processing_path.exists() and not request_path.exists():
-                        processing_path.replace(request_path)
+                        move_pending_request(processing_path, request_path, transport_payload)
                         sync_moved_source(request_path)
                         sync_moved_source(processing_path)
                     if transport_payload is not report.payload and request_path.exists():
@@ -443,6 +445,8 @@ def claim_request(
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
                 coordinator_snapshot=coordinator_snapshot,
             )
+        if claim is not None:
+            release_gateway_inbox(paths, claim.request_id)
     from ..observability.concurrency_metrics import gateway_request_claimed
 
     gateway_request_claimed()  # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)

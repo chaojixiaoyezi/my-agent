@@ -276,34 +276,36 @@ def test_loop_health_reports_vanished_thread_without_exit_record() -> None:
     assert health.snapshot()["dispatcher_alive"] is False and health.snapshot()["dispatcher_state"] == "exited"
 
 
-def test_scan_gate_rescans_request_renamed_in_after_glob(tmp_path, monkeypatch, fresh_admission) -> None:
+def test_scan_gate_rescans_request_renamed_in_after_ready_selection(tmp_path, monkeypatch, fresh_admission) -> None:
     paths = _paths(tmp_path)
     paths.inbox.mkdir(parents=True, exist_ok=True)
     stale = time.time() - 10
     os.utime(paths.inbox, (stale, stale))  # 扫描前样本一定早于 rename，与文件系统时间粒度无关
     monkeypatch.setattr(rw.GatewayInboxScanGate, "_COARSE_MTIME_GUARD_SECONDS", 0.0)  # 关掉粗粒度保护，只看取样时机
+    while rw.reconcile_ready_slice(paths.inbox):
+        pass
     gate = rw.GatewayInboxScanGate()
     limits = rw.AdmissionLimits(user_inflight=4, global_inflight=8)
-    real_iter = rw._iter_pending_requests
+    select = rw.select_ready_requests
     injected = {"done": False}
 
-    def iter_then_rename(paths_):
-        entries = real_iter(paths_)  # glob 已经发生
+    def select_then_rename(inbox, **options):
+        entries = select(inbox, **options)  # 本轮候选已固定
         if not injected["done"]:
             injected["done"] = True
-            tmp = paths_.inbox / ".req-late.json.tmp"
+            tmp = inbox / ".req-late.json.tmp"
             payload = {"id": "req-late", "kind": "ask", "goal": "g", "user_id": "u", "created_at": time.time()}
             tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, paths_.inbox / "req-late.json")  # rename 落在 glob 之后、record_scan 之前
+            os.replace(tmp, inbox / "req-late.json")  # rename 落在 ready 快照之后、record_scan 之前
         return entries
 
-    monkeypatch.setattr(rw, "_iter_pending_requests", iter_then_rename)
+    monkeypatch.setattr(rw, "select_ready_requests", select_then_rename)
     claimed: list[str] = []
 
     def submit(claim, user_key, conversation_key):
         claimed.append(claim.request_id)
 
-    assert rw.dispatch_pending_requests(paths, limits, submit, scan_gate=gate) == 0  # 这轮 glob 没看到它
+    assert rw.dispatch_pending_requests(paths, limits, submit, scan_gate=gate) == 0  # 本轮已选页里没有迟到记录
     # 撤修复（扫描后取样）：这次 rename 被记成"已见过"，这里是 False，文件永久跳过
     assert gate.should_scan(paths.inbox) is True
     assert rw.dispatch_pending_requests(paths, limits, submit, scan_gate=gate) == 1

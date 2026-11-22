@@ -104,6 +104,7 @@ from .daemon_control import (
 from .event_points import prompt_queued
 from .execution_target import execution_target_payload
 from .http_lanes import lane_queue_ms
+from .inbox_fairness import GatewayInboxRefused, reserve_gateway_inbox
 from .input_delivery_service import (
     bind_gateway_input_active_locked,
     gateway_input_guidance_binding,
@@ -307,6 +308,25 @@ def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = N
     handler.end_headers()
     if getattr(handler, "command", None) != "HEAD":
         handler.wfile.write(body)
+
+
+def _send_inbox_refused(handler, error: GatewayInboxRefused) -> None:
+    message = ("Gateway inbox 暂无额度，请稍后用同一请求重试。"
+               if error.retryable else "请求超过 inbox 字节上限，请缩小请求后重新发送。")
+    payload = {"ok": False, "error_code": error.error_code, "effect": error.effect_outcome,
+               "effect_outcome": error.effect_outcome, "retryable": error.retryable,
+               "message": message, "bound": error.bound, "limit": error.limit,
+               "occupied": error.occupied, "requested": error.requested}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.close_connection = True
+    handler.send_response(503 if error.retryable else 413)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    if error.retryable:
+        handler.send_header("Retry-After", str(error.retry_after))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.write(body)
 
 
 def handle_status(handler, server) -> None:
@@ -1175,7 +1195,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         # LLM: 原随机ID入口仍用同一私有writer；C身份/偏好准备与写入须在原lease末门内，不能保存callback延寿。
         # 函数用途: 原子写入已冻结输入，保持旧JSON格式与队列路径，不产生另一份receipt。
         def commit(prepared):
-            write_json_file_atomic(pending_path, prepared, sort_keys=False)
+            with reserve_gateway_inbox(server.paths, prepared, source="request"):
+                write_json_file_atomic(pending_path, prepared, sort_keys=False)
             bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
             return prepared
 
@@ -1193,6 +1214,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
             from .wait_acceptance import confirm_wait_acceptance
 
             confirm_wait_acceptance(server.paths, request_id, wait)
+    except GatewayInboxRefused as exc:
+        _send_inbox_refused(handler, exc)
+        return
     except GatewayLockDeadlineExpired:
         raise
     except (DataCorruptionError, ValueError, OSError) as exc:
@@ -1253,9 +1277,12 @@ def _handle_idempotent_ordinary_ask(
     if getattr(server, 'control_plane', None) is not None or getattr(server, 'drain_runtime', None) is not None:
         from .http_input_receipt import CoordinatorInputRequest, handle_coordinator_input
 
-        handle_coordinator_input(handler, server, CoordinatorInputRequest(prepared_request=prepared_request, scope=scope,
-            request_id=request_id, client_input_digest=client_input_digest, client_message_id=client_message_id,
-            guidance_key=guidance_key, allow_active_turn=allow_active_turn))
+        try:
+            handle_coordinator_input(handler, server, CoordinatorInputRequest(prepared_request=prepared_request, scope=scope,
+                request_id=request_id, client_input_digest=client_input_digest, client_message_id=client_message_id,
+                guidance_key=guidance_key, allow_active_turn=allow_active_turn))
+        except GatewayInboxRefused as exc:
+            _send_inbox_refused(handler, exc)
         return
     try:
         with gateway_input_transition(server.paths, request_id):
@@ -1318,6 +1345,9 @@ def _handle_idempotent_ordinary_ask(
                         )
             elif (created and receipt.state == "pending") or receipt.state == "queued":
                 receipt, _created = queue_gateway_input_locked(server.paths, receipt)
+    except GatewayInboxRefused as exc:
+        _send_inbox_refused(handler, exc)
+        return
     except HostAPIError as exc:
         # 宿主结构化拒绝（如已登记普通用户不走本入口）同为ValueError子类，须先于幂等冲突按原状态码返回。
         handler._send_json(exc.status, {"error_code": exc.code, "error": exc.to_payload(), "request_id": request_id})
