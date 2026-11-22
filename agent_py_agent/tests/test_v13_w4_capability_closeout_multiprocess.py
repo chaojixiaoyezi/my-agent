@@ -493,11 +493,14 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
                 return original_probe()
 
             p2.observe_processes = unstable_once
-        original_request = path.read_bytes()
         deadline = time.monotonic() + 15
         p2_rejections = io_retries = 0
         committed_bytes = None
         while True:
+            try:
+                before_attempt = path.read_bytes()
+            except FileNotFoundError:
+                before_attempt = None
             report = recover_gateway_processing_requests_report(paths, params=context)
             if not report.load_errors:
                 break
@@ -506,7 +509,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
                     and error.get("phase") == "processing_recovery.p2"
                     and error.get("request_id") == path.stem
                     and error.get("operation_entered") is False):
-                assert path.read_bytes() == original_request
+                assert before_attempt is not None and path.read_bytes() == before_attempt
                 p2_rejections += 1
             else:
                 # 原维护循环会重试短 I/O 让步。仅允许本请求明确的可重试结果。
@@ -524,7 +527,9 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
                     assert committed_bytes is None and not canonical.exists()
                     verify_original_proof(read_json_file(path))
                 io_retries += 1
-            assert time.monotonic() < deadline, report.load_errors
+            assert time.monotonic() < deadline, {
+                "load_errors": report.load_errors, "io_retries": io_retries, "p2_rejections": p2_rejections,
+            }
             time.sleep(0.05)
         assert report.load_errors == [], report.load_errors
         if committed_bytes is not None:
