@@ -527,6 +527,7 @@ def _request_wake_key(paths, request_id):
 
 def subscribe_request_wake(paths, request_id, wake, *, kinds):
     """登记纯提示回调并返回幂等撤销。调用方负责重读原持久事务。"""
+    registry = _request_wakes
     key, subscribers, lock = _request_wake_key(paths, request_id)
     registration = object()
     subscription = (frozenset(kinds), wake)
@@ -534,6 +535,8 @@ def subscribe_request_wake(paths, request_id, wake, *, kinds):
         subscribers.setdefault(key, {})[registration] = subscription
 
     def unsubscribe():
+        if registry is not _request_wakes:
+            return  # fork 后绝不获取父进程可能持有的旧锁。
         with lock:
             current = subscribers.get(key)
             if current is not None:
@@ -559,6 +562,16 @@ def publish_request_wake(paths, request_id, kind):
             hub.publish(("input",), kind, request_id, {})
     except Exception:
         return
+
+
+def subscribe_dispatch_ready(paths, wake):
+    """登记本进程同一 Gateway 根的派发提示，不启用事件回放环。"""
+    return subscribe_request_wake(paths, "", wake, kinds=("ready",))
+
+
+def notify_dispatch_ready(paths):
+    """已提交的就绪变化只提示原派发器重读，不携带请求或正文。"""
+    publish_request_wake(paths, "", "ready")
 
 
 def _reset_request_wakes_after_fork():

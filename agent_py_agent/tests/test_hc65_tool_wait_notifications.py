@@ -1,6 +1,8 @@
 """工具等待的活跃水位、精确唤醒及物理退出回归。"""
 
 import builtins
+import multiprocessing
+import os
 from concurrent.futures import Future
 from contextvars import copy_context
 from threading import Event
@@ -16,7 +18,9 @@ from agent_py_agent.agent.gateway_parts.request_event_hub import (
     bind_hub,
     hub_from_config,
     notify_committed,
+    notify_dispatch_ready,
     publish_request_wake,
+    subscribe_dispatch_ready,
     subscribe_request_wake,
     unbind_hub,
 )
@@ -253,6 +257,66 @@ def test_durable_claim_change_recovers_lost_cancellation_hint(tmp_path, monkeypa
     finally:
         unsubscribe()
     assert not tool_wait._input_watermarks._pending
+
+
+def test_dispatch_ready_is_root_scoped_coalesced_and_detaches(tmp_path):
+    first, second = Event(), Event()
+    paths = SimpleNamespace(root=tmp_path / "gateway")
+    other = tmp_path / "other-gateway"
+    before = subscribe_dispatch_ready(paths, first.set)
+    elsewhere = subscribe_dispatch_ready(other, second.set)
+    try:
+        notify_dispatch_ready(other)
+        assert second.is_set() and not first.is_set()
+        notify_dispatch_ready(paths.root)
+        notify_dispatch_ready(paths)
+        assert first.wait(0)  # 先到和重复的提示共享同一个唤醒位。
+        first.clear()
+        assert not first.wait(0)
+        before()
+        before()
+        notify_dispatch_ready(paths)
+        assert not first.wait(0)
+    finally:
+        before()
+        elsewhere()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="平台未提供 fork")
+def test_dispatch_ready_after_fork_drops_inherited_subscriptions_and_locks(tmp_path):
+    from agent_py_agent.agent.gateway_parts.request_event_hub import _request_wake_key
+
+    stale = Event()
+    parent_close = subscribe_dispatch_ready(tmp_path, stale.set)
+    _, _, lock = _request_wake_key(tmp_path, "")
+
+    def use_child_registry():
+        parent_close()
+        notify_dispatch_ready(tmp_path)
+        assert not stale.is_set()
+        child = Event()
+        close = subscribe_dispatch_ready(tmp_path, child.set)
+        try:
+            notify_dispatch_ready(tmp_path)
+            assert child.wait(0)
+        finally:
+            close()
+
+    process = multiprocessing.get_context("fork").Process(target=use_child_registry)
+    try:
+        with lock:
+            process.start()
+            process.join(_WAIT)
+            assert process.exitcode == 0
+        notify_dispatch_ready(tmp_path)
+        assert stale.wait(0)
+    finally:
+        if process.pid is not None:
+            if process.is_alive():
+                process.kill()
+                process.join(_WAIT)
+            process.close()
+        parent_close()
 
 
 def test_notification_fanout_survives_failed_subscriber_and_unsubscribes(tmp_path):
