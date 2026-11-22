@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .coordination import subagent_creation_guard, subagent_root_creation_guard
+from .coordination import (
+    active_creation_root,
+    subagent_creation_guard,
+    subagent_root_creation_guard,
+)
 from .kernel import SubagentKernelMixin
 from .manager_work_orders import (
     build_work_order_paths,
@@ -355,7 +359,9 @@ _DEFAULT_RUN_LIST_READERS = (
 def creation_run_index(manager):
     if not isinstance(manager, SubAgentManager):
         return None
-    manager.persistence.prepare_run_index()
+    # 根锁下只读取已提交快照。其它根可以正常落盘，维护不能在此反入项目排他锁。
+    if not active_creation_root(manager.workspace):
+        manager.persistence.prepare_run_index_for_read()
     return manager.persistence.run_index
 
 

@@ -32,7 +32,7 @@ from ....io.sqlite_connection import TrackedSQLiteConnection
 from ....io.sqlite_pool import PooledSqlite
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
-from ...coordination import creation_guard_held, note_creation_commit
+from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     SUBAGENT_ENDED_STATUSES,
@@ -353,6 +353,14 @@ class SubagentRunIndex:
             recovery = {"id": run_id, "created_at": task.created_at, "task_dir": task.task_dir,
                         "task_workspace_dir": task.task_workspace_dir,
                         "agent_run_workspace_dir": task.agent_run_workspace_dir}
+            attrs = task.attributes if isinstance(task.attributes, dict) else {}
+            parent = text_value(task.parent_id)
+            recovery["scope"] = {
+                "parent_id": parent,
+                "lineage_ids": sorted(filter(None, {run_id, parent, text_value(task.root_id),
+                                                      text_value(attrs.get("conversation_task_id"))})),
+                "request_key": text_value(attrs.get(CONVERSATION_REQUEST_ID_ATTR)),
+            }
             canonical = canonical_state_path_from_payload(recovery)
             if canonical is None:
                 raise ValueError("pending canonical path unavailable")
@@ -381,7 +389,7 @@ class SubagentRunIndex:
                 self.upsert(task, connection=db)
             return
         run_id = validate_opaque_id(task.id, kind="run_id")
-        watch_commit = creation_guard_held(self.workspace) and not connection.run_creation_basis_changed
+        watch_commit = (creation_guard_held(self.workspace) or active_creation_root(self.workspace)) and not connection.run_creation_basis_changed
         before = self._creation_basis(connection, run_id) if watch_commit else None
         attrs = task.attributes if isinstance(task.attributes, dict) else {}
         try:
@@ -477,18 +485,45 @@ class SubagentRunIndex:
         if db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone():
             raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits")
 
-    # LLM: 只拦本谱系/请求成员的未结提交，以及首次提交前尚无成员行、归属未知的新 run；其他作用域的进行中提交不阻塞本作用域。
-    # 函数用途: 校验覆盖完整且所选作用域没有未结规范提交。
-    def _require_scope_complete(self, db, scope_ids, request_key) -> None:
-        self._require_coverage(db)
+    # 没有宿主 scope 的旧 pending 保持未知。有证明的 pending 只阻断已提交和待提交的原作用域。
+    _PENDING_SCOPE_UNKNOWN = (
+        "COALESCE(json_type(p.recovery,'$.scope.parent_id'),'')!='text' OR "
+        "COALESCE(json_type(p.recovery,'$.scope.lineage_ids'),'')!='array' OR "
+        "COALESCE(json_type(p.recovery,'$.scope.request_key'),'')!='text'"
+    )
+
+    def _scoped_pending_ids(self, db, scope_ids, request_key, *, limit_one=False, active_only=False):
         scopes = sorted(scope_ids)
         placeholders = ",".join("?" for _ in scopes)
+        sql = (
+            "SELECT r.run_id FROM runs r INDEXED BY runs_pending "
+            "LEFT JOIN pending_commits p ON p.run_id=r.run_id WHERE r.pending=1 AND ("
+            f"{self._PENDING_SCOPE_UNKNOWN} OR EXISTS (SELECT 1 FROM membership m WHERE m.run_id=r.run_id "
+            f"AND ((m.kind='lineage' AND m.scope_id IN ({placeholders})) OR (m.kind='request' AND m.scope_id=?))) "
+            f"OR EXISTS (SELECT 1 FROM json_each(p.recovery,'$.scope.lineage_ids') x WHERE x.value IN ({placeholders})) "
+            "OR (?!='' AND json_extract(p.recovery,'$.scope.request_key')=?))"
+        )
+        if active_only:
+            sql += " AND r.active=1"
+        if limit_one:
+            sql += " LIMIT 1"
+        return db.execute(sql, [*scopes, request_key, *scopes, request_key, request_key])
+
+    def _require_scope_complete(self, db, scope_ids, request_key) -> None:
+        self._require_coverage(db)
+        if self._scoped_pending_ids(db, scope_ids, request_key, limit_one=True).fetchone():
+            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits in requested scope")
+
+    def _require_parent_complete(self, db, parent_id) -> None:
+        self._require_coverage(db)
         if db.execute(
-                "SELECT 1 FROM runs r WHERE r.pending=1 AND (NOT EXISTS (SELECT 1 FROM membership m WHERE m.run_id=r.run_id) "
-                "OR EXISTS (SELECT 1 FROM membership m WHERE m.run_id=r.run_id AND "
-                f"((m.kind='lineage' AND m.scope_id IN ({placeholders})) OR (m.kind='request' AND m.scope_id=?)))) LIMIT 1",
-                [*scopes, request_key]).fetchone():
-            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits")
+            "SELECT r.run_id FROM runs r INDEXED BY runs_pending "
+            "LEFT JOIN pending_commits p ON p.run_id=r.run_id WHERE r.pending=1 AND ("
+            f"{self._PENDING_SCOPE_UNKNOWN} OR json_extract(p.recovery,'$.scope.parent_id')=? "
+            "OR EXISTS (SELECT 1 FROM run_lookup l WHERE l.run_id=r.run_id AND l.parent_id=?)) LIMIT 1",
+            (parent_id, parent_id),
+        ).fetchone():
+            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits for requested parent")
 
     def readiness(self) -> dict[str, object]:
         """热准入只核固定元数据和 pending 存在性，不统计历史 backfill 库存。"""
@@ -534,7 +569,7 @@ class SubagentRunIndex:
                 return total, 0
             scopes = sorted(scope_ids)
             placeholders = ",".join("?" for _ in scopes)
-            sql = ("SELECT count(*) FROM runs r INDEXED BY runs_active WHERE r.active=1 AND EXISTS "
+            sql = ("SELECT count(*) FROM runs r INDEXED BY runs_active WHERE r.active=1 AND r.pending=0 AND EXISTS "
                    "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id AND "
                    f"((m.kind='lineage' AND m.scope_id IN ({placeholders})) "
                    "OR (m.kind='request' AND m.scope_id=?)))")
@@ -543,9 +578,8 @@ class SubagentRunIndex:
                 sql += " AND r.audit_epoch=?"
                 params.append(epoch)
             selected = db.execute(sql, params).fetchone()[0]
-            unknown = db.execute("SELECT count(*) FROM runs r INDEXED BY runs_pending WHERE r.pending=1 AND NOT EXISTS "
-                                 "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id)").fetchone()[0]
-            return total, selected + unknown
+            pending = sum(1 for _ in self._scoped_pending_ids(db, scope_ids, request_key, active_only=True))
+            return total, selected + pending
 
     # LLM: 历史仅选精确 id；调用方仍逐 id 读 canonical 并应用原末次身份校验。
     # 函数用途: 返回指定请求或根任务的候选 id，不枚举其它树的历史。
@@ -567,9 +601,7 @@ class SubagentRunIndex:
             committed, pending = [], []
             for run_id, is_pending in db.execute(sql + " ORDER BY r.updated DESC,r.run_id", params):
                 (pending if is_pending else committed).append(run_id)
-            pending.extend(row[0] for row in db.execute(
-                "SELECT r.run_id FROM runs r INDEXED BY runs_pending WHERE r.pending=1 AND NOT EXISTS "
-                "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id)"))
+            pending.extend(row[0] for row in self._scoped_pending_ids(db, scope_ids, request_key))
             return committed, sorted(set(pending))
 
     def recovery_ids(self, *, after: str = "", limit: int) -> tuple[list[str], str]:
@@ -670,7 +702,7 @@ class SubagentRunIndex:
     def next_system_index(self, parent_id: str, depth: int) -> int:
         with self.committed() as db:
             db.execute("BEGIN")
-            self._require_complete(db)
+            self._require_parent_complete(db, text_value(parent_id))
             row = db.execute("SELECT ordinal FROM system_names WHERE parent_id=? AND depth=? "
                              "ORDER BY length(ordinal) DESC,ordinal DESC LIMIT 1",
                              (text_value(parent_id), int(depth))).fetchone()
@@ -733,7 +765,7 @@ class SubagentRunIndex:
         sql += " ORDER BY updated ASC,run_id DESC LIMIT 65"
         with self.committed() as db:
             db.execute("BEGIN")
-            self._require_complete(db)
+            self._require_parent_complete(db, text_value(params.parent_id))
             candidates = [row[0] for row in db.execute(sql, values)]
         if len(candidates) > 64:
             raise RuntimeError("subagent reusable candidate budget exceeded")
