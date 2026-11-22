@@ -270,7 +270,7 @@ class UserConfigTool(BaseTool):
             "给用户推荐调哪个参数时优先从常用参数里选；action=view 返回单个参数的说明、默认值、当前值、来源与能否修改；"
             "action=set 修改非安全参数：按类型校验、写入当前加载的用户配置、用正式加载回读核对并记入修改记录；"
             "action=reset 删除覆盖恢复默认；action=history 查看修改记录；action=revert 按记录编号（change_id）回滚。"
-            "修改在重启 Gateway 后生效（当前进程不会热加载）。安全边界（凭据、权限、身份、路径、外部地址、会运行代码的设置）永远不可写。"
+            "生效时机以单项回执中的 effect_text 为准；支持热更新的参数无需重启 Gateway。安全边界（凭据、权限、身份、路径、外部地址、会运行代码的设置）永远不可写。"
             "decision_read/decision_patch/decision_reset 读取、字段修改或恢复决策设置继承；"
             "decision_patch 只填 scope/expected_revision/changes，decision_reset 只填 scope/expected_revision/fields，"
             "另可带 reason（见参数说明），多带的字段会被拒并在回执 unknown_fields 列出；"
