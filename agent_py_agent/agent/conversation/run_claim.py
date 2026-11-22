@@ -15,12 +15,11 @@ from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
-from ..backends.bounded_call import BoundedCallExitUnconfirmedError, BoundedCallStillRunningError
+from ..backends.bounded_call import BoundedCallStillRunningError
 from ..common.request_execution_ports import (
     RequestExecutionContextUnavailable,
     RequestExecutionOutcomeUncertainError,
 )
-from ..common.runner_thread_origin import runner_thread_exit_unconfirmed
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..concurrency import daemon_executor, lease_scheduler
 from ..concurrency.interrupt import (
@@ -28,6 +27,7 @@ from ..concurrency.interrupt import (
     register_interrupt_wakeup,
     register_interruptible,
 )
+from ..gateway_parts.request_errors import request_resource_exit_unconfirmed
 from ..runtime_errors import runtime_error_report
 from .store_claims import claim_release_generation, watch_claim_release
 
@@ -473,9 +473,11 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         heartbeat.stop()
         if request.recover_same_task_only:
             # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
-            if not isinstance(error, (BoundedCallExitUnconfirmedError, BoundedCallStillRunningError,
-                                      RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-                                      ToolWriteContextUnavailable)) and not runner_thread_exit_unconfirmed(error):
+            if error is None or not (
+                isinstance(error, (BoundedCallStillRunningError, RequestExecutionContextUnavailable,
+                                   RequestExecutionOutcomeUncertainError, ToolWriteContextUnavailable))
+                or request_resource_exit_unconfirmed(error)
+            ):
                 request.store.claims.mark_lane_exited(request.thread_id, claim_id)
         else:
             request.store.claims.finish(

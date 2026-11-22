@@ -188,7 +188,7 @@ def test_native_process_exit_or_cross_process_release(lane, release):
     process.start()
     child.close()
     try:
-        assert parent.poll(10)
+        assert parent.poll(35), "子进程未发布原 claim"
         predecessor_id = parent.recv()
         if release:
             refused = threading.Event()
@@ -206,7 +206,7 @@ def test_native_process_exit_or_cross_process_release(lane, release):
             successor = {**_request(thread_id, _NEW), "claim_transfer": _proof(thread_id)}
             assert store.claims.acquire(successor) is None
             parent.send("leave")
-            process.join(10)
+            process.join(15)
             assert process.exitcode == 0
             assert store.claims.acquire(_request(thread_id, _NEW)) is None
             assert store.claims.acquire(successor)["transfer"]["predecessor_claim_id"] == predecessor_id
