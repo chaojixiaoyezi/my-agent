@@ -389,13 +389,17 @@ def _read_artifact_from_plan(request, plan, parent_fd) -> dict[str, Any]:
     registered = Path(registered_path).expanduser()
     if parent_fd is not None and registered.parent == plan.primary_binding.path.parent and registered.name not in {"", ".", ".."}:
         try:
-            mode = os.stat(registered.name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+            observed = os.stat(registered.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            mode = stat.S_IFREG
-        except OSError:
-            mode = 0
-        if stat.S_ISREG(mode):
             return _read_registered_artifact(_RegisteredArtifactRead(root, registered, record, request, parent_fd))
+        except OSError:
+            pass
+        else:
+            if stat.S_ISREG(observed.st_mode):
+                return _read_registered_artifact(
+                    _RegisteredArtifactRead(root, registered, record, request, parent_fd),
+                    observed=observed,
+                )
     path = registered.resolve(strict=False)
     allowed_roots = tuple(path.parent for path in plan.index_paths if _is_under_allowed_root(path, root))
     if not any(_is_under_allowed_root(path, allowed_root) for allowed_root in allowed_roots):
@@ -417,10 +421,12 @@ def estimate_tool_output_artifact_size(request: ReadToolOutputArtifactRequest, *
 
 # LLM: Every call safely opens and hashes raw wrapper bytes; a verified inline hit skips JSON/encoding, never scope or FD reads.
 # 函数用途: 安全读取包装并按实际字节复用内联缓存，或转入blob验证读取链。
-def _read_registered_artifact(read: _RegisteredArtifactRead) -> dict[str, Any]:
+def _read_registered_artifact(
+    read: _RegisteredArtifactRead, *, observed: os.stat_result | None = None,
+) -> dict[str, Any]:
     path, artifact_ref = read.path, read.request.artifact_ref
     try:
-        descriptor = _open_registered_leaf(read, path)
+        descriptor = _open_registered_leaf(read, path, observed=observed)
         with os.fdopen(descriptor, "rb") as handle:
             raw_bytes = handle.read()
         raw_digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -509,9 +515,11 @@ def _blob_stat_signature(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _open_registered_leaf(read: _RegisteredArtifactRead, path: Path) -> int:
+def _open_registered_leaf(
+    read: _RegisteredArtifactRead, path: Path, *, observed: os.stat_result | None = None,
+) -> int:
     if read.parent_fd is not None:
-        return _openat_file(read.parent_fd, path.name, os.O_RDONLY, 0o600)
+        return _openat_file(read.parent_fd, path.name, os.O_RDONLY, 0o600, observed=observed)
     return open_readonly_file_beneath(read.request.root, path.relative_to(read.root).parts)
 
 

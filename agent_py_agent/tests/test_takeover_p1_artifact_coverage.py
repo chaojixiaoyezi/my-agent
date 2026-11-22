@@ -284,15 +284,38 @@ def test_mid_read_parent_replacement_discards_parked_fd_contents(tmp_path, monke
     original = reader._openat_file
     parked_directory = source.parent.with_name("parked_tool_outputs")
 
-    def move_parent(parent_fd, name, flags, mode):
+    def move_parent(parent_fd, name, flags, mode, **options):
         source.parent.rename(parked_directory)
-        return original(parent_fd, name, flags, mode)
+        return original(parent_fd, name, flags, mode, **options)
 
     monkeypatch.setattr(reader, "_openat_file", move_parent)
     result = reader.read_tool_output_artifact(request, prepared=prepared)
     assert result["error_code"] == "artifact_not_registered"
     assert not result["reads_artifact_body"]
 
+
+
+def test_bound_wrapper_replacement_after_first_stat_is_rejected(tmp_path, monkeypatch):
+    indexes, source = _fixture(tmp_path, monkeypatch)
+    first = _write(tmp_path, "first")
+    request = _requested(tmp_path, first["scoped_call_id"])
+    _ready(indexes, tmp_path, source, _read(tmp_path, request.artifact_ref))
+    prepared = reader.prepare_tool_output_artifact_read(request)
+    assert prepared.primary_binding is not None
+    wrapper = type(source)(prepared.record["path"])
+    successor = wrapper.with_suffix(".next")
+    successor.write_bytes(wrapper.read_bytes())
+    original = reader._openat_file
+
+    def replace_wrapper(parent_fd, name, flags, mode, **options):
+        assert name == wrapper.name
+        successor.replace(wrapper)
+        return original(parent_fd, name, flags, mode, **options)
+
+    monkeypatch.setattr(reader, "_openat_file", replace_wrapper)
+    result = reader.read_tool_output_artifact(request, prepared=prepared)
+    assert result["error_code"] == "artifact_unreadable"
+    assert not result["reads_artifact_body"]
 
 
 def _hold_projection(indexes, monkeypatch):
