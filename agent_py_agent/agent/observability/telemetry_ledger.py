@@ -9,7 +9,9 @@ import math
 import os
 import re
 import stat
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -18,6 +20,8 @@ from typing import Any
 from agent_py_agent.agent.common.directory_lock import locked_private_directory
 from agent_py_agent.agent.common.nofollow_fs import (
     _LAST_APPEND_PRE_STAMP,
+    _portable_directory,
+    _supports_dir_fd,
     append_text_beneath,
     ensure_private_dir,
     last_append_pre_stamp,
@@ -52,7 +56,8 @@ TELEMETRY_RETENTION_DAYS = 30
 # 同一进程两次检查遥测封口卷到期的最短间隔秒数。
 _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS = 3600.0
 _SEALED = re.compile(r'^tool_calls\.(\d{19})\.jsonl$')
-_NEXT_RETENTION_CHECK: dict[str, float] = {}
+_NEXT_RETENTION_CHECK: OrderedDict[str, float] = OrderedDict()
+_RETENTION_CACHE_LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -78,8 +83,6 @@ def _seal_active_volume(home):
             finally:
                 os.close(descriptor)
         else:
-            from ..common.nofollow_fs import _portable_directory
-
             directory = _portable_directory(home, PARTS, create=False)
             stamp = time.time_ns()
             while (directory / f'tool_calls.{stamp:019d}.jsonl').exists():
@@ -134,7 +137,8 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
                 raise OSError('tool telemetry source changed during tail sealing; no truncation performed')
             if completed:
                 os.lseek(writer, 0, os.SEEK_END)
-                os.write(writer, b'\n')
+                if os.write(writer, b'\n') != 1:
+                    raise OSError('tool telemetry tail newline write was short; append not started')
             else:
                 sidecar = (*PARTS, '.tool_calls.jsonl.torn-' + hashlib.sha256(tail).hexdigest())
                 write_bytes_atomic_beneath(home, sidecar, tail)
@@ -157,14 +161,44 @@ def _volume_size(home, name):
         os.close(descriptor)
 
 
-# LLM: 只在原领域锁内调用；普通追加按小时跳过枚举，封卷强制检查；每次至多删除128个已封卷，永不删除活动卷或锁。
-# 函数用途: 按封卷时间和总字节数淘汰最旧遥测卷，存储错误只告警。
-def _retire_sealed_volumes(home, *, now, force):
+def _retention_due(home, *, now, force):
     key = str(home)
-    if not force and now < _NEXT_RETENTION_CHECK.get(key, 0):
-        return
-    _NEXT_RETENTION_CHECK[key] = now + _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS
+    with _RETENTION_CACHE_LOCK:
+        if not force and now < _NEXT_RETENTION_CHECK.get(key, 0):
+            return False
+        _NEXT_RETENTION_CHECK[key] = now + _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS
+        _NEXT_RETENTION_CHECK.move_to_end(key)
+        while len(_NEXT_RETENTION_CHECK) > 4096:
+            _NEXT_RETENTION_CHECK.popitem(last=False)
+        return True
+
+
+def _sync_active_directory(home):
+    descriptor = open_directory_beneath(home, PARTS)
     try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _retention_stamp(home):
+    if _supports_dir_fd():
+        descriptor = open_directory_beneath(home, PARTS)
+        try:
+            info = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+    else:
+        info = _portable_directory(home, PARTS, create=False).lstat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _retire_sealed_volumes(home, *, now, force):
+    """锁外枚举封卷；提交删除前用目录代次排除并发轮转或退休。"""
+    if not _retention_due(home, now=now, force=force):
+        return
+    try:
+        stamp = _retention_stamp(home)
         volumes = []
         for name in list_names_beneath(home, PARTS):
             match = _SEALED.fullmatch(name)
@@ -176,18 +210,20 @@ def _retire_sealed_volumes(home, *, now, force):
                 continue
             if size is not None:
                 volumes.append((int(match[1]), name, size))
-        try:
-            active = _volume_size(home, 'tool_calls.jsonl') or 0
-        except FileNotFoundError:
-            active = 0
-        total = active + sum(size for _, _, size in volumes)
-        for deleted, (stamp, name, size) in enumerate(sorted(volumes)):
-            if deleted >= 128:
-                break
-            if total <= TELEMETRY_TOTAL_MAX_BYTES and stamp / 1e9 >= now - TELEMETRY_RETENTION_DAYS * 86400:
-                break
-            unlink_file_beneath(home, (*PARTS, name))
-            total -= size
+        volumes.sort()
+        sealed_total = sum(size for _, _, size in volumes)
+        if not volumes:
+            return
+        with _lock(home):
+            if _retention_stamp(home) != stamp:
+                return
+            active = _append_stamp(home)
+            total = sealed_total + (active[2] if active else 0)
+            for stamp_ns, name, size in volumes[:128]:
+                if total <= TELEMETRY_TOTAL_MAX_BYTES and stamp_ns / 1e9 >= now - TELEMETRY_RETENTION_DAYS * 86400:
+                    break
+                unlink_file_beneath(home, (*PARTS, name))
+                total -= size
     except OSError:
         _LOGGER.warning('遥测封卷退休失败，保留其余卷待后续检查', exc_info=True)
 
@@ -416,29 +452,33 @@ class ToolTelemetryLedger:
         if not isinstance(item.args_summary, dict):
             raise ValueError("args_summary must be a dict")
         item.args_summary = _sanitize(item.args_summary)
-        line = _encode(item.to_dict())
-        encoded_len = len(line.encode('utf-8'))
+        payload = _encode(item.to_dict()).encode('utf-8')
         with _lock(self._home):
             _seal_tool_jsonl_tail_unlocked(self._home, self._verified_tail_stamp)
             before = _append_stamp(self._home)
             _LAST_APPEND_PRE_STAMP.set(None)
-            append_text_beneath(self._home, (*PARTS, "tool_calls.jsonl"), line)
+            append_text_beneath(self._home, (*PARTS, "tool_calls.jsonl"), payload)
             pre_stamp = last_append_pre_stamp()
-            after, raw_after = _append_stamp(
-                self._home, include_bytes=True, before_size=before[2] if before is not None else 0,
-            )
-            if before is not None:
-                # 元数据或增量不符只撤销加速见证，已完成的业务追加不改报失败。
-                if (after is None or after[2] - before[2] != encoded_len
-                        or (pre_stamp is not None and pre_stamp != before)):
-                    raw_after = None
-                note_owner_append(self._home, (*PARTS, 'tool_calls.jsonl'), before, after, raw_after=raw_after)
+            if (before is None or before[2] == 0) and os.rename in os.supports_dir_fd:
+                _sync_active_directory(self._home)
+            after = _append_stamp(self._home)
             self._verified_tail_stamp = after
             sealed = after is not None and after[2] >= TELEMETRY_VOLUME_MAX_BYTES
             if sealed:
                 _seal_active_volume(self._home)
                 self._verified_tail_stamp = None
-            _retire_sealed_volumes(self._home, now=time.time(), force=sealed)
+        # 索引见证是可丢弃的读侧优化。锁外只接受与锁内提交完全相同的 FD 快照。
+        if before is not None and after is not None and not sealed:
+            raw_after = None
+            if after[2] - before[2] == len(payload) and (pre_stamp is None or pre_stamp == before):
+                try:
+                    observed, snapshot = _append_stamp(self._home, include_bytes=True, before_size=before[2])
+                    if observed == after:
+                        raw_after = snapshot
+                except OSError:
+                    _LOGGER.warning('遥测追加已提交，索引见证读取失败', exc_info=True)
+            note_owner_append(self._home, (*PARTS, 'tool_calls.jsonl'), before, after, raw_after=raw_after)
+        _retire_sealed_volumes(self._home, now=time.time(), force=sealed)
         return item
 
     # LLM: 空字符串和None保持未指定口径，非空owner只匹配完全相同身份。
