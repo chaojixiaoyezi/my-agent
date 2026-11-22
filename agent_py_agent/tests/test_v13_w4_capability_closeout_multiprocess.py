@@ -121,6 +121,31 @@ def _fd_count():
     return len(os.listdir("/dev/fd"))
 
 
+def _retire_idle_run_index(workspace):
+    """关闭本夹具的运行索引代次，仍在借用的连接必须由原调用归还。"""
+    from pathlib import Path
+
+    from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db, invalidate
+    from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+
+    database = Path(workspace).absolute() / SubagentRunIndex.filename
+    counts = held_connections_by_db().get(str(database), {"in_use": 0, "idle": 0})
+    assert counts["in_use"] == 0, (database, counts)
+    invalidate(database)
+    assert str(database) not in held_connections_by_db(), database
+    return counts
+
+
+def _fd_paths():
+    from agent_py_agent.agent.io.sqlite_pool import _fd_path, _open_fds
+
+    return {fd: _fd_path(fd) for fd in _open_fds()}
+
+
+def _new_fd_paths(before, after):
+    return sorted(path for fd, path in after.items() if path and path != before.get(fd))
+
+
 @pytest.mark.parametrize("status", ["done", "cancelled"])
 def test_release_window_descriptor_balance(tmp_path, monkeypatch, status, record_property):
     with coordinated(tmp_path, monkeypatch) as case:
@@ -404,6 +429,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
         GatewayDrainRuntime(control).retain_admission(gate)
         assert coordinator_for_root(paths.root, context=paths) is not None
         context = _RecoveryContext(time.time() + 100, 3, 900, True, control, None, admission_gate=gate)
+        before_paths = _fd_paths()
         before = _fd_count()
         if unstable_observation:
             from threading import get_ident
@@ -447,10 +473,14 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
         assert recover_gateway_processing_requests_report(paths, params=context).load_errors == []
         assert repair_gateway_terminal_projections(paths, agent=control, recovery_context=context, full_scan=True)[1] == []
         assert canonical.read_bytes() == original and not path.exists()
+        fd_paths = _new_fd_paths(before_paths, _fd_paths())
+        pool = _retire_idle_run_index(locations["children"])
         delta = _fd_count() - before
-        assert delta == 0 and len(errors) == int(inject_io), {"fd_delta": delta, "io_errors": errors}
-        write_json_file_atomic(root / "native-recovery.json", {"report": asdict(report), "fd_delta": delta,
-                                                             "io_errors": errors, "p2_rejections": p2_rejections})
+        fds = {"fd_delta": delta, "io_errors": errors, "prior_paths": fd_paths, "retired_pool": pool}
+        assert delta == 0 and len(errors) == int(inject_io), fds
+        write_json_file_atomic(root / "native-recovery.json", {
+            "report": asdict(report), "p2_rejections": p2_rejections, **fds,
+        })
 
 
 def test_child_snapshot_io_failure_keeps_success_and_unconfirmed_proof(tmp_path, monkeypatch):
@@ -745,6 +775,7 @@ def _default_cold_resume(root, inject_io):
         return original(path, payload)
 
     service.write_private_json_file_atomic = write
+    before_paths = _fd_paths()
     before = _fd_count()
     with gateway_turn_transition(paths, rid):
         proof["acknowledged"] = _reconcile_capability_closeout(Path(locations["workspace"]), proof,
@@ -754,9 +785,12 @@ def _default_cold_resume(root, inject_io):
     context = _RecoveryContext(time.time() + 100, 3, 900, True, None, None)
     report = recover_gateway_processing_requests_report(paths, params=context)
     assert report.load_errors == [] and (paths.terminal / path.name).is_file(), report
+    fd_paths = _new_fd_paths(before_paths, _fd_paths())
+    pool = _retire_idle_run_index(locations["workspace"])
     delta = _fd_count() - before
-    assert delta == 0 and len(errors) == int(inject_io), {"fd_delta": delta, "io_errors": errors}
-    write_json_file_atomic(root / "component-recovery.json", {"report": asdict(report), "fd_delta": delta, "io_errors": errors})
+    fds = {"fd_delta": delta, "io_errors": errors, "prior_paths": fd_paths, "retired_pool": pool}
+    assert delta == 0 and len(errors) == int(inject_io), fds
+    write_json_file_atomic(root / "component-recovery.json", {"report": asdict(report), **fds})
 
 
 @pytest.mark.parametrize("inject_io", [False, True])

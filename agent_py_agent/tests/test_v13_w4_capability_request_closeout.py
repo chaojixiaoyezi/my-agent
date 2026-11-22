@@ -501,7 +501,14 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     assert len(calls) == 2 and not tuple(paths.processing.glob("*.json"))
     assert not restarted.conversation_store.threads.require(thread.thread_id).active_task_ids
     assert terminal.read_bytes() == saved
-    # GC及后台扫描有有限收尾时间；只用收敛后的同一快照判决，不再另采一次含瞬态目录FD的总数。
-    # 身份集合仍严格零新增，持续存活的文件或目录FD不能被1-FD宽限掩盖。
+    from agent_py_agent.tests.test_v13_w4_capability_closeout_multiprocess import (
+        _retire_idle_run_index,
+    )
+
+    # 两代夹具使用同一运行索引。原 worker 已 join，只退役该库的空闲连接。
+    workspace = restarted.subagents.workspace
+    assert workspace == agent.subagents.workspace
+    _retire_idle_run_index(workspace)
+    # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)
