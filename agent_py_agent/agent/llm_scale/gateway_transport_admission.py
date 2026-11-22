@@ -14,6 +14,7 @@ from pathlib import Path
 from ..common.json_io import (
     _locked_file_path,
     locked_json_path,
+    shared_json_file_lock,
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
@@ -141,7 +142,7 @@ class _ProbeCursor:
 def _try_slot(root: Path, cursor):
     signature, row = _capacity_snapshot(root)
     # 每轮至多4个OS槽操作；配置锁内不解析文件、不随capacity全扫。
-    with locked_json_path(root / 'capacity.json', blocking=False):
+    with shared_json_file_lock(root / 'capacity.json', blocking=False):
         if _capacity_signature(root) != signature:
             raise BlockingIOError('Gateway模型容量已切换，重新读取正式配置')
         if row['limit'] == 0:
@@ -156,12 +157,14 @@ def _try_slot(root: Path, cursor):
     return None
 
 
-def acquire(deadline: float, notify=None):
-    if not configured():
+def acquire(deadline: float, notify=None, *, before_probe=None, accept=None):
+    """探测物理槽；若端点不能同步接纳，先归还暂获的槽再等待。"""
+    if not configured() and before_probe is None:
         return None
     from ..backends.errors import ProviderQueueTimeoutError
     from ..concurrency.interrupt import is_interrupted, wait_interruptibly
-    root = Path(os.environ[_BINDING_ENV])
+    location = os.environ.get(_BINDING_ENV)
+    root = Path(location) if location else None
     started = time.monotonic()
     announced = False
     cursor = _ProbeCursor()
@@ -172,17 +175,27 @@ def acquire(deadline: float, notify=None):
             raise InterruptedError('Gateway模型运输排队被停止；尚未发送，不重放此前工具')
         if time.monotonic() >= deadline:
             raise ProviderQueueTimeoutError('GATEWAY_LLM_CAPACITY_WAIT_TIMEOUT: Gateway模型运输槽已满；本次尚未发送，请稍后继续，禁止重放已完成工具')
+        if before_probe is not None:
+            before_probe()
+        if is_interrupted():
+            raise InterruptedError('Gateway模型运输排队被停止；尚未发送')
+        if time.monotonic() >= deadline:
+            continue
         try:
-            lease = _try_slot(root, cursor)
+            lease = _try_slot(root, cursor) if root is not None else False
         except BlockingIOError:
             lease = None
-        if lease is False:
-            return None
         if lease is not None:
-            if is_interrupted():
-                lease.release()
-                raise InterruptedError('Gateway模型运输获槽前被停止；尚未发送')
-            return lease
+            admitted = False
+            try:
+                if is_interrupted():
+                    raise InterruptedError('Gateway模型运输获槽前被停止；尚未发送')
+                if time.monotonic() < deadline and (accept is None or accept()):
+                    admitted = True
+                    return None if lease is False else lease
+            finally:
+                if not admitted and lease is not False:
+                    lease.release()
         if not announced and time.monotonic() - started >= 2 and callable(notify):
             notify({'phase': 'waiting', 'admission_wait_reason': 'gateway_llm_capacity',
                     'wait_seconds': round(time.monotonic() - started, 3)})

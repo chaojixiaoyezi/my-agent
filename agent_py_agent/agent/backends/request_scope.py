@@ -48,6 +48,7 @@ class _QueueTicket:
     granted: bool = False
     released: bool = False
     queued_at: float | None = None
+    joint: bool = False
 
 
 # LLM: 状态只在 request_scope._LOCK 下改变；额度冲突取较小值直到端点排空，避免跨 owner 配置抬高上限。
@@ -103,16 +104,83 @@ def acquire_provider_request(request: object, notify=None) -> ProviderLease | No
     if not shared.configured():
         return _acquire_endpoint_request(request, notify)
     deadlines = (time.monotonic() + PROVIDER_QUEUE_TIMEOUT_SECONDS,
-                 _DEADLINE.get(), getattr(request, 'deadline', None))
+                 _DEADLINE.get(), getattr(request, "deadline", None))
     deadline = min(value for value in deadlines if value is not None)
-    local = _acquire_endpoint_request(request, notify)
-    try:
+    limit = max(0, int(getattr(request, "provider_max_concurrent_requests", 0)))
+    key = _endpoint_key(request) if limit else None
+    if key is None:
         lease = shared.acquire(deadline, notify)
+        return _CombinedProviderLease(None, lease) if lease is not None else None
+
+    from ..concurrency.interrupt import is_interrupted, register_interrupt_wakeup
+
+    ticket = _QueueTicket(_OWNER.get(), joint=True)
+    _enqueue_ticket(key, ticket, limit)
+    started = time.monotonic()
+    announced = False
+    phase = "cancelled"
+
+    def wait_until_eligible():
+        nonlocal announced
+        while True:
+            if _joint_endpoint_ready(key, ticket, deadline):
+                announced = _announce_wait(notify, time.monotonic() - started, announced)
+                return
+            announced = _announce_wait(notify, time.monotonic() - started, announced)
+            next_notice = deadline if announced else started + PROVIDER_QUEUE_NOTICE_SECONDS
+            ticket.wake.wait(max(0, min(deadline, next_notice) - time.monotonic()))
+
+    lease = None
+    try:
+        with register_interrupt_wakeup(ticket.wake):
+            lease = shared.acquire(deadline, before_probe=wait_until_eligible,
+                                   accept=lambda: _commit_joint_endpoint(key, ticket, deadline))
+        if is_interrupted():
+            raise InterruptedError("模型接口获槽前被用户停止，尚未发送")
+        if time.monotonic() >= deadline:
+            raise _queue_timeout()
+        local = ProviderLease(key, ticket)
+        phase = "admitted"
         return _CombinedProviderLease(local, lease) if lease is not None else local
     except BaseException:
-        if local is not None:
-            local.release()
+        try:
+            if lease is not None:
+                lease.release()
+        finally:
+            _drop_ticket(key, ticket)
         raise
+    finally:
+        if _announce_wait(notify, time.monotonic() - started, announced):
+            _queue_notice(notify, phase, time.monotonic() - started)
+
+
+def _joint_endpoint_ready(key, ticket, deadline):
+    from ..concurrency.interrupt import is_interrupted
+
+    if is_interrupted():
+        raise InterruptedError("模型接口排队已被用户停止")
+    with _LOCK:
+        _drain_deferred_releases()
+        if time.monotonic() >= deadline:
+            raise _queue_timeout()
+        state = _INFLIGHT[key]
+        ready = _eligible_ticket(state) is ticket
+        if not ready:
+            ticket.wake.clear()
+    if is_interrupted():
+        raise InterruptedError("模型接口排队已被用户停止")
+    return ready
+
+
+def _commit_joint_endpoint(key, ticket, deadline):
+    with _LOCK:
+        _drain_deferred_releases()
+        state = _INFLIGHT[key]
+        if time.monotonic() >= deadline or _eligible_ticket(state) is not ticket:
+            return False
+        _grant_ticket(state, ticket)
+        _grant_waiters(state)
+        return True
 
 
 # LLM: 默认零在任何锁/身份/等待操作前返回；申请失败只撤本票据，授予与取消交错也不能丢名额。
@@ -170,7 +238,7 @@ def _enqueue_ticket(key, ticket: _QueueTicket, limit: int) -> None:
         state = state or _EndpointQueue(limit)
         state.limit = min(state.limit, limit)
         waiting = sum(_waiter_count(row) for row in _INFLIGHT.values())
-        if state.active >= state.limit and waiting >= PROVIDER_QUEUE_MAX_WAITER_COUNT:
+        if waiting >= PROVIDER_QUEUE_MAX_WAITER_COUNT and (ticket.joint or state.active >= state.limit or state.owners):
             raise _queue_timeout()
         _INFLIGHT[key] = state
         state.owners.setdefault(ticket.owner, deque()).append(ticket)
@@ -181,17 +249,31 @@ def _enqueue_ticket(key, ticket: _QueueTicket, limit: int) -> None:
 
 # LLM: 调用方必须持唯一锁；同 owner 内 pop 左端，上一 owner 仍有积压时优先让另一 owner 接棒。
 # 函数用途: 按用户轮转填满可用名额，并唤醒获准的请求线程。
+def _eligible_ticket(state: _EndpointQueue) -> _QueueTicket | None:
+    if not state.owners or state.active >= state.limit:
+        return None
+    owner = next((owner for owner in state.owners if owner != state.last_owner), next(iter(state.owners)))
+    return state.owners[owner][0]
+
+
+def _grant_ticket(state: _EndpointQueue, ticket: _QueueTicket) -> None:
+    queue = state.owners.pop(ticket.owner)
+    assert queue.popleft() is ticket
+    if queue:
+        state.owners[ticket.owner] = queue
+    state.last_owner = ticket.owner
+    state.active += 1
+    ticket.granted = True
+    ticket.wake.set()
+
+
 def _grant_waiters(state: _EndpointQueue) -> None:
-    while state.owners and state.active < state.limit:
-        owner = next((owner for owner in state.owners if owner != state.last_owner), next(iter(state.owners)))
-        queue = state.owners.pop(owner)
-        ticket = queue.popleft()
-        if queue:
-            state.owners[owner] = queue
-        state.last_owner = owner
-        state.active += 1
-        ticket.granted = True
-        ticket.wake.set()
+    while (ticket := _eligible_ticket(state)) is not None:
+        if ticket.joint:
+            # 等待者只有探测权限；全局槽尚未证实时端点不计占用。
+            ticket.wake.set()
+            return
+        _grant_ticket(state, ticket)
 
 
 # LLM: granted 与 released 在同一锁下裁决；先排空 GC 延迟归还，再撤销本票据，不触碰其它 owner 权限。
