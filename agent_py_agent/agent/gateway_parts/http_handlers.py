@@ -1196,7 +1196,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         # 函数用途: 原子写入已冻结输入，保持旧JSON格式与队列路径，不产生另一份receipt。
         def commit(prepared):
             with reserve_gateway_inbox(server.paths, prepared, source="request"):
-                write_json_file_atomic(pending_path, prepared, sort_keys=False)
+                write_json_file_atomic(pending_path, prepared, sort_keys=False, durability="admission")
             bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
             return prepared
 
