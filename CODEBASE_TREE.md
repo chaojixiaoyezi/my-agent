@@ -27,7 +27,8 @@ agent_py_agent/agent/
 `-- subagents/services/persistence/owner_capacity.py          # owner 跨工作区容量预留及回收核验
 agent_py_agent/tests/
 |-- test_b19_ready_metadata_probes.py                        # 核实就绪快照的元数据访问次数和读取期间换代
-`-- test_background_dispatch_history_retention.py            # 验证真实子进程退出和已完成派发历史的内存上限
+|-- test_background_dispatch_history_retention.py            # 验证真实子进程退出和已完成派发历史的内存上限
+`-- test_operation_index_maintenance_cli.py                  # 运行真实维护命令并校验超前版本库的无写入错误回执
 ```
 
 ## 2026-11-19 记忆系统第一波收口（Memory Wave-1：S1–S5）
