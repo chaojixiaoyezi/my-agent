@@ -848,6 +848,7 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 
     @contextmanager
     def hold_project_creation(manager):
@@ -855,6 +856,8 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
 
         def hold():
             with manager.creation_guard():
+                if inventory == "pending":
+                    index.mark_pending(child, task=manager.load(child))
                 acquired.set()
                 release.wait(20)
 
@@ -878,14 +881,15 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
     write_json_file_atomic(inbox, {"id": request_id, "kind": "ask", "goal": "parent turn", "user_id": "local-agent"})
     claim = claim_request(paths, inbox)
     assert claim is not None
+    assert GatewayTaskBindingWriter(
+        claim.path, request_id, execution_attempt_id=claim.execution_attempt_id,
+    ).bind_runtime_authority({"invocation_run_id": request_id, "task_id": request_id,
+                             "run_id": "test-run", "agent_run_id": "test-agent-run", "attempt_id": "test-attempt"})
     assert agent.subagents is not None
     foreign_child, _ = _blocked(agent, "unrelated-parent")
     index = agent.subagents.persistence.run_index
     if inventory != "empty":
         child, original_request = _blocked(agent, request_id)
-    if inventory == "pending":
-        index.mark_pending(child, task=agent.subagents.load(child))
-        assert agent.subagents.list_runs_for_root_report(request_id).pending_ids == [child]
     terminal_path = paths.terminal / claim.path.name
     finished = Event()
     errors = []
@@ -899,6 +903,8 @@ def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_p
             finished.set()
 
     with hold_project_creation(agent.subagents):
+        if inventory == "pending":
+            assert agent.subagents.list_runs_for_root_report(request_id).pending_ids == [child]
         worker = Thread(target=finish, daemon=True)
         worker.start()
         assert finished.wait(5), "parent completion waited for the held creation guard"
