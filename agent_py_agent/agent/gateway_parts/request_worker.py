@@ -2537,7 +2537,6 @@ def _finish_claimed_gateway_request(
     expected_execution_attempt_id: str = "",
     expected_lease_epoch: int = 0,
 ) -> None:
-    response.pop("_provider_closeout_deadline_mono", None)
     _finish_claimed_gateway_request_impl(
         paths, processing_path, request_id, response,
         conversation_store=conversation_store, execution_agent=execution_agent,
@@ -2548,6 +2547,8 @@ def _finish_claimed_gateway_request(
 
 class _TerminalCloseoutIntentUnavailable(RuntimeError):
     """原结果已返回，但发布收尾责任失败；调度器不得以新错误终答覆盖它。"""
+
+    error_code = "GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE"
 
 
 def _finish_claimed_gateway_request_impl(
