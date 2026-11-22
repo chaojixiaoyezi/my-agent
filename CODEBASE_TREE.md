@@ -3249,6 +3249,7 @@ agent_py_agent/
 |   |-- home_runtime_commands.py        # owner home 状态、daily/task workspace/index 维护命令
 |   |-- admin_identity_commands.py      # 本机 admin-password set/status/clear 与 admin-identities list/remove（仅 local/main 配置）
 |   |-- gateway_process.py              # gateway 进程入口
+|   |-- gateway_status_command.py       # `my-agent gateway status` 轻量入口：只读 pid/state/heartbeat 快照，不加载 Gateway 服务端栈
 |   |-- gateway_host_guard.py           # 托管标记：Gateway 托管的工具进程不能停止或重启托管自己的 Gateway
 |   |-- gateway_restart_handover.py     # 安全重启进程接线：服务循环排空、接班进程或退出码 75、启动时续跑与通知
 |   |-- gateway_lane_retry.py           # 后台 owner/thread 配置等待、环境故障与额度用完暂停（指纹变化或 60→900 秒探测放行）与普通冷却；有界、线程安全、不另存任务状态

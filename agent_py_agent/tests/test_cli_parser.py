@@ -425,7 +425,7 @@ class TestParserDefaults:
 
 
 def test_builtin_gateway_status_skips_configured_plugin_factory(tmp_path, monkeypatch, capsys):
-    from agent_py_agent.cli import gateway_process
+    from agent_py_agent.cli import gateway_process, gateway_status_command
     from agent_py_agent.cli.parser import main
 
     receipt = tmp_path / "plugin-called"
@@ -450,7 +450,8 @@ def test_builtin_gateway_status_skips_configured_plugin_factory(tmp_path, monkey
     monkeypatch.syspath_prepend(str(tmp_path))
     status = MagicMock(return_value=0)
     start = MagicMock(return_value=0)
-    monkeypatch.setattr(gateway_process, "cmd_gateway_status", status)
+    # RF-W6：status 路由直达轻量模块（不再经 gateway_process）。
+    monkeypatch.setattr(gateway_status_command, "cmd_gateway_status", status)
     monkeypatch.setattr(gateway_process, "cmd_gateway_start", start)
 
     root_args = ["--config", str(config), "--plain"]

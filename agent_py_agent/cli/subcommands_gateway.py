@@ -240,7 +240,8 @@ def _add_gateway_service_subcommands(gateway_sub):
 
 def _add_gateway_status_subcommand(gateway_sub):
     gateway_status = gateway_sub.add_parser("status", help="查看 gateway 状态")
-    gateway_status.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_status"))
+    # RF-W6：只读状态走轻量模块，不导入 gateway_process/gateway_loops 等服务端栈。
+    gateway_status.set_defaults(func=deferred_cli_handler(".gateway_status_command", "cmd_gateway_status"))
 
 
 def _gateway_subparsers(sub):
