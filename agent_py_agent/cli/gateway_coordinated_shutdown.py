@@ -72,6 +72,7 @@ def cleanup_coordinator_resources(request):
     if request.http_server is not None:
         request.http_server.stop()
     alive = _join_original_loops(request)
+    api._join_owner_capacity_maintenance(context, alive)
     complete, blockers, worker_error = _assess_coordinator_resources(
         request, runtime, worker_error=worker_error, producer_error=producer_error, alive_threads=alive,
     )

@@ -1652,7 +1652,7 @@ def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
     owner = Path(home.owner_home_dir).resolve()
     try:
         projects = registered_owner_creation_workspaces(home)
-    except OwnerCapacityUnavailable:
+    except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable):
         return {"after_project": cursor, "examined": 0, "retired": 0, "registration_unavailable": True}
     projects = tuple(project for project in projects if project.is_relative_to(owner))
     ordered = sorted(projects, key=lambda project: (str(project) <= cursor, str(project)))

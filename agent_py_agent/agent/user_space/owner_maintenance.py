@@ -1315,8 +1315,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         from ..conversation.agent_activity import maintain_registered_creation_roots
         from ..subagents.services.persistence.owner_capacity import maintain_owner_capacity
 
-        maintain_owner_capacity(home)
         if _retention_policy_missing(retention):
+            maintain_owner_capacity(home)
             return
 
         prior = previous.get('storage_maintenance', {}).get('creation_root_retirement', {})
@@ -1329,6 +1329,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                                                       deadline=time.monotonic() + 0.040, limit=24)
 
         state['creation_root_retirement'] = commit_transition(step) if coordinator else step()
+        # 先完成本拍的已提交读取，再唤醒同一库存库的维护写者。
+        maintain_owner_capacity(home)
 
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
     if isinstance(home, MyAgentHomePaths) and not home.owner_id:

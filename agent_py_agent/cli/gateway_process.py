@@ -832,6 +832,17 @@ def _flush_decision_reach_counts(request: GatewayRunCleanupRequest) -> None:
 # 函数用途: Gateway 停止时收尾三条循环、结清在途模型调用、清理 pid/停止请求并写出是否完整排空的状态。
 # LLM: Count0必须同时核原loop、准确后台片finally与物理模型退出；两秒耗尽保incomplete，不关闭TaskLink或独立资源。
 # 函数用途: 汇总本次真实服务收尾，后台未退或未结时不能仅凭循环结束签排空。
+def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
+    home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
+    if home_root is not None:
+        from ..agent.subagents.services.persistence.owner_capacity import (
+            shutdown_owner_capacity_maintenance,
+        )
+
+        if not shutdown_owner_capacity_maintenance(home_root, timeout=_NONBLOCKING_DRAIN_SECONDS):
+            alive_threads.append("subagent-owner-capacity")
+
+
 def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, object]:
     """Drain original loops and owned execution slices without cancelling durable tasks."""
     if getattr(request.context, "control_plane", None) is not None:
@@ -853,6 +864,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     if request.http_server:
         request.http_server.stop()
     alive_threads = _join_gateway_loops(request)
+    _join_owner_capacity_maintenance(request.context, alive_threads)
     background_blockers = background.wait() if background is not None else []
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.conversation.background_shutdown import model_shutdown_blockers
