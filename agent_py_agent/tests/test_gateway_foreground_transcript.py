@@ -288,7 +288,10 @@ def test_submitted_steering_is_replayable_before_consumption(tmp_path):
 
     events = read_background_transcript_events(agent, thread_id=thread.thread_id, after=0)["events"]
     kinds = [item.get("kind") for item in events]
-    assert "active_turn_input_submitted" in kinds
+    assert kinds.count("active_turn_input_submitted") == 1
+    submitted = next(item for item in events if item.get("kind") == "active_turn_input_submitted")
+    assert submitted["payload"]["provider_call_id"] == "call-7"
+    assert "user_message" not in kinds  # 历史专用行不能重复广播。
     assert "active_turn_input_consumed" not in kinds  # 未确认前不得出现消费事件
 
     runtime = TuiRuntime("observer")

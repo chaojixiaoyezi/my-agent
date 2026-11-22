@@ -32,11 +32,24 @@ class GatewayForegroundTranscriptSink(BackgroundTranscriptSink):
         self._closed = False
         self._prepared = False
 
-    def _event(self, kind: str, phase: str, block_id: str, payload: Mapping[str, object]) -> None:
+    def _event(
+        self,
+        kind: str,
+        phase: str,
+        block_id: str,
+        payload: Mapping[str, object],
+        *,
+        thinking_archive: str = "",
+        withhold_record: bool = False,
+        live: bool = True,
+    ) -> None:
         # bg-main 只是显示编号；明确恢复事实随检查点持久化，环形流丢失后仍可交接显示。
         if self._gateway_recovery is not None:
             payload = {**payload, "gateway_recovery": dict(self._gateway_recovery)}
-        super()._event(kind, phase, block_id, payload)
+        super()._event(
+            kind, phase, block_id, payload, thinking_archive=thinking_archive,
+            withhold_record=withhold_record, live=live,
+        )
 
     # LLM: 只校验 exact 宿主关联；任务晋升不能把旧 task 冻结在显示流里，也不允许冲突事件跨会话投递。
     # 函数用途: 跟随本请求真实 task 绑定；畸形或不匹配时停止本次显示更新，不改变运行状态。
