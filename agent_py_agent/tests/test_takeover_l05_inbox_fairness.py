@@ -24,6 +24,14 @@ def _payload(request_id, owner, text="synthetic"):
     return {"id": request_id, "user_id": owner, "goal": text, "status": "pending"}
 
 
+def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
+    policy = GatewayInboxPolicy(10, 20, 1000, 2500)
+    configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)
+    default = gateway_paths_from_root(tmp_path)
+    assert vars(configured) == vars(default)
+    assert configured.inbox_policy is policy
+
+
 def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(4, 6, 0, 0))
     ensure_gateway_folders(paths)

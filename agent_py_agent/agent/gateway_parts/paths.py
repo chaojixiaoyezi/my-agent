@@ -21,10 +21,19 @@ if TYPE_CHECKING:
     from .inbox_fairness import GatewayInboxPolicy
 
 
+class _GatewayInboxPolicySlot:
+    # C/W 原路径认证使用 vars(paths) 复核规范目录。运行策略不属于路径身份。
+    __slots__ = ("_inbox_policy",)
+
+    @property
+    def inbox_policy(self) -> GatewayInboxPolicy | None:
+        return getattr(self, "_inbox_policy", None)
+
+
 # LLM: 新角色位置用只读属性派生，保原构造字段兼容；任何路径不等于执行身份。
 # 类用途: 保存同一Gateway根的规范文件地址，监护状态独立于业务状态。
 @dataclass
-class GatewayPaths:
+class GatewayPaths(_GatewayInboxPolicySlot):
 
     root: Path
     pid: Path
@@ -39,7 +48,6 @@ class GatewayPaths:
     failed: Path
     responses: Path
     history: Path
-    inbox_policy: GatewayInboxPolicy | None = None
 
     # LLM: 只定位原独立supervisor.pid，不得作为Gateway本体或ready来源。
     # 函数用途: 返回监护者自己的进程记录位置。
@@ -110,7 +118,7 @@ def gateway_paths_from_root(root: Path, *, inbox_policy: GatewayInboxPolicy | No
 
         inbox_policy = GatewayInboxPolicy.from_config(AgentConfig)
     root = _canonical_gateway_root(Path(root))
-    return GatewayPaths(
+    paths = GatewayPaths(
         root=root,
         pid=root / "gateway.pid",
         adapter_pid=root / "adapter.pid",
@@ -124,8 +132,9 @@ def gateway_paths_from_root(root: Path, *, inbox_policy: GatewayInboxPolicy | No
         failed=root / "requests" / "failed",
         responses=root / "responses",
         history=root / "gateway_requests.jsonl",
-        inbox_policy=inbox_policy,
     )
+    paths._inbox_policy = inbox_policy
+    return paths
 
 
 def _canonical_gateway_root(root: Path) -> Path:
