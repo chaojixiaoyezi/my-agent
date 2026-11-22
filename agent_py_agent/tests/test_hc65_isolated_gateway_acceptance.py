@@ -81,9 +81,9 @@ def _child(command, directory, *, stdin=None, stdout=None, env, name):
 def _signal_and_wait(process, directory, sig, *, after_signal=None, pump=None):
     started = time.monotonic()
     process.send_signal(sig)
-    if after_signal is not None:
-        after_signal()
     try:
+        if after_signal is not None:
+            after_signal()
         deadline = started + 8
         if pump is not None:
             # 真实终端会一直读取输出。等待期间继续抽取 master，给子进程留出刷新与复位空间。
@@ -515,7 +515,22 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             _event(evidence, event="inflight_before_signal", request_id=reply.get("request_id"))
 
             def release_response():
-                time.sleep(0.15)
+                stop_request = state_path.with_name("gateway_stop.request")
+
+                def observed_signal():
+                    if not stop_request.is_file():
+                        return None
+                    payload = json.loads(stop_request.read_text())
+                    signal_fact = payload.get("signal", {})
+                    if signal_fact.get("pid") == process.pid and signal_fact.get("name") == "SIGTERM":
+                        return signal_fact
+                    return None
+
+                mark = _wait_until(observed_signal, timeout=2)
+                _event(evidence, event="gateway_signal_observed", signal=mark)
+                # 等原 Gateway 主循环有机会消费停止标记，避免仅测到信号处理前已经返回的调用。
+                time.sleep(0.30)
+                _event(evidence, event="local_model_released", released_at=time.time())
                 delivered.set()
 
             assert _signal_and_wait(process, evidence, signal.SIGTERM, after_signal=release_response) == 0
@@ -534,6 +549,7 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             assert canonical["request_id"] == receipt["id"] == confirmation["request_id"] == request_id
             assert canonical[TERMINAL_COMMIT_TOKEN] == confirmation[TERMINAL_COMMIT_TOKEN]
             assert canonical[TERMINAL_COMMIT_TOKEN]
+            assert canonical["status"] == receipt["status"] == "done", receipt
             assert canonical["terminal_response"]["response"].strip() == receipt["response"].strip() == response_text
             assert canonical["terminal_response"]["ok"] and receipt["ok"], receipt
         finally:
