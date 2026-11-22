@@ -720,6 +720,22 @@ def test_available_reuse_never_scans_history(business_host, monkeypatch):
         assert result.metadata["background_agent"]["identity_revision"] == view["revision"]
 
 
+def test_complete_retirement_task_proof_invalidates_when_new_work_is_admitted(business_host):
+    from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
+
+    service, host, actor, view = worker(business_host)
+    store = host.conversation_store
+    thread = store.threads.require(view["agent_id"])
+    ready_index(store)
+    assert identity_outstanding(host, thread, stop_on_first_task=True) == ([], [])
+    task_id = service.assign({"agent_id": thread.thread_id, "space_id": view["space_id"], "instruction": "new work"},
+                             actor=actor, idempotency_key="admitted-after-proof")["task_id"]
+    result = retire(service, actor, view)
+    assert result["agent"]["identity_state"] == "retiring"
+    assert task_id in result["outstanding_refs"]
+    assert store.session_tasks.require(task_id).status == "queued"
+
+
 def test_real_cursor_expiry_does_not_merge_snapshots(business_host, monkeypatch):
     from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
     _, host, actor, view = worker(business_host)
