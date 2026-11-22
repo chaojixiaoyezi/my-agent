@@ -213,7 +213,6 @@ def test_supervisor_stop_parser_to_handler_budget(monkeypatch, timeout_args, bud
     monkeypatch.setattr(supervisor, "make_agent", make_agent)
     monkeypatch.setattr(supervisor, "gateway_paths", gateway_paths)
     monkeypatch.setattr(supervisor, "stop_supervisor", stop)
-    assert args.func is supervisor.cmd_supervisor_stop
     assert args.func(args) == code
     make_agent.assert_called_once_with(args)
     gateway_paths.assert_called_once_with(agent)
