@@ -134,7 +134,9 @@ def test_cold_model_does_not_open_other_domains(tmp_path, monkeypatch, route, op
                 assert (result["kind"], result["status"], result["disposition"]) == ("status", "control", "system_command")
                 assert "read_view" in result and not ({"operation_id", "receipt_id", "control_state"} & result.keys())
                 if result["ok"]:
-                    assert result["read_view"]["state"] == "ready"
+                    view = result["read_view"]
+                    assert view["coverage"] == "partial" and view["state"] == "stale"
+                    assert view["generation"] > 0 and view["applied_seq"] == 0
                     assert result["request_id"] == "" and result["task_status"]["state"] == "idle"
                     assert result["task_status"]["queued_count"] == 0
                     break
