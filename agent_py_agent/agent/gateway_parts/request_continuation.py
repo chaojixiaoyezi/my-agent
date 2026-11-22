@@ -248,8 +248,9 @@ class GatewayRequestContinuations:
 
     def __init__(self, executor, *, max_running=None, max_owner_running=None, ready_executor=None,
                  max_ready_running=1, subscribe_parked=None) -> None:
-        for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running),
-                            ("max_ready_running", max_ready_running)):
+        if type(max_ready_running) is not int or max_ready_running <= 0:
+            raise ValueError("max_ready_running 必须为正整数")
+        for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running)):
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} 必须是正整数或 None")
         self._executor = executor
