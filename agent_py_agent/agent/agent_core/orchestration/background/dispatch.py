@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from contextvars import Context
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,6 +26,8 @@ from ..dispatch.params import DispatchExecutionPlan, DispatchParams
 from ..dispatch.tool_helpers import _dispatch_capability_config
 
 _BACKGROUND_LAUNCH_PREFIX = "subagent-start-"
+_BACKGROUND_DISPATCH_HISTORY_LIMIT = 64
+_BACKGROUND_DISPATCH_REGISTRY_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -502,20 +505,10 @@ def _reap_background_process(agent, launch_id: str, process: subprocess.Popen) -
     except Exception as exc:
         returncode = None
         error = f"{type(exc).__name__}: {exc}"
-    registry = getattr(agent, "_background_subagent_dispatches", None)
-    if not isinstance(registry, dict):
-        return returncode
-    item = dict(registry.get(launch_id) or {})
-    item.update(
-        {
-            "status": "finished" if returncode == 0 else "failed",
-            "returncode": returncode,
-            "finished_at": time.time(),
-        }
-    )
+    terminal = {"status": "finished" if returncode == 0 else "failed", "returncode": returncode}
     if error:
-        item["reap_error"] = error
-    registry[launch_id] = item
+        terminal["reap_error"] = error[:512]
+    _remember_background_completion(agent, launch_id, terminal)
     return returncode
 
 
@@ -699,26 +692,47 @@ def _restore_background_backend_override(
 
 
 def _remember_background_dispatch(agent, launch_id: str, run_ids: list[str], thread_name: str) -> None:
-    registry = getattr(agent, "_background_subagent_dispatches", None)
-    if not isinstance(registry, dict):
-        registry = {}
-        agent._background_subagent_dispatches = registry
-    registry[launch_id] = {
-        "run_ids": list(run_ids),
-        "thread_name": thread_name,
-        "status": "running",
-        "started_at": time.time(),
-    }
+    with _BACKGROUND_DISPATCH_REGISTRY_LOCK:
+        registry = getattr(agent, "_background_subagent_dispatches", None)
+        if not isinstance(registry, dict):
+            registry = {}
+            agent._background_subagent_dispatches = registry
+        registry[launch_id] = {
+            "run_ids": list(run_ids),
+            "thread_name": thread_name,
+            "status": "running",
+            "started_at": time.time(),
+        }
 
 
 def _remember_background_result(agent, launch_id: str, result: dict[str, object]) -> None:
-    registry = getattr(agent, "_background_subagent_dispatches", None)
-    if not isinstance(registry, dict):
-        return
-    item = dict(registry.get(launch_id) or {})
-    status = "finished" if result.get("ok") is True else "failed"
-    item.update({"status": status, "result": result, "finished_at": time.time()})
-    registry[launch_id] = item
+    _remember_background_completion(
+        agent, launch_id, {"status": "finished" if result.get("ok") is True else "failed"},
+    )
+
+
+def _remember_background_completion(agent, launch_id: str, terminal: dict[str, object]) -> None:
+    # 子进程与线程收尾共享有限诊断历史。运行中的派工不进入淘汰队列。
+    with _BACKGROUND_DISPATCH_REGISTRY_LOCK:
+        registry = getattr(agent, "_background_subagent_dispatches", None)
+        if not isinstance(registry, dict):
+            return
+        history = getattr(agent, "_completed_background_dispatches", None)
+        if history is None:
+            history = OrderedDict()
+            agent._completed_background_dispatches = history
+        previous = registry.get(launch_id, {})
+        registry[launch_id] = {
+            **{key: previous[key] for key in ("thread_name", "started_at") if key in previous},
+            **terminal,
+            "finished_at": time.time(),
+        }
+        history[launch_id] = None
+        history.move_to_end(launch_id)
+        while len(history) > _BACKGROUND_DISPATCH_HISTORY_LIMIT:
+            oldest, _ = history.popitem(last=False)
+            if registry.get(oldest, {}).get("status") != "running":
+                registry.pop(oldest, None)
 
 
 def _auto_start_dispatch_args(
