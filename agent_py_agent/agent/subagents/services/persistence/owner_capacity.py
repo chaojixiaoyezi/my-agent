@@ -38,7 +38,7 @@ from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable
 _OWNER_RESERVATION_LEASE_SECONDS = 300
 # owner 预留短事务等待 owner 锁的上限；超时按账本忙碌拒绝，本批未启动。
 _OWNER_CAPACITY_LOCK_WAIT_SECONDS = 5
-# 一次统计最多读取的项目子代理索引数；超出按容量状态不可读拒绝，绝不把没数到的项目当零。
+# 库存维护每次提交固定页，过期核验也有独立的单轮上限。
 _MIGRATION_PAGE = 64
 _RECLAIM_BATCH = 16
 logger = logging.getLogger(__name__)
@@ -708,24 +708,28 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
     if not isinstance(reservation, OwnerCapacityReservation):
         return False
     try:
+        expected = _read_ledger(reservation.directory)["reservations"].get(reservation.reservation_id)
+        if expected is None:
+            return False
+        path = Path(reservation.workspace)
+        local = (manager.persistence.run_index if manager is not None and _workspace_key(manager.workspace) == str(path)
+                 else SubagentRunIndex(path, read_only=True))
+        with _CapacityIndex(reservation.directory, read_only=True).committed() as db:
+            db.execute("BEGIN")
+            _require_owner_coverage(db, (reservation.workspace, _index_generation(local)))
+            known = _known_ids(db, reservation.workspace, expected["run_ids"], settled=True)
+            if _known_ids(db, reservation.workspace, expected["run_ids"]) != known:
+                return False
+        if _unindexed_locators(path, expected["run_ids"], known):
+            return False
+        # token 持有者已离开创建门，核验在 owner 短锁外，与过期方靠原 row CAS 竞争。
         with _owner_transaction(reservation.directory):
             ledger = _read_ledger(reservation.directory)
-            row = ledger["reservations"].get(reservation.reservation_id)
-            if row is None:
-                return False
-            path = Path(reservation.workspace)
-            local = SubagentRunIndex(path, read_only=True)
-            with _CapacityIndex(reservation.directory, read_only=True).committed() as db:
-                db.execute("BEGIN")
-                _require_owner_coverage(db, (reservation.workspace, _index_generation(local)))
-                known = _known_ids(db, reservation.workspace, row["run_ids"], settled=True)
-                if _known_ids(db, reservation.workspace, row["run_ids"]) != known:
-                    return False
-            if _unindexed_locators(path, row["run_ids"], known):
+            if ledger["reservations"].get(reservation.reservation_id) != expected:
                 return False
             del ledger["reservations"][reservation.reservation_id]
             write_private_json_file_atomic_unlocked(reservation.directory / _LEDGER_NAME, ledger)
-            return True
+        return True
     except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError):
         return False
 
