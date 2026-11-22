@@ -323,15 +323,14 @@ def _workflow_native_governance(agent):
     return build_default_workflow_governance(agent)
 
 
-def _workflow_runtime_ports(agent):
-    """冻结本次宿主线程依赖；worker只在原身份下重入Registry，不复制授权决定。"""
+def _workflow_host_context(agent, params):
+    """冻结本次宿主线程依赖，工作流 worker 必须沿原权限入口重入。"""
     from .tool_loop.round_execution import (
         _capture_parallel_thread_context,
         run_with_parallel_thread_context,
     )
 
     context = _capture_parallel_thread_context(agent)
-    params = getattr(agent, '_current_run_params', None)
     if params is None and not any(name == '_current_run_params' for name, _ in context.transient_values):
         # 原业务来源没有模型轮时，授权回调仍核原None来源；不能被稍后core执行轮的内部身份替换。
         context = replace(context, transient_values=(*context.transient_values, ('_current_run_params', None)))
@@ -348,6 +347,12 @@ def _workflow_runtime_ports(agent):
                 operation_id='workflow-host-context', tool_name='workflows'))
         return run_with_parallel_thread_context(agent, context, call)
 
+    return invoke
+
+
+def _workflow_runtime_ports(agent):
+    params = getattr(agent, '_current_run_params', None)
+    invoke = _workflow_host_context(agent, params)
     return _WorkflowToolDispatcher(agent, params, invoke), invoke
 
 
@@ -355,7 +360,7 @@ def _workflow_script_runtime_options(agent, *, invoke=None):
     """工作流叶可在异线程收尾，投递仍经捕获宿主身份的原调用端口。"""
     options = _script_runtime_options(agent)
     if invoke is None:
-        _, invoke = _workflow_runtime_ports(agent)
+        invoke = _workflow_host_context(agent, getattr(agent, '_current_run_params', None))
     admit = options['delivery_handler']
 
     def deliver(**intent):
