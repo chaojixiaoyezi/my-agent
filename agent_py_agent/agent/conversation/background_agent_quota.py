@@ -69,19 +69,24 @@ class BackgroundAgentQuota:
     # LLM: 只保存定位引用，拒绝链接/特殊文件；坏库不截断成零，交由调用方暴露unknown。
     # 函数用途: 在短数据库门内打开私有额度投影。
     @contextmanager
-    def _connection(self):
-        ensure_private_dir(self.path.parent)
-        with locked_file_transition(self.path):
+    def _connection(self, *, blocking=True, existing_only=False):
+        if not existing_only:
+            ensure_private_dir(self.path.parent)
+        with locked_file_transition(self.path, blocking=blocking):
             if not self.path.exists():
+                if existing_only:
+                    raise FileNotFoundError(self.path)
                 descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 os.close(descriptor)
             info = self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("额度投影不是私有普通文件")
-            connection = open_budgeted_sqlite(self.path, f"{self.path.as_uri()}?mode=rw", uri=True, timeout=5.0)
+            connection = open_budgeted_sqlite(self.path, f"{self.path.as_uri()}?mode=rw", uri=True,
+                                              timeout=5.0 if blocking else 0)
             try:
-                connection.execute("CREATE TABLE IF NOT EXISTS active_refs (owner_id TEXT, thread_id TEXT, PRIMARY KEY(owner_id,thread_id))")
-                connection.execute("CREATE TABLE IF NOT EXISTS bootstrap (owner_id TEXT PRIMARY KEY, cursor TEXT, complete INTEGER NOT NULL)")
+                if not existing_only:
+                    connection.execute("CREATE TABLE IF NOT EXISTS active_refs (owner_id TEXT, thread_id TEXT, PRIMARY KEY(owner_id,thread_id))")
+                    connection.execute("CREATE TABLE IF NOT EXISTS bootstrap (owner_id TEXT PRIMARY KEY, cursor TEXT, complete INTEGER NOT NULL)")
                 yield connection
                 connection.commit()
             except BaseException:
@@ -186,6 +191,18 @@ class BackgroundAgentQuota:
     def track(self, identifier):
         with self._connection() as connection:
             connection.execute("INSERT OR IGNORE INTO active_refs VALUES (?,?)", (self.owner_id, identifier))
+
+
+    def release_retired(self, identifier):
+        """仅在Owner门内、正式退休提交后删定位引用。忙或坏库由原规范回读补账。"""
+        if not self.path.exists():
+            return
+        try:
+            with self._connection(blocking=False, existing_only=True) as connection:
+                connection.execute("DELETE FROM active_refs WHERE owner_id=? AND thread_id=?",
+                                   (self.owner_id, identifier))
+        except FileNotFoundError:
+            return
 
 
 # LLM: 只读业务语义；可推进可丢弃定位索引，不创建线程/任务、不运行模型、不修改生命周期。

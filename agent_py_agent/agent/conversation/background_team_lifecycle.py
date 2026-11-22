@@ -1,6 +1,8 @@
 """持久后台身份的接单/退休策略；执行权、子树停止和交付仍使用原账本。"""
 from __future__ import annotations
 
+import logging
+import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -96,7 +98,7 @@ def bound_subscription_controller(state, row, owner_id):
             and binding.get('default_space_id') == row.get('space_id')
             and row.get('space_id') in binding.get('space_ids', [])
             and binding.get('controller', {}).get('mode') == 'agent'):
-        return binding['controller'].get('agent_id')
+        return binding.get('controller_thread_id') or binding['controller'].get('agent_id')
     return None
 
 
@@ -189,10 +191,11 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
         refs.extend(policy.policy_id for policy in policies if policy.thread_id == thread.thread_id)
         if errors:
             refs.append("subscriptions:unreadable")
-    inputs, errors = store.guidance.pending_report("thread", thread.thread_id, limit=100)
-    refs.extend(entry.guidance_id for entry in inputs)
-    if errors:
-        refs.append("guidance:unreadable")
+    if not idle_sources_verified:
+        inputs, errors = store.guidance.pending_report("thread", thread.thread_id, limit=100)
+        refs.extend(entry.guidance_id for entry in inputs)
+        if errors:
+            refs.append("guidance:unreadable")
     repository = getattr(host, "scheduler_repository", None)
     if repository is not None and not idle_sources_verified:
         jobs, errors = repository.list_jobs()
@@ -337,63 +340,94 @@ def reconcile_background_identity(host, thread_id: str):
         return _reconcile_background_identity_locked(host, thread_id)
 
 
-def retire_idle_background_identity(host, thread_id: str, *, now: float, report=None) -> bool:
+def retire_idle_background_identity(host, thread_id: str, *, now: float, report=None,
+                                    commit_transition=None) -> bool:
     """宿主维护入口：仅退休已证实闲置的原身份，不创建操作员身份，也不撤销工作。"""
+    from ..settings.live_switches import read_live_background_agent_idle_retire_hours
     from .background_agent_quota import BackgroundAgentQuota
     from .background_agents import BackgroundAgentService
     from .background_idle_evidence import idle_activity_evidence
 
     config = getattr(host, "config", None)
-    hours = getattr(config, "background_agent_idle_retire_hours", 0)
+    if not hasattr(config, "background_agent_idle_retire_hours"):
+        return False
+    hours = read_live_background_agent_idle_retire_hours(config)
     if type(hours) not in (int, float) or not 0 < hours < float("inf"):
         return False
     store = host.conversation_store
     quota = BackgroundAgentQuota(BackgroundAgentService(host))
     pending_reason = None
+    quota_error_type = None
     try:
         # 分页与冷索引证据先在锁外推进；只有完整快照才进入正式提交。
         thread = store.threads.load(thread_id)
         if thread is None or thread.owner_id != quota.owner_id:
             return False
         identity = background_identity(thread)
-        if identity is None or identity.identity_state not in {"available", "suspended"}:
+        if identity is None or identity.identity_state not in {"available", "suspended", "retired"}:
             return False
-        evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
-        if not evidence.eligible:
-            pending_reason = evidence.reason
-            return False
+        retired = identity.identity_state == "retired"
+        if not retired:
+            evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
+            if not evidence.eligible:
+                pending_reason = evidence.reason
+                return False
 
-        with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
-            def apply(latest):
-                nonlocal pending_reason
-                if (getattr(config, "background_agent_idle_retire_hours", 0) != hours
-                        or latest.owner_id != quota.owner_id or latest.updated_at != thread.updated_at
-                        or background_identity(latest) != identity):
-                    return latest
-                current = idle_activity_evidence(host, latest, now=now, idle_seconds=hours * 3600)
-                if not current.eligible:
-                    pending_reason = current.reason
-                    return latest
-                if current != evidence:
-                    return latest
-                metadata = {**latest.metadata,
-                            "background_retirement": {"disposition": "drain", "reason": "idle"}}
-                return _commit_background_identity_state(replace(latest, metadata=metadata), identity, "retired")
+        def commit():
+            nonlocal quota_error_type
+            with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
+                applied = False
 
-            # 独立通知可以先追加正文再写线程活动，以原顺序消息锁→线程锁排除最后一刻的追加。
-            with locked_json_path(store.storage.message_path(thread_id), blocking=False):
-                updated = store.threads.update_atomic(thread_id, apply, blocking=False)
-            # 原配额投影在下次查询/预留时重新核对正式线程，已退休引用不占槽。
-            result = background_identity(updated)
-            return (result is not None and result.identity_state == "retired"
-                    and result.identity_revision == identity.identity_revision + 1)
+                def apply(latest):
+                    nonlocal pending_reason, applied
+                    if (read_live_background_agent_idle_retire_hours(config) != hours
+                            or latest.owner_id != quota.owner_id or latest.updated_at != thread.updated_at
+                            or background_identity(latest) != identity):
+                        return latest
+                    current = idle_activity_evidence(host, latest, now=now, idle_seconds=hours * 3600)
+                    if not current.eligible:
+                        pending_reason = current.reason
+                        return latest
+                    if current != evidence:
+                        return latest
+                    metadata = {**latest.metadata,
+                                "background_retirement": {"disposition": "drain", "reason": "idle"}}
+                    applied = True
+                    return _commit_background_identity_state(replace(latest, metadata=metadata), identity, "retired")
+
+                if retired:
+                    # 已退休的旧引用只补配额；同一Owner＋准入门排除并发restore，不重写线程。
+                    current = store.threads.load(thread_id)
+                    if current is None or current.owner_id != quota.owner_id or background_identity(current) != identity:
+                        return False
+                else:
+                    # 独立通知可先追加正文再写线程活动，以原顺序消息锁→线程锁排除最后一刻的追加。
+                    with locked_json_path(store.storage.message_path(thread_id), blocking=False):
+                        updated = store.threads.update_atomic(thread_id, apply, blocking=False)
+                    result = background_identity(updated)
+                    if (not applied or result is None or result.identity_state != "retired"
+                            or result.identity_revision != identity.identity_revision + 1):
+                        return False
+                try:
+                    quota.release_retired(thread_id)
+                except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+                    # 规范退休已提交；下次查询/预留可按原规范回读清理旧引用。
+                    quota_error_type = type(error).__name__
+                return applied
+
+        return bool(commit() if commit_transition is None else commit_transition(commit))
 
     except (OSError, ValueError, TypeError, KeyError, DataCorruptionError, SessionTaskCoverageUnknown):
         return False
     finally:
+        if quota_error_type is not None:
+            logging.getLogger(__name__).warning(
+                "BACKGROUND_IDLE_QUOTA_CLEANUP_PENDING canonical_retired=true type=%s", quota_error_type,
+            )
         if report is not None and pending_reason in {
             "idle_session_task_scan_pending", "idle_current_obligation_scan_pending",
             "idle_policy_scan_pending", "idle_child_inventory_scan_pending",
+            "idle_child_index_scan_pending", "idle_runtime_child_scan_pending",
         }:
             report({"scan_pending": True, "reason": pending_reason})
 
