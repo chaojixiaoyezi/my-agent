@@ -54,14 +54,15 @@ class ManagedFileReadLimitExceeded(ValueError):
 def append_text_beneath(
     root: str | Path,
     relative_parts: tuple[str, ...],
-    text: str,
+    text: str | bytes,
     *,
     directory_mode: int = 0o700,
     file_mode: int = 0o600,
 ) -> None:
     _validate_relative_parts(relative_parts)
+    payload = text.encode("utf-8") if isinstance(text, str) else text
     if not _supports_dir_fd():
-        _append_text_portable(root, relative_parts, text, directory_mode, file_mode)
+        _append_text_portable(root, relative_parts, payload, directory_mode, file_mode)
         return
     parent_fd = open_directory_beneath(
         root,
@@ -83,18 +84,21 @@ def append_text_beneath(
              int(pre_info.st_mtime_ns), int(pre_info.st_ctime_ns))
             if pre_info.st_nlink == 1 else None
         )
-        payload = text.encode("utf-8")
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while appending managed file")
-            view = view[written:]
-        os.fsync(descriptor)
+        _write_durable_append(descriptor, payload)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
         os.close(parent_fd)
+
+
+def _write_durable_append(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short write while appending managed file")
+        view = view[written:]
+    os.fsync(descriptor)
 
 
 # LLM: 文本复用同一二进制 no-follow 链；缺失返回 None，路径违规与 UTF-8 损坏显式失败，不缓存未验证内容。
@@ -1102,7 +1106,7 @@ def _verify_portable_root(base: Path) -> None:
 def _append_text_portable(
     root: str | Path,
     parts: tuple[str, ...],
-    text: str,
+    payload: bytes,
     directory_mode: int,
     file_mode: int,
 ) -> None:
@@ -1124,9 +1128,9 @@ def _append_text_portable(
              int(pre_info.st_mtime_ns), int(pre_info.st_ctime_ns))
             if pre_info.st_nlink == 1 else None
         )
-        payload = text.encode("utf-8")
-        os.write(descriptor, payload)
-        os.fsync(descriptor)
+        if not stat.S_ISREG(pre_info.st_mode) or pre_info.st_nlink != 1:
+            raise NoFollowPathError("managed file is not regular")
+        _write_durable_append(descriptor, payload)
     finally:
         os.close(descriptor)
 
