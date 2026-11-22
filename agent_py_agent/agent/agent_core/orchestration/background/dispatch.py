@@ -36,6 +36,7 @@ class _BackgroundDispatchRequest:
     cfg: object
     params: DispatchParams
     backend_override: object | None = None
+    root_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,7 +100,11 @@ def auto_start_tasks(
     if workspace is not None and not isinstance(workspace, (str, Path)):
         return {"status": "unavailable", "run_ids": run_ids, "reason": "subagents workspace is not a real path"}
     try:
-        result = _start_background_dispatch(agent, run_ids, expected_attempt_ids=expected_attempt_ids)
+        roots = {getattr(task, "root_id", None) for task in startable}
+        root = next(iter(roots)) if len(roots) == 1 else None
+        root_id = root if isinstance(root, str) else ""
+        result = _start_background_dispatch(
+            agent, run_ids, expected_attempt_ids=expected_attempt_ids, root_id=root_id)
         if held:
             result["conversation_gate"] = held
         if deferred_run_ids:
@@ -136,9 +141,13 @@ def _host_shutdown_refusal(skipped_run_ids: list[str]) -> dict[str, object] | No
 # LLM: 先在原创建锁固定 pending 和 launch，再释放锁启动线程/进程；任一接纳错误都不能交给执行器。
 # 函数用途: 把本次后台启动准确绑定到一批已预留轮次，停止可撤销这些原轮次。
 def _start_background_dispatch(
-    agent, run_ids: list[str], *, expected_attempt_ids: dict[str, str] | None = None,
+    agent, run_ids: list[str], *, expected_attempt_ids: dict[str, str] | None = None, root_id: str = "",
 ) -> dict[str, object]:
-    from ....subagents.runner_start import existing_runner_launch, reserve_runner_start
+    from ....subagents.runner_start import (
+        existing_runner_launch,
+        reserve_runner_start,
+        runner_launch_creation_guard,
+    )
 
     if expected_attempt_ids is not None and set(expected_attempt_ids) != set(run_ids):
         raise ValueError("启动身份必须与本批运行范围逐项对应")
@@ -156,10 +165,13 @@ def _start_background_dispatch(
         cfg,
         dispatch_params,
         _captured_backend_override(agent),
+        root_id=root_id,
     )
-    with agent.subagents.creation_guard():
+    root_bound = {"root_id": root_id} if root_id else {}
+    with runner_launch_creation_guard(agent.subagents, root_id):
         reused = [run_id for run_id in run_ids if existing_runner_launch(
             agent.subagents, run_id, expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
+            **root_bound,
         )]
         run_ids = [run_id for run_id in run_ids if run_id not in reused]
         if not run_ids:
@@ -171,6 +183,7 @@ def _start_background_dispatch(
                 agent.subagents, run_id,
                 expected_attempt_id=expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
                 launch_id=launch_id,
+                **root_bound,
             )
             for run_id in run_ids
         }
@@ -513,12 +526,14 @@ def mark_background_channel_failure(request: _BackgroundDispatchRequest, *, erro
 
     manager = getattr(getattr(request, "agent", None), "subagents", None)
     mark_errors: list[dict[str, object]] = []
+    root_id = getattr(request, "root_id", "")
+    root_bound = {"root_id": root_id} if root_id else {}
     for run_id in request.run_ids:
         try:
             manager.lifecycle.update_background_start(run_id, BackgroundStartUpdate(
                 launch_id=request.launch_id, status="failed", error=error,
                 attempt_id=request.params.expected_attempt_ids[run_id],
-            ), channel_failure=True)
+            ), channel_failure=True, **root_bound)
         except Exception as exc:
             mark_errors.append(
                 {"run_id": str(run_id), **runtime_error_report(exc, context="background_dispatch.channel_failure.save")}
@@ -546,13 +561,15 @@ def mark_background_start(
 
     manager = getattr(getattr(request, "agent", None), "subagents", None)
     mark_errors: list[dict[str, object]] = []
+    root_id = getattr(request, "root_id", "")
+    root_bound = {"root_id": root_id} if root_id else {}
     for run_id in list(getattr(request, "run_ids", []) or []):
         try:
             manager.lifecycle.update_background_start(run_id, BackgroundStartUpdate(
                 launch_id=request.launch_id, status=status, error=error, pid=pid,
                 replace_launch=status == "launching",
                 attempt_id=request.params.expected_attempt_ids[run_id],
-            ))
+            ), **root_bound)
         except Exception as exc:
             mark_errors.append(_background_mark_error(str(run_id), exc, "background_dispatch.mark_start.update"))
     return mark_errors

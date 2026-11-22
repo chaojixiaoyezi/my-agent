@@ -993,3 +993,44 @@ def test_perf_a_run_worker_stays_separate_and_outer_closes_after_worker(tmp_path
     assert len(workers) == 1 and workers[0].config is agent.config
     assert workers[0].timeout_seconds == 1.25
     assert connected == [] and closed == [True]
+
+
+def test_known_root_can_reserve_while_another_root_is_held(file_state):
+    manager, first = file_state
+    second = manager.create_run(goal="独立根启动")
+    assert first.root_id and second.root_id and first.root_id != second.root_id
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with manager.root_creation_guard(first.root_id):
+            future = pool.submit(
+                reserve_runner_start, manager, second.id, root_id=second.root_id,
+            )
+            assert future.result(timeout=5)
+    assert manager.load(second.id).root_id == second.root_id
+
+
+def test_root_scoped_pid_publication_rejects_old_attempt_and_wrong_root(file_state):
+    import os
+
+    manager, task = file_state
+    root_id = task.root_id
+    old = reserve_runner_start(manager, task.id, launch_id="old", root_id=root_id)
+    manager.lifecycle.update_background_start(task.id, BackgroundStartUpdate(
+        "old", "launching", replace_launch=True, attempt_id=old), root_id=root_id)
+    manager.lifecycle.update_background_start(task.id, BackgroundStartUpdate(
+        "old", "running", pid=os.getpid(), attempt_id=old), root_id=root_id)
+    marker = manager.load(task.id).attributes["background_start"]
+    assert (marker["launch_id"], marker["attempt_id"], marker["pid"]) == ("old", old, os.getpid())
+    _stop_file_run(manager, task.id)
+    new = reserve_runner_start(
+        manager, task.id, launch_id="new", resume_user_stop=True, root_id=root_id,
+    )
+    assert old and new and old != new
+    manager.lifecycle.prepare_runner_attempt(task.id, expected_attempt_id=new)
+    current = manager.load(task.id)
+    with pytest.raises(RuntimeConflictError):
+        manager.lifecycle.update_background_start(task.id, BackgroundStartUpdate(
+            "old", "running", pid=os.getpid(), attempt_id=old), root_id=root_id)
+    with pytest.raises(RuntimeConflictError, match="原业务根"):
+        manager.lifecycle.update_background_start(task.id, BackgroundStartUpdate(
+            "new", "running", pid=os.getpid(), attempt_id=new), root_id="other-root")
+    assert manager.load(task.id) == current
