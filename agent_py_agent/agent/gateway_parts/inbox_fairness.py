@@ -268,8 +268,6 @@ def _remove(paths, request_id: str, ticket: str | None = None) -> None:
 
 def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
     """原请求移出 inbox 或已绑定到活动轮时归还；物理失败交有界对账。"""
-    if getattr(paths, "inbox_policy", None) is None:
-        return
     try:
         _remove(paths, request_id)
     except (sqlite3.Error, OSError, ValueError) as exc:
