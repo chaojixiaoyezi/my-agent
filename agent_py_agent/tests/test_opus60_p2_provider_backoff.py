@@ -171,17 +171,27 @@ def test_requeue_keeps_first_failure_time_and_never_resumes_before_shared_reopen
     assert first["active_turn_recovery"]["provider_first_failed_at"] >= now
 
 
-def test_gateway_scope_derives_slot_release_and_request_deadline():
+def test_gateway_scope_derives_slot_release_and_request_deadline(tmp_path):
+    from inspect import signature
     from types import SimpleNamespace
 
     agent = SimpleNamespace(config=SimpleNamespace(provider_transient_turn_resume_max_count=3),
                             runtime_guard_policy=None)
+    def provider_scope(request):
+        # W04 可独立核验，也随 W15 的绑定执行上下文做集成核验。
+        if "context" in signature(_provider_retry_scope_for).parameters:
+            return _provider_retry_scope_for({
+                "agent": agent, "request": request, "request_id": request["id"],
+                "request_path": tmp_path / "queue" / "processing" / "req-1.json",
+            }, request_eligible=lambda: True)
+        return _provider_retry_scope_for(agent, request)
+
     first = time.time() - 60
     request = {"id": "req-1", "kind": "ask", "active_turn_recovery": {
         "schema_version": "gateway_active_turn_recovery.v1", "request_id": "req-1",
         "cause": "provider_transient_resume", "provider_resume_count": 1, "provider_first_failed_at": first,
     }}
-    with _provider_retry_scope_for(agent, request) as scope:
+    with provider_scope(request) as scope:
         assert scope.slot_release is True
         budget = retry.provider_transient_total_budget_seconds(None)
         assert scope.deadline_wall == (pytest.approx(first + budget) if budget > 0 else 0.0)
@@ -191,7 +201,7 @@ def test_gateway_scope_derives_slot_release_and_request_deadline():
         "schema_version": "gateway_active_turn_recovery.v1", "request_id": "req-1",
         "cause": "provider_transient_resume", "provider_resume_count": 3,
     }}
-    with _provider_retry_scope_for(agent, exhausted) as scope:
+    with provider_scope(exhausted) as scope:
         assert scope.slot_release is False, "续跑用满后不能再让出执行槽"
 
 

@@ -313,12 +313,12 @@ def provider_retry_scope(
         _RETRY_SCOPE.reset(token)
 
 
-def current_provider_retry_scope() -> ProviderRetryScope:
+def current_provider_retry_scope(*, unvalidated_call: bool = False) -> ProviderRetryScope:
     scope = _RETRY_SCOPE.get()
     if scope is None:
         return ProviderRetryScope()
-    if _ATTEMPT.get() is not None:
-        # 嵌套辅助采样有自己的连续失败预算，不确认父采样的持久期。
+    if _ATTEMPT.get() is not None or (unvalidated_call and scope.acknowledge_episode is not None):
+        # 辅助调用有自己的连续失败预算，不能占用带主采样确认权的恢复期。
         return ProviderRetryScope(budget_seconds=scope.budget_seconds, request_eligible=scope.request_eligible)
     return scope
 
@@ -356,6 +356,7 @@ class _AttemptScope:
     failed_at: float = 0.0
     transports: int = 0
     pending: tuple[str, float] | None = None
+    logical_success: Callable[[], None] | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def finish(self, outcome: str, *, minimum_delay: float = 0.0) -> float:
@@ -380,6 +381,12 @@ class _AttemptScope:
         self.reserved = self.started = False
         self.failed_at = 0.0
         return self.failed_wait
+
+    def complete_logical_call(self) -> None:
+        with self._lock:
+            callback, self.logical_success = self.logical_success, None
+        if callback is not None:
+            callback()
 
     def enter_transport(self) -> None:
         with self._lock:
@@ -485,6 +492,23 @@ def mark_provider_transport_started() -> None:
 
 def provider_gateway_retry_active() -> bool:
     return _RETRY_SCOPE.get() is not None
+
+
+def provider_logical_call_id() -> str:
+    """供原模型账本使用当前受管采样的持久身份。"""
+    attempt = _ATTEMPT.get()
+    if attempt is None or _RETRY_SCOPE.get() is None:
+        return ""
+    with attempt.retry_scope._lock:
+        return attempt.retry_scope.logical_call_id
+
+
+def register_provider_logical_success(callback: Callable[[], None]) -> None:
+    """在当前采样验证、记账及恢复期 CAS 后收结原调用账。"""
+    attempt = _ATTEMPT.get()
+    if attempt is not None:
+        with attempt._lock:
+            attempt.logical_success = callback
 
 
 def provider_attempt_controls_transport_retries() -> bool:

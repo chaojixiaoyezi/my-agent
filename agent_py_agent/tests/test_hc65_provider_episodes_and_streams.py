@@ -11,6 +11,7 @@ from threading import Event, Thread
 import pytest
 
 from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+from agent_py_agent.agent.agent_core.model.response_provenance import stamp_response_provenance
 from agent_py_agent.agent.agent_core.tool_loop.model_turn import (
     ModelTurnRequest,
     sample_and_accept_model_response,
@@ -27,6 +28,11 @@ from agent_py_agent.agent.concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
     continuation_interrupt_scope,
+)
+from agent_py_agent.agent.contracts.model_call_ledger import (
+    ModelCallFinishParams,
+    ModelCallLedger,
+    ModelCallStartedParams,
 )
 
 
@@ -65,6 +71,16 @@ def _headers(handler):
     handler.end_headers()
 
 
+def _signed_response(response, logical_call_id):
+    ledger = ModelCallLedger()
+    ledger.started(ModelCallStartedParams(
+        "physical", "wire", "local", 1, metadata={"logical_call_id": logical_call_id},
+    ))
+    ledger.finished(ModelCallFinishParams("physical"))
+    stamp_response_provenance(None, ledger, "physical", response)
+    return response
+
+
 def _accept(response, events):
     return sample_and_accept_model_response(
         lambda: ModelTurnRequest("sample", response, None),
@@ -95,7 +111,10 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
         def operation():
             assert gateway.post_stream(request) == ["accepted", "[DONE]"]
             assert scope.remaining() < 0
-            return ModelTurnRequest("sample", ModelResponse("accepted", "wire"), None)
+            logical_id = backoff.provider_logical_call_id()
+            assert logical_id == "original"
+            backoff.register_provider_logical_success(lambda: events.append("closed-ledger-group"))
+            return ModelTurnRequest("sample", _signed_response(ModelResponse("accepted", "wire"), logical_id), None)
 
         sample_and_accept_model_response(
             operation, retry_allowed=lambda: True,
@@ -103,7 +122,7 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
             restore_rejected_input=lambda _: None,
             acknowledge_input=lambda _: events.append("input"),
         )
-        assert events == ["accounted", ("original", 7), "input"]
+        assert events == ["accounted", ("original", 7), "closed-ledger-group", "input"]
         assert scope.remaining() is None and scope.slot_release
         call_id, generation = scope.begin_call()
         assert call_id != "original" and generation == 8
@@ -113,14 +132,23 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
         assert scope.remaining() > 10
 
 
-def test_rejected_result_cannot_acknowledge_recovered_episode():
+@pytest.mark.parametrize("rejection", ["partial", "empty_final", "stale_identity", "missing_provenance"])
+def test_rejected_result_cannot_acknowledge_recovered_episode(rejection):
     events = []
     with backoff.provider_retry_scope(
         slot_release=True, deadline_wall=time.time() + 5, resumed=True,
         logical_call_id="original", episode_generation=2,
         acknowledge_episode=lambda *_: events.append("cleared") or True,
     ) as scope:
-        _accept(ModelResponse("partial", "wire", truncated=True, runtime_reason="MODEL_STREAM_INCOMPLETE"), events)
+        response = ModelResponse("provider text", "wire")
+        if rejection == "partial":
+            response.truncated = True
+            response.runtime_reason = "MODEL_STREAM_INCOMPLETE"
+        elif rejection == "empty_final":
+            response.model_call_diagnostic = {"response_shape": "empty_final"}
+        if rejection != "missing_provenance":
+            _signed_response(response, "obsolete" if rejection == "stale_identity" else "original")
+        _accept(response, events)
         assert events == ["accounted", "input"]
         assert scope.logical_call_id == "original" and scope.remaining() > 0
 
@@ -164,7 +192,7 @@ def test_http_total_deadline_wins_on_live_stream_without_replacing_idle():
             handler.wfile.write(b'data: {"delta":"x"}\n\n')
             time.sleep(0.02)
 
-    with provider_request_budget(0.2), _loopback_stream(serve) as request:
+    with _loopback_stream(serve) as request, provider_request_budget(0.5):
         deadline = provider_request_deadline()
         assert stream_call_timeout(request.timeout, deadline) == request.timeout
         with closing(gateway.post_stream_iter(replace(request, deadline=deadline))) as stream:
@@ -269,3 +297,66 @@ def test_slow_response_close_cannot_hold_the_shared_timer_or_shutdown_reused_soc
             release_close.set()
             closing_thread.join(3)
             assert not closing_thread.is_alive()
+
+
+def test_lease_rejection_keeps_episode_and_ledger_group_open():
+    events = []
+    with backoff.provider_retry_scope(
+        slot_release=True, resumed=True, logical_call_id="current", episode_generation=3,
+        acknowledge_episode=lambda *_: events.append("rejected-lease") or False,
+    ) as scope:
+        def operation():
+            backoff.register_provider_logical_success(lambda: events.append("closed-ledger-group"))
+            response = _signed_response(ModelResponse("provider text", "wire"), "current")
+            return ModelTurnRequest("sample", response, None)
+
+        with pytest.raises(InterruptedError):
+            sample_and_accept_model_response(
+                operation, retry_allowed=lambda: True,
+                account_response=lambda *_: events.append("accounted"),
+                restore_rejected_input=lambda _: None,
+                acknowledge_input=lambda _: events.append("input"),
+            )
+        assert scope.logical_call_id == "current" and scope.resumed
+        assert events == ["accounted", "rejected-lease"]
+
+
+def test_websocket_wire_keeps_content_idle_separate_from_total():
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.server import serve
+
+    from agent_py_agent.agent.backends.responses_websocket import iter_responses_websocket
+
+    accepted, finished = Event(), Event()
+
+    def respond(connection):
+        try:
+            assert '"type": "response.create"' in connection.recv(timeout=2)
+            accepted.set()
+            for _ in range(120):
+                connection.send('{"type":"response.in_progress"}')
+                time.sleep(0.02)
+        except ConnectionClosed:
+            pass
+        finally:
+            finished.set()
+
+    with serve(respond, "127.0.0.1", 0, close_timeout=1, ping_interval=None) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            port = server.socket.getsockname()[1]
+            request = gateway.GatewayRequest(
+                f"http://127.0.0.1:{port}", "local-test", "/responses", {}, {},
+                timeout=4, first_event_timeout=1, max_retries=0, deadline=time.monotonic() + 1.2,
+            )
+            with closing(iter_responses_websocket(request)) as stream:
+                assert next(stream) == '{"type":"response.in_progress"}'
+                with pytest.raises(ProviderTimeoutError) as expired:
+                    list(stream)
+            assert expired.value.stage == "wall_clock" and accepted.is_set()
+            assert finished.wait(1)
+        finally:
+            server.shutdown()
+            worker.join(3)
+            assert not worker.is_alive()

@@ -102,7 +102,7 @@ def run_with_provider_transient_auto_resume_steps(
     resolved = callbacks or ProviderTransientRetryCallbacks()
     delays = provider_transient_retry_delays(policy)
     budget = provider_transient_total_budget_seconds(policy)
-    scope = current_provider_retry_scope()
+    scope = current_provider_retry_scope(unvalidated_call=resolved.accept_result is None)
     identity = scope.begin_call()
     started = time.monotonic()
     index = 0
@@ -135,6 +135,7 @@ def run_with_provider_transient_auto_resume_steps(
                     physical.finish("success" if accepted else "abandoned")
                     if accepted:
                         scope.note_success(*identity)
+                        physical.complete_logical_call()
                     return result
                 shared = physical.finish("failed")
 
