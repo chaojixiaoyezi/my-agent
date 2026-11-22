@@ -828,6 +828,7 @@ def test_pending_proof_boolean_lease_cannot_alias_original_integer_generation(tm
 
 
 def test_retry_never_replaces_already_durable_original_terminal_response(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import read_terminal_closeout
     from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
     with coordinated(tmp_path, monkeypatch) as case:
@@ -835,9 +836,15 @@ def test_retry_never_replaces_already_durable_original_terminal_response(tmp_pat
         with coordinator_execution_scope(case.gate, claim, case.agent), request_transaction_ports_scope(case.agent):
             child, _ = _blocked(case.agent, claim.request_id)
             row, _ = _pending_closeout(case, monkeypatch)
-            with pytest.raises(DataCorruptionError):
+            original_bytes = claim.path.read_bytes()
+            assert read_terminal_closeout(case.paths, row) is None
+            with pytest.raises(DataCorruptionError, match="GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT") as rejected:
                 _finish(case)
-            assert read_json_file(claim.path) == row
+            assert rejected.value.error_code == "GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT"
+            assert rejected.value.effect_scope == "terminal_closeout_intent"
+            assert rejected.value.effect_outcome == "not_started" and rejected.value.intent_published is False
+            assert read_terminal_closeout(case.paths, row) is None
+            assert claim.path.read_bytes() == original_bytes
             assert not (case.paths.terminal / claim.path.name).exists()
             assert case.agent.subagents.load(child).capability_requests[0].status == "OPEN"
 

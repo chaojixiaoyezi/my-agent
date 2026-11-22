@@ -2671,6 +2671,15 @@ class _TerminalCloseoutIntentUnavailable(RuntimeError):
     error_code = "GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE"
 
 
+class _TerminalCloseoutIntentConflict(_TerminalCloseoutIntentUnavailable, DataCorruptionError):
+    """来报与原冻结终答冲突，未发表新的意图。"""
+
+    error_code = "GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT"
+    effect_scope = "terminal_closeout_intent"
+    effect_outcome = "not_started"
+    intent_published = False
+
+
 def _finish_claimed_gateway_request_impl(
     paths: GatewayPaths,
     processing_path: Path,
@@ -2751,6 +2760,7 @@ def _retain_and_publish_claimed_terminal(
 ):
     from .io import gateway_terminal_cleanup_scope
     from .logging import _report_gateway_side_effect_error
+    from .recovery import _same_terminal_response, _validated_capability_closeout
     from .terminal_closeout_intent import (
         clear_committed_terminal_closeout,
         read_closeout_processing_snapshot,
@@ -2772,7 +2782,18 @@ def _retain_and_publish_claimed_terminal(
                 outcome = payload.get("execution_outcome")
                 if isinstance(outcome, dict) and outcome.get("status") == "unknown":
                     return
+                proof = _validated_capability_closeout(payload, paths=paths)
+                original = proof["terminal_response"] if proof is not None else payload.get("terminal_response")
+                if (proof is not None or "terminal_response" in payload) and not _same_terminal_response(
+                    None, request_id, original, response
+                ):
+                    raise _TerminalCloseoutIntentConflict(
+                        "GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT: 来报与原冻结终答不一致。"
+                        "本次未发表意图（effect_outcome=not_started）。请核对原终答并补交，勿重执行。"
+                    )
                 intent = retain_terminal_closeout(paths, payload, response, owner_epoch=owner_epoch)
+        except _TerminalCloseoutIntentConflict:
+            raise
         except (OSError, ValueError, DataCorruptionError) as error:
             raise _TerminalCloseoutIntentUnavailable(
                 f"GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE: {type(error).__name__}, "

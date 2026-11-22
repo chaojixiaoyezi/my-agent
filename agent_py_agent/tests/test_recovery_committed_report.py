@@ -167,3 +167,39 @@ def test_observation_read_failure_preserves_original_error(tmp_path, monkeypatch
     assert report["phase"] == original.phase
     assert report.get("terminal_committed") is not True
     assert all(p.read_bytes() == content for p, content in before.items())
+
+
+
+@pytest.mark.parametrize("condition", ["fresh", "stale", "invalid_chunk", "invalid_proof", "typed_corruption"])
+def test_failure_observation_checks_terminal_authority_before_reporting_settlement(tmp_path, condition):
+    paths, path, request = _case(tmp_path)
+    canonical = paths.terminal / path.name
+    response = {"id": request["id"], "ok": True, "status": "done"}
+    row = recovery._terminal_gateway_request_payload(request["id"], request, response)
+    marker = recovery._terminal_projection_marker_path(paths, request["id"])
+    for file, payload in ((canonical, row), (paths.done / path.name, row), (paths.responses / path.name, response)):
+        write_json_file_atomic(file, payload)
+    recovery.mark_gateway_terminal_projection_complete(paths, request["id"], response, settlement_pending=False)
+    error = OSError("投影补交失败")
+    if condition == "stale":
+        # 展示代次变了，原规范终答仍可核实。
+        write_json_file_atomic(paths.responses / path.name, {**response, "diagnostic": "updated"})
+    elif condition == "invalid_chunk":
+        row["terminal_response"] = {**response, "chunk_stream_path": str(tmp_path / "foreign.chunks.jsonl")}
+        write_json_file_atomic(canonical, row)
+    elif condition == "invalid_proof":
+        row["capability_closeout"] = {"acknowledged": True}
+        write_json_file_atomic(canonical, row)
+    elif condition == "typed_corruption":
+        error = recovery._TerminalAuthorityCorruption("原终态证明损坏")
+    before = {file: file.read_bytes() for file in (canonical, marker, path)}
+
+    action, report = recovery._recovery_failure_observation(paths, path, request, error)
+
+    assert report["error_type"] == type(error).__name__
+    if condition in {"fresh", "stale"}:
+        assert action == "archived" and report["terminal_committed"] is True
+        assert report["settlement_pending"] is (False if condition == "fresh" else None)
+    else:
+        assert action == "" and "terminal_committed" not in report and "settlement_pending" not in report
+    assert all(file.read_bytes() == payload for file, payload in before.items())

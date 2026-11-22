@@ -983,11 +983,12 @@ def mark_gateway_terminal_projection_complete(
 # files still match the versions observed after the successful projection transaction.
 # LLM: 未结输入标记不构成追平，旧无字段仍沿Count0原合同；快照不授owner写权。
 # 函数用途: 检查原终态展示与结算欠账，变化后回原幂等修复。
-def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path) -> bool:
-    marker_report = read_json_snapshot(
-        _terminal_projection_marker_path(paths, canonical.stem),
-        context="gateway.recovery.terminal_marker.read",
-    )
+def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> bool:
+    if marker_report is None:
+        marker_report = read_json_snapshot(
+            _terminal_projection_marker_path(paths, canonical.stem),
+            context="gateway.recovery.terminal_marker.read",
+        )
     marker = marker_report.payload
     if marker_report.load_error is not None or not marker:
         return False
@@ -3177,6 +3178,8 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
 def _recovery_failure_observation(paths, request_path, payload, error):
     report = runtime_error_report(error, context="gateway.recovery.request")
     report["path"] = str(request_path)
+    if isinstance(error, _TerminalAuthorityCorruption):
+        return "", report
     try:
         canonical_path = paths.terminal / request_path.name
         # 终态未知只保留原错误报告，不据此重排或推断已经完成。
@@ -3196,6 +3199,8 @@ def _recovery_failure_observation(paths, request_path, payload, error):
             or not _same_gateway_request_identity(payload, row, request_id=request_path.stem)
         ):
             return "", report
+        _validated_terminal_chunk_target(paths, request_path.stem, response)
+        _validated_capability_closeout(row, paths=paths)
         marker_path = _terminal_projection_marker_path(paths, request_path.stem)
         marker = (
             read_json_file_report(marker_path, context="gateway.recovery.failure.marker")
@@ -3203,11 +3208,13 @@ def _recovery_failure_observation(paths, request_path, payload, error):
             else None
         )
         report["terminal_committed"] = True
-        report["settlement_pending"] = (
-            marker.payload.get("settlement_pending")
-            if marker is not None and marker.load_error is None
-            else None
-        )
+        pending = marker.payload.get("settlement_pending") if marker is not None and marker.load_error is None else None
+        # 旧 marker 可以保留待结提示；只有当前三份文件的完成标记能报告已结算。
+        report["settlement_pending"] = None
+        if pending is True:
+            report["settlement_pending"] = True
+        elif pending is False and _terminal_projection_marker_matches(paths, canonical_path, marker_report=marker):
+            report["settlement_pending"] = False
         return (
             "failed" if row.get("status") == "failed" and response["ok"] is False else "archived"
         ), report
