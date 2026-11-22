@@ -1567,13 +1567,14 @@ def reconcile_parent_capability_requests(workspace, parent_task_id, reason, requ
     return existing_capability_closeout_confirmed(workspace, parent_task_id, request_ids, selection_metadata=selection_metadata)
 
 
-def retire_terminal_creation_root(workspace, task_store, link) -> bool:
+def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -> bool:
     """在原业务任务和项目屏障内核验关闭，清退不可再被旧等待者使用的创建锁。"""
+    import sqlite3
     from contextlib import contextmanager
 
     from ..common.json_io import locked_json_path
     from ..concurrency.lock_order import LockLevel
-    from ..subagents.coordination import retire_subagent_creation_root
+    from ..subagents.coordination import creation_root_sidecars_exist, retire_subagent_creation_root
     from ..subagents.services.persistence.run_index import (
         SubagentRunIndex,
         SubagentRunIndexUnavailable,
@@ -1590,10 +1591,88 @@ def retire_terminal_creation_root(workspace, task_store, link) -> bool:
             yield valid and not SubagentRunIndex(Path(workspace), read_only=True).creation_root_has_live_references(link.task_id)
 
     try:
-        return retire_subagent_creation_root(workspace, link.task_id, verified_inactive=verified_inactive)
+        retired = retire_subagent_creation_root(workspace, link.task_id, verified_inactive=verified_inactive)
     except (OSError, SubagentRunIndexUnavailable):
-        # 原任务终态已成立。索引、路径或锁不能核实则原样保留，不能回写终态。
-        return False
+        retired = False
+    try:
+        if retired or not defer or not creation_root_sidecars_exist(workspace, link.task_id):
+            return retired
+        # 已登记项目的既有索引才承接维护提示。缺库不在任务返回路径重建。
+        SubagentRunIndex(Path(workspace), read_only=True).readiness()
+        SubagentRunIndex(Path(workspace)).defer_creation_root_retirement(
+            link.task_id, link.thread_id, link.run_epoch, str(task_store.storage.root.resolve()),
+        )
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+        # 原任务终态已成立。索引、路径或锁不能核实则保留，不能回写终态。
+        pass
+    return False
+
+
+def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
+    """沿 owner 既有项目登记和持久到期提示推进一个有界退役页。"""
+    import sqlite3
+    import time
+
+    from ..common.opaque_id import validate_opaque_id
+    from ..subagents.coordination import creation_root_sidecars_exist
+    from ..subagents.services.persistence.owner_capacity import (
+        OwnerCapacityUnavailable,
+        registered_owner_creation_workspaces,
+    )
+    from ..subagents.services.persistence.run_index import (
+        SubagentRunIndex,
+        SubagentRunIndexUnavailable,
+    )
+    from .store import ConversationStore
+    from .task_state import conversation_task_link_is_terminal
+
+    owner = Path(home.owner_home_dir).resolve()
+    try:
+        projects = registered_owner_creation_workspaces(home)
+    except OwnerCapacityUnavailable:
+        return {"after_project": cursor, "examined": 0, "retired": 0, "registration_unavailable": True}
+    projects = tuple(project for project in projects if project.is_relative_to(owner))
+    ordered = sorted(projects, key=lambda project: (str(project) <= cursor, str(project)))
+    examined = retired = 0
+    after = cursor
+    for project in ordered[:8]:
+        if examined >= limit or time.monotonic() >= deadline:
+            break
+        after = str(project)
+        try:
+            if project.resolve(strict=True) != project:
+                continue
+            reader = SubagentRunIndex(project, read_only=True)
+            rows = reader.due_creation_root_retirements(now, limit=min(8, limit - examined))
+            if not rows:
+                continue
+            writer = SubagentRunIndex(project)
+            for row in rows:
+                if time.monotonic() >= deadline:
+                    break
+                examined += 1
+                task_id, thread_id, epoch, store_root = row
+                next_attempt = now + 300
+                try:
+                    validate_opaque_id(task_id, kind="task_id")
+                    source = Path(store_root)
+                    if source.is_relative_to(owner) and source.resolve(strict=True) == source:
+                        store = ConversationStore(source, initialize=False)
+                        link = store.tasks.load(task_id)
+                        if link is not None and link.thread_id == thread_id and link.run_epoch == epoch:
+                            if not creation_root_sidecars_exist(project, task_id):
+                                next_attempt = None
+                            elif conversation_task_link_is_terminal(link.status) and retire_terminal_creation_root(
+                                project, store.tasks, link,
+                            ):
+                                retired += 1
+                                next_attempt = None
+                except (OSError, ValueError):
+                    pass
+                writer.settle_creation_root_retirement(row, next_attempt=next_attempt)
+        except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+            continue
+    return {"after_project": after, "examined": examined, "retired": retired}
 
 
 def _safe_opaque_run_segment(value: object) -> bool:

@@ -727,6 +727,34 @@ class SubagentRunIndex:
             self._require_coverage(db)
             return self._known_ids(db, candidate_ids)
 
+    def defer_creation_root_retirement(self, task_id, thread_id, run_epoch, store_root) -> None:
+        """仅在真实终态写入后保存可重建提示；提示本身不授予退役权。"""
+        with self.connect(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS creation_root_retirement ("
+                       "task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_epoch INTEGER NOT NULL, "
+                       "store_root TEXT NOT NULL, due REAL NOT NULL DEFAULT 0)")
+            db.execute("CREATE INDEX IF NOT EXISTS creation_root_retirement_due ON creation_root_retirement(due,task_id)")
+            db.execute("INSERT INTO creation_root_retirement VALUES (?,?,?,?,0) "
+                       "ON CONFLICT(task_id) DO UPDATE SET thread_id=excluded.thread_id,run_epoch=excluded.run_epoch, "
+                       "store_root=excluded.store_root,due=0 WHERE excluded.run_epoch > creation_root_retirement.run_epoch",
+                       (task_id, thread_id, run_epoch, store_root))
+
+    def due_creation_root_retirements(self, now, *, limit):
+        with self.committed() as db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='creation_root_retirement'").fetchone():
+                return []
+            return db.execute("SELECT task_id,thread_id,run_epoch,store_root FROM creation_root_retirement "
+                              "WHERE due<=? ORDER BY due,task_id LIMIT ?", (now, limit)).fetchall()
+
+    def settle_creation_root_retirement(self, candidate, *, next_attempt):
+        match = " WHERE task_id=? AND thread_id=? AND run_epoch=? AND store_root=?"
+        with self.connect(write=True) as db:
+            if next_attempt is None:
+                db.execute("DELETE FROM creation_root_retirement" + match, candidate)
+            else:
+                db.execute("UPDATE creation_root_retirement SET due=?" + match, (next_attempt, *candidate))
+
     def creation_root_has_live_references(self, root_id: str) -> bool:
         """点查根活跃身份；待提交或不完整的覆盖保持 unknown，由调用方保留。"""
         with self.committed() as db:

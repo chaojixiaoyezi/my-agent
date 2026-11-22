@@ -1261,7 +1261,7 @@ def _close_terminal_task_effects(store: TaskStore, link: ThreadTaskLink, current
     if store._subagent_workspace is not None:
         from .agent_activity import retire_terminal_creation_root
 
-        retire_terminal_creation_root(store._subagent_workspace, store, link)
+        retire_terminal_creation_root(store._subagent_workspace, store, link, defer=True)
 
 
 # LLM: 仅供TaskStore.update_status，保原JSON锁/CAS；两个幂等路径也补工作区及终态策略，全部一致才零写返回。

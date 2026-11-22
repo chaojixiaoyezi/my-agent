@@ -122,3 +122,43 @@ def test_canonical_task_terminal_hook_keeps_live_pending_and_unbound_roots(tmp_p
         db.execute("DELETE FROM runs WHERE run_id=?", ("legacy-unknown",))
     assert store.tasks.update_status({"task_id": "live", "status": "done"}).status == "done"
     assert not _root_guard_path(workspace, "live").exists()
+
+
+def test_deferred_hint_is_recovered_after_restart_for_only_the_registered_project(tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation.agent_activity import maintain_registered_creation_roots
+    from agent_py_agent.agent.subagents.manager import SubAgentManager
+    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+        release_owner_reservation,
+        reserve_owner_batch,
+    )
+
+    home = SimpleNamespace(owner_home_dir=tmp_path, owner_workspace_dir=tmp_path / "workspace")
+    first = tmp_path / "first"
+    second = tmp_path / "unregistered"
+    for project in (first, second):
+        project.mkdir(mode=0o700)
+        manager = SubAgentManager(project / "subagents", owner_home_dir=tmp_path, workspace_root=project)
+        workspace = manager.workspace
+        index = manager.persistence.run_index
+        if project == first:
+            reservation = reserve_owner_batch(manager, count=1, run_ids=["owned"], caps={"owner_cap": 50}).reservation
+            release_owner_reservation(reservation)
+        store = ConversationStore(project / "conversations", subagent_workspace=workspace)
+        thread = store.threads.create()
+        store.tasks.bind({"thread_id": thread.thread_id, "task_id": "root", "goal": "等待旧孩子"})
+        with subagent_root_creation_guard(workspace, "root"):
+            note_creation_commit(workspace)
+        index.upsert(SubAgentTask(id="child", root_id="root", goal="运行", thought="", plan=[], status="RUNNING"))
+        assert store.tasks.update_status({"task_id": "root", "status": "done"}).status == "done"
+        assert len(index.due_creation_root_retirements(time.time(), limit=4)) == 1
+        assert _root_guard_path(workspace, "root").is_file()
+        index.upsert(SubAgentTask(id="child", root_id="root", goal="结束", thought="", plan=[], status="DONE"))
+    # 新对象仅从 owner 注册与 SQLite 提示重建，无原 worker 或 Agent 内存。
+    fresh_home = SimpleNamespace(owner_home_dir=home.owner_home_dir, owner_workspace_dir=home.owner_workspace_dir)
+    report = maintain_registered_creation_roots(fresh_home, "", now=time.time(), deadline=time.monotonic() + 15, limit=24)
+    assert report["examined"] == report["retired"] == 1, report
+    assert not _root_guard_path(first / "subagents", "root").exists()
+    assert _root_guard_path(second / "subagents", "root").exists()

@@ -246,6 +246,11 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
                 _bump_creation_generation(workspace_path)
 
 
+def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
+    path = _root_guard_path(workspace, root_id)
+    return _guard_stamp(path) is not None or _guard_stamp(path.with_suffix(".lock")) is not None
+
+
 def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verified_inactive: Callable[[], AbstractContextManager[bool]]) -> bool:
     """在项目排他屏障内复核关闭证明，退役一个没有运行引用或等待者的业务根锁。"""
     if not root_id or active_creation_root(workspace):
@@ -254,11 +259,11 @@ def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verifi
     stamp = _root_guard_path(workspace, root_id)
     lock = stamp.with_suffix(".lock")
     # 没有待收侧车便不取锁，不创建目录。进屏障后仍需重新读文件与领域证明。
-    if _guard_stamp(stamp) is None and _guard_stamp(lock) is None:
+    if not creation_root_sidecars_exist(workspace, root_id):
         return False
     try:
         with subagent_creation_guard(workspace, blocking=False):
-            if _guard_stamp(stamp) is None and _guard_stamp(lock) is None:
+            if not creation_root_sidecars_exist(workspace, root_id):
                 return False
             with verified_inactive() as inactive:
                 if inactive is not True:
