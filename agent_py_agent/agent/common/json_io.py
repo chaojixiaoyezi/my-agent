@@ -734,7 +734,10 @@ def _read_capped_state(marker: Path, info) -> _CappedState:
             or any(type(item) is not int or item < 0 for item in values) or not values[0]):
         raise ValueError("invalid capped JSONL state")
     cap, device, inode, previous_device, previous_inode, size, count = values
-    return _CappedState(cap, (device, inode), (previous_device, previous_inode), size, count)
+    active, previous = (device, inode), (previous_device, previous_inode)
+    if count > min(cap, size) or active == previous:
+        raise ValueError("invalid capped JSONL count or segment identity")
+    return _CappedState(cap, active, previous, size, count)
 
 
 def _publish_capped_state(marker: Path, state: _CappedState) -> None:
@@ -830,8 +833,8 @@ def _append_jsonl_capped_unlocked(path: Path, record, *, max_records: int, priva
         info.st_nlink == 2 and _capped_identity(info) == _capped_identity(prior)
     ):
         raise OSError(errno.EINVAL, "capped JSONL active file has an unexpected hard link")
-    if private and hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) & 0o077:
-        with _open_capped_file(path, info, append=True) as handle:
+    if private and hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) != 0o600:
+        with _open_capped_file(path, info) as handle:
             os.fchmod(handle.fileno(), 0o600)
     state = _read_capped_state(marker, marker_info) if marker_info is not None else None
     active_id = _capped_identity(info)
