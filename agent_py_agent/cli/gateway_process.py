@@ -524,12 +524,45 @@ class _GatewayHostStop(threading.Event):
         super().__init__()
         self.cancel_active = True
         self.planned_handover = False
+        self._dispatch_stop_lock = threading.Lock()
+        self._dispatch_stop_callbacks: dict[object, Callable[[], None]] = {}
         self._snapshot_lock = threading.Lock()
         self._foreground_snapshot: Callable[[], list[dict[str, object]]] | None = None
 
     def begin(self, *, cancel_active: bool) -> None:
         self.cancel_active = cancel_active
         self.set()
+
+    def subscribe_dispatch_stop(self, wake: Callable[[], None]) -> Callable[[], None]:
+        """订阅当前宿主的停止；已停止时立即唤醒，释放函数可重复调用。"""
+        token = object()
+        with self._dispatch_stop_lock:
+            already_stopped = self.is_set()
+            if not already_stopped:
+                self._dispatch_stop_callbacks[token] = wake
+        if already_stopped:
+            self._wake_dispatch_waiter(wake)
+
+        def unsubscribe() -> None:
+            with self._dispatch_stop_lock:
+                self._dispatch_stop_callbacks.pop(token, None)
+
+        return unsubscribe
+
+    def set(self) -> None:
+        with self._dispatch_stop_lock:
+            super().set()
+            callbacks = tuple(self._dispatch_stop_callbacks.values())
+            self._dispatch_stop_callbacks.clear()
+        for wake in callbacks:
+            self._wake_dispatch_waiter(wake)
+
+    @staticmethod
+    def _wake_dispatch_waiter(wake: Callable[[], None]) -> None:
+        try:
+            wake()
+        except Exception as exc:  # noqa: BLE001 - 唤醒监听失败不应阻断原停止流程。
+            logging.getLogger(__name__).warning("Gateway 停止唤醒失败 error_type=%s", type(exc).__name__)
 
     def bind_foreground_blockers(self, snapshot: Callable[[], list[dict[str, object]]]) -> None:
         with self._snapshot_lock:
