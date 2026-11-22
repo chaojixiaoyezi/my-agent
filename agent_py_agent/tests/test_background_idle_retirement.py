@@ -120,30 +120,31 @@ def test_new_obligation_winning_admission_prevents_retirement(idle_worker, monke
     assert not retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
 
 
-def test_concurrent_durable_message_invalidates_idle_source_cas(idle_worker, monkeypatch):
+def test_in_flight_independent_transcript_append_prevents_retirement(idle_worker, monkeypatch):
     host, _, _, view = idle_worker
     store = host.conversation_store
     identifier = view["agent_id"]
     now = time.time() + 49 * HOUR
-    original = store.threads.update_atomic
-    before_cas, release = Event(), Event()
+    original = store.messages._append_unlocked
+    append_locked, release = Event(), Event()
 
-    def held(thread_id, apply, **kwargs):
-        if thread_id == identifier:
-            before_cas.set()
-            assert release.wait(10)
-        return original(thread_id, apply, **kwargs)
+    def held(request):
+        append_locked.set()
+        assert release.wait(10)
+        return original(request)
 
-    monkeypatch.setattr(store.threads, "update_atomic", held)
+    monkeypatch.setattr(store.messages, "_append_unlocked", held)
     with ThreadPoolExecutor(1) as pool:
-        maintenance = pool.submit(retire_idle_background_identity, host, identifier, now=now)
+        writer = pool.submit(store.messages.append, {
+            "thread_id": identifier, "role": "assistant", "content": "外来通知刚到", "now": now,
+        })
         try:
-            assert before_cas.wait(10)
-            # 消息入口通过 Store 内原线程更新函数写入，与测试暂停点独立。
-            store.messages.append({"thread_id": identifier, "role": "user", "content": "这条消息刚到", "now": now})
+            assert append_locked.wait(10)
+            assert not retire_idle_background_identity(host, identifier, now=now)
         finally:
             release.set()
-        assert maintenance.result(timeout=10) is False
+        assert writer.result(timeout=10).created_at == now
+    assert not retire_idle_background_identity(host, identifier, now=now)
     assert background_identity(store.threads.require(identifier)).identity_state == "available"
 
 

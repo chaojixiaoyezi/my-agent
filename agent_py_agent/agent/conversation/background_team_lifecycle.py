@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from threading import Lock, local
 
+from ..common.json_io import locked_json_path
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
 from .business_contracts import BackgroundAgentIdentity
@@ -371,7 +372,9 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool
                             "background_retirement": {"disposition": "drain", "reason": "idle"}}
                 return _commit_background_identity_state(replace(latest, metadata=metadata), identity, "retired")
 
-            updated = store.threads.update_atomic(thread_id, apply, blocking=False)
+            # 独立通知可以先追加正文再写线程活动，以原顺序消息锁→线程锁排除最后一刻的追加。
+            with locked_json_path(store.storage.message_path(thread_id), blocking=False):
+                updated = store.threads.update_atomic(thread_id, apply, blocking=False)
             # 原配额投影在下次查询/预留时重新核对正式线程，已退休引用不占槽。
             result = background_identity(updated)
             return (result is not None and result.identity_state == "retired"
