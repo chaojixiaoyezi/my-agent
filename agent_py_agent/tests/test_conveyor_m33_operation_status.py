@@ -30,6 +30,7 @@ from agent_py_agent.agent.conversation.input_dependencies import input_dependenc
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.gateway_parts.feishu_oauth_service import oauth_callback_payload
 from agent_py_agent.agent.gateway_parts.turn_recovery_control import execute_turn_recovery_control
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
@@ -239,8 +240,18 @@ def test_unknown_oauth_failure_is_independent_of_exception_text():
 
 
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="requires free-threaded Python")
-def test_c128_operation_status(ledger):
+def test_c128_operation_status(ledger, monkeypatch):
+    # 与 M15 的 C128 池回归一致，先为本场景的 128 个同库调用者预留试验预算。
+    # 默认池的限流和预留行为由 K01 单独验收。
+    workers = 128
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_DB_COUNT", workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_PROCESS_COUNT", 2 * workers)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 2 * workers)
     with _worker_fds():
+        fds = sqlite_pool.connection_budget_snapshot()["fds"]
+        if fds["headroom"] is not None:
+            assert fds["headroom"] >= workers * sqlite_pool.SQLITE_FDS_PER_CONNECTION_COUNT + sqlite_pool.SQLITE_FD_RESERVE_COUNT
         _check_concurrent_settlement(ledger)
 
 
