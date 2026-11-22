@@ -63,6 +63,7 @@ from ..agent.gateway_parts.io import (
     gateway_lock_sidecar_dirs,
     read_json_file_report,
     sweep_orphan_lock_name,
+    update_json_file_atomic,
     write_json_file_atomic,
 )
 from ..agent.gateway_parts.lease_service import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
@@ -5077,7 +5078,10 @@ def _commit_gateway_heartbeat(paths, lease, payload):
     if lease is None:
         if coordinator_role_present(paths.root, context=paths):
             raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
-        write_json_file(paths.heartbeat, payload)
+        if payload["status"] in {"stopped", "failed", "interrupted", "http_server_error"}:
+            _commit_terminal_standalone_heartbeat(paths, payload)
+        else:
+            write_json_file(paths.heartbeat, payload)
         return
     with lease._lifecycle_gate:
         if (getattr(paths, "_coordinator_role_lease", None) is not lease
@@ -5085,6 +5089,27 @@ def _commit_gateway_heartbeat(paths, lease, payload):
                 or coordinator_for_root(paths.root, context=paths) is not lease):
             raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
         write_json_file(paths.heartbeat, payload)
+
+
+class _HeartbeatOwnedElsewhere(Exception):
+    pass
+
+
+def _commit_terminal_standalone_heartbeat(paths: GatewayPaths, payload: dict) -> None:
+    def replace_current(current: dict) -> dict:
+        if current and (
+            type(current.get("pid")) is not int or current["pid"] != payload["pid"]
+            or ("process_identity" in current and current["process_identity"] != payload["process_identity"])
+            or current.get("started_at") not in (None, 0, payload["started_at"])
+        ):
+            raise _HeartbeatOwnedElsewhere
+        return payload
+
+    try:
+        update_json_file_atomic(paths.heartbeat, replace_current)
+    except _HeartbeatOwnedElsewhere:
+        # 原短锁内发现继任者或无法核验的记录，保留其字节。
+        return
 
 
 def _heartbeat_generation_started_at(paths: GatewayPaths, pid: int, identity: dict) -> float:

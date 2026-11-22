@@ -217,9 +217,10 @@ def test_cleanup_heartbeat_inherits_same_pid_generation_anchor(tmp_path: Path, m
     _write_gateway_heartbeat(paths, agent, status="failed", pid=os.getpid())
     assert _read_record(paths.heartbeat)["started_at"] == started_at
 
-    # 换了 pid（上一代残留）→ 两个来源的 pid 都不匹配 → 0.0，不抄别的进程代的锚点
+    # 不同代的终止写入不得替换已发表的本代心跳。
+    current = paths.heartbeat.read_bytes()
     _write_gateway_heartbeat(paths, agent, status="failed", pid=os.getpid() + 1)
-    assert _read_record(paths.heartbeat)["started_at"] == 0.0
+    assert paths.heartbeat.read_bytes() == current
 
 
 # ---------------------------------------------------------------------------

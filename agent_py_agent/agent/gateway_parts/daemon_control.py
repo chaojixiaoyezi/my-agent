@@ -253,7 +253,13 @@ def remove_pid_file_if_owned(pid_path: Path) -> None:
         file_pid = _pid_from_record(record)
         if file_pid is not None and file_pid != os.getpid():
             return
-        pid_path.unlink(missing_ok=True)
+        if record and record.get("host_id") not in (None, process_host_id()):
+            return
+        birth = complete_process_identity(record)
+        if birth is not None and _process_start_observation(birth["pid"], birth["start_time"]) != birth["start_time"]:
+            return
+        # 旧持有者在观察后可能让出执行权，只有原快照仍在原 PID 写锁内才能删除。
+        _cleanup_stale_pid_file(pid_path, True, expected=record_report)
     except Exception:
         pass
 

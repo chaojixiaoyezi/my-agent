@@ -265,3 +265,74 @@ def test_heartbeat_never_inherits_same_pid_older_birth(birth, tmp_path):
     heartbeat = json.loads(paths.heartbeat.read_bytes())
     assert heartbeat["process_identity"] == identity
     assert heartbeat["started_at"] == 0.0
+
+
+def test_delayed_pid_cleanup_cannot_remove_successor_file(birth, monkeypatch):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    cleanup_entered = threading.Event()
+    successor_published = threading.Event()
+    flock = daemon_control._flocked_sidecar
+
+    @contextmanager
+    def delay_cleanup(path):
+        cleanup_entered.set()
+        assert successor_published.wait(5)
+        with flock(path):
+            yield
+
+    monkeypatch.setattr(daemon_control, "_flocked_sidecar", delay_cleanup)
+    successor = {**identity, "start_time": 99001}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cleanup = pool.submit(daemon_control.remove_pid_file_if_owned, paths.pid)
+        try:
+            assert cleanup_entered.wait(5)
+            daemon_control.write_pid_record(paths.pid, process_identity=successor, started_at=started_at + 1)
+            after = paths.pid.read_bytes()
+        finally:
+            successor_published.set()
+        cleanup.result(timeout=5)
+    assert paths.pid.read_bytes() == after
+    # 迟到的旧调用首次读取已换代的同号 PID 时，同样不得删除。
+    daemon_control.remove_pid_file_if_owned(paths.pid)
+    assert paths.pid.read_bytes() == after
+
+
+def test_delayed_terminal_heartbeat_preserves_successor_in_writer_lock(birth, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.cli import gateway_loops
+
+    paths, identity, started_at = birth
+    running = {"status": "running", "pid": identity["pid"], "process_identity": identity,
+               "started_at": started_at}
+    terminal = {**running, "status": "stopped"}
+    gateway_loops._commit_gateway_heartbeat(paths, None, running)
+    gateway_loops._commit_gateway_heartbeat(paths, None, terminal)
+    assert json.loads(paths.heartbeat.read_bytes()) == terminal
+
+    cleanup_entered = threading.Event()
+    successor_published = threading.Event()
+    locked = io._locked_json_path
+
+    @contextmanager
+    def delay_cleanup(path, **options):
+        if path == paths.heartbeat and threading.current_thread() is not threading.main_thread():
+            cleanup_entered.set()
+            assert successor_published.wait(5)
+        with locked(path, **options):
+            yield
+
+    monkeypatch.setattr(io, "_locked_json_path", delay_cleanup)
+    successor = {**running, "process_identity": {**identity, "start_time": 99001},
+                 "started_at": started_at + 1}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cleanup = pool.submit(gateway_loops._commit_gateway_heartbeat, paths, None, terminal)
+        try:
+            assert cleanup_entered.wait(5)
+            gateway_loops._commit_gateway_heartbeat(paths, None, successor)
+            after = paths.heartbeat.read_bytes()
+        finally:
+            successor_published.set()
+        cleanup.result(timeout=5)
+    assert paths.heartbeat.read_bytes() == after
+    assert json.loads(after) == successor
