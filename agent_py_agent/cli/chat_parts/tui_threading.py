@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -17,6 +18,7 @@ from weakref import WeakKeyDictionary, WeakSet
 from .gateway_client import GATEWAY_BUSY_RETRY_DELAYS
 from .tui_identity_window import TuiIdentityWindow
 from .tui_params import StartWorkerParams, WorkerConfigParams
+from .tui_view_model import TuiSyncObservation
 
 # TUI 界面刷新最小间隔 0.25 秒，限频重绘
 TUI_REFRESH_INTERVAL_SECONDS = 0.25
@@ -63,6 +65,39 @@ class _BackgroundPollReport:
     failure_kind: str = "corrupt_or_unknown"
     thread_id: str | None = None
     http_status: int = 0
+    source: str = ""
+    reason: str = ""
+    view: str = ""
+    route: str = "/client/notices"
+    started_at: float = 0.0
+    elapsed_ms: int = 0
+
+    def observe(self, payload, *, view="") -> None:
+        if not isinstance(payload, Mapping):
+            payload = {}
+        status = payload.get("http_status")
+        self.http_status = status if type(status) is int else 0
+        self.view = view
+        self.elapsed_ms = round(max(0, time.monotonic() - self.started_at) * 1000)
+        reason = payload.get("error_code") or payload.get("reason_code") or payload.get("transport_error")
+        if isinstance(reason, str) and re.fullmatch(r"[a-zA-Z0-9_]{1,80}", reason):
+            self.reason = reason
+        if self.http_status >= 400:
+            self.source = "http"
+        elif self.reason == "GATEWAY_INVALID_JSON":
+            self.source = "decode"
+        elif payload.get("transport_error") or payload.get("failure_kind") == "transport_transient":
+            self.source = "transport"
+        elif self.http_status or (view and status is None):
+            self.source = "view"
+        else:
+            self.source = "unknown"
+
+    def observation(self) -> TuiSyncObservation:
+        return TuiSyncObservation(
+            self.source, self.route, self.http_status, self.reason or self.failure_kind,
+            self.elapsed_ms, self.context[3], self.view,
+        )
 
 
 # LLM: 只取宿主home_paths、显示会话与原reset代次；不从命令、记录、日志或cwd推owner。
@@ -463,12 +498,27 @@ def _run_background_notice_loop(
         finally:
             if wake is not None:
                 wake.polling = False
-        http_status = observed[0].http_status if observed else 0
-        should_publish = debounce.should_publish(snapshot_ok, time.monotonic(), http_status=http_status)
-        health_publisher = getattr(tui_runtime, "publish_background_sync_status", None)
-        if should_publish and callable(health_publisher) and health_publisher(ok=snapshot_ok):
-            if app_ref and app_ref[0] is not None:
-                app_ref[0].invalidate()
+        report = observed[0] if observed else None
+        with getattr(tui_runtime, "_lock", nullcontext()):
+            # 请求返回与页面换代之间仍有窗口，旧范围的失败和恢复都不能更新当前页的去抖。
+            current = report is None or report.context == getattr(tui_runtime, "_background_watch_poll_context", None)
+            generation = getattr(tui_runtime, "conversation_reset_generation", 0)
+            if before[0] != generation:
+                debounce = _NoticeWarnDebounce()
+                current = False
+            now = time.monotonic()
+            status = (report.http_status if report is not None and report.route == "/client/notices"
+                      and report.failure_kind == "transport_transient" else 0)
+            changed = False
+            if current and not stop_event.is_set() and debounce.should_publish(snapshot_ok, now, http_status=status):
+                detailed = getattr(tui_runtime, "publish_background_sync_observation", None)
+                if not snapshot_ok and report is not None and report.source and callable(detailed):
+                    changed = detailed(report.observation())
+                health_publisher = getattr(tui_runtime, "publish_background_sync_status", None)
+                if callable(health_publisher):
+                    changed = health_publisher(ok=snapshot_ok) or changed
+        if changed and app_ref and app_ref[0] is not None:
+            app_ref[0].invalidate()
         if snapshot_ok:
             foreground_running = bool(
                 foreground_running_ref and foreground_running_ref[0]
@@ -562,7 +612,7 @@ def _consume_background_notices(
 # 函数用途: 在IO前冻结完整范围，切owner/session/reset先清旧展示和自身提示，再淘汰旧绑定。
 def _begin_background_poll(agent, session_id, runtime, navigation=None):
     with getattr(runtime, "_lock", nullcontext()):
-        report = _BackgroundPollReport(_background_watch_context(agent, session_id, runtime))
+        report = _BackgroundPollReport(_background_watch_context(agent, session_id, runtime), started_at=time.monotonic())
         runtime._background_watch_poll_context = report.context
         if getattr(runtime, "_background_watch_gateway_context", None) != report.context:
             runtime._background_watch_gateway_binding = (session_id, "")
@@ -614,8 +664,9 @@ def _consume_gateway_background_snapshot(
         )
     except Exception as exc:
         report.failure_kind = _background_poll_failure(exc)
-        if isinstance(exc, HTTPError) and exc.code == 503:
-            report.http_status = 503
+        report.observe({"http_status": exc.code if isinstance(exc, HTTPError) else 0,
+                        "error_code": getattr(exc, "error_code", None),
+                        "transport_error": type(exc.reason if isinstance(exc, URLError) else exc).__name__})
         report.binding_state = "invalid" if report.failure_kind in {"permission_denied", "owner_mismatch"} else "unavailable"
         return False
     # LLM: 原HTTP调用已结束，只在原代次和完整上下文内发表，避免/new后迟到响应重建旧历史。
@@ -625,21 +676,52 @@ def _consume_gateway_background_snapshot(
             return False
         if getattr(tui_runtime, "background_message_thread_id", "") != cursor_thread:
             return True
+        if isinstance(payload, Mapping) and payload.get("ok") is not True:
+            error = _first_notice_view_error(payload)
+            if error is None:
+                report.observe(payload)
+            else:
+                report.observe({**payload, "error_code": error["error_code"]}, view=error["view"])
         _classify_gateway_background_poll(tui_runtime, session_id, payload, report)
         if report.binding_state == "invalid":
             return False
-        return _apply_gateway_background_snapshot(agent, session_id, tui_runtime, app_ref, seen, event_cursor,
+        applied = _apply_gateway_background_snapshot(agent, session_id, tui_runtime, app_ref, seen, event_cursor,
             agent_navigation, payload, message_after)
+        if not applied and not report.source:
+            report.observe(payload, view="notices")
+        return applied
     apply = getattr(tui_runtime, "apply_conversation_snapshot", None)
     if not (apply(generation, publish) if callable(apply) else publish()):
         return False
     view_ok, view_changed = _consume_selected_agent_view(agent, None, session_id, agent_navigation,
-        tui_runtime=tui_runtime, expected_generation=generation)
+        tui_runtime=tui_runtime, expected_generation=generation, poll_report=report)
     if view_changed and app_ref[0] is not None:
         app_ref[0].invalidate()
+    if view_ok and (error := _first_notice_view_error(payload)) is not None:
+        report.observe({**error, "http_status": payload.get("http_status")}, view=error["view"])
+        view_ok = False
+    activity = payload.get("agent_activity") if isinstance(payload, Mapping) else None
+    if view_ok and isinstance(activity, Mapping):
+        for name in ("active_task", "goal", "subagent", "task_progress", "context_usage"):
+            if activity.get(f"{name}_projection_ok") is False:
+                view_ok = False
+                report.observe(payload, view=name)
+                break
     report.failure_kind = "" if view_ok else "child_view_only"
     report.snapshot_ok = view_ok
     return view_ok
+
+
+def _first_notice_view_error(payload: object) -> dict[str, str] | None:
+    errors = payload.get("view_errors") if isinstance(payload, Mapping) else None
+    if isinstance(errors, list):
+        for error in errors:
+            if not isinstance(error, Mapping):
+                continue
+            view, code = error.get("view"), error.get("error_code")
+            if isinstance(view, str) and isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", view):
+                return {"view": view, "error_code": code}
+    return None
 
 
 # LLM: 只消费来源点的机器字段；明确硬拒绝压过瞬态标签，旧服务端未知错误不伪装成可信运输失败。
@@ -668,8 +750,6 @@ def _classify_gateway_background_poll(runtime, session_id, payload, report):
         runtime._background_watch_gateway_context = report.context
     report.failure_kind = (kind if kind in {"transport_transient", "projection_transient", "child_view_only"}
                            else "corrupt_or_unknown")
-    if report.failure_kind == "transport_transient" and payload.get("http_status") == 503:
-        report.http_status = 503
 
 
 # LLM: 确认新线程先重基且整页零发表；同线程仍校验字节单调性，硬拒绝不能借重基恢复。
@@ -1104,6 +1184,7 @@ def _consume_selected_agent_view(
     *,
     tui_runtime: object | None = None,
     expected_generation: int | None = None,
+    poll_report: _BackgroundPollReport | None = None,
 ) -> tuple[bool, bool]:
     snapshotter = getattr(agent_navigation, "snapshot", None)
     applier = getattr(agent_navigation, "apply_agent_view", None)
@@ -1120,16 +1201,15 @@ def _consume_selected_agent_view(
         if not run_id:
             return True, False
         cursor = max(0, int(cursor_reader(run_id) or 0))
+    started_at = time.monotonic()
     try:
         if store is None:
             fetcher = getattr(agent, "request_agent_view", None)
-            if not callable(fetcher):
-                return False, False
             payload = fetcher(
                 session_id,
                 run_id=run_id,
                 event_after=cursor,
-            )
+            ) if callable(fetcher) else {"error_code": "AGENT_VIEW_UNAVAILABLE"}
         else:
             from ...agent.conversation.agent_activity import conversation_agent_view
 
@@ -1139,8 +1219,10 @@ def _consume_selected_agent_view(
                 run_id,
                 after=cursor,
             )
-    except Exception:
-        payload = None
+    except Exception as exc:
+        payload = {"http_status": exc.code if isinstance(exc, HTTPError) else 0,
+                   "error_code": getattr(exc, "error_code", None),
+                   "transport_error": type(exc.reason if isinstance(exc, URLError) else exc).__name__}
     changed = False
     # LLM: 只在同代且仍进入同一子代理时消费原DTO；不做IO，旧响应与旧错误都不能污染新页。
     # 函数用途: 原子发表子页及其游标，并返回本次实际显示变化。
@@ -1149,6 +1231,10 @@ def _consume_selected_agent_view(
         if str(getattr(snapshotter(), "active_run_id", "") or "").strip() != run_id:
             return True
         if not isinstance(payload, Mapping) or payload.get("ok") is not True:
+            if poll_report is not None:
+                poll_report.route = "/client/agent-view"
+                poll_report.started_at = started_at
+                poll_report.observe(payload, view="selected_agent")
             return False
         changed = bool(applier(run_id, payload))
         return True

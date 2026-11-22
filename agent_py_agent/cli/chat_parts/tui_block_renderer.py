@@ -37,6 +37,7 @@ from .tui_view_model import (
     TuiPendingSteer,
     TuiPermissionOverlay,
     TuiQueuedInput,
+    TuiSyncObservation,
     TuiViewSnapshot,
 )
 
@@ -277,6 +278,7 @@ class TuiRenderContext:
     has_active_tools: bool = False
     notice: str = ""
     background_sync_failed: bool = False
+    background_sync_observation: TuiSyncObservation | None = None
     has_stash: bool = False
     is_pasting: bool = False
     help_open: bool = False
@@ -456,6 +458,7 @@ def tui_render_context_key(
         context.has_active_tools,
         context.notice,
         context.background_sync_failed,
+        context.background_sync_observation,
         context.has_stash,
         context.is_pasting,
         context.help_open,
@@ -612,7 +615,8 @@ class TuiBlockRenderCache:
             return cached
         if context.now is not None and _is_live_stream_block(block):
             last_key = self._live_last_key.get(block.block_id)
-            if last_key is not None and context.now - self._live_last_at.get(block.block_id, 0.0) < _LIVE_BLOCK_RENDER_THROTTLE_SECONDS:
+            if (last_key is not None and last_key[2:6] == key[2:6]
+                    and 0 <= context.now - self._live_last_at[block.block_id] < _LIVE_BLOCK_RENDER_THROTTLE_SECONDS):
                 stale = self._entries.get(last_key)
                 if stale is not None:
                     # 复用最近一次渲染：流式增量不逐帧全量重渲染（万字块展开时避免卡死）。
@@ -710,6 +714,10 @@ class TuiBlockRenderCache:
         if self._entries.pop(key, None) is None:
             return
         self._chars -= self._entry_chars.pop(key, 0)
+        block_id = key[0]
+        if self._live_last_key.get(block_id) == key:
+            del self._live_last_key[block_id]
+            self._live_last_at.pop(block_id, None)
         if self._chars < 0:
             self._chars = 0
 
@@ -3363,6 +3371,32 @@ def _render_footer(snapshot: TuiViewSnapshot, context: TuiRenderContext) -> Form
     return _render_footer_base(snapshot, context)
 
 
+def _background_sync_warning(observation: TuiSyncObservation | None) -> str:
+    if observation is None:
+        return "  状态刷新失败，显示上次状态；正在重试"
+    target = {
+        "selected_agent": "子代理详情",
+        "active_task": "后台任务",
+        "active_tasks": "后台任务",
+        "goal": "目标",
+        "subagent": "子代理列表",
+        "subagents": "子代理列表",
+        "task_progress": "任务进度",
+        "context_usage": "上下文用量",
+    }.get(observation.view, "状态")
+    if observation.source == "http":
+        reason = f"HTTP {observation.http_status}"
+    elif observation.source == "transport":
+        reason = "连接失败"
+    elif observation.source == "decode":
+        reason = "响应格式错误"
+    elif observation.source == "view":
+        reason = "视图读取失败"
+    else:
+        reason = "来源未确认"
+    return f"  {target}刷新失败（{reason}），正在重试"
+
+
 # LLM: 完成计时只在消息流；主代理 Esc、/stop 与 Goal 暂停仍各守原控制范围，不解析文案授控制权。
 # 函数用途: 保留结束后的常驻快捷键，以及原权限/通知/子代理底栏。
 def _render_footer_base(snapshot: TuiViewSnapshot, context: TuiRenderContext) -> FormattedLine:
@@ -3375,7 +3409,7 @@ def _render_footer_base(snapshot: TuiViewSnapshot, context: TuiRenderContext) ->
         text = "  Pasting text…"
         return (("class:tui-muted", _fit_text(text, context.width, "left").rstrip()),)
     if context.background_sync_failed:
-        text = "  状态刷新失败，显示上次状态；正在重试"
+        text = _background_sync_warning(context.background_sync_observation)
         return (("class:tui-context-warning", _fit_text(text, context.width, "left").rstrip()),)
     if context.help_open:
         return _render_help_footer(context.width)

@@ -4,11 +4,69 @@
 from __future__ import annotations
 
 import re
+import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-from .tui_view_model import TuiViewSnapshot
+if TYPE_CHECKING:
+    from .tui_view_model import TuiViewSnapshot
+
+TERMINAL_RESET = (
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l"
+    "\x1b[?2004l\x1b[?25h\x1b[?1049l"
+)
+
+
+class TuiExitSignal:
+    """首个信号锁存到 UI 线程。终端复原由原 finally 负责。"""
+
+    def __init__(self) -> None:
+        self.signum = 0
+        self._schedule = None
+
+    def notify(self, signum: int, _frame: object) -> None:
+        if self.signum:
+            return
+        self.signum = signum
+        if self._schedule is not None:
+            self._schedule()
+
+    def attach(self, app: object) -> None:
+        def exit_app() -> None:
+            if app.is_running and app.future is not None and not app.future.done():
+                app.exit(result=128 + self.signum)
+
+        def schedule() -> None:
+            # asyncio 的自唤醒入口可从可重入的信号处理器调用。
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(exit_app)
+
+        loop = app.loop
+        self._schedule = schedule
+        if self.signum:
+            schedule()
+
+    def detach(self) -> None:
+        self._schedule = None
+
+
+@contextmanager
+def capture_tui_exit_signals() -> Iterator[TuiExitSignal]:
+    notification = TuiExitSignal()
+    previous = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if sig is not None:
+                    previous[sig] = signal.signal(sig, notification.notify)
+        yield notification
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
 
 TITLE_ANIMATION_FRAMES = ("⠂", "⠐")
 TITLE_STATIC_PREFIX = "✳"
@@ -100,10 +158,10 @@ def release_tui_mouse_input(app: object) -> None:
     if output is None:
         return
     try:
-        output.write_raw("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l")
+        output.write_raw(TERMINAL_RESET)
         output.flush()
-    except (OSError, AttributeError):
-        return
+    except (OSError, ValueError, AttributeError):
+        pass
     try:
         import os
 
@@ -123,11 +181,15 @@ def _drain_exit_input(input_stream: object, fd: int) -> None:
     import select
     import termios
 
-    with input_stream.raw_mode():
-        termios.tcflush(fd, termios.TCIFLUSH)
-        deadline = time.monotonic() + 0.25
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([fd], [], [], min(0.05, max(0.0, deadline - time.monotonic())))
-            if ready and not os.read(fd, 4096):
-                break
-        termios.tcflush(fd, termios.TCIFLUSH)
+    try:
+        with input_stream.raw_mode():
+            termios.tcflush(fd, termios.TCIFLUSH)
+            deadline = time.monotonic() + 0.25
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], min(0.05, max(0.0, deadline - time.monotonic())))
+                if ready and not os.read(fd, 4096):
+                    break
+            termios.tcflush(fd, termios.TCIFLUSH)
+    except termios.error:
+        # 终端真实挂断时已经没有可冲洗的输入队列。
+        pass

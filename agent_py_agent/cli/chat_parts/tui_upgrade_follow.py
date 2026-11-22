@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ...agent.common.json_io import read_json_object_report
+from .tui_terminal import TERMINAL_RESET as _TERMINAL_RESET
 
 HANDOFF_ENV = "MY_AGENT_TUI_HANDOFF"
 _HANDOFF_SCHEMA = "my_agent.tui_handoff.v1"
@@ -41,8 +42,6 @@ _NOTICE_SECONDS = 6.0
 _NOTICE_REPEAT_SECONDS = 30.0
 # 切换渲染延迟 0.25 秒，合并快速连续切换
 _SWITCH_RENDER_DELAY_SECONDS = 0.25
-# 新进程没能接管终端就退出时，把旧界面留下的全屏、鼠标、括号粘贴、隐藏光标都撤掉，让 shell 回到正常样子。
-_TERMINAL_RESET = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?25h\x1b[?1049l"
 
 
 # LLM: 进程级唯一状态；child 表示本进程由上一代 TUI exec 而来。original_tty 始终是第一代进程启动时的终端设置。

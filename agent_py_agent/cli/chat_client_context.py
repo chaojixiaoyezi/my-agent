@@ -340,18 +340,22 @@ class GatewayChatClientAgent:
             timeout=5.0 + max(0.0, min(25.0, float(wait))),
         )
         if status in {401, 403}:
-            return {**body, "ok": False, "binding_state": "invalid", "failure_kind": "permission_denied"}
+            return {**body, "ok": False, "binding_state": "invalid", "failure_kind": "permission_denied",
+                    "http_status": status}
         kind = body.get("failure_kind")
         kind = kind if isinstance(kind, str) else None
         if status in {408, 429, 502, 503, 504} and kind not in {"permission_denied", "owner_mismatch", "binding_invalid"}:
             return {**body, "ok": False, "binding_state": "unavailable", "failure_kind": "transport_transient",
-                    **({"http_status": status} if status == 503 else {})}
+                    "http_status": status}
         if body:
-            return body if 200 <= status < 300 else {**body, "ok": False}
+            if 200 <= status < 300 and body.get("ok") is True:
+                return {**body, "http_status": status} if "agent_activity" in body else body
+            return {**body, "ok": False, "http_status": status}
         return {
             "ok": False,
             "binding_state": "unavailable",
             "failure_kind": "corrupt_or_unknown",
+            "http_status": status,
             "notices": [],
             "cursor": after,
             "transcript_events": [],
@@ -371,7 +375,7 @@ class GatewayChatClientAgent:
         run_id: str,
         event_after: int = 0,
     ) -> dict[str, object]:
-        _status, body = self.post_gateway_json(
+        status, body = self.post_gateway_json(
             "/client/agent-view",
             {
                 "user_id": "local-agent",
@@ -382,7 +386,9 @@ class GatewayChatClientAgent:
             },
             timeout=5.0,
         )
-        return body or {"ok": False, "error_code": "GATEWAY_UNAVAILABLE"}
+        if 200 <= status < 300 and body.get("ok") is True:
+            return body
+        return {**(body or {"error_code": "GATEWAY_UNAVAILABLE"}), "ok": False, "http_status": status}
 
     # LLM: Child guidance carries a stable client message id to the dedicated
     # mailbox endpoint. It cannot fall back to /ask or create a main-agent job.
@@ -594,22 +600,27 @@ def post_gateway_json(
         headers=_gateway_headers(owner_identity, json_body=True, conversation_id=conversation_id,
                                  credentials=gateway_client_credentials(agent)),
     )
+    status = 0
+    read_projection = path in {"/client/notices", "/client/agent-view"}
     try:
         with urllib.request.urlopen(request, timeout=max(0.1, float(timeout))) as response:
-            body = json.loads(response.read().decode("utf-8", "replace"))
             status = int(response.status)
+            body = json.loads(response.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         return _http_error_json(exc)
     except (urllib.error.URLError, OSError) as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        details = {"transport_error": type(reason).__name__} if read_projection else {}
         if isinstance(reason, PermissionError):
-            return 0, {"ok": False, "binding_state": "invalid", "failure_kind": "permission_denied"}
+            return 0, {"ok": False, "binding_state": "invalid", "failure_kind": "permission_denied", **details}
         if isinstance(reason, (TimeoutError, ConnectionError)):
-            return 0, {"ok": False, "binding_state": "unavailable", "failure_kind": "transport_transient"}
-        return 0, {}
+            return 0, {"ok": False, "binding_state": "unavailable", "failure_kind": "transport_transient", **details}
+        return 0, details
     except (json.JSONDecodeError, ValueError):
-        return 0, {}
-    return status, body if isinstance(body, dict) else {}
+        return (status, {"error_code": "GATEWAY_INVALID_JSON"}) if read_projection else (0, {})
+    if isinstance(body, dict):
+        return status, body
+    return status, {"error_code": "GATEWAY_INVALID_JSON"} if read_projection else {}
 
 
 # LLM: POST /ask and GET /input-status share one result decoder. Client UI decisions rely only on

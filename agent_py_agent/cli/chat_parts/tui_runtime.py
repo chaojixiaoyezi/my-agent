@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from ...agent.common.opaque_id import validate_opaque_id
@@ -35,7 +35,7 @@ from .tui_permission_queue import (
     TuiPermissionCoordinator,
     TuiPermissionRuntimeMixin,
 )
-from .tui_view_model import TuiStateStore
+from .tui_view_model import TuiStateStore, TuiSyncObservation
 
 _BACKGROUND_TRANSCRIPT_SCHEMA = "background_transcript_event.v1"
 _HISTORY_LIVE_PLAN_FIELDS = frozenset({
@@ -1819,6 +1819,15 @@ class _TuiSessionRuntimeMixin(
                 "background_sync_changed", "updated", f"sync:{self.session_id}", {"ok": ok},
             ).accepted
 
+    def publish_background_sync_observation(self, observation: TuiSyncObservation) -> bool:
+        with self._lock:
+            if self.store.snapshot().background_sync_observation == observation:
+                return False
+            return self._publish(
+                "background_sync_changed", "updated", f"sync:{self.session_id}",
+                {"ok": False, "observation": asdict(observation)},
+            ).accepted
+
     # LLM: publish_session 只携带公开品牌/模型/目录元数据，真实配置与 secret 不进入 UI event。
     # 函数用途: 发布一次欢迎卡事件。
     def publish_session(self, *, version: str, model: str, workspace: str) -> JournalAppendResult:
@@ -3054,7 +3063,6 @@ class TuiTurnEventAdapter:
                 {"text": summary.error, "severity": "error"},
                 request_id=self.request_id,
             )
-        from dataclasses import asdict
 
         from ..turn_completion import render_completion
 
