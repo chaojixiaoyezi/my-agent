@@ -3,6 +3,9 @@ from contextlib import nullcontext
 from multiprocessing import get_context
 from threading import Event, Thread
 
+import pytest
+
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.subagents.coordination import (
     _root_guard_path,
@@ -53,8 +56,14 @@ def test_late_process_with_missing_old_generation_cannot_span_publish_and_retire
 
 
 def test_waiter_keeps_original_inode_and_other_root_remains_independent(tmp_path):
+    if json_io.fcntl is None:
+        pytest.skip("此平台的项目共享锁使用安全排他降级")
     locking = Event()
     entered = Event()
+    busy_retirement = []
+
+    def try_retirement():
+        busy_retirement.append(retire_subagent_creation_root(tmp_path, "same", verified_inactive=lambda: nullcontext(True)))
 
     def other_root():
         with subagent_root_creation_guard(tmp_path, "other"):
@@ -77,7 +86,10 @@ def test_waiter_keeps_original_inode_and_other_root_remains_independent(tmp_path
         other.join(10)
         assert not other.is_alive()
         assert _root_guard_path(tmp_path, "other").is_file()
-        assert not retire_subagent_creation_root(tmp_path, "same", verified_inactive=lambda: nullcontext(True))
+        retirement = Thread(target=try_retirement)
+        retirement.start()
+        retirement.join(10)
+        assert busy_retirement == [False]
         assert path.stat().st_ino == original
     assert entered.wait(10)
     thread.join(10)
@@ -105,3 +117,8 @@ def test_canonical_task_terminal_hook_keeps_live_pending_and_unbound_roots(tmp_p
     readonly = ConversationStore(tmp_path / "conversations", initialize=False, subagent_workspace=workspace)
     assert readonly.tasks.load("live").status == "done"
     assert _root_guard_path(workspace, "live").exists()
+    writer.upsert(SubAgentTask(id="running-child", root_id="live", goal="已结束", thought="", plan=[], status="DONE"))
+    with writer.connect(write=True) as db:
+        db.execute("DELETE FROM runs WHERE run_id=?", ("legacy-unknown",))
+    assert store.tasks.update_status({"task_id": "live", "status": "done"}).status == "done"
+    assert not _root_guard_path(workspace, "live").exists()
