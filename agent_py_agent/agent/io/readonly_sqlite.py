@@ -99,6 +99,20 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     return True, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
 
 
+def _is_cold_wal(path: Path, size: int) -> bool:
+    """借 SQLite 已打开的句柄读格式头。POSIX 上另开再关同 inode 会影响其它连接的锁。"""
+    from .sqlite_probe import _opened_sqlite_header
+
+    if _windows_sqlite_platform():
+        with path.open("rb") as reader:
+            header = reader.read(20)
+    else:
+        header = _opened_sqlite_header(path)
+    if not header and size:
+        raise BlockingIOError(errno.EAGAIN, "readonly SQLite journal format could not be observed")
+    return header[:16] == b"SQLite format 3\x00" and header[18:20] == b"\x02\x02"
+
+
 # LLM: 构造与复核共用同一信任门；仅以已打开FD收紧当前用户的.my-agent子树，不改普通私有组祖先。
 # 函数用途: 拒绝非可信属主和非sticky公共可写祖先，兼容当前用户的私有组目录。
 def _ensure_trusted_ancestor(descriptor, current_path: Path, parent_stat, *, read_only=False):
@@ -299,9 +313,29 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 check_io_deadline(deadline)
                 budget = native_timeout if deadline is None or not blocking else max(0.0, deadline - time.monotonic())
                 uri = path.as_uri() + "?mode=ro"
-                if generation is not None and generation[0]:
-                    uri += "&immutable=1"
                 options = {"cached_statements": 0} if stable_wal_snapshot else {}
+                if generation is not None and generation[0]:
+                    # 无侧车时先无 SQL 地核实日志格式。冷 WAL 可保留此连接，回滚日志须由 SQLite 原生协调。
+                    probe = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=budget,
+                                            factory=_ProjectionSQLiteConnection, **options)
+                    try:
+                        cold_wal = _is_cold_wal(path, generation[1][2])
+                        verify_read()
+                    except BaseException as error:
+                        try:
+                            probe.close()
+                        except BaseException as cleanup:
+                            error.sqlite_cleanup_error = cleanup
+                            error.sqlite_unclosed_factory_connection = probe
+                        raise
+                    if cold_wal:
+                        return probe
+                    try:
+                        probe.close()
+                    except BaseException as error:
+                        error.sqlite_unclosed_factory_connection = probe
+                        raise
+                    check_io_deadline(deadline)
                 return sqlite3.connect(uri, uri=True, timeout=budget, factory=_ProjectionSQLiteConnection, **options)
 
             def open_guarded():
