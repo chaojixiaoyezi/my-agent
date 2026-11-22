@@ -152,6 +152,21 @@ def _is_regular(path: Path) -> bool:
     return True
 
 
+def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
+    from ..io.readonly_sqlite import _regular_identity
+
+    try:
+        return _regular_identity(path)
+    except ValueError:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if accept_birth_wait and stat.S_ISREG(info.st_mode) and info.st_nlink == 2:
+            return None  # 仍须通过原出生锁并核回单链接后才打开。
+        raise
+
+
 @contextmanager
 def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS):
     from ..common.json_io import check_io_deadline
@@ -160,7 +175,9 @@ def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER
     from .recovery_pending_index import private_projection_connection
 
     path = _ledger(paths)
-    if not _is_regular(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
         if not create:
             yield None
             return
@@ -174,7 +191,7 @@ def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER
     for _ in range(2):
         check_io_deadline(deadline)
         with _projection_directory(path) as (_, verify):
-            identity = _regular_identity(path)
+            identity = _hot_identity(path, accept_birth_wait=create)
             if identity is not None:
                 for suffix in ("-journal", "-wal", "-shm"):
                     _regular_identity(path.with_name(path.name + suffix))
