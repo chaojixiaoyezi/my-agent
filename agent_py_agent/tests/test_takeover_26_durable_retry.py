@@ -192,7 +192,7 @@ def test_coordinator_returns_execution_worker_while_p3_stays_occupied(context, m
         dispatcher._executor.shutdown(wait=True)
 
 
-@pytest.mark.parametrize(("ok", "lock_kind"), [(True, "turn"), (False, "turn"), (True, "creation"), (True, "processing_json"), (False, "publication")])
+@pytest.mark.parametrize(("ok", "lock_kind"), [(True, "turn"), (False, "turn"), (True, "creation"), (True, "creation_pending"), (True, "processing_json"), (False, "publication")])
 def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
     gateway, admission, monkeypatch, tmp_path, ok, lock_kind,
 ):
@@ -249,9 +249,16 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
 
     monkeypatch.setattr(rw, "_process_claimed_gateway_request_path_steps", finish_steps)
     holder = Thread(target=hold_original)
+    child_id = capability_id = None
     try:
         _enqueue(paths, _ask("A", time.time()))
         assert rw.dispatch_pending_requests(paths, rw.AdmissionLimits(1, 1), lambda *args: claims.append(args)) == 1
+        path = claims[0][0].path
+        original = read_json_file(path)
+        if lock_kind == "creation_pending":
+            from agent_py_agent.tests.test_v13_w4_capability_closeout_multiprocess import _blocked
+
+            child_id, capability_id = _blocked(gateway.agent, "A")
         holder.start()
         assert entered.wait(timeout=3)
         dispatcher._submit(*claims[0])
@@ -259,13 +266,32 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
             original_future = next(iter(dispatcher._request_futures))
         original_future.result(timeout=3)
         assert admission.snapshot()["total"] == 0
-        path = claims[0][0].path
-        from agent_py_agent.agent.common.json_io import read_json_object_report
-
-        original = read_json_object_report(path).payload
-        _, preserved_response = read_terminal_closeout(paths, original)
-        assert preserved_response["response"] == ("确定答复" if ok else "")
-        assert not (paths.terminal / path.name).exists()
+        terminal_path = paths.terminal / path.name
+        creation_locked = lock_kind in {"creation", "creation_pending"}
+        if creation_locked:
+            terminal = read_json_file(terminal_path)
+            assert terminal["execution_attempt_id"] == original["execution_attempt_id"]
+            assert terminal["lease_epoch"] == original["lease_epoch"]
+            assert terminal["terminal_response"]["response"] == "确定答复"
+            proof = terminal["capability_closeout"]
+            assert proof["terminal_response"] == terminal["terminal_response"]
+            assert not path.exists()
+            assert not _path(paths, "A", original["execution_attempt_id"]).exists()
+            if child_id:
+                child = gateway.agent.subagents.load(child_id)
+                assert child.status == "BLOCKED"
+                assert [(req.id, req.status) for req in child.capability_requests] == [(capability_id, "OPEN")]
+                assert proof["snapshot_pending"] and not proof["acknowledged"]
+                children = proof["selection_boundary"]["children"]
+                assert set(children) == {child_id}
+                assert children[child_id]["open_indices"] == [0]
+            else:
+                assert proof["acknowledged"] and not proof["snapshot_pending"]
+                assert proof["selection_boundary"]["children"] == {}
+        else:
+            _, preserved_response = read_terminal_closeout(paths, original)
+            assert preserved_response["response"] == ("确定答复" if ok else "")
+            assert not terminal_path.exists()
 
         _enqueue(paths, _ask("C", time.time(), owner="owner-c", session="C"))
         assert rw.dispatch_pending_requests(paths, rw.AdmissionLimits(1, 1), dispatcher._submit) == 1
@@ -282,7 +308,10 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
 
     report = recovery.recover_gateway_processing_requests_report(paths, agent=gateway.agent)
     assert not report.load_errors, report.load_errors
-    assert report.summary["archived"] == 1
+    assert report.summary["archived"] == (0 if creation_locked else 1)
+    if child_id:
+        _, errors = recovery.repair_gateway_terminal_projections(paths, agent=gateway.agent, full_scan=True)
+        assert not errors, errors
     terminal = read_json_file(paths.terminal / path.name)
     assert terminal["execution_attempt_id"] == original["execution_attempt_id"]
     assert terminal["lease_epoch"] == original["lease_epoch"]
@@ -292,4 +321,16 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         "" if ok else "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
     )
     assert not _path(paths, "A", original["execution_attempt_id"]).exists()
+    if child_id:
+        child = gateway.agent.subagents.load(child_id)
+        assert child.status == "CANCELLED"
+        assert [(req.id, req.status) for req in child.capability_requests] == [(capability_id, "CLOSED")]
+        assert terminal["capability_closeout"]["requests"] == {child_id: [capability_id]}
+        assert terminal["capability_closeout"]["acknowledged"] is True
+        again = recovery.recover_gateway_processing_requests_report(paths, agent=gateway.agent)
+        assert not again.load_errors and again.summary["archived"] == 0
+        _, errors = recovery.repair_gateway_terminal_projections(paths, agent=gateway.agent, full_scan=True)
+        assert not errors, errors
+        assert read_json_file(paths.terminal / path.name) == terminal
+        assert gateway.agent.subagents.load(child_id) == child
     assert executions == ["A", "C"]
