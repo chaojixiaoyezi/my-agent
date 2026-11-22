@@ -479,9 +479,10 @@ def _model_selection_projection(agent: object, data: dict, thread_id: str, *, bl
     result.update(default_selected=data["selected"], selection_scope="thread" if thread_id else "owner_default",
                   thread_id=thread_id)
     if thread_id:
-        from .thread_model_selection import thread_model_profile_id
+        from .thread_model_selection import _require_owner, thread_model_profile_id
 
         thread = agent.conversation_store.threads.require(thread_id)
+        _require_owner(agent, thread)
         if not thread.model_profile_id:
             thread_model_profile_id(agent, thread_id, blocking=blocking)
             thread = agent.conversation_store.threads.require(thread_id)

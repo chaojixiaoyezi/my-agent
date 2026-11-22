@@ -86,8 +86,11 @@ def handle_client_models(handler, server) -> None:
             result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
     except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
             BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
-        handler._send_json(503, {"ok": False, "error_code": exc.error_code, "error_stage": "execution",
-                                 "message": "模型设置宿主暂不可用，原已存状态保持。"})
+        handler._send_json(503, {
+            "ok": False, "error_code": exc.error_code, "error_type": type(exc).__name__, "error_stage": "execution",
+            "effect_outcome": "unknown", "retryable": False, "message": "模型设置宿主未能确认本次操作结果。",
+            "next_action": "读取本窗口模型列表并核对线程、档案、服务商和选择版本。",
+        })
         return
     except BlockingIOError:
         # 冷启动短事务不得等待其它owner工作；只读列表可重读，保存结果须先核实而非盲目重送。
@@ -199,7 +202,7 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             details={key: failure[key] for key in ('effect_outcome', 'provider_code') if key in failure})
     except BlockingIOError:
         return ConversationControlResult("model", False, "模型元数据繁忙，请先读回本窗口的模型列表并核对选择版本。",
-            error_code="MODEL_METADATA_BUSY", delivery_status="unknown", details={"effect_outcome": "unknown"})
+            error_code="MODEL_METADATA_BUSY", details={"effect_outcome": "unknown"})
     except (ModelProfileError, GroupAuthorizationError) as exc:
         return ConversationControlResult("model", False, str(exc))
     except Exception:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
