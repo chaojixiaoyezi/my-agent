@@ -2197,7 +2197,8 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 batch['names'] = [name for name in batch['names'] if prefix + name > scan['last_relpath']]
                 batch['control_names'] = [name for name in batch.get('control_names', [])
                                           if prefix + name > scan['last_relpath']]
-                if not batch['names'] or rel and not scan['last_relpath'].startswith(prefix):
+                if (rel and not scan['last_relpath'].startswith(prefix)
+                        or not batch['names'] and batch.get('overflow') is not False):
                     del batches[rel]
             if not complete:
                 persisted, names_count, names_bytes = {}, 0, 0
@@ -2211,7 +2212,9 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                         names.append(name)
                         names_count += 1
                         names_bytes += size
-                    if names:
+                    # 已完整枚举的空窗口是目录尾部证明；冷续片不需要再次枚举。
+                    exhausted = not batch['names'] and batch.get('overflow') is False
+                    if names or exhausted:
                         persisted[rel] = {**batch, 'names': names,
                                           'overflow': bool(batch.get('overflow')) or len(names) < len(batch['names'])}
                 cursor_payload['dir_batch'] = persisted
@@ -2543,7 +2546,8 @@ def _resumable_quota_cursor(root, ledger):
                 or any(rel or name not in (_QUOTA_LEDGER, _QUOTA_LOCK_BASENAME + '.lock') or name <= last
                        for name in controls)):
             return None
-        if any(prefix + name <= last for name in names):
+        if (not names and batch.get('overflow') is not False
+                or any(prefix + name <= last for name in names)):
             return None
         total_names += len(names)
         names_bytes += sum(len(os.fsencode(name)) for name in names)

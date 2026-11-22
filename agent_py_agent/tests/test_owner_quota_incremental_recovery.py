@@ -706,8 +706,49 @@ def test_reconciliation_enumerates_flat_directory_once(tmp_path, files, clear_ca
     assert enumerated[0] <= files + 5, (files, enumerated[0])
 
 
+@pytest.mark.parametrize("append_after_checkpoint", [False, True])
+def test_cold_quota_resume_does_not_enumerate_again_after_final_name(tmp_path, monkeypatch, append_after_checkpoint):
+    for index in range(1024):
+        (tmp_path / f"{index:05d}").write_bytes(b"x")
+    original = quota._capture_quota_metadata
+    clock = [0.0]
+
+    def capture(state, parts, info, name=None):
+        original(state, parts, info, name)
+        if not parts and name == "01023" and clock[0] == 0.0:
+            clock[0] = 0.021
+
+    # 在末项已经计费而生成器尚未到达目录尾部时，触发原 20ms 检查。
+    monkeypatch.setattr(quota, "_capture_quota_metadata", capture)
+    monkeypatch.setattr(quota, "time", SimpleNamespace(
+        time=time.time, sleep=time.sleep, monotonic=lambda: clock[0],
+    ))
+    reports = []
+    appended = False
+    try:
+        for _ in range(150):
+            # 新增文件情形只强制目标冷恢复，后续清点允许按原预算在热迭代器续扫。
+            if not appended or reports[-1]["cursor"].get("settling") is not True:
+                _r7_clear_scans()
+            reports.append(_reconcile(tmp_path, max_entries=128, max_ms=20))
+            if reports[-1]["complete"]:
+                break
+            if append_after_checkpoint and not appended and reports[-1]["cursor"]["last_relpath"] == "01023":
+                (tmp_path / "late-file").write_bytes(b"x")
+                appended = True
+    finally:
+        _r7_clear_scans()
+    assert any(row["cursor"]["last_relpath"] == "01023" and not row["complete"] for row in reports)
+    assert len({row["cursor"]["epoch"] for row in reports}) == 1
+    assert reports[-1]["complete"]
+    assert appended is append_after_checkpoint
+    expected = 1025 if appended else 1024
+    assert reports[-1]["used_bytes"] == reports[-1]["inode_count"] == expected
+    assert sum(row["enumerated_entries"] for row in reports) <= 1029
+
+
 @pytest.mark.parametrize('clear_cache', [False, True])
-def test_reconcile_many_subdirectories_prunes_empty_batches_and_converges(tmp_path, clear_cache):
+def test_reconcile_many_subdirectories_keeps_only_live_batches_and_converges(tmp_path, clear_cache):
     for index in range(100):
         directory = tmp_path / f'd{index:03d}'
         directory.mkdir()
@@ -725,8 +766,12 @@ def test_reconcile_many_subdirectories_prunes_empty_batches_and_converges(tmp_pa
         assert cursor['epoch'] == epoch
         batches = cursor.get('dir_batch', {})
         assert len(batches) <= 65
-        assert all(batch['names'] and (not rel or cursor['last_relpath'].startswith(rel + '/'))
-                   for rel, batch in batches.items())
+        for rel, batch in batches.items():
+            assert not rel or cursor['last_relpath'].startswith(rel + '/')
+            if not batch['names']:
+                # 空窗口必须是当前路径上已经枚举到尾部且从未溢出的证明。
+                assert batch['overflow'] is False
+                assert len(batch['dir_id']) == 4 and '/'.join(batch['parts']) == rel
         if result['complete']:
             break
     assert result['complete'] and turn + 1 <= 4
