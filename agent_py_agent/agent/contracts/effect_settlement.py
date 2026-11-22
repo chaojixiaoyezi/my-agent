@@ -21,7 +21,7 @@ _EXPLICIT_SETTLEMENT = {
 
 def classify_effect_settlement(
     handler_executed: bool | None, effect_outcome: str | None, status: str, /, *,
-    unknown_reason: str = "",
+    unknown_reason: str = "", legacy_failed_row: bool = False,
 ) -> str:
     """显式回执优先，旧失败行只在读取时解释。"""
     explicit = _EXPLICIT_SETTLEMENT.get(effect_outcome) if effect_outcome is not None else None
@@ -37,7 +37,8 @@ def classify_effect_settlement(
     if normalized_status == "failed":
         if normalize_legacy_operation_status(status, unknown_reason) == "unknown":
             return SETTLEMENT_UNKNOWN
-        return SETTLEMENT_NOT_STARTED
+        if handler_executed is False or legacy_failed_row:
+            return SETTLEMENT_NOT_STARTED
     return SETTLEMENT_UNKNOWN
 
 

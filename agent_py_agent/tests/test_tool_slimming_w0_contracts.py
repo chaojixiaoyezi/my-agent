@@ -48,7 +48,7 @@ from agent_py_agent.agent.tooling import registry as registry_module
 from agent_py_agent.agent.tooling.executor import (
     ToolExecutor,
     ToolExecutorRequest,
-    _effect_from_operation_status,
+    _operation_from_outcome,
 )
 from agent_py_agent.agent.tooling.models import (
     BaseTool,
@@ -554,15 +554,24 @@ def test_failure_status_does_not_prove_zero_effect(tmp_path: Path) -> None:
         assert contract.code == code
         assert contract.retryable is False
 
-    assert _effect_from_operation_status({"status": "failed"}) == "unknown"
-    assert _effect_from_operation_status({"status": "failed", "replayed": True}, handler_executed=False) == "unknown"
-    assert (
-        _effect_from_operation_status(
-            {"status": "failed", "original_tool_execution": {"handler_executed": False}}
-        )
-        == "not_started"
+    call = ToolCall(
+        call_id="call-effect", tool_name="probe", arguments={}, source_protocol="native",
+        schema_hash="probe", run_id="run-effect", turn_id="turn-effect", attempt_id="attempt-effect",
     )
-    assert _effect_from_operation_status({"status": "failed"}, handler_executed=False) == "not_started"
+    for facts, executed, expected in (
+        ({}, True, "unknown"),
+        ({"original_tool_execution": {}}, False, "unknown"),
+        ({"replayed": True}, False, "unknown"),
+        ({"replayed": True, "original_tool_execution": {"handler_executed": False}}, False, "not_started"),
+        ({}, False, "not_started"),
+    ):
+        operation = _operation_from_outcome(call, ToolHandlerOutcome(
+            "probe", False, "failed", handler_executed=executed,
+            result_envelope={"tool_operation": {"status": "failed", **facts}},
+        ))
+        assert operation is not None
+        assert operation.status == "failed"
+        assert operation.effect_outcome == expected
 
     store = LocalStore(tmp_path / "fail.db", enable_fts=False)
     raising_mutator = _MutatingProbeTool(

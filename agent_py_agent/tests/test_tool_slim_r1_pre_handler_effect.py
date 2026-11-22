@@ -1,4 +1,4 @@
-"""验证副作用工具在执行前校验白名单错误码下的 effect_outcome 归一与终态重放契约。"""
+"""验证副作用工具使用结构化未开始证明、终态重放和句柄回收。"""
 from __future__ import annotations
 
 import gc
@@ -22,9 +22,6 @@ from agent_py_agent.agent.tooling.models import (
 )
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
-from agent_py_agent.agent.tooling.tool_operation_coordinator import (
-    _PRE_HANDLER_DETERMINISTIC_CODES,
-)
 from agent_py_agent.tests._tool_runtime_harness import (
     canonical_test_call,
     make_test_model_spec,
@@ -32,7 +29,11 @@ from agent_py_agent.tests._tool_runtime_harness import (
 )
 
 _OWNER_ID = "owner-r1"
-_WHITELISTED_CODES = tuple(sorted(_PRE_HANDLER_DETERMINISTIC_CODES))
+_LEGACY_VALIDATION_CODES = (
+    "TOOL_INVALID_ARGUMENTS", "TOOL_INTERNAL_PARAMETER_FORBIDDEN", "PATH_OUTSIDE_WORKSPACE",
+    "PATH_NOT_FOUND", "WRITE_FORBIDDEN", "PERSONA_WRITE_REQUIRES_TOOL", "OWNER_QUOTA_UNAVAILABLE",
+    "PATH_HOST_CONFIG_WRITE_BLOCKED", "PATH_HOST_STATE_WRITE_BLOCKED",
+)
 
 
 def _fd_count() -> int:
@@ -53,11 +54,12 @@ def _fd_count() -> int:
 
 
 class _PreHandlerProbeTool(BaseTool):
-    """返回指定错误码且不显式填写 effect_outcome 的副作用探针工具。"""
+    """模拟进入处理器后的校验结果，区分真实未写证明与仅报告同名错误。"""
 
-    def __init__(self, error_code: str, *, name: str = "probe_mutating_validation") -> None:
+    def __init__(self, error_code: str, *, effect_outcome: str = "", name: str = "probe_mutating_validation") -> None:
         self.calls = 0
         self.error_code = error_code
+        self.effect_outcome = effect_outcome
         self.model_spec = make_test_model_spec(
             name,
             description="Deterministic validation probe tool.",
@@ -82,6 +84,7 @@ class _PreHandlerProbeTool(BaseTool):
             False,
             f"deterministic validation failure: {self.error_code}",
             error_code=self.error_code,
+            effect_outcome=self.effect_outcome,
         )
 
 
@@ -159,13 +162,13 @@ def _execute_real_call(
     ).result
 
 
-@pytest.mark.parametrize("error_code", _WHITELISTED_CODES)
-def test_a_whitelisted_pre_handler_codes_derive_not_started(
+@pytest.mark.parametrize("error_code", _LEGACY_VALIDATION_CODES)
+def test_validation_with_explicit_no_write_evidence_is_not_started(
     tmp_path: Path,
     error_code: str,
 ) -> None:
-    """a+e: 白名单内全部执行前确定性错误码均落盘 failed 并归一为 not_started，且 fd_delta == 0。"""
-    probe = _PreHandlerProbeTool(error_code)
+    """a+e: 处理器明确报告校验失败且未写时落盘 failed 和 not_started，且 fd_delta == 0。"""
+    probe = _PreHandlerProbeTool(error_code, effect_outcome="not_started")
     run_id = f"run-a-{error_code.lower()}"
     attempt_id = f"attempt-a-{error_code.lower()}"
     operation_id = f"tool_call:{attempt_id}:call-1"
@@ -203,13 +206,13 @@ def test_a_whitelisted_pre_handler_codes_derive_not_started(
     assert result.operation.effect_outcome == "not_started"
 
 
-@pytest.mark.parametrize("error_code", _WHITELISTED_CODES)
-def test_b_whitelisted_pre_handler_replay_preserves_not_started_and_single_call(
+@pytest.mark.parametrize("error_code", _LEGACY_VALIDATION_CODES)
+def test_explicit_no_write_evidence_replays_after_one_handler_call(
     tmp_path: Path,
     error_code: str,
 ) -> None:
     """b+e: 同一 operation_id 与 idempotency_key 重放返回终态结果，effect_outcome 仍为 not_started 且 handler 仅执行 1 次。"""
-    probe = _PreHandlerProbeTool(error_code)
+    probe = _PreHandlerProbeTool(error_code, effect_outcome="not_started")
     run_id = f"run-b-{error_code.lower()}"
     attempt_id = f"attempt-b-{error_code.lower()}"
     operation_id = f"tool_call:{attempt_id}:call-replay"
@@ -255,9 +258,10 @@ def test_b_whitelisted_pre_handler_replay_preserves_not_started_and_single_call(
     assert first.effect_outcome == "not_started"
 
 
-def test_c_negative_control_non_whitelisted_failure_stays_unknown(tmp_path: Path) -> None:
-    """c+e: 非白名单错误码 TOOL_EXECUTION_FAILED 无显式副作用结论时仍保持 unknown，且 fd_delta == 0。"""
-    probe = _PreHandlerProbeTool("TOOL_EXECUTION_FAILED")
+@pytest.mark.parametrize("error_code", (*_LEGACY_VALIDATION_CODES, "TOOL_EXECUTION_FAILED"))
+def test_error_code_without_no_write_evidence_stays_unknown(tmp_path: Path, error_code: str) -> None:
+    """处理器已进入时，错误码本身不能证明未发生副作用。"""
+    probe = _PreHandlerProbeTool(error_code)
     run_id = "run-c-negative"
     attempt_id = "attempt-c-negative"
     operation_id = f"tool_call:{attempt_id}:call-neg"

@@ -415,7 +415,7 @@ def _operation_effect(row: sqlite3.Row) -> str:
         return SETTLEMENT_UNKNOWN
     reason = payload.get("unknown_reason")
     effect = classify_effect_settlement(
-        handler, outcome, status, unknown_reason=reason if isinstance(reason, str) else "",
+        handler, outcome, status, unknown_reason=reason if isinstance(reason, str) else "", legacy_failed_row=True,
     )
     if status in {OP_CLAIMED, OP_CANCELLED} and effect != SETTLEMENT_NOT_STARTED:
         return SETTLEMENT_UNKNOWN

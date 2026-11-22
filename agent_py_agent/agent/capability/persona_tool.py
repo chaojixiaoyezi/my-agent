@@ -235,6 +235,8 @@ class UpdatePersonaTool(BaseTool):
     def execute(self, params: dict[str, object]) -> ToolHandlerOutcome:
         request = _parse_persona_tool_request(params)
         if isinstance(request, ToolHandlerOutcome):
+            request.effect_outcome = "not_started"
+            request.failure_stage = "validation"
             return request
         from ..conversation.learning_source import thread_source_projection
 
