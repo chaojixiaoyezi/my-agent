@@ -2311,7 +2311,10 @@ def _retry_on_creation_guard_busy(operation):
 
 # LLM: 无受管source时先CG再T；受管原release门内CG仅try，竞争展开全部短门再重试，首证明仍在CG内耐久发表。
 # 函数用途: 保存原结果和孩子申请清单，在原执行窗口内收口并核对确认。
-def _close_claimed_parent_capabilities(paths, processing_path, request_id, response, agent, attempt_id, lease_epoch):
+def _close_claimed_parent_capabilities(
+    paths, processing_path, request_id, response, agent, attempt_id, lease_epoch, *,
+    allow_deferred=False,
+):
     import copy
     from contextlib import nullcontext
 
@@ -2334,7 +2337,7 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
     if manager is None or processing_path.parent != paths.processing:
         return
 
-    def attempt():
+    def attempt(*, freeze_only=False):
         from ..common.runtime_gate_registry import SubagentCreationGuardBusy
 
         source = current_request_execution_source("release")
@@ -2349,9 +2352,28 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
             return
         authority = gateway_runtime_authority(payload, request_id)
         bound_root = str(authority.get("task_id") or "")
+        runtime = payload.get("conversation_runtime")
+        observed_parent = bound_root or str((runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
         root_guard = getattr(manager, "root_creation_guard", None)
+        observed_children = None
+        observe_inventory = freeze_only and payload.get("capability_closeout") is None
+        observed_owner = payload.get("lease_owner") if observe_inventory else None
+        if observe_inventory:
+            from ..subagents.capability_request_expiry import capability_request_selection_boundary
+
+            # 使用同一事务的已提交根库存及 pending 事实，不等待其他根的创建写者。
+            try:
+                inventory = manager.list_runs_for_root_report(observed_parent)
+                if inventory.complete and not inventory.load_errors and not inventory.pending_ids:
+                    observed_children = capability_request_selection_boundary(
+                        inventory.runs, observed_parent, agent.home_paths.owner_id,
+                    )
+            except (OSError, DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
+                pass  # 保留未知边界和原终答，后来新增的申请不能替代原始库存。
 
         def creation_guard():
+            if freeze_only:
+                return nullcontext()
             if bound_root and callable(root_guard):
                 return root_guard(bound_root, blocking=False)
             return manager.creation_guard(blocking=False)
@@ -2375,7 +2397,7 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
                 authority = gateway_runtime_authority(payload, request_id)
                 runtime = payload.get("conversation_runtime")
                 parent = str(authority.get("task_id") or (runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
-                if bound_root and parent != bound_root:
+                if parent != observed_parent or (observe_inventory and payload.get("lease_owner") != observed_owner):
                     raise SubagentCreationGuardBusy(str(processing_path))
                 with creation_guard():
                     proof = payload.get("capability_closeout")
@@ -2389,24 +2411,33 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
                                  "acknowledged": False, "terminal_response": copy.deepcopy(response)}
                         # 库存读取无法核实时仍保存原响应，但以后不能把新库存当成旧边界。
                         proof["selection_boundary"] = None
-                        for attempt in range(2):
-                            try:
-                                children = parent_capability_request_boundary(agent, parent, proof["owner_id"])
+                        if freeze_only:
+                            if not observe_inventory:
+                                raise SubagentCreationGuardBusy(str(processing_path))
+                            if observed_children is not None:
                                 proof["selection_boundary"] = {"schema_version": "gateway_capability_selection.v1",
-                                    "scope": _capability_selection_scope(proof), "children": children}
-                                break
-                            except OSError:
-                                if attempt == 0:
-                                    continue
-                            except (DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
-                                break
+                                    "scope": _capability_selection_scope(proof), "children": observed_children}
+                                if not observed_children:
+                                    proof.update(snapshot_pending=False, acknowledged=True)
+                        else:
+                            for snapshot_attempt in range(2):
+                                try:
+                                    children = parent_capability_request_boundary(agent, parent, proof["owner_id"])
+                                    proof["selection_boundary"] = {"schema_version": "gateway_capability_selection.v1",
+                                        "scope": _capability_selection_scope(proof), "children": children}
+                                    break
+                                except OSError:
+                                    if snapshot_attempt == 0:
+                                        continue
+                                except (DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
+                                    break
                         payload["capability_closeout"] = proof
                         # 这份原响应使窗口中崩溃也只能补终态，不能回到模型重跑。
                         write_json_file_atomic(processing_path, payload)
                     _validated_capability_closeout(payload, owner_id=agent.home_paths.owner_id)
                     if proof["terminal_response"] != response:
                         raise DataCorruptionError("gateway capability closeout original response changed")
-                    if proof["acknowledged"]:
+                    if proof["acknowledged"] or freeze_only:
                         return
 
                     def close():
@@ -2424,7 +2455,17 @@ def _close_claimed_parent_capabilities(paths, processing_path, request_id, respo
                     if not proof.get("snapshot_pending"):
                         write_json_file_atomic(processing_path, payload)
 
-    return _retry_on_creation_guard_busy(attempt)
+    def reconcile():
+        from ..common.runtime_gate_registry import SubagentCreationGuardBusy
+
+        try:
+            return attempt()
+        except SubagentCreationGuardBusy:
+            if not allow_deferred or not callable(getattr(manager, "list_runs_for_root_report", None)):
+                raise
+            return attempt(freeze_only=True)
+
+    return _retry_on_creation_guard_busy(reconcile)
 
 
 # LLM: 调用方已确认终态或持久回队成功才可释放精确attempt；仅canonical终态消费Stop，回队保留tombstone及持久P3。
@@ -2559,8 +2600,11 @@ def _finish_claimed_gateway_request_impl(
         # I4：宿主停机准入拒绝的回合不写终态，请求留在 processing，重启后由 recovery 按死进程重排续跑（见
         # request_execution._host_shutdown_resume_marker）。
         return
-    _close_claimed_parent_capabilities(paths, processing_path, request_id, response, execution_agent,
-                                      expected_execution_attempt_id, expected_lease_epoch)
+    _close_claimed_parent_capabilities(
+        paths, processing_path, request_id, response, execution_agent,
+        expected_execution_attempt_id, expected_lease_epoch,
+        allow_deferred=bool(expected_execution_attempt_id and expected_lease_epoch),
+    )
     target_folder = gateway_terminal_projection_folder(paths, response)
     response_path = gateway_response_path(paths, request_id)
     try:

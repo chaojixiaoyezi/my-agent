@@ -840,3 +840,102 @@ def test_retry_never_replaces_already_durable_original_terminal_response(tmp_pat
             assert read_json_file(claim.path) == row
             assert not (case.paths.terminal / claim.path.name).exists()
             assert case.agent.subagents.load(child).capability_requests[0].status == "OPEN"
+
+
+@pytest.mark.parametrize("inventory", ["empty", "open", "pending"])
+def test_count_zero_terminal_preserves_result_while_creation_guard_is_held(tmp_path, inventory):
+    from threading import Event, Thread
+
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+
+    @contextmanager
+    def hold_project_creation(manager):
+        acquired, release = Event(), Event()
+
+        def hold():
+            with manager.creation_guard():
+                if inventory == "pending":
+                    index.mark_pending(child, task=manager.load(child))
+                acquired.set()
+                release.wait(20)
+
+        thread = Thread(target=hold, daemon=True)
+        thread.start()
+        try:
+            assert acquired.wait(10)
+            yield
+        finally:
+            release.set()
+            thread.join(10)
+            assert not thread.is_alive()
+
+    configure_canonical_background_contracts()
+    agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), model_backend="echo",
+                                    gateway_per_user_owner_scoping=False), tmp_path / "workspace")
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    request_id = "held-creation-guard"
+    inbox = paths.inbox / f"{request_id}.json"
+    write_json_file_atomic(inbox, {"id": request_id, "kind": "ask", "goal": "parent turn", "user_id": "local-agent"})
+    claim = claim_request(paths, inbox)
+    assert claim is not None
+    assert GatewayTaskBindingWriter(
+        claim.path, request_id, execution_attempt_id=claim.execution_attempt_id,
+    ).bind_runtime_authority({"invocation_run_id": request_id, "task_id": request_id,
+                             "run_id": "test-run", "agent_run_id": "test-agent-run", "attempt_id": "test-attempt"})
+    assert agent.subagents is not None
+    foreign_child, _ = _blocked(agent, "unrelated-parent")
+    index = agent.subagents.persistence.run_index
+    if inventory != "empty":
+        child, original_request = _blocked(agent, request_id)
+    terminal_path = paths.terminal / claim.path.name
+    finished = Event()
+    errors = []
+
+    def finish():
+        try:
+            _finish(SimpleNamespace(agent=agent, claim=claim, paths=paths))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    with hold_project_creation(agent.subagents):
+        if inventory == "pending":
+            assert agent.subagents.list_runs_for_root_report(request_id).pending_ids == [child]
+        worker = Thread(target=finish, daemon=True)
+        worker.start()
+        assert finished.wait(5), "parent completion waited for the held creation guard"
+        worker.join()
+        assert not errors, errors
+        terminal = read_json_file(terminal_path)
+        assert terminal["status"] == "done"
+        assert terminal["terminal_response"]["response"] == "original result"
+        assert terminal["execution_attempt_id"] == claim.execution_attempt_id
+        assert terminal["lease_epoch"] == claim.lease_epoch
+        proof = terminal["capability_closeout"]
+        assert proof["acknowledged"] is (inventory == "empty")
+        assert proof["snapshot_pending"] is (inventory != "empty")
+        if inventory == "pending":
+            assert proof["selection_boundary"] is None
+        else:
+            assert set(proof["selection_boundary"]["children"]) == ({child} if inventory == "open" else set())
+
+    if inventory == "pending":
+        with agent.subagents.creation_guard():
+            index.upsert(agent.subagents.load(child))
+    later_child, _ = _blocked(agent, request_id)
+    repair_gateway_terminal_projections(paths, agent=agent)
+    repaired = read_json_file(terminal_path)
+    assert repaired["terminal_response"] == terminal["terminal_response"]
+    assert repaired["capability_closeout"]["acknowledged"] is (inventory != "pending")
+    assert agent.subagents.load(later_child).capability_requests[0].status == "OPEN"
+    assert agent.subagents.load(foreign_child).capability_requests[0].status == "OPEN"
+    if inventory == "open":
+        assert repaired["capability_closeout"]["requests"] == {child: [original_request]}
+        assert agent.subagents.load(child).capability_requests[0].status == "CLOSED"
+    elif inventory == "pending":
+        assert repaired["capability_closeout"] == proof
+        assert agent.subagents.load(child).capability_requests[0].status == "OPEN"
