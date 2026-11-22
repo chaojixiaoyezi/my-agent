@@ -150,6 +150,7 @@ def test_zero_gateway_idle_budget_keeps_worker_until_shutdown(monkeypatch):
         try:
             (worker,) = _work_wave(pool, 1)
             eventually(lambda: _worker_waiters(pool) == 1)
+            time.sleep(0.05)
             assert _work_wave(pool, 1) == {worker}
             assert worker.is_alive()
         finally:
