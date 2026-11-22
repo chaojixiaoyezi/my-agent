@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1779,
+  "count": 1787,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1154,6 +1154,38 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "截口落在换行处,并注明恢复路径(重新调用工具/读档案)。纯框架层,模型无感。"
+    },
+    {
+      "name": "_INITIAL_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/agent_core/tool_loop/tool_wait_input.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_WATERMARK_BATCH",
+      "file": "agent_py_agent/agent/agent_core/tool_loop/tool_wait_input.py",
+      "value": 64,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_WATERMARK_BATCH_DELAY",
+      "file": "agent_py_agent/agent/agent_core/tool_loop/tool_wait_input.py",
+      "value": 0.05,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_WATERMARK_INTERVAL",
+      "file": "agent_py_agent/agent/agent_core/tool_loop/tool_wait_input.py",
+      "value": 0.5,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_MODEL_CANCEL_DRAIN_SECONDS",
@@ -5852,14 +5884,6 @@
       "description": "资源报告轮询间隔 0.1 秒：接近实时又不过度占 CPU。"
     },
     {
-      "name": "_ORDINARY_HTTP_WORKER_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/bounded_http_server.py",
-      "value": 0.2,
-      "unit": "秒",
-      "category": "其它",
-      "description": "独立宿主的普通池只为连续请求保温，已结束的突发工位及时归还。"
-    },
-    {
       "name": "_BUSINESS_VIEW_REFRESH_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/business_api.py",
       "value": 2.0,
@@ -6217,7 +6241,7 @@
       "value": 2,
       "unit": "个",
       "category": "其它",
-      "description": ""
+      "description": "状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
     },
     {
       "name": "HTTP_REQUEST_DEADLINE_SECONDS",
@@ -6226,14 +6250,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
-    },
-    {
-      "name": "_CONTROL_HTTP_WORKER_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
-      "value": 0.2,
-      "unit": "秒",
-      "category": "其它",
-      "description": "独立宿主的短工位仅为密集连接保温，空闲后将线程还给系统。"
     },
     {
       "name": "_EMPTY_PAGE_CAPACITY_COUNT",
@@ -6860,6 +6876,22 @@
       "description": "同一个 Gateway 用户回合因非计划重启自动续跑的次数上限；用完后再被打断就收成 failed，不再续跑。"
     },
     {
+      "name": "_HISTORY_PREPARATION_RETRY_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 16,
+      "unit": "",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "_HISTORY_PREPARATION_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
+    },
+    {
       "name": "_TERMINAL_CANDIDATES_CACHE_MAX_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 32,
@@ -6940,6 +6972,14 @@
       "description": ""
     },
     {
+      "name": "_HISTORY_REPAIR_PARALLELISM",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_HISTORY_REPAIR_SLICE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/request_context.py",
       "value": 0.1,
@@ -6972,17 +7012,17 @@
       "description": ""
     },
     {
-      "name": "_OWNER_COMPLETED_BURST",
+      "name": "_DUE_PROMOTION_BATCH",
       "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
-      "value": 2,
+      "value": 4,
       "unit": "",
       "category": "其它",
       "description": ""
     },
     {
-      "name": "_READY_DISPATCH_BATCH",
+      "name": "_OWNER_COMPLETED_BURST",
       "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
-      "value": 4,
+      "value": 2,
       "unit": "",
       "category": "其它",
       "description": ""
@@ -8393,6 +8433,14 @@
       "value": 117440512,
       "unit": "字节",
       "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ARTIFACT_OFFSET_MAX_COLD_APPEND_LINKS",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
       "description": ""
     },
     {
@@ -11012,6 +11060,30 @@
       "description": "指纹未变的解析记录至多复用这么多秒，到期按原路重读核验；与 owner 事实缓存兜底 TTL 同为 10 分钟。"
     },
     {
+      "name": "_DISCOVERY_TICK_PAGES",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_DISCOVERY_TICK_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_MIGRATION_PAGE",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 64,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "库存维护每次提交固定页，过期核验也有独立的单轮上限。"
+    },
+    {
       "name": "_OWNER_CAPACITY_LOCK_WAIT_SECONDS",
       "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
       "value": 5,
@@ -11028,20 +11100,20 @@
       "description": ""
     },
     {
-      "name": "_OWNER_CAPACITY_WORKSPACE_MAX_COUNT",
-      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
-      "value": 256,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "一次统计最多读取的项目子代理索引数；超出按容量状态不可读拒绝，绝不把没数到的项目当零。"
-    },
-    {
       "name": "_OWNER_RESERVATION_LEASE_SECONDS",
       "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
       "value": 300,
       "unit": "秒",
       "category": "其它",
       "description": "整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。"
+    },
+    {
+      "name": "_RECLAIM_BATCH",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "MAX_PROJECTION_LEDGER_LINE_COUNT",
@@ -13964,14 +14036,6 @@
       "description": "派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。"
     },
     {
-      "name": "_GATEWAY_RUNNABLE_IDLE_SECONDS",
-      "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 0.25,
-      "unit": "秒",
-      "category": "其它",
-      "description": "Count0 短工位在没有可运行片时尽快归还线程；其它执行池沿各自原空闲策略。"
-    },
-    {
       "name": "_HEARTBEAT_INTERVAL_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 60,
@@ -14033,7 +14097,7 @@
       "value": 2.0,
       "unit": "秒",
       "category": "其它",
-      "description": "派发循环停止后等待五个维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。"
+      "description": "派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。"
     },
     {
       "name": "_MEMORY_CURATOR_WORKER_COUNT",
