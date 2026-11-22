@@ -271,7 +271,7 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
         except BaseException:
             # 仍需收原执行责任；排空出错不覆盖派发首因。
             try:
-                dispatcher.shutdown()
+                dispatcher.shutdown(cancel_active=True)
             except BaseException as shutdown_error:
                 _print_gateway_loop_error("gateway_request_pool.shutdown_after_dispatch_error", "dispatcher",
                                           shutdown_error)
@@ -1480,11 +1480,11 @@ class _RequestDispatcher:
     def _thread_agent(self) -> SimpleAgent:
         return self.bootstrap_agent
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, cancel_active: bool = False) -> None:
         if self._continuations is not None:
             # 原 Gateway join 持有总停机预算。尚有物理模型调用时保留本循环为存活证据，
             # 且继续接受对原请求的关停片，不能提前关 executor 造成执行义务丢失。
-            self._continuations.drain().result()
+            self._continuations.drain(cancel_active=cancel_active).result()
         if self._ready_executor is not None:
             self._ready_executor.shutdown(wait=False)
         self._executor.shutdown(wait=False)

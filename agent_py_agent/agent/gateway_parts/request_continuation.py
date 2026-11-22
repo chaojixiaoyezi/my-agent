@@ -315,13 +315,14 @@ class GatewayRequestContinuations:
             # 扩容可能在排队后报错。没有成功提交回执就不进入业务片。
             dispatch_decided.set()
 
-    def drain(self) -> Future:
+    def drain(self, *, cancel_active: bool = True) -> Future:
+        """关闭新提交，正常停机继续等待原请求完成并收回物理责任。"""
         with self._gate:
             self._draining = True
-            continuations = tuple(self._active.values())
+            empty = not self._active
+            continuations = tuple(self._active.values()) if cancel_active else ()
             for continuation in continuations:
                 continuation.shutdown_requested = True
-            empty = not continuations
             self._schedule_observer()
         for continuation in continuations:
             continuation.interrupt.cancel()

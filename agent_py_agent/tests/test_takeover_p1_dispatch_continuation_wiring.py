@@ -58,8 +58,8 @@ def physical_empty(executor):
         return not executor._threads
 
 
-@pytest.mark.parametrize("via_http", [True, False], ids=["http-stop", "durable-watermark"])
-def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, via_http):
+@pytest.mark.parametrize("stop_mode", ["http-stop", "durable-watermark", "natural-host-stop"])
+def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, stop_mode):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -133,7 +133,21 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         assert marker and marker["phase"] == "prepared"
         assert server.server.effective_capacity()["max_request_workers"] == 128
 
-        if via_http:
+        if stop_mode == "natural-host-stop":
+            stop.set()
+            wait_for(lambda: dispatcher._continuations._draining, "stop did not close continuation admission")
+            assert read_model_wait_closeout(json.loads(path.read_text()))["phase"] == "prepared"
+            assert not gateway_terminal_exists(paths, path.name)
+            assert loop.is_alive()
+            release.set()
+            wait_for(lambda: gateway_terminal_exists(paths, path.name), "natural drain did not commit original response")
+            terminal = json.loads((paths.terminal / path.name).read_text())["terminal_response"]
+            assert terminal["status"] == "done"
+            assert terminal.get("runtime_reason") != "user_stop"
+            assert len(model_threads) == 1
+            return
+
+        if stop_mode == "http-stop":
             status, receipt = post(server, headers, "/client/turn-stop", {
                 "conversation_id": "slope-turn", "message_id": "slope-stop", "expected_turn_id": rid,
             })
