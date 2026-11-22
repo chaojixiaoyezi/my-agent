@@ -273,3 +273,39 @@ def test_postgres_one_engine_gate_and_autonomous_idle_return(monkeypatch):
             sleep(0.05)
     finally:
         pool.dispose()
+
+
+def test_default_sqlite_pool_handles_128_callers_without_unbounded_opens(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    path = tmp_path / "concurrent.sqlite"
+    start = Event()
+    metrics = []
+    observations = Lock()
+
+    def open_db():
+        return sqlite3.connect(path, check_same_thread=False, cached_statements=0)
+
+    pool = sqlite_pool.PooledSqlite(path, verify_open=open_db, ensure_schema=lambda _db: None)
+    baseline = sqlite_pool.connection_budget_snapshot()["fds"]["sqlite_by_lane"]["ordinary"]
+
+    def check(index):
+        start.wait()
+        with pool.checkout() as conn:
+            assert conn.execute("select ?", (index,)).fetchone() == (index,)
+            state = sqlite_pool._CAPACITY.snapshot()
+            with observations:
+                metrics.append((state["sqlite_by_lane"]["ordinary"] - baseline,
+                                state["sqlite_cached_by_db"].get(str(path), 0)))
+        return index
+
+    with ThreadPoolExecutor(max_workers=128) as workers:
+        submitted = [workers.submit(check, i) for i in range(128)]
+        start.set()
+        assert [future.result(_WAIT) for future in submitted] == list(range(128))
+    peak, cached = zip(*metrics)
+    assert 1 <= max(peak) <= sqlite_pool.SQLITE_CONNECTIONS_PER_DB_COUNT
+    assert 1 <= max(cached) <= sqlite_pool.SQLITE_CACHE_PER_DB_COUNT
+    sqlite_pool.invalidate(path)
+    assert sqlite_pool.connection_budget_snapshot()["fds"]["sqlite_by_lane"]["ordinary"] == baseline
