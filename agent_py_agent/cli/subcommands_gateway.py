@@ -18,6 +18,7 @@ from .adapter import (
     cmd_adapter_status,
     cmd_adapter_stop,
 )
+from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .common import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches
 from .daemon import cmd_daemon
 from .gateway_client import cmd_gateway, cmd_gateway_ask, cmd_gateway_result
@@ -273,7 +274,7 @@ def _add_gateway_service_subcommands(gateway_sub):
 # LLM: 组合参数注册，不在命令解析时创建Agent或操作文件。
 # 函数用途: 注册完整Gateway命令树。
 def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
-    gateway = sub.add_parser("gateway", help="管理后台 gateway 进程")
+    gateway = sub.add_parser("gateway", help=ROOT_COMMAND_HELP["gateway"])
     gateway_sub = gateway.add_subparsers(dest="gateway_command")
     gateway.set_defaults(func=cmd_gateway)
 
@@ -287,7 +288,7 @@ def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
 # LLM: 适配器原参数语义不变，守护进程只在handler执行时创建。
 # 函数用途: 注册适配器文件协议与通道生命周期命令。
 def add_adapter_subcommand(sub: argparse._SubParsersAction) -> None:
-    adapter = sub.add_parser("adapter", help="外部聊天工具 / TUI 适配器")
+    adapter = sub.add_parser("adapter", help=ROOT_COMMAND_HELP["adapter"])
     adapter_sub = adapter.add_subparsers(dest="adapter_command")
     adapter.set_defaults(func=cmd_adapter)
 

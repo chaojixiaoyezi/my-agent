@@ -12,6 +12,31 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+def test_root_introspection_uses_same_help_without_loading_runtime_parser(capsys, tmp_path):
+    from agent_py_agent.cli import parser
+
+    missing_config = str(tmp_path / "missing.yaml")
+    full = parser.build_parser()
+    root_args = ["--config", missing_config, "--help"]
+    version_args = ["--config", missing_config, "--version"]
+    for argv in (root_args, version_args):
+        with pytest.raises(SystemExit) as exit_:
+            full.parse_args(argv)
+        assert exit_.value.code == 0
+        expected = capsys.readouterr()
+        with patch.object(parser, "build_parser", side_effect=AssertionError("help loaded command runtime")):
+            assert parser.main(argv) == 0
+        assert capsys.readouterr() == expected
+
+    gateway_args = ["--config", missing_config, "gateway", "--help"]
+    with pytest.raises(SystemExit) as exit_:
+        full.parse_args(gateway_args)
+    assert exit_.value.code == 0
+    expected = capsys.readouterr()
+    assert parser.main(gateway_args) == 0
+    assert capsys.readouterr() == expected
+
+
 class TestBuildParser:
     """测试 build_parser 构建的解析器。"""
 
