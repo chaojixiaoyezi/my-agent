@@ -1,9 +1,11 @@
 """Owner 库存维护使用真实 SQLite 事务与确定性工作者交错。"""
 
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +18,7 @@ from agent_py_agent.agent.subagents.services.persistence.run_index import (
 
 
 def test_unavailable_registration_keeps_cursor_without_an_owner_loop_error(tmp_path, monkeypatch):
-    def read_busy(_home):
+    def read_busy(_home, **scope):
         raise SubagentRunIndexUnavailable("SQLITE_BUSY_RECOVERY")
 
     monkeypatch.setattr(oc, "registered_owner_creation_workspaces", read_busy)
@@ -34,7 +36,7 @@ def test_owner_maintenance_reads_registration_before_writing(tmp_path, monkeypat
     home = ensure_my_agent_home(tmp_path / "home")
     calls = []
 
-    def read_busy(_home):
+    def read_busy(_home, **scope):
         calls.append("read")
         raise SubagentRunIndexUnavailable("SQLITE_BUSY_RECOVERY")
 
@@ -262,12 +264,14 @@ def test_scoped_stop_rejects_retired_host_until_next_generation(tmp_path, monkey
 
     monkeypatch.setattr(oc, "_run_owner_capacity_maintenance", maintain)
     try:
-        oc.resume_owner_capacity_maintenance(scope)
-        assert oc.shutdown_owner_capacity_maintenance(scope, fence=True)
+        retired = oc.resume_owner_capacity_maintenance(scope)
+        assert oc.shutdown_owner_capacity_maintenance(scope, host=retired, fence=True)
         assert oc._start_owner_capacity_maintenance(directory)
         with oc._MIGRATION_LOCK:
             assert directory not in oc._MIGRATION_ACTIVE
-        oc.resume_owner_capacity_maintenance(scope)
+        renewed = oc.resume_owner_capacity_maintenance(scope)
+        assert renewed is not retired
+        assert oc.shutdown_owner_capacity_maintenance(scope, host=retired, fence=True)
         assert oc._start_owner_capacity_maintenance(directory)
         assert finished.wait(5)
     finally:
@@ -329,3 +333,129 @@ def test_whole_unchanged_owner_tick_is_wal_idle(tmp_path, monkeypatch, fault):
         assert db.total_changes == changes
     after = wal.stat()
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def test_durable_work_arriving_during_last_page_requests_one_followup(tmp_path, monkeypatch):
+    assert oc.shutdown_owner_capacity_maintenance()
+    directory = tmp_path / "capacity"
+    entered, release, following = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def maintain(path, *, page_limit):
+        calls.append(path)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        else:
+            following.set()
+        return False
+
+    monkeypatch.setattr(oc, "_run_owner_capacity_maintenance", maintain)
+    try:
+        assert oc._start_owner_capacity_maintenance(directory)
+        assert entered.wait(5)
+        for _ in range(3):
+            assert oc._start_owner_capacity_maintenance(directory, ensure_followup=True)
+        release.set()
+        assert following.wait(5)
+        assert oc.shutdown_owner_capacity_maintenance()
+        assert calls == [directory, directory]
+    finally:
+        release.set()
+        assert oc.shutdown_owner_capacity_maintenance()
+
+
+@pytest.mark.parametrize("sqlite_code", ["SQLITE_BUSY_RECOVERY", "SQLITE_BUSY", "SQLITE_CORRUPT"])
+def test_maintenance_reopens_writer_once_only_for_native_recovery(tmp_path, monkeypatch, sqlite_code):
+    directory = tmp_path / "capacity"
+    directory.mkdir(mode=0o700)
+    projection = oc._capacity_index(directory)
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE coverage SET complete=1")
+    raw_read, raw_write = projection.committed, projection.connect
+    events = []
+
+    @contextmanager
+    def reader():
+        events.append("read")
+        if len(events) == 1:
+            cause = sqlite3.OperationalError("native SQLite result")
+            cause.sqlite_errorname = sqlite_code
+            raise SubagentRunIndexUnavailable("committed snapshot unavailable") from cause
+        with raw_read() as db:
+            yield db
+
+    @contextmanager
+    def writer(*, write=False):
+        assert not write
+        events.append("writer")
+        with raw_write() as db:
+            yield db
+
+    monkeypatch.setattr(projection, "committed", reader)
+    monkeypatch.setattr(projection, "connect", writer)
+    if sqlite_code == "SQLITE_BUSY_RECOVERY":
+        assert oc._read_capacity_discovery(projection)
+        assert events == ["read", "writer", "read"]
+    else:
+        with pytest.raises(SubagentRunIndexUnavailable):
+            oc._read_capacity_discovery(projection)
+        assert events == ["read"]
+
+
+def test_registration_cursor_keeps_scope_and_wrap_with_bounded_pages(tmp_path):
+    scope = tmp_path / "owner"
+    home = SimpleNamespace(owner_home_dir=scope)
+    directory = oc.owner_capacity_dir(home)
+    directory.mkdir(mode=0o700, parents=True)
+    projection = oc._capacity_index(directory)
+    project_paths = [scope / f"p{index:04d}" for index in range(100)]
+    with projection.connect(write=True) as db:
+        for project in [scope, *project_paths, tmp_path / "owner-other" / "project"]:
+            oc._register_project(db, str(project), "generation")
+            db.execute("UPDATE projects SET retirement_registered=1 WHERE path=?", (str(project),))
+        db.execute("UPDATE projects SET retirement_registered=0 WHERE path=?", (str(project_paths[99]),))
+    assert oc.registered_owner_creation_workspaces(
+        home, after_project=str(project_paths[97]), limit=4, owner_scope=scope,
+    ) == (project_paths[98], scope, project_paths[0], project_paths[1])
+    assert oc.registered_owner_creation_workspaces(
+        home, after_project=str(project_paths[5]), limit=2, owner_scope=scope,
+    ) == tuple(project_paths[6:8])
+    assert oc.registered_owner_creation_workspaces(home, limit=1) == (scope,)
+    assert len(oc.registered_owner_creation_workspaces(home)) == 101
+
+
+def test_sequential_gateway_generations_release_retired_root_entries(tmp_path):
+    for index in range(oc._MIGRATION_PAGE + 2):
+        root = tmp_path / str(index)
+        host = oc.resume_owner_capacity_maintenance(root)
+        assert oc.shutdown_owner_capacity_maintenance(root, host=host, fence=True)
+        del host
+    with oc._MIGRATION_LOCK:
+        assert not any(path.is_relative_to(tmp_path) for path in oc._MIGRATION_GATEWAY_ROOTS)
+
+
+def test_real_maintenance_ticks_keep_one_warm_writer_connection(tmp_path, monkeypatch):
+    assert oc.shutdown_owner_capacity_maintenance()
+    directory = tmp_path / "workspace" / "runtime" / "services" / "subagent_capacity"
+    directory.mkdir(mode=0o700, parents=True)
+    projection = oc._capacity_index(directory)
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE coverage SET complete=1")
+    opened = []
+    original = oc._CapacityIndex._open_verified
+
+    def count(self):
+        if not self.read_only and self.workspace == directory:
+            opened.append(threading.current_thread())
+        return original(self)
+
+    monkeypatch.setattr(oc._CapacityIndex, "_open_verified", count)
+    try:
+        for _ in range(3):
+            assert oc._start_owner_capacity_maintenance(directory)
+            with oc._MIGRATION_LOCK:
+                assert oc._MIGRATION_LOCK.wait_for(lambda: directory not in oc._MIGRATION_ACTIVE, timeout=5)
+        assert len(opened) == 1 and opened[0] is oc._MIGRATION_THREAD
+    finally:
+        assert oc.shutdown_owner_capacity_maintenance(tmp_path)

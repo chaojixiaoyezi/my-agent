@@ -1283,7 +1283,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
 #   延期路径仍推进一片配额对账（C/W经原transition，普通维护经已持state锁），已开启有限配额或显式传入配额额度时，
 #   一轮未走完保留待续；配额关闭的owner不因对账未完把维护标成每拍待续。
 # 函数用途: 在普通维护周期分批核配额并安全封存旧回执，明确保留未接线和延期责任。
-def configure_owner_capacity_maintenance(root, *, running, timeout=0):
+def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0):
     """连接 Gateway 的宿主运行边界与 owner 库存维护的有界工位。"""
     from ..subagents.services.persistence.owner_capacity import (
         resume_owner_capacity_maintenance,
@@ -1291,9 +1291,8 @@ def configure_owner_capacity_maintenance(root, *, running, timeout=0):
     )
 
     if running:
-        resume_owner_capacity_maintenance(root)
-        return True
-    return shutdown_owner_capacity_maintenance(root, timeout=timeout, fence=True)
+        return resume_owner_capacity_maintenance(root)
+    return shutdown_owner_capacity_maintenance(root, timeout=timeout, host=host, fence=True)
 
 
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coordinator=False,

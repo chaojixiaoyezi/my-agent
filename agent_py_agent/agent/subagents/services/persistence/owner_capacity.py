@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 
 from ....common.json_io import (
     locked_json_path,
@@ -143,16 +144,46 @@ def _read_ledger(directory: Path) -> dict:
     return {"schema": 1, "workspaces": list(workspaces), "reservations": dict(reservations)}
 
 
-def registered_owner_creation_workspaces(home) -> tuple[Path, ...]:
-    """只消费 owner 容量宿主已登记项目，不发现陌生目录或竞争额度锁。"""
+def registered_owner_creation_workspaces(home, *, after_project="", limit=None, owner_scope=None) -> tuple[Path, ...]:
+    """只读取已登记项目。维护方传入续点和页大小，读完尾部后从头补齐。"""
     directory = owner_capacity_dir(home)
-    if directory is None:
+    if directory is None or limit == 0:
         return ()
+    if limit is not None and owner_scope is None:
+        owner_scope = Path(home.owner_home_dir).resolve()
     if not (directory / _CapacityIndex.filename).exists():
-        return tuple(sorted({Path(path) for path in _read_ledger(directory)["workspaces"]}))
+        paths = {Path(path) for path in _read_ledger(directory)["workspaces"]}
+        if limit is None:
+            return tuple(sorted(paths))
+        scoped = (path for path in paths if path.is_relative_to(owner_scope))
+        return tuple(sorted(scoped, key=lambda path: (str(path) <= after_project, str(path)))[:limit])
     with _capacity_index(directory, read_only=True).committed() as db:
-        paths = db.execute("SELECT path FROM projects WHERE retirement_registered=1 ORDER BY path")
-        return tuple(Path(path) for (path,) in paths)
+        if limit is None:
+            return tuple(Path(path) for (path,) in db.execute(
+                "SELECT path FROM projects WHERE retirement_registered=1 ORDER BY path",
+            ))
+        db.execute("BEGIN").close()
+        scope = str(owner_scope)
+        first = scope if scope.endswith(os.sep) else scope + os.sep
+        last = first[:-1] + chr(ord(os.sep) + 1)
+        registered = "SELECT path FROM projects WHERE retirement_registered=1 AND "
+        root_registered = db.execute(registered + "path=?", (scope,)).fetchone()
+        paths = [Path(scope)] if root_registered and scope > after_project else []
+        lower = max(first, after_project)
+        boundary = ">" if lower in {scope, after_project} else ">="
+        paths.extend(Path(path) for (path,) in db.execute(
+            registered + f"path{boundary}? AND path<? ORDER BY path LIMIT ?",
+            (lower, last, limit - len(paths)),
+        ))
+        if len(paths) < limit:
+            if root_registered and scope <= after_project:
+                paths.append(Path(scope))
+            boundary = ">" if first == scope else ">="
+            paths.extend(Path(path) for (path,) in db.execute(
+                registered + f"path{boundary}? AND path<? AND path<=? ORDER BY path LIMIT ?",
+                (first, last, after_project, limit - len(paths)),
+            ))
+        return tuple(paths)
 
 
 # LLM: 已持根创建锁、M/L 或任何高于 owner 预留级别的锁时只尝试一次（锁序 owner 预留→根创建锁，绝不反向等待）；
@@ -425,7 +456,7 @@ def settle_capacity_changes(intent):
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as error:
         # 本地索引已经提交，保守投影保留同一恢复令牌。
         logger.warning("subagent capacity settlement deferred: %s", type(error).__name__)
-        _start_owner_capacity_maintenance(projection.workspace)
+        _start_owner_capacity_maintenance(projection.workspace, ensure_followup=True)
 
 
 def _settle_run_intent(db, project, generation, run_id, token, row):
@@ -534,11 +565,12 @@ def _owner_occupancy(db, ledger, *, exclude="", required_project=None):
 # Owner 枚举和跨库核验只在构造的固定小页或维护车道执行。
 _MIGRATION_ACTIVE = set()
 _MIGRATION_PENDING = deque()
+_MIGRATION_FOLLOWUP = {}
 _MIGRATION_LOCK = threading.Condition()
 _MIGRATION_THREAD = None
 _MIGRATION_CURRENT = None
 _MIGRATION_STOP = False
-_MIGRATION_GATEWAY_ROOTS = {}
+_MIGRATION_GATEWAY_ROOTS = WeakValueDictionary()
 _PROJECT_DEFERRALS = OrderedDict()
 
 
@@ -810,7 +842,7 @@ def initialize_owner_capacity(service):
         _seed_project_capacity(projection, service.run_index)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable, OwnerCapacityUnavailable) as error:
         logger.warning("subagent capacity initialization deferred: %s", type(error).__name__)
-    _start_owner_capacity_maintenance(directory)
+    _start_owner_capacity_maintenance(directory, ensure_followup=True)
 
 
 def _legacy_project_service(directory, path):
@@ -943,29 +975,43 @@ def maintain_owner_capacity(home):
     return True
 
 
+@dataclass
+class _GatewayCapacityHost:
+    root: Path
+    closed: bool = False
+
+
 def resume_owner_capacity_maintenance(root):
     root = Path(os.path.abspath(root))
     with _MIGRATION_LOCK:
-        if root not in _MIGRATION_GATEWAY_ROOTS and len(_MIGRATION_GATEWAY_ROOTS) >= _MIGRATION_PAGE:
-            raise OwnerCapacityUnavailable("进程内 Gateway 库存维护作用域已满；请在独立进程启动该 Gateway")
-        _MIGRATION_GATEWAY_ROOTS[root] = True
+        host = _MIGRATION_GATEWAY_ROOTS.get(root)
+        if host is None or host.closed:
+            host = _GatewayCapacityHost(root)
+            _MIGRATION_GATEWAY_ROOTS[root] = host
+        return host
 
 
-def _start_owner_capacity_maintenance(directory):
+def _start_owner_capacity_maintenance(directory, *, ensure_followup=False):
     global _MIGRATION_THREAD
     directory = Path(os.path.abspath(directory))
     workspace_identity = _file_identity(directory.parent.parent.parent)
     with _MIGRATION_LOCK:
-        if any(not running and directory.is_relative_to(root) for root, running in _MIGRATION_GATEWAY_ROOTS.items()):
+        hosts = tuple(_MIGRATION_GATEWAY_ROOTS.values())
+        host = next((owner for owner in hosts if directory.is_relative_to(owner.root)), None)
+        if host is not None and host.closed:
             return True
         if _MIGRATION_STOP:
             return False
-        if directory == _MIGRATION_CURRENT or directory in _MIGRATION_ACTIVE:
+        if directory in _MIGRATION_ACTIVE:
+            if ensure_followup:
+                _MIGRATION_FOLLOWUP[directory] = workspace_identity
             return True
+        if directory == _MIGRATION_CURRENT:
+            return False
         if len(_MIGRATION_ACTIVE) >= _MIGRATION_PAGE:
             return False
         _MIGRATION_ACTIVE.add(directory)
-        _MIGRATION_PENDING.append((directory, workspace_identity))
+        _MIGRATION_PENDING.append((directory, workspace_identity, host))
         if _MIGRATION_THREAD is None:
             worker = threading.Thread(target=_maintain_owner_capacities, name="subagent-owner-capacity", daemon=True)
             _MIGRATION_THREAD = worker
@@ -990,25 +1036,29 @@ def _maintain_owner_capacities():
                 _MIGRATION_STOP = False
                 _MIGRATION_LOCK.notify_all()
                 return
-            directory, workspace_identity = _MIGRATION_PENDING.popleft()
+            directory, workspace_identity, host = _MIGRATION_PENDING.popleft()
             _MIGRATION_CURRENT = directory
         more = False
         try:
-            if _file_identity(directory.parent.parent.parent) == workspace_identity:
+            if (host is None or not host.closed) and _file_identity(directory.parent.parent.parent) == workspace_identity:
                 more = _run_owner_capacity_maintenance(directory, page_limit=1)
         except Exception as error:  # noqa: BLE001 单 owner 失败不能让共享工人失去其他队列项目
             logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
         finally:
             with _MIGRATION_LOCK:
-                if more and directory in _MIGRATION_ACTIVE and not _MIGRATION_STOP:
-                    _MIGRATION_PENDING.append((directory, workspace_identity))
+                followup = directory in _MIGRATION_FOLLOWUP
+                workspace_identity = _MIGRATION_FOLLOWUP.pop(directory, workspace_identity)
+                if (more or followup) and directory in _MIGRATION_ACTIVE and not _MIGRATION_STOP:
+                    _MIGRATION_PENDING.append((directory, workspace_identity, host))
                 else:
                     _MIGRATION_ACTIVE.discard(directory)
                 _MIGRATION_CURRENT = None
+                host = None
                 _MIGRATION_LOCK.notify_all()
 
 
-def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LOCK_WAIT_SECONDS, fence=False):
+def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LOCK_WAIT_SECONDS,
+                                        host=None, fence=False):
     """取消本宿主尚未开始的维护片，等待正在提交的片，保留其他宿主的队列。"""
     global _MIGRATION_STOP
     root = Path(os.path.abspath(root)) if root is not None else None
@@ -1017,11 +1067,16 @@ def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LO
         return directory is not None and (root is None or directory.is_relative_to(root))
 
     with _MIGRATION_LOCK:
-        if fence and root in _MIGRATION_GATEWAY_ROOTS:
-            _MIGRATION_GATEWAY_ROOTS[root] = False
+        if fence:
+            current = _MIGRATION_GATEWAY_ROOTS.get(root)
+            if host is not None and host is not current:
+                return True
+            if current is not None:
+                current.closed = True
         for directory in tuple(_MIGRATION_ACTIVE):
             if selected(directory):
                 _MIGRATION_ACTIVE.discard(directory)
+                _MIGRATION_FOLLOWUP.pop(directory, None)
         for task in tuple(_MIGRATION_PENDING):
             if selected(task[0]):
                 _MIGRATION_PENDING.remove(task)
@@ -1055,16 +1110,17 @@ def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LO
 
 def _reset_capacity_after_fork():
     global _CAPACITY_INDEX_LOCK, _CAPACITY_INDEXES
-    global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_THREAD
+    global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
     _MIGRATION_LOCK = threading.Condition()
     _MIGRATION_PENDING = deque()
+    _MIGRATION_FOLLOWUP = {}
     _MIGRATION_ACTIVE = set()
     _MIGRATION_THREAD = _MIGRATION_CURRENT = None
     _MIGRATION_STOP = False
-    _MIGRATION_GATEWAY_ROOTS = {}
+    _MIGRATION_GATEWAY_ROOTS = WeakValueDictionary()
     _PROJECT_DEFERRALS = OrderedDict()
 
 
@@ -1084,9 +1140,23 @@ def _run_owner_capacity_maintenance(directory, *, page_limit=_MIGRATION_PAGE):
     return more
 
 
-def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
+def _read_capacity_discovery(projection):
+    try:
+        with projection.committed() as db:
+            return bool(_discovery_state(db)[0])
+    except SubagentRunIndexUnavailable as error:
+        cause = error.__cause__
+        if not isinstance(cause, sqlite3.OperationalError) or getattr(cause, "sqlite_errorname", None) != "SQLITE_BUSY_RECOVERY":
+            raise
+    # 只有维护写侧可借用已验证的可写连接接手原生 WAL 恢复。读快照复核仍走原只读门。
+    with projection.connect() as writer:
+        _discovery_state(writer)
     with projection.committed() as db:
-        discovered = bool(_discovery_state(db)[0])
+        return bool(_discovery_state(db)[0])
+
+
+def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
+    discovered = _read_capacity_discovery(projection)
     if not discovered:
         if native_directory_cursor_supported():
             deadline = time.monotonic() + _DISCOVERY_TICK_SECONDS
@@ -1107,6 +1177,8 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
         progress = db.execute(
             "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1",
         ).fetchone()
+    if progress is None:
+        raise OwnerCapacityUnavailable("owner 容量维护游标缺失；请核查容量库存 schema")
     for _ in range(page_limit):
         after_project, pending = _maintenance_pass(projection, progress[0])
         retry = bool(progress[1] or pending)
@@ -1121,8 +1193,8 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
             if not updated:
                 # 另一宿主已推进该代的游标，下一片重读后续位置。
                 return True
-        if not after_project:
-            return retry
+        if not after_project and not retry:
+            return False
         progress = following
     return True
 

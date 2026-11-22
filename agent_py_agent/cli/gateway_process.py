@@ -830,7 +830,12 @@ def _configure_owner_capacity_maintenance(context, *, running) -> bool:
         return True
     from ..agent.user_space.owner_maintenance import configure_owner_capacity_maintenance
 
-    return configure_owner_capacity_maintenance(home_root, running=running, timeout=_NONBLOCKING_DRAIN_SECONDS)
+    if running:
+        context.agent._owner_capacity_maintenance_host = configure_owner_capacity_maintenance(home_root, running=True)
+        return True
+    host = getattr(context.agent, "_owner_capacity_maintenance_host", None)
+    return configure_owner_capacity_maintenance(home_root, running=False, host=host,
+                                                timeout=_NONBLOCKING_DRAIN_SECONDS)
 
 
 def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
