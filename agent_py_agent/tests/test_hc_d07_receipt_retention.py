@@ -168,15 +168,20 @@ def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_p
     from dataclasses import replace
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        mark_gateway_terminal_projection_complete,
+    )
     from agent_py_agent.agent.gateway_parts.request_audit_records import request_outcome_records
     from agent_py_agent.tests.test_admin_audit_cursor import query, seed
 
     paths = seed(tmp_path, 3)
     for index, clock in enumerate((None, _time(2026, 1), _time(2026, 2))):
         key = f'r{index:05}'
-        canonical, _, _ = _settled(paths, key=key)
+        canonical, response, _ = _settled(paths, key=key)
         canonical['owner_id'] = 'local/main'
-        write_json_file_atomic(paths.terminal / (key + '.json'), canonical)
+        for folder in (paths.terminal, paths.done):
+            write_json_file_atomic(folder / (key + '.json'), canonical)
+        mark_gateway_terminal_projection_complete(paths, key, response)
         result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000,
                                                      partition_time=clock)
         assert result['sealed_requests'] == 1, result

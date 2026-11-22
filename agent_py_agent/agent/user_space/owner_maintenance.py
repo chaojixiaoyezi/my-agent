@@ -1437,6 +1437,13 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                                       context='owner_maintenance.adapter_fence').payload
 
     require_maintenance_fence(read_fence(), expected)
+    from ..settings.config import AgentConfig
+    from ..settings.live_switches import refresh_live_switches
+
+    if isinstance(config, AgentConfig):
+        refresh_live_switches(config)
+    # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
+    monthly_receipts = getattr(config, 'gateway_receipt_monthly_partitions', False) is True
     root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
     paths = gateway_paths_from_root(root)
 
@@ -1536,7 +1543,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                     'complete': not runtime_pending, 'items': 0, 'bytes': 0}
         remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
         options = {}
-        if getattr(config, 'gateway_receipt_monthly_partitions', False) is True:
+        if monthly_receipts:
             options['partition_time'] = now
         if staging.enabled:
             options['staging_time'] = now
