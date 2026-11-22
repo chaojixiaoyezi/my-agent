@@ -24,6 +24,7 @@ from agent_py_agent.agent.gateway_parts import hang_diagnostics
 from agent_py_agent.agent.gateway_parts import loop_health as health_module
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.loop_health import GatewayLoopHealth, loop_health
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.cli import gateway_loops
@@ -50,10 +51,13 @@ def fresh_admission(monkeypatch):
 
 
 # 函数用途: 往 inbox 写一份最小请求文件（与两层准入用例同形状）。
-def _enqueue(paths: GatewayPaths, request_id: str, user: str) -> None:
+def _enqueue(paths: GatewayPaths, request_id: str, user: str, *, published: bool = False) -> None:
     paths.inbox.mkdir(parents=True, exist_ok=True)
     payload = {"id": request_id, "kind": "ask", "goal": "g", "user_id": user, "created_at": time.time()}
-    (paths.inbox / f"{request_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    if published:
+        write_gateway_request(paths, payload)
+    else:
+        (paths.inbox / f"{request_id}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 # 函数用途: 轮询结构化条件，超时给出明确断言信息；上限只是防挂起。
@@ -131,7 +135,8 @@ def test_dispatch_loop_survives_tick_errors_and_failed_error_printing(tmp_path, 
         if calls["dispatch"] == 1:
             raise RuntimeError("段内错误：tick 自己的 except 接住并打印，打印撞上 ENOSPC")
         if calls["dispatch"] == 3:
-            _enqueue(paths_, "req-after-enospc", "user-a")
+            # 错误恢复测试要求真实入队后的同拍认领，不把冷发现耗时算到异常拍数。
+            _enqueue(paths_, "req-after-enospc", "user-a", published=True)
         return real_dispatch(paths_, limits, submit, **kwargs)
 
     def due():
@@ -598,7 +603,8 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
     if case in {"pending_starved", "idle"}:
         loop_health.mark_tick_finished(0)
     if case == "pending_starved":
-        _enqueue(paths, "starved", "u")
+        # /status 与心跳只观察已发表队列，原入队同时登记可读的就绪事实。
+        _enqueue(paths, "starved", "u", published=True)
     clock[0] += 121 if case != "idle" else 10800
     if case == "not_started":
         loop_health.reset()
