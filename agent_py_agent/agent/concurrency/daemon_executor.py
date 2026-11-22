@@ -31,6 +31,12 @@ DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
 DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
 
 
+def gateway_worker_idle_timeout(config) -> float:
+    """将 Gateway 部署配置转换为执行器空闲预算；0 表示一直等到关闭。"""
+    seconds = getattr(config, "gateway_worker_idle_retire_seconds", DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS)
+    return threading.TIMEOUT_MAX if seconds == 0 else seconds
+
+
 def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout, startup_credit=None):
     try:
         if worker_context is not None:
@@ -167,7 +173,8 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
             initializer = self._initializer if context is None else None
             initargs = self._initargs if context is None else ()
             kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
-            args = (weakref.ref(self, weakref_callback), queue, context, initializer, initargs, self._idle_timeout)
+            timeout = None if self._idle_timeout == threading.TIMEOUT_MAX else self._idle_timeout
+            args = (weakref.ref(self, weakref_callback), queue, context, initializer, initargs, timeout)
             if credit is not None:
                 args += (credit,)
             thread = threading.Thread(
@@ -299,4 +306,7 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=RUNTIME_DEADLINES._reset_after_fork)
 
 
-__all__ = ["DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls"]
+__all__ = [
+    "DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls",
+    "gateway_worker_idle_timeout",
+]

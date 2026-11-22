@@ -1520,9 +1520,13 @@ def _cmd_gateway_run_timed(args) -> int:
                 _heal_runtime_db_before_agent(args)
             with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
                 args._gateway_memory_trace = memory_tracing
+                from ..agent.concurrency.work_item_pool import gateway_work_item_retirement
                 from ..agent.llm_scale.gateway_transport_admission import gateway_transport_binding
                 frozen = args._gateway_frozen_config
-                with gateway_transport_binding(paths.root, getattr(frozen, 'gateway_llm_inflight_limit', 0)):
+                with (
+                    gateway_transport_binding(paths.root, getattr(frozen, 'gateway_llm_inflight_limit', 0)),
+                    gateway_work_item_retirement(frozen),
+                ):
                     return _run_standalone_gateway(args, lifecycle)
     except StandaloneLifecycleUnavailable as exc:
         return coordinated_refusal(exc.error_code, reason=str(exc))

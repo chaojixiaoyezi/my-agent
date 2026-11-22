@@ -20,8 +20,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 
-from .daemon_executor import DurableDaemonThreadPoolExecutor
+from .daemon_executor import DurableDaemonThreadPoolExecutor, gateway_worker_idle_timeout
 from .interrupt import set_interrupt
 from .lifo_work_queue import CancellableWorkQueue
 
@@ -303,13 +304,16 @@ class ParkedFutureGroup:
 
 # 类用途: 复用线程、从不排队的工作项池。
 class WorkItemPool:
-    def __init__(self, name: str, *, max_threads: int, idle_worker_limit: int | None = None) -> None:
+    def __init__(self, name: str, *, max_threads: int, idle_timeout_seconds: float | None = None) -> None:
         if max_threads < 1:
             raise ValueError("max_threads must be at least 1")
         self.name = name
         self.max_threads = max_threads
-        self._queue = CancellableWorkQueue(idle_worker_limit=idle_worker_limit)
-        self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_threads, thread_name_prefix=name)
+        self._queue = CancellableWorkQueue()
+        self._executor = DurableDaemonThreadPoolExecutor(
+            max_workers=max_threads, thread_name_prefix=name, idle_timeout_seconds=idle_timeout_seconds,
+            account_worker_start=True,
+        )
         self._executor._work_queue = self._queue
         self._lock = threading.Lock()
         self._overflow_active = 0
@@ -389,9 +393,27 @@ class WorkItemPool:
                 self._overflow_active -= 1
 
 
-# 长模型回包可能同时唤醒很多续片。只留一个热线程以便下一次提交复用，释放空闲峰值。
-MODEL_CALL_POOL = WorkItemPool("my-agent-model-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT, idle_worker_limit=1)
+MODEL_CALL_POOL = WorkItemPool("my-agent-model-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
 TOOL_WAIT_POOL = WorkItemPool("my-agent-tool-wait-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
+
+
+@contextmanager
+def gateway_work_item_retirement(config):
+    """在本 Gateway 生命周期为模型和工具等待池应用冻结配置。"""
+    timeout = gateway_worker_idle_timeout(config)
+    executors = (MODEL_CALL_POOL._executor, TOOL_WAIT_POOL._executor)
+    previous = []
+    try:
+        for executor in executors:
+            with executor._shutdown_lock:
+                previous.append(executor._idle_timeout)
+                executor._idle_timeout = timeout
+        yield
+    finally:
+        for executor, idle_timeout in zip(executors, previous):
+            with executor._shutdown_lock:
+                executor._idle_timeout = idle_timeout
+
 
 __all__ = [
     "MODEL_CALL_POOL",
@@ -401,5 +423,6 @@ __all__ = [
     "WorkItemHandle",
     "WorkItemObservation",
     "WorkItemPool",
+    "gateway_work_item_retirement",
     "register_item_local_reset",
 ]

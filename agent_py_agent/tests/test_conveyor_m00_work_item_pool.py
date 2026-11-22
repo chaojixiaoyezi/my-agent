@@ -107,7 +107,7 @@ def test_public_surface_and_module_pools():
 
 
 def test_completed_model_workers_retire_while_other_calls_still_run():
-    pool = MODEL_CALL_POOL
+    pool = WorkItemPool("m00-model-retirement", max_threads=6, idle_timeout_seconds=0.5)
     calls = 6
     entered = [threading.Event() for _ in range(calls)]
     release = [threading.Event() for _ in range(calls)]
@@ -126,23 +126,23 @@ def test_completed_model_workers_retire_while_other_calls_still_run():
         for event in release[:-1]:
             event.set()
         assert all(handle.join(WAIT_SECONDS) for handle in handles[:-1])
-        _wait_parked(pool)
-        deadline = time.monotonic() + WAIT_SECONDS
-        while sum(thread.is_alive() for thread in names[:-1]) > 1:
-            assert time.monotonic() < deadline, "completed provider threads did not retire"
-            time.sleep(0.005)
-        assert names[-1].is_alive()
-        assert not handles[-1].done()
-        assert sum(thread.is_alive() for thread in names[:-1]) == 1
+        _wait_parked(pool, calls - 1)
 
         reused = []
         next_call = pool.submit(lambda: reused.append(threading.current_thread()), context=contextvars.copy_context())
         assert next_call.join(WAIT_SECONDS)
-        assert reused == [thread for thread in names[:-1] if thread.is_alive()]
+        assert reused[0] in names[:-1]
+
+        for thread in names[:-1]:
+            thread.join(WAIT_SECONDS)
+            assert not thread.is_alive()
+        assert names[-1].is_alive()
+        assert not handles[-1].done()
     finally:
         for event in release:
             event.set()
         assert all(handle.join(WAIT_SECONDS) for handle in handles)
+        pool._executor.shutdown(wait=True)
 
 
 def test_lifo_work_queue_wakes_the_newest_waiter_and_discards_by_owner():
