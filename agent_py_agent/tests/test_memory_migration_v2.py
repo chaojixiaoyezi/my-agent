@@ -720,6 +720,8 @@ def test_ops_legacy_backup_restores_exact_raw_bytes_after_failed_publish(tmp_pat
     path = home.owner_memory_ops_jsonl
     raw = b'{ "event" : "candidate", "content" : "old raw line" }\r\n\r\n'
     path.write_bytes(raw)
+    os.utime(path, ns=(1_700_000_000_000_000_000, 1_700_000_000_001_000_000))
+    mtime = path.stat().st_mtime_ns
     original = migration._rewrite_ops_without_bodies
 
     def fail_after_writing():
@@ -731,4 +733,5 @@ def test_ops_legacy_backup_restores_exact_raw_bytes_after_failed_publish(tmp_pat
     assert not report.applied
     assert _error_codes(report) == {"MEMORY_MIGRATION_APPLY_FAILED"}
     assert path.read_bytes() == raw
+    assert path.stat().st_mtime_ns == mtime
     assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600

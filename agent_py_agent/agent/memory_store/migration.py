@@ -396,9 +396,11 @@ class _MigrationApplyMixin:
             if source == ops:
                 with locked_json_path(source):
                     raw = read_capped_jsonl_snapshot_bytes_unlocked(source)
+                    source_info = source.stat(follow_symlinks=False)
                 write_private_text_file_atomic_unlocked(
                     destination, raw.decode("utf-8", "surrogateescape"), preserve_bytes=True,
                 )
+                os.utime(destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
             else:
                 _copy_private(source, destination)
             mapping[source] = destination
@@ -624,8 +626,12 @@ class _MigrationLegacyProjectionMixin:
             try:
                 if target == ops:
                     raw = None if backup is None else backup.read_bytes()
+                    backup_info = None if backup is None else backup.stat()
                     with locked_json_path(target):
                         restore_private_capped_jsonl_snapshot_unlocked(target, raw)
+                        if backup_info is not None:
+                            os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns),
+                                     follow_symlinks=False)
                 elif backup is None:
                     target.unlink(missing_ok=True)
                 else:
