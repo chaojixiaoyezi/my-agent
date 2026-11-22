@@ -2354,7 +2354,7 @@ def _close_claimed_parent_capabilities(
     if manager is None or processing_path.parent != paths.processing:
         return
 
-    def attempt(*, freeze_only=False):
+    def attempt(*, freeze_only: bool):
         from ..common.runtime_gate_registry import SubagentCreationGuardBusy
 
         source = current_request_execution_source("release")
@@ -2472,7 +2472,7 @@ def _close_claimed_parent_capabilities(
         from ..common.runtime_gate_registry import SubagentCreationGuardBusy
 
         try:
-            return attempt()
+            return attempt(freeze_only=False)
         except SubagentCreationGuardBusy:
             if not allow_deferred or not callable(getattr(manager, "list_runs_for_root_report", None)):
                 raise
