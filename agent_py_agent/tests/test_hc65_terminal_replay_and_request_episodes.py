@@ -304,3 +304,51 @@ def test_history_waiting_remains_cancellable_without_rearm_after_restart(tmp_pat
     response = read_json_file(reopened.terminal / pending.name)["terminal_response"]
     assert response["status"] == "cancelled" and response["cancel_stage"] == "queued"
     assert not pending.exists() and not (reopened.processing / pending.name).exists()
+
+
+def test_ready_publication_wakes_only_after_native_file_lock_is_released(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pytest
+
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.request_event_hub import subscribe_dispatch_ready
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    target = paths.inbox / "gwreq-ready-file.json"
+    payload = {"id": target.stem, "kind": "ask", "status": "pending", "created_at": time.time()}
+    wakes = []
+
+    with ThreadPoolExecutor(max_workers=1) as observer:
+        def wake():
+            report = observer.submit(io.read_json_file_report, target, blocking=False).result(timeout=2)
+            wakes.append((report.lock_busy, report.load_error, report.payload.get("body")))
+
+        unsubscribe = subscribe_dispatch_ready(paths, wake)
+        try:
+            write_json_file_atomic(target, dict(payload, body="已入队"))
+            assert wakes == [(False, None, "已入队")]
+
+            io.update_json_file_atomic(target, lambda row: row)
+            io.update_json_file_atomic(target, lambda row: dict(row, body="元数据更新"))
+            assert len(wakes) == 1
+
+            io.update_json_file_atomic(target, lambda row: dict(row, not_before_at=time.time() + 3600))
+            assert len(wakes) == 1
+            io.update_json_file_atomic(target, lambda row: dict(row, not_before_at=0, body="已就绪"))
+            assert wakes[-1] == (False, None, "已就绪") and len(wakes) == 2
+
+            def fail_publication(*args, **kwargs):
+                raise OSError("模拟原 JSON 写入失败")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", fail_publication)
+                with pytest.raises(OSError, match="原 JSON 写入失败"):
+                    io.update_json_file_atomic(target, lambda row: dict(row, body="未写入"))
+                with pytest.raises(OSError, match="原 JSON 写入失败"):
+                    write_json_file_atomic(target, dict(payload, body="未写入"))
+            assert read_json_file(target)["body"] == "已就绪"
+            assert len(wakes) == 2
+        finally:
+            unsubscribe()
