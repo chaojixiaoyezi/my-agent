@@ -286,20 +286,46 @@ os.write(1,b'initialization failed visibly')
 
 def test_native_handle_sync_cleanup_failure_still_releases_pipe_reader(tmp_path):
     script = '''
-import os,threading
+import errno,os,threading
 from agent_py_agent.agent.io import bounded_process_log as module
+from agent_py_agent.agent.tooling import process_pipe_pump
 original=module._redirect_stdio
+original_pump=module.ProcessPipePump
+pumps=[]
+readers=[]
 calls=0
+def observe_pump(*args,**kwargs):
+    pump=original_pump(*args,**kwargs)
+    pumps.append(pump)
+    return pump
 def redirect(fd):
     global calls
     calls+=1
     if calls==2: raise OSError('native standard handle synchronization failure')
+    if pumps: readers.extend(pumps[0].descriptors.values())
     return original(fd)
+module.ProcessPipePump=observe_pump
 module._redirect_stdio=redirect
 try:
     with module.bounded_stdio_from_environment(): os.write(1,b'actual data')
 except OSError: pass
-assert len(threading.enumerate())==1
+threads=[thread for thread in threading.enumerate() if thread is not threading.main_thread()]
+if os.name=='posix':
+    assert len(pumps)==len(readers)==1
+    assert len(threads)==1 and threads[0].name=='native-process-reads' and threads[0].daemon
+    pump=pumps[0]
+    assert pump.watch.done.is_set() and not pump.watch.readers and not pump.descriptors
+    observer=process_pipe_pump._native_instance
+    assert not observer._active and not observer._observed
+    assert set(observer._selector.get_map())=={observer._reader}
+    try:
+        os.fstat(readers[0])
+    except OSError as error:
+        assert error.errno==errno.EBADF
+    else:
+        raise AssertionError('original capture pipe reader remained open')
+else:
+    assert not threads and not readers
 '''
     log = _worker(tmp_path, script)
     stats = json.loads(capture_path(log).read_text(encoding="utf-8"))

@@ -195,6 +195,7 @@ def bounded_stdio_from_environment():
         reader = None
         if os.name == 'posix':
             pump = ProcessPipePump(capture, {'stdout': stream, 'stderr': None})
+        if pump is not None:
             # 共享观察器取得读端，进程退出前仍须等实际 EOF 才能发表末账。
             pump.start()
         else:
