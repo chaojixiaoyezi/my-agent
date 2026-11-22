@@ -8,6 +8,8 @@ from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.core import SimpleAgent
@@ -56,7 +58,8 @@ def physical_empty(executor):
         return not executor._threads
 
 
-def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch):
+@pytest.mark.parametrize("via_http", [True, False], ids=["http-stop", "durable-watermark"])
+def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(tmp_path, monkeypatch, via_http):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -130,12 +133,20 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         assert marker and marker["phase"] == "prepared"
         assert server.server.effective_capacity()["max_request_workers"] == 128
 
-        status, receipt = post(server, headers, "/client/turn-stop", {
-            "conversation_id": "slope-turn", "message_id": "slope-stop", "expected_turn_id": rid,
-        })
-        assert status in (200, 202) and receipt.get("receipt_id"), (status, receipt)
-        assert len(controls) == 1 and controls[0].name.startswith("gateway-http-stop")
-        assert controls[0] is not model_threads[0]
+        if via_http:
+            status, receipt = post(server, headers, "/client/turn-stop", {
+                "conversation_id": "slope-turn", "message_id": "slope-stop", "expected_turn_id": rid,
+            })
+            assert status in (200, 202) and receipt.get("receipt_id"), (status, receipt)
+            assert len(controls) == 1 and controls[0].name.startswith("gateway-http-stop")
+            assert controls[0] is not model_threads[0]
+        else:
+            from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+
+            # 模拟另一个进程提交原取消事实，仅变更规范文件，不发送进程内提示。
+            update_json_file_atomic(path, lambda row: {**row, "cancel_requested": True, "turn_phase": "closing"},
+                                    require_existing=True)
+            assert not controls
 
         def stopped_while_physical_work_is_held():
             record = read_model_wait_closeout(json.loads(path.read_text()))
