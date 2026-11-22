@@ -11,6 +11,7 @@ from agent_py_agent.agent.conversation.background_team_lifecycle import (
     retire_idle_background_identity,
 )
 from agent_py_agent.agent.conversation.business_access import BusinessError
+from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
 from agent_py_agent.agent.conversation.session_messaging import queue_owned_background_message
 from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
 from agent_py_agent.tests.test_mega_background_lifecycle_controls import ready_index
@@ -25,6 +26,9 @@ def idle_worker(business_host):
     host.config.max_background_agents = 1
     host.home_paths.owner_scheduler_dir = host.home_paths.owner_home_dir / "scheduler"
     host.idle_subagent_workspace = host.home_paths.owner_home_dir / "subagents"
+    host.business_spaces_catalog = BusinessSpaceService(
+        host.home_paths.owner_home_dir, owner_id=host.home_paths.owner_id, enabled=True,
+    )
     service = BackgroundAgentService(host)
     view = service.create({"name": "worker", "space_id": "space-A"}, actor=actor, idempotency_key="create")["agent"]
     ready_index(host.conversation_store)

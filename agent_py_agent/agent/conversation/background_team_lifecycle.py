@@ -179,14 +179,15 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
         refs.append("claim:unreadable")
     elif claim.get("status") in {"running", "unknown"}:
         refs.append(str(claim.get("claim_id") or "claim:unknown"))
-    wakes, errors = store.wakes.pending_report(limit=0)
-    refs.extend(wake.wake_signal_id for wake in wakes if wake.thread_id == thread.thread_id)
-    if errors:
-        refs.append("wake:unreadable")
-    policies, errors = store.progress.list_report(enabled_only=True)
-    refs.extend(policy.policy_id for policy in policies if policy.thread_id == thread.thread_id)
-    if errors:
-        refs.append("subscriptions:unreadable")
+    if not idle_sources_verified:
+        wakes, errors = store.wakes.pending_report(limit=0)
+        refs.extend(wake.wake_signal_id for wake in wakes if wake.thread_id == thread.thread_id)
+        if errors:
+            refs.append("wake:unreadable")
+        policies, errors = store.progress.list_report(enabled_only=True)
+        refs.extend(policy.policy_id for policy in policies if policy.thread_id == thread.thread_id)
+        if errors:
+            refs.append("subscriptions:unreadable")
     inputs, errors = store.guidance.pending_report("thread", thread.thread_id, limit=100)
     refs.extend(entry.guidance_id for entry in inputs)
     if errors:
