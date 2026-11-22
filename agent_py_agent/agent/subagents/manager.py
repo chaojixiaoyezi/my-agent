@@ -402,7 +402,7 @@ def request_scope_runs(manager, scope_ids, request_key, epoch):
 # 函数用途: 读取创建容量，非持久化适配器仍按其原列表合同计算。
 def creation_capacity_counts(agent, task_id):
     from .models import SUBAGENT_ENDED_STATUSES, task_status_in
-    from .services.persistence.owner_capacity import owner_active_elsewhere
+    from .services.persistence.owner_capacity import owner_active_count
     from .services.persistence.run_index import request_selection
 
     manager = agent.subagents
@@ -410,7 +410,8 @@ def creation_capacity_counts(agent, task_id):
         selection = request_selection(agent, task_id) if task_id else ((), "", None)
         manager.persistence.prepare_run_index_for_read()
         owner_active, task_active = manager.persistence.run_index.active_counts(*selection)
-        return owner_active + owner_active_elsewhere(manager), task_active
+        owner_count = owner_active_count(manager)
+        return (owner_active if owner_count is None else owner_count), task_active
     runs = [run for run in manager.list_runs() if str(getattr(run, "id", "") or "").strip()
             and not task_status_in(getattr(run, "status", ""), SUBAGENT_ENDED_STATUSES)]
     related_ids = set(agent.subagent_run_ids_for_request(task_id)) if task_id else set()

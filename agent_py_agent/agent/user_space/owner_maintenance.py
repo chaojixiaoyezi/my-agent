@@ -335,10 +335,13 @@ def run_owner_retention_if_due(
                             cursor=_partial_store_cursor(previous, "derived_records_pruned"))
                          if _retention_deletion_safe(retention)
                          else {"executed": False, "reason": "retention_not_safe"})
-        reclaim_owner_orphan_lock_files(home)
+        if not _retention_policy_missing(retention):
+            reclaim_owner_orphan_lock_files(home)
         # 正文哈希缓存只是派生索引，孤儿键（换模型/迁移/绕过写入路径的改动留下）只有 index_all
         # 会回收，那是手动命令；挂进这里让它在 owner 维护（默认每天一次）里自动收口。
-        dropped_cache_keys, reclaim_error = _reclaim_text_vector_cache_orphans(home)
+        dropped_cache_keys, reclaim_error = ((0, "MEMORY_RETENTION_POLICY_MISSING")
+                                             if _retention_policy_missing(retention)
+                                             else _reclaim_text_vector_cache_orphans(home))
         # 共享索引改走原storage lane的有界游标，不在维护热路径同步耗尽整文件。
         compacted, compact_failed = [], []
         # memory_archive 的已有文件靠 S2/S3 的"下次写入收紧"覆盖不到，挂进这里在 owner 维护
@@ -597,7 +600,7 @@ def _refusal_reasons(apply_outcome: str, errors) -> tuple[str, ...]:
             code, path = getattr(error, "error_code", None), getattr(error, "path", None)
         if not isinstance(code, str) or not code:
             continue
-        reasons = policy_reasons if code in _POLICY_LEVEL_ERROR_CODES else other_reasons
+        reasons = policy_reasons if code in _POLICY_LEVEL_ERROR_CODES | {"MEMORY_RETENTION_POLICY_MISSING"} else other_reasons
         item = f"{code}@{path or ''}"
         if item not in reasons and len(reasons) < _REFUSAL_REASONS_MAX_COUNT:
             reasons.append(item)
@@ -720,9 +723,19 @@ _COMPACT_NOT_ATTEMPTED_REASONS = frozenset(
 # LLM: 旧汇总口径，含义保持不变（持久化字段只加不改）：只要有任何错误（含已被隔离的路径级错误）就是 policy_unavailable。
 #   判断是否真的执行过用 _apply_outcome，不要改这里。
 # 函数用途: 给出维护状态文件里的旧 status 值。
+def _retention_policy_missing(retention):
+    return any(
+        (error.get("error_code") if isinstance(error, dict) else getattr(error, "error_code", None))
+        == "MEMORY_RETENTION_POLICY_MISSING"
+        for error in retention.load_errors
+    )
+
+
 def _maintenance_status(retention: OwnerRetentionPlan) -> str:
     if retention.legal_hold:
         return "legal_hold"
+    if _retention_policy_missing(retention):
+        return "policy_missing"
     if retention.load_errors:
         return "policy_unavailable"
     if any(action.status in {"failed", "collision"} for action in retention.actions):
@@ -749,7 +762,7 @@ def _retention_errors_path_scoped(errors) -> bool:
             code, path = error.get("error_code"), error.get("path")
         else:
             code, path = getattr(error, "error_code", None), getattr(error, "path", None)
-        if type(code) is not str or not code or not path or code in _POLICY_LEVEL_ERROR_CODES | {"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"}:
+        if type(code) is not str or not code or not path or code in _POLICY_LEVEL_ERROR_CODES | {"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", "MEMORY_RETENTION_POLICY_MISSING"}:
             return False
     return True
 
@@ -1300,6 +1313,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if retention.legal_hold or not (state_locked or (coordinator and commit_transition is not None)):
             return
         from ..conversation.agent_activity import maintain_registered_creation_roots
+        from ..subagents.services.persistence.owner_capacity import maintain_owner_capacity
+
+        maintain_owner_capacity(home)
+        if _retention_policy_missing(retention):
+            return
 
         prior = previous.get('storage_maintenance', {}).get('creation_root_retirement', {})
         after_project = prior.get('after_project', '') if isinstance(prior, dict) else ''

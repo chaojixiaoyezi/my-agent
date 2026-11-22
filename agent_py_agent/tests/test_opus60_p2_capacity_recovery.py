@@ -311,7 +311,7 @@ def test_owner_lock_is_only_tried_while_holding_a_root_creation_guard(tmp_path):
 def test_empty_existing_owner_ledger_is_not_a_fresh_owner(tmp_path):
     manager = _manager(tmp_path, "broken-ledger")
     directory = oc.owner_capacity_dir(manager)
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / "ledger.json").write_text("{}")
     with pytest.raises(oc.OwnerCapacityUnavailable):
         oc.reserve_owner_batch(manager, count=1, run_ids=["run-never-published"], caps={"owner_cap": 50})

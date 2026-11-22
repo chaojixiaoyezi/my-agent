@@ -265,11 +265,16 @@ class SubAgentPersistenceService:
     # authoritative across processes.
     # 缺失canonical仅缓存稳定locator的指纹与既有reader解析路径，不保存正文或新的状态权威。
     # 函数用途: 初始化缓存与索引维护接线；只在后台建立旧目录库存，不在构造或热 miss 同步全扫。
-    def __init__(self, manager: Any, *, read_only: bool | None = None):
+    def __init__(self, manager: Any, *, read_only: bool | None = None, capacity_directory=None,
+                 start_maintenance: bool = True):
         self.manager = manager
         # 冷投影原本只提供 workspace，不能由构造读口顺带获得安装/后台维护写权。
         self.read_only = not callable(getattr(manager, "creation_guard", None)) if read_only is None else read_only
-        self.run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only)
+        from .owner_capacity import owner_capacity_dir
+
+        capacity_directory = capacity_directory or owner_capacity_dir(manager)
+        self.run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only,
+                                          capacity_directory=capacity_directory)
         # task.json 文件指纹未变时复用解析对象，避免每轮 dispatch 全量重读+重解析。
         # 近期 mtime 仍强制重读，以防多代替换后 inode 重用且时间戳同片；旧文件继续享有缓存收益。
         # 其余情况同时核对 inode、大小和 ctime，避免只看 mtime 漏掉原子替换。
@@ -280,7 +285,10 @@ class SubAgentPersistenceService:
         self._run_cache_lock = threading.RLock()
         self._run_index_maintenance_thread: threading.Thread | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
-        if not self.read_only:
+        if not self.read_only and start_maintenance:
+            from .owner_capacity import initialize_owner_capacity
+
+            initialize_owner_capacity(self)
             self._start_run_index_maintenance()
 
     @property
@@ -348,6 +356,8 @@ class SubAgentPersistenceService:
     def backfill_run_index(self, *, batch_size=64):
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        if not creation_guard_held(self.workspace):
+            self.run_index.prepare_inventory()
         with self.manager.creation_guard():
             recovery = self.recover_pending_run_index(batch_size=batch_size)
             if recovery["errors"]:

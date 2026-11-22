@@ -73,6 +73,7 @@ class _RunIndexConnection(TrackedSQLiteConnection):
 class _RunIndexPool(PooledSqlite):
     def __init__(self, index):
         self.read_only = index.read_only
+        self._schema_current = index.schema_current
         self.workspace = index.workspace
         super().__init__(index.path, verify_open=index._open_verified, ensure_schema=index._ensure_schema)
         # 冷读实例之间共用同线程连接，且冷读从不借用可写连接。
@@ -125,7 +126,7 @@ class _RunIndexPool(PooledSqlite):
                 state.file_binding = current, sidecars
 
     def _cached_schema_current(self, db):
-        return _schema_current(db)
+        return self._schema_current(db)
 
     def _initialize(self, db):
         # 只有实际安装或迁移会推进整个路径的池代次。
@@ -148,12 +149,19 @@ class _RunIndexPool(PooledSqlite):
 class SubagentRunIndex:
     # LLM: 初始化仅采样八项；旧投影版本必须重核 canonical，库存完成前所有热查询 fail closed。
     # 函数用途: 初始化私有查找库及迁移状态，后续只在借用期间操作池化连接。
-    def __init__(self, workspace: Path, *, read_only: bool = False):
+    filename = ".run-index.sqlite3"
+
+    @staticmethod
+    def schema_current(db):
+        return _schema_current(db)
+
+    def __init__(self, workspace: Path, *, read_only: bool = False, capacity_directory=None):
         self.workspace = Path(workspace)
-        self.path = self.workspace / ".run-index.sqlite3"
+        self.path = self.workspace / self.filename
+        self.capacity_directory = capacity_directory
         self.read_only = read_only
         self._pool = _RunIndexPool(self)
-        self._reader = self if read_only else SubagentRunIndex(self.workspace, read_only=True)
+        self._reader = self if read_only else type(self)(self.workspace, read_only=True)
         if not read_only:
             with self.connect():
                 pass
@@ -307,10 +315,31 @@ class SubagentRunIndex:
     def _write_transaction(self):
         with self._pool.checkout(write=True) as db:
             db.run_creation_basis_changed = False
+            db.owner_capacity_changes = {}
             yield db
             changed = db.run_creation_basis_changed
+            intent = None
+            if db.owner_capacity_changes:
+                from .owner_capacity import stage_capacity_changes
+
+                intent = stage_capacity_changes(self, db, db.owner_capacity_changes)
+        if intent is not None:
+            from .owner_capacity import settle_capacity_changes
+
+            settle_capacity_changes(intent)
         if changed:
             note_creation_commit(self.workspace)
+
+    def bind_capacity_directory(self, directory):
+        """自定义项目目录的直接写者从同一已提交索引读原 owner 绑定。"""
+        directory = str(Path(directory).resolve())
+        with self.connect(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS owner_capacity_binding (directory TEXT NOT NULL)")
+            previous = db.execute("SELECT directory FROM owner_capacity_binding").fetchone()
+            if previous is None:
+                db.execute("INSERT INTO owner_capacity_binding VALUES (?)", (directory,))
+            elif previous != (directory,):
+                raise SubagentRunIndexUnavailable("project capacity owner binding changed")
 
     @contextmanager
     def committed(self):
@@ -397,7 +426,7 @@ class SubagentRunIndex:
                 raise ValueError("pending canonical path unavailable")
             published = canonical.exists() or (self.workspace / run_id / "task.json").exists()
         with self.connect(write=True) as db:
-            prior = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            prior = db.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if recovery is not None:
                 # 旧 committed 或没有恢复凭据的未知 pending 都不可因文件缺失而删除占位。
                 published = published or bool(db.execute(
@@ -409,7 +438,13 @@ class SubagentRunIndex:
                            (run_id, _identity_key(recovery), int(published)))
             db.execute("INSERT INTO runs(run_id,active,audit_epoch,updated,pending) VALUES (?,1,NULL,0,1) "
                        "ON CONFLICT(run_id) DO UPDATE SET pending=1", (run_id,))
-            if prior != (1,):
+            reactivation = (prior is not None and not prior[0] and task is not None
+                            and not task_status_in(task.status, SUBAGENT_ENDED_STATUSES))
+            if reactivation:
+                db.execute("UPDATE runs SET active=1 WHERE run_id=?", (run_id,))
+            if prior is None or reactivation:
+                self._record_capacity_change(db, run_id)
+            if prior is None or not prior[1] or reactivation:
                 db.run_creation_basis_changed = True
 
     # LLM: 调用方持有原 canonical guard；可复用迁移批次连接，但不接受模型提供的投影。
@@ -428,6 +463,7 @@ class SubagentRunIndex:
         except (TypeError, ValueError):
             epoch = None
         active = int(not task_status_in(task.status, SUBAGENT_ENDED_STATUSES))
+        previous_active = connection.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
         connection.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
                            "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0",
                            (run_id, active, epoch, task.updated_at or task.created_at or 0))
@@ -488,8 +524,15 @@ class SubagentRunIndex:
                                         text_value(task.role), roots, _display_identity(task.agent_name),
                                         run_id, task.updated_at or task.created_at or 0))
         connection.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
+        if previous_active != (active,):
+            self._record_capacity_change(connection, run_id)
         if before is not None and before != self._creation_basis(connection, run_id):
             connection.run_creation_basis_changed = True
+
+    @staticmethod
+    def _record_capacity_change(db, run_id):
+        db.owner_capacity_changes[run_id] = db.execute(
+            "SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
 
     @staticmethod
     def _creation_basis(db, run_id):
@@ -847,16 +890,20 @@ class SubagentRunIndex:
         if self.coverage()["inventory_ready"]:
             return
         with self.connect(write=True) as db:
-            # 换代后的库存重置留在后台；热读只发布 partial，不同步改写全部历史索引。
             db.execute("UPDATE inventory SET done=0,error_type=''")
-            # SQL 游标固定源快照，每次只取一页；只写 inventory，不改游标所读的 runs。
-            existing = db.execute("SELECT run_id FROM runs ORDER BY run_id")
-            for batch in iter(lambda: existing.fetchmany(64), []):
-                db.executemany("INSERT OR IGNORE INTO inventory(run_id) VALUES (?)", batch)
+        after = ""
+        while True:
+            with self.connect(write=True) as db:
+                existing = db.execute("SELECT run_id FROM runs WHERE run_id>? ORDER BY run_id LIMIT 64",
+                                      (after,)).fetchall()
+                db.executemany("INSERT OR IGNORE INTO inventory(run_id) VALUES (?)", existing)
+            if len(existing) < 64:
+                break
+            after = existing[-1][0]
         page = []
         with os.scandir(self.workspace) as entries:
             for entry in entries:
-                if entry.is_symlink() or (entry.is_dir(follow_symlinks=False) and (Path(entry.path) / "task.json").is_file()):
+                if entry.is_symlink() or (entry.is_dir(follow_symlinks=False) and _inventory_has_locator(Path(entry.path))):
                     page.append((entry.name,))
                 if len(page) == 64:
                     with self.connect(write=True) as db:
@@ -865,6 +912,12 @@ class SubagentRunIndex:
         with self.connect(write=True) as db:
             db.executemany("INSERT OR IGNORE INTO inventory(run_id) VALUES (?)", page)
             db.execute("UPDATE meta SET value=1 WHERE key='inventory_ready'")
+
+    def prepare_inventory(self):
+        """旧目录枚举在项目创建门之外，页内数据库写仍独立提交。"""
+        with locked_json_path(self.workspace / ".run-index-maintenance.guard"):
+            if not self.readiness()["complete"]:
+                self._inventory()
 
     # LLM: 库存一次枚举与固定 canonical 批次明确分开；服务只在显式维护/后台调用，不由热 miss 同步执行。
     # 函数用途: 通过稳定 SQL seq 续迁移，逐 ID 在原 canonical guard 内读取；确定缺失的规范记录结项排除，其余坏行保留 partial。
@@ -977,7 +1030,19 @@ class SubagentRunIndex:
                 db.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
             if db.execute("DELETE FROM runs WHERE run_id=? AND pending=1", (run_id,)).rowcount:
                 db.run_creation_basis_changed = True
+                self._record_capacity_change(db, run_id)
             db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
+
+
+def _inventory_has_locator(directory):
+    # lstat 保留坏链接及损坏 locator 作为待核证据。
+    for name in ("task.json", "run.json"):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 # LLM: 仅迁移循环在 canonical guard 内确认目录或身份已不对应库存行时抛出；按类型归为确定不可用，不凭文案判断。
