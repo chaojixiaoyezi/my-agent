@@ -915,7 +915,6 @@ def test_r2_protection_source_failure_preserves_other_references(learned, monkey
     from agent_py_agent.agent.capability.skill_learning_protection import (
         learning_protection_for_agent,
     )
-
     from agent_py_agent.agent.capability.skill_learning_publish import (
         CODE_EVIDENCE_INCOMPLETE,
         SkillLearningGateError,
