@@ -943,23 +943,22 @@ class _RequestDispatcher:
         idle_timeout = gateway_worker_idle_timeout(self.bootstrap_agent.config)
         if (self._drain_runtime is None and getattr(context, "control_plane", None) is None
                 and not int(getattr(context, "coordinator_worker_count", 0) or 0)):
-            from ..agent.agent_core.tool_loop.tool_wait_input import ToolWaitGroup
+            from ..agent.agent_core.tool_loop.tool_wait_input import (
+                ToolWaitGroup,
+                watch_request_watermark,
+            )
             from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
             from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
 
             def subscribe_parked(claim, parked, wake):
-                close_cancel = subscribe_request_wake(paths, claim.request_id, wake, kinds=("cancel",))
-                if not isinstance(parked, ToolWaitGroup):
-                    return close_cancel
-                close_input = subscribe_request_wake(paths, claim.request_id, parked.hint_input, kinds=("input",))
-
-                def close():
-                    try:
-                        close_input()
-                    finally:
-                        close_cancel()
-
-                return close
+                with ExitStack() as subscriptions:
+                    subscriptions.callback(subscribe_request_wake(paths, claim.request_id, wake, kinds=("cancel",)))
+                    subscriptions.callback(watch_request_watermark(claim.path, wake))
+                    if isinstance(parked, ToolWaitGroup):
+                        subscriptions.callback(subscribe_request_wake(
+                            paths, claim.request_id, parked.hint_input, kinds=("input",),
+                        ))
+                    return subscriptions.pop_all().close
 
             running, owner_running = _runnable_gateway_worker_limits(self.limits)
             ready_running = min(running, 4)
