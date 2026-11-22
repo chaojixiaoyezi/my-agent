@@ -1277,7 +1277,7 @@ def test_public_tree_read_needs_no_writer_scope(populated):
     assert door.calls == calls
 
 
-def test_passive_tree_has_only_selects_and_no_filesystem_writers(populated, monkeypatch, record_property):
+def test_passive_tree_has_only_read_transaction_and_no_filesystem_writers(populated, monkeypatch, record_property):
     store, door, run, _rollup = populated
     actual_connect = sqlite3.connect
     connections, statements = [], []
@@ -1308,8 +1308,10 @@ def test_passive_tree_has_only_selects_and_no_filesystem_writers(populated, monk
                  path.stat().st_mtime_ns) for path in store.root.rglob("*")}
         assert report.runs == [run] and before == after
     # 树和汇总共享一次只读连接，两条查询的写权限与关闭证明仍分别核验。
-    assert len(connections) == 1 and len(statements) == 2
-    assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+    assert len(connections) == 1
+    assert statements[0].strip().upper() == "BEGIN"
+    assert len(statements[1:]) == 2
+    assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements[1:])
     for args, kwargs, conn in connections:
         assert "mode=ro" in args[0] and "immutable" not in args[0] and kwargs["uri"] is True
         with pytest.raises(sqlite3.ProgrammingError):
@@ -1317,6 +1319,38 @@ def test_passive_tree_has_only_selects_and_no_filesystem_writers(populated, monk
     record_property("passive_connects", len(connections))
     record_property("passive_sql_statements", statements)
     record_property("filesystem_changed_paths", [])
+
+
+def test_passive_tree_keeps_one_snapshot_across_a_real_wal_commit(populated, monkeypatch):
+    store, _door, run, rollup = populated
+    actual_connect = sqlite3.connect
+    with closing(actual_connect(store.db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        writer.execute("SELECT run_id FROM legacy_agent_runs").fetchall()
+        writes = []
+        errors = []
+
+        def commit_between_selects(statement):
+            if not statement.startswith("SELECT * FROM task_rollups"):
+                return
+            try:
+                writer.execute("UPDATE task_rollups SET status='DONE' WHERE task_id=?", (rollup.task_id,))
+                writer.commit()
+                writes.append(statement)
+            except sqlite3.Error as exc:
+                errors.append(exc)
+
+        def connect(*args, **kwargs):
+            connection = actual_connect(*args, **kwargs)
+            connection.set_trace_callback(commit_between_selects)
+            return connection
+
+        with monkeypatch.context() as patch:
+            patch.setattr(schema.sqlite3, "connect", connect)
+            current = store.list_agent_tree("task")
+        assert len(writes) == 1 and not errors
+        assert current.runs == [run] and current.rollup == rollup
+        assert store.list_agent_tree("task").rollup.status == "DONE"
 
 
 def test_passive_reader_does_not_grant_existing_writers_authority(populated):

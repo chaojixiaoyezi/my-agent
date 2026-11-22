@@ -21,7 +21,7 @@ from contextvars import ContextVar
 from ..common.global_write_commit import execute_global_write
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
-from ..io.readonly_sqlite import readonly_sqlite_connection
+from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_probe import require_plain_sqlite_files
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
@@ -559,11 +559,20 @@ class LocalStoreSchemaMixin:
     def _passive_connection(self) -> Iterator[sqlite3.Connection]:
         """只读现存投影，冷 WAL 不创建侧车，活跃 WAL 固定同一提交视图。"""
         require_plain_sqlite_files(self.db_path, beneath=self.root)
-        with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
-            conn.row_factory = sqlite3.Row
-            require_plain_sqlite_files(self.db_path, beneath=self.root)
-            conn.execute("BEGIN")
-            yield conn
+        try:
+            with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
+                conn.row_factory = sqlite3.Row
+                require_plain_sqlite_files(self.db_path, beneath=self.root)
+                conn.execute("BEGIN")
+                yield conn
+        except ProjectionReadUnavailableError as exc:
+            original = exc.__cause__
+            if not isinstance(original, PermissionError):
+                raise
+        else:
+            return
+        # 在处理包装异常的作用域外恢复原权限错误，避免形成循环的异常链。
+        raise original
 
 
     # LLM: 只消费原global scope/window；不保存callback，不给普通W/Count0无条件增加global guard。
