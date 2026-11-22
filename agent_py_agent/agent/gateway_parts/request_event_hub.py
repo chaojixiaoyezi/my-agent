@@ -554,6 +554,8 @@ def publish_request_wake(paths, request_id, kind):
                 wake()
             except Exception:
                 continue
+        if kind == "input" and (hub := hub_for_paths(paths)) is not None:
+            hub.publish(("input",), kind, request_id, {})
     except Exception:
         return
 
@@ -609,6 +611,8 @@ def notify_committed(paths, request_id: str, kind: str, *, payload=None, ref=Non
             hub.publish(("owner", owner_id), kind, request_id, ref or {})
         if kind in {"written", "claimed", "terminal", "released"}:
             hub.publish(("dispatch",), kind, request_id, {})
+        if kind == "terminal":
+            hub.publish(("terminal",), kind, request_id, {})
     except Exception:
         # 唤醒是可丢的提示，异常绝不能回滚已提交事实。
         return

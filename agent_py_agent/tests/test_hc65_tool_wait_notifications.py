@@ -1,0 +1,227 @@
+"""工具等待的活跃水位、精确唤醒及物理退出回归。"""
+
+import builtins
+from concurrent.futures import Future
+from contextvars import copy_context
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as tool_wait
+from agent_py_agent.agent.common.cancellation import CancellationToken
+from agent_py_agent.agent.concurrency.work_item_pool import WorkItemPool
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts.request_event_hub import (
+    bind_hub,
+    hub_from_config,
+    notify_committed,
+    publish_request_wake,
+    subscribe_request_wake,
+    unbind_hub,
+)
+
+_WAIT = 5
+
+
+def _request(tmp_path, *, ring=0, transport=False, token=None):
+    config = SimpleNamespace(tool_wait_input_reply_enabled=True, gateway_event_hub_ring_events=ring,
+                             gateway_event_fallback_poll_seconds=0.05, gateway_global_inflight_limit=10,
+                             gateway_user_inflight_limit=5)
+    params = SimpleNamespace(
+        task_attributes={}, request_id="request", cancellation_token=token,
+        pending_turn_input_source=SimpleNamespace(paths=SimpleNamespace(root=tmp_path / "gw")) if transport else None,
+    )
+    agent = SimpleNamespace(config=config, conversation_store=ConversationStore(tmp_path / "conversation"))
+    return SimpleNamespace(agent=agent, params=params)
+
+
+def _append(request, text):
+    request.agent.conversation_store.guidance.append(
+        {"target_type": "request", "target_id": request.params.request_id, "message": text},
+    )
+
+
+def _pending(request):
+    store = request.agent.conversation_store
+    return [entry.message for entry in store.guidance.pending("request", request.params.request_id)]
+
+
+def _complete(future, steps, parked):
+    ready = Event()
+    parked.notify_when_ready(ready.set)
+    future.set_result("original result")
+    assert ready.wait(_WAIT)
+    with pytest.raises(StopIteration) as stopped:
+        next(steps)
+    assert stopped.value.value == ["original result"]
+
+
+@pytest.mark.parametrize("ring", [0, 4])
+def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, monkeypatch, ring):
+    monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 10)
+    monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
+    request = _request(tmp_path, ring=ring)
+    paths = tmp_path / "gw"
+    hub = hub_from_config(request.agent.config)
+    if hub is not None:
+        bind_hub(paths, hub)
+    probes = []
+    future = Future()
+    _append(request, "before registration")
+    subscribe = tool_wait._input_watermarks.subscribe
+
+    def race(*args):
+        unsubscribe = subscribe(*args)
+        _append(request, "during registration")
+        return unsubscribe
+
+    monkeypatch.setattr(tool_wait._input_watermarks, "subscribe", race)
+    steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda req: probes.append(_pending(req)))
+    try:
+        initial = next(steps)
+        assert initial.ready()
+        parked = next(steps)
+        assert probes == [["before registration", "during registration"]]
+        assert parked.deadline is None and not parked.ready()
+        registered = subscribe_request_wake(paths, "request", parked.hint_input, kinds={"input"})
+        try:
+            ready = Event()
+            parked.notify_when_ready(ready.set)
+            publish_request_wake(paths, "other-request", "input")
+            publish_request_wake(tmp_path / "other-gw", "request", "input")
+            publish_request_wake(paths, "request", "cancel")
+            assert not ready.is_set()
+            _append(request, "after registration")
+            publish_request_wake(paths, "request", "input")
+            assert ready.wait(_WAIT)
+            parked = next(steps)
+            assert probes == [
+                ["before registration", "during registration"],
+                ["before registration", "during registration", "after registration"],
+            ]
+        finally:
+            registered()
+        _complete(future, steps, parked)
+    finally:
+        if not future.done():
+            future.set_result(None)
+        steps.close()
+        if hub is not None:
+            unbind_hub(paths, hub)
+            hub.close()
+
+
+@pytest.mark.parametrize("ring", [0, 4])
+def test_shared_watermark_sweep_wakes_on_lost_hint_only_after_durable_change(tmp_path, monkeypatch, ring):
+    monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 0.05)
+    monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
+    request = _request(tmp_path, ring=ring)
+    probes = []
+    stamp = tool_wait._stamp
+    unchanged_sweep, armed = Event(), Event()
+
+    def observe(path):
+        observed = stamp(path)
+        if path.name == "request.request.jsonl" and armed.is_set():
+            unchanged_sweep.set()
+        return observed
+
+    monkeypatch.setattr(tool_wait, "_stamp", observe)
+    future = Future()
+    steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda req: probes.append(_pending(req)))
+    try:
+        next(steps)
+        parked = next(steps)
+        ready = Event()
+        parked.notify_when_ready(ready.set)
+        armed.set()
+        assert unchanged_sweep.wait(_WAIT)
+        assert not ready.is_set() and probes == [[]]
+        _append(request, "durable arrival")
+        assert ready.wait(_WAIT)
+        parked = next(steps)
+        assert probes == [[], ["durable arrival"]]
+        _complete(future, steps, parked)
+        assert not tool_wait._input_watermarks._pending
+    finally:
+        if not future.done():
+            future.set_result(None)
+        steps.close()
+
+
+def test_cancellation_wakes_without_reply_or_early_physical_release(tmp_path):
+    token = CancellationToken()
+    request = _request(tmp_path, token=token)
+    release = Event()
+    future = Future()
+    worker_entered = Event()
+    pool = WorkItemPool("hc65-physical-proof", max_threads=1)
+
+    def run():
+        future.set_result("original result")
+        worker_entered.set()
+        assert release.wait(_WAIT)
+
+    future._tool_wait_worker = pool.submit(run, context=copy_context())
+    assert worker_entered.wait(_WAIT)
+    probes = []
+    steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda _: probes.append(True))
+    try:
+        next(steps)
+        parked = next(steps)
+        ready = Event()
+        parked.notify_when_ready(ready.set)
+        assert not parked.exited() and future.done()
+        token.cancel()
+        assert ready.wait(_WAIT)
+        parked = next(steps)
+        assert not parked.exited() and probes == [True]
+        ready.clear()
+        parked.notify_when_ready(ready.set)
+        parked.hint_input()
+        assert not ready.is_set()
+        release.set()
+        assert ready.wait(_WAIT)
+        with pytest.raises(StopIteration) as stopped:
+            next(steps)
+        assert stopped.value.value == ["original result"]
+        assert not token._callbacks
+    finally:
+        release.set()
+        steps.close()
+
+
+def test_notification_fanout_survives_failed_subscriber_and_unsubscribes(tmp_path):
+    calls = []
+
+    def fail():
+        raise RuntimeError("advisory subscriber failed")
+
+    first = subscribe_request_wake(tmp_path, "request", fail, kinds={"cancel"})
+    second = subscribe_request_wake(tmp_path, "request", lambda: calls.append("cancel"), kinds={"cancel"})
+    try:
+        notify_committed(tmp_path, "request", "cancel")
+        assert calls == ["cancel"]
+        second()
+        notify_committed(tmp_path, "request", "cancel")
+        assert calls == ["cancel"]
+    finally:
+        first()
+        second()
+
+
+def test_steady_state_input_probe_does_not_execute_function_level_imports(tmp_path, monkeypatch):
+    request = _request(tmp_path)
+    monkeypatch.setattr(tool_wait, "has_pending_turn_input", lambda *_args, **_kwargs: False)
+    original = builtins.__import__
+    seen = []
+
+    def observe(name, globals=None, locals=None, fromlist=(), level=0):
+        if globals is tool_wait.__dict__:
+            seen.append(name)
+        return original(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", observe)
+    assert tool_wait.reply_to_pending_input(request) is False
+    assert seen == []

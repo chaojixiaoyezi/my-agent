@@ -25,6 +25,7 @@ from .io import (
 )
 from .multiprocess_http_transport import capture_http_request_work, require_http_request_work
 from .multiprocess_input_reconcile import _identity_bytes
+from .request_event_hub import publish_request_wake
 
 
 # LLM: 纯固定拒绝不携路径/正文/工作对象，不伪造claim或operation_entered。
@@ -388,7 +389,7 @@ class CoordinatorInputReceiptSource:
     # 函数用途: 在原固定动作中保全部CAS和已提交事实，资源失败沿原typed/503出口。
     def _publish_transport(self, expected, transport, observation, *, deadline=None):
         self._require_budget(deadline)
-        with try_gateway_turn_transition(self.paths, expected.request_id) as input_acquired:
+        with ExitStack() as after_commit, try_gateway_turn_transition(self.paths, expected.request_id) as input_acquired:
             if not input_acquired:
                 raise BlockingIOError('gateway input transition is busy')
             self._require_budget(deadline)
@@ -419,6 +420,8 @@ class CoordinatorInputReceiptSource:
                     self._require_receipt(expected, deadline=deadline)
                     write_json_file_atomic(inputs.gateway_input_receipt_path(self.paths, expected.request_id),
                                            updated.to_dict(), blocking=False, deadline=deadline, durability="state")
+                    # 释放原事务锁后发提示，后置期限失败仍保留已提交事实。
+                    after_commit.callback(publish_request_wake, self.paths, transport['target']['turn_id'], 'input')
                     self._require_budget(deadline)
                     return self._remember(updated, _identity_bytes(updated.to_dict()))
 
