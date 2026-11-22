@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,85 @@ from .store_io import LEDGER_ARCHIVE_DIR, now
 from .store_layout import ConversationStorage
 
 _STORE_LOGGER = logging.getLogger("agent.conversation.store")
+
+
+@dataclass
+class _ReleaseGeneration:
+    generation: int = 0
+    waiters: set[threading.Event] = field(default_factory=set)
+
+
+_RELEASE_LOCK = threading.Lock()
+_RELEASES: dict[Path, _ReleaseGeneration] = {}
+
+
+@contextmanager
+def watch_claim_release(path: Path, wake: threading.Event) -> Iterator[_ReleaseGeneration]:
+    """先登记再读持久租约，只为活跃等待者保留进程内发布代次。"""
+    with _RELEASE_LOCK:
+        release = _RELEASES.setdefault(path, _ReleaseGeneration())
+        release.waiters.add(wake)
+    try:
+        yield release
+    finally:
+        with _RELEASE_LOCK:
+            release.waiters.remove(wake)
+            if not release.waiters:
+                del _RELEASES[path]
+
+
+def claim_release_generation(release: _ReleaseGeneration) -> int:
+    with _RELEASE_LOCK:
+        return release.generation
+
+
+def _notify_claim_release(path: Path) -> None:
+    with _RELEASE_LOCK:
+        release = _RELEASES.get(path)
+        if release is not None:
+            release.generation += 1
+            for wake in release.waiters:
+                wake.set()
+
+
+def _gateway_claim_generation(identity: object) -> tuple[str, int] | None:
+    if not isinstance(identity, dict):
+        return None
+    attempt = identity.get("execution_attempt_id")
+    epoch = identity.get("lease_epoch")
+    if isinstance(attempt, str) and attempt and type(epoch) is int and epoch > 0:
+        return attempt, epoch
+    return None
+
+
+def _claim_transfer_receipt(old: dict, new: dict, proof: object) -> dict | None:
+    """原 claim 锁内将请求端的明确接续证据和本地持久代次做 CAS。"""
+    if not isinstance(proof, dict):
+        return None
+    previous = _gateway_claim_generation(old.get("gateway_execution_identity"))
+    successor = _gateway_claim_generation(new.get("gateway_execution_identity"))
+    request_id = proof.get("request_id")
+    thread_id = new["thread_id"]
+    if (
+        not isinstance(request_id, str) or not request_id
+        or old.get("task_id") != new["task_id"] or new["task_id"] != f"gateway:{request_id}"
+        or old.get("thread_id") != thread_id or proof.get("thread_id") != thread_id
+        or old.get("claim_scope_id") != new["claim_scope_id"]
+        or new.get("recover_same_task_only") is not True
+        or not isinstance(old.get("claim_id"), str) or not old["claim_id"]
+        or previous is None or successor is None
+        or previous != _gateway_claim_generation(proof.get("predecessor"))
+        or successor != _gateway_claim_generation(proof.get("successor"))
+        or successor[0] == previous[0] or successor[1] <= previous[1]
+    ):
+        return None
+    return {
+        "request_id": request_id,
+        "thread_id": thread_id,
+        "predecessor": {"execution_attempt_id": previous[0], "lease_epoch": previous[1]},
+        "successor": {"execution_attempt_id": successor[0], "lease_epoch": successor[1]},
+        "predecessor_claim_id": old["claim_id"],
+    }
 
 
 # LLM: 保留原租约数字归一规则，不能把解析失败转换成新的生命周期状态。
@@ -319,7 +400,12 @@ class ClaimStore:
     # 函数用途: 为调用方的拒绝观察者生成持有者摘要（任务、claim_id、钉住标记、是否仍有存活执行体）。
     def _refusal_summary(self, data: dict[str, Any], current: float) -> dict[str, Any]:
         owner_live = _safe_process_identity_is_live(data.get("owner_process"))
-        if float_value(data.get("expires_at")) <= current:
+        if data.get("recover_same_task_only") is True:
+            holder_live = (
+                not data.get("claim_id")
+                or (data.get("lane_exited_claim_id") != data["claim_id"] and owner_live is not False)
+            )
+        elif float_value(data.get("expires_at")) <= current:
             holder_live = self._expired_running_claim_holder_live(data, owner_live)
         elif _is_current_process_identity(data.get("owner_process")):
             holder_live = _current_process_lane_registered(data)
@@ -337,7 +423,7 @@ class ClaimStore:
 
     # LLM: Atomically acquire a claim; only the original host-bound task can resume a pinned claim.
     #   替换前在同一claim锁内把旧终态claim仍被原取消需要的证明存回原SessionTask（claim→task锁序）；失败则不替换。
-    #   L01：同一钉住任务若旧持有者就是本进程且其车道已退出（中断名未登记），无需等 TTL 即可原地接续（same_task_released）；
+    #   只有请求代次与 claim 能相互对证，且旧车道确证退出，才允许接续钉住记录。
     #   request["refusal_observer"] 若给出，被拒时在锁外收到持有者摘要（见 _refusal_summary），只作调度提示。
     # 函数用途: 领取执行权；普通后台维持租约接管，尚未收尾的前台请求不因超时被另一执行者抢走。
     def acquire(self, request: dict) -> dict[str, Any] | None:
@@ -374,14 +460,17 @@ class ClaimStore:
         # LLM: Called under the claim JSON lock; affinity is checked before TTL/dead-owner takeover.
         # 函数用途: 原子核对旧租约归属，再按真实租约和宿主状态决定是否替换。
         def updater(data: dict[str, Any]) -> dict[str, Any]:
-            nonlocal claimed, refused_by
+            nonlocal refused_by
             if data.get('status') == 'running':
                 running_claim_expiry(data)
-            if (
-                data.get("status") == "running"
-                and data.get("recover_same_task_only") is True
-                and (not recover_same_task_only or data.get("task_id") != task_id)
-            ):
+            if data.get("status") == "running" and data.get("recover_same_task_only") is True:
+                transfer = _claim_transfer_receipt(data, claim, request.get("claim_transfer"))
+                if transfer is not None:
+                    old_owner = data.get("owner_process")
+                    exited = data.get("lane_exited_claim_id") == data["claim_id"]
+                    dead = not exited and _safe_process_identity_is_live(old_owner) is False
+                    if exited or dead:
+                        return accept(data, "same_task_released" if exited else "owner_process_stale", transfer)
                 refused_by = data
                 return data
             active = (
@@ -400,28 +489,22 @@ class ClaimStore:
                 and not active
                 and self._expired_running_claim_holder_live(data, owner_live)
             )
-            # 只到这里的钉住记录必属同一任务；本进程旧车道已退出时原地接续，不让原请求等自己的 TTL。
-            same_task_released = (
-                active and not owner_stale and data.get("recover_same_task_only") is True
-                and _is_current_process_identity(data.get("owner_process"))
-                and not _current_process_lane_registered(data)
-            )
-            if ((active and not owner_stale) or expired_live_holder) and not same_task_released:
-                claimed = False
+            if (active and not owner_stale) or expired_live_holder:
                 refused_by = data
                 return data
-            # 只交实际旧记录；检查点读写/身份失败上抛，旧终态claim原样保留供下次健康领取重试。
+            reason = "owner_process_stale" if owner_stale else _claim_acquisition_reason(data, current)
+            return accept(data, reason)
+
+        def accept(data: dict, reason: str, transfer: dict | None = None) -> dict:
+            nonlocal claimed
+            # 持原 claim 锁按 claim → task 的顺序保存取消证明，再发表后继。
             SessionTaskStore(self.storage).preserve_terminal_cancellation_claim(data)
             claimed = True
-            acquisition_reason = (
-                "owner_process_stale" if owner_stale
-                else "same_task_released" if same_task_released
-                else _claim_acquisition_reason(data, current)
-            )
             return {
                 **claim,
-                "acquisition": {"reason": acquisition_reason},
+                "acquisition": {"reason": reason},
                 "previous_claim": _previous_claim_summary(data, current),
+                **({"transfer": transfer} if transfer is not None else {}),
             }
 
         updated = update_json_file_atomic(
@@ -496,6 +579,7 @@ class ClaimStore:
             if (
                 str(data.get("claim_id") or "") != str(claim_id or "")
                 or str(data.get("status") or "") != "running"
+                or data.get("lane_exited_claim_id") == claim_id
             ):
                 renewed = False
                 return data
@@ -515,6 +599,31 @@ class ClaimStore:
                 return None
             raise
         return updated if renewed else None
+
+    def mark_lane_exited(self, thread_id: str, claim_id: str) -> None:
+        """真实车道退出后留下精确凭证，同时拒绝该代次的迟到续租。"""
+        if not claim_id:
+            return
+        path = self.storage.background_claim_path(thread_id)
+        recorded = False
+
+        def record(data: dict) -> dict:
+            nonlocal recorded
+            if (data.get("claim_id") != claim_id or data.get("thread_id") != thread_id
+                    or data.get("status") != "running" or data.get("recover_same_task_only") is not True
+                    or not _is_current_process_identity(data.get("owner_process"))
+                    or _current_process_lane_registered(data)
+                    or data.get("lane_exited_claim_id") == claim_id):
+                return data
+            recorded = True
+            return {**data, "lane_exited_claim_id": claim_id}
+
+        try:
+            update_json_file_atomic(path, record, require_existing=True)
+        except FileNotFoundError:
+            return
+        if recorded:
+            _notify_claim_release(path)
 
     # LLM: Finish by exact claim ID, or by host-published exact task at Gateway terminal commit.
     # Task-only cleanup requires recovery affinity and running state; it cannot close a later task.
@@ -577,9 +686,14 @@ class ClaimStore:
                 data.get("recover_same_task_only") is not True or data.get("status") != "running"
             ):
                 return data
+            # 版本化 claim 的仅任务收尾也必须持有精确代次，避免迟到的旧回调结束新 claim。
+            if not claim_id and expected_gateway_identity is None and "gateway_execution_identity" in data:
+                return data
             # 旧记录由持有原请求 T 的调用方核验，新记录再核对 claim 自身代次。
             if (expected_gateway_identity is not None and "gateway_execution_identity" in data
                     and data["gateway_execution_identity"] != expected_gateway_identity):
+                return data
+            if data.get("status") != "running":
                 return data
             finished = True
             payload = {
@@ -601,6 +715,8 @@ class ClaimStore:
         options = {} if blocking and deadline is None else {'blocking': blocking, 'deadline': deadline}
         with path_category(claim_path, LockLevel.TASK_STORE):
             updated = update_json_file_atomic(claim_path, updater, **options)
+        if finished:
+            _notify_claim_release(claim_path)
         return updated if finished else None
 
     # LLM: 只归档已终态且超过原保留期的 claim；坏账、运行中租约和缺少结束时间的记录保持原位。
