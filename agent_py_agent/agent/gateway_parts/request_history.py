@@ -577,7 +577,7 @@ def verify_gateway_history_preparation(agent, request, conversation):
             "error_code": "GATEWAY_HISTORY_REQUIRED_REVISION_MISSING",
         })
     report, cause = request_context._verified_history_progress(
-        store, thread_id, revision=revision, defer_projection_read=True)
+        store, thread_id, revision=revision, purpose=request_context.HistoryReadPurpose.PRE_EXECUTION)
     if report is not None and report["index_ready"]:
         return dict(report, thread_id=thread_id, status="ready")
     status = request_context.history_repair_status(store, thread_id, required_revision=revision)
