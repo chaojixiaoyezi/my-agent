@@ -1187,7 +1187,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
     if (lanes_allowed and isinstance(coordinator_lanes, dict)
             and (coordinator_lanes.get('pending_kinds') or coordinator_lanes.get('errors'))):
         quota_only = False
-    if storage.get('capacity_maintenance_deferred'):
+    idle = storage.get('background_agent_idle')
+    if (storage.get('capacity_maintenance_deferred')
+            or isinstance(idle, dict) and idle.get('pending') is True):
         quota_only = False
     if (storage.get('retention_deletion_safe') is False
             and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
@@ -1349,6 +1351,18 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if maintain_owner_capacity(home) is False:
             state.update(capacity_maintenance_deferred=True, continuation_pending=True)
 
+    def advance_background_agent_idle(state):
+        from ..conversation.background_idle_maintenance import maintain_background_idle_page
+
+        state.pop('background_agent_idle', None)
+        previous_idle = previous.get('storage_maintenance', {}).get('background_agent_idle', {})
+        prior = previous_idle if isinstance(previous_idle, dict) else {}
+        result = maintain_background_idle_page(home, config, prior, now=now, commit_transition=commit_transition)
+        if result is not None:
+            state['background_agent_idle'] = result
+            if result['pending']:
+                state['continuation_pending'] = True
+
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
     if isinstance(home, MyAgentHomePaths) and not home.owner_id:
         from .owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -1493,6 +1507,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         state['projection_source_revisions'] = source_revisions
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
         advance_creation_root_retirement(state)
+        advance_background_agent_idle(state)
         return state
     if not state_locked:
         with locked_json_path(_maintenance_state_path(home.owner_home_dir)):
@@ -1709,6 +1724,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         for key in state['pending_kinds'])
     state['deletion_enabled'] = False
     advance_creation_root_retirement(state)
+    advance_background_agent_idle(state)
     return state
 
 

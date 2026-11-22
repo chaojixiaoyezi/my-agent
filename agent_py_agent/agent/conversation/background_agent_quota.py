@@ -10,7 +10,7 @@ import hashlib
 import os
 import sqlite3
 import stat
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.io import locked_file_transition
@@ -110,6 +110,27 @@ class BackgroundAgentQuota:
         cursor = page["next_cursor"] if page["coverage"] == "complete" else None
         connection.execute("INSERT OR REPLACE INTO bootstrap VALUES (?,?,?)", (self.owner_id, cursor, int(complete)))
         return "complete" if complete else "partial"
+
+    def maintenance_active_page(self, after, *, limit):
+        """只读现有额度定位集的一页。没有完整回填证据时补走旧名册。"""
+        try:
+            before = self.path.lstat()
+        except FileNotFoundError:
+            return (), "", False
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("BACKGROUND_AGENT_QUOTA_UNREADABLE")
+        with closing(open_budgeted_sqlite(self.path, f"{self.path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            db.execute("PRAGMA query_only=ON").close()
+            db.execute("BEGIN").close()
+            state = db.execute("SELECT complete FROM bootstrap WHERE owner_id=?", (self.owner_id,)).fetchone()
+            ids = tuple(identifier for (identifier,) in db.execute(
+                "SELECT thread_id FROM active_refs WHERE owner_id=? AND thread_id>? ORDER BY thread_id LIMIT ?",
+                (self.owner_id, after, limit + 1),
+            ))
+            current = self.path.lstat()
+            if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+                raise ValueError("BACKGROUND_AGENT_QUOTA_GENERATION_CHANGED")
+        return ids[:limit], ids[limit - 1] if len(ids) > limit else "", state == (1,)
 
     # LLM: 只读取活跃定位集并重验canonical；生命周期自动退役不需要第二个状态同步写者。
     # 函数用途: 计算唯一口径的额度快照，不把未知、坏引用或未回填当作0。
