@@ -36,6 +36,8 @@ HTTP_STOP_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ('POST', '/stop'), ('POST', '/client/agent-stop'), ('POST', '/client/turn-stop'),
 })
 # 状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
+# 独立宿主的短工位仅为密集连接保温，空闲后将线程还给系统。
+_CONTROL_HTTP_WORKER_IDLE_SECONDS = 0.2
 HTTP_FAST_LANE_WORKERS_COUNT = 2
 # 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
 HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
@@ -410,7 +412,12 @@ class HTTPLaneRouter:
         if control_workers:
             for lane, workers in (('control', control_workers), ('status', HTTP_FAST_LANE_WORKERS_COUNT),
                                   ('stop', HTTP_FAST_LANE_WORKERS_COUNT)):
-                executor = DurableDaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix=f'gateway-http-{lane}')
+                executor = DurableDaemonThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix=f'gateway-http-{lane}',
+                    idle_timeout_seconds=(_CONTROL_HTTP_WORKER_IDLE_SECONDS
+                                          if lane == 'control' and drain_runtime is None else None),
+                )
                 executor._work_queue = _CancellableWorkQueue()
                 self._lane_executors[lane] = executor
                 self._lane_slots[lane] = threading.BoundedSemaphore(control_capacity)

@@ -48,8 +48,9 @@ from .multiprocess_http_transport import (
     require_http_worker_source,
 )
 
-# 普通池处理短请求。原队列空闲时优先淘汰冷线程，常规连续轮询仍复用最近的热线程。
-_ORDINARY_HTTP_WORKER_IDLE_SECONDS = 2.0
+# 独立宿主的普通池只为连续请求保温，已结束的突发工位及时归还。
+_ORDINARY_HTTP_WORKER_IDLE_SECONDS = 0.2
+
 
 
 @dataclass(repr=False)
