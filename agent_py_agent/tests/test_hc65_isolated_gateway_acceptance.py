@@ -78,13 +78,19 @@ def _child(command, directory, *, stdin=None, stdout=None, env, name):
             assert remaining == 0
 
 
-def _signal_and_wait(process, directory, sig, *, after_signal=None):
+def _signal_and_wait(process, directory, sig, *, after_signal=None, pump=None):
     started = time.monotonic()
     process.send_signal(sig)
     if after_signal is not None:
         after_signal()
     try:
-        return process.wait(timeout=8)
+        deadline = started + 8
+        if pump is not None:
+            # 真实终端会一直读取输出。等待期间继续抽取 master，给子进程留出刷新与复位空间。
+            while process.poll() is None and time.monotonic() < deadline:
+                pump()
+                time.sleep(0.01)
+        return process.wait(timeout=max(0, deadline - time.monotonic()))
     finally:
         elapsed = time.monotonic() - started
         _event(directory, event="signal_waitpid", pid=process.pid, signal=sig.name,
@@ -108,6 +114,7 @@ def gateway(evidence):
         f'enable_self_learning: false\nenable_plugins: false\nbusiness_spaces_enabled: false\n'
         f'my_agent_home: {agent_home}\n'
     )
+    import agent_py_agent
     from agent_py_agent.agent.settings.config import load_config
 
     effective = load_config(config)
@@ -116,7 +123,7 @@ def gateway(evidence):
     assert effective.gateway_worker_process_count == 0
     assert effective.gateway_port != 8420
     env = {key: os.environ[key] for key in ("PATH", "LANG", "PYTHONPATH", "PYTHON_GIL") if key in os.environ}
-    env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).resolve().parents[2]), env.get("PYTHONPATH", "")))
+    env["PYTHONPATH"] = os.pathsep.join((str(Path(agent_py_agent.__file__).resolve().parents[1]), env.get("PYTHONPATH", "")))
     env.update(HOME=str(home), MY_AGENT_HOME=str(agent_home), MY_AGENT_CONFIG=str(config),
                TERM="xterm-256color", XDG_CONFIG_HOME=str(home / ".config"), PYTHONNOUSERSITE="1",
                TMPDIR=str(evidence), XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(home / ".state"))
@@ -201,7 +208,7 @@ def test_real_tui_restores_terminal(gateway, evidence, sig):
             active = termios.tcgetattr(slave)
             boundary = len(raw)
             signum = getattr(signal, sig)
-            code = _signal_and_wait(process, evidence, signum)
+            code = _signal_and_wait(process, evidence, signum, pump=read_terminal)
             output = read_terminal()[boundary:]
             restored = termios.tcgetattr(slave)
             modes = (1000, 1002, 1003, 1005, 1006, 1015, 2004, 1049)
