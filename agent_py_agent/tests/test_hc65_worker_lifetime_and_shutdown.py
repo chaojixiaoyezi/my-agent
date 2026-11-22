@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextvars
 import gc
+import hashlib
 import json
 import threading
 import time
@@ -288,8 +289,12 @@ def test_incomplete_host_drain_publishes_durable_exact_refs_before_state(tmp_pat
     state = gateway_process.read_json_file(paths.state)
     assert state["error_code"] == "GATEWAY_DRAIN_INCOMPLETE"
     digest = refs_digest([claim])
-    assert state["drain_proof"] == {"status": "durable", "ref": named_writes[0].name, "refs_digest": digest}
-    proof = gateway_process.read_json_file(named_writes[0])
+    proof_path = named_writes[0]
+    sha256 = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+    assert state["drain_proof"] == {
+        "status": "durable", "ref": proof_path.name, "refs_digest": digest, "sha256": sha256,
+    }
+    proof = gateway_process.read_json_file(proof_path)
     assert proof["schema_version"] == "gateway_drain_incomplete.v1"
     assert proof["process_identity"] == identity and proof["process_started_at"] == 1.0
     assert proof["unresolved_operation_refs"] == [claim] and proof["refs_digest"] == digest
@@ -307,3 +312,20 @@ def test_incomplete_host_drain_publishes_durable_exact_refs_before_state(tmp_pat
     failed_state = gateway_process.read_json_file(paths.state)
     assert failed_state["error_code"] == "GATEWAY_DRAIN_INCOMPLETE"
     assert failed_state["drain_proof"] == {"status": "write_unconfirmed", "error_type": "OSError"}
+
+    processing = paths.processing / "request-71.json"
+    monkeypatch.setattr(gateway_process, "write_json_file_atomic", original_write)
+    original_claim = {"id": claim["ref"], "execution_attempt_id": claim["execution_attempt_id"], "lease_epoch": 3}
+    original_write(processing, original_claim)
+    successor_identity = {"pid": 72, "start_time": "successor"}
+    successor_context = SimpleNamespace(process_identity=successor_identity, process_started_at=2.0)
+    original_write(paths.state, {"pid": 72, "process_identity": successor_identity, "started_at": 2.0})
+    later_claim = {**claim, "ref": "request-72", "execution_attempt_id": "attempt-72"}
+    gateway_process._record_gateway_drain_failure(
+        paths, None, 72, {**cleanup, "unresolved_operation_refs": [later_claim]}, context=successor_context,
+    )
+    successor_state = gateway_process.read_json_file(paths.state)
+    later_proof = proof_path.read_bytes()
+    assert hashlib.sha256(later_proof).hexdigest() == successor_state["drain_proof"]["sha256"] != sha256
+    assert json.loads(later_proof)["process_identity"] == successor_identity
+    assert gateway_process.read_json_file(processing) == original_claim

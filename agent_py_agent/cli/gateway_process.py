@@ -17,6 +17,7 @@ tests, and runtime entrypoints all target the same command surface.
 import argparse
 import faulthandler
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -820,9 +821,8 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         request.http_server.stop()
     alive_threads = _join_gateway_loops(request)
     background_blockers = background.wait() if background is not None else []
-    from ..agent.conversation.background_shutdown import model_shutdown_blockers
-
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
+    from ..agent.conversation.background_shutdown import model_shutdown_blockers
     from ..agent.gateway_parts.request_worker import admission
 
     foreground_refs = host_stop.foreground_blockers() if natural_drain else []
@@ -1358,6 +1358,7 @@ def _record_gateway_drain_failure(
     }
     drain_proof = None
     if context is not None and cleanup.get("shutdown_mode") == "host_drain":
+        from ..agent.common.json_io import serialize_private_json_no_newline
         from ..agent.gateway_parts.gateway_state_bounds import refs_digest
 
         unresolved = list(cleanup.get("unresolved_operation_refs") or [])
@@ -1375,7 +1376,12 @@ def _record_gateway_drain_failure(
             "refs_digest": digest,
             "observed_at": payload["updated_at"],
         }
-        payload["drain_proof"] = {"status": "durable", "ref": _GATEWAY_DRAIN_PROOF_NAME, "refs_digest": digest}
+        serialized = serialize_private_json_no_newline(drain_proof, sort_keys=True).encode("utf-8")
+        # 挂在 state 上的是本代最后一次观察，不影响原 processing 领取和恢复记录的所有权。
+        payload["drain_proof"] = {
+            "status": "durable", "ref": _GATEWAY_DRAIN_PROOF_NAME, "refs_digest": digest,
+            "sha256": hashlib.sha256(serialized).hexdigest(),
+        }
     if _commit_gateway_state(paths, payload, context=context, pid=pid, drain_proof=drain_proof):
         log_gateway_event(agent, "gateway_run_failed", payload)
 
