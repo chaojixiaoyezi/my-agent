@@ -564,7 +564,7 @@ def test_runner_stream_projection_is_throttled_per_model_phase(tmp_path, monkeyp
     )
     request = ModelGenerateParams(agent=agent, params=params, prompt="", tool_rounds=3)
     observed_times = iter((100.0, 101.0, 116.0))
-    monkeypatch.setattr(tool_model_generation.time, "monotonic", lambda: next(observed_times))
+    monkeypatch.setattr(tool_model_generation, "time", SimpleNamespace(monotonic=lambda: next(observed_times)))
 
     _publish_runner_model_stream_activity(request, "first-secret", stream_kind="output")
     first = manager.load(task.id)
