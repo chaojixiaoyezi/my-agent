@@ -291,6 +291,12 @@ class GatewayInboxScanGate:
         self._ready_cursor = None
         self._fairness = GatewayLaneFairness()
         self._next_due: float | None = None
+        self.ready_reconcile_in_background = False
+        self.note_ready_stale: Callable[[tuple[str, ...]], None] | None = None
+        self._ready_index_changed = threading.Event()
+
+    def mark_ready_index_changed(self) -> None:
+        self._ready_index_changed.set()
 
     # LLM: 每次调用都先取样并保存（哪怕这轮不扫），record_scan 只认这份样本；返回 True 的三种情况按顺序：上轮要求重扫、
     #   目录不可读、mtime 变了；都不满足才看粗粒度保护窗口。取样不能挪到 glob 之后。
@@ -298,6 +304,10 @@ class GatewayInboxScanGate:
     def should_scan(self, inbox: Path) -> bool:
         mtime_ns = self._inbox_mtime_ns(inbox)
         self._scan_started_mtime_ns = mtime_ns
+        if self._ready_index_changed.is_set():
+            # 只在读取投影前消费，扫描期间后到的发布由下一轮处理。
+            self._ready_index_changed.clear()
+            return True
         if (self._scan_required or mtime_ns is None or mtime_ns != self._last_mtime_ns
                 or (self._next_due is not None and time.time() >= self._next_due)):
             return True
@@ -1124,29 +1134,42 @@ def _process_gateway_requests(
     return processed
 
 
+def record_discovered_ready_retry(paths: GatewayPaths, path: Path, payload: dict, *, admission_gate=None) -> None:
+    """给发现的旧退避请求登记原准入等待事实。"""
+    with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+        _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff",
+                               paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+
+
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
                          include_pins: bool = False, admission_gate=None,
                          worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool, tuple[ReadyConversationPin, ...]]:
     from sqlite3 import Error as SQLiteError
 
-    def record_discovered_retry(path, payload):
-        with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-            _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff",
-                                   paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
-
-    try:
-        incomplete = reconcile_ready_slice(paths.inbox, discovered_future=record_discovered_retry if worker is None else None)
-    except (OSError, ValueError, SQLiteError) as exc:
-        logging.getLogger(__name__).debug("Gateway ready reconciliation deferred (%s): %s", type(exc).__name__, exc)
-        incomplete = True
+    background = scan_gate is not None and scan_gate.ready_reconcile_in_background
+    notify_stale = scan_gate.note_ready_stale if background else None
+    incomplete = False
+    if not background:
+        discovered = partial(record_discovered_ready_retry, paths, admission_gate=admission_gate) if worker is None else None
+        try:
+            incomplete = reconcile_ready_slice(paths.inbox, discovered_future=discovered)
+        except (OSError, ValueError, SQLiteError) as exc:
+            logging.getLogger(__name__).debug("Gateway ready reconciliation deferred (%s): %s", type(exc).__name__, exc)
+            incomplete = True
     try:
         after = scan_gate._ready_cursor if scan_gate else None
         now = time.time()
         page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
         if page.stale_names:
-            incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
-            page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
+            if background:
+                if notify_stale is not None:
+                    notify_stale(page.stale_names)
+            else:
+                incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
+                page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
     except (OSError, ValueError, SQLiteError) as exc:
+        if notify_stale is not None:
+            notify_stale(())
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
         return [], True, ()
     if scan_gate is not None:

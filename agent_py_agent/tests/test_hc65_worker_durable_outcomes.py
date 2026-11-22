@@ -1,12 +1,15 @@
 """以真实 Gateway 文件认领及回队入口验证业务前的等待责任。"""
 from __future__ import annotations
 
+import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import recovery, request_context
+from agent_py_agent.agent.gateway_parts import recovery, request_context, request_ready_index
 from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_turn_transition,
@@ -20,7 +23,59 @@ from agent_py_agent.agent.gateway_parts.queue_service import (
 from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
 from agent_py_agent.agent.gateway_parts.request_execution import GatewayProjectionReadDeferred
 from agent_py_agent.tests.test_opus60_0b_admission import _ask, _enqueue
+from agent_py_agent.tests.test_opus60_0b_admission import admission as admission
 from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
+
+
+def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch):
+    paths = gateway.paths
+    now = time.time()
+    _enqueue(paths, _ask("published", now))
+    stale_payload = _ask("stale", now - 5, owner="owner-s", session="stale")
+    stale_path = _enqueue(paths, stale_payload)
+    stale_path.write_text(json.dumps(dict(stale_payload, prompt="new file revision")), encoding="utf-8")
+    legacy = paths.inbox / "legacy.json"
+    legacy.write_text(json.dumps(_ask("legacy", now - 10, owner="owner-l", session="legacy")), encoding="utf-8")
+
+    gate = worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    stale_hints = []
+    gate.note_ready_stale = stale_hints.append
+    entered, resume = Event(), Event()
+    original_page = request_ready_index.directory_page
+
+    def held_directory_page(directory, cookie):
+        if directory == paths.inbox:
+            entered.set()
+            assert resume.wait(10), "legacy discovery was never released"
+        return original_page(directory, cookie)
+
+    monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
+    claims = []
+    limits = worker.AdmissionLimits(4, 1)
+
+    def dispatch():
+        return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        background = pool.submit(request_ready_index.reconcile_ready_slice, paths.inbox)
+        try:
+            assert entered.wait(5), "maintenance did not enter legacy discovery"
+            first = pool.submit(dispatch)
+            assert first.result(timeout=1) == 1
+            assert not background.done()
+            assert [claim.request_id for claim in claims] == ["published"]
+            assert stale_hints == [("stale.json",)]
+            assert legacy.exists()
+        finally:
+            resume.set()
+            background.result(timeout=5)
+
+    gate.mark_ready_index_changed()
+    assert dispatch() == 2
+    assert {claim.request_id for claim in claims} == {"published", "stale", "legacy"}
+    stale = next(claim for claim in claims if claim.request_id == "stale")
+    assert read_json_file(stale.path)["prompt"] == "new file revision"
 
 
 @pytest.mark.parametrize("deferred", ["history", "history_failure", "projection"])
