@@ -479,7 +479,9 @@ def test_registered_workflow_script_cannot_replace_frozen_delivery_identity(case
     _activate(case)
     result = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
     assert not result.ok and 'SCRIPT_DELIVERY_REQUEST_INVALID' in result.output
-    assert case.io.sends == [] and _durable_records(case) == _EMPTY
+    # 工作流自身的失败通知仍可发出；脚本投递没有上传、附件发送或持久受理。
+    assert not case.io.uploads and all(body['msg_type'] != 'file' for _, body in case.io.sends)
+    assert _durable_records(case) == _EMPTY
 
 
 # LLM: 宿主显式注入的端口仍是覆盖入口；它只能来自宿主属性，不来自脚本或工具实参。
