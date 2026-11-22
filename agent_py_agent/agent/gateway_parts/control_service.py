@@ -3531,10 +3531,35 @@ _STATUS_VIEW_MAX_QUEUE_ENTRIES = 128
 _STATUS_VIEW_MAX_TASK_LINKS = 32
 
 
-def _snapshot_status_queue(paths, folder, scope, *, processing):
-    import os
-
+def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
     from .io import read_json_snapshot
+
+    report = read_json_snapshot(path, context="gateway.conversation_status.request")
+    payload = report.payload
+    if report.load_error is not None or not payload or payload.get("id") != path.stem:
+        return None, False
+    if not _stop_request_owner_matches(payload, scope):
+        return None, True
+    if thread_id:
+        conversation, claim = payload.get("conversation"), payload.get("conversation_claim")
+        if claim is not None and type(claim) is not dict:
+            return None, False
+        bindings = (payload.get("conversation_thread_id"), (claim or {}).get("thread_id"),
+                    conversation.get("thread_id") if type(conversation) is dict else None)
+        if any(binding and binding != thread_id for binding in bindings):
+            return None, True
+    record = _GatewayRequestRecord(path, payload)
+    state = payload.get("status", "processing" if processing else "pending")
+    if (_request_is_detached(record)
+            or state not in (("processing", "running") if processing else ("pending",))):
+        return None, True
+    if processing and (paths.terminal / path.name).is_file():
+        return None, True
+    return record, True
+
+
+def _snapshot_status_queue(paths, folder, scope, *, processing, thread_id=""):
+    import os
 
     selected = None
     count = 0
@@ -3547,29 +3572,46 @@ def _snapshot_status_queue(paths, folder, scope, *, processing):
                     break
                 if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
                     continue
-                path = Path(entry.path)
-                report = read_json_snapshot(path, context="gateway.conversation_status.request")
-                payload = report.payload
-                if report.load_error is not None or not payload or payload.get("id") != path.stem:
-                    complete = False
-                    continue
-                if not _stop_request_owner_matches(payload, scope):
-                    continue
-                record = _GatewayRequestRecord(path, payload)
-                state = payload.get("status", "processing" if processing else "pending")
-                if (_request_is_detached(record)
-                        or state not in (("processing", "running") if processing else ("pending",))):
-                    continue
-                if processing and (paths.terminal / entry.name).is_file():
+                record, readable = _snapshot_status_record(
+                    paths, Path(entry.path), scope, processing=processing, thread_id=thread_id,
+                )
+                complete = complete and readable
+                if record is None:
                     continue
                 count += 1
-                if selected is None or _request_timestamp(payload) < _request_timestamp(selected.payload):
+                if selected is None or _request_timestamp(record.payload) < _request_timestamp(selected.payload):
                     selected = record
     except FileNotFoundError:
         pass
     except (OSError, ValueError, DataCorruptionError):
         complete = False
     return (selected if not processing or count == 1 else None), count, complete
+
+
+def _status_view_exact_active(paths, scope, thread, claim, confirmed_request_ids):
+    """已确认输入只定位持有当前前台租约的规范文件，不能证明其它记录为空。"""
+    from ..common.opaque_id import is_opaque_id
+    from .request_owner_binding import frozen_request_owner
+
+    if not _claim_is_current(claim, thread.thread_id) or claim.get("reason") != "gateway_foreground_turn":
+        return None
+    for request_id in confirmed_request_ids:
+        if claim.get("task_id") != f"gateway:{request_id}" or not is_opaque_id(request_id, kind="request_id"):
+            continue
+        record, _ = _snapshot_status_record(
+            paths, paths.processing / f"{request_id}.json", scope, processing=True, thread_id=thread.thread_id,
+        )
+        if record is None:
+            return None
+        payload = record.payload
+        expected_claim = {"schema_version": "gateway_conversation_claim.v1", "request_id": request_id,
+                          "thread_id": thread.thread_id, "task_id": claim["task_id"]}
+        if (payload.get("conversation_claim") != expected_claim
+                or frozen_request_owner(payload) != scope.resolved_owner
+                or payload.get("owner_id") != thread.owner_id):
+            return None
+        return record
+    return None
 
 
 def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: str = "") -> bool:
@@ -3585,7 +3627,7 @@ def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: st
     return True
 
 
-def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
+def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids: tuple[str, ...] = ()):
     """在视图刷新线程内读取准确会话的既有事实，不初始化 Agent、目录或索引。"""
     import math
 
@@ -3602,8 +3644,7 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
     )
 
     scoped = fast_replace(scope, resolved_owner=owner)
-    active, active_count, active_complete = _snapshot_status_queue(paths, paths.processing, scoped, processing=True)
-    queued, queued_count, queued_complete = _snapshot_status_queue(paths, paths.inbox, scoped, processing=False)
+    active, thread, claim = None, None, None
     task_status = {}
     background_turn_id = ""
     store_complete = True
@@ -3625,21 +3666,39 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner):
             claim, claim_error = store.claims.load_report(thread.thread_id)
             if claim_error is not None:
                 store_complete = False
-            elif not active:
-                live_claim = _claim_is_current(claim, thread.thread_id)
-                target = (
-                    _background_target(store, claim, thread.thread_id)
-                    if live_claim and claim.get("reason") != "gateway_foreground_turn" else None
-                )
-                if target is not None:
-                    background_turn_id = target.turn_id
-                    task_status["state"] = "running"
-                else:
-                    store_complete = _status_view_has_no_live_indexed_tasks(
-                        store, thread, claimed_task_id=claim.get("task_id", "") if live_claim else "",
-                    )
+            elif confirmed_request_ids:
+                active = _status_view_exact_active(paths, scoped, thread, claim, confirmed_request_ids)
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         store_complete = False
+
+    if active is None:
+        thread_id = thread.thread_id if thread is not None else ""
+        active, active_count, active_complete = _snapshot_status_queue(
+            paths, paths.processing, scoped, processing=True, thread_id=thread_id,
+        )
+        queued, queued_count, queued_complete = _snapshot_status_queue(
+            paths, paths.inbox, scoped, processing=False, thread_id=thread_id,
+        )
+    else:
+        active_count, active_complete = 1, False
+        queued, queued_count, queued_complete = None, 0, False
+
+    if thread is not None and store_complete and active is None:
+        try:
+            live_claim = _claim_is_current(claim, thread.thread_id)
+            target = (
+                _background_target(store, claim, thread.thread_id)
+                if live_claim and claim.get("reason") != "gateway_foreground_turn" else None
+            )
+            if target is not None:
+                background_turn_id = target.turn_id
+                task_status["state"] = "running"
+            else:
+                store_complete = _status_view_has_no_live_indexed_tasks(
+                    store, thread, claimed_task_id=claim.get("task_id", "") if live_claim else "",
+                )
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            store_complete = False
 
     record = active or queued
     if active is not None:
