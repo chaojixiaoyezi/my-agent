@@ -58,8 +58,9 @@ def _initialize(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, cookie TEXT NOT NULL, complete INTEGER NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO sweep VALUES(1, '', '', 0)")
     db.execute("""CREATE TABLE IF NOT EXISTS audit(
-        id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL)""")
-    db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?)", (time.time() + 30,))
+        id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL,
+        dirty_after TEXT NOT NULL)""")
+    db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
 
 
 def _inbox_stamp(inbox: Path) -> str:
@@ -116,7 +117,9 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     if not queued and stamp not in {"missing", "invalid"}:
         queued = int(stamp.split(":")[3]) / 1e9
     due = _number(payload.get("not_before_at"))
-    if projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing":
+    if stamp == "invalid":
+        due = math.inf
+    elif projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing":
         due = 0.0  # 已提交终态的补交优先于原退避。
     conversation = request_conversation_key(payload)
     binding = payload.get("conversation_claim")
@@ -206,6 +209,14 @@ def _observe(inbox: Path, path: Path) -> tuple[str, dict] | None:
     return stamp, report.payload
 
 
+def _valid_leaf(name: str) -> bool:
+    try:
+        projection_key(name)
+    except ValueError:
+        return False
+    return True
+
+
 def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                           discovered_future=None) -> bool:
     """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
@@ -221,8 +232,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     with private_projection_connection(db_path, blocking=False) as db:
         _initialize(db)
         sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
-        dirty = db.execute("SELECT name FROM requests WHERE dirty=1 ORDER BY name LIMIT ?", (_PAGE,)).fetchall()
-        audit = db.execute("SELECT name, next_at FROM audit WHERE id=1").fetchone()
+        audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
+        dirty = db.execute("SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?",
+                           (audit[2], _PAGE)).fetchall()
+        dirty_remain = bool(dirty or audit[2])
         audit_names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
                                  (audit[0], _PAGE)).fetchall() if audit[1] <= now else []
     stamp, cookie, complete = sweep
@@ -230,7 +243,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         stamp, cookie, complete = current, "", False
     names, next_cookie, eof = directory_page(inbox, cookie) if not complete else ((), cookie, True)
     names = tuple(dict.fromkeys((*stale_names, *(name for name, in dirty + audit_names),
-                                *(name for name in names if name.endswith(".json")))))
+                                *(name for name in names if name.endswith(".json") and _valid_leaf(name)))))
     if names:
         with private_projection_connection(db_path, blocking=False) as db:
             rows = {row[0]: row[1:] for row in db.execute(
@@ -274,13 +287,16 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         if audit[1] <= now:
             next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
             db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
-                       (next_name, now if next_name else now + 30, *audit))
+                       (next_name, now if next_name else now + 30, *audit[:2]))
+        if dirty_remain:
+            dirty_after = dirty[-1][0] if len(dirty) == _PAGE else ""
+            db.execute("UPDATE audit SET dirty_after=? WHERE id=1 AND dirty_after=?", (dirty_after, audit[2]))
         db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
           WHERE id=1 AND stamp=? AND cookie=? AND complete=?""",
                    (stamp, next_cookie, covered, *sweep))
     for path, payload in deferred:
         discovered_future(path, payload)
-    return not covered or bool(dirty) or bool(audit_names)
+    return not covered or dirty_remain or bool(audit_names)
 
 
 @dataclass(frozen=True)
