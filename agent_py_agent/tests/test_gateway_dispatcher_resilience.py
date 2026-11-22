@@ -775,3 +775,78 @@ def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, 
     assert claims == ["legacy-after-retry"]
     assert (paths.processing / "legacy-after-retry.json").exists()
     assert loop_health.snapshot()["last_dispatch_tick_error"] == front_error
+
+
+def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(tmp_path, monkeypatch, fresh_admission):
+    from agent_py_agent.agent.gateway_parts.request_event_hub import (
+        hub_for_paths,
+        subscribe_dispatch_ready,
+    )
+
+    paths = _paths(tmp_path)
+    another = _paths(tmp_path / "different-root")
+    ensure_gateway_folders(paths)
+    ensure_gateway_folders(another)
+    assert hub_for_paths(paths) is None
+    claims: list[str] = []
+    notifications = []
+    waiting = threading.Event()
+    fallback_released = threading.Event()
+
+    class ControlledStop(threading.Event):
+        wake = None
+
+        def subscribe_dispatch_stop(self, wake):
+            signal = wake.__self__
+            original_wait = signal.wait
+
+            def hold_fallback(_original_timeout):
+                waiting.set()
+                signalled = original_wait(10)
+                if not signalled:
+                    fallback_released.set()
+                return signalled
+
+            monkeypatch.setattr(signal, "wait", hold_fallback)
+            self.wake = wake
+            return lambda: None
+
+        def set(self):
+            super().set()
+            if self.wake is not None:
+                self.wake()
+
+    stop = ControlledStop()
+    dispatcher = _stub_dispatcher(paths, claims, stop)
+    dispatcher._scan_gate.ready_reconcile_in_background = True
+
+    def record_claim(claim, *_):
+        claims.append(claim.request_id)
+
+    dispatcher._submit = record_claim
+    unregister = subscribe_dispatch_ready(paths, lambda: notifications.append("ready"))
+    worker = threading.Thread(target=gateway_loops._run_request_dispatch, args=(dispatcher, stop), daemon=True)
+    worker.start()
+    try:
+        assert waiting.wait(5)
+        _enqueue(another, "other-root", "native", published=True)
+        assert not claims and not notifications
+        waiting.clear()
+        _enqueue(paths, "native", "native", published=True)
+        _wait_until(lambda: claims == ["native"], "原生发布主动唤醒并领取")
+        assert waiting.wait(5)
+        assert notifications == ["ready"]  # 原领取移动不回发通知。
+        assert (paths.processing / "native.json").exists()
+        assert not fallback_released.is_set()
+
+        _enqueue(paths, "legacy", "legacy")
+        assert claims == ["native"]
+        dispatcher._ready_index_lane_step(())
+        _wait_until(lambda: claims == ["native", "legacy"], "旧文件补发唤醒并领取")
+        assert notifications == ["ready", "ready"] and not fallback_released.is_set()
+    finally:
+        fallback_released.set()
+        stop.set()
+        worker.join(5)
+        unregister()
+    assert not worker.is_alive()
