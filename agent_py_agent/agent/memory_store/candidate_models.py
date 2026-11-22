@@ -16,6 +16,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 from ..common.text_norm import fold_key, nfc
+from ..contracts.memory_vocabulary import CANDIDATE_STATUSES as CANDIDATE_STATUSES
+from ..contracts.memory_vocabulary import PROMOTION_TARGETS as PROMOTION_TARGETS
+from ..contracts.memory_vocabulary import PROPOSED_ACTIONS as PROPOSED_ACTIONS
 from .operations import memory_content_hash, normalized_memory_content
 
 CANDIDATE_SCHEMA_VERSION = "my-agent.memory-candidate.v3"
@@ -48,10 +51,6 @@ CANDIDATE_ORIGINS = frozenset(
 SCOPE_TYPES = frozenset(
     {"global", "personal", "company", "project", "task_class", "session", "temporary"}
 )
-PROPOSED_ACTIONS = frozenset({"add", "replace", "remove", "merge", "none"})
-PROMOTION_TARGETS = frozenset(
-    {"user", "long_term", "lesson", "hot", "soul", "agents", "none"}
-)
 # 晋升权限由宿主按结构化 target/type/origin/action 确定性计算，模型文本/Schema 不能声明。
 # auto_eligible=可由当前 owner 的 Agent 自主尝试（仍受证据、CAS、冲突、门槛和注入扫描）；
 # AGENTS 目标例外：资格记录仍是 auto_eligible，但自动晋升在 Promotion 边界被硬拦
@@ -59,20 +58,6 @@ PROMOTION_TARGETS = frozenset(
 # 直接 update_persona 或 owner 本人人工复核写入。
 # manual_required 只保留给 SOUL 或根本不具备正式落点权威的候选。
 PROMOTION_MODES = frozenset({"auto_eligible", "manual_required"})
-CANDIDATE_STATUSES = frozenset(
-    {
-        "observed",
-        "pending_review",
-        "approved",
-        "promoted",
-        "rejected",
-        "superseded",
-        "expired",
-        "withdrawn",
-        "blocked_missing_evidence",
-        "blocked_conflict",
-    }
-)
 TERMINAL_CANDIDATE_STATUSES = frozenset(
     {"promoted", "rejected", "superseded", "expired", "withdrawn"}
 )

@@ -18,24 +18,12 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
+from ..contracts.memory_vocabulary import DAILY_ACTORS as DAILY_ACTORS
+from ..contracts.memory_vocabulary import DAILY_EVENT_TYPES as DAILY_EVENT_TYPES
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaEnforcer
 from .candidate_models import normalize_iso_time, normalize_reference_list, normalize_string_list
 
 DAILY_MEMORY_SCHEMA_VERSION = "my-agent.daily-memory.v2"
-DAILY_EVENT_TYPES = frozenset(
-    {
-        "conversation",
-        "decision",
-        "task_progress",
-        "tool_result",
-        "lesson",
-        "todo",
-        "summary",
-        "warning",
-        "error",
-    }
-)
-DAILY_ACTORS = frozenset({"user", "main_agent", "subagent", "tool", "system"})
 DAILY_ORIGINS = frozenset(
     {"user_explicit", "tool_verified", "model_inferred", "subagent_finding", "reviewed"}
 )

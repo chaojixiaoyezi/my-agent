@@ -27,6 +27,10 @@ from ..common.json_io import (
     write_json_file_atomic_unlocked,
 )
 from ..contracts.gates.skill_guard import SkillScanResult, install_decision, scan_skill
+from ..contracts.skill_proposal_status import PROPOSAL_COMMITTED as PROPOSAL_COMMITTED
+from ..contracts.skill_proposal_status import PROPOSAL_PENDING as PROPOSAL_PENDING
+from ..contracts.skill_proposal_status import PROPOSAL_REJECTED as PROPOSAL_REJECTED
+from ..contracts.skill_proposal_status import PROPOSAL_STATUSES as PROPOSAL_STATUSES
 from ..memory_store.candidate_models import _MAX_CONTENT_CHARS, MemoryCandidate
 from ..memory_store.candidates import CandidateService, CandidateStoreCorruptError
 from ..user_space.owner_quota import (
@@ -42,10 +46,7 @@ _PROPOSAL_QUOTA = ContextVar("skill_proposal_quota",default=None)
 
 SKILL_PROPOSAL_SCHEMA_VERSION = "my-agent.skill-proposal.v1"
 SKILL_PROPOSAL_TRIGGER = "subagent_lesson_candidate"
-PROPOSAL_PENDING = "pending_confirmation"
-PROPOSAL_COMMITTED = "committed"
-PROPOSAL_REJECTED = "rejected"
-PROPOSAL_STATUSES = frozenset({PROPOSAL_PENDING, PROPOSAL_COMMITTED, PROPOSAL_REJECTED})
+
 
 # 结构化结果码：调用方和 CLI 只按这些码判断，不解析 message。
 CODE_COMMITTED = "SKILL_PROPOSAL_COMMITTED"

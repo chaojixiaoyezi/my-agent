@@ -3669,6 +3669,8 @@ agent_py_agent/
 |   |-- scale_runtime.py               # scale role/release channel/S3 配置 fail-closed
 |   |-- continuous_monitor_entry.py    # 真实 wall-clock 异构来源 proof 长守入口
 |   |-- contracts/                     # 安全/协议/错误分类与格式校验合同；无旧任务质量 acceptance 判官
+|   |   |-- memory_vocabulary.py      # 候选和日记的持久枚举，供存储校验与 CLI 参数共用
+|   |   |-- skill_proposal_status.py   # Skill 提案持久状态，供业务校验与 CLI 参数共用
 |   |   |-- model_call_budget.py       # 原模型调用账复用的显式实验输入预留、保守结算与同代拒绝
 |   |   |-- subagent_completion.py     # Gateway/后台续片共用的中立 child 完成信封与直属结果投影
 |   |   |-- tool_approval.py           # 工具审批 request/decision/binding 与跨层调用身份协议

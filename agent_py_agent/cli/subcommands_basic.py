@@ -14,7 +14,7 @@ import argparse
 
 from .bootstrap import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches, deferred_cli_handler
 from .chat_command_parser import add_chat_subcommands
-from .home_runtime_commands import add_home_runtime_subcommands
+from .commands import add_home_runtime_subcommands
 from .memory_admin_parser import add_memory_admin_subcommands
 
 cmd_context_bundle = deferred_cli_handler(".context_bundle_commands", "cmd_context_bundle")

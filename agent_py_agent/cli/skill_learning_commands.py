@@ -10,29 +10,11 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..agent.capability.skill_learning_publish import SkillLearningGateError
-from ..agent.capability.skill_learning_report import (
-    apply_learned_skill_action,
-    learned_skill_detail,
-    learned_skills_report,
-    proposal_coverage_line,
-)
-from ..agent.capability.skill_learning_store import (
-    EVENT_REMOVED,
-    SkillLearningStore,
-    SkillLearningStoreError,
-)
-from ..agent.settings import load_config
-from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
-from ..agent.user_space.home_layout import home_paths
-from ..agent.user_space.home_root import configured_home_root
-from ..agent.user_space.owner_resolver import (
-    home_paths_with_owner,
-    owner_identity_from_config,
-    resolve_owner_home,
-)
+if TYPE_CHECKING:
+    from ..agent.capability.skill_learning_store import SkillLearningStore
+
 
 _STATE_LABELS = {"archived":"已归档（可restore）", "disabled":"用户已停用", "cooled":"已冷藏（仍可检索）", "active": "生效中", "user_modified": "已被你修改（不再自动更新）", "missing": "文件已不存在"}
 _NAME_HELP = "自动总结的 Skill 名（可从 list 获得）"
@@ -109,6 +91,9 @@ def cmd_skills_learned_remove(args: Any) -> int:
 # LLM: 统一错误边界：闸门与存储错误保留其结果码，其它异常转成有界诊断码；退出码只由 ok 决定。
 # 函数用途: 解析 owner、执行一个子命令并输出结果。
 def _run(args: Any, command: str, operation: Callable[[_LearnedCommandContext, Any], dict[str, object]]) -> int:
+    from ..agent.capability.skill_learning_publish import SkillLearningGateError
+    from ..agent.capability.skill_learning_store import SkillLearningStoreError
+
     try:
         payload = operation(_owner_context(args), args)
     except SkillLearningGateError as exc:
@@ -125,6 +110,17 @@ def _run(args: Any, command: str, operation: Callable[[_LearnedCommandContext, A
 # LLM: 与 skills proposals 同一 owner 解析：配置层→home 根→可信 owner→owner 路径投影；不初始化 Agent、不创建目录。
 # 函数用途: 按配置找到当前 owner 的自学存储。
 def _owner_context(args: Any) -> _LearnedCommandContext:
+    from ..agent.capability.skill_learning_store import SkillLearningStore
+    from ..agent.settings import load_config
+    from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
+    from ..agent.user_space.home_layout import home_paths
+    from ..agent.user_space.home_root import configured_home_root
+    from ..agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+
     config = apply_runtime_config_environment(load_config(args.config))
     base = home_paths(configured_home_root(config))
     owner = resolve_owner_home(base.root, owner_identity_from_config(config))
@@ -135,24 +131,32 @@ def _owner_context(args: Any) -> _LearnedCommandContext:
 # LLM: 事实推导在 skill_learning_report（与聊天 /skills learned 共用），这里只补 ok 与 owner。
 # 函数用途: 构造 list 的输出。
 def _list_payload(context: _LearnedCommandContext, args: Any) -> dict[str, object]:
+    from ..agent.capability.skill_learning_report import learned_skills_report
+
     return {"ok": True, "owner_id": context.owner_id, **learned_skills_report(context.store, context.config)}
 
 
 # LLM: 返回登记信息与最近 20 条账本事件；不在登记表里时抛 CODE_NOT_LEARNED。
 # 函数用途: 构造 show 的输出。
 def _show_payload(context: _LearnedCommandContext, args: Any) -> dict[str, object]:
+    from ..agent.capability.skill_learning_report import learned_skill_detail
+
     return {"ok": True, **learned_skill_detail(context.store, args.name)}
 
 
 # LLM: 回滚与删除共用闸门；成功后把事件写进账本再输出（skill_learning_report.apply_learned_skill_action）。
 # 函数用途: 构造 revert 的输出。
 def _revert_payload(context: _LearnedCommandContext, args: Any) -> dict[str, object]:
+    from ..agent.capability.skill_learning_report import apply_learned_skill_action
+
     return {"ok": True, **apply_learned_skill_action(context.store, args.name, "revert")}
 
 
 # LLM: 删除成功后事件写进账本（同一公共入口）。
 # 函数用途: 构造 remove 的输出。
 def _remove_payload(context: _LearnedCommandContext, args: Any) -> dict[str, object]:
+    from ..agent.capability.skill_learning_report import apply_learned_skill_action
+
     return {"ok": True, **apply_learned_skill_action(context.store, args.name, "remove")}
 
 
@@ -168,6 +172,8 @@ def _print_payload(payload: dict[str, object], *, json_output: bool) -> None:
 # LLM: 只做展示分派，不改变结果。
 # 函数用途: 按命令结果选择中文展示内容。
 def _human_lines(payload: dict[str, object]) -> list[str]:
+    from ..agent.capability.skill_learning_store import EVENT_REMOVED
+
     if not payload.get("ok"):
         detail = json.dumps(payload.get("detail") or {}, ensure_ascii=False, sort_keys=True)
         return [f"操作未完成：{payload.get('error_code')}", f"细节：{detail}"]
@@ -183,6 +189,8 @@ def _human_lines(payload: dict[str, object]) -> list[str]:
 # LLM: 每个 Skill 一行摘要并附带溢出队列与有效使用统计，完整事件用 show 查看。
 # 函数用途: 生成列表的中文展示。
 def _list_lines(payload: dict[str, object]) -> list[str]:
+    from ..agent.capability.skill_learning_report import proposal_coverage_line
+
     switch = "开启" if payload.get("self_learning_enabled") else "关闭"
     limit = payload.get("daily_limit") or "不限"
     overflow = int(payload.get("overflow_requests") or 0)
