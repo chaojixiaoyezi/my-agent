@@ -1486,6 +1486,26 @@ def test_passive_connections_close_on_normal_and_exceptional_paths(populated, fa
         record_property("fd_delta", delta)
 
 
+def _claim_status_fixture(case):
+    # 只读 HTTP 由宿主配置重开同一个规范会话库，不能使用替身 Agent 的内存 Store。
+    case.agent.config.conversation_workspace = str(case.store.storage.root)
+    claim = case.store.claims.acquire({
+        "thread_id": case.thread.thread_id, "task_id": "task-live", "reason": "thread_goal_continue",
+    })
+    assert claim and claim["task_id"] == "task-live"
+
+
+def _assert_partial_status_wire(client, message_id):
+    status, body = client.post_gateway_json("/control", {"command": "/status", "conversation_id": "session-live",
+        "metadata": {"message_id": message_id}}, timeout=10)
+    assert status == 200 and body["ok"] is True and body["delivery_status"] == "accepted", body
+    assert body["request_id"] == "task-live" and body["task_status"]["state"] == "running", body
+    view = body["read_view"]
+    assert view["coverage"] == "partial" and view["generation"] > 0, body
+    assert {"subagent_total", "subagent_running", "subagent_done", "subagent_failed"}.isdisjoint(body["task_status"])
+    assert "control_state" not in body and "operation_id" not in body
+
+
 @pytest.mark.parametrize("history", [100, 1000, 10000])
 def test_selected_tree_opens_are_independent_of_unrelated_history(populated, monkeypatch, history, record_property):
     store, door, run, _rollup = populated
@@ -1570,11 +1590,14 @@ def _observe(case, monkeypatch):
 
 @pytest.mark.parametrize("history", [100, 1000, 10000])
 def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, record_property, history):
+    from agent_py_agent.tests.test_opus60_p1_view_purity import _ReadAudit
+
     index = case.manager.persistence.run_index
     with index.connect() as db:
         for number in range(history):
             task = _task(case.manager, f"history-{number}", "DONE", root="other-root", thread="other-thread")
             index.upsert(task, connection=db)
+    _claim_status_fixture(case)
     scans, reads, copies = _observe(case, monkeypatch)
     calls = case.door.calls
     server = GatewayHTTPServer(0, gateway_paths_from_root(case.paths.root / "gateway"),
@@ -1583,31 +1606,45 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
     try:
         client_config = AgentConfig(my_agent_home=str(case.paths.root), gateway_port=server.server.server_address[1])
         client = GatewayChatClientAgent(None, client_config, case.agent.root, [case.agent.root], case.paths)
-        notice = client.request_background_notices("session-live", after=0)
-        assert notice["binding_state"] == "confirmed" and notice["snapshot_ok"] is True, notice
-        activity = notice["agent_activity"]
-        assert activity["subagent_projection_ok"] is True
-        assert [row["run_id"] for row in activity["subagents"]] == [case.child.id]
-        counts = control_service._subagent_status(case.agent, ["task-live"])
-        assert (counts.total, counts.running) == (2, 2)
-        # 同一真实客户端发送 /status，保留原控制结果信封及客户端 JSON 解析。
-        status, body = client.post_gateway_json("/control", {"command": "/status", "conversation_id": "session-live",
-            "metadata": {"message_id": "status-wire"}}, timeout=10)
-        assert status == 200 and body["ok"] is True, body
-        assert body["task_status"]["subagent_total"] == 2, body
+        audit = _ReadAudit(monkeypatch, case.paths.root)
+        with audit.observe():
+            notice = client.request_background_notices("session-live", after=0)
+            assert notice["binding_state"] == "confirmed" and notice["snapshot_ok"] is True, notice
+            activity = notice["agent_activity"]
+            assert activity["subagent_projection_ok"] is True
+            assert [row["run_id"] for row in activity["subagents"]] == [case.child.id]
+            _assert_partial_status_wire(client, "status-wire")
+            counts = control_service._subagent_status(case.agent, ["task-live"])
+            assert (counts.total, counts.running) == (2, 2)
+            scope = {"thread_id": case.thread.thread_id, "root_task_id": "task-live"}
+            details = [plugin.get_subagent(case.context, {**scope, "subagent_id": expected.id}, store=case.store)
+                       for expected in (case.child, case.grandchild)]
+            assert [(row["run_id"], row["parent_run_id"], row["thread_id"]) for row in details] == [
+                (case.child.id, "task-live", case.thread.thread_id),
+                (case.grandchild.id, case.child.id, case.thread.thread_id),
+            ]
+            with pytest.raises(HostAPIError) as denied:
+                plugin.get_subagent(case.context, {**scope, "root_task_id": "other-root",
+                                   "subagent_id": case.child.id}, store=case.store)
+            assert denied.value.code == "SUBAGENT_NOT_FOUND"
         record_property("healthy_canonical_load_attempts", len(reads))
         record_property("healthy_canonical_copies", len(copies))
         record_property("healthy_history_scans", len(scans))
         assert set(reads) <= {"task-live", case.child.id, case.grandchild.id} and not scans
         assert set(copies) <= {case.child.id, case.grandchild.id}
+        assert len(reads) <= 8 and len(copies) <= 8
         assert case.door.calls == calls
         # 单一真实缺库故障；已有连接关闭后删源，不能从历史文件补造完整投影。
         case.keeper.close()
         case.local.db_path.unlink()
         reads.clear()
-        broken = client.request_background_notices("session-live", after=0)
-        assert broken["binding_state"] == "confirmed" and broken["agent_activity"]["subagent_projection_ok"] is False
-        assert "subagent_runs_unavailable" in broken["agent_activity"]["subagent_projection_warnings"]
+        with audit.observe():
+            broken = client.request_background_notices("session-live", after=0)
+            assert broken["binding_state"] == "confirmed" and broken["agent_activity"]["subagent_projection_ok"] is False
+            assert "subagent_runs_unavailable" in broken["agent_activity"]["subagent_projection_warnings"]
+            assert any(error["view"] == "subagents" and error["effect_outcome"] == "not_started"
+                       for error in broken["view_errors"])
+            _assert_partial_status_wire(client, "status-broken-child-view")
         assert set(reads) <= {"task-live"} and not scans and case.door.calls == calls
         assert not case.local.db_path.exists()
         record_property("failed_child_load_attempts", len([run_id for run_id in reads if run_id != "task-live"]))
@@ -1657,17 +1694,33 @@ def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypa
 
 @pytest.mark.parametrize("failure", ["pending", "corrupt", "missing-canonical"])
 def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failure):
-    scans, _reads, _copies = _observe(case, monkeypatch)
+    from agent_py_agent.tests.test_opus60_p1_view_purity import _ReadAudit
+
+    _claim_status_fixture(case)
+    scans, reads, copies = _observe(case, monkeypatch)
+    calls = case.door.calls
     index = case.manager.persistence.run_index
     if failure == "pending":
         with index.connect() as db:
             db.execute("UPDATE runs SET pending=1 WHERE run_id=?", (case.child.id,))
     elif failure == "corrupt":
-        index.path.write_bytes(b"unavailable index")
+        cold_root = case.paths.root / "cold-status-index"
+        cold_root.mkdir(mode=0o700)
+        index = SubagentRunIndex(cold_root, read_only=True)
+        broken_bytes = b"unavailable index"
+        index.path.write_bytes(broken_bytes)
+        monkeypatch.setattr(case.manager.persistence, "run_index", index)
+        monkeypatch.setattr(case.agent, "subagent_run_ids_for_request", lambda key: index.request_ids((key,), "", None))
     else:
         Path(case.child.agent_run_workspace_dir, "canonical_state.json").unlink()
-    with pytest.raises(DataCorruptionError):
+    with pytest.raises(DataCorruptionError) as failed:
         control_service._subagent_status(case.agent, ["task-live"])
+    if failure == "corrupt":
+        assert "SQLITE_NOTADB" in str(failed.value.__cause__)
+        assert list(cold_root.iterdir()) == [index.path] and index.path.read_bytes() == broken_bytes
+    elif failure == "pending":
+        assert "pending canonical commits" in str(failed.value.__cause__)
+        assert index.readiness()["pending"]
     params = _tool_loop_params(root_user_prompt="汇总当前工作", executed_tools=["create_subagents", "dispatch_subagents"])
     params_task_agent = SimpleNamespace(subagents=case.manager,
         subagent_run_ids_for_request=lambda _key: case.agent.subagent_run_ids_for_request("task-live"))
@@ -1683,12 +1736,12 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
     try:
         config = AgentConfig(my_agent_home=str(case.paths.root), gateway_port=server.server.server_address[1])
         client = GatewayChatClientAgent(None, config, case.agent.root, [case.agent.root], case.paths)
-        status, body = client.post_gateway_json("/control", {"command": "/status", "conversation_id": "session-live",
-            "metadata": {"message_id": "unavailable-status-wire"}}, timeout=10)
-        assert status == 202 and body["control_state"] == "terminal_unknown", body
-        assert body["ok"] is False and body["delivery_status"] == "unknown"
-        assert body["error_code"] == "CONTROL_OPERATION_DELIVERY_UNKNOWN"
-        assert "task_status" not in body and not scans
+        audit = _ReadAudit(monkeypatch, case.paths.root)
+        with audit.observe():
+            _assert_partial_status_wire(client, "unavailable-status-wire")
+        assert not scans and case.door.calls == calls
+        assert set(reads) <= {case.child.id, case.grandchild.id, "task-live"} and len(reads) <= 8
+        assert set(copies) <= {case.child.id, case.grandchild.id} and len(copies) <= 8
     finally:
         server.stop()
 
