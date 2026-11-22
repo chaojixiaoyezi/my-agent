@@ -37,7 +37,7 @@ HTTP_STOP_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
 })
 # 状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
 # 独立宿主的短工位仅为密集连接保温，空闲后将线程还给系统。
-_CONTROL_HTTP_WORKER_IDLE_SECONDS = 0.1
+_CONTROL_HTTP_WORKER_IDLE_SECONDS = 0.2
 HTTP_FAST_LANE_WORKERS_COUNT = 2
 # 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
 HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
