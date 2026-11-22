@@ -113,6 +113,7 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
             assert scope.remaining() < 0
             logical_id = backoff.provider_logical_call_id()
             assert logical_id == "original"
+            backoff.register_provider_logical_success(lambda: events.append("closed-ledger-group"))
             return ModelTurnRequest("sample", _signed_response(ModelResponse("accepted", "wire"), logical_id), None)
 
         sample_and_accept_model_response(
@@ -121,7 +122,7 @@ def test_wire_success_outlives_retry_admission_then_closes_exact_episode():
             restore_rejected_input=lambda _: None,
             acknowledge_input=lambda _: events.append("input"),
         )
-        assert events == ["accounted", ("original", 7), "input"]
+        assert events == ["accounted", ("original", 7), "closed-ledger-group", "input"]
         assert scope.remaining() is None and scope.slot_release
         call_id, generation = scope.begin_call()
         assert call_id != "original" and generation == 8
@@ -296,3 +297,25 @@ def test_slow_response_close_cannot_hold_the_shared_timer_or_shutdown_reused_soc
             release_close.set()
             closing_thread.join(3)
             assert not closing_thread.is_alive()
+
+
+def test_lease_rejection_keeps_episode_and_ledger_group_open():
+    events = []
+    with backoff.provider_retry_scope(
+        slot_release=True, resumed=True, logical_call_id="current", episode_generation=3,
+        acknowledge_episode=lambda *_: events.append("rejected-lease") or False,
+    ) as scope:
+        def operation():
+            backoff.register_provider_logical_success(lambda: events.append("closed-ledger-group"))
+            response = _signed_response(ModelResponse("provider text", "wire"), "current")
+            return ModelTurnRequest("sample", response, None)
+
+        with pytest.raises(InterruptedError):
+            sample_and_accept_model_response(
+                operation, retry_allowed=lambda: True,
+                account_response=lambda *_: events.append("accounted"),
+                restore_rejected_input=lambda _: None,
+                acknowledge_input=lambda _: events.append("input"),
+            )
+        assert scope.logical_call_id == "current" and scope.resumed
+        assert events == ["accounted", "rejected-lease"]

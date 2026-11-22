@@ -135,6 +135,7 @@ def run_with_provider_transient_auto_resume_steps(
                     physical.finish("success" if accepted else "abandoned")
                     if accepted:
                         scope.note_success(*identity)
+                        physical.complete_logical_call()
                     return result
                 shared = physical.finish("failed")
 
