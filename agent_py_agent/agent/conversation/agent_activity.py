@@ -1666,14 +1666,18 @@ def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
                     if source.is_relative_to(owner) and source.resolve(strict=True) == source:
                         store = ConversationStore(source, initialize=False)
                         link, error = store.tasks.load_report(task_id)
-                        if error is None and link is not None and link.thread_id == thread_id and link.run_epoch == epoch:
-                            if not creation_root_sidecars_exist(project, task_id):
+                        if error is None and link is not None and link.thread_id == thread_id:
+                            # 已明确换代只撤销旧提示，不触及新根正在使用的实体锁。
+                            if link.run_epoch > epoch:
                                 next_attempt = None
-                            elif conversation_task_link_is_terminal(link.status) and retire_terminal_creation_root(
-                                project, store.tasks, link,
-                            ):
-                                retired += 1
-                                next_attempt = None
+                            elif link.run_epoch == epoch:
+                                if not creation_root_sidecars_exist(project, task_id):
+                                    next_attempt = None
+                                elif conversation_task_link_is_terminal(link.status) and retire_terminal_creation_root(
+                                    project, store.tasks, link,
+                                ):
+                                    retired += 1
+                                    next_attempt = None
                 except (OSError, ValueError):
                     pass
                 writer.settle_creation_root_retirement(row, next_attempt=next_attempt)

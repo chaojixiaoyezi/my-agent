@@ -156,9 +156,18 @@ def test_deferred_hint_is_recovered_after_restart_for_only_the_registered_projec
         assert len(index.due_creation_root_retirements(time.time(), limit=4)) == 1
         assert _root_guard_path(workspace, "root").is_file()
         index.upsert(SubAgentTask(id="child", root_id="root", goal="结束", thought="", plan=[], status="DONE"))
+    first_store = ConversationStore(first / "conversations", initialize=False)
+    successor = first_store.tasks.bind({"thread_id": first_store.tasks.load("root").thread_id,
+                                       "task_id": "successor", "goal": "换代后的执行", "run_epoch": 2})
+    with subagent_root_creation_guard(first / "subagents", "successor"):
+        note_creation_commit(first / "subagents")
+    first_index = SubagentRunIndex(first / "subagents")
+    first_index.defer_creation_root_retirement("successor", successor.thread_id, 1, str(first_store.storage.root))
     # 新对象仅从 owner 注册与 SQLite 提示重建，无原 worker 或 Agent 内存。
     fresh_home = SimpleNamespace(owner_home_dir=home.owner_home_dir, owner_workspace_dir=home.owner_workspace_dir)
     report = maintain_registered_creation_roots(fresh_home, "", now=time.time(), deadline=time.monotonic() + 15, limit=24)
-    assert report["examined"] == report["retired"] == 1, report
+    assert report["examined"] == 2 and report["retired"] == 1, report
+    assert not first_index.due_creation_root_retirements(time.time(), limit=4)
+    assert _root_guard_path(first / "subagents", "successor").exists()
     assert not _root_guard_path(first / "subagents", "root").exists()
     assert _root_guard_path(second / "subagents", "root").exists()
