@@ -245,7 +245,7 @@ class SharedDeferredCalls:
                 idle_deadline = None
                 remaining = deadline - _monotonic()
                 if remaining > 0:
-                    self._cv.wait(remaining)
+                    self._cv.wait(min(remaining, threading.TIMEOUT_MAX))
                     continue
                 heapq.heappop(self._heap)
                 with call._lock:

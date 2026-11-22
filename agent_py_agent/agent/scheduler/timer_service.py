@@ -82,6 +82,7 @@ class TimerService:
         self._local_process()
         with self._condition:
             self._stopping = True
+            self._firing.clear()
             self._running = False
             if self._call is not None:
                 self._call.cancel()
