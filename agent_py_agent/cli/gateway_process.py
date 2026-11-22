@@ -822,7 +822,6 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     background_blockers = background.wait() if background is not None else []
     from ..agent.conversation.background_shutdown import model_shutdown_blockers
 
-    background_blockers.extend(model_shutdown_blockers())
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.gateway_parts.request_worker import admission
 
@@ -835,9 +834,11 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         if natural_drain:
             unidentified_ref["side_effect_state"] = "unknown"
         unresolved_refs.append(unidentified_ref)
-    # 先核对原物理执行职责，再关模型账本准入；账本结清不能代替执行结束证明。
+    # 先核原前台、后台及工具职责。逻辑账结清后仍保留物理模型 handle，继续作为排空阻塞。
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
     interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
+    background_blockers.extend(model_shutdown_blockers())
+    drain_complete = drain_complete and not background_blockers
     host_shutdown_executors = _mark_host_shutdown_executors(request)
     surviving_background_sessions = _record_surviving_background_sessions(request)
     _flush_decision_reach_counts(request)

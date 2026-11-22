@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextvars
 import gc
+import json
 import threading
 import time
 import weakref
@@ -276,7 +277,8 @@ def test_incomplete_host_drain_publishes_durable_exact_refs_before_state(tmp_pat
     named_writes = []
 
     def write(proof_path, payload, **kwargs):
-        assert gateway_process.read_json_file(paths.state) == initial
+        # 原写者此时持 state 锁；直接只读这份临时测试文件以确认 marker 顺序。
+        assert json.loads(paths.state.read_bytes()) == initial
         assert kwargs == {"durability": "state"}
         named_writes.append(proof_path)
         return original_write(proof_path, payload, **kwargs)
