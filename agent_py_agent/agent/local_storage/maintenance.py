@@ -25,6 +25,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any
@@ -1194,8 +1195,20 @@ def _fts_managed_path(store, row):
     return path
 
 
+_RECORD_BUCKET_NAMES = frozenset(f"{number:02x}" for number in range(256))
+
+
 def _record_bucket_directories(root):
-    return (root / f"{number:02x}" for number in range(256))
+    # 小目录只核现实存在的桶。存量平铺目录按固定额度探测，避免 FTS 每次扫全目录。
+    limit = len(_RECORD_BUCKET_NAMES) + 1
+    try:
+        with os.scandir(root) as entries:
+            names = [entry.name for entry in islice(entries, limit)]
+    except FileNotFoundError:
+        return ()
+    candidates = (_RECORD_BUCKET_NAMES if len(names) == limit
+                  else _RECORD_BUCKET_NAMES.intersection(names))
+    return tuple(root / name for name in sorted(candidates))
 
 
 def _fts_directory(store):
