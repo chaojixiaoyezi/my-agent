@@ -44,6 +44,7 @@ def _idle_host(home, config):
 
 
 def _candidate_page(host, prior, *, commit):
+    from ..memory_store.retention_scan_budget import RetentionScanBudget
     from .background_agent_quota import BackgroundAgentQuota
     from .background_agents import BackgroundAgentService
 
@@ -58,9 +59,13 @@ def _candidate_page(host, prior, *, commit):
     if not complete:
         cursor = prior.get("legacy_cursor")
         cursor = cursor if isinstance(cursor, str) else None
-        page = commit(lambda: service._index().page(limit=_PAGE_SIZE, cursor=cursor, filter_key=quota.owner_id))
+        index = service._index()
+        budget = RetentionScanBudget.default(host.config)
+        publication = commit(lambda: index.refresh_page(budget=budget))
+        page = index.page(limit=_PAGE_SIZE, cursor=cursor, filter_key=quota.owner_id, projection_only=True)
         legacy_next = page["next_cursor"]
-        legacy_pending = legacy_next is not None or page["coverage"] != "complete"
+        legacy_pending = (legacy_next is not None or publication["coverage"] != "complete"
+                          or page["coverage"] != "complete")
         candidate_ids.extend(
             row["thread_id"] for row in page["items"]
             if row.get("owner_id") == quota.owner_id and isinstance(row.get("thread_id"), str)
@@ -86,7 +91,15 @@ def maintain_background_idle_page(home, config, prior, *, now, commit_transition
         return commit_transition(operation) if commit_transition is not None else operation()
 
     try:
-        candidates, after, legacy, more = _candidate_page(host, prior, commit=commit)
+        committed_pending = prior.get("pending_thread")
+        if not isinstance(committed_pending, str):
+            committed_pending = ""
+        if committed_pending and prior.get("candidate_page_done") is True:
+            candidates, after, legacy, more = (), "", None, False
+        else:
+            candidates, after, legacy, more = _candidate_page(host, prior, commit=commit)
+        if committed_pending:
+            candidates = (committed_pending, *(identifier for identifier in candidates if identifier != committed_pending))
         if candidates:
             budget = RetentionScanBudget.default(config)
             tasks = commit(lambda: host.conversation_store.session_tasks.refresh_list_index(budget=budget))
@@ -96,14 +109,22 @@ def maintain_background_idle_page(home, config, prior, *, now, commit_transition
         return {**prior, "pending": False, "unavailable": type(error).__name__}
 
     retired = unavailable = 0
+    pending_thread = ""
+    pending_reason = ""
     for identifier in candidates:
-        def attempt(identifier=identifier):
-            return retire_idle_background_identity(host, identifier, now=now)
+        evidence = {}
 
         try:
-            retired += bool(commit(attempt))
+            retired += bool(retire_idle_background_identity(
+                host, identifier, now=now, report=evidence.update, commit_transition=commit_transition,
+            ))
         except (OSError, sqlite3.Error, ValueError, RecoverableRuntimeError):
             # 坏引用只保留自己的状态。当前页的其他身份仍能经过正式核验。
             unavailable += 1
-    return {"after_thread": after, "legacy_cursor": legacy, "pending": bool(after or more),
+        if not pending_thread and evidence.get("scan_pending") is True:
+            pending_thread, pending_reason = identifier, evidence.get("reason", "")
+    page_done = not (after or more)
+    return {"after_thread": after, "legacy_cursor": legacy, "candidate_page_done": page_done,
+            "pending_thread": pending_thread, "pending_reason": pending_reason,
+            "pending": bool(pending_thread) or not page_done,
             "examined": len(candidates), "retired": retired, "unavailable": unavailable}
