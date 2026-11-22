@@ -424,3 +424,68 @@ with sqlite_connection_scope(True), readonly_sqlite_connection(path) as parent:
 """
     result = subprocess.run([sys.executable, "-c", source, str(path)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX unlinked descriptor remains observable")
+@pytest.mark.parametrize("sample", ["sidefile_preflight", "wal_recheck", "main_file"])
+def test_unlinked_regular_observation_is_only_retryable_for_sidefiles(tmp_path, monkeypatch, sample):
+    from pathlib import Path
+
+    from agent_py_agent.agent.io import readonly_sqlite as reader
+
+    path = tmp_path / "projection.db"
+    _prepare(path)
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    if sample != "main_file":
+        wal.touch(mode=0o600)
+        shm.touch(mode=0o600)
+
+    target = path if sample == "main_file" else wal
+    expected_sample = 2 if sample == "wal_recheck" else 1
+    original = Path.lstat
+    samples = 0
+    with target.open("rb") as handle:
+        def observe(leaf, *args, **kwargs):
+            nonlocal samples
+            if leaf == target:
+                samples += 1
+                if samples == expected_sample:
+                    target.unlink()
+                    info = os.fstat(handle.fileno())
+                    assert info.st_nlink == 0
+                    return info
+            return original(leaf, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", observe)
+        if sample == "wal_recheck":
+            with pytest.raises(BlockingIOError):
+                reader._read_wal_generation(path)
+        else:
+            with pytest.raises(ProjectionReadUnavailableError) as failed:
+                with readonly_sqlite_connection(path, blocking=False):
+                    pytest.fail("unlinked descriptor observation authorized an SQLite read")
+            assert is_retryable_projection_read(failed.value) is (sample == "sidefile_preflight")
+            assert failed.value.reason == (
+                "projection_generation_changed" if sample == "sidefile_preflight" else "projection_path_unverified"
+            )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links")
+@pytest.mark.parametrize("kind", ["hardlink", "symlink"])
+def test_existing_sidecar_links_stay_permanent(tmp_path, kind):
+    path = tmp_path / "projection.db"
+    _prepare(path)
+    protected = tmp_path / "protected"
+    protected.write_bytes(b"unchanged")
+    journal = path.with_name(path.name + "-journal")
+    if kind == "hardlink":
+        os.link(protected, journal)
+    else:
+        journal.symlink_to(protected)
+    with pytest.raises(ProjectionReadUnavailableError) as failed:
+        with readonly_sqlite_connection(path, blocking=False):
+            pytest.fail("linked sidecar authorized an SQLite read")
+    assert failed.value.reason == "projection_path_unverified"
+    assert not is_retryable_projection_read(failed.value)
+    assert protected.read_bytes() == b"unchanged"
