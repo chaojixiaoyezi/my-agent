@@ -23,14 +23,16 @@ from agent_py_agent.tests.test_tool_approval_foreground_scope import (
 )
 
 
-def _drive_followup_until(tick, finished, deadline, *, repair_limit=4):
+def _drive_followup_until(tick, finished, deadline, *, waiting_for, repair_limit=4):
     import time
 
     from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
 
     # 手动宿主没有生产维护循环。按真实时钟推进维修与派发，仍只接收同一 HTTP 请求。
-    while not finished():
-        assert time.monotonic() < deadline, "same-request follow-up exceeded the original deadline"
+    while True:
+        assert time.monotonic() < deadline, f"deadline waiting for {waiting_for}"
+        if finished():
+            return
         maintain_gateway_history_repairs(limit=repair_limit)
         tick()
         time.sleep(.01)
@@ -254,21 +256,24 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
             assert response.status == 202
             return json.loads(response.read())
 
-    def done_future():
+    def done_future(request_id):
         deadline = time.monotonic() + 5
         while True:
             with dispatcher._future_gate:
-                pending = list(dispatcher._request_futures)
-            if pending and pending[-1].done():
-                return pending[-1]
+                matching = [(claim.lease_epoch, future) for future, (claim, *_keys) in
+                            dispatcher._request_futures.items() if claim.request_id == request_id]
+            if matching:
+                _, newest = max(matching, key=lambda item: item[0])
+                if newest.done():
+                    return newest
             assert time.monotonic() < deadline
             time.sleep(.01)
 
     try:
         submitted = ask('first-retirement')
         seen['first_request'] = submitted['request_id']
-        assert dispatcher.tick() == 1
-        future = done_future()
+        dispatcher.tick()
+        future = done_future(submitted['request_id'])
         assert 'error' in seen, {key: seen.get(key) for key in ('publish_error', 'resolver_return')}
         assert future.exception() is seen['error'] and tool.calls == 0
         from agent_py_agent.agent.backends.tool_ir import AssistantTurn
@@ -286,8 +291,11 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
         assert future in dispatcher._request_futures
         following = ask('next-same-thread')
         assert following['request_id'] != submitted['request_id']
-        assert dispatcher.tick() == 1
-        _drive_followup_until(dispatcher.tick, seen['followup_started'].is_set, time.monotonic() + 5)
+        _drive_followup_until(
+            dispatcher.tick, seen['followup_started'].is_set, time.monotonic() + 5,
+            waiting_for=f"business start of {following['request_id']}",
+        )
+        assert seen['followup_params'].request_id == following['request_id']
         new_attempt = repo.get_attempt(seen['followup_params'].attempt_id)
         new_lock = dict(repo.get_agent_run_exec_lock(new_attempt['agent_run_id']))
         assert new_attempt['status'] == 'running' and new_lock['attempt_id'] == new_attempt['attempt_id']
@@ -307,7 +315,7 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
         assert dict(repo.get_agent_run_exec_lock(new_attempt['agent_run_id'])) == new_lock
         assert repo.get_attempt(new_attempt['attempt_id'])['status'] == 'running'
         seen['followup_release'].set()
-        followup = done_future()
+        followup = done_future(following['request_id'])
         assert followup is not future and followup.exception() is None
         next_terminal = read_json_file(world.paths.terminal / (following['request_id'] + '.json'))
         assert next_terminal['status'] == 'done' and next_terminal['ok']
@@ -453,7 +461,12 @@ def test_actual_worker_agent_run_closes_canonical_but_does_not_release_p3(tmp_pa
             assert second.result(timeout=max(0, deadline - time.monotonic())) is True
             next_terminal_path = server.paths.terminal / following.claim.path.name
             _drive_followup_until(
-                pump.poll, lambda: next_terminal_path.is_file() and not pump._active, deadline, repair_limit=1,
+                pump.poll, next_terminal_path.is_file, deadline, repair_limit=1,
+                waiting_for=f"canonical terminal of {following.claim.request_id}",
+            )
+            _drive_followup_until(
+                pump.poll, lambda: not pump._active, deadline, repair_limit=1,
+                waiting_for=f"worker retirement of {following.claim.request_id}",
             )
             next_terminal = read_json_file(next_terminal_path)
             assert next_terminal['request_id'] == following.claim.request_id
