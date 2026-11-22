@@ -61,9 +61,9 @@ class BackgroundAgentQuota:
     # LLM: 与线程准入锁分离；顺序固定Owner门→身份准入→canonical线程锁，不领执行租约。
     # 函数用途: 跨进程串行同Owner的create和restore整个增槽事务。
     @contextmanager
-    def guard(self):
+    def guard(self, *, blocking=True):
         key = hashlib.sha256(self.owner_id.encode()).hexdigest()
-        with locked_file_transition(self.store.storage.root / (".background-agent-quota-" + key)):
+        with locked_file_transition(self.store.storage.root / (".background-agent-quota-" + key), blocking=blocking):
             yield
 
     # LLM: 只保存定位引用，拒绝链接/特殊文件；坏库不截断成零，交由调用方暴露unknown。
