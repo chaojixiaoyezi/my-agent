@@ -527,7 +527,6 @@ def _request_wake_key(paths, request_id):
 
 def subscribe_request_wake(paths, request_id, wake, *, kinds):
     """登记纯提示回调并返回幂等撤销。调用方负责重读原持久事务。"""
-    registry = _request_wakes
     key, subscribers, lock = _request_wake_key(paths, request_id)
     registration = object()
     subscription = (frozenset(kinds), wake)
@@ -535,14 +534,15 @@ def subscribe_request_wake(paths, request_id, wake, *, kinds):
         subscribers.setdefault(key, {})[registration] = subscription
 
     def unsubscribe():
-        if registry is not _request_wakes:
-            return  # fork 后绝不获取父进程可能持有的旧锁。
-        with lock:
-            current = subscribers.get(key)
+        # 每次从现有条带取短锁，fork 继承的撤销只会看到子进程的新表。
+        index = hash(key) % _SCOPE_LOCK_COUNT
+        with _request_wake_locks[index]:
+            table = _request_wakes[index]
+            current = table.get(key)
             if current is not None:
                 current.pop(registration, None)
                 if not current:
-                    del subscribers[key]
+                    del table[key]
 
     return unsubscribe
 
