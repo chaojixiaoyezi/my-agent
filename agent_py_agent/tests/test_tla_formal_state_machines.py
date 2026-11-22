@@ -989,8 +989,7 @@ def test_r8_thread_history_projection_bfs_never_resurrects_terminal(tmp_path):
 
 def test_workflow_unknown_effect_retry_finite_state_space():
     """穷举真实重试器的有限事实域；未知效果不因定义自报幂等而产生第二次执行。"""
-    from types import SimpleNamespace
-
+    from agent_py_agent.agent.workflows.models import StepExecutionRecord
     from agent_py_agent.agent.workflows.step_retry import run_step_with_retry
 
     pending = deque((started, outcome, declared) for started in (False, True)
@@ -1002,8 +1001,8 @@ def test_workflow_unknown_effect_retry_finite_state_space():
         key = (started, outcome, declared)
         assert key not in visited
         visited.add(key)
-        step = SimpleNamespace(step_id='effect', mode='tool_call', status='running', error_code='',
-            error_message='', needs_repair=False,
+        step = StepExecutionRecord(step_id='effect', name='effect', mode='tool_call', status='running',
+            started_at=0, ended_at=0, duration_ms=0, llm_involved=False,
             escalation_result={'effect_started': started, 'effect_outcome': outcome})
         calls = []
 
@@ -1014,8 +1013,8 @@ def test_workflow_unknown_effect_retry_finite_state_space():
         run_step_with_retry(engine=None, step=step, spec={'retry_policy': {
             'max_attempts': 2, 'idempotent': declared}}, outputs={}, definition={}, run=None,
             execute_fn=execute)
-        blocked = outcome == 'unknown' or started and outcome != 'not_started'
-        assert len(calls) == (1 if blocked else 2)
+        # 写工具缺少明确的未执行证明时保持单次执行。
+        assert len(calls) == (2 if outcome == 'not_started' else 1)
     assert len(visited) == 16
 
 

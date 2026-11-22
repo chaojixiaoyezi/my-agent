@@ -695,8 +695,7 @@ def test_r8_thread_history_seeded_terminal_projection_replay(tmp_path):
 
 def test_unknown_workflow_effect_retry_fixed_seed_trace():
     """固定种子穿插模式与自报幂等，实际重试入口始终保留一次执行边界。"""
-    from types import SimpleNamespace
-
+    from agent_py_agent.agent.workflows.models import StepExecutionRecord
     from agent_py_agent.agent.workflows.step_retry import run_step_with_retry
 
     rng = random.Random(20261113)
@@ -704,8 +703,8 @@ def test_unknown_workflow_effect_retry_fixed_seed_trace():
     for number in range(64):
         mode = rng.choice(('tool_call', 'deterministic_script', 'script', 'hybrid', 'script_transform'))
         declared = rng.choice((False, True))
-        step = SimpleNamespace(step_id='effect', mode=mode, status='running', error_code='',
-            error_message='', needs_repair=False,
+        step = StepExecutionRecord(step_id='effect', name='effect', mode=mode, status='running',
+            started_at=0, ended_at=0, duration_ms=0, llm_involved=False,
             escalation_result={'effect_started': True, 'effect_outcome': 'unknown'})
         calls = []
 
