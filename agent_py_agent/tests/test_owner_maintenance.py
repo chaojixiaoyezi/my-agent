@@ -361,6 +361,8 @@ def test_perf_e_orphan_cleanup_closes_raw_fd_when_fdopen_fails(tmp_path, monkeyp
 @pytest.mark.parametrize("transition", [False, True])
 @pytest.mark.parametrize("kind", ["outcome", "context", "tool", "bounded"])
 def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatch, kind, transition):
+    from types import SimpleNamespace
+
     from agent_py_agent.agent.local_storage import LocalStore
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.tests.test_local_store import _r3_owner_store
@@ -374,7 +376,9 @@ def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatc
         def refuse(*_args, **_kwargs):
             raise error
         monkeypatch.setattr(LocalStore, "maintain_events", refuse)
-        options = {"include_global_indexes": False}
+        # 留存扫描仍走真实条目、字节和时间三重预算，本例验证的是后续事件处理。
+        options = {"include_global_indexes": False,
+                   "config": SimpleNamespace(retention_scan_slice_entries=1024, retention_scan_slice_ms=5000)}
         if transition:
             options["commit_transition"] = Door()
         with pytest.raises(type(error)) as caught:
@@ -388,6 +392,8 @@ def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatc
 @pytest.mark.parametrize("transition", [False, True])
 @pytest.mark.parametrize("stage", ["construct", "maintain"])
 def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, stage, transition):
+    from types import SimpleNamespace
+
     from agent_py_agent.agent import local_storage
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.tests.test_local_store import _r3_owner_store
@@ -404,7 +410,8 @@ def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, sta
         monkeypatch.setattr(local_storage, "LocalStore", refuse)
     else:
         monkeypatch.setattr(local_storage.LocalStore, "maintain_events", refuse)
-    options = {"include_global_indexes": False}
+    options = {"include_global_indexes": False,
+               "config": SimpleNamespace(retention_scan_slice_entries=1024, retention_scan_slice_ms=5000)}
     if transition:
         options["commit_transition"] = Door()
     result = run_owner_retention_if_due(home, now=200_000, **options)
@@ -439,6 +446,7 @@ def test_b2_r3_actual_c_local_events_use_short_writes_and_outside_reads(tmp_path
     with curator_case(tmp_path, monkeypatch, source_kind="maintenance") as (agent, _, _, gate, claim, _):
         # 本例核读写门归属；显式有限预算让初轮完成引用发现，默认续片另有覆盖。
         agent.config.retention_scan_slice_entries = 1024
+        agent.config.retention_scan_slice_ms = 5000
         store = LocalStore(agent.config.local_store_path)
         store.reset()
         _b2_seed_events(store, 25005)
@@ -731,10 +739,10 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
         return lane
 
     monkeypatch.setattr(storage_lanes, "resolve_storage_lane", resolve)
-    report = owner_maintenance.run_owner_storage_maintenance_slice(
-        home, {}, SimpleNamespace(applied=False, legal_hold=False, load_errors=[]),
-        now=200_000, state_locked=True, include_global_indexes=True,
-    )
+    retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
+    options = dict(now=200_000, state_locked=True, include_global_indexes=True,
+                   quota_max_entries=8, quota_max_ms=5000)
+    report = owner_maintenance.run_owner_storage_maintenance_slice(home, {}, retention, **options)
     if conflicting_identity:
         assert not called
         assert report["errors"][0]["error_message"] == "CANONICAL_OWNER_SCOPE_REQUIRED"
@@ -745,7 +753,22 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
         assert all(value.owner_id == "local/main" and value.owner_home_dir == home.owner_home_dir
                    for value in called)
         assert not report["errors"]
-        assert report["continuation_pending"] is False
+        assert report["pending_kinds"] == []
+        assert report["quota_reconciliation"]["complete"] is False and report["continuation_pending"]
+        # 同一所有者的原持久配额游标继续推进，投影此时已经结清。
+        for _ in range(128):
+            report = owner_maintenance.run_owner_storage_maintenance_slice(
+                home, {"storage_maintenance": report}, retention, **options,
+            )
+            assert not report["errors"] and report["pending_kinds"] == []
+            assert report["deletion_enabled"] is False
+            if not report["continuation_pending"]:
+                break
+        else:
+            pytest.fail("bounded quota continuation did not settle")
+        assert report["quota_reconciliation"]["complete"] is True
+        assert all(value.owner_id == "local/main" and value.owner_home_dir == home.owner_home_dir
+                   for value in called)
     assert report["deletion_enabled"] is False
 
 
