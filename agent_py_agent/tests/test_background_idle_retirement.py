@@ -8,13 +8,17 @@ import pytest
 from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
 from agent_py_agent.agent.conversation.background_team_lifecycle import (
     background_identity,
+    background_identity_transition,
     retire_idle_background_identity,
 )
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
 from agent_py_agent.agent.conversation.session_messaging import queue_owned_background_message
 from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
-from agent_py_agent.tests.test_mega_background_lifecycle_controls import ready_index
+from agent_py_agent.tests.test_mega_background_lifecycle_controls import (
+    ready_index,
+    terminal_history,
+)
 
 HOUR = 3600
 
@@ -178,3 +182,22 @@ def test_stale_native_target_cannot_enqueue_after_retirement(idle_worker, ingres
     assert store.guidance.pending("thread", identifier, limit=1) == []
     assert store.session_tasks.list_report(limit=1) == ([], [])
     assert store.wakes.pending(limit=1) == []
+
+
+def test_idle_partial_proof_reports_progress_after_releasing_admission(idle_worker):
+    host, actor, _, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    terminal_history(store, actor.source_thread_id, identifier, 17)
+    ready_index(store)
+    now = time.time() + 49 * HOUR
+    reports = []
+
+    def record(report):
+        with background_identity_transition(store, identifier, blocking=False):
+            reports.append(report)
+
+    assert not retire_idle_background_identity(host, identifier, now=now, report=record)
+    assert reports == [{"scan_pending": True, "reason": "idle_session_task_scan_pending"}]
+    assert retire_idle_background_identity(host, identifier, now=now, report=record)
+    assert len(reports) == 1
