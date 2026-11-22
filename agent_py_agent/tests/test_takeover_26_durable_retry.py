@@ -192,11 +192,12 @@ def test_coordinator_returns_execution_worker_while_p3_stays_occupied(context, m
         dispatcher._executor.shutdown(wait=True)
 
 
-@pytest.mark.parametrize(("ok", "lock_kind"), [(True, "turn"), (False, "turn"), (True, "creation"), (True, "creation_pending"), (True, "processing_json"), (False, "publication")])
+@pytest.mark.parametrize(("ok", "lock_kind"), [(True, "turn"), (False, "turn"), (True, "creation"), (True, "creation_pending"), (True, "processing_json"), (False, "projection_index")])
 def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
     gateway, admission, monkeypatch, tmp_path, ok, lock_kind,
 ):
-    from contextlib import ExitStack
+    import sqlite3
+    from contextlib import ExitStack, closing
     from threading import Event, Thread
 
     from agent_py_agent.agent.common.json_io import locked_json_path
@@ -220,17 +221,17 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
 
     def hold_original():
         claim = claims[0][0]
-        if lock_kind in {"processing_json", "publication"}:
-            locked_path = claim.path if lock_kind == "processing_json" else (
-                _path(paths, claim.request_id, claim.execution_attempt_id).parent / "publication"
-            )
-            lock = locked_json_path(locked_path)
-        else:
-            lock = gateway_turn_transition(paths, "A") if lock_kind == "turn" else gateway.agent.subagents.creation_guard()
         with ExitStack() as stack:
-            if lock_kind == "publication":
+            if lock_kind == "projection_index":
+                index = paths.root / "projection_state" / "recovery_pending.sqlite3"
+                database = stack.enter_context(closing(sqlite3.connect(index)))
+                database.execute("BEGIN IMMEDIATE")
+            elif lock_kind == "processing_json":
+                stack.enter_context(locked_json_path(claim.path))
+            elif lock_kind == "turn":
                 stack.enter_context(gateway_turn_transition(paths, "A"))
-            stack.enter_context(lock)
+            else:
+                stack.enter_context(gateway.agent.subagents.creation_guard())
             entered.set()
             assert release.wait(timeout=15)
 
@@ -296,6 +297,11 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
             assert preserved_response["response"] == ("确定答复" if ok else "")
             assert not terminal_path.exists()
 
+        if lock_kind == "projection_index":
+            # 全库写事务阻断所有 canonical 登记。先释放它，再验证同进程补交。
+            release.set()
+            holder.join(timeout=3)
+            assert not holder.is_alive()
         _enqueue(paths, _ask("C", time.time(), owner="owner-c", session="C"))
         assert rw.dispatch_pending_requests(paths, rw.AdmissionLimits(1, 1), dispatcher._submit) == 1
         with dispatcher._future_gate:
