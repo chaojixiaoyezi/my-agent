@@ -647,7 +647,7 @@ class SimpleAgent(
 
         self.conversation_store = ConversationStore(
             paths["conversation_workspace"], model_default=lambda: default_model_profile_id(self),
-            compact_root=self.home_paths.owner_compact_dir,
+            compact_root=self.home_paths.owner_compact_dir, subagent_workspace=paths["subagent_workspace"],
         )
         _wire_memory_curator(self, config)
         self.collaboration_store = CollaborationStore(paths["collaboration_workspace"])

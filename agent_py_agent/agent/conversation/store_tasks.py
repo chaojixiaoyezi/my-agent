@@ -655,12 +655,14 @@ class TaskStore:
         ],
         recent_messages_report: Callable[..., tuple[list[MessageLogEntry], list[dict[str, Any]]]],
         disable_task_progress_policies: Callable[..., tuple[str, ...]],
+        subagent_workspace: str | Path | None = None,
     ) -> None:
         self.storage = storage
         self._require_thread = require_thread
         self._load_thread_report = load_thread_report
         self._recent_messages_report = recent_messages_report
         self._disable_task_progress_policies = disable_task_progress_policies
+        self._subagent_workspace = subagent_workspace
 
     # LLM: store_tasks 的持久化合同：返回停止、引导和完成共用的精确任务锁，不在此执行状态变更；修改须同步本领域调用方与存储回归。
     # 函数用途: 返回停止、引导和完成共用的精确任务锁，不在此执行状态变更。
@@ -1252,6 +1254,16 @@ class TaskStore:
 
 
 
+def _close_terminal_task_effects(store: TaskStore, link: ThreadTaskLink, current: float) -> None:
+    if str(link.status or "").strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
+        return
+    store._disable_task_progress_policies(link.task_id, now=current)
+    if store._subagent_workspace is not None:
+        from .agent_activity import retire_terminal_creation_root
+
+        retire_terminal_creation_root(store._subagent_workspace, store, link)
+
+
 # LLM: 仅供TaskStore.update_status，保原JSON锁/CAS；两个幂等路径也补工作区及终态策略，全部一致才零写返回。
 # 函数用途: 提交状态、修复线程成员并补偿中断的终态副作用，不把链接已完成误当作所有收尾均完成。
 def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | None:
@@ -1270,8 +1282,7 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         if (thread is not None and store.contains_task(thread.thread_id, task_id)
                 and should_be_inactive == (task_id not in thread.active_task_ids)):
             sync_task_workspace_status(cached_link, current, owner_home=thread.owner_home)
-            if str(cached_link.status or "").strip().lower() in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
-                store._disable_task_progress_policies(task_id, now=current)
+            _close_terminal_task_effects(store, cached_link, current)
             return cached_link
     updated = False
     already_satisfied = False
@@ -1303,8 +1314,7 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     # 终态保留历史身份但移出热索引；原文件锁内合并，避免并发任务索引互相覆盖。
     indexed_thread = store.update_thread_index(link.thread_id, task_id, link.status, current)
     sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
-    if str(link.status or "").strip().lower() in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
-        store._disable_task_progress_policies(task_id, now=current)
+    _close_terminal_task_effects(store, link, current)
     return link
 
 
