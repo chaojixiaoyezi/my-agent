@@ -1244,12 +1244,17 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                     key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
                     incomplete=incomplete,
                 )
-                if fast is None and not incomplete and _ARTIFACT_OFFSETS.has_generation(key[:2], source_stat):
-                    # 同一后台构建恰在 lookup 返回后发布时，立即在同 FD 验证一次。
-                    fast = _ARTIFACT_OFFSETS.lookup(
-                        key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
-                        incomplete=incomplete,
-                    )
+                if fast is None and not incomplete:
+                    # 追加可在首个观察之后发表。重采同一个认证 FD 一次；
+                    # 成功时把此次覆盖水位交给后续正文绑定。
+                    refreshed_stat = os.fstat(handle.fileno())
+                    if (index_generation(refreshed_stat) != index_generation(source_stat)
+                            or _ARTIFACT_OFFSETS.has_generation(key[:2], refreshed_stat)):
+                        source_stat = refreshed_stat
+                        fast = _ARTIFACT_OFFSETS.lookup(
+                            key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
+                            incomplete=incomplete,
+                        )
                 if fast is not None:
                     rows = tuple(row for row in fast[0] if any(
                         str(row.get(name) or "") == ref for name in _INDEX_LITERAL_FIELDS
