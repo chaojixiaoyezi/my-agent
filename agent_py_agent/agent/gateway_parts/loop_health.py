@@ -11,6 +11,9 @@ import math
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from ..common.log_redaction import redact_sensitive_text
 from ..runtime_errors import environment_cause_fields
@@ -65,6 +68,42 @@ def evaluate_background_main_stall(snapshot: dict[str, object], *, now: float | 
     return {"background_main_progress_age_s": round(age, 3), "background_main_stalled": stalled,
             "background_main_stall_reason": "tick_wedged" if stalled else "",
             "background_main_stall_timeout_s": stall_timeout_s}
+
+
+# LLM: RF-W3：维护段分段计时。段守卫（cli/gateway_loops._run_segment）为每次段执行开一个收集作用域，段内代码用
+#   segment_stage(name) 把各阶段（candidates/read/settle/ack/cursor 等）耗时累计成毫秒；作用域外调用什么也不记、几乎零开销。
+#   只记阶段名与毫秒数，不记路径、id 或正文；慢段日志据此带出 stages=，用来分辨锁等待与真实工作量。
+_SEGMENT_STAGES: ContextVar[dict[str, float] | None] = ContextVar("gateway_segment_stages", default=None)
+
+
+# 函数用途: 为一次维护段执行开启分段计时收集，产出本段的阶段累计表（毫秒）。
+@contextmanager
+def collect_segment_stages() -> Iterator[dict[str, float]]:
+    stages: dict[str, float] = {}
+    token = _SEGMENT_STAGES.set(stages)
+    try:
+        yield stages
+    finally:
+        _SEGMENT_STAGES.reset(token)
+
+
+# 函数用途: 把 with 块的耗时累计到当前维护段的某个阶段名下；不在收集作用域内时不做任何记录。
+@contextmanager
+def segment_stage(name: str) -> Iterator[None]:
+    stages = _SEGMENT_STAGES.get()
+    if stages is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        stages[name] = stages.get(name, 0.0) + (time.monotonic() - started) * 1000.0
+
+
+# 函数用途: 把阶段累计表格式化成慢日志字段（name:毫秒,…，保持首次出现顺序）。
+def format_segment_stages(stages: dict[str, float]) -> str:
+    return ",".join(f"{name}:{round(ms)}" for name, ms in stages.items())
 
 
 # LLM: 只记类型名、脱敏并截断后的消息、上下文和时间，不存异常对象（避免引用链把线程栈和 agent 留在内存里）；

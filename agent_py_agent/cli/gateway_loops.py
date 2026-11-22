@@ -69,8 +69,10 @@ from ..agent.gateway_parts.io import (
 from ..agent.gateway_parts.lease_service import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
 from ..agent.gateway_parts.loop_health import (
     DISPATCHER_STALL_TIMEOUT_SECONDS,
+    collect_segment_stages,
     evaluate_background_main_stall,
     evaluate_dispatcher_stall,
+    format_segment_stages,
     loop_health,
 )
 from ..agent.gateway_parts.multiprocess_curator_accounting import (
@@ -1297,12 +1299,20 @@ class _RequestDispatcher:
         cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
         return max(cadence, delay)
 
+    # LLM: R28：本段异常（含 SQLITE_BUSY）在上抛给段守卫前挂上脱敏的存储类、阶段与第几次连续失败，随原循环错误打印输出。
+    # 函数用途: 历史修复车道的一步：先推进有界修复，再推进等待中的历史准备。
     def _history_repair_lane_step(self) -> float:
         backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())
         def maintain():
-            _maintain_gateway_history_repairs()
-            if "_history_wait" in self.__dict__:
-                self._history_wait.step(self.paths, self.bootstrap_agent)
+            phase = "history_repairs"
+            try:
+                _maintain_gateway_history_repairs()
+                if "_history_wait" in self.__dict__:
+                    phase = "history_wait_step"
+                    self._history_wait.step(self.paths, self.bootstrap_agent)
+            except Exception as exc:
+                _annotate_segment_failure(exc, phase=phase, attempt=backoff.consecutive_failures + 1)
+                raise
 
         delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True)
         return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
@@ -1322,8 +1332,10 @@ class _RequestDispatcher:
         started = time.monotonic()
         note_segment = loop_health.note_lane_segment if lane else loop_health.note_segment
         note_segment(site.context, None)
+        stages: dict[str, float] = {}
         try:
-            self._commit_background_segment(operation, watermark=site.context)
+            with collect_segment_stages() as stages:
+                self._commit_background_segment(operation, watermark=site.context)
         except BackgroundCommitRefused:
             raise
         except Exception as exc:
@@ -1336,11 +1348,20 @@ class _RequestDispatcher:
             elapsed = max(0.0, time.monotonic() - started)
             note_segment(site.context, elapsed * 1000.0)
             if elapsed >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
-                logging.getLogger(__name__).warning(
-                    "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d",
-                    site.context,
-                    round(elapsed * 1000),
-                )
+                # RF-W3：段内登记了阶段计时（终态投影、输入对账）时一并带出，分辨锁等待与真实工作量。
+                if stages:
+                    logging.getLogger(__name__).warning(
+                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d stages=%s",
+                        site.context,
+                        round(elapsed * 1000),
+                        format_segment_stages(stages),
+                    )
+                else:
+                    logging.getLogger(__name__).warning(
+                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d",
+                        site.context,
+                        round(elapsed * 1000),
+                    )
 
     # LLM: closing催收有界且独立于恢复退避，每拍检查硬期限；不代执行器结算，不释放claim。
     # 函数用途: 撤销超时回合的原审批等待并重发协作中断。
@@ -2606,6 +2627,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=deadline)
                 except ObservationIndexIncomplete:
                     pass
+                finally:
+                    _log_slow_prepare_operations(scheduler)
                 try:
                     ready = scheduler.ready_thread_ids(
                         now=planned_at,
@@ -5163,10 +5186,52 @@ def _positive_int(value: object) -> int:
 #   杀掉调用它的循环线程（2026-09-28 生产事故：派发线程静默退出）。打印失败只在 loop_health 记一笔（不做 IO），
 #   经 /status 与心跳可见；磁盘恢复后打印照常。
 # 函数用途: 把循环里的异常按结构化报告打印到 stderr，打印失败也不影响调用方。
+# LLM: 只从回溯取最内层 agent 层（agent_py_agent.agent.*）对象的类名作为"存储类"，车道自身的派发者帧不算；不取路径、库名、
+#   SQL 或异常正文。阶段名与连续失败次数由调用段给出；结果挂在异常私有属性上，由 _print_gateway_loop_error 合并进原
+#   结构化错误行。找不到时记 unknown；异常对象不接受属性时静默跳过，不改分类。
+# 函数用途: 给维护段异常挂上脱敏的 store_class / phase / attempt 诊断字段。
+def _annotate_segment_failure(exc: BaseException, *, phase: str, attempt: int) -> None:
+    store_class = ""
+    frame = exc.__traceback__
+    while frame is not None:
+        owner = frame.tb_frame.f_locals.get("self")
+        if owner is not None and str(getattr(type(owner), "__module__", "")).startswith("agent_py_agent.agent."):
+            store_class = type(owner).__name__
+        frame = frame.tb_next
+    safe_class = "".join(char for char in store_class if char.isascii() and (char.isalnum() or char == "_"))[:64]
+    try:
+        exc._gateway_segment_detail = {
+            "store_class": safe_class or "unknown",
+            "phase": str(phase)[:64],
+            "attempt": max(1, int(attempt)),
+        }
+    except Exception:
+        return
+
+
+# LLM: RF-W3：prepare_tick 逐步骤计时（_last_prepare_timings）里超过派发慢阈值的步骤按名字各打一行；只做观测，不改调度。
+# 函数用途: 记录一次 owner 规划里慢的准备步骤。
+def _log_slow_prepare_operations(scheduler: object) -> None:
+    timings = getattr(scheduler, "_last_prepare_timings", ())
+    if not isinstance(timings, tuple):
+        return
+    threshold_ms = _DISPATCH_SEGMENT_SLOW_LOG_SECONDS * 1000.0
+    for item in timings:
+        if not (isinstance(item, tuple) and len(item) == 2):
+            continue
+        name, elapsed_ms = item
+        if isinstance(elapsed_ms, (int, float)) and elapsed_ms >= threshold_ms:
+            logging.getLogger(__name__).warning(
+                "GATEWAY_PREPARE_OPERATION_SLOW op=%s elapsed_ms=%d", name, round(elapsed_ms))
+
+
 def _print_gateway_loop_error(context: str, worker_id: str, exc: BaseException) -> None:
     try:
         report = runtime_error_report(exc, context=context)
         report["worker_id"] = worker_id
+        detail = getattr(exc, "_gateway_segment_detail", None)
+        if isinstance(detail, dict):
+            report.update(detail)
         print("[gateway-loop-error] " + hot_json.dumps(report, ensure_ascii=False, sort_keys=True), file=sys.stderr)
     except Exception as print_exc:
         loop_health.note_print_failure(context, print_exc)

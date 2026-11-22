@@ -22,6 +22,7 @@ from .io import (
     read_json_file_report,
     write_json_file_atomic,
 )
+from .loop_health import segment_stage
 from .multiprocess_admission import PersistentAdmission
 from .multiprocess_coordinator import CoordinatorUnavailable
 from .multiprocess_drain_runtime import GatewayDrainRuntime
@@ -223,7 +224,10 @@ def reconcile_coordinator_queued_inputs(context, paths, gate, *, limit=64):
     source = _QueuedInputSource(context, paths, gate)
     summary = dict(checked=0, queued=0, consumed=0, deferred=0, errors=0, unsupported_states={})
     try:
-        for path in inputs._reconcile_receipt_paths(paths, limit=max(1, int(limit or 1))):
+        # RF-W3：阶段计时只在段守卫的收集作用域内生效（candidates/read/settle/cursor），不改对账语义与返回摘要。
+        with segment_stage("candidates"):
+            page = inputs._reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+        for path in page:
             _reconcile_input_row(source, paths, path, summary)
         return summary
     finally:
@@ -236,21 +240,24 @@ def _reconcile_input_row(source, paths, path, summary):
     advance = True
     try:
         source.require_original()
-        receipt = inputs.read_gateway_input_receipt(paths, path.stem, blocking=False)
+        with segment_stage("read"):
+            receipt = inputs.read_gateway_input_receipt(paths, path.stem, blocking=False)
         if receipt is None:
             return
         if receipt.request_id != path.stem:
             raise DataCorruptionError('gateway input receipt filename conflicts')
         summary['checked'] += 1
         if receipt.state == 'queued':
-            source.repair_queued(receipt)
+            with segment_stage("settle"):
+                source.repair_queued(receipt)
             summary['queued'] += 1
         elif receipt.state == 'consumed':
             summary['consumed'] += 1
         else:
             if receipt.transport is not None:
-                source.repair_transport_locator(receipt)
-                state = source.repair_bound(receipt)
+                with segment_stage("settle"):
+                    source.repair_transport_locator(receipt)
+                    state = source.repair_bound(receipt)
                 if state in {'queued', 'consumed'}:
                     summary[state] += 1
                     return
@@ -268,7 +275,8 @@ def _reconcile_input_row(source, paths, path, summary):
     finally:
         if advance:
             try:
-                source.commit_cursor(path)
+                with segment_stage("cursor"):
+                    source.commit_cursor(path)
             except _STOP_SCAN:
                 raise
             except Exception as exc:

@@ -45,6 +45,7 @@ from .io import (
     write_json_file_atomic,
 )
 from .logging import _report_gateway_side_effect_error, log_gateway_payload
+from .loop_health import segment_stage
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
@@ -1158,26 +1159,29 @@ def repair_gateway_terminal_projections(
     if not math.isfinite(last_full_scan_at):
         last_full_scan_at = 0.0
     full_due = full_scan or now_epoch - last_full_scan_at >= _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS
-    selected, _names = _sorted_terminal_candidates(
-        paths.terminal, directory_stamp, after=Path(previous).stem if previous else "",
-        limit=max(1, int(limit or 1)), force=full_due, paths=paths,
-    )
+    # RF-W3：阶段计时（candidates/read/settle/ack/cursor）只在段守卫的收集作用域内生效，不改投影、确认与游标语义。
+    with segment_stage("candidates"):
+        selected, _names = _sorted_terminal_candidates(
+            paths.terminal, directory_stamp, after=Path(previous).stem if previous else "",
+            limit=max(1, int(limit or 1)), force=full_due, paths=paths,
+        )
     versions = dict(_terminal_page_versions.get())
     index = RecoveryPendingIndex(paths.root)
     settlement_pending = False
     for canonical in selected:
         version = versions[canonical.stem]
-        observed_stamp = projection_file_stamp(canonical)
-        if observed_stamp == "missing":
-            _ack_terminal_projection(paths, canonical, index, version)
-            continue
-        if _terminal_projection_marker_matches(paths, canonical):
-            _ack_terminal_projection(paths, canonical, index, version)
+        with segment_stage("read"):
+            observed_stamp = projection_file_stamp(canonical)
+            marker_matches = observed_stamp != "missing" and _terminal_projection_marker_matches(paths, canonical)
+        if observed_stamp == "missing" or marker_matches:
+            with segment_stage("ack"):
+                _ack_terminal_projection(paths, canonical, index, version)
             continue
         try:
-            report = read_json_snapshot(
-                canonical, context="gateway.recovery.terminal_projector.read",
-            )
+            with segment_stage("read"):
+                report = read_json_snapshot(
+                    canonical, context="gateway.recovery.terminal_projector.read",
+                )
             if report.load_error is not None:
                 if report.load_error.get("error_type") not in {"JSONDecodeError", "ValueError", "UnicodeDecodeError"}:
                     errors.append(dict(report.load_error, path=str(canonical)))
@@ -1192,10 +1196,11 @@ def repair_gateway_terminal_projections(
             from .multiprocess_processing_recovery import recover_stale_processing
 
             context = recovery_context or _RecoveryContext(time.time(), 1, 1, False, agent, None)
-            recover_stale_processing(
-                paths, canonical, report.payload, context, _settle_committed_terminal,
-                operation_scope=gateway_terminal_cleanup_scope,
-            )
+            with segment_stage("settle"):
+                recover_stale_processing(
+                    paths, canonical, report.payload, context, _settle_committed_terminal,
+                    operation_scope=gateway_terminal_cleanup_scope,
+                )
         except Exception as exc:
             failure = runtime_error_report(
                 exc,
@@ -1223,22 +1228,24 @@ def repair_gateway_terminal_projections(
             errors.append(failure)
             continue
         projected += 1
-        acknowledged = _ack_terminal_projection(paths, canonical, index, version)
+        with segment_stage("ack"):
+            acknowledged = _ack_terminal_projection(paths, canonical, index, version)
         settlement_pending = settlement_pending or not acknowledged
-    drained, quarantined = index.terminal_work_state()
-    runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
-    _write_terminal_projection_cursor(
-        cursor_path,
-        _TerminalProjectionCursor(
-            last_name=selected[-1].name if selected else "",
-            directory_stamp=directory_stamp,
-            full_scan_at=now_epoch if full_due else last_full_scan_at,
-            caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
-            # 投影可运行队列排空不能核销隔离中的原业务欠账。
-            settlement_pending=runnable_pending or quarantined > 0,
-            quarantined=quarantined,
-        ),
-    )
+    with segment_stage("cursor"):
+        drained, quarantined = index.terminal_work_state()
+        runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
+        _write_terminal_projection_cursor(
+            cursor_path,
+            _TerminalProjectionCursor(
+                last_name=selected[-1].name if selected else "",
+                directory_stamp=directory_stamp,
+                full_scan_at=now_epoch if full_due else last_full_scan_at,
+                caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
+                # 投影可运行队列排空不能核销隔离中的原业务欠账。
+                settlement_pending=runnable_pending or quarantined > 0,
+                quarantined=quarantined,
+            ),
+        )
     return projected, errors
 
 

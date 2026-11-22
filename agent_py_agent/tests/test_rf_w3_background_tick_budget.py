@@ -1,0 +1,460 @@
+"""RF-W3 后台 tick 预算钉子测试（T3.1–T3.4 与 R28）。
+
+20-TUI 实测（2026-11-22）：Gateway 规划拍里 prepare_tick 的低频唤醒对账同步跑 unfinished_task_ids 全量扫目录，
+单拍占满 owner 窗口；慢日志只给出段名，看不出是哪个准备步骤或哪一阶段；历史修复段的 SQLITE_BUSY 只打出异常类型。
+本文件钉住：发现段只在独立执行器上跑、每个间隔一次；应用段按 retention_scan_slice_entries/ms 分片推进、
+结果与原单次全量对账逐项一致；中途异常与运行时重建都不丢不重；慢准备步骤按名字打日志；车道慢日志带阶段计时；
+历史修复段错误行带脱敏的存储类、阶段与尝试次数。全部用内存假仓库与 tmp_path，不启动 Gateway 或模型。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.conversation import input_dependencies, process_events
+from agent_py_agent.agent.conversation import runtime as conversation_runtime
+from agent_py_agent.agent.conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS
+from agent_py_agent.agent.conversation.runtime import (
+    _BackgroundSchedulerThreadLaneMixin,
+    _BackgroundSchedulerTickMixin,
+)
+from agent_py_agent.agent.gateway_parts import loop_health as loop_health_module
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.cli import gateway_loops
+
+_TASKS = 5000
+_NOW = 1000.0
+
+
+class _TickFake(_BackgroundSchedulerThreadLaneMixin, _BackgroundSchedulerTickMixin):
+    """组合两个 mixin：prepare_tick 在 ThreadLane 侧，对账方法在 Tick 侧。"""
+
+
+# 类用途: 内存 wake_queue 字条仓库：记录每次写入，语义与真实仓库一致（同任务同 kind 覆盖，cancel 清该任务全部字条）。
+class _Repo:
+    def __init__(self, rows=()) -> None:
+        self.rows: dict[tuple[str, str], dict] = {}
+        self.calls: list[tuple] = []
+        for row in rows:
+            self.rows[(row["root_task_id"], row["kind"])] = dict(row)
+
+    def wakes_need_attention(self, *, now):
+        return False
+
+    def list_pending_wakes(self, limit=1000):
+        return [dict(row) for row in list(self.rows.values())[:limit]]
+
+    def upsert_wake(self, *, root_task_id, next_due_at, kind="goal_tick", **_extra):
+        self.calls.append(("upsert", root_task_id, kind, next_due_at))
+        self.rows[(root_task_id, kind)] = {"root_task_id": root_task_id, "kind": kind, "next_due_at": next_due_at}
+
+    def cancel_wakes_for_task(self, task_id):
+        self.calls.append(("cancel", task_id))
+        for key in [key for key in self.rows if key[0] == task_id]:
+            del self.rows[key]
+
+
+# 函数用途: 合成任务关联读口：按编号给出关联、文件不存在或不可读三种结果。
+class _Links:
+    def load_report(self, task_id):
+        if task_id.startswith("gone-"):
+            return None, {"error_type": "FileNotFoundError"}
+        number = _number(task_id)
+        if number % 19 == 0 or task_id.startswith("locked-"):
+            return None, {"error_type": "PermissionError", "message": "denied"}
+        refs = ("input-ref",) if number % 17 == 0 else ()
+        return SimpleNamespace(status=THREAD_TASK_LINK_ACTIVE_STATUS, input_dependency_refs=refs), None
+
+
+def _number(task_id: str) -> int:
+    digits = "".join(char for char in task_id if char.isdigit())
+    return int(digits) if digits else 1
+
+
+def _unfinished() -> list[str]:
+    return [f"task-{index:05d}" for index in range(1, _TASKS + 1)]
+
+
+# 函数用途: 合成初始字条：部分未完成任务已有 goal_tick，另有已终结任务的旧字条与输入期限字条。
+def _seed_rows() -> list[dict]:
+    rows = [{"root_task_id": f"task-{index:05d}", "kind": "goal_tick", "next_due_at": 5.0}
+            for index in range(23, _TASKS + 1, 23)]
+    rows += [{"root_task_id": f"gone-{index:03d}", "kind": "goal_tick", "next_due_at": 5.0} for index in range(200)]
+    rows += [{"root_task_id": f"locked-{index:03d}", "kind": "task_input_deadline", "next_due_at": 5.0}
+             for index in range(40)]
+    rows += [{"root_task_id": f"gone-{index:03d}", "kind": "task_input_deadline", "next_due_at": 5.0}
+             for index in range(150, 220)]
+    return rows
+
+
+def _agent(tmp_path: Path, repo: _Repo, *, entries: int = 128, ms: int = 25) -> SimpleNamespace:
+    return SimpleNamespace(
+        home_paths=SimpleNamespace(owner_home_dir=str(tmp_path / "owner")),
+        subagents=SimpleNamespace(runtime_db=repo),
+        conversation_store=SimpleNamespace(tasks=_Links(), storage=SimpleNamespace(tasks_dir=tmp_path / "links")),
+        config=SimpleNamespace(retention_scan_slice_entries=entries, retention_scan_slice_ms=ms),
+    )
+
+
+# 函数用途: 组一个只跑唤醒对账的规划对象；其它准备步骤是空操作，目标/工作类型按编号确定。
+def _tick(agent: SimpleNamespace, *, failing: dict | None = None) -> _TickFake:
+    tick = _TickFake()
+    tick.runtime = SimpleNamespace(agent=agent)
+    tick._process_collaboration_cases = lambda **_kw: None
+    tick._enqueue_scheduler_runs = lambda **_kw: None
+    tick._reclaim_orphaned_attempts = lambda **_kw: None
+    tick._repair_completed_task_learning_wakes = lambda: None
+
+    def has_goal(task_id: str) -> bool:
+        if failing is not None and failing.get(task_id, 0) > 0:
+            failing[task_id] -= 1
+            raise OSError("controlled goal probe failure")
+        return _number(task_id) % 7 == 0
+
+    tick._task_has_active_goal = has_goal
+    tick._task_work_kind = lambda task_id: "audit" if _number(task_id) % 11 == 0 else "task"
+    return tick
+
+
+# 函数用途: 安装发现与输入依赖替身，返回记录表（发现调用的线程、补期限、依赖对账）。
+def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
+    seen = {"discovery_threads": [], "deadline": [], "dependencies": []}
+
+    def discover(owner_home, *, conversation_tasks_dir=None, deadline_out=None):
+        seen["discovery_threads"].append(threading.current_thread().name)
+        if gate is not None:
+            assert gate.wait(10.0)
+        return _unfinished()
+
+    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids", discover)
+    monkeypatch.setattr(input_dependencies, "task_has_waiting_input",
+                        lambda agent, task_id: _number(task_id) % 13 == 0)
+    monkeypatch.setattr(input_dependencies, "_schedule_input_deadline",
+                        lambda agent, task_id: seen["deadline"].append(task_id))
+    monkeypatch.setattr(input_dependencies, "reconcile_input_dependencies",
+                        lambda agent, *, task_id, now, schedule: seen["dependencies"].append((task_id, schedule)))
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda agent: None)
+    return seen
+
+
+# LLM: 冻结的旧版单次全量对账（279a7b9 runtime._reconcile_wake_queue 的三段循环逐字搬来），作为分片结果的比对基准。
+# 函数用途: 用旧算法在同一份替身数据上跑一遍，返回其写入。
+def _legacy_oracle(tick: _TickFake, agent, *, now: float) -> None:
+    from agent_py_agent.agent.conversation.input_dependencies import (
+        _schedule_input_deadline,
+        reconcile_input_dependencies,
+        task_has_waiting_input,
+    )
+
+    repo = agent.subagents.runtime_db
+    unfinished = set(owner_wake_discovery.unfinished_task_ids(Path(agent.home_paths.owner_home_dir)))
+    pending = repo.list_pending_wakes(limit=1000)
+    pending_tasks = {str(row.get("root_task_id") or "") for row in pending}
+    deadline_tasks = {str(row.get("root_task_id") or "") for row in pending
+                      if row.get("kind") == "task_input_deadline" and row.get("root_task_id")}
+    tasks_store = agent.conversation_store.tasks
+    active_input_tasks: set[str] = set()
+    for candidate_id in unfinished | deadline_tasks:
+        link, link_error = tasks_store.load_report(candidate_id)
+        if link_error:
+            if link_error.get("error_type") != "FileNotFoundError":
+                active_input_tasks.add(candidate_id)
+            continue
+        if link is not None and getattr(link, "input_dependency_refs", ()):
+            reconcile_input_dependencies(agent, task_id=candidate_id, now=now, schedule=True)
+        if link is not None and link.status == THREAD_TASK_LINK_ACTIVE_STATUS and task_has_waiting_input(
+                agent, candidate_id):
+            active_input_tasks.add(candidate_id)
+    for task_id in unfinished:
+        if task_id in active_input_tasks or task_has_waiting_input(agent, task_id):
+            _schedule_input_deadline(agent, task_id)
+            continue
+        if task_id in pending_tasks:
+            continue
+        if not tick._task_has_active_goal(task_id):
+            continue
+        if tick._task_work_kind(task_id) == "audit":
+            continue
+        repo.upsert_wake(root_task_id=task_id, next_due_at=now + conversation_runtime._TASK_RESUME_COOLDOWN_SECONDS,
+                         kind="goal_tick")
+    for row in pending:
+        tid = str(row.get("root_task_id") or "")
+        if tid and tid not in unfinished and tid not in active_input_tasks:
+            repo.cancel_wakes_for_task(tid)
+
+
+def _effects(repo: _Repo, seen: dict) -> dict:
+    return {
+        "upserts": sorted(call for call in repo.calls if call[0] == "upsert"),
+        "cancelled": sorted({call[1] for call in repo.calls if call[0] == "cancel"}),
+        "rows": sorted(repo.rows),
+        "deadline": sorted(seen["deadline"]),
+        "dependencies": sorted(seen["dependencies"]),
+    }
+
+
+# 函数用途: 以规划拍方式（带 deadline）驱动作业直到本轮对账完成，返回每拍耗时与处理候选数。
+def _drive(tick: _TickFake, *, now: float = _NOW, budget: float = 0.5, limit_seconds: float = 60.0,
+           stop_after: int | None = None) -> list[tuple[float, float, int]]:
+    calls: list[tuple[float, float, int]] = []
+    counted = {"n": 0}
+    original = tick._reconcile_wake_candidate
+
+    def counting(*args, **kwargs):
+        counted["n"] += 1
+        return original(*args, **kwargs)
+
+    tick._reconcile_wake_candidate = counting
+    started_job = False
+    give_up = time.monotonic() + limit_seconds
+    while time.monotonic() < give_up:
+        counted["n"] = 0
+        deadline = time.monotonic() + budget
+        tick.prepare_tick(now=now, include_orphan_supervision=False, deadline=deadline)
+        calls.append((deadline, time.monotonic(), counted["n"]))
+        job = tick.__dict__.get("_wake_reconcile_job")
+        started_job = started_job or job is not None
+        if counted["n"]:
+            if stop_after is not None and sum(item[2] for item in calls) >= stop_after:
+                return calls
+        if started_job and job is None:
+            return calls
+        if job is not None and job.snapshot is None:
+            time.sleep(0.002)
+    raise AssertionError("唤醒对账作业没有在时限内完成")
+
+
+def test_t3_1_sliced_reconcile_matches_legacy_oracle_within_tick_budget(tmp_path, monkeypatch):
+    oracle_repo = _Repo(_seed_rows())
+    oracle_agent = _agent(tmp_path / "oracle", oracle_repo)
+    oracle_seen = _install(monkeypatch)
+    _legacy_oracle(_tick(oracle_agent), oracle_agent, now=_NOW)
+    expected = _effects(oracle_repo, oracle_seen)
+
+    repo = _Repo(_seed_rows())
+    agent = _agent(tmp_path / "sliced", repo)
+    seen = _install(monkeypatch)
+    calls = _drive(_tick(agent))
+
+    assert _effects(repo, seen) == expected
+    assert expected["upserts"] and expected["cancelled"] and expected["deadline"] and expected["dependencies"]
+    assert seen["discovery_threads"] and all(name != threading.current_thread().name
+                                              for name in seen["discovery_threads"])
+    worked = [count for _deadline, _ended, count in calls if count]
+    assert max(worked) <= 128 and len(worked) >= (_TASKS // 128)
+    # 每拍至多越过 deadline 一个候选的工作量；替身候选是微秒级，留足调度抖动余量。
+    assert all(ended <= deadline + 0.25 for deadline, ended, _count in calls)
+
+
+def test_t3_1_time_budget_stops_between_candidates_but_always_completes_one(tmp_path, monkeypatch):
+    repo = _Repo()
+    agent = _agent(tmp_path, repo, entries=1000, ms=25)
+    _install(monkeypatch)
+    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids",
+                        lambda owner_home, **_kw: [f"task-{index:05d}" for index in range(1, 41)])
+    tick = _tick(agent)
+    original = tick._reconcile_wake_candidate
+
+    def slow_candidate(*args, **kwargs):
+        time.sleep(0.01)
+        return original(*args, **kwargs)
+
+    tick._reconcile_wake_candidate = slow_candidate
+    calls = _drive(tick, budget=0.5)
+    worked = [count for _deadline, _ended, count in calls if count]
+    assert sum(worked) == 40
+    # 25 ms 片预算、每候选≈10 ms：一片最多跑到预算后再完成一个候选。
+    assert len(worked) >= 8 and max(worked) <= 4
+    # 对账步进入时 deadline 已过（前面的热层消费用光了预算）仍推进一个候选，避免作业饿死。
+    tick2 = _tick(_agent(tmp_path / "late", _Repo()))
+    counted: list[int] = []
+    original_candidate = tick2._reconcile_wake_candidate
+
+    def counting(*args, **kwargs):
+        counted[-1] += 1
+        return original_candidate(*args, **kwargs)
+
+    tick2._reconcile_wake_candidate = counting
+    give_up = time.monotonic() + 30.0
+    while time.monotonic() < give_up:
+        counted.append(0)
+        tick2._enqueue_unfinished_task_resume_wakes(now=_NOW, deadline=time.monotonic() - 1.0)
+        job = tick2.__dict__.get("_wake_reconcile_job")
+        if job is None and sum(counted):
+            break
+        if job is not None and job.snapshot is None:
+            time.sleep(0.002)
+    assert [count for count in counted if count] == [1] * 40
+
+
+def test_t3_2_mid_slice_failure_and_runtime_restart_neither_lose_nor_duplicate(tmp_path, monkeypatch):
+    oracle_repo = _Repo(_seed_rows())
+    oracle_agent = _agent(tmp_path / "oracle", oracle_repo)
+    _install(monkeypatch)
+    _legacy_oracle(_tick(oracle_agent), oracle_agent, now=_NOW)
+    expected_rows = sorted(oracle_repo.rows)
+
+    # 中途异常：该候选本轮跳过并记日志，同片其它候选照常；下个间隔补齐，且不重复写。
+    repo = _Repo(_seed_rows())
+    agent = _agent(tmp_path / "failing", repo)
+    _install(monkeypatch)
+    failing = {"task-00042": 1}
+    tick = _tick(agent, failing=failing)
+    _drive(tick)
+    assert ("task-00042", "goal_tick") not in repo.rows
+    _drive(tick, now=_NOW + conversation_runtime._WAKE_RECONCILE_INTERVAL_SECONDS)
+    assert sorted(repo.rows) == expected_rows
+    upserted = [call[1] for call in repo.calls if call[0] == "upsert"]
+    assert len(upserted) == len(set(upserted))
+
+    # 运行时重建：游标丢失，新运行时从头再来；已写字条进入新快照，不会重复补写。
+    repo = _Repo(_seed_rows())
+    agent = _agent(tmp_path / "restart", repo, entries=64)
+    _install(monkeypatch)
+    first = _tick(agent)
+    _drive(first, stop_after=1500)
+    assert first.__dict__.get("_wake_reconcile_job") is not None
+    restarted = _tick(agent)
+    _drive(restarted)
+    assert sorted(repo.rows) == expected_rows
+    upserted = [call[1] for call in repo.calls if call[0] == "upsert"]
+    assert len(upserted) == len(set(upserted))
+
+
+def test_t3_3_discovery_never_runs_on_tick_thread_and_once_per_interval(tmp_path, monkeypatch):
+    repo = _Repo(_seed_rows())
+    agent = _agent(tmp_path, repo)
+    gate = threading.Event()
+    seen = _install(monkeypatch, gate=gate)
+    tick = _tick(agent)
+
+    # 发现段挂起期间，规划拍只轮询 done()，不阻塞也不重复提交。
+    tick.prepare_tick(now=_NOW, include_orphan_supervision=False, deadline=time.monotonic() + 0.5)
+    give_up = time.monotonic() + 10.0
+    while not seen["discovery_threads"] and time.monotonic() < give_up:
+        time.sleep(0.005)
+    for _ in range(20):
+        started = time.monotonic()
+        tick.prepare_tick(now=_NOW, include_orphan_supervision=False, deadline=time.monotonic() + 0.5)
+        # 发现段被 gate 无限挂起：若规划拍等它就永远不返回；上限只防机器繁忙时的调度抖动误报。
+        assert time.monotonic() - started < 2.0
+    assert len(seen["discovery_threads"]) == 1 and repo.calls == []
+    gate.set()
+    _drive(tick)
+    for offset in (10.0, 120.0, 299.0):
+        tick.prepare_tick(now=_NOW + offset, include_orphan_supervision=False, deadline=time.monotonic() + 0.5)
+    assert len(seen["discovery_threads"]) == 1
+    _drive(tick, now=_NOW + conversation_runtime._WAKE_RECONCILE_INTERVAL_SECONDS)
+    assert len(seen["discovery_threads"]) == 2
+    tick_thread = threading.current_thread().name
+    assert all(name != tick_thread and name.startswith("wake-reconcile-discovery")
+               for name in seen["discovery_threads"])
+
+
+def test_t3_3_direct_scheduler_without_deadline_keeps_single_pass(tmp_path, monkeypatch):
+    repo = _Repo(_seed_rows())
+    agent = _agent(tmp_path, repo)
+    seen = _install(monkeypatch)
+    tick = _tick(agent)
+    tick.prepare_tick(now=_NOW, include_orphan_supervision=False)
+    assert seen["discovery_threads"] == [threading.current_thread().name]
+    assert "_wake_reconcile_job" not in tick.__dict__ and repo.calls
+
+
+def test_t3_4_slow_prepare_operation_is_named(tmp_path, monkeypatch, caplog):
+    repo = _Repo()
+    agent = _agent(tmp_path, repo)
+    _install(monkeypatch)
+    tick = _tick(agent)
+    tick._enqueue_scheduler_runs = lambda **_kw: time.sleep(0.03)
+    monkeypatch.setattr(gateway_loops, "_DISPATCH_SEGMENT_SLOW_LOG_SECONDS", 0.02)
+
+    tick.prepare_tick(now=_NOW, include_orphan_supervision=False)
+    names = [name for name, _ms in tick._last_prepare_timings]
+    assert names == ["process_completions", "collaboration_cases", "scheduler_runs", "orphaned_attempts",
+                     "task_resume_wakes", "learning_wakes"]
+    assert dict(tick._last_prepare_timings)["scheduler_runs"] >= 30.0
+    with caplog.at_level(logging.WARNING, logger=gateway_loops.__name__):
+        gateway_loops._log_slow_prepare_operations(tick)
+    slow = [record.getMessage() for record in caplog.records if "GATEWAY_PREPARE_OPERATION_SLOW" in record.getMessage()]
+    # 机器繁忙时其它步骤也可能越过 20ms 阈值：日志须逐个点名实际越过阈值的步骤（按执行顺序），scheduler_runs 必在其中。
+    over = [name for name, elapsed_ms in tick._last_prepare_timings if elapsed_ms >= 20.0]
+    assert [line.split()[1] for line in slow] == [f"op={name}" for name in over] and "scheduler_runs" in over
+    assert all(line.startswith("GATEWAY_PREPARE_OPERATION_SLOW op=") and " elapsed_ms=" in line for line in slow)
+
+
+def _segment_dispatcher():
+    dispatcher = object.__new__(gateway_loops._RequestDispatcher)
+    dispatcher._commit_background_segment = lambda operation, watermark: operation()
+    return dispatcher
+
+
+def test_t3_4_lane_slow_line_carries_stage_timings(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(gateway_loops, "_DISPATCH_SEGMENT_SLOW_LOG_SECONDS", 0.01)
+    dispatcher = _segment_dispatcher()
+
+    def operation():
+        with loop_health_module.segment_stage("read"):
+            time.sleep(0.02)
+        with loop_health_module.segment_stage("cursor"):
+            pass
+
+    with caplog.at_level(logging.WARNING, logger=gateway_loops.__name__):
+        dispatcher._run_segment(gateway_loops._PROJECTION_SITE, gateway_loops.LoopErrorBackoff(), operation, lane=True)
+    slow = [record.getMessage() for record in caplog.records if "GATEWAY_DISPATCH_SEGMENT_SLOW" in record.getMessage()]
+    assert len(slow) == 1 and " stages=read:" in slow[0] and ",cursor:" in slow[0]
+
+    # 真实终态投影步在收集作用域内登记 candidates 与 cursor 阶段；作用域外调用不记录。
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    paths.terminal.mkdir(parents=True, exist_ok=True)
+    with loop_health_module.collect_segment_stages() as stages:
+        assert repair_gateway_terminal_projections(paths, agent=None) == (0, [])
+    assert {"candidates", "cursor"} <= set(stages)
+    with loop_health_module.segment_stage("read"):
+        pass
+
+
+def test_r28_history_repair_error_line_names_store_phase_and_attempt(tmp_path, monkeypatch, capsys):
+    # 真实 agent 层存储类的方法里抛 SQLITE_BUSY；车道自身的派发者帧不能被当成存储类。
+    def busy(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(RecoveryPendingIndex, "terminal_work_state", busy)
+    store = RecoveryPendingIndex(tmp_path / "gateway")
+    monkeypatch.setattr(gateway_loops, "_maintain_gateway_history_repairs", store.terminal_work_state)
+    dispatcher = _segment_dispatcher()
+    dispatcher.paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    dispatcher.bootstrap_agent = None
+
+    dispatcher._history_repair_lane_step()
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[gateway-loop-error] ")]
+    report = json.loads(lines[-1].removeprefix("[gateway-loop-error] "))
+    assert report["store_class"] == "RecoveryPendingIndex"
+    assert report["phase"] == "history_repairs" and report["attempt"] == 1
+    assert report["context"] == "gateway_history_repairs.tick" and report["worker_id"] == "history-repair"
+    assert "database is locked" not in json.dumps({k: report[k] for k in ("store_class", "phase", "attempt")})
+
+    dispatcher._history_wait = SimpleNamespace(step=lambda paths, agent: store.terminal_work_state())
+    monkeypatch.setattr(gateway_loops, "_maintain_gateway_history_repairs", lambda: None)
+    for _ in range(9):
+        dispatcher._history_repair_lane_step()
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[gateway-loop-error] ")]
+    report = json.loads(lines[-1].removeprefix("[gateway-loop-error] "))
+    assert report["phase"] == "history_wait_step" and report["attempt"] == 10
+
+
+@pytest.mark.parametrize("value, expected", [(0, 128), (True, 128), ("x", 128), (7, 7)])
+def test_slice_setting_falls_back_to_default_for_invalid_values(value, expected):
+    config = SimpleNamespace(retention_scan_slice_entries=value)
+    assert conversation_runtime._wake_reconcile_slice_setting(config, "retention_scan_slice_entries") == expected
