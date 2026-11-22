@@ -116,6 +116,22 @@ class PromptBuildRequest:
     # 成功准备后清空；要采集新的宿主快照须使用新的请求或显式重新安装贡献器。
     contributors: tuple[PromptContributor, ...] = ()
     clock_context_override: str | None = None
+    # RF-W5：本 run 冻结的稳定段；给出时 prepare_render_input 直接沿用，不再逐轮重读提示文件、方法目录或配置。
+    stable_sections: StablePromptSections | None = None
+
+
+# LLM: RF-W5（20-TUI P1-6）：原生缓存固定前缀（system/owner/dynamic/tool_catalog）逐 run 只算一次；同一 run 内后续轮次
+#   及由同一准备输入派生的 Compact 摘要面/容量候选共用同一对象，字节一致。run 中途改动的提示文件、方法目录或配置由下一个
+#   run 采纳（与 Skill 快照、工具目录的逐 run 冻结一致）。dynamic_parts 只供逐组件摘要诊断，不参与渲染。
+# 类用途: 冻结一次 run 的稳定提示段及其组件来源。
+@dataclass(frozen=True)
+class StablePromptSections:
+    system_prompt: str
+    owner_scope: str
+    dynamic: str
+    tool_catalog: str
+    deployment_context: str = ""
+    dynamic_parts: tuple[tuple[str, str], ...] = ()
 
 
 PromptContributor = Callable[[PromptBuildRequest], tuple[InjectionValue, ...]]
@@ -159,6 +175,8 @@ class PromptRenderInput:
     deployment_context: str = ""
     prompt_runtime_snapshots_enabled: bool = True
     clock_context: str = ""
+    # RF-W5：稳定前缀各组件的 (名称, sha256 前 16 位)，只供缓存诊断；不进入任何渲染正文。
+    stable_components: tuple[tuple[str, str], ...] = ()
 
     # LLM: 冻结调用方容器，片段包括空串和内嵌换行；不得按正文去重或猜测历史来源。
     # 函数用途: 避免准备完成后修改原注入列表影响当前请求，只有新候选可以显式替换片段。
@@ -311,27 +329,16 @@ class PromptBuilder:
     # 函数用途: 冻结材料与当前部署位置；task_local不采集Owner目录教程/开发说明，仍保留归属边界与工作区事实。
     def prepare_render_input(self, request: PromptBuildRequest) -> PromptRenderInput:
         _tools = request.tools or ToolSections()
-        from ..tooling.query_evidence import query_zero_result_guidance
-        system_prompt = request.system_prompt_override or self.config.system_prompt
-        if getattr(self.config, "enable_self_map", True) and _tools.self_map_available:
-            system_prompt += "\n\n" + SELF_MAP_GUIDANCE
-        if query_guidance := query_zero_result_guidance(self.config):
-            system_prompt += "\n\n" + query_guidance
-        if not _is_isolated_scope(request.context_scope) and self.config.assistant_progress_updates_enabled:
-            system_prompt += "\n\n" + _ASSISTANT_PROGRESS_GUIDANCE
         task_local = _is_task_local_context(request.context_scope)
         memory_text = _memory_text([] if task_local else request.memories,
                                    MemoryContextOptions(_tools.memory_inspect_tool,
                                                         str(getattr(self.config, "timezone", "") or "")))
-        owner_scope = _owner_scope_text(self)
-        if not task_local and (home_guide := _home_directory_guide(self)):
-            owner_scope += "\n\n" + home_guide
-        self_development = "" if task_local else _self_development_guide(self)
-        if self_development:
-            owner_scope += "\n\n" + self_development
-        deployment_context = _deployment_context() if self_development else ""
         persona, updates = _thread_persona_context(self, request, task_local)
-        dynamic = _dynamic_prompt_text(self, request, persona)
+        stable = request.stable_sections
+        if stable is None:
+            stable = self._stable_sections(request, persona)
+        system_prompt, owner_scope, dynamic = stable.system_prompt, stable.owner_scope, stable.dynamic
+        deployment_context = stable.deployment_context
         injection_fragments = request.inject if request.inject is not None else ()
         contributors = request.contributors
         if contributors:
@@ -354,7 +361,6 @@ class PromptBuilder:
                 clock_context = request.clock_context_override
             elif request.workspace_context_override is None:
                 clock_context = _clock_context_text(self)
-        default_tools = "# Tools\n（当前未启用工具）"
         default_recommendations = "# Recommended Tools\n（当前无候选工具详情）"
         recommendations = _tools.tool_recommendations_section or default_recommendations
         selected_skills = _selected_skill_context(self, request, task_local)
@@ -363,7 +369,7 @@ class PromptBuilder:
         prepared = PromptRenderInput(
             system_prompt=system_prompt, memory_text=memory_text, owner_scope=owner_scope,
             dynamic=dynamic, workspace_context=workspace_context, injection_fragments=injection_fragments,
-            tool_catalog=_tools.tool_catalog_section or default_tools,
+            tool_catalog=stable.tool_catalog,
             recommendations=recommendations, execution_facts=_tools.execution_facts_section,
             user_prompt=request.user_prompt, native_tool_use=_tools.native_tool_use,
             task_and_transcript=(
@@ -377,11 +383,47 @@ class PromptBuilder:
             deployment_context=deployment_context,
             prompt_runtime_snapshots_enabled=snapshots_enabled,
             clock_context=clock_context,
+            stable_components=_stable_component_digests(stable, owner_scope),
         )
         if contributors:
             request.inject = list(prepared.injection_fragments)
             request.contributors = ()
         return prepared
+
+    # LLM: RF-W5：从原 prepare_render_input 原样拆出的稳定段计算（system 软指导、owner 规则/家目录教程/开发说明、
+    #   部署事实、动态提示文件+人格+Skill/方法索引、工具目录），供 run 开头冻结一次；task_local 规则不变。
+    # 函数用途: 计算一次 run 可复用的稳定提示段。
+    def prepare_stable_sections(self, request: PromptBuildRequest) -> StablePromptSections:
+        task_local = _is_task_local_context(request.context_scope)
+        persona, _updates = _thread_persona_context(self, request, task_local)
+        return self._stable_sections(request, persona)
+
+    def _stable_sections(self, request: PromptBuildRequest, persona: list[str]) -> StablePromptSections:
+        _tools = request.tools or ToolSections()
+        from ..tooling.query_evidence import query_zero_result_guidance
+        system_prompt = request.system_prompt_override or self.config.system_prompt
+        if getattr(self.config, "enable_self_map", True) and _tools.self_map_available:
+            system_prompt += "\n\n" + SELF_MAP_GUIDANCE
+        if query_guidance := query_zero_result_guidance(self.config):
+            system_prompt += "\n\n" + query_guidance
+        if not _is_isolated_scope(request.context_scope) and self.config.assistant_progress_updates_enabled:
+            system_prompt += "\n\n" + _ASSISTANT_PROGRESS_GUIDANCE
+        task_local = _is_task_local_context(request.context_scope)
+        owner_scope = _owner_scope_text(self)
+        if not task_local and (home_guide := _home_directory_guide(self)):
+            owner_scope += "\n\n" + home_guide
+        self_development = "" if task_local else _self_development_guide(self)
+        if self_development:
+            owner_scope += "\n\n" + self_development
+        deployment_context = _deployment_context() if self_development else ""
+        dynamic_parts = _dynamic_prompt_parts(self, request, persona)
+        return StablePromptSections(
+            system_prompt=system_prompt, owner_scope=owner_scope,
+            dynamic="\n".join(chunk for _name, chunks in dynamic_parts for chunk in chunks),
+            tool_catalog=_tools.tool_catalog_section or "# Tools\n（当前未启用工具）",
+            deployment_context=deployment_context,
+            dynamic_parts=tuple((name, "\n".join(chunks)) for name, chunks in dynamic_parts),
+        )
 
     # LLM: 仅当home_context_enabled启用且存在owner路径或人格仓库时只读加载人格片段，忽略user_prompt文本内容。
     # 函数用途: 读取当前owner的AGENTS/SOUL/USER等人格与家庭上下文文本块。
@@ -416,16 +458,14 @@ def _bounded_owner_workspace_sections(
 ) -> tuple[str, str]:
     header_overhead = len("# Owner Scope\n\n\n# Workspace Context\n\n\n")
     budget = max(0, _OWNER_WORKSPACE_ENVELOPE_MAX_CHARS - header_overhead)
-    if len(owner_scope) + len(workspace_context) <= budget:
-        return owner_scope, workspace_context
-    from ..capability.persona_repository import _bounded_prompt_content
+    # RF-W5：owner 段在原生缓存固定前缀里，预算只看 workspace 是否非空，绝不随逐轮变化的 workspace 长度伸缩。
+    owner_budget = max(0, budget - (max(600, budget // 4) if workspace_context else 0))
+    if len(owner_scope) > owner_budget:
+        from ..capability.persona_repository import _bounded_prompt_content
 
-    ws_budget = min(len(workspace_context), max(600, budget // 4)) if workspace_context else 0
-    owner_budget = max(0, budget - ws_budget)
-    if len(owner_scope) <= owner_budget:
-        ws_budget = budget - len(owner_scope)
-    owner_marker = "\n[... owner scope truncated by 6000-char envelope budget ...]\n"
-    owner_scope, _ = _bounded_prompt_content(owner_scope, owner_budget, marker=owner_marker)
+        owner_marker = "\n[... owner scope truncated by 6000-char envelope budget ...]\n"
+        owner_scope, _ = _bounded_prompt_content(owner_scope, owner_budget, marker=owner_marker)
+    ws_budget = max(0, budget - len(owner_scope))
     if len(workspace_context) > ws_budget:
         marker = "\n[... workspace context truncated by 6000-char envelope budget ...]"
         head = max(0, ws_budget - len(marker))
@@ -450,6 +490,7 @@ def render_prepared_prompt(prepared: PromptRenderInput) -> str:
                 system_prompt=prepared.system_prompt, owner_scope=prepared.owner_scope,
                 dynamic=prepared.dynamic, tool_catalog=prepared.tool_catalog,
             ),
+            stable_components=prepared.stable_components,
             volatile_sections=_native_cache_volatile_sections(
                 memory_text=prepared.memory_text, tool_recommendations=prepared.recommendations,
                 workspace_context=prepared.workspace_context, injection_fragments=prepared.injection_fragments,
@@ -762,17 +803,35 @@ def _volatile_prompt_updates(prepared: PromptRenderInput) -> tuple[tuple[str, st
 # LLM: Skill 展示选择通过当前 request 传递；不影响 prompt 文件、owner 上下文和隔离范围。
 # 函数用途: 组织稳定内容，只使用准备层给出的固定人格；其它文件与名卡仍按原规则读取。
 def _dynamic_prompt_text(builder: PromptBuilder, request: PromptBuildRequest, persona: list[str]) -> str:
+    return "\n".join(chunk for _name, chunks in _dynamic_prompt_parts(builder, request, persona) for chunk in chunks)
+
+
+# LLM: RF-W5：与原 _dynamic_prompt_text 同一采集顺序（提示文件 → 人格 → Skill/方法索引），按组件分组返回，
+#   拼接字节不变；组件名只供摘要诊断。
+# 函数用途: 返回动态提示的分组片段。
+def _dynamic_prompt_parts(builder: PromptBuilder, request: PromptBuildRequest,
+                          persona: list[str]) -> tuple[tuple[str, list[str]], ...]:
     isolated = _is_task_local_context(request.context_scope)
     selected = request.tools.selected_skill_ids if request.tools else None
     if str(request.context_scope or "").strip().lower() == "isolated":
         selected = None
-    chunks = [
-        *builder.read_prompt_files(request.prompt_files, include_config=not isolated),
-        *persona,
-        *([] if isolated else _skill_context_chunks(builder, request.user_prompt, selected_skill_ids=selected,
-                                                   in_use_method_ids=request.tools.in_use_method_ids if request.tools else ())),
-    ]
-    return "\n".join(chunks)
+    skill_chunks = [] if isolated else _skill_context_chunks(
+        builder, request.user_prompt, selected_skill_ids=selected,
+        in_use_method_ids=request.tools.in_use_method_ids if request.tools else ())
+    return (
+        ("dynamic.prompt_files", list(builder.read_prompt_files(request.prompt_files, include_config=not isolated))),
+        ("dynamic.persona", list(persona)),
+        ("dynamic.skill_index", list(skill_chunks)),
+    )
+
+
+# 函数用途: 计算稳定前缀各组件的短摘要（sha256 前 16 位），最多 8 项，不含正文。
+def _stable_component_digests(stable: StablePromptSections, owner_scope: str) -> tuple[tuple[str, str], ...]:
+    import hashlib
+
+    parts = (("system_prompt", stable.system_prompt), ("owner_scope", owner_scope), *stable.dynamic_parts,
+             ("tool_catalog", stable.tool_catalog))
+    return tuple((name, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]) for name, text in parts[:8])
 
 
 # LLM: 对齐 会话运行时 core-skills：主 run 在 2% context 预算内暴露当前逐轮

@@ -224,9 +224,10 @@ def test_loader_rejects_fixed_inventory_before_io(tmp_path, monkeypatch, scope, 
     def forbidden_store(root, kind):
         raise AssertionError("fixed inventory forbidden")
 
-    # LLM: 监控入口也必须服从同一范围边界。
+    # LLM: 监控入口也必须服从同一范围边界；签名跟随 list_monitor_badges 的 allow_stale 关键字（RF-W5），
+    #   否则调用在进入替身前就以 TypeError 被候选层吞掉，禁止检查形同虚设。
     # 函数用途: 拒绝监控枚举。
-    def forbidden_monitors(owner_home, scheduler_jobs=()):
+    def forbidden_monitors(owner_home, scheduler_jobs=(), *, allow_stale=False):
         raise AssertionError("monitor inventory forbidden")
 
     monkeypatch.setattr(workspace_assets, "_store_view", forbidden_store)
@@ -256,17 +257,18 @@ def test_monitors_are_badges_not_method_parents(tmp_path, monkeypatch, refs):
     _script(agent, "solo")
     calls = []
 
-    # LLM: 通过唯一公共监控清单接口投影两代 refs，不读取绑定 raw 文件补图。
-    # 函数用途: 提供精确监控描述符并记录 owner 来源。
-    def monitors(owner_home, scheduler_jobs=()):
-        calls.append(owner_home)
+    # LLM: 通过唯一公共监控清单接口投影两代 refs，不读取绑定 raw 文件补图；提示词展示面按 RF-W5 以 allow_stale=True
+    #   沿用最后提交行，替身签名须跟随该关键字。
+    # 函数用途: 提供精确监控描述符并记录 owner 来源与展示读口径。
+    def monitors(owner_home, scheduler_jobs=(), *, allow_stale=False):
+        calls.append((owner_home, allow_stale))
         return [{"kind": "monitor", "id": "watch", "name": "watch", "summary": "inventory watch",
                  "refs": refs, "metadata": {"alias": "watch"}}]
 
     monkeypatch.setattr(monitor_adapter, "list_monitor_badges", monitors)
     descriptors = candidates.method_descriptors_for_agent(agent)
     assert next(row for row in descriptors if row["kind"] == "monitor")["refs"] == refs
-    assert calls == [agent.home_paths.owner_home_dir]
+    assert calls == [(agent.home_paths.owner_home_dir, True)]
     rows = candidates.capability_candidates(_tool_snapshot(agent), agent.current_skill_snapshot(), categories=[], skills_discoverable=True)
     assert {row["ref"] for row in rows} == {"owner:review", "script:owner:solo"}
     result = SkillSearchTool(agent).execute({"action": "search", "query": "solo"})

@@ -37,6 +37,7 @@ from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
+from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..runtime_context import ThreadLocalAgentAttribute
 from ..tooling.content_transport_policy import MAX_INLINE_WRITE_CONTENT_CHARS
 from ..tooling.runtime_contracts import ToolChoice
@@ -1821,6 +1822,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         _observe_provider_attempt,
         cache_diagnostics=True,
         previous_message_count=previous_message_count,
+        system_components=_prompt_system_components(prompt),
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
@@ -1843,7 +1845,13 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     return response
 
 
-# LLM: 与 ModelCallLedger.provider_attempt 沿用一致的 thread_id / run_id 匹配口径，
+# 函数用途: 取出结构化提示布局上的稳定前缀组件摘要（RF-W5）；非结构化提示返回空元组。
+def _prompt_system_components(prompt: object) -> tuple[tuple[str, str], ...]:
+    layout = prompt_cache_layout(prompt)
+    return tuple(layout.stable_components) if layout is not None else ()
+
+
+# LLM: 与 ModelCallLedger.provider_attempt 沿用一致的 thread_id / run_id 及同用途匹配口径，
 #   只读调用账本内上一轮已登记请求面的消息条数，不写账本也不读正文。
 # 函数用途: 取得同线程（或同 run）最近一次请求面的消息条数，供本次生成在精确边界处打检查点。
 def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
@@ -1858,10 +1866,13 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
     run_id = str(getattr(params, "run_id", "") or "")
     record_fn = getattr(ledger, "record", None)
     current = record_fn(state.call_id) if callable(record_fn) else None
+    purpose = ""
     if current is not None:
         current_meta = getattr(current, "metadata", None)
         if isinstance(current_meta, Mapping) and current_meta.get("thread_id"):
             thread_id = str(current_meta["thread_id"])
+        if isinstance(current_meta, Mapping):
+            purpose = str(current_meta.get("purpose") or "")
         if getattr(current, "run_id", ""):
             run_id = str(current.run_id)
     try:
@@ -1878,6 +1889,8 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
             if meta.get("thread_id") != thread_id:
                 continue
         elif str(getattr(item, "run_id", "") or "") != run_id:
+            continue
+        if purpose and str(meta.get("purpose") or "") != purpose:
             continue
         for key in ("request_surface", "cache_request_surface"):
             surface = meta.get(key)

@@ -961,7 +961,7 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
             self._replace(updated)
             return updated
 
-    # LLM: 物理观察允许晚于逻辑终态，但只修改 HTTP 事实及诊断；终态时钟、状态和用量不变，请求面仅按同线程或 run 比较。
+    # LLM: 物理观察允许晚于逻辑终态，但只修改 HTTP 事实及诊断；终态时钟、状态和用量不变，请求面仅按同线程或 run 且同用途比较。
     #   status=PROGRESS_STATUS 只替换该尝试的 transport 分段计时，不改状态、完成/活动时间、尝试数和事件，未知尝试忽略。
     # 函数用途: 记录真实 HTTP 尝试、传输分段计时与缓存前缀变化，保留取消后仍在退出的 worker 观察结果。
     def provider_attempt(
@@ -989,9 +989,12 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
                 from ..backends.cache_diagnostics import compare_request_surfaces
 
                 thread_id = metadata.get("thread_id")
+                # RF-W5：基线还须同一调用用途（main/decision/具体辅助用途）；当前记录没登记用途时沿用旧规则。
+                purpose = str(metadata.get("purpose") or "")
                 previous = next((item for item in reversed(self._records) if item.call_id != record.call_id
                     and item.metadata.get("request_surface")
-                    and (item.metadata.get("thread_id") == thread_id if thread_id else item.run_id == record.run_id)), None)
+                    and (item.metadata.get("thread_id") == thread_id if thread_id else item.run_id == record.run_id)
+                    and (not purpose or str(item.metadata.get("purpose") or "") == purpose)), None)
                 metadata["request_surface"] = params.request_surface
                 metadata["cache_diagnostic"] = compare_request_surfaces(
                     previous.metadata["request_surface"] if previous else {}, params.request_surface,

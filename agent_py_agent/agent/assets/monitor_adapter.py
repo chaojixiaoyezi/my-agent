@@ -142,11 +142,11 @@ def _monitor_badge(home, identifier, job):
     return _monitor_dict(home, identifier, binding or {}, job or {}, describe_version=_pinned_badge_version)
 
 
-def list_monitor_badges(owner_home):
-    """监控提示消费已核验摘要，不读取版本索引或当前资产内容。"""
+def list_monitor_badges(owner_home, *, allow_stale=False):
+    """监控提示消费已核验摘要，不读取版本索引或当前资产内容；allow_stale 只给提示词展示面沿用最后提交行。"""
     from .workspace_assets import committed_monitor_badges
 
-    return committed_monitor_badges(Path(owner_home).absolute())
+    return committed_monitor_badges(Path(owner_home).absolute(), allow_stale=allow_stale)
 
 
 # LLM: 默认查询保持只读；for_update仅锁内恢复并复制绑定，释放root后才投影/查询Store；ID校验及缺失/损坏语义不变。

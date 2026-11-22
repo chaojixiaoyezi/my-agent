@@ -173,6 +173,7 @@ def tool_loop_prompt_request(
             memory_inspect_tool=memory_inspect_tool(params.tool_runtime_snapshot, params.allowed_tools),
         ),
         clock_context_override=resolved_clock,
+        stable_sections=getattr(params, "stable_prompt_sections", None),
     )
 
 

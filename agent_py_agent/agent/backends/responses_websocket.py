@@ -52,6 +52,7 @@ from .gateway_helpers import (
     _stream_first_event_timeout,
     _stream_timeout_error,
     current_observer_previous_message_count,
+    current_observer_system_components,
     gateway_request_body,
 )
 from .gateway_request_limits import remaining_deadline_seconds, stream_deadline_phase
@@ -272,6 +273,7 @@ def _attempt_event(request: GatewayRequest, attempt: int) -> dict:
             request.payload,
             request.url,
             extra_checkpoint_positions=(prev_count,) if type(prev_count) is int and prev_count > 0 else (),
+            system_components=current_observer_system_components(),
         )
     return event
 

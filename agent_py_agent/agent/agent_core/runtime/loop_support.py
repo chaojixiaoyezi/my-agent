@@ -1079,6 +1079,7 @@ def _execute_runtime_loop_steps(agent, params: RuntimeLoopParams, *, park: bool)
             required_skill_ids=presentation.required_skill_ids,
         ),
     )
+    loop_params = _with_stable_prompt_sections(agent, loop_params)
     _queue_audit_source_provision_reply(loop_params, audit_source_provision)
     # 每个 run 独占本次参数与循环局部计数，同一 owner 的并发聊天或后台轮也不能共享。
     try:
@@ -1773,6 +1774,29 @@ def _validate_native_input_media(agent, params, protocol):
         from ...conversation.input_media import InputMediaError
 
         raise InputMediaError("当前模型档案明确不支持本次附件模态；请显式选择支持该模态的模型。")
+
+
+# LLM: RF-W5（20-TUI P1-6）：在本 run 工具目录与方法名单冻结的同一处，按首轮同一请求形状只算一次稳定提示段并挂到参数上；
+#   之后各轮及同 run 内由同一准备输入派生的 Compact 摘要面/容量候选都沿用同一对象，固定前缀字节一致。
+#   自定义 PromptBuilder 或准备失败时保持 None（逐轮旧路径），只记日志，不阻断 run。
+# 函数用途: 给本 run 参数挂上冻结的稳定提示段。
+def _with_stable_prompt_sections(agent, loop_params: ToolLoopExecuteParams) -> ToolLoopExecuteParams:
+    from ...prompting_parts.builder import PromptBuilder
+    from ...prompting_parts.thread_persona import thread_persona_scope
+    from ..tool_request_projection import tool_loop_prompt_request
+
+    builder = getattr(agent, "prompts", None)
+    if not isinstance(builder, PromptBuilder) or type(builder).build is not PromptBuilder.build:
+        return loop_params
+    try:
+        request = tool_loop_prompt_request(loop_params, runtime_injections=(), workspace_context=None,
+                                           execution_facts="")
+        request.thread_persona = thread_persona_scope(agent, loop_params)
+        sections = builder.prepare_stable_sections(request)
+    except Exception:
+        logging.getLogger(__name__).warning("PROMPT_STABLE_SECTIONS_UNAVAILABLE fallback=per_round", exc_info=True)
+        return loop_params
+    return replace(loop_params, stable_prompt_sections=sections)
 
 
 # LLM: opaque pending source沿同一invocation透传，不授权、不持久化；前台事实/渠道actor只复制宿主原值，不新增授权； Resume reconstruction has two projections: the complete owner archive restores budgets,

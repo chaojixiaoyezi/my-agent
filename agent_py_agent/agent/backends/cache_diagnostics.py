@@ -52,9 +52,17 @@ _TOOL_NAMES_SCHEMA = "tool_names.v2"
 def change_codes() -> tuple[str, ...]:
     # 含 0.0/0.1/0.2 就已报出的历史码（history_prefix_changed / history_shortened / history_appended）：
     #   它们仍可能出现在旧记录里，白名单必须收下，否则累计计数会静默丢掉这些原因。
+    #   RF-W5：system_component:<名称> 按固定组件名登记，累计计数与单次诊断共用同一白名单。
     return tuple(sorted({*("endpoint_changed", "model_changed", "system_changed", "tools_changed", "tools_names_changed", _OPTIONS_CHANGED_CODE,
                            "history_prefix_changed", "history_shortened", "history_appended"),
-                         *_PARTITION_OPTION_KEYS.values()}))
+                         *_PARTITION_OPTION_KEYS.values(),
+                         *(f"system_component:{name}" for name in SYSTEM_COMPONENT_NAMES)}))
+
+
+# RF-W5：稳定前缀可报告的组件名（固定白名单，最多 8 项）；名字之外不记录任何正文。
+#   方法索引由路由器与 Skill 索引合并渲染，计入 dynamic.skill_index，不单列。
+SYSTEM_COMPONENT_NAMES = ("system_prompt", "owner_scope", "dynamic.prompt_files", "dynamic.persona",
+                          "dynamic.skill_index", "tool_catalog")
 
 
 # LLM: 缓存miss及不支持的结构仍走原始JSON/SHA256；仅在行缓存跟踪期核对序列化前后与JSON载荷一致，拦截内层ABA改写。
@@ -258,6 +266,7 @@ def request_surface(
     endpoint: str,
     *,
     extra_checkpoint_positions: Sequence[int] = (),
+    system_components: Sequence[tuple[str, str]] = (),
 ) -> dict[str, object]:
     messages = payload.get("messages", payload.get("input", []))
     rows = messages if isinstance(messages, list) else [messages]
@@ -274,6 +283,20 @@ def request_surface(
     )
     tools = payload.get("tools", [])
     tool_names = [_extract_tool_name(tool) for tool in _iter_effective_tools(tools)]
+    components = _system_component_digests(system_components)
+    if components:
+        # RF-W5 request_surface.v3：在 v2 全部字段之上加逐组件摘要与去 cache_control 的 system 正文摘要（只有摘要）。
+        return {**_request_surface_v2(payload, endpoint, system, options, checkpoints, content_checkpoints,
+                                      rows, tools, tool_names),
+                "schema": "request_surface.v3", "system_components": components,
+                "system_text_digest": _digest(_without_cache_control_blocks(system))}
+    return _request_surface_v2(payload, endpoint, system, options, checkpoints, content_checkpoints, rows, tools,
+                               tool_names)
+
+
+# 函数用途: 组装 request_surface.v2 字段（原样保留，供 v3 复用）。
+def _request_surface_v2(payload, endpoint, system, options, checkpoints, content_checkpoints, rows, tools,
+                        tool_names) -> dict[str, object]:
     return {"schema": "request_surface.v2", "endpoint": _digest(endpoint), "model": _digest(payload.get("model")),
             "system": _digest(system), "tools": _digest(tools), "options": _digest(options),
             "tool_count": len(tool_names), "tool_names_digest": _digest(tool_names), "tool_names_schema": _TOOL_NAMES_SCHEMA,
@@ -283,6 +306,29 @@ def request_surface(
             "content_chain_schema": "message_cache_control_excluded.v1",
             "content_chain_checkpoints": content_checkpoints,
             "partial": len(rows) > _CHAIN_COVERAGE_LIMIT_COUNT}
+
+
+# 函数用途: 只保留白名单组件名与 16 位十六进制摘要，最多 8 项；其它输入一律丢弃。
+def _system_component_digests(components) -> dict[str, str]:
+    allowed = set(SYSTEM_COMPONENT_NAMES)
+    result: dict[str, str] = {}
+    for item in components or ():
+        if not (isinstance(item, (tuple, list)) and len(item) == 2):
+            continue
+        name, digest = item
+        if (name in allowed and isinstance(digest, str) and len(digest) == 16
+                and not set(digest) - set("0123456789abcdef") and len(result) < 8):
+            result[name] = digest
+    return result
+
+
+# 函数用途: 复制 system 块并去掉运输层 cache_control 标记，让"只挪了缓存断点"与正文变化分开。
+def _without_cache_control_blocks(system):
+    if isinstance(system, list):
+        return [_without_cache_control_blocks(item) for item in system]
+    if isinstance(system, dict):
+        return {key: _without_cache_control_blocks(value) for key, value in system.items() if key != "cache_control"}
+    return system
 
 
 def _without_message_cache_control(row):
@@ -350,7 +396,9 @@ def compare_request_surfaces(previous: dict, current: dict) -> dict[str, object]
     }
     if not previous:
         return {"baseline_available": False, "changes": [], "server_cache_state": "unknown", **current_tools}
-    comparable = previous.get("schema") == current.get("schema")
+    # RF-W5：v3 只在 v2 之上加组件摘要，v2/v3 互相按 v2 字段可比；组件差异只在两边都是 v3 时给出。
+    comparable = _surface_base_schema(previous) == _surface_base_schema(current)
+    component_facts = _system_component_facts(previous, current)
     changes = [key + "_changed" for key in ("endpoint", "model", "system", "tools") if previous.get(key) != current.get(key)]
     if current_tools["tool_names_comparable"] and previous.get("tool_names_digest") != current.get("tool_names_digest"):
         changes.append("tools_names_changed")
@@ -381,7 +429,25 @@ def compare_request_surfaces(previous: dict, current: dict) -> dict[str, object]
     return {"baseline_available": True, "comparable": comparable, "changes": changes,
             "shared_message_prefix": shared, "changed_block_index": divergent,
             "partial": bool(previous.get("partial") or current.get("partial") or not comparable),
-            "server_cache_state": "unknown", **current_tools, **content_facts}
+            "server_cache_state": "unknown", **current_tools, **content_facts, **component_facts}
+
+
+def _surface_base_schema(surface: dict) -> object:
+    schema = surface.get("schema")
+    return "request_surface.v2" if schema == "request_surface.v3" else schema
+
+
+# 函数用途: 两边都是 v3 时列出摘要不同（或只在一边出现）的组件名，并标出 system 变化是否只是缓存标记移动。
+def _system_component_facts(previous: dict, current: dict) -> dict[str, object]:
+    both = previous.get("schema") == current.get("schema") == "request_surface.v3"
+    old, new = previous.get("system_components"), current.get("system_components")
+    if not both or not isinstance(old, dict) or not isinstance(new, dict):
+        return {"system_components_comparable": False} if "request_surface.v3" in {
+            previous.get("schema"), current.get("schema")} else {}
+    names = sorted(name for name in set(old) | set(new) if old.get(name) != new.get(name))
+    return {"system_components_comparable": True, "system_component_changes": names,
+            "cache_control_only_system_changed": (previous.get("system") != current.get("system")
+                                                  and previous.get("system_text_digest") == current.get("system_text_digest"))}
 
 
 def _valid_content_checkpoints(surface: dict) -> bool:

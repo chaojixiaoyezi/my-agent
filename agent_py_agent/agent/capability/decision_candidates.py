@@ -82,22 +82,30 @@ def capability_candidates(snapshot, skills, *, categories: list[str], skills_dis
 
 
 # LLM: 唯一来源是已授权 Store 列表的只读覆盖；不构造可写 Store、不调用 get、不读取代码或 WORKFLOW.md。
+#   RF-W5：走展示视图（committed_catalog_view），5 秒复核超龄或批量待提交时沿用最后提交行，方法目录不再随复核窗口
+#   时有时无（20-TUI 实测 system[1] 约六成轮次翻转）；某来源层完全冷态时补一条固定占位，has_methods 不因冷热翻转。
+#   执行权威不变：scripts/workflows 工具仍按严格 AssetCatalogStale 语义。
 # 函数用途: 按 workspace 优先列出脚本和工作流描述符，保留隐藏 composition 给纯树处理。
 def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scripts', 'workflows')) -> list[dict]:
-    from ..assets.workspace_assets import (
-        AssetCatalogInitializing,
-        AssetCatalogPending,
-        WorkspaceAssetOverlay,
-    )
+    from ..assets.workspace_assets import WorkspaceAssetOverlay
 
     overlay = WorkspaceAssetOverlay(workspace_root or None, owner_home=owner_home)
     rows = []
     for name in tools:
-        try:
-            rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
-        except (AssetCatalogInitializing, AssetCatalogPending):
-            continue
+        kind = 'script' if name == 'scripts' else 'workflow'
+        view, complete = overlay.committed_catalog_view(kind)
+        rows.extend(view)
+        if not complete:
+            rows.append(_catalog_warming_descriptor(kind, name))
     return rows
+
+
+# 函数用途: 冷态目录的固定占位描述符：内容恒定、不含 owner 数据，只提示用对应工具列出方法。
+def _catalog_warming_descriptor(kind: str, tool_name: str) -> dict:
+    return {"kind": kind, "id": f"{kind}-catalog-warming", "name": f"{kind}-catalog-warming",
+            "summary": f"方法目录正在初始化（method catalog warming）；请用 {tool_name} 工具的 list 动作查看可用{kind}。",
+            "enabled": True, "tags": [], "refs": {}, "source_scope": "owner",
+            "metadata": {"catalog_placeholder": True}}
 
 
 # LLM: 技能只从 enabled_entries 的冻结字段投影，不用路径重建目录或重新读取 sidecar；准确来源覆盖附加元数据。
@@ -179,7 +187,7 @@ def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors
     if include_monitors:
         # 监控只是展示徽标；坏投影不能丢掉可用的方法或阻断模型回合。
         try:
-            rows.extend({**row, "source_scope": "owner"} for row in list_monitor_badges(owner_home))
+            rows.extend({**row, "source_scope": "owner"} for row in list_monitor_badges(owner_home, allow_stale=True))
         except (OSError, ValueError, TypeError, AssetCatalogInitializing):
             pass
     return rows

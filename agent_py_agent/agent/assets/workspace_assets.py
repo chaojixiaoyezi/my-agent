@@ -297,7 +297,7 @@ def _catalog_is_current(root, entry, stamp, *, kind):
             and saved[1][:2] == stamp[1][:2] and asset_writer_holds_generation(root, saved[2]))
 
 
-def _committed_catalog_rows(root, kind, stamp):
+def _committed_catalog_rows(root, kind, stamp, *, allow_stale=False):
     if stamp[1] is None:
         return ()
     entry = _catalog_entry(root, kind)
@@ -305,12 +305,34 @@ def _committed_catalog_rows(root, kind, stamp):
         return entry[1]
     _request_catalog_refresh(root, kind)
     if entry is not None:
+        if allow_stale:
+            return entry[1]
         raise AssetCatalogStale()
     raise AssetCatalogInitializing()
 
 
-def committed_monitor_badges(root):
-    rows = _committed_catalog_rows(root, 'monitor', _monitor_catalog_stamp(root))
+# LLM: RF-W5（20-TUI P1-6 根因）：提示词展示读不能随 5 秒复核窗口抖动。已有提交条目但未通过当前核验（超龄、来源戳变化）
+#   或批量事务未提交时，返回最后一次已提交的行并照常请求后台刷新；完全没有条目才算冷态（抛 AssetCatalogInitializing）。
+#   只给展示用；脚本/工作流工具执行仍走 catalog_assets 的严格 AssetCatalogStale/Pending 语义。
+# 函数用途: 读一个来源根的已提交目录行，供展示面使用，不因复核超龄而丢行。
+def _committed_display_rows(root, kind, stamp_reader):
+    try:
+        stamp = stamp_reader(root)
+    except AssetCatalogPending:
+        entry = _catalog_entry(root, kind)
+        if entry is not None:
+            return entry[1]
+        if kind != 'monitor' and _directory_stamp(root, (kind + 's',)) is None:
+            return ()  # 与无待提交批量时同口径：集合目录不存在，已提交真相就是空，不算冷态。
+        raise AssetCatalogInitializing() from None
+    return _committed_catalog_rows(root, kind, stamp, allow_stale=True)
+
+
+def committed_monitor_badges(root, *, allow_stale=False):
+    if allow_stale:
+        rows = _committed_display_rows(root, 'monitor', _monitor_catalog_stamp)
+    else:
+        rows = _committed_catalog_rows(root, 'monitor', _monitor_catalog_stamp(root))
     return [_catalog_row(row) for row in rows[:_CATALOG_PAGE_ROWS]]
 
 
@@ -531,17 +553,35 @@ class WorkspaceAssetOverlay:
 
     def catalog_assets(self, asset_kind):
         """只读取一页已提交脱敏目录，冷态由独立有界后台读者初始化。"""
+        return self._catalog_page(asset_kind, allow_stale=False)[0]
+
+    # LLM: RF-W5 展示视图：与 catalog_assets 同一来源层与遮蔽顺序，但已提交条目超龄/待批量时沿用最后提交行；
+    #   某一层完全没有条目（冷态）时跳过该层并把 complete 置 False，由调用方决定占位。只读，不构造可写 Store。
+    # 函数用途: 返回 (目录行, 是否所有来源层都已有提交条目)。
+    def committed_catalog_view(self, asset_kind):
+        return self._catalog_page(asset_kind, allow_stale=True)
+
+    def _catalog_page(self, asset_kind, *, allow_stale):
         if asset_kind not in _CATALOG_KINDS:
             raise ValueError('未知资产kind')
         found = {}
+        complete = True
         for root, layer in self._layers():
-            rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
+            if allow_stale:
+                try:
+                    rows = _committed_display_rows(root, asset_kind, lambda path: _catalog_stamp(path, asset_kind))
+                except AssetCatalogInitializing:
+                    complete = False
+                    continue
+            else:
+                rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
             for row in rows[:_CATALOG_PAGE_ROWS]:
                 if row['id'] not in found:
                     found[row['id']] = row, layer
             if len(found) > _CATALOG_PAGE_ROWS:
                 found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
-        return [_project(_catalog_row(found[key][0]), found[key][1], self.workspace_root) for key in sorted(found)]
+        rows = [_project(_catalog_row(found[key][0]), found[key][1], self.workspace_root) for key in sorted(found)]
+        return rows, complete
 
     # LLM: 规则合并按低到高顺序保留全部正文，项目根AGENTS及.agent/AGENTS均参与；正文不是文件权限。
     # 函数用途: 返回规则来源、有界正文与路径，供会话人格快照入口显式使用。

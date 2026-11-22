@@ -241,10 +241,13 @@ def provider_attempt_observer(
     cache_diagnostics: bool = False,
     transport_timing: bool = False,
     previous_message_count: int | None = None,
+    system_components: tuple[tuple[str, str], ...] = (),
 ):
     """Observe physical inference HTTP attempts in the current provider thread."""
 
     previous = getattr(_PROVIDER_ATTEMPT_OBSERVER, "callback", None)
+    previous_components = getattr(_PROVIDER_ATTEMPT_OBSERVER, "system_components", ())
+    _PROVIDER_ATTEMPT_OBSERVER.system_components = tuple(system_components or ())
     previous_diagnostics = getattr(_PROVIDER_ATTEMPT_OBSERVER, "cache_diagnostics", False)
     previous_timing = getattr(_PROVIDER_ATTEMPT_OBSERVER, "transport_timing", False)
     previous_prev_count = getattr(_PROVIDER_ATTEMPT_OBSERVER, "previous_message_count", None)
@@ -255,6 +258,7 @@ def provider_attempt_observer(
     try:
         yield
     finally:
+        _PROVIDER_ATTEMPT_OBSERVER.system_components = previous_components
         _PROVIDER_ATTEMPT_OBSERVER.cache_diagnostics = previous_diagnostics
         _PROVIDER_ATTEMPT_OBSERVER.transport_timing = previous_timing
         if previous_prev_count is None:
@@ -277,6 +281,12 @@ def provider_attempt_observer(
 def current_observer_previous_message_count() -> int | None:
     value = getattr(_PROVIDER_ATTEMPT_OBSERVER, "previous_message_count", None)
     return value if type(value) is int and value > 0 else None
+
+
+# 函数用途: 读取当前 provider 线程观察者携带的稳定前缀组件摘要（RF-W5，供 request_surface.v3）。
+def current_observer_system_components() -> tuple[tuple[str, str], ...]:
+    value = getattr(_PROVIDER_ATTEMPT_OBSERVER, "system_components", ())
+    return value if isinstance(value, tuple) else ()
 
 
 # LLM: timing 只在观察者开启分段计时时非空，事件附当前快照；回调异常一律吞掉，观测永远不能改变请求结果。
@@ -841,6 +851,7 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
             request.payload,
             request.url,
             extra_checkpoint_positions=(prev_count,) if type(prev_count) is int and prev_count > 0 else (),
+            system_components=current_observer_system_components(),
         )
     _admit_provider_attempt(base_event)
     timing = _attempt_timing(base_event, req)

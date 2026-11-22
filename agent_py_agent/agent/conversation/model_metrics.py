@@ -51,6 +51,12 @@ def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, 
             if code == "history_prefix_changed" and cache_control_only:
                 continue
             counts[code] = counts.get(code, 0) + 1
+    # RF-W5：两边都是 request_surface.v3 时，逐组件变化计为 system_component:<名称>（同一白名单）。
+    components = diagnostic.get("system_component_changes") if isinstance(diagnostic, Mapping) else None
+    for name in components if isinstance(components, list) else []:
+        code = f"system_component:{name}" if isinstance(name, str) else ""
+        if code in allowed:
+            counts[code] = counts.get(code, 0) + 1
     return counts
 
 
