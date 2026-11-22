@@ -83,10 +83,11 @@ def case(tmp_path, monkeypatch):
 
 # LLM: 真实宿主轮创建并结算准确 attempt；目标和输入经过真实 runtime/handler。
 # 函数用途: 调用与生产相同的定时工具入口。
-def _execute(case, *, request_id='r2-first', target=None):
+def _execute(case, *, request_id='r2-first', target=None, workdir=None):
     return _execute_target_tool(case.agent, RunParams(request_id=request_id,
         run_id=request_id, task_id=request_id,
-        root_user_prompt='固定脚本执行', source='scheduler_tool'), target or case.target)
+        root_user_prompt='固定脚本执行', source='scheduler_tool',
+        write_boundary={'execution_cwd': str(workdir)} if workdir else None), target or case.target)
 
 
 # LLM: 此反例保留旧生产绑定顺序；缺失或非法当前存储身份不能被相同执行引用重新授权。
@@ -259,7 +260,7 @@ def test_workspace_shadow_cannot_consume_owner_history_pin(case):
     assert workspace is not None
     case.store.save_script(case.descriptor, SOURCE.replace('1', '9'), target_scope='workspace')
     assert case.store.get_script('binding')['source_scope'] == 'workspace'
-    execution, output = _execute(case)
+    execution, output = _execute(case, workdir=workspace)
     data = json.loads(output)
     assert not execution.result.ok and data['error_code'] == 'SCRIPT_REVISION_DRIFT', data
     assert not case.calls and not case.processes
