@@ -299,7 +299,8 @@ def _recover_one_processing_request(
         with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
             if not acquired:
                 return ""
-            action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
+            with gateway_terminal_cleanup_scope():
+                action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
             if action == "archived":
                 reap_terminal_closeout(paths, payload)
             return action
@@ -514,8 +515,10 @@ def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
             or type(proof.get("acknowledged")) is not bool
             or not isinstance(proof.get("terminal_response"), dict)
             or proof["terminal_response"].get("id") != rid
-            or ("terminal_response" in payload and not _same_terminal_response(
-                paths, rid, payload["terminal_response"], proof["terminal_response"]))
+            or ("terminal_response" in payload
+                and not _same_terminal_response(None, rid, payload["terminal_response"], proof["terminal_response"])
+                and not (_terminal_lease_matches(payload, proof) and _same_terminal_response(
+                    paths, rid, payload["terminal_response"], proof["terminal_response"])))
             or type(proof.get("snapshot_pending", False)) is not bool
             or (proof.get("snapshot_pending") is True and proof["acknowledged"])
             or not isinstance(proof.get("requests"), dict)
@@ -531,10 +534,10 @@ def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
                 or boundary.get("scope") != _capability_selection_scope(proof)
                 or not isinstance(boundary.get("children"), dict)
                 or (proof.get("snapshot_pending") and proof["requests"])):
-            raise DataCorruptionError("gateway capability selection boundary unavailable")
+            raise _TerminalAuthorityCorruption("gateway capability selection boundary unavailable")
         for run_id, metadata in boundary["children"].items():
             if not isinstance(metadata, dict):
-                raise DataCorruptionError("gateway capability selection metadata unavailable")
+                raise _TerminalAuthorityCorruption("gateway capability selection metadata unavailable")
             count, indices = metadata.get("request_count"), metadata.get("open_indices")
             has_descendant_root = "root_id" in metadata
             expected_parent = proof["parent_task_id"]
@@ -557,12 +560,12 @@ def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
                     or len(indices) != len(set(indices))
                     or type(metadata.get("request_prefix_sha256")) is not str
                     or len(metadata["request_prefix_sha256"]) != 64):
-                raise DataCorruptionError("gateway capability selection metadata unavailable")
+                raise _TerminalAuthorityCorruption("gateway capability selection metadata unavailable")
         if not proof.get("snapshot_pending") and (
                 proof["requests"].keys() != boundary["children"].keys()
                 or any(len(ids) != len(boundary["children"][run_id]["open_indices"])
                        for run_id, ids in proof["requests"].items())):
-            raise DataCorruptionError("gateway capability selected set changed")
+            raise _TerminalAuthorityCorruption("gateway capability selected set changed")
     return proof
 
 
@@ -677,6 +680,21 @@ def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=N
     return dict(payload, capability_closeout=proof)
 
 
+def _terminal_recovery_owner_id(payload, agent):
+    from .multiprocess_processing_recovery import current_processing_recovery
+
+    source = current_processing_recovery()
+    if source is not None:
+        return source.home.owner_id
+    if agent is None:
+        return None
+    from ..user_space.owner_resolver import resolve_owner_home
+    from .request_worker import _resolve_request_owner_identity
+
+    owner = _resolve_request_owner_identity(agent, payload)
+    return resolve_owner_home(agent.home_paths.root, owner).owner_id
+
+
 def _capability_closeout_pending(payload):
     proof = payload.get("capability_closeout")
     return proof is not None and (not isinstance(proof, dict) or proof.get("acknowledged") is not True)
@@ -730,13 +748,24 @@ def _recover_committed_terminal_processing(
             raise _TerminalAuthorityCorruption(
                 f"gateway terminal archive is incomplete: {request_id}"
             )
+        try:
+            validated_gateway_request_fingerprint(terminal_payload, request_id)
+        except DataCorruptionError as error:
+            raise _TerminalAuthorityCorruption(f"gateway terminal request fingerprint conflicts: {request_id}") from error
         proof = _validated_capability_closeout(terminal_payload, paths=paths)
         if proof is not None and terminal_response != proof["terminal_response"]:
-            # 旧 v1 只迁移已核实的派生 chunk 字段。原 proof/hash 与 commit token 保持原值。
+            # 只在原 owner 核实后迁移旧 v1 的派生字段。原 proof/hash 与 commit token 保持原值。
+            owner_id = _terminal_recovery_owner_id(terminal_payload, agent)
+            if owner_id is None:
+                raise BlockingIOError("gateway terminal chunk migration awaits the original owner")
+            if proof["owner_id"] != owner_id:
+                raise _TerminalAuthorityCorruption("gateway terminal chunk migration owner differs from original owner")
             terminal_response = dict(proof["terminal_response"])
             terminal_payload = dict(terminal_payload, terminal_response=terminal_response)
-            write_json_file_atomic(canonical if canonical_committed else request_path,
-                                   terminal_payload, durability="terminal" if canonical_committed else "state")
+            # 封存段中的旧文件仍是原权威，只在本轮内解释其派生字段。
+            if not canonical_committed or canonical.is_file():
+                write_json_file_atomic(canonical if canonical_committed else request_path,
+                                       terminal_payload, durability="terminal" if canonical_committed else "state")
         conversation_store = _recovery_conversation_store(agent, terminal_payload)
         terminal_payload, settlement_ok = _settle_recovered_guidance(
             request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
@@ -1089,7 +1118,8 @@ def repair_gateway_terminal_projections(
             from .multiprocess_processing_recovery import recover_stale_processing
 
             context = recovery_context or _RecoveryContext(time.time(), 1, 1, False, agent, None)
-            recover_stale_processing(paths, canonical, report.payload, context, _settle_committed_terminal)
+            with gateway_terminal_cleanup_scope():
+                recover_stale_processing(paths, canonical, report.payload, context, _settle_committed_terminal)
         except Exception as exc:
             failure = runtime_error_report(
                 exc,
@@ -1367,6 +1397,9 @@ class ProviderTransientResume:
     deadline_at: float = 0.0
     expected_execution_attempt_id: str = ""
     expected_lease_epoch: int = 0
+    logical_call_id: str = ""
+    episode_generation: int = 0
+    admission_deferred: bool = False
 
 
 # LLM: 供应商临时故障的回合级重排：请求保留同一身份写回 inbox（status=pending、priority=recovery、
@@ -1465,6 +1498,56 @@ def provider_retry_recovery_times(payload: dict) -> tuple[float, float | None]:
     return first_failed, float(deadline) if first_failed or deadline else None
 
 
+def provider_retry_episode(payload: dict) -> dict | None:
+    marker = payload.get("active_turn_recovery")
+    if (not isinstance(marker, dict) or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or marker.get("request_id") != payload.get("id")):
+        return None
+    logical_call_id = marker.get("provider_logical_call_id")
+    generation = marker.get("provider_episode_generation")
+    if logical_call_id is None and generation is None:
+        return None
+    if (not isinstance(logical_call_id, str) or not logical_call_id or len(logical_call_id) > 128
+            or type(generation) is not int or generation <= 0):
+        raise DataCorruptionError("invalid persisted provider retry episode identity")
+    first_failed_at, deadline_at = provider_retry_recovery_times(payload)
+    return {"logical_call_id": logical_call_id, "episode_generation": generation,
+            "first_failed_at": first_failed_at, "deadline_at": deadline_at,
+            "resume_count": provider_resume_count(payload)}
+
+
+def acknowledge_provider_retry_episode(paths, processing_path, request_id, *, execution_attempt_id,
+                                       lease_epoch, logical_call_id, episode_generation) -> bool:
+    """已落盘的成功只能结束当前执行代次内匹配的供应商失败期。"""
+    from .request_binding import GatewayActiveTurnTransition
+
+    if processing_path != paths.processing / f"{request_id}.json":
+        return False
+    transition = GatewayActiveTurnTransition(processing_path, request_id, execution_attempt_id)
+    try:
+        with transition.scope("acknowledge") as current:
+            episode = provider_retry_episode(current)
+            marker = current.get("active_turn_recovery")
+            if current.get("lease_epoch") != lease_epoch or not isinstance(marker, dict):
+                return False
+            if episode is None:
+                first_failed, deadline = provider_retry_recovery_times(current)
+                if ((logical_call_id, episode_generation) != ("", 0) or marker.get("request_id") != request_id
+                        or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+                        or not (first_failed or deadline or provider_resume_count(current))):
+                    return False
+            elif (episode["logical_call_id"], episode["episode_generation"]) != (logical_call_id, episode_generation):
+                return False
+            marker = dict(marker)
+            for field in ("provider_logical_call_id", "provider_episode_generation",
+                          "provider_first_failed_at", "provider_retry_deadline_at", "provider_resume_count"):
+                marker.pop(field, None)
+            write_json_file_atomic(processing_path, dict(current, active_turn_recovery=marker), durability="state")
+            return True
+    except InterruptedError:
+        return False
+
+
 def _valid_provider_retry_time(value) -> float:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
@@ -1480,12 +1563,29 @@ def _provider_transient_requeued_payload(
 ) -> dict:
     now = time.time()
     first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
-    if not first_failed_at:
-        first_failed_at = min(now, _valid_provider_retry_time(resume.first_failed_at))
-    if deadline_at is None:
-        deadline_at = _valid_provider_retry_time(resume.deadline_at)
-    due = max(now + _provider_transient_resume_delay(resume.resume_count),
-              _valid_provider_retry_time(resume.not_before_at))
+    episode = provider_retry_episode(fresh)
+    if resume.logical_call_id or resume.episode_generation:
+        identity = (resume.logical_call_id, resume.episode_generation)
+        if not isinstance(identity[0], str) or not identity[0] or len(identity[0]) > 128 or type(identity[1]) is not int or identity[1] <= 0:
+            raise DataCorruptionError("invalid provider retry episode identity")
+        if episode is not None and identity != (episode["logical_call_id"], episode["episode_generation"]):
+            raise DataCorruptionError("original provider retry episode requires success acknowledgement")
+    elif episode is not None:
+        raise DataCorruptionError("provider retry update is missing the active episode identity")
+    if type(resume.admission_deferred) is not bool:
+        raise DataCorruptionError("invalid provider retry admission-deferred flag")
+    if resume.admission_deferred:
+        if not resume.logical_call_id or resume.resume_count != provider_resume_count(fresh):
+            raise DataCorruptionError("provider admission deferral cannot advance the retry episode")
+        due = max(now, _valid_provider_retry_time(resume.not_before_at))
+        deadline_at = deadline_at or 0.0
+    else:
+        if not first_failed_at:
+            first_failed_at = min(now, _valid_provider_retry_time(resume.first_failed_at))
+        if deadline_at is None:
+            deadline_at = _valid_provider_retry_time(resume.deadline_at)
+        due = max(now + _provider_transient_resume_delay(resume.resume_count),
+                  _valid_provider_retry_time(resume.not_before_at))
     requeued = dict(fresh)
     requeued.update(
         {
@@ -1514,6 +1614,10 @@ def _provider_transient_requeued_payload(
             },
         }
     )
+    if resume.logical_call_id:
+        requeued["active_turn_recovery"].update(
+            provider_logical_call_id=resume.logical_call_id, provider_episode_generation=resume.episode_generation,
+        )
     if isinstance(fresh.get("route"), dict) and dead_attempt_id:
         requeued["queue_transport_source"] = {
             "schema_version": "gateway_queue_transport_source.v1",
@@ -1584,6 +1688,9 @@ def _active_turn_recovery_marker(
         marker["provider_first_failed_at"] = first_failed_at
     if deadline_at is not None:
         marker["provider_retry_deadline_at"] = deadline_at
+    if episode := provider_retry_episode(fresh):
+        marker.update(provider_logical_call_id=episode["logical_call_id"],
+                      provider_episode_generation=episode["episode_generation"])
     if pin_identity := _provider_recovery_pin_execution(fresh):
         marker["provider_pin_execution"] = pin_identity
     return marker
@@ -1912,9 +2019,8 @@ def _same_gateway_terminal_outcome(left: dict, right: dict, *, paths=None) -> bo
                 request_id=request_id,
             )
             and (
-                left_response == right_response
-                or (all(left.get(key) == right.get(key) for key in
-                        ("execution_attempt_id", "lease_epoch", "lease_owner"))
+                _same_terminal_response(None, request_id, left_response, right_response)
+                or (_terminal_lease_matches(left, right)
                     and _same_terminal_response(paths, request_id, left_response, right_response))
             )
         )
@@ -2147,13 +2253,14 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
             raise FileNotFoundError(
                 f"gateway processing and canonical terminal request are missing: {turn_id}"
             )
+        expected_attempt = expected["expected_execution_attempt_id"]
+        expected_epoch = expected["expected_lease_epoch"]
+        if ((expected_attempt and expected_attempt != canonical_report.payload.get("execution_attempt_id"))
+                or (expected_epoch and expected_epoch != canonical_report.payload.get("lease_epoch"))):
+            raise InterruptedError(f"gateway terminal committed by another attempt: {turn_id}")
         if terminal_response is not None and not _same_terminal_response(
-            paths, turn_id, canonical_response, terminal_response,
+            paths if expected_attempt and expected_epoch else None, turn_id, canonical_response, terminal_response,
         ):
-            # LLM: 规范终态由另一执行代次（回收副本或租约过期终结）提交时，迟到旧代次只是过期认领，不是数据冲突。
-            expected_attempt = str(expected["expected_execution_attempt_id"] or "").strip()
-            if expected_attempt and expected_attempt != str(canonical_report.payload.get("execution_attempt_id") or "").strip():
-                raise InterruptedError(f"gateway terminal committed by another attempt: {turn_id}")
             raise DataCorruptionError(
                 f"gateway terminal replay conflicts with canonical outcome: {turn_id}"
             )
@@ -2318,6 +2425,15 @@ def _require_expected_gateway_execution_attempt(
 # LLM: Chunk data is a repairable terminal projection. The intended stable destination is embedded
 # before the canonical terminal commit, while the actual rename happens only after that commit.
 # 函数用途: 在封存最终答复前登记流式记录的稳定归档位置，但不提前移动文件。
+def _terminal_lease_matches(left, right) -> bool:
+    return (
+        type(left.get("lease_epoch")) is int and left["lease_epoch"] > 0
+        and all(type(left.get(key)) is str and left[key] for key in ("execution_attempt_id", "lease_owner"))
+        and all(type(right.get(key)) is type(left[key]) and right[key] == left[key]
+                for key in ("execution_attempt_id", "lease_epoch", "lease_owner"))
+    )
+
+
 def _terminal_chunk_target(paths: GatewayPaths, request_id: str, response: dict) -> Path:
     return gateway_terminal_projection_folder(paths, response) / gateway_chunk_path(paths, request_id).name
 
@@ -2463,7 +2579,73 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, te
 
 # LLM: 仅当前原执行者明确返回可重排后调用；原T/P5与精确lease CAS保护原processing→pending，非终态不释放P3或改request ID。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
-def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False):
+def _history_revision_valid(revision) -> bool:
+    return (
+        isinstance(revision, list) and len(revision) == 2
+        and all(part is None or (isinstance(part, list) and len(part) == 6
+                                and all(type(value) is int for value in part)) for part in revision)
+    )
+
+
+def _history_preparation_episode(fresh, claim, current, progress, exhausted):
+    from uuid import uuid4
+
+    thread_id = progress.get("thread_id")
+    binding = fresh.get("conversation_claim")
+    bound_thread_id = binding.get("thread_id") if isinstance(binding, dict) else None
+    if thread_id is None:
+        thread_id = bound_thread_id
+    if (thread_id is not None and (not isinstance(thread_id, str) or not thread_id)
+            or bound_thread_id is not None and thread_id != bound_thread_id):
+        raise DataCorruptionError("history preparation observation thread differs from conversation claim")
+    current = {} if current is None else current
+    if (not isinstance(current, dict) or (current and (
+            current.get("schema_version") != "gateway_history_preparation_episode.v1"
+            or current.get("request_id") != claim.request_id or current.get("thread_id") not in (None, thread_id)))):
+        raise DataCorruptionError("history preparation observation changed request or thread identity")
+    required = progress.get("required_revision")
+    if required is not None and not _history_revision_valid(required):
+        raise DataCorruptionError("invalid history preparation required_revision")
+    return {"schema_version": "gateway_history_preparation_episode.v1", "request_id": claim.request_id,
+            "episode_id": current.get("episode_id") or uuid4().hex, "thread_id": thread_id,
+            "status": "waiting" if exhausted else "active", "required_revision": required,
+            "error_code": progress.get("error_code")}
+
+
+def acknowledge_history_preparation(paths, claim, *, proof) -> bool:
+    """会话 lane 内已验证的历史覆盖可结束原请求的准备期。"""
+    from .request_binding import GatewayActiveTurnTransition
+
+    if (claim.path != paths.processing / f"{claim.request_id}.json" or not isinstance(proof, dict)
+            or proof.get("status") != "ready" or not _history_revision_valid(proof.get("required_revision"))
+            or not _history_revision_valid(proof.get("covered_revision"))
+            or proof["required_revision"] != proof["covered_revision"]):
+        return False
+    transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
+    try:
+        with transition.scope("acknowledge") as current:
+            if current.get("lease_epoch") != claim.lease_epoch or current.get("lease_owner") != claim.lease_owner:
+                return False
+            episode = current.get("history_preparation_episode")
+            binding = current.get("conversation_claim")
+            thread_id = proof.get("thread_id")
+            if (not isinstance(thread_id, str) or not thread_id or not isinstance(binding, dict)
+                    or binding.get("thread_id") != thread_id or (episode is not None and (
+                        not isinstance(episode, dict) or episode.get("request_id") != claim.request_id
+                        or episode.get("thread_id") not in (None, thread_id)))):
+                return False
+            updated = dict(current)
+            for field in ("history_preparation_episode", "history_preparation_retry_count",
+                          "history_preparation_first_deferred_at"):
+                updated.pop(field, None)
+            if updated != current:
+                write_json_file_atomic(claim.path, updated, durability="state")
+            return True
+    except InterruptedError:
+        return False
+
+
+def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False, history_preparation=None):
     from .queue_service import GatewayClaim
     from .request_binding import GatewayActiveTurnTransition
 
@@ -2478,32 +2660,47 @@ def requeue_current_processing_request(paths, claim, transition, *, not_before_a
         raise DataCorruptionError("current processing requeue identity is invalid")
     return transition("requeue", lambda: _requeue_current_processing_locked(paths, claim, not_before_at,
         preserve_priority=preserve_priority, deferred_reason=deferred_reason, conversation_store=conversation_store,
-        preserve_pin_identity=preserve_pin_identity, history_retry_limit=history_retry_limit, lane_deferred=lane_deferred))
+        preserve_pin_identity=preserve_pin_identity, history_retry_limit=history_retry_limit, lane_deferred=lane_deferred, history_preparation=history_preparation))
 
 
 
 # LLM: 原T已持有，transition已实读P5；再次核完整lease且不覆盖任何pending/terminal，异常不自动重放或制造释放回执。
 # 函数用途: 在精确执行代次仍一致时更新原运输状态并移动回pending。
-def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False):
+def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False, history_preparation=None):
     report = read_json_file_report(claim.path, context="gateway.recovery.current_requeue.read")
     fresh = report.payload
     if (report.load_error is not None or fresh.get("id") != claim.request_id
             or fresh.get("status") != "processing" or fresh.get("execution_attempt_id") != claim.execution_attempt_id
             or fresh.get("lease_epoch") != claim.lease_epoch or fresh.get("lease_owner") != claim.lease_owner):
         raise DataCorruptionError("current processing requeue lease changed")
+    outcome = fresh.get("execution_outcome")
+    if isinstance(outcome, dict) and outcome.get("status") == "unknown":
+        return False
     target = paths.inbox / claim.path.name
     # 终态未知沿原异常路径保留当前执行记录，不能重排同一请求。
     if target.exists() or gateway_terminal_exists(paths, claim.path.name):
         raise DataCorruptionError("current processing requeue target already exists")
     history_count = fresh.get("history_preparation_retry_count", 0)
+    history_episode = fresh.get("history_preparation_episode")
     if history_retry_limit:
         if type(history_count) is not int or history_count < 0:
             raise DataCorruptionError("invalid history_preparation_retry_count")
         history_first = fresh.get("history_preparation_first_deferred_at", time.time())
         if type(history_first) not in (int, float) or not math.isfinite(history_first) or history_first <= 0:
             raise DataCorruptionError("invalid history_preparation_first_deferred_at")
-        if history_count >= history_retry_limit or not_before_at >= history_first + 30.0:
+        if history_preparation is not None and not isinstance(history_preparation, dict):
+            raise DataCorruptionError("invalid history preparation observation")
+        if history_preparation is not None and history_preparation.get("status") == "failed":
             return False
+        exhausted = history_count >= history_retry_limit or not_before_at >= history_first + 30.0
+        if exhausted and history_preparation is None:
+            return False
+        if history_preparation is not None:
+            history_episode = _history_preparation_episode(
+                fresh, claim, history_episode, history_preparation, exhausted,
+            )
+        if exhausted:
+            not_before_at = max(not_before_at, time.time() + 5.0)
     retain_recovery_authority = False
     recovery = fresh.get("active_turn_recovery")
     if ((history_retry_limit or lane_deferred) and isinstance(recovery, dict)
@@ -2537,8 +2734,10 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         _finish_gateway_conversation_claim(fresh, claim.request_id, conversation_store, release_pin=False)
     requeued = dict(fresh, status="pending", not_before_at=not_before_at)
     if history_retry_limit:
-        requeued["history_preparation_retry_count"] = history_count + 1
+        requeued["history_preparation_retry_count"] = min(history_count + 1, history_retry_limit)
         requeued["history_preparation_first_deferred_at"] = history_first
+        if history_episode is not None:
+            requeued["history_preparation_episode"] = history_episode
     if not preserve_priority:
         requeued.update(priority="background", requeued_at=time.time())
     else:

@@ -1,0 +1,188 @@
+"""原终答补交和执行期锚点的本地持久往返。"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import closing
+
+from agent_py_agent.agent.gateway_parts import GatewayAskParams, gateway_paths, submit_gateway_ask
+from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_request_deadline_scope,
+    read_json_file,
+    write_json_file_atomic,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
+from agent_py_agent.agent.gateway_parts.queue_service import (
+    GatewayArchiveDisposition,
+    archive_request,
+    claim_request,
+)
+from agent_py_agent.agent.gateway_parts.recovery import (
+    ProviderTransientResume,
+    acknowledge_history_preparation,
+    acknowledge_provider_retry_episode,
+    provider_retry_episode,
+    recover_gateway_processing_requests,
+    repair_gateway_terminal_projections,
+    requeue_current_processing_request,
+    requeue_provider_transient_processing,
+)
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_binding import GatewayActiveTurnTransition
+from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
+    read_terminal_closeout,
+    retain_terminal_closeout,
+    terminal_closeout_attempt,
+)
+from agent_py_agent.tests.test_local_store_gateway_recovery import (
+    _ensure_gateway_dirs,
+    _make_recovery_agent,
+)
+
+
+def _claim(tmp_path):
+    agent = _make_recovery_agent(tmp_path)
+    paths = gateway_paths(agent)
+    _ensure_gateway_dirs(paths)
+    request_id, inbox, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="核对原请求", save=False))
+    claim = claim_request(paths, inbox)
+    assert claim is not None and request_id == claim.request_id
+    return agent, paths, claim
+
+
+def test_busy_write_ahead_index_defers_original_terminal_without_second_execution(tmp_path):
+    agent, paths, claim = _claim(tmp_path)
+    request = read_json_file(claim.path)
+    request_id = claim.request_id
+    response = {"id": request_id, "ok": True, "status": "done", "response": "原终答"}
+    retain_terminal_closeout(paths, request, response)
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal)
+    canonical = paths.terminal / claim.path.name
+    with closing(sqlite3.connect(index.path)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with gateway_request_deadline_scope(0.05, cleanup=True):
+            result = archive_request(paths, claim.path, paths.done, request_id, terminal_response=response,
+                                     expected_execution_attempt_id=claim.execution_attempt_id,
+                                     expected_lease_epoch=claim.lease_epoch)
+        assert time.monotonic() - started < 1.0
+        assert result.disposition == GatewayArchiveDisposition.RETRYABLE_IO
+        assert not canonical.exists()
+        assert read_terminal_closeout(paths, request)[1] == response
+        lock.rollback()
+    with terminal_closeout_attempt(paths, request_id, claim.execution_attempt_id) as acquired:
+        assert acquired
+        assert recover_gateway_processing_requests(paths, agent=agent)["archived"] == 0
+    assert recover_gateway_processing_requests(paths, agent=agent)["archived"] == 1
+    record = read_json_file(canonical)
+    assert record["terminal_response"] == response
+    assert record[TERMINAL_COMMIT_TOKEN]
+    assert not claim.path.exists()
+    assert read_terminal_closeout(paths, request) is None
+    assert recover_gateway_processing_requests(paths, agent=agent)["archived"] == 0
+
+
+def test_legacy_chunk_migration_keeps_proof_and_commit_token(tmp_path):
+    agent, paths, claim = _claim(tmp_path)
+    request_id = claim.request_id
+    source = gateway_chunk_path(paths, request_id)
+    source.write_text('{"seq":1}\n', encoding="utf-8")
+    response = {"id": request_id, "ok": True, "status": "done", "response": "原终答"}
+    result = archive_request(paths, claim.path, paths.done, request_id, terminal_response=response,
+                             expected_execution_attempt_id=claim.execution_attempt_id,
+                             expected_lease_epoch=claim.lease_epoch)
+    assert result.terminal_committed
+    canonical = result.terminal_path
+    original = read_json_file(canonical)
+    parent = original.get("conversation_runtime", {}).get("task_id") or request_id
+    proof = {"schema_version": "gateway_capability_closeout.v1", "request_id": request_id,
+             "owner_id": agent.home_paths.owner_id, "parent_task_id": parent,
+             "reason": "parent_turn_ended", "acknowledged": True, "requests": {}, "terminal_response": response,
+             **{key: original[key] for key in ("execution_attempt_id", "lease_epoch", "lease_owner")}}
+    chunk = paths.done / source.name
+    wrong = dict(original, capability_closeout=proof,
+                 terminal_response=dict(response, chunk_stream_path=str(paths.failed / source.name)))
+    write_json_file_atomic(canonical, wrong)
+    _, errors = repair_gateway_terminal_projections(paths, agent=agent)
+    assert errors[0]["quarantined"] is True
+    assert recover_gateway_processing_requests(paths, agent=agent)["requeued"] == 0
+    assert read_json_file(canonical)["terminal_response"] == wrong["terminal_response"]
+
+    old = dict(original, capability_closeout=proof, terminal_response=dict(response, chunk_stream_path=str(chunk)))
+    write_json_file_atomic(canonical, old)
+    for _ in range(3):
+        repaired, errors = repair_gateway_terminal_projections(paths, agent=agent)
+        assert not errors
+        if repaired:
+            break
+    assert repaired == 1
+    migrated = read_json_file(canonical)
+    assert migrated[TERMINAL_COMMIT_TOKEN] == original[TERMINAL_COMMIT_TOKEN]
+    assert migrated["capability_closeout"] == proof
+    assert migrated["terminal_response"] == response
+    assert chunk.read_text(encoding="utf-8") == '{"seq":1}\n'
+    assert read_json_file(paths.responses / claim.path.name)["chunk_stream_path"] == str(chunk)
+
+
+def test_provider_episode_admission_does_not_start_budget_and_success_clears_exact_episode(tmp_path):
+    _, paths, first = _claim(tmp_path)
+    rid = first.request_id
+    now = time.time()
+    assert requeue_provider_transient_processing(paths, first.path, rid, ProviderTransientResume(
+        0, "PROVIDER_UNAVAILABLE", not_before_at=now, expected_execution_attempt_id=first.execution_attempt_id,
+        expected_lease_epoch=first.lease_epoch, logical_call_id="model-call", episode_generation=1,
+        admission_deferred=True,
+    ))
+    pending = paths.inbox / first.path.name
+    second = claim_request(paths, pending)
+    assert second is not None
+    episode = provider_retry_episode(read_json_file(second.path))
+    assert episode == {"logical_call_id": "model-call", "episode_generation": 1,
+                       "first_failed_at": 0.0, "deadline_at": None, "resume_count": 0}
+    assert not acknowledge_provider_retry_episode(paths, second.path, rid, execution_attempt_id=first.execution_attempt_id,
+                                                 lease_epoch=first.lease_epoch, logical_call_id="model-call",
+                                                 episode_generation=1)
+    assert not acknowledge_provider_retry_episode(paths, second.path, rid, execution_attempt_id=second.execution_attempt_id,
+                                                 lease_epoch=second.lease_epoch, logical_call_id="model-call",
+                                                 episode_generation=2)
+    assert acknowledge_provider_retry_episode(paths, second.path, rid, execution_attempt_id=second.execution_attempt_id,
+                                             lease_epoch=second.lease_epoch, logical_call_id="model-call",
+                                             episode_generation=1)
+    assert provider_retry_episode(read_json_file(second.path)) is None
+
+
+def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(tmp_path):
+    _, paths, first = _claim(tmp_path)
+    rid = first.request_id
+    source = read_json_file(first.path)
+    first_deferred_at = time.time() - 45
+    write_json_file_atomic(first.path, dict(source, history_preparation_first_deferred_at=first_deferred_at))
+    transition = GatewayActiveTurnTransition(first.path, rid, first.execution_attempt_id)
+    required = [None, [1, 2, 3, 4, 5, 6]]
+    progress = {"status": "running", "thread_id": "thread-a", "required_revision": required,
+                "error_code": "GATEWAY_HISTORY_PREPARATION_PENDING"}
+    now = time.time()
+    assert requeue_current_processing_request(paths, first, transition, not_before_at=now + 0.1,
+                                               preserve_priority=True, history_retry_limit=1, history_preparation=progress)
+    pending = paths.inbox / first.path.name
+    payload = read_json_file(pending)
+    assert payload["not_before_at"] >= now + 5.0
+    assert payload["history_preparation_first_deferred_at"] == first_deferred_at
+    assert payload["history_preparation_episode"]["status"] == "waiting"
+    write_json_file_atomic(pending, dict(payload, not_before_at=now))
+    second = claim_request(paths, pending)
+    assert second is not None
+    payload = read_json_file(second.path)
+    assert payload["first_claimed_at"] == source["first_claimed_at"]
+    assert payload["history_preparation_episode"]["episode_id"]
+    write_json_file_atomic(second.path, dict(payload, conversation_claim={"thread_id": "thread-a"}))
+    proof = dict(progress, status="ready", covered_revision=required)
+    assert not acknowledge_history_preparation(paths, second, proof=dict(proof, thread_id="thread-b"))
+    assert not acknowledge_history_preparation(paths, second, proof=dict(proof, covered_revision=[None, None]))
+    assert acknowledge_history_preparation(paths, second, proof=proof)
+    result = read_json_file(second.path)
+    assert "history_preparation_episode" not in result
+    assert "history_preparation_retry_count" not in result
+    assert "history_preparation_first_deferred_at" not in result

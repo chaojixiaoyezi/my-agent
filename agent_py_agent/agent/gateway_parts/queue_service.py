@@ -497,10 +497,15 @@ def _gateway_claim_payload(payload: dict, processing_path: Path, *, paths=None, 
         created_at = float(claimed.get("created_at") or claimed.get("submitted_at") or 0)
     except (TypeError, ValueError):
         created_at = 0.0
+    ready_at = max((value for value in (created_at, claimed.get("not_before_at"), claimed.get("deferred_at"),
+                                       claimed.get("requeued_at")) if type(value) in (int, float) and 0 < value <= now),
+                   default=now)
     if created_at > 0:
         from ..observability.concurrency_metrics import record_gateway_queue_wait
 
-        record_gateway_queue_wait(now - created_at)
+        record_gateway_queue_wait(now - ready_at)
+    claimed["attempt_ready_at"] = ready_at
+    claimed.setdefault("first_claimed_at", claimed.get("lease_started_at") or now)
     claim_id = f"gateway-attempt-{uuid.uuid4().hex}"
     claimed.update(
         {
