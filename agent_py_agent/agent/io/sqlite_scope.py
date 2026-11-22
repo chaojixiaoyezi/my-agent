@@ -140,7 +140,7 @@ class _ConnectionScope:
     thread_id: int = field(default_factory=threading.get_ident)
     thread: threading.Thread = field(default_factory=threading.current_thread)
     closed: bool = field(default=False, init=False)
-    entries: dict[tuple[int, int, Path, bool], _ConnectionEntry] = field(default_factory=dict)
+    entries: dict[tuple[int, int, Path, bool | tuple], _ConnectionEntry] = field(default_factory=dict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
 
 
@@ -192,7 +192,7 @@ def _cleanup_preserving_error(cleanup: Callable[[], None], original: BaseExcepti
 
 # LLM: 先摘缓存后关闭，归还失败/文件换代都不能再次借出此项；无数据库业务写入。
 # 函数用途: 退役一个失效或清理失败的缓存连接。
-def _discard_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool]) -> None:
+def _discard_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tuple]) -> None:
     entry = scope.entries.pop(key)
     mark_runtime_connection_idle(entry.conn, True)
     _close_connection(entry.conn)
@@ -200,6 +200,18 @@ def _discard_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool]) ->
 
 # LLM: 库在同一作用域内从另一条路径移来时，源路径旧 WAL 连接也须先退出；只清理空闲项，不碰在用事务。
 # 函数用途: 新开连接前退役其它已移动/替换的缓存，避免同一 inode 同时使用两个 WAL 文件名。
+def evict_idle_scope_connection(path: Path | None) -> bool:
+    """压力只回收当前创建线程的同车道闲置项；其它作用域仍由原所有者回收。"""
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if scope is None or not _scope_owned(scope) or sqlite_pool.capacity_class() != "ordinary":
+        return False
+    for key, entry in scope.entries.items():
+        if not entry.in_use and (path is None or key[2] == path):
+            _discard_entry(scope, key)
+            return True
+    return False
+
+
 def _retire_stale_entries(scope: _ConnectionScope) -> None:
     for key, entry in tuple(scope.entries.items()):
         if not entry.in_use and _file_identity(key[2]) != entry.file_identity:
@@ -208,7 +220,7 @@ def _retire_stale_entries(scope: _ConnectionScope) -> None:
 
 # LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满（本作用域或进程级预算）或同库正在用时退回短连接。
 # 函数用途: 找到或建立本作用域可独占借用的缓存项。
-def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], connect: Callable[[], sqlite3.Connection]) -> _ConnectionEntry | None:
+def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tuple], connect: Callable[[], sqlite3.Connection]) -> _ConnectionEntry | None:
     entry = scope.entries.get(key)
     if entry is not None and entry.in_use:
         return None
@@ -237,7 +249,7 @@ def _acquire_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], co
 # LLM: 归还也先核 PID/Thread；非创建者只结束本地借用，不能操作继承连接或把创建者缓存改为空闲。
 #   原线程正常归还不提交，先前中断不能被退役 close 的后续中断覆盖。
 # 函数用途: 回滚遗留事务后标为空闲，失败连接永不复用。
-def _release_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], entry: _ConnectionEntry,
+def _release_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tuple], entry: _ConnectionEntry,
                    *, error: BaseException | None = None) -> None:
     if not _scope_owned(scope):
         return
@@ -250,7 +262,7 @@ def _release_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool], en
         # 业务捕获的语句错误也不能洗掉物理连接的失效事实。普通业务 ValueError
         # 若回滚成功仍可复用，保留既有事务契约；SQLite 异常/中断则保守退役。
         if (getattr(entry.conn, "_lease_error", None) is not None or isinstance(error, sqlite3.Error)
-                or (error is not None and not isinstance(error, Exception))):
+                or (error is not None and (isinstance(key[3], tuple) or not isinstance(error, Exception)))):
             _discard_entry(scope, key)
             return
         entry.conn.close_lease_cursors()
@@ -336,11 +348,15 @@ def sqlite_connection_reuse() -> Iterator[None]:
 @contextmanager
 def _short_connection(connect: Callable[[], sqlite3.Connection]) -> Iterator[sqlite3.Connection]:
     conn = connect()
+    original = None
     try:
         yield conn
+    except BaseException as error:
+        original = error
+        raise
     finally:
         mark_runtime_connection_idle(conn, True)
-        close_runtime_connection(conn)
+        _cleanup_preserving_error(lambda: close_runtime_connection(conn), original)
 
 
 # LLM: 租期在归还前失效，行工厂仅原创建者恢复；失效清理不覆盖业务异常，不执行SQL。
@@ -388,7 +404,7 @@ def _uncached_scope_connection(scope: _ConnectionScope, connect: Callable[[], sq
 # LLM: 启用时缓存和溢出连接都包租期，缓存归还先失效且不覆盖业务异常，默认关闭短连接不改变。
 # 函数用途: 先结束访问层，再归还物理连接或关闭溢出的短连接。
 @contextmanager
-def _scope_connection(scope: _ConnectionScope, key: tuple[int, int, Path, bool], connect: Callable[[], sqlite3.Connection]) -> Iterator[SQLiteConnectionLease]:
+def _scope_connection(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tuple], connect: Callable[[], sqlite3.Connection]) -> Iterator[SQLiteConnectionLease]:
     entry = _acquire_entry(scope, key, connect)
     if entry is None:
         with _uncached_scope_connection(scope, connect) as lease:
@@ -477,6 +493,19 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 
 
 # 已登记的工厂在初始化前持门；缓存命中复用同一物理连接，不再重入锁。
+@contextmanager
+def scoped_projection_read(path, connect, *, generation):
+    """有已建代次门才可在当前请求内复用，跨 owner/线程与过期作用域均用短连接。"""
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if generation is not None and scope is not None and _scope_owned(scope):
+        key = scope.pid, scope.thread_id, path, ("projection_read", sqlite_pool.capacity_class(), generation)
+        with _scope_connection(scope, key, connect) as conn:
+            yield conn
+        return
+    with _short_connection(connect) as conn:
+        yield conn
+
+
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection]) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理。"""

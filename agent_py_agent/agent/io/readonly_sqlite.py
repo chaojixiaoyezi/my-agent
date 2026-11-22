@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline
+from .sqlite_connection import TrackedSQLiteConnection
 
 
 def _windows_sqlite_platform():
@@ -170,82 +171,159 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
             os.close(held)
 
 
+class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
+    def _checkpoint_idle_writes(self):
+        # 只读租期只回滚、收游标，绝不能运行写端 checkpoint。
+        pass
+
+
 class ProjectionReadUnavailableError(OSError):
-    """现存投影无法只读核实；调用方应保留 unknown，不初始化或修复。"""
+    """现存投影无法只读核实；调用方保留未知，按结构化原因决定是否延期。"""
+
+    error_code = "PROJECTION_READ_UNAVAILABLE"
+    effect_scope = "projection_read"
+
+    def __init__(self, message, *, reason="unverified_read", retryable=False, effect_outcome="unknown"):
+        super().__init__(message)
+        self.reason = reason
+        self.retryable = retryable
+        self.effect_outcome = effect_outcome
+
+
+def _read_failure(exc, path, stage):
+    from ..runtime_db.recovery_guard import (
+        RuntimeDatabaseDeferred,
+        classify_sqlite_operational_error,
+    )
+
+    reason = "unverified_read"
+    retryable = False
+    if isinstance(exc, RuntimeDatabaseDeferred):
+        reason, retryable = exc.reason, exc.retryable
+    elif isinstance(exc, OSError) and exc.errno in {errno.EMFILE, errno.ENFILE}:
+        reason, retryable = "fd_open_exhausted", True
+    elif isinstance(exc, BlockingIOError):
+        reason, retryable = ("projection_generation_changed" if exc.errno == errno.EAGAIN
+                             else "projection_read_deadline"), True
+    elif isinstance(exc, FileNotFoundError):
+        reason = "projection_file_missing"
+    elif isinstance(exc, PermissionError):
+        reason = "projection_path_access_denied"
+    elif isinstance(exc, ValueError):
+        reason = "projection_path_unverified"
+    elif classify_sqlite_operational_error(exc) == "bounded_backoff":
+        reason, retryable = "sqlite_read_busy", True
+    detail = str(getattr(exc, "strerror", None) or exc)
+    detail = detail.replace(str(path), "<database>").replace(str(path.parent), "<directory>")
+    detail = " ".join(detail.split())[:160]
+    action = ("retry existing projection after backoff" if retryable
+              else "retain unknown and inspect projection read diagnostics")
+    return ProjectionReadUnavailableError(
+        f"PROJECTION_READ_UNAVAILABLE: {reason}: {type(exc).__name__}: {detail}; "
+        f"effect_scope=projection_read; effect_outcome={stage}; next_action={action}",
+        reason=reason, retryable=retryable, effect_outcome=stage,
+    )
 
 
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0,
                                stable_wal_snapshot: bool = False):
-    from .sqlite_pool import (
-        SQLITE_FDS_PER_CONNECTION_COUNT,
-        physical_sqlite_close_confirmed,
-        reserve_sqlite_connection,
+    from ..runtime_db.recovery_guard import (
+        RuntimeDatabaseDeferred,
+        classify_sqlite_operational_error,
+        guarded_runtime_connect,
+        runtime_db_recovery_pending,
     )
+    from .sqlite_pool import (
+        SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
+        check_read_cancelled,
+        reserve_readonly_sqlite_connection,
+    )
+    from .sqlite_scope import scoped_projection_read
 
-    check_io_deadline(deadline)
     path = Path(path).absolute()
-    db = None
-    capacity = None
-    closed = False
+    now = time.monotonic()
+    capacity_deadline = now + min(max(0.0, timeout), SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
+    if deadline is not None:
+        capacity_deadline = min(capacity_deadline, deadline)
+    directory_capacity = None
+    stage = "not_started"
     caller_error = False
     try:
-        directory_fds = 0 if _windows_sqlite_platform() else len(path.parent.parts)
-        capacity = reserve_sqlite_connection(path, fds=SQLITE_FDS_PER_CONNECTION_COUNT + directory_fds)
-        with _projection_directory(path, read_only=True, require_private_directory=require_private_directory) as (_parent_fd, verify):
-            # POSIX 下关闭任一同 inode 裸 FD 会释放本进程全部 SQLite record locks。
-            # 主库只能由 SQLite 打开/关闭；nofollow 检查仅用受信父链和 lstat 身份。
+        check_read_cancelled()
+        check_io_deadline(deadline)
+        if not _windows_sqlite_platform():
+            directory_capacity = reserve_readonly_sqlite_connection(
+                path, deadline=capacity_deadline, directory_fds=len(path.parent.parts),
+            )
+        with _projection_directory(path, read_only=True, require_private_directory=require_private_directory) as (parent_fd, verify):
+            if directory_capacity is not None:
+                directory_capacity.opened()
+            # 主库只由 SQLite 打开、关闭，避免 POSIX 裸 FD 关闭释放同 inode 的 SQLite 锁。
             identity = _regular_identity(path, require_owner=True)
             if identity is None:
-                raise FileNotFoundError(errno.ENOENT, 'readonly SQLite database is missing')
-            _verify_sidefiles(path)
+                raise FileNotFoundError(errno.ENOENT, "readonly SQLite database is missing")
+            generation_path = path.with_name(path.name + ".generation.lock")
+            lock_identity = _regular_identity(generation_path, require_owner=True)
+            generation_guarded = lock_identity is not None and (parent_fd is not None or os.name == "nt")
             generation = _read_wal_generation(path) if stable_wal_snapshot else None
-            verify()
-            timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else timeout
-            uri = path.as_uri() + '?mode=ro'
-            if generation is not None and generation[0]:
-                uri += '&immutable=1'
-            options = {'cached_statements': 0} if stable_wal_snapshot else {}
-            db = sqlite3.connect(uri, uri=True, timeout=timeout if blocking else 0.0, **options)
-            capacity.opened()
-            try:
+
+            def verify_read():
                 verify()
                 if _regular_identity(path, require_owner=True) != identity:
-                    raise ValueError("projection identity changed during read")
+                    raise BlockingIOError(errno.EAGAIN, "projection identity changed during read")
+                # 后到恢复意图只能阻止后续准入，已有 SH 仍证明本次读的代次。
+                # 旧库短读后若首次出现侧车，仍沿主库 identity 和 WAL 快照复核。
+                if (lock_identity is not None or stage == "not_started") and (
+                        _regular_identity(generation_path, require_owner=True) != lock_identity):
+                    raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
+                if stage == "not_started" and runtime_db_recovery_pending(path):
+                    raise RuntimeDatabaseDeferred("recovery_pending")
                 _verify_sidefiles(path)
                 if generation is not None and _read_wal_generation(path) != generation:
-                    raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL generation changed before query')
-                # Schema与SQLite数值错误分类归领域读者；适配器不抢先执行SQL，避免越过原诊断入口。
+                    raise BlockingIOError(errno.EAGAIN, "readonly SQLite WAL generation changed")
+
+            native_timeout = max(0.0, timeout) if blocking else 0.0
+
+            def connect():
+                check_io_deadline(deadline)
+                budget = native_timeout if deadline is None or not blocking else max(0.0, deadline - time.monotonic())
+                uri = path.as_uri() + "?mode=ro"
+                if generation is not None and generation[0]:
+                    uri += "&immutable=1"
+                options = {"cached_statements": 0} if stable_wal_snapshot else {}
+                return sqlite3.connect(uri, uri=True, timeout=budget, factory=_ProjectionSQLiteConnection, **options)
+
+            def open_guarded():
+                return guarded_runtime_connect(
+                    path, connect, readonly_parent_fd=parent_fd, generation_present=generation_guarded,
+                    readonly_reservation=lambda: reserve_readonly_sqlite_connection(path, deadline=capacity_deadline),
+                )
+
+            verify_read()
+            # 未创建代次侧车的旧库仍可短读，前后核验侧车缺失；只缓存已有 SH 证据的普通读。
+            cache_generation = ((lock_identity, native_timeout)
+                                if generation_guarded and not stable_wal_snapshot and deadline is None else None)
+            with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
+                check_read_cancelled()
+                verify_read()
+                check_io_deadline(deadline)
+                stage = "started"
                 try:
                     yield db
                 except BaseException:
                     caller_error = True
                     raise
+                check_read_cancelled()
                 check_io_deadline(deadline)
-                verify()
-                if _regular_identity(path, require_owner=True) != identity:
-                    raise ValueError("projection identity changed after read")
-                _verify_sidefiles(path)
-                if generation is not None and _read_wal_generation(path) != generation:
-                    raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL generation changed during query')
-            finally:
-                try:
-                    db.close()
-                finally:
-                    closed = physical_sqlite_close_confirmed(db)
+                verify_read()
+    except InterruptedError:
+        raise
     except (OSError, ValueError, sqlite3.Error) as exc:
-        if caller_error:
+        if caller_error or classify_sqlite_operational_error(exc) == "integrity_review":
             raise
-        reason = str(getattr(exc, 'strerror', None) or exc)
-        reason = reason.replace(str(path), '<database>').replace(str(path.parent), '<directory>')
-        reason = ' '.join(reason.split())[:160]
-        raise ProjectionReadUnavailableError(
-            f"PROJECTION_READ_UNAVAILABLE: {type(exc).__name__}: {reason}; effect_outcome=not_started; "
-            "next_action=retain unknown and retry existing projection later") from exc
-
-
+        raise _read_failure(exc, path, stage) from exc
     finally:
-        # 持原父 FD 链到业务退出。只有原 DB 已关闭或完全没打开才退容量票。
-        if capacity is not None and (db is None or closed):
-            capacity.release()
+        if directory_capacity is not None:
+            directory_capacity.release()

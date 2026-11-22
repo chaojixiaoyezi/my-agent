@@ -203,6 +203,10 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
             ),
             context=context,
         )
+    from .io.readonly_sqlite import ProjectionReadUnavailableError
+
+    if isinstance(exc, ProjectionReadUnavailableError):
+        return _sqlite_operational_report(exc, context=context)
     if isinstance(exc, (OSError, UnicodeError, ValueError)):
         return _report(
             exc,
@@ -272,8 +276,12 @@ def _host_stopping_report(
     return report
 
 
-def _sqlite_operational_report(exc: sqlite3.Error, *, context: str) -> dict[str, Any]:
-    from .runtime_db.recovery_guard import classify_sqlite_operational_error
+def _sqlite_operational_report(exc: BaseException, *, context: str) -> dict[str, Any]:
+    from .io.readonly_sqlite import ProjectionReadUnavailableError
+    from .runtime_db.recovery_guard import (
+        RuntimeDatabaseDeferred,
+        classify_sqlite_operational_error,
+    )
 
     classification = classify_sqlite_operational_error(exc)
     templates = {
@@ -290,8 +298,18 @@ def _sqlite_operational_report(exc: sqlite3.Error, *, context: str) -> dict[str,
             "SQLite operational cause uncertain", recoverable=False,
         ),
     }
-    report = _report(exc, templates[classification], context=context)
+    typed = isinstance(exc, (ProjectionReadUnavailableError, RuntimeDatabaseDeferred))
+    retryable = typed and exc.retryable and classification != "integrity_review"
+    template = templates[classification]
+    if retryable:
+        template = templates["bounded_backoff"]
+    elif typed and classification != "integrity_review":
+        template = templates["uncertain"]
+    report = _report(exc, template, context=context)
     report["sqlite_operational_classification"] = classification
+    if typed:
+        report.update(reason=redact_diagnostic_text(exc.reason), retryable=retryable,
+                      effect_scope=exc.effect_scope, effect_outcome=exc.effect_outcome)
     recovery = getattr(exc, "runtime_db_recovery", None)
     native_code, native_name = getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None)
     if isinstance(recovery, dict):
