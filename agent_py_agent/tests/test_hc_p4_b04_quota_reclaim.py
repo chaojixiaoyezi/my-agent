@@ -64,7 +64,7 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
             assert entered.wait(10)
             blocked = executor.submit(reclaim, home)
             count, error = blocked.result(10)
-            assert count == 0 and error.startswith("BlockingIOError:"), (count, error)
+            assert count == 0 and error.startswith("OwnerQuotaLockContention:"), (count, error)
             assert set(cache.keys()) == {live, orphan} and memory.read_bytes() == data
             after = cache_path.stat()
             assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
