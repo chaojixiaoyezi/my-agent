@@ -283,7 +283,8 @@ def read_jsonl_objects_report(path: Path, *, context: str = "json_io.read_jsonl_
     records: list[dict[str, Any]] = []
     load_errors: list[dict[str, object]] = []
     try:
-        snapshot = _read_capped_jsonl_segments(path)
+        # 冻结叶读口没有相邻路径权限，只有普通路径可查询分段旁车。
+        snapshot = _read_capped_jsonl_segments(path) if isinstance(path, Path) else None
         if snapshot is None:
             if not path.exists():
                 return JsonlObjectsReadReport([], [])
