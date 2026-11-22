@@ -135,8 +135,7 @@ def test_round_continues_with_full_tool_results_without_replaying_writes(tmp_pat
             if index <= 2:
                 return ModelResponse("", self.name, tool_use_blocks=[{
                     "id": f"write-{index}", "name": "write_file",
-                    "input": {"path": str(tmp_path / f"effect-{index}.txt"),
-                              "content": f"original committed effect {index}"},
+                    "input": {"path": f"effect-{index}.txt", "content": f"original committed effect {index}"},
                 }])
             return ModelResponse("两次文件写入完成。", self.name, stop_reason="end_turn")
 
@@ -144,6 +143,8 @@ def test_round_continues_with_full_tool_results_without_replaying_writes(tmp_pat
                                    model_context_window_tokens=100_000, auto_save_memory=False), tmp_path)
     backend = NativeBackend()
     agent.backend = backend
+    cwd = agent.effective_workspace_root.resolve()
+    assert cwd.is_relative_to(tmp_path.resolve())
     exhausted = compact.CompactAttemptBudget(0, {"cached": 1, "auxiliary": 1}, empty_count=2)
     failures = []
 
@@ -154,13 +155,17 @@ def test_round_continues_with_full_tool_results_without_replaying_writes(tmp_pat
         return None
 
     monkeypatch.setattr(service, "_prepare_native_compact_plan", prepare)
-    result = agent.run("把两条原始记录分别写入两个文件并收口。", params=RunParams(save=False))
+    result = agent.run(
+        "把两条原始记录分别写入两个文件并收口。",
+        params=RunParams(save=False, allowed_tools=["write_file"],
+                         write_boundary={"execution_cwd": str(cwd), "allowed_write_roots": [str(cwd)]}),
+    )
     assert result.response == "两次文件写入完成。"
     assert len(failures) == 1 and len(backend.calls) == 3
     assert failures[0].compact_degradation_stubs == {}
     assert len(result.executed_tools) == 2
     for index in (1, 2):
-        assert (tmp_path / f"effect-{index}.txt").read_text() == f"original committed effect {index}"
+        assert (cwd / f"effect-{index}.txt").read_text() == f"original committed effect {index}"
     wire = json.dumps(backend.calls[-1], ensure_ascii=False)
     assert all(wire.count(f"original committed effect {index}") == 1 for index in (1, 2))
 

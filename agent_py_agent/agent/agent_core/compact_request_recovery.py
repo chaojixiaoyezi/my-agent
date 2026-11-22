@@ -39,7 +39,7 @@ from ..conversation.compact_tool_summary import sent_retained_ir
 from ..prompting_parts.builder import PromptBuilder, PromptRenderInput, render_prepared_prompt
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..prompting_parts.runtime_injection import replace_runtime_injection_text
-from .model.call_runtime import model_request_token_budget
+from .model.call_runtime import max_output_tokens, model_request_token_budget
 from .model.context_pressure import (
     compact_continuation_fits,
     frozen_compact_request_calibration,
@@ -380,13 +380,6 @@ def _restore_complete_preflight(recovery, params, frozen, history_digest, exc, i
     """仅在重新投影的完整原请求通过同一准入时继续；旧检查点和工具效果仍由原账负责。"""
     if history_digest is None:
         return False
-    original_thread = recovery.source.thread
-    current_thread = recovery.agent.conversation_store.threads.load(original_thread.thread_id)
-    if (current_thread is None or current_thread.compact_generation != original_thread.compact_generation
-            or current_thread.compact_checkpoint_id != original_thread.compact_checkpoint_id
-            or current_thread.compacted_through_message_id != original_thread.compacted_through_message_id
-            or current_thread.compacted_through_byte_offset != original_thread.compacted_through_byte_offset):
-        return False
     restored = _native_provider_history_messages(params, include_compact_summary=False)
     history = tuple(restored)
     try:
@@ -404,6 +397,14 @@ def _restore_complete_preflight(recovery, params, frozen, history_digest, exc, i
     window = recovery.source.policy.context_window_tokens
     if not complete_request_fits(recovery.agent, params, current, window):
         return False
+    original_thread = recovery.source.thread
+    current_thread = recovery.agent.conversation_store.threads.load(original_thread.thread_id)
+    if (current_thread is None or current_thread.owner_id != original_thread.owner_id
+            or current_thread.compact_generation != original_thread.compact_generation
+            or current_thread.compact_checkpoint_id != original_thread.compact_checkpoint_id
+            or current_thread.compacted_through_message_id != original_thread.compacted_through_message_id
+            or current_thread.compacted_through_byte_offset != original_thread.compacted_through_byte_offset):
+        return False
     raise_if_compact_interrupted(interrupted)
     object.__setattr__(params, "provider_history_messages", restored)
     record_lossless_compact_continuation(params, current, exc)
@@ -417,6 +418,8 @@ def complete_request_fits(agent, params, current: int, window: int) -> bool:
     conservative_ceiling = model_request_input_ceiling(agent, window)
     if not compact_continuation_fits(current, conservative_ceiling):
         return False
+    if max_output_tokens(agent) <= 0:
+        return True
     try:
         budget = model_request_token_budget(agent, input_tokens=current, params=params)
     except RequestBudgetExceeded:

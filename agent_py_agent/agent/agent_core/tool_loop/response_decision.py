@@ -39,6 +39,7 @@ from .deliverable_closeout import (
     declared_deliverables,
     deliverable_closeout_block,
     deliverable_report,
+    record_undeclared_delivery,
 )
 
 _PROTECTED_TOOL_MARKERS = (
@@ -329,11 +330,13 @@ def _decided_response(
         from .background_public_receipt import explicit_public_receipt_active
 
         if not has_protected_marker and (explicit_public_receipt_active(request.params)
-                                         or declared_deliverables(request.params)):
+                                         or declared_deliverables(request.params, agent=request.agent)):
             return _no_tool_calls_decision(_NoToolCallsRequest(
                 request.agent, request.params, request.response, request.counters, False, probe_rollback,
             ))
         final = _disabled_tools_response(request.response, has_protected_marker)
+        if not has_protected_marker and not _is_runtime_status_response(final):
+            record_undeclared_delivery(request.params)
         return ToolLoopResponseDecision("break", final, [], request.counters)
 
     adapted = _tool_calls_from_response(request)

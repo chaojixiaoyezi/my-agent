@@ -663,7 +663,7 @@ def _fit_native_ir_to_shared_budget(
         # 用整数上取整守住精确15%边界；没有可靠基线时不解锁付费调用。
         current = estimator()
         if baseline <= 0 or current < (baseline * 115 + 99) // 100:
-            if not params.live_archive_state.get("compact_lossless_continuation"):
+            if params.live_archive_state.get("compact_lossless_continuation") is not True:
                 return _continue_after_compact_failure(agent, params, estimator, reason=params.compact_degradation_reason,
                                                        force=force, fresh_failure=False, calibration=calibration, prompt=prompt)
             if not force and complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):

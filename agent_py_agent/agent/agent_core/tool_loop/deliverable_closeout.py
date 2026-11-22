@@ -92,8 +92,8 @@ def _declared_files(params: object, agent=None) -> dict[Path, tuple[bool, str]]:
     return targets
 
 
-def declared_deliverables(params: object) -> list[str]:
-    return list(map(str, _declared_files(params)))
+def declared_deliverables(params: object, *, agent=None) -> list[str]:
+    return list(map(str, _declared_files(params, agent)))
 
 
 def _file_matches(path: Path, *, regular: bool, digest: str, workspace, boundary) -> bool:
@@ -262,16 +262,21 @@ def adopted_delivery_receipts(agent, params, adoption: dict) -> list[dict[str, o
     return list(_apply_receipts(params, agent, _declared_files(params, agent), adoption)) if workspace else []
 
 
+def record_undeclared_delivery(params: object) -> None:
+    state = getattr(params, "live_archive_state", None)
+    if isinstance(state, dict):
+        state[_REPORT_KEY] = {
+            "acceptance_state": "not_declared", "target_delivered": None,
+            "files_written": None, "missing": [],
+        }
+
+
 def deliverable_closeout_block(params: object, *, agent=None) -> str | None:
     targets = _declared_files(params, agent)
-    state = getattr(params, "live_archive_state", None)
     if not targets:
-        if isinstance(state, dict):
-            state[_REPORT_KEY] = {
-                "acceptance_state": "not_declared", "target_delivered": None,
-                "files_written": None, "missing": [],
-            }
+        record_undeclared_delivery(params)
         return None
+    state = getattr(params, "live_archive_state", None)
     child_scope = getattr(params, "context_scope", "") in _CHILD_SCOPES
     boundary = getattr(params, "write_boundary", None)
     workspace = workspace_ref_from_boundary(boundary)

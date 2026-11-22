@@ -304,7 +304,10 @@ def preflight_context_pressure_response(request: object) -> ModelResponse | None
     compact_chain_available = params is None or compact_request_source_supported(
         params, media_policy=configured_media_policy(getattr(request, "agent", None)),
     )
+    state = getattr(params, "live_archive_state", None)
+    lossless = isinstance(state, dict) and state.get("compact_lossless_continuation") is True
     if (getattr(params, "compact_degradation_latched", False) and compact_chain_available
+            and (not overflow or not lossless)
             and compact_continuation_fits(prompt_tokens, request_ceiling)):
         return None
     if overflow:
