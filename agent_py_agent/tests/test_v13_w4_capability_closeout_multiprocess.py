@@ -394,6 +394,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.recovery import (
         _RecoveryContext,
+        _validated_capability_closeout,
         recover_gateway_processing_requests_report,
         repair_gateway_terminal_projections,
     )
@@ -409,7 +410,27 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
     locations = read_json_file(root / "crash-locations.json")
     paths = gateway_paths_from_root(Path(locations["gateway"]))
     path = paths.processing / "closeout-request.json"
-    proof = read_json_file(path)["capability_closeout"]
+    original_row = read_json_file(path)
+    proof = original_row["capability_closeout"]
+    canonical = paths.terminal / path.name
+    selected_requests = None if proof.get("snapshot_pending") else proof["requests"]
+
+    def verify_original_proof(row):
+        nonlocal selected_requests
+        assert row["id"] == original_row["id"]
+        fence = ("execution_attempt_id", "lease_epoch", "lease_owner")
+        assert all(type(row[key]) is type(original_row[key]) and row[key] == original_row[key] for key in fence)
+        current = _validated_capability_closeout(row, owner_id=proof["owner_id"], paths=paths)
+        assert current is not None
+        fixed = ("request_id", "parent_task_id", "reason", "selection_boundary", "terminal_response")
+        assert all(current.get(key) == proof.get(key) for key in fixed)
+        if current.get("snapshot_pending"):
+            assert selected_requests is None
+        elif selected_requests is None:
+            selected_requests = current["requests"]
+        else:
+            assert current["requests"] == selected_requests
+
     original_writer = service.write_private_json_file_atomic
     errors = []
 
@@ -449,24 +470,43 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
 
             p2.observe_processes = unstable_once
         original_request = path.read_bytes()
-        deadline, p2_rejections = time.monotonic() + 15, 0
+        deadline = time.monotonic() + 15
+        p2_rejections = io_retries = 0
+        committed_bytes = None
         while True:
             report = recover_gateway_processing_requests_report(paths, params=context)
             if not report.load_errors:
                 break
-            # 共享 CI 进程表会变化；仅等待未进入操作、原请求字节未变的 P2 拒绝。
             (error,) = report.load_errors
-            assert (error.get("error_code") == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+            if (error.get("error_code") == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
                     and error.get("phase") == "processing_recovery.p2"
                     and error.get("request_id") == path.stem
-                    and error.get("operation_entered") is False), report.load_errors
-            assert path.read_bytes() == original_request
-            p2_rejections += 1
+                    and error.get("operation_entered") is False):
+                assert path.read_bytes() == original_request
+                p2_rejections += 1
+            else:
+                # 原维护循环会重试短 I/O 让步。仅允许本请求明确的可重试结果。
+                assert (error.get("error_type") == "BlockingIOError" and error.get("category") == "io"
+                        and error.get("recoverable") is True and error.get("context") == "gateway.recovery.request"
+                        and error.get("path") == str(path)), report.load_errors
+                if error.get("terminal_committed") is True:
+                    assert error.get("settlement_pending") is True, report.load_errors
+                    verify_original_proof(read_json_file(canonical))
+                    observed = canonical.read_bytes()
+                    if committed_bytes is None:
+                        committed_bytes = observed
+                    assert observed == committed_bytes
+                else:
+                    assert committed_bytes is None and not canonical.exists()
+                    verify_original_proof(read_json_file(path))
+                io_retries += 1
             assert time.monotonic() < deadline, report.load_errors
             time.sleep(0.05)
         assert report.load_errors == [], report.load_errors
-        canonical = paths.terminal / path.name
+        if committed_bytes is not None:
+            assert canonical.read_bytes() == committed_bytes
         terminal = read_json_file(canonical)
+        verify_original_proof(terminal)
         assert terminal["status"] == "done" and terminal["terminal_response"] == proof["terminal_response"]
         assert terminal["capability_closeout"]["acknowledged"] is True
         original = canonical.read_bytes()
@@ -479,7 +519,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
         fds = {"fd_delta": delta, "io_errors": errors, "prior_paths": fd_paths, "retired_pool": pool}
         assert delta == 0 and len(errors) == int(inject_io), fds
         write_json_file_atomic(root / "native-recovery.json", {
-            "report": asdict(report), "p2_rejections": p2_rejections, **fds,
+            "report": asdict(report), "p2_rejections": p2_rejections, "io_retries": io_retries, **fds,
         })
 
 
