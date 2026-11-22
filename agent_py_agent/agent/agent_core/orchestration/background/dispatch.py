@@ -317,7 +317,12 @@ def _start_inprocess_dispatch(
         daemon=True,
     )
     _remember_background_dispatch(agent, request.launch_id, request.run_ids, thread.name)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        if thread.ident is None:
+            _remember_background_completion(agent, request.launch_id, {"status": "failed"})
+        raise
     payload = {
         "status": "started",
         "acceptance_status": "accepted",

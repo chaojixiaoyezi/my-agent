@@ -62,3 +62,20 @@ def test_thread_results_store_status_without_retaining_full_runner_payload(monke
     assert set(agent._background_subagent_dispatches) == {"thread-1", "thread-2"}
     assert all(row["status"] == "finished" and "result" not in row
                for row in agent._background_subagent_dispatches.values())
+
+
+def test_thread_start_failure_before_birth_leaves_no_active_history_row(monkeypatch):
+    import pytest
+
+    agent = SimpleNamespace()
+    request = SimpleNamespace(launch_id="failed-start", run_ids=["run"])
+
+    def fail_start(thread):
+        assert thread.ident is None
+        raise RuntimeError("thread unavailable before birth")
+
+    monkeypatch.setattr(dispatch.threading.Thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="before birth"):
+        dispatch._start_inprocess_dispatch(agent, request)
+    assert agent._background_subagent_dispatches["failed-start"]["status"] == "failed"
+    assert list(agent._completed_background_dispatches) == ["failed-start"]
