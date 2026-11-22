@@ -25,6 +25,7 @@ from ..io.sqlite_pool import open_budgeted_sqlite
 
 _logger = logging.getLogger(__name__)
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
+_TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 
 
 # LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
@@ -253,8 +254,11 @@ class RecoveryPendingIndex:
     # LLM: 审计观察只唤醒变化行；相同stat不能反复制造新版本而饿死原恢复页。
     # 函数用途: 登记一条新发现或结构版本变化的文件。
     def _observe(self, db, kind: str, request_id: str, stamp: str, row) -> tuple[int, int]:
-        if row is not None and row[2] == stamp:
-            return row[0], row[1]
+        if row is not None:
+            # 规则升级只借现有的有界审计重验旧隔离，同规则同文件版本仍跳过。
+            indexed_stamp = _TERMINAL_QUARANTINE_RULE + stamp if kind == "terminal" and row[1] == 2 else stamp
+            if row[2] == indexed_stamp:
+                return row[0], row[1]
         if row is not None and row[1] == 2:
             self._adjust_quarantined_count(db, kind, -1)
         version = self._next(db)
@@ -416,6 +420,8 @@ class RecoveryPendingIndex:
     def quarantine(self, kind: str, request_id: str, version: int, stamp: str) -> bool:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
+        if kind == "terminal":
+            stamp = _TERMINAL_QUARANTINE_RULE + stamp
         key = projection_key(request_id)
         with self.connect() as db:
             result = db.execute(
@@ -435,6 +441,12 @@ class RecoveryPendingIndex:
         with self._read_connection() as db:
             return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
+    def terminal_work_state(self) -> tuple[bool, int]:
+        """同一只读快照分别读可运行投影及隔离数量。"""
+        with self._read_connection() as db:
+            count = int(self._get(db, "quarantined_terminal", "0") or "0")
+            return self._caught_up(db, "terminal"), count
+
     # LLM: 仅按严格递增keyset前向分页，不回绕；未知kind立即拒绝。
     # 函数用途: 取得至多128个处于隔离态的恢复键及其当前版本。
     def quarantined_page(self, kind: str, *, after: str = "", limit: int = 128) -> tuple[tuple[str, int], ...]:
@@ -453,8 +465,11 @@ class RecoveryPendingIndex:
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:
         with self._read_connection() as db:
-            return (not self._get(db, f"cookie_{kind}")
-                    and db.execute("SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,)).fetchone() is None)
+            return self._caught_up(db, kind)
+
+    def _caught_up(self, db, kind: str) -> bool:
+        return (not self._get(db, f"cookie_{kind}")
+                and db.execute("SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,)).fetchone() is None)
 
 
 # LLM: 只认识Gateway既有两种canonical布局；不追逐marker/答复/state等派生JSON，也不扩大原写者权限。

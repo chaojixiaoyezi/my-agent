@@ -531,12 +531,12 @@ def _validated_capability_closeout(payload, *, owner_id=None, paths=None):
         raise _TerminalAuthorityCorruption("gateway capability closeout identity unavailable")
     response = payload.get("terminal_response")
     if "terminal_response" in payload and not _same_terminal_response(None, rid, response, proof["terminal_response"]):
-        if not (_terminal_lease_matches(payload, proof) and _same_terminal_response(
+        if not (_terminal_lease_matches(payload, proof) and _legacy_terminal_diagnostics(
             paths, rid, response, proof["terminal_response"],
         )):
             raise _TerminalAuthorityCorruption(
-                "gateway terminal_response differs from capability_closeout.terminal_response; "
-                "expected the same response or the exact legacy chunk_stream_path"
+                "gateway terminal_response differs from capability_closeout.terminal_response. "
+                "Only the verified old chunk_stream_path or a nonnegative integer input_settlement_errors may be appended."
             )
     for run_id, ids in proof["requests"].items():
         if (type(run_id) is not str or not run_id or not isinstance(ids, list) or not ids
@@ -806,23 +806,26 @@ def _recover_committed_terminal_processing(
             raise _TerminalAuthorityCorruption(f"gateway terminal request fingerprint conflicts: {request_id}") from error
         proof = _validated_capability_closeout(terminal_payload, paths=paths)
         if proof is not None and terminal_response != proof["terminal_response"]:
-            # 只在原 owner 核实后迁移旧 v1 的派生字段。原 proof/hash 与 commit token 保持原值。
+            # 只在原 owner 核实后迁移旧 v1 的派生诊断。原 proof/hash 与 commit token 保持原值。
             owner_id = _terminal_recovery_owner_id(terminal_payload, agent)
             if owner_id is None:
-                raise BlockingIOError("gateway terminal chunk migration awaits the original owner")
+                raise BlockingIOError("gateway terminal diagnostics migration awaits the original owner")
             if proof["owner_id"] != owner_id:
-                raise _TerminalAuthorityCorruption("gateway terminal chunk migration owner differs from original owner")
+                raise _TerminalAuthorityCorruption("gateway terminal diagnostics migration owner differs from original owner")
             from hashlib import sha256
 
             original_response = terminal_response
             terminal_response = dict(proof["terminal_response"])
+            diagnostics = _legacy_terminal_diagnostics(paths, request_id, original_response, terminal_response)
+            if not diagnostics:
+                raise _TerminalAuthorityCorruption("gateway terminal legacy diagnostics changed before migration")
             terminal_payload = dict(terminal_payload, terminal_response=terminal_response,
                 terminal_response_migration={
                     "schema_version": "gateway_terminal_response_migration.v1",
                     "source_schema_version": terminal_payload["schema_version"],
                     "previous_sha256": sha256(json.dumps(original_response, sort_keys=True).encode()).hexdigest(),
                     "verified_sha256": sha256(json.dumps(terminal_response, sort_keys=True).encode()).hexdigest(),
-                    "chunk_stream_path": original_response.get("chunk_stream_path", terminal_response.get("chunk_stream_path")),
+                    **diagnostics,
                 })
             # 封存段中的旧文件仍是原权威，只在本轮内解释其派生字段。
             if not canonical_committed or canonical.is_file():
@@ -1055,6 +1058,7 @@ class _TerminalProjectionCursor:
     full_scan_at: float
     caught_up: bool
     settlement_pending: bool = False
+    quarantined: int = 0
 
 
 # LLM: 整轮欠账随原扫描游标持久化，后页成功不得覆盖前页失败；不保存任务/结算权威。
@@ -1071,6 +1075,7 @@ def _write_terminal_projection_cursor(
             "directory_stamp": list(state.directory_stamp) if state.directory_stamp is not None else None,
             "caught_up": bool(state.caught_up),
             "settlement_pending": bool(state.settlement_pending),
+            "quarantined": state.quarantined,
             "full_scan_at": state.full_scan_at,
             "updated_at": time.time(),
         },
@@ -1212,16 +1217,18 @@ def repair_gateway_terminal_projections(
         projected += 1
         acknowledged = _ack_terminal_projection(paths, canonical, index, version)
         settlement_pending = settlement_pending or not acknowledged
+    drained, quarantined = index.terminal_work_state()
+    runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
     _write_terminal_projection_cursor(
         cursor_path,
         _TerminalProjectionCursor(
             last_name=selected[-1].name if selected else "",
             directory_stamp=directory_stamp,
             full_scan_at=now_epoch if full_due else last_full_scan_at,
-            caught_up=(not settlement_pending and not errors and index.caught_up("terminal")
-                       and directory_stamp == _terminal_directory_stamp(paths.terminal)),
-            settlement_pending=not index.caught_up("terminal") or settlement_pending or bool(errors)
-            or index.quarantined_count("terminal") > 0,
+            caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
+            # 投影可运行队列排空不能核销隔离中的原业务欠账。
+            settlement_pending=runnable_pending or quarantined > 0,
+            quarantined=quarantined,
         ),
     )
     return projected, errors
@@ -2518,26 +2525,37 @@ def _terminal_chunk_target(paths: GatewayPaths, request_id: str, response: dict)
     return gateway_terminal_projection_folder(paths, response) / gateway_chunk_path(paths, request_id).name
 
 
+def _legacy_terminal_diagnostics(paths, request_id, observed, frozen) -> dict:
+    """旧终态可以追加已核实的宿主诊断，冻结正文及已有字段仍精确一致。"""
+    if paths is None or not isinstance(observed, dict) or not isinstance(frozen, dict):
+        return {}
+    if observed.get("id") != request_id or frozen.get("id") != request_id:
+        return {}
+    added = observed.keys() - frozen.keys()
+    if not added or not added <= {"chunk_stream_path", "input_settlement_errors"}:
+        return {}
+    if "chunk_stream_path" in observed:
+        target = _terminal_chunk_target(paths, request_id, frozen)
+        if observed["chunk_stream_path"] != str(target) or target.is_symlink() or target.parent.is_symlink():
+            return {}
+    if "input_settlement_errors" in added:
+        count = observed["input_settlement_errors"]
+        if type(count) is not int or count < 0:
+            return {}
+    if json.dumps({key: value for key, value in observed.items() if key not in added}, sort_keys=True) != json.dumps(
+        frozen, sort_keys=True
+    ):
+        return {}
+    return {key: observed[key] for key in sorted(added)}
+
+
 def _same_terminal_response(paths, request_id, left, right) -> bool:
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
     if left == right and json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True):
         return True
-    if paths is None:
-        return False
-    if left.get("id") != request_id or right.get("id") != request_id:
-        return False
-    if ("chunk_stream_path" in left) == ("chunk_stream_path" in right):
-        return False
-    with_path, without_path = (left, right) if "chunk_stream_path" in left else (right, left)
-    target = _terminal_chunk_target(paths, request_id, without_path)
-    return (
-        with_path.get("chunk_stream_path") == str(target)
-        and not target.is_symlink()
-        and not target.parent.is_symlink()
-        and json.dumps({key: value for key, value in with_path.items() if key != "chunk_stream_path"},
-                       sort_keys=True) == json.dumps(without_path, sort_keys=True)
-    )
+    return bool(_legacy_terminal_diagnostics(paths, request_id, left, right)
+                or _legacy_terminal_diagnostics(paths, request_id, right, left))
 
 
 def gateway_terminal_response_projection(paths, request_id, response):
