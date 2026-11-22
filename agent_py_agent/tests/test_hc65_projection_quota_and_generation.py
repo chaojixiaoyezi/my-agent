@@ -354,3 +354,72 @@ def test_tool_promotion_propagates_typed_read_refusal(tmp_path, monkeypatch):
         assert is_retryable_projection_read(rejected.value)
     finally:
         close_runtime_connection(retained)
+
+
+def test_thread_with_copied_scope_gets_its_own_projection_lease(tmp_path):
+    from contextvars import copy_context
+
+    path = tmp_path / "projection.db"
+    _prepare(path)
+    errors = []
+
+    with sqlite_connection_scope(True):
+        with readonly_sqlite_connection(path) as owner:
+            def other_thread():
+                try:
+                    with pytest.raises(SQLiteLeaseExpiredError):
+                        owner.execute("SELECT value FROM proof")
+                    with readonly_sqlite_connection(path) as separate:
+                        assert separate.execute("SELECT value FROM proof").fetchone() == (17,)
+                except BaseException as error:
+                    errors.append(error)
+
+            context = copy_context()
+            thread = threading.Thread(target=context.run, args=(other_thread,))
+            thread.start()
+            thread.join(5)
+            assert not thread.is_alive()
+            assert not errors
+        assert sqlite_pool.connection_budget_snapshot()["sqlite"]["by_db"][str(path)] == {"in_use": 0, "idle": 1}
+    assert str(path) not in sqlite_pool.connection_budget_snapshot()["sqlite"]["by_db"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork-specific SQLite scope ownership")
+def test_fork_never_reuses_parent_projection_connection(tmp_path):
+    import subprocess
+    import sys
+
+    path = tmp_path / "projection.db"
+    _prepare(path)
+    source = """
+import os
+import sys
+from pathlib import Path
+from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+from agent_py_agent.agent.io.sqlite_lease import SQLiteLeaseExpiredError
+from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+
+path = Path(sys.argv[1])
+with sqlite_connection_scope(True), readonly_sqlite_connection(path) as parent:
+    assert parent.execute('SELECT value FROM proof').fetchone() == (17,)
+    child = os.fork()
+    if child == 0:
+        try:
+            try:
+                parent.execute('SELECT value FROM proof')
+            except SQLiteLeaseExpiredError:
+                pass
+            else:
+                raise AssertionError('child borrowed parent SQLite connection')
+            with readonly_sqlite_connection(path) as own:
+                assert own.execute('SELECT value FROM proof').fetchone() == (17,)
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    assert parent.execute('SELECT value FROM proof').fetchone() == (17,)
+"""
+    result = subprocess.run([sys.executable, "-c", source, str(path)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
