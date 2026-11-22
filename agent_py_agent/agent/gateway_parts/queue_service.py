@@ -238,12 +238,13 @@ def _gateway_index_load_error(
 
 
 def ensure_gateway_folders(paths: GatewayPaths) -> None:
-    paths.inbox.mkdir(parents=True, exist_ok=True)
-    paths.processing.mkdir(parents=True, exist_ok=True)
-    paths.done.mkdir(parents=True, exist_ok=True)
-    paths.failed.mkdir(parents=True, exist_ok=True)
-    paths.terminal.mkdir(parents=True, exist_ok=True)
-    paths.responses.mkdir(parents=True, exist_ok=True)
+    from ..common.json_io import ensure_durable_private_dir
+
+    for path in (paths.inbox, paths.processing, paths.terminal):
+        if not path.is_dir():
+            ensure_durable_private_dir(path)
+    for path in (paths.done, paths.failed, paths.responses):
+        path.mkdir(parents=True, exist_ok=True)
 
 
 class QueuedStopCleanupPending(RecoverableRuntimeError):
@@ -313,6 +314,7 @@ def claim_request(
 ) -> GatewayClaim | None:
     from contextlib import ExitStack
 
+    from .durable_commit import sync_moved_source
     from .logging import _report_gateway_side_effect_error
 
     if claim_mode not in _CLAIM_MODES:
@@ -359,6 +361,8 @@ def claim_request(
                 return None
             try:
                 request_path.replace(processing_path)
+                sync_moved_source(processing_path)
+                sync_moved_source(request_path)
             except OSError as exc:
                 _report_gateway_side_effect_error("claim_gateway_request", request_path.stem, exc)
                 return None
@@ -399,7 +403,7 @@ def claim_request(
                     processing_path,
                 )
                 if transport_payload is not report.payload:
-                    write_json_file_atomic(request_path, transport_payload)
+                    write_json_file_atomic(request_path, transport_payload, durability="state")
                 request_path.replace(processing_path)
                 claimed_payload = _gateway_claim_payload(
                     transport_payload,
@@ -407,7 +411,8 @@ def claim_request(
                     paths=paths,
                     partition=current_worker_partition(),
                 )
-                write_json_file_atomic(processing_path, claimed_payload)
+                write_json_file_atomic(processing_path, claimed_payload, durability="state")
+                sync_moved_source(request_path)
             except OSError as exc:
                 _report_gateway_side_effect_error(
                     "claim_gateway_request",
@@ -417,8 +422,10 @@ def claim_request(
                 try:
                     if processing_path.exists() and not request_path.exists():
                         processing_path.replace(request_path)
+                        sync_moved_source(request_path)
+                        sync_moved_source(processing_path)
                     if transport_payload is not report.payload and request_path.exists():
-                        write_json_file_atomic(request_path, report.payload)
+                        write_json_file_atomic(request_path, report.payload, durability="state")
                 except OSError as rollback_exc:
                     _report_gateway_side_effect_error(
                         "rollback_gateway_request_claim",

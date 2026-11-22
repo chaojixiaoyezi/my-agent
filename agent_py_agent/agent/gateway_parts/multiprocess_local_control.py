@@ -900,7 +900,12 @@ def _write_original_control_receipt(source, path, payload, *, reconciliation=Non
         _require_receipt_origin(source, receipt)
         if ready:
             _require_ready_receipt_window(source, receipt)
-        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=True, deadline=deadline)
+        from .durable_commit import control_receipt_durability, durable_writer_options
+
+        write_private_json_file_atomic_no_newline_unlocked(
+            path, payload, sort_keys=True, deadline=deadline,
+            **durable_writer_options(control_receipt_durability(payload)),
+        )
         after = read_control_operation_raw(source.paths, receipt.operation_id, deadline=deadline)
         if ready:
             _confirm_ready_receipt_write(source, path, payload, after)

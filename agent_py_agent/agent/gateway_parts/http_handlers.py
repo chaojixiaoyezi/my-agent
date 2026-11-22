@@ -541,6 +541,11 @@ def _send_archived_terminal_result(
     if not _can_read_payload(payload, access.user_id, access.permission):
         handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))
         return True
+    if terminal_report.durability_pending:
+        handler._send_json(202, {"request_id": access.request_id, "status": "waiting",
+                                 "status_phase": "closing",
+                                 "status_message": "原终态已写入，正在确认持久提交。请查询原请求，无需重发。"})
+        return True
     terminal_response = payload.get("terminal_response")
     if not isinstance(terminal_response, dict) or not terminal_response:
         handler._send_json(

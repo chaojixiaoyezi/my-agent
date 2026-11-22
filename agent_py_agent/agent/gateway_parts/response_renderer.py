@@ -226,7 +226,17 @@ def read_gateway_terminal_envelope_report(
     expected_id = str(request_id or path.stem).strip()
     if report.load_error is not None:
         return report
-    return validate_gateway_terminal_envelope_report(report.payload, request_id=expected_id, context=context)
+    validated = validate_gateway_terminal_envelope_report(report.payload, request_id=expected_id, context=context)
+    if loose and validated.load_error is None:
+        from .durable_commit import TERMINAL_COMMIT_TOKEN, terminal_confirmation_path
+
+        token = validated.payload.get(TERMINAL_COMMIT_TOKEN)
+        if token:
+            confirmation = read_json_snapshot(terminal_confirmation_path(path),
+                                              context="gateway.terminal_durability.confirmation")
+            if confirmation.load_error is not None or confirmation.payload.get(TERMINAL_COMMIT_TOKEN) != token:
+                return GatewayJsonReadReport(validated.payload, durability_pending=True)
+    return validated
 
 
 _TERMINAL_PHASE_MESSAGES = {
@@ -327,6 +337,8 @@ def read_gateway_terminal_response_file(
             report.load_error,
             request_id=expected_id,
         )
+    if report.durability_pending:
+        return {}
     if require_exists and not report.payload:
         return {
             "id": expected_id, "ok": False, "status": "state_lost",

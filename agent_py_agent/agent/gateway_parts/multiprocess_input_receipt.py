@@ -181,7 +181,7 @@ class CoordinatorInputReceiptSource:
                     if actual != expected or actual is None and path.exists():
                         raise _missing()
                     self.require_original()
-                    write_json_file_atomic(path, updated.to_dict(), blocking=False)
+                    write_json_file_atomic(path, updated.to_dict(), blocking=False, durability="state")
                     committed.append(_identity_bytes(updated.to_dict()))
                     if expected is None:
                         self._fresh = (updated, _identity_bytes(updated.to_dict()))
@@ -242,13 +242,13 @@ class CoordinatorInputReceiptSource:
                 self._require_receipt(expected, deadline=deadline)
                 if path != self.paths.inbox / (expected.request_id + '.json') or _identity_bytes(payload) != payload_bytes:
                     raise _missing()
-                write_json_file_atomic(path, payload, blocking=False, deadline=deadline)
+                write_json_file_atomic(path, payload, blocking=False, deadline=deadline, durability="state")
 
             inputs._materialize_prepared_request_locked(self.paths, expected, write_request=writer, read_blocking=False)
             self._require_receipt(expected, deadline=deadline)
             updated = replace(expected, state='queued', updated_at=time.time(), reconcile_error={})
             write_json_file_atomic(inputs.gateway_input_receipt_path(self.paths, expected.request_id),
-                                   updated.to_dict(), blocking=False, deadline=deadline)
+                                   updated.to_dict(), blocking=False, deadline=deadline, durability="admission")
             self._require_budget(deadline)
             return self._remember(updated, _identity_bytes(updated.to_dict()))
 
@@ -418,7 +418,7 @@ class CoordinatorInputReceiptSource:
                         target_turn_id=transport['target']['turn_id'], deadline=deadline)
                     self._require_receipt(expected, deadline=deadline)
                     write_json_file_atomic(inputs.gateway_input_receipt_path(self.paths, expected.request_id),
-                                           updated.to_dict(), blocking=False, deadline=deadline)
+                                           updated.to_dict(), blocking=False, deadline=deadline, durability="state")
                     self._require_budget(deadline)
                     return self._remember(updated, _identity_bytes(updated.to_dict()))
 
@@ -465,7 +465,7 @@ class CoordinatorInputReceiptSource:
                               target_turn_id=expected.transport['target']['turn_id'], updated_at=time.time())
             self._require_budget(deadline)
             write_json_file_atomic(inputs.gateway_input_receipt_path(self.paths, expected.request_id),
-                                   updated.to_dict(), blocking=False, deadline=deadline)
+                                   updated.to_dict(), blocking=False, deadline=deadline, durability="state")
             inputs._write_active_turn_ref(self.paths, updated, blocking=False, deadline=deadline)
             self._require_budget(deadline)
             return self._remember(updated, _identity_bytes(updated.to_dict()))

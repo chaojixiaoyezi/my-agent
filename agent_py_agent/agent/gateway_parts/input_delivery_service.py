@@ -383,7 +383,8 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, commit
                           prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
         _validate_prepared_request(updated)
         if commit_receipt is None:
-            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                                   durability="state")
             committed = updated
         else:
             committed = commit_receipt(updated)
@@ -469,7 +470,7 @@ def bind_gateway_input_active_locked(
         updated_at=time.time(),
         reconcile_error={},
     )
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
     _write_active_turn_ref(paths, updated)
     return updated
 
@@ -490,7 +491,8 @@ def queue_gateway_input_locked(
         updated_at=time.time(),
         reconcile_error={},
     )
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                           durability="admission")
     return updated, created
 
 
@@ -841,7 +843,7 @@ def reconcile_gateway_input_request(
                 reconcile_error={},
             )
             write_json_file_atomic(
-                gateway_input_receipt_path(paths, request_id), updated.to_dict()
+                gateway_input_receipt_path(paths, request_id), updated.to_dict(), durability="state"
             )
             return "consumed"
         if guidance.status == "rejected":
@@ -888,7 +890,7 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
         return "terminal_unknown"
     if consumed:
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
-        write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+        write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
         return "consumed"
     _write_terminal_unknown(paths, receipt, None)
     return "terminal_unknown"
@@ -1725,8 +1727,10 @@ def _materialize_prepared_request_locked(
             "gateway terminal projection exists without canonical authority"
         )
     target = paths.inbox / f"{receipt.request_id}.json"
-    writer = write_json_file_atomic if write_request is None else write_request
-    writer(target, receipt.prepared_request)
+    if write_request is None:
+        write_json_file_atomic(target, receipt.prepared_request, durability="state")
+    else:
+        write_request(target, receipt.prepared_request)
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()
@@ -1891,7 +1895,7 @@ def _write_terminal_unknown(
         updated_at=time.time(),
         reconcile_error=report,
     )
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
     return True
 
 
