@@ -77,6 +77,16 @@ def test_old_future_predecessor_keeps_same_conversation_order_without_payload_re
     assert page.blocked_names == {"newer.json"}
     assert opened == ["newer.json"]
 
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    key = request_worker.request_conversation_key(predecessor)
+    request_worker.admission.pin_conversation(key, request_worker.ConversationPin("vanished"))
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(1, 2), lambda *_claim: pytest.fail("same conversation claimed early"),
+    ) == 0
+    assert request_worker.admission.conversation_pins()[key].request_id == "older"
+    assert json.loads((paths.inbox / "newer.json").read_text())["admission_wait_reason"] == "conversation_pinned"
+    assert set(opened) == {"newer.json"}
+
 
 @pytest.mark.parametrize("count", [1_024, pytest.param(100_000, marks=pytest.mark.skipif(
     os.environ.get("AGENT_L03_SCALE") != "1", reason="opt-in disk scale test"))])
