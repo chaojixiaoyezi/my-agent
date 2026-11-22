@@ -120,6 +120,9 @@ def test_repair_preparation_reports_only_exact_committed_revision(tmp_path):
     assert proof["required_revision"] == proof["covered_revision"] == [None, list(revision[1])]
     reopened = ConversationStore(tmp_path)
     assert request_context.history_repair_status(reopened, thread_id, required_revision=revision)["status"] == "ready"
+    with GatewayHistoryLedger(store).connection() as conn:
+        conn.execute("UPDATE coverage SET cursor = 0 WHERE thread=?", (thread_id,))
+    assert request_context.history_repair_status(reopened, thread_id, required_revision=revision)["status"] != "ready"
 
     _append(store, thread_id, "索引尚未覆盖的用户消息")
     assert request_context.history_repair_status(reopened, thread_id, required_revision=revision)["status"] != "ready"

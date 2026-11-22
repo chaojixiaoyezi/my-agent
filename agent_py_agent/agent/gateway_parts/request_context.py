@@ -523,12 +523,13 @@ def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False):
     with closing(connection) as conn:
         conn.execute("BEGIN")
         schema = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('repairs','coverage','coverage_revision')")}
-        if not {"repairs", "coverage"} <= schema:
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('repairs','coverage','coverage_revision','facts')")}
+        required_tables = {"repairs", "coverage", "facts"} if include_revision else {"repairs", "coverage"}
+        if not required_tables <= schema:
             raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair")
         pending = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()
         coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,)).fetchone()
-        covered = (GatewayHistoryLedger.covered_revision(conn, thread_id)
+        covered = (GatewayHistoryLedger.covered_revision(conn, thread_id, coverage)
                    if include_revision and "coverage_revision" in schema else None)
         after = _ledger_member(path)
         if after is None or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
@@ -689,16 +690,17 @@ def _catch_up_history_index(store, thread_id):
     stamp = request_history._legacy_source_stamp(repair_dir)
     with _HISTORY_REPAIR_LOCK:
         legacy_verified = stamp is None or _HISTORY_LEGACY_VERIFIED.get(str(ledger.path.parent)) == stamp
+    migrated_owner = False
     present = _ledger_member(ledger.path)
     if present is not None and present.st_size:
         try:
-            _ledger_read_state(ledger.path, thread_id)
+            _ledger_read_state(ledger.path, thread_id, include_revision=True)
         except DataCorruptionError as exc:
             if request_history.history_repair_error_code(exc) != "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING":
                 raise
             # 新账本在 WAL 事务提交前也可能尚未看到表；先排除同 owner 正在初始化。
             with locked_json_path(ledger.path, blocking=False):
-                _ledger_read_state(ledger.path, thread_id)
+                _ledger_read_state(ledger.path, thread_id, include_revision=True)
     if not legacy_verified or present is None or not present.st_size:
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
             if not legacy_verified:
@@ -714,6 +716,7 @@ def _catch_up_history_index(store, thread_id):
                     if not progress.get("legacy_complete") or progress.get("repair_error"):
                         progress["slice_deadline_reached"] = time.monotonic() >= deadline
                         return progress
+                    migrated_owner = True
                     with _HISTORY_REPAIR_LOCK:
                         key = str(ledger.path.parent)
                         stamp = progress["legacy_source_stamp"]
@@ -728,6 +731,9 @@ def _catch_up_history_index(store, thread_id):
             with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS):
                 pass
             conn.execute("BEGIN")
+        # 首次 owner 迁移有自己的切片；耗时不能吃掉本线程的首个索引切片。
+        if migrated_owner:
+            deadline = time.monotonic() + _HISTORY_REPAIR_SLICE_SECONDS
         request_history._repair_gateway_conversation_messages(
             store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,
             deadline=deadline, connection=conn, blocking=False, legacy_verified=True,
