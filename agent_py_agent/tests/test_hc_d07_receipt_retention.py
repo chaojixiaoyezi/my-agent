@@ -1,0 +1,164 @@
+"""D07：兼容旧封存与月份段，仅回收可证明未发表的暂存族。"""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+
+import pytest
+
+from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.gateway_parts import owner_retention as archive
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+
+
+def _time(year, month, day=1):
+    return datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+
+
+def _seal(paths, key, *, partition_time=None):
+    _, expected, _ = _settled(paths, key=key)
+    result = archive.seal_gateway_receipts_slice(
+        paths, before=100, max_ms=1000, partition_time=partition_time,
+    )
+    assert result['sealed_requests'] == 1 and not result['errors'], result
+    return expected
+
+
+def _original_response(paths, key):
+    return json.loads(archive.lookup_sealed_receipt(paths, f'responses/{key}.json'))
+
+
+def test_monthly_writer_legacy_flat_read_and_missing_locator_rebuild(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    when = _time(2026, 1)
+    expected = {'flat-before': _seal(paths, 'flat-before')}
+    expected['january'] = _seal(paths, 'january', partition_time=when)
+    expected['february'] = _seal(paths, 'february', partition_time=_time(2026, 2))
+    expected['flat-after'] = _seal(paths, 'flat-after')
+
+    folder = paths.root / 'archive'
+    manifest = json.loads((folder / 'receipts-manifest.json').read_bytes())
+    assert manifest['partition_ranges'] == [[2, '202601'], [3, '202602'], [4, '']]
+    names = sorted(file.relative_to(folder).as_posix() for file in folder.glob('**/receipts-seg-*.jsonl'))
+    assert names == ['receipts-by-month/202601/receipts-seg-000000000002.jsonl',
+                     'receipts-by-month/202602/receipts-seg-000000000003.jsonl',
+                     'receipts-seg-000000000001.jsonl', 'receipts-seg-000000000004.jsonl']
+    bodies = {name: (folder / name).read_bytes() for name in names}
+    for key, value in expected.items():
+        assert _original_response(paths, key) == value
+        assert archive.gateway_terminal_exists(paths, key + '.json')
+        assert not (paths.responses / (key + '.json')).exists()
+
+    index = folder / 'receipts-index.sqlite3'
+    index.unlink()
+    with pytest.raises(archive.GatewayArchiveCoveragePending):
+        _original_response(paths, 'january')
+    assert not index.exists()
+    archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, staging_time=_time(2026, 2))
+    assert index.is_file()
+    for key, value in expected.items():
+        assert _original_response(paths, key) == value
+    assert {name: (folder / name).read_bytes() for name in names} == bodies
+    assert not list((folder / 'receipt-locator-staging').glob('**/*.sqlite3'))
+
+
+def test_crash_after_manifest_before_locator_never_becomes_false_absence(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    before = _seal(paths, 'legacy')
+    _, expected, _ = _settled(paths, key='crashed')
+    publish = archive.write_bytes_atomic_beneath
+
+    def crash_after_manifest(root, parts, content):
+        publish(root, parts, content)
+        if parts[-1] == 'receipts-manifest.json':
+            raise OSError('interrupted after manifest commit')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, 'write_bytes_atomic_beneath', crash_after_manifest)
+        report = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000, partition_time=_time(2026, 3))
+        assert report['errors'] and report['sealed_requests'] == 0
+
+    assert _original_response(paths, 'legacy') == before
+    assert (paths.responses / 'crashed.json').is_file()
+    with pytest.raises(archive.GatewayArchiveCoveragePending):
+        _original_response(paths, 'crashed')
+    with pytest.raises(archive.GatewayArchiveCoveragePending):
+        archive.gateway_terminal_exists(paths, 'never-existed.json')
+    archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, staging_time=_time(2026, 3))
+    assert _original_response(paths, 'crashed') == expected
+    assert not archive.gateway_terminal_exists(paths, 'never-existed.json')
+
+
+def _draft(paths, when, value):
+    month = datetime.fromtimestamp(when, timezone.utc).strftime('%Y%m')
+    path = paths.root / 'archive' / 'receipt-locator-staging' / month / 'unpublished.sqlite3'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(value)
+    os.utime(path, times=(when, when))
+    return path
+
+
+@pytest.mark.parametrize('policy,deleted', [
+    (archive.GatewayReceiptStagingRetention(days=40), (False, False, True)),
+    (archive.GatewayReceiptStagingRetention(max_entries=1), (False, True, True)),
+    (archive.GatewayReceiptStagingRetention(max_bytes=10), (False, True, True)),
+])
+def test_staging_retention_limits_resume_by_month_and_protect_originals(tmp_path, policy, deleted):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    expected = _seal(paths, 'retain', partition_time=_time(2026, 1))
+    months = [_time(2026, 3), _time(2026, 2), _time(2026, 1)]
+    drafts = [_draft(paths, when, b'abandoned') for when in months]
+    journal = drafts[-1].with_name(drafts[-1].name + '-journal')
+    journal.write_bytes(b'rollback')
+    os.utime(journal, times=(months[-1], months[-1]))
+    unrelated = drafts[-1].with_name('audit-evidence.json')
+    unrelated.write_bytes(b'protected')
+    asset = paths.root / 'assets' / 'accepted.txt'
+    asset.parent.mkdir()
+    asset.write_bytes(b'formal asset')
+
+    now = _time(2026, 3, 7)
+    off = archive.prune_gateway_receipt_staging_slice(
+        paths, archive.GatewayReceiptStagingRetention(), now=now, max_entries=1, max_ms=1000,
+    )
+    assert off['removed_entries'] == 0 and all(draft.is_file() for draft in drafts)
+
+    with locked_json_path(paths.root / 'archive' / 'receipts-maintenance'):
+        with pytest.raises(BlockingIOError):
+            archive.prune_gateway_receipt_staging_slice(paths, policy, now=now, max_entries=1, max_ms=1000)
+    cursor = None
+    for _ in months:
+        step = archive.prune_gateway_receipt_staging_slice(
+            paths, policy, now=now, max_entries=1, max_ms=1000, cursor=cursor,
+        )
+        assert step['scanned_entries'] == 1
+        cursor = json.loads(json.dumps(step['cursor']))  # 下一拍可由另一个维护进程恢复。
+    assert [not draft.exists() for draft in drafts] == list(deleted)
+    assert journal.exists() is not deleted[-1]
+    assert asset.read_bytes() == b'formal asset' and unrelated.read_bytes() == b'protected'
+    assert _original_response(paths, 'retain') == expected
+
+
+def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    when = _time(2026, 3)
+    _seal(paths, 'retain', partition_time=when)
+    index = paths.root / 'archive' / 'receipts-index.sqlite3'
+    saved = index.read_bytes()
+    draft = _draft(paths, when, b'placeholder')
+    draft.unlink()
+    os.link(index, draft)
+    options = {'now': when, 'max_entries': 1, 'max_ms': 1000}
+    policy = archive.GatewayReceiptStagingRetention(max_bytes=1)
+    with pytest.raises(DataCorruptionError):
+        archive.prune_gateway_receipt_staging_slice(paths, policy, **options)
+    assert draft.read_bytes() == saved and index.read_bytes() == saved
+    draft.unlink()
+    index.unlink()
+    replaced = _draft(paths, when, b'still needed for maintenance')
+    with pytest.raises(archive.GatewayArchiveCoveragePending):
+        archive.prune_gateway_receipt_staging_slice(paths, policy, **options)
+    assert replaced.exists()
