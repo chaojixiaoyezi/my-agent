@@ -52,7 +52,7 @@ def _portable_read_directory(path):
 
 # LLM: 投影数据库必须在私有、无链接目录内；连接前后核同一普通文件，侧车不能沿链接产生副作用。
 # 函数用途: 拒绝链接、硬链接和特殊文件，取得已存在文件身份。
-def _regular_identity(path: Path, *, require_owner=False) -> tuple[int, int] | None:
+def _regular_file_stat(path: Path, *, require_owner=False, transient_unlinked=False) -> os.stat_result | None:
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -60,24 +60,33 @@ def _regular_identity(path: Path, *, require_owner=False) -> tuple[int, int] | N
     _reject_reparse(info)
     if require_owner and not _windows_sqlite_platform() and info.st_uid != os.geteuid():
         raise PermissionError("readonly SQLite file must belong to current identity")
+    if transient_unlinked and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+        # 原生 SQLite 会自然退役侧车；无链接观测只能使本轮失效。
+        raise BlockingIOError(errno.EAGAIN, "readonly SQLite sidefile unlinked during observation")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"projection requires a single-link regular file: {path}")
-    return info.st_dev, info.st_ino
+    return info
 
 
-def _verify_sidefiles(path: Path) -> None:
+def _regular_identity(path: Path, *, require_owner=False) -> tuple[int, int] | None:
+    info = _regular_file_stat(path, require_owner=require_owner)
+    return (info.st_dev, info.st_ino) if info is not None else None
+
+
+def _verify_sidefiles(path: Path, *, transient_unlinked=False) -> None:
     """辅助文件由SQLite原生生命周期管理；每次核实信任，不把inode当代次权威。"""
     for suffix in ("-journal", "-wal", "-shm"):
-        _regular_identity(path.with_name(path.name + suffix), require_owner=True)
+        _regular_file_stat(path.with_name(path.name + suffix), require_owner=True, transient_unlinked=transient_unlinked)
 
 
 def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     """冷页需要精确文件版本；已有 WAL 由原生读事务固定提交快照。"""
     observed = []
     for leaf in (path, *(path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal'))):
-        identity = _regular_identity(leaf, require_owner=True)
-        info = leaf.lstat() if identity is not None else None
-        if info is not None and (info.st_dev, info.st_ino) != identity:
+        options = {"require_owner": True, "transient_unlinked": leaf != path}
+        before = _regular_file_stat(leaf, **options)
+        info = _regular_file_stat(leaf, **options) if before is not None else None
+        if before is not None and (info is None or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)):
             raise BlockingIOError(errno.EAGAIN, 'readonly SQLite file changed during observation')
         observed.append(info)
     main, wal, shm, journal = observed
@@ -280,7 +289,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
                 if stage == "not_started" and runtime_db_recovery_pending(path):
                     raise RuntimeDatabaseDeferred("recovery_pending")
-                _verify_sidefiles(path)
+                _verify_sidefiles(path, transient_unlinked=True)
                 if generation is not None and _read_wal_generation(path) != generation:
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite WAL generation changed")
 
