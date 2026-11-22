@@ -257,6 +257,8 @@ def test_unknown_private_fields_never_reach_public_list(tmp_path):
 
 
 def test_model_scope_freezes_and_restores_across_concurrent_selection(tmp_path):
+    from contextvars import Context
+
     host = Host(tmp_path)
     old_config, old_backend = host.config, host.backend
     first, _ = add(host)
@@ -274,7 +276,8 @@ def test_model_scope_freezes_and_restores_across_concurrent_selection(tmp_path):
             with selected_model_scope(host):
                 observations.append(host.config.model_name == "another-model")
 
-        thread = threading.Thread(target=other_thread)
+        # 独立会话在两个 Python 版本上均从空上下文开始。
+        thread = threading.Thread(target=Context().run, args=(other_thread,))
         thread.start()
         thread.join()
         assert observations == [True, True]
@@ -498,7 +501,7 @@ def test_selected_model_survives_real_transport_guard_thread(tmp_path, monkeypat
     ledger = ModelCallLedger()
     ledger.started(ModelCallStartedParams(call_id="selected-model-guard", backend="fixture", model="chosen-model",
         input_tokens=0, output_tokens_estimate=0))
-    state = SimpleNamespace(ledger=ledger, call_id="selected-model-guard")
+    state = SimpleNamespace(ledger=ledger, call_id="selected-model-guard", liveness=generation._CallLiveness())
     with selected_model_scope(host):
         if backend_fails:
             with pytest.raises(RuntimeError, match="provider-test-failure"):
