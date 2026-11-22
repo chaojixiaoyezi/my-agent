@@ -80,6 +80,41 @@ def test_two_actual_admissions_acknowledge_one_media_barrier(tmp_path, monkeypat
     record_property("fullfsync_wall_seconds", physical[2])
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="注入 Darwin 受理设备确认时序")
+def test_loopback_unkeyed_ask_acknowledges_only_after_durable_admission(startup_gateway, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import http_service
+
+    request_id = "durable-legacy-http"
+    pending = startup_gateway.paths.inbox / f"{request_id}.json"
+    entered, release = threading.Event(), threading.Event()
+    native_sync = durable_commit._sync_path
+
+    def pause(path, phase, *, data_already_synced):
+        if path == pending and phase == "admission":
+            entered.set()
+            assert release.wait(10)
+        return native_sync(path, phase, data_already_synced=data_already_synced)
+
+    monkeypatch.setattr(http_service, "_generate_request_id", lambda: request_id)
+    monkeypatch.setattr(durable_commit, "_sync_path", pause)
+    host = SimpleNamespace(config=startup_gateway.host.config,
+                           gateway_network_headers=lambda: {"X-Gateway-Token": startup_gateway.token})
+    port = startup_gateway.server.server.server_address[1]
+    client = NetworkGatewayObserver(host, f"http://127.0.0.1:{port}")
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        ask = worker.submit(client.request_json, "POST", "/ask", {"goal": "durability fixture"},
+                            total_deadline_seconds=12)
+        try:
+            assert entered.wait(5), ask.result() if ask.done() else "未进入真实 HTTP 受理设备确认"
+            assert pending.is_file()
+            assert not ask.done()
+        finally:
+            release.set()
+        status, body = ask.result(10)
+    assert (status, body["request_id"], body["status"]) == (202, request_id, "queued")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="注入 Darwin 设备确认时序")
 def test_loopback_terminal_waits_for_original_durable_confirmation(startup_gateway, monkeypatch):
     paths = startup_gateway.paths
