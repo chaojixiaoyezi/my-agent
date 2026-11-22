@@ -1911,18 +1911,43 @@ def _requeue_history_preparation(context, paths, pending):
     claim = GatewayClaim(context.processing_path, context.request_id, pending.execution_attempt_id,
                          pending.lease_epoch, str(payload.get('lease_owner') or context.worker_id))
     transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
-    count = payload.get("history_preparation_retry_count", 0)
-    if type(count) is not int or count < 0:
-        raise DataCorruptionError("invalid history_preparation_retry_count")
-    delay = min(1.0, 0.1 * 2 ** min(count, 4))
+    store = context.agent.conversation_store
     requeued = requeue_current_processing_request(
-        paths, claim, transition, not_before_at=time.time() + delay,
-        preserve_priority=True, deferred_reason=pending.error_code, conversation_store=context.agent.conversation_store,
-        history_retry_limit=16, history_preparation=dict(pending.progress, thread_id=pending.thread_id),
+        paths, claim, transition, preserve_priority=True, deferred_reason=pending.error_code,
+        conversation_store=store, history_preparation=dict(pending.progress, thread_id=pending.thread_id),
     )
     if requeued:
         _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
+        _register_deferred_history_wait(paths, claim, store, pending.thread_id)
     return requeued
+
+
+def _register_deferred_history_wait(paths, claim, store, thread_id):
+    from .io import read_json_snapshot
+    from .logging import _report_gateway_side_effect_error
+    from .request_context import register_waiting_history_repair
+
+    # 回队已提交。只登记同一 lease 的依赖等待，后台还能从原待领记录重建通知。
+    path = paths.inbox / claim.path.name
+    report = read_json_snapshot(path, trusted_root=paths.root, context="gateway.history_preparation.wait_registration")
+    if report.load_error is not None:
+        logging.getLogger(__name__).warning(
+            "GATEWAY_HISTORY_WAIT_SNAPSHOT_UNAVAILABLE request_id=%s detail=%s",
+            claim.request_id, report.load_error.get("error_code") or report.load_error.get("code"),
+        )
+        return
+    fresh = report.payload
+    episode = fresh.get("history_preparation_episode")
+    if (fresh.get("id") != claim.request_id or fresh.get("status") != "pending"
+            or fresh.get("lease_epoch") != claim.lease_epoch or fresh.get("cancel_requested") is True
+            or not isinstance(episode, dict) or episode.get("schema_version") != "gateway_history_preparation_episode.v1"
+            or episode.get("request_id") != claim.request_id or episode.get("thread_id") != thread_id
+            or episode.get("status") != "waiting"):
+        return
+    try:
+        register_waiting_history_repair(store, thread_id, required_revision=episode.get("required_revision"))
+    except Exception as error:  # noqa: BLE001 原请求已在等待，通知失败由后台从该记录重建。
+        _report_gateway_side_effect_error("register_gateway_history_wait", claim.request_id, error)
 
 
 def _requeue_projection_read(context, paths, pending):
@@ -2328,6 +2353,37 @@ def _requeue_provider_transient_resume(paths, processing_path, response, convers
     )
 
 
+def _settle_missing_provider_guidance(
+    paths, path, request_id, prior, store, response, *, expected_attempt_id, expected_lease_epoch,
+):
+    """原运输文件消失后，仅结算原请求自己的插话。"""
+    if (store is None or prior.get("status") != "processing" or prior.get("id") != request_id
+            or not prior.get("execution_attempt_id")
+            or (expected_attempt_id and prior.get("execution_attempt_id") != expected_attempt_id)
+            or (expected_lease_epoch and prior.get("lease_epoch") != expected_lease_epoch)):
+        return
+    outcome = prior.get("execution_outcome")
+    if isinstance(outcome, dict) and outcome.get("status") == "unknown":
+        return
+
+    from ..common.request_execution_ports import (
+        current_request_execution_source,
+        gateway_short_transaction,
+    )
+    from .logging import _report_gateway_side_effect_error
+    from .multiprocess_processing_recovery import processing_metadata_scope
+    from .recovery import _settle_turn_guidance
+
+    source = current_request_execution_source("release")
+    try:
+        with (gateway_short_transaction("release"),
+              processing_metadata_scope(paths, request_id) if source is None else nullcontext()):
+            if not (path.exists() or (paths.inbox / path.name).exists() or gateway_terminal_exists(paths, path.name)):
+                _settle_turn_guidance(store, request_id, response)
+    except Exception as error:  # noqa: BLE001 原答复的归档仍须尝试，单独保留插话结算异常。
+        _report_gateway_side_effect_error("settle_missing_provider_guidance", request_id, error)
+
+
 # LLM: 仅重试 CG 竞争；operation 异常已展开原短门，退避不持锁，30 秒后原异常上抛，不把 IO/来源失败洗成重试。
 # 函数用途: 在释放协调者短门后，有界重跑幂等的孩子申请收口。
 def _retry_on_creation_guard_busy(operation):
@@ -2600,6 +2656,11 @@ def _finish_claimed_gateway_request_impl(
                 from .request_execution import _apply_cancelled_gateway_response
 
                 _apply_cancelled_gateway_response(response)
+        else:
+            _settle_missing_provider_guidance(
+                paths, processing_path, request_id, payload, conversation_store, response,
+                expected_attempt_id=expected_execution_attempt_id, expected_lease_epoch=expected_lease_epoch,
+            )
     if isinstance(response.get("restart_resume"), dict):
         # I4：宿主停机准入拒绝的回合不写终态，请求留在 processing，重启后由 recovery 按死进程重排续跑（见
         # request_execution._host_shutdown_resume_marker）。

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_turn_transition,
@@ -28,6 +29,10 @@ def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable
     paths = gateway.paths
     waiting = _ask("waiting", now - 90)
     if deferred == "history":
+        resume = recovery.ProviderTransientResume(
+            1, "PROVIDER_UNAVAILABLE", not_before_at=now - 40, first_failed_at=now - 120, deadline_at=now - 30,
+        )
+        waiting = recovery._provider_transient_requeued_payload(waiting, "waiting", "prior-attempt", resume)
         waiting.update(history_preparation_first_deferred_at=now - 60, history_preparation_retry_count=16)
     path = _enqueue(paths, waiting)
     claim = claim_request(paths, path)
@@ -57,7 +62,13 @@ def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable
         assert pending.get(key) == original.get(key)
     if deferred == "history":
         assert pending["history_preparation_first_deferred_at"] == waiting["history_preparation_first_deferred_at"]
-        assert pending["not_before_at"] > now + 1
+        assert pending["history_preparation_episode"]["status"] == "waiting"
+        assert pending["active_turn_recovery"] == original["active_turn_recovery"]
+        assert recovery.provider_retry_recovery_times(pending) == (now - 120, now - 30)
+        assert claim_request(paths, path) is None
+        assert worker.dispatch_pending_requests(
+            paths, worker.AdmissionLimits(1, 1), lambda *_: pytest.fail("history wait consumed a worker slot"),
+        ) == 0
     else:
         assert pending["deferred_reason"] == "GATEWAY_PROJECTION_READ_DEFERRED"
     assert not read_json_file(paths.responses / path.name)
