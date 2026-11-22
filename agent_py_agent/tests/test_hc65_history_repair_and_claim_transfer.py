@@ -168,41 +168,69 @@ def test_post_migration_same_owner_threads_read_history_concurrently(tmp_path, m
     first, second = [store.threads.create().thread_id for _ in range(2)]
     for thread_id in (first, second):
         _append(store, thread_id, thread_id)
-    with GatewayHistoryLedger(store).connection():
+    revisions = {thread_id: json.loads(json.dumps(store.messages.history_revision(thread_id)))
+                 for thread_id in (first, second)}
+    ledger = GatewayHistoryLedger(store)
+    with ledger.connection():
         pass
     entered, second_read, release = (threading.Event() for _ in range(3))
     snapshot = GatewayHistoryLedger._snapshot
 
     def interleave(self, thread_id):
+        observed = snapshot(self, thread_id)
         if thread_id == first and not entered.is_set():
             entered.set()
             assert release.wait(20)
-        if thread_id == second:
+        if thread_id == second and not second_read.is_set():
+            assert entered.is_set() and not release.is_set()
             second_read.set()
-        return snapshot(self, thread_id)
+        return observed
+
+    def drive_first():
+        deadline = time.monotonic() + 10
+        while not (entered.is_set() or release.is_set()) and time.monotonic() < deadline:
+            if request_context.maintain_gateway_history_repairs(limit=1) == 0:
+                release.wait(0.02)
 
     monkeypatch.setattr(GatewayHistoryLedger, "_snapshot", interleave)
     assert request_context._schedule_history_repair(store, first)
-    assert request_context._schedule_history_repair(store, second)
-    worker = threading.Thread(target=request_context.maintain_gateway_history_repairs)
+    worker = threading.Thread(target=drive_first)
     worker.start()
     try:
-        assert entered.wait(10)
-        # 另一连接创建 WAL 的首次安全竞态可以先续排，仍须在首线程释放前推进。
+        assert entered.wait(10), request_context.history_repair_status(store, first)
+        # 先停住首线程的原快照，第二线程此时才有登记资格。
+        assert request_context.history_repair_status(store, first)["status"] == "running"
+        assert not second_read.is_set()
+        assert request_context._schedule_history_repair(store, second)
         deadline = time.monotonic() + 10
         while not second_read.wait(0.02):
-            assert time.monotonic() < deadline, request_context.history_repair_status(store, second)
+            assert time.monotonic() < deadline, (
+                "second snapshot did not complete while first was held",
+                request_context.history_repair_status(store, second),
+            )
             request_context.maintain_gateway_history_repairs(limit=1)
+        assert not release.is_set()
         assert request_context.history_repair_status(store, first)["status"] == "running"
     finally:
         release.set()
         worker.join(10)
     assert not worker.is_alive()
     deadline = time.monotonic() + 5
-    while not all(request_context.history_repair_status(store, thread)["status"] == "ready" for thread in (first, second)):
-        assert time.monotonic() < deadline
-        request_context.maintain_gateway_history_repairs()
-        time.sleep(0.02)
+    while True:
+        proofs = {thread_id: request_context.history_repair_status(store, thread_id, required_revision=revision)
+                  for thread_id, revision in revisions.items()}
+        if all(proof["status"] == "ready" for proof in proofs.values()):
+            break
+        for proof in proofs.values():
+            if proof["status"] != "ready":
+                assert proof["status"] in {"queued", "backoff"} and proof["covered_revision"] is None, proof
+        assert time.monotonic() < deadline, proofs
+        if request_context.maintain_gateway_history_repairs() == 0:
+            time.sleep(0.02)
+    for thread_id, revision in revisions.items():
+        assert proofs[thread_id]["required_revision"] == proofs[thread_id]["covered_revision"] == revision
+        recorded = request_context._ledger_read_state(ledger.path, thread_id, include_revision=True)[2]
+        assert json.loads(recorded) == revision
 
 
 def test_legacy_owner_migration_stays_single_flight_across_threads(tmp_path, monkeypatch):
