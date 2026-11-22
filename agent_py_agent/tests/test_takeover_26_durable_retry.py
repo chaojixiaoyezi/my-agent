@@ -209,6 +209,7 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         gateway_request_deadline_scope,
         gateway_turn_transition,
     )
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
     from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
         _path,
         read_terminal_closeout,
@@ -227,8 +228,8 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         claim = claims[0][0]
         with ExitStack() as stack:
             if lock_kind == "projection_index":
-                index = paths.root / "projection_state" / "recovery_pending.sqlite3"
-                database = stack.enter_context(closing(sqlite3.connect(index)))
+                index = RecoveryPendingIndex(paths.root)
+                database = stack.enter_context(closing(sqlite3.connect(index.path)))
                 database.execute("BEGIN IMMEDIATE")
             elif lock_kind == "processing_json":
                 stack.enter_context(locked_json_path(claim.path))

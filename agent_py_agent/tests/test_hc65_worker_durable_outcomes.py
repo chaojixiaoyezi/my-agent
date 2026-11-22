@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import recovery, request_context
 from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_turn_transition,
@@ -22,13 +23,19 @@ from agent_py_agent.tests.test_opus60_0b_admission import _ask, _enqueue
 from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
 
 
-@pytest.mark.parametrize("deferred", ["history", "projection"])
+@pytest.mark.parametrize("deferred", ["history", "history_failure", "projection"])
 def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable(gateway, monkeypatch, deferred):
     now = time.time()
     paths = gateway.paths
     waiting = _ask("waiting", now - 90)
-    if deferred == "history":
-        waiting.update(history_preparation_first_deferred_at=now - 60, history_preparation_retry_count=16)
+    if deferred != "projection":
+        waiting["lease_epoch"] = 1
+        resume = recovery.ProviderTransientResume(
+            1, "PROVIDER_UNAVAILABLE", not_before_at=now - 40, first_failed_at=now - 120, deadline_at=now - 30,
+        )
+        waiting = recovery._provider_transient_requeued_payload(waiting, "waiting", "prior-attempt", resume)
+        waiting.update(not_before_at=now - 5, history_preparation_first_deferred_at=now - 60,
+                       history_preparation_retry_count=16)
     path = _enqueue(paths, waiting)
     claim = claim_request(paths, path)
     original = read_json_file(claim.path)
@@ -36,7 +43,7 @@ def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable
 
     def defer(context):
         invoked.append(context.request_id)
-        if deferred == "history":
+        if deferred != "projection":
             raise GatewayHistoryPreparationPending(context.request_payload, gateway.thread_id, {
                 "status": "running", "thread_id": gateway.thread_id, "required_revision": [None, None],
                 "preflight_reason": "background_repair_pending",
@@ -55,9 +62,37 @@ def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable
     assert pending["lease_epoch"] == original["lease_epoch"]
     for key in ("id", "kind", "created_at", "priority", "request_fingerprint", "prompt"):
         assert pending.get(key) == original.get(key)
-    if deferred == "history":
+    if deferred != "projection":
         assert pending["history_preparation_first_deferred_at"] == waiting["history_preparation_first_deferred_at"]
-        assert pending["not_before_at"] > now + 1
+        episode = pending["history_preparation_episode"]
+        assert episode["status"] == "waiting"
+        assert pending["active_turn_recovery"] == original["active_turn_recovery"]
+        assert recovery.provider_retry_recovery_times(pending) == (now - 120, now - 30)
+        assert claim_request(paths, path) is None
+        assert worker.dispatch_pending_requests(
+            paths, worker.AdmissionLimits(1, 1), lambda *_: pytest.fail("history wait consumed a worker slot"),
+        ) == 0
+        if deferred == "history_failure":
+            code = "GATEWAY_HISTORY_LEDGER_REPLACED"
+            assert recovery.rearm_history_preparation(
+                paths, path, episode_id=episode["episode_id"], proof={
+                    "status": "failed", "error_code": code, "thread_id": gateway.thread_id,
+                    "episode_id": episode["episode_id"],
+                    "wait_generation": episode["wait_generation"],
+                    "waiting_required_revision": episode["required_revision"],
+                },
+            )
+            monkeypatch.setattr(request_context, "history_repair_status", lambda *_args, **_kwargs: {"status": "failed"})
+            failed_claim = claim_request(paths, path)
+            assert worker._process_claimed_gateway_request_path(
+                gateway.agent, paths, failed_claim.path, "worker", claim=failed_claim,
+            )
+            terminal = read_json_file(paths.terminal / path.name)
+            assert terminal["terminal_response"]["error_code"] == code
+            assert terminal["terminal_response"]["effect_scope"] == "history_preparation"
+            assert terminal["terminal_response"]["effect_outcome"] == "not_started"
+            assert invoked == ["waiting"]
+            return
     else:
         assert pending["deferred_reason"] == "GATEWAY_PROJECTION_READ_DEFERRED"
     assert not read_json_file(paths.responses / path.name)
