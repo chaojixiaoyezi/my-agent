@@ -13,6 +13,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -555,7 +556,9 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
     canonical = read_json_object_report(state_path, context='owner_maintenance.fence').payload
     require_maintenance_fence(canonical, expected)
     fields = _outcome_fields(retention, previous, current)
-    payload = {**previous, "schema_generation": 1, "maintenance_epoch": expected[1] + 1,
+    decision_epoch = expected[1] + 1
+    payload = {**previous, "schema_generation": 1, "maintenance_epoch": decision_epoch,
+               "retention_decision_epoch": decision_epoch,
                "schema_version": "owner-maintenance.v1", "last_attempt_at": current, **fields,
                "load_errors": list(retention.load_errors), "legal_hold": retention.legal_hold, **effects}
     if isinstance(effects.get('storage_maintenance'), dict):
@@ -578,7 +581,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, fields["status"], retention, apply_outcome=fields["apply_outcome"],
         isolated_error_count=fields["isolated_error_count"], failed_action_count=fields["failed_action_count"],
-        epoch=expected[1] + 1, reasons=_refusal_reasons(fields["apply_outcome"], retention.load_errors),
+        epoch=decision_epoch, reasons=_refusal_reasons(fields["apply_outcome"], retention.load_errors),
         target=str(state_path.parent.parent))
 
 
@@ -587,14 +590,23 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
 def _refusal_reasons(apply_outcome: str, errors) -> tuple[str, ...]:
     if apply_outcome != "refused":
         return ()
-    reasons = []
-    for error in tuple(errors or ())[:_REFUSAL_REASONS_MAX_COUNT]:
+    policy_reasons, other_reasons = [], []
+    for error in errors or ():
         if isinstance(error, dict):
             code, path = error.get("error_code"), error.get("path")
         else:
             code, path = getattr(error, "error_code", None), getattr(error, "path", None)
-        reasons.append(f"{code or 'unknown'}@{path or ''}")
-    return tuple(reasons) or ("unspecified@",)
+        if not isinstance(code, str) or not code:
+            continue
+        reasons = policy_reasons if code in _POLICY_LEVEL_ERROR_CODES else other_reasons
+        item = f"{code}@{path or ''}"
+        if item not in reasons and len(reasons) < _REFUSAL_REASONS_MAX_COUNT:
+            reasons.append(item)
+        if len(policy_reasons) == _REFUSAL_REASONS_MAX_COUNT:
+            break
+    return tuple((policy_reasons + other_reasons)[:_REFUSAL_REASONS_MAX_COUNT]) or (
+        "RETENTION_NOT_APPLIED_WITHOUT_STRUCTURED_REASON@",
+    )
 
 
 # LLM: 维护状态里描述「这轮结果」的字段只在这里算：旧口径 status / last_success_at 含义不变；新增的 apply_outcome /
@@ -627,17 +639,26 @@ def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths, *, commit_transit
     """返回 (回收数, 错误码)。错误码为空表示这次真的跑过；非空表示"0 不是因为没孤儿"。"""
     try:
         from ..memory_store.jsonl import JsonlMemory
+        from .owner_quota import owner_quota_enforcer_from_policy
 
         memory_path = home.owner_memory_long_term_jsonl
         if not memory_path.exists():
             return 0, "memory_file_missing"
-        # 回收不需要 embedder：保留集合按 active 记录的正文哈希算（见 reclaim_text_cache_orphans）。
-        memory = (JsonlMemory(memory_path) if commit_transition is None
-                  else commit_transition(lambda: JsonlMemory(memory_path)))
-        # 回收自己也会遇到"读不了缓存 / 拿不到锁"，它把错误说明交回来（V5），不能再被当成空串。
-        if commit_transition is None:
-            return memory.reclaim_text_cache_orphans()
-        return memory.reclaim_text_cache_orphans(commit_transition=commit_transition)
+        quota = owner_quota_enforcer_from_policy(home.owner_home_dir)
+
+        def build():
+            return JsonlMemory(memory_path, quota_enforcer=quota)
+
+        memory = build() if commit_transition is None else commit_transition(build)
+        reclaim = memory.reclaim_text_cache_orphans
+        options = {} if commit_transition is None else {"commit_transition": commit_transition}
+        if "quota_blocking" in signature(reclaim).parameters:
+            # 普通维护已持状态锁，必须让竞争中的 quota→JSON 持有人先走。
+            options["quota_blocking"] = False
+        elif quota.max_bytes or not quota.policy_available:
+            # A 独立阶段的旧缓存写者不能携带峰值准入；有限配额下等合成点接上支持的写者。
+            return 0, "OWNER_QUOTA_BOUNDED_RECLAIM_UNAVAILABLE"
+        return reclaim(**options)
     except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
             ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
@@ -1231,14 +1252,17 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             payload['runtime_cleanup'] = runtime_cleanup
         write_json_file_atomic_unlocked(state_path, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
-        # 续扫片不重判保留：结果与原因沿用上一 epoch，标 carried 供摘要单独计数，不当成本轮新拒绝。
+        # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
         outcome = str(previous.get('apply_outcome') or '')
+        decision_epoch = previous.get('retention_decision_epoch', 0)
+        if type(decision_epoch) is not int or not 0 < decision_epoch <= expected[1]:
+            decision_epoch = 0  # 旧状态没有原裁决的代次，不能拿最近一次续扫代次补造。
         return OwnerMaintenanceResult(
             True, str(previous.get('status') or 'success'), None,
             apply_outcome=outcome,
             isolated_error_count=int(previous.get('isolated_error_count') or 0),
             failed_action_count=int(previous.get('failed_action_count') or 0),
-            epoch=expected[1] + 1, carried=True,
+            epoch=decision_epoch, carried=True,
             reasons=_refusal_reasons(outcome, previous.get('load_errors')),
             target=str(state_path.parent.parent))
 
