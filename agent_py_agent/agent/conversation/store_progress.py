@@ -8,6 +8,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..runtime_errors import runtime_error_report
+from .background_team_lifecycle import BACKGROUND_IDENTITY_KEY
 from .models import (
     ConversationThread,
     ProgressPolicy,
@@ -119,6 +121,35 @@ def _read_progress_policy_entry(
     return payload is not None, payload, error
 
 
+@contextmanager
+def background_publication_admission(store, thread, *, blocking: bool = True):
+    """与身份退役串行提交新的续作责任；普通线程沿原路径。"""
+    if BACKGROUND_IDENTITY_KEY not in (getattr(thread, "metadata", None) or {}):
+        yield
+        return
+
+    from ..concurrency.lock_order import held_locks
+    from .background_team_lifecycle import (
+        background_identity,
+        background_identity_admission_held,
+        background_identity_transition,
+    )
+    from .business_access import BusinessError
+
+    thread_id = thread.thread_id
+    guard = nullcontext()
+    if not background_identity_admission_held(store, thread_id):
+        # 收口有时已持 task 事务；只尝试准入，防止与准入→task 的派发形成等待环。
+        guard = background_identity_transition(store, thread_id, blocking=blocking and not held_locks())
+    with guard:
+        latest = store._require_thread(thread_id)
+        identity = background_identity(latest)
+        if latest.owner_id != thread.owner_id or identity is None or identity.identity_state == "retired":
+            raise BusinessError("AGENT_NOT_AVAILABLE", effect_outcome="not_started",
+                                details={"identity_state": identity.identity_state if identity is not None else "unknown"})
+        yield
+
+
 # LLM: 依赖仅为同源目录和线程校验；策略状态不能由模型文案或索引裁决。
 # 类用途: 保存进度策略、投影到期队列并执行原更新和归档操作。
 class ProgressStore:
@@ -136,7 +167,7 @@ class ProgressStore:
     # 函数用途: 为现有线程保存一条新的进度策略。
     def create(self, request: dict) -> ProgressPolicy:
         thread_id = str(request.get("thread_id") or "")
-        self._require_thread(thread_id)
+        thread = self._require_thread(thread_id)
         current = now(request.get("now"))
         interval_seconds = max(0, int(request.get("interval_seconds") or 0))
         policy = ProgressPolicy(
@@ -149,7 +180,8 @@ class ProgressStore:
             route_target=str(request.get("route_target") or ""),
             metadata=request.get("metadata") or {},
         )
-        self._write_policy(policy)
+        with background_publication_admission(self, thread):
+            self._write_policy(policy)
         return policy
 
     def _write_policy(self, policy: ProgressPolicy) -> None:

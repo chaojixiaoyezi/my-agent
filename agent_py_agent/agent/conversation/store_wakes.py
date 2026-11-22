@@ -34,6 +34,7 @@ from .store_io import (
 )
 from .store_layout import ConversationStorage, wake_urgency
 from .store_observations import observation_from_request
+from .store_progress import background_publication_admission
 from .store_wake_attempts import WakeAttemptStore
 from .store_wake_publication import (
     publication_receipt,
@@ -366,21 +367,22 @@ class WakeStore:
             "metadata": wake_request.get("metadata") or {},
         }
         signal = _wake_signal(thread.thread_id, now(wake_request.get("now")), kwargs)
-        if signal.dedupe_key:
-            linked, selected = publish_deduped(
-                self.storage, signal, observation=observation,
-                retain_handled=wake_request.get("retain_handled", False),
+        with background_publication_admission(self, thread):
+            if signal.dedupe_key:
+                linked, selected = publish_deduped(
+                    self.storage, signal, observation=observation,
+                    retain_handled=wake_request.get("retain_handled", False),
+                )
+                assert linked is not None
+            else:
+                selected = self._write_new(signal)
+                linked = replace(observation, wake_signal_id=selected.wake_signal_id)
+                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
+            self._update_thread_atomic(
+                thread.thread_id,
+                lambda latest: replace(latest, updated_at=max(latest.updated_at, linked.observed_at)),
             )
-            assert linked is not None
-        else:
-            selected = self._write_new(signal)
-            linked = replace(observation, wake_signal_id=selected.wake_signal_id)
-            # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-            append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
-        self._update_thread_atomic(
-            thread.thread_id,
-            lambda latest: replace(latest, updated_at=max(latest.updated_at, linked.observed_at)),
-        )
         return linked, selected
 
     # LLM: 沿原无键发布入口，task定位预留与canonical写在同一责任锁内；不另写观察或投递状态。
@@ -429,12 +431,13 @@ class WakeStore:
             "metadata": request.get("metadata") or {},
         }
         signal = _wake_signal(thread.thread_id, now(request.get("now")), kwargs)
-        if signal.dedupe_key:
-            return publish_deduped(
-                self.storage, signal, retain_handled=request.get("retain_handled", False), blocking=blocking,
-                supersedes=str(request.get("supersedes") or ""),
-            )[1]
-        return self._publish_unkeyed(signal, blocking=blocking)
+        with background_publication_admission(self, thread, blocking=blocking):
+            if signal.dedupe_key:
+                return publish_deduped(
+                    self.storage, signal, retain_handled=request.get("retain_handled", False), blocking=blocking,
+                    supersedes=str(request.get("supersedes") or ""),
+                )[1]
+            return self._publish_unkeyed(signal, blocking=blocking)
 
     # LLM: 保留调用方只取结果的原接口，严格错误处理须调用 pending_report。
     # 函数用途: 读取有界待处理信号，不消费队列。
