@@ -240,17 +240,27 @@ class BusinessSpaceService:
                     require_access(actor, action, service=self, space_id=selected, binding_id=row['binding_id'])
         return state
 
-    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None, allow_retired_controller=False,
-                  bounded_controller=False):
-        require_actor(actor, self)
-        _identifier(ref)
+    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None):
         resolver = self.reference_resolver
-        if bounded_controller:
-            resolver = getattr(resolver, 'bounded_controller', None)
-            if not callable(resolver):
-                raise BusinessError('REFERENCE_NOT_FOUND')
         if kind == 'package' and not callable(resolver):
             resolver = self.package_reference_resolver
+        row = self._read_reference(kind, ref, actor=actor, resolver=resolver,
+                                   space_id=space_id, project_ref=project_ref)
+        if row.get('state') not in ('available', 'disabled', 'not_connected'):
+            raise BusinessError('REFERENCE_NOT_FOUND')
+        return self._reference_projection(kind, row)
+
+    def controller_reference_proof(self, ref, *, actor, resolver):
+        """读取控制器定位证据；已退休的规范线程仍可定位，用于拒绝新增义务。"""
+        row = self._read_reference('agent', ref, actor=actor, resolver=resolver)
+        if row.get('state') not in ('available', 'disabled', 'not_connected') and not (
+                row.get('state') == 'retired' and row.get('controller_thread_id')):
+            raise BusinessError('REFERENCE_NOT_FOUND')
+        return self._reference_projection('agent', row)
+
+    def _read_reference(self, kind, ref, *, actor, resolver, space_id=None, project_ref=None):
+        require_actor(actor, self)
+        _identifier(ref)
         if not callable(resolver):
             raise BusinessError('HOST_NOT_READY')
         row = resolver(kind, ref, actor)
@@ -261,10 +271,10 @@ class BusinessSpaceService:
         if (space_id is not None and row.get('space_id') not in (None, space_id)
                 or project_ref is not None and row.get('project_ref') not in (None, project_ref)):
             raise BusinessError('SPACE_SCOPE_MISMATCH')
-        if row.get('state') not in ('available', 'disabled', 'not_connected') and not (
-                allow_retired_controller and kind == 'agent' and row.get('state') == 'retired'
-                and row.get('controller_thread_id')):
-            raise BusinessError('REFERENCE_NOT_FOUND')
+        return row
+
+    @staticmethod
+    def _reference_projection(kind, row):
         # 仅取定位字段，绝不复制path、Base64或插件任意metadata到业务账。
         projection = {key: row[key] for key in ('owner_id', 'space_id', 'project_ref', 'state', 'ref',
             'version_ref', 'artifact_id', 'content_sha256', 'package_ref', 'activation_id', 'controller_thread_id') if key in row}

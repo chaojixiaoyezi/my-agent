@@ -50,10 +50,12 @@ def commit_background_obligation(catalog, action, params, *, actor, expected_rev
             except OpaqueIdError:
                 thread_id = None
             thread = store.threads.load(thread_id) if thread_id else None
-            if canonical is None and thread is None and callable(catalog.reference_resolver):
+            resolver = catalog.reference_resolver
+            if action in {'subscriptions.create', 'subscriptions.resume'}:
+                resolver = getattr(resolver, 'bounded_controller', None)
+            if canonical is None and thread is None and callable(resolver):
                 try:
-                    reference = catalog.reference('agent', label, actor=actor, allow_retired_controller=True,
-                                                  bounded_controller=action.startswith('subscriptions.'))
+                    reference = catalog.controller_reference_proof(label, actor=actor, resolver=resolver)
                 except BusinessError as error:
                     if error.code != 'REFERENCE_NOT_FOUND':
                         resolution_error = error
