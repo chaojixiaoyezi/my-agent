@@ -36,6 +36,14 @@ class _OwnerWork:
     running: int = 0
 
 
+def _run_renewal_callback(fn, /, *args, **kwargs):
+    from ..io.sqlite_pool import sqlite_capacity_class
+
+    # 必须在提交者 Context 已恢复后的 worker 里绑定；外层标记会被 Context.run 覆盖。
+    with sqlite_capacity_class("renewal"):
+        return fn(*args, **kwargs)
+
+
 class _FairRenewalExecutor(Executor):
     """按 owner 轮转可运行工作；完成和取消后清理空 owner 桶。"""
 
@@ -58,7 +66,7 @@ class _FairRenewalExecutor(Executor):
 
     def try_submit(self, owner_key, fn, /, *args, **kwargs):
         """队列已满返回 None；已接收的作业使用标准 Future。"""
-        call = partial(copy_context().run, fn, *args, **kwargs)
+        call = partial(copy_context().run, _run_renewal_callback, fn, *args, **kwargs)
         with self._cv:
             if self._closed:
                 raise RuntimeError("lease renewal executor has shut down")
