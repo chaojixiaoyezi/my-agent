@@ -351,7 +351,10 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float, report=
     config = getattr(host, "config", None)
     if not hasattr(config, "background_agent_idle_retire_hours"):
         return False
-    hours = read_live_background_agent_idle_retire_hours(config)
+    try:
+        hours = read_live_background_agent_idle_retire_hours(config)
+    except (OSError, ValueError):
+        return False
     if type(hours) not in (int, float) or not 0 < hours < float("inf"):
         return False
     store = host.conversation_store

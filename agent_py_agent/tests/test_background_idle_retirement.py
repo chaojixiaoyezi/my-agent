@@ -301,3 +301,16 @@ def test_manual_retirement_between_proof_and_cas_is_not_an_idle_commit(idle_work
     assert not retire_idle_background_identity(host, identifier, now=now)
     assert store.threads.require(identifier) == retired
     assert quota_refs(service) == []
+
+
+def test_unknown_live_idle_configuration_leaves_identity_and_quota_alone(idle_worker):
+    from agent_py_agent.agent.settings import AgentConfig
+
+    host, _, service, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    host.config = AgentConfig(config_path=str(host.home_paths.owner_home_dir / "absent.yaml"),
+                              background_agent_idle_retire_hours=48)
+    assert not retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
+    assert background_identity(store.threads.require(identifier)).identity_state == "available"
+    assert quota_refs(service) == [(identifier,)]
