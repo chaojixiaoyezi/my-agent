@@ -20,6 +20,7 @@ from .tui_params import (
     TuiHandleCommandParams,
     TuiRunParams,
 )
+from .tui_terminal import TuiExitSignal, capture_tui_exit_signals
 from .tui_threading import _start_worker_threads
 
 try:
@@ -59,6 +60,7 @@ class TuiLoopContext:
     session_manager: object
     current_session_id: str
     pre_run: object | None = None
+    exit_signal: TuiExitSignal | None = None
 
 
 # LLM: rich TUI 展开只读已保存的完整回复；直接使用slash_commands的共享解析规则，展示文案
@@ -215,9 +217,19 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
 
     result = 0
     failure = None
+    notification = getattr(ctx, "exit_signal", None)
+
+    def pre_run() -> None:
+        if notification is not None:
+            notification.attach(ctx.app)
+            if notification.signum:
+                return
+        if ctx.pre_run is not None:
+            ctx.pre_run()
+
     try:
         with patch_stdout():
-            app_result = ctx.app.run(pre_run=ctx.pre_run)
+            app_result = ctx.app.run(pre_run=pre_run if notification is not None else ctx.pre_run)
             result = int(app_result or 0)
     except (EOFError, KeyboardInterrupt):
         pass
@@ -225,6 +237,8 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
         failure = exc
         raise
     finally:
+        if notification is not None:
+            notification.detach()
         ctx.stop_event.set()
         ctx.refresh_stop.set()
         set_tui_output_sink(None)
@@ -239,6 +253,8 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
             title_controller.clear(ctx.app.output)
         if failure is not None:
             _print_tui_failure(ctx.app, exit_code=1, error=failure)
+    if notification is not None and notification.signum:
+        return 128 + notification.signum
     if result != 0:
         _print_tui_failure(ctx.app, exit_code=result)
         return result
@@ -405,6 +421,17 @@ def _prepare_gateway_session(params: TuiRunParams, runtime, stop_event: threadin
 # LLM: Gateway显式恢复在实例HTTP或原本机preflight readiness后、worker前进行；本地已加载显示可立即发布，恢复事件不进任务队列。
 # 函数用途: 先显示界面，再同步模型名和准备历史；本地配置在启动前读取，不影响正在运行的代理。
 def run_tui(*, params: TuiRunParams) -> int:
+    from .tui_upgrade_follow import drop_handoff_screen
+
+    with capture_tui_exit_signals() as notification:
+        try:
+            return _run_tui(params, notification)
+        finally:
+            # 若交接子进程尚未创建 Application，仍须释放上一代留下的终端模式。
+            drop_handoff_screen()
+
+
+def _run_tui(params: TuiRunParams, notification: TuiExitSignal) -> int:
     from agent_py_agent import __version__
 
     from .tui_agent_navigation import TuiAgentNavigationState
@@ -434,6 +461,8 @@ def run_tui(*, params: TuiRunParams) -> int:
         before_message_cursor=params.recovered_before_message_cursor,
     )
 
+    if notification.signum:
+        return 128 + notification.signum
     app = _make_tui_app(
         params=_make_tui_app_params(
             params,
@@ -500,6 +529,7 @@ def run_tui(*, params: TuiRunParams) -> int:
             session_manager=params.session_manager,
             current_session_id=params.current_session_id,
             pre_run=pre_run,
+            exit_signal=notification,
         )
     )
 

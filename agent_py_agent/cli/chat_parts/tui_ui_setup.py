@@ -163,6 +163,7 @@ def _make_render_context_factory(
             notice=active_runtime.notice(),
             notice_kind=active_runtime.notice_kind(),
             background_sync_failed=sync_snapshot.background_sync_failed,
+            background_sync_observation=sync_snapshot.background_sync_observation,
             has_stash=interaction_snapshot.has_stash,
             is_pasting=interaction_snapshot.is_pasting,
             help_open=interaction_snapshot.help_open,

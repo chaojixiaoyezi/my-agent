@@ -140,6 +140,19 @@ class TuiDiagnostic:
     block_id: str
 
 
+@dataclass(frozen=True)
+class TuiSyncObservation:
+    """当前去抖后的刷新来源，随会话换代和确认恢复清空。"""
+
+    source: str
+    route: str
+    http_status: int
+    reason: str
+    elapsed_ms: int = field(compare=False)
+    cursor_generation: int
+    view: str = ""
+
+
 # LLM: TuiViewSnapshot 是 UI 线程读取的不可变投影；活动谓词只供显示/刷新，不改 Todo 或运行账，调用方不得修改 reducer。
 # 类用途: 一次性取得历史、活动、队列和确认后的模型显示名；这些投影不改变执行配置。
 @dataclass(frozen=True)
@@ -153,6 +166,7 @@ class TuiViewSnapshot:
     diagnostics: tuple[TuiDiagnostic, ...]
     background_sync_failed: bool = False
     selected_model_name: str = ""
+    background_sync_observation: TuiSyncObservation | None = None
 
     # LLM: Display activity comes from the current turn phase or canonical background count,
     # never from unfinished Todo items; renderer and refresh cadence must share this predicate.
@@ -309,6 +323,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         self.status = TuiStatus()
         self._active_turn_phases: dict[str, str] = {}
         self.background_sync_failed = False
+        self.background_sync_observation: TuiSyncObservation | None = None
         self.selected_model_name = ""
         self.diagnostics: list[TuiDiagnostic] = []
         self.max_diagnostics = max(1, int(max_diagnostics or 1))
@@ -518,6 +533,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             diagnostics=tuple(self.diagnostics),
             background_sync_failed=self.background_sync_failed,
             selected_model_name=self.selected_model_name,
+            background_sync_observation=self.background_sync_observation,
         )
 
     # LLM: 刷新结果必须是 typed bool，只改变本客户端显示健康；不得清空旧快照、终结任务或清除待发消息。
@@ -526,6 +542,8 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         ok = event.payload.get("ok")
         if not isinstance(ok, bool):
             raise ValueError("background sync requires boolean ok")
+        raw = event.payload.get("observation")
+        self.background_sync_observation = TuiSyncObservation(**raw) if not ok and isinstance(raw, dict) else None
         self.background_sync_failed = not ok
 
     # LLM: session_started 只生成一次欢迎块；初始模型名随后可被已确认的选择事件更新，不修改历史正文。
