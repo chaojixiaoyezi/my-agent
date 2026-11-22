@@ -38,6 +38,8 @@ _HOST_OPERATIONAL_FIELDS = (
     "owner_agent_pool_max_agents", "owner_agent_idle_seconds", "background_threads_per_owner",
     "owner_maintenance_scan_interval_seconds", "memory_curator_enabled", "log_level",
 )
+# 可热调整且不参与执行代次的宿主标量，不能借此复制宿主的配置路径。
+_BACKGROUND_IDLE_POLICY = "background_agent_idle_retire_hours"
 _OWNER_FIELDS = ("my_agent_home", "my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
 _MISSING = object()
 _ACCESSOR_LOCK = threading.Lock()
@@ -65,7 +67,7 @@ def managed_owner_config(home_root, owner, host_options):
     from ..settings.config import AgentConfig
 
     values = {}
-    for name in _HOST_OPERATIONAL_FIELDS:
+    for name in (*_HOST_OPERATIONAL_FIELDS, _BACKGROUND_IDLE_POLICY):
         value = host_options.get(name, _MISSING) if isinstance(host_options, Mapping) else getattr(host_options, name, _MISSING)
         if value is not _MISSING:
             values[name] = copy.deepcopy(value)
@@ -185,9 +187,19 @@ class ManagedOwnerPool:
             self._retire_user(managed_local_user_id(self._root, owner))
         agent = self._acquire(owner)
         try:
+            self._refresh_background_idle_policy(agent)
             yield agent
         finally:
             self._release(agent)
+
+    def _refresh_background_idle_policy(self, agent) -> None:
+        from ..settings.config import AgentConfig
+        from ..settings.live_switches import read_live_background_agent_idle_retire_hours
+        from ..settings.model_scope import deployment_model_config
+
+        if isinstance(self._host_options, AgentConfig):
+            hours = read_live_background_agent_idle_retire_hours(self._host_options)
+            deployment_model_config(agent).background_agent_idle_retire_hours = hours
 
     # LLM: 兼容原池查询口；返回前已归还本次租用，执行方必须另经acquire_pinned或pin。
     # 函数用途: 取得受管Agent并保持缓存，不持有租用。

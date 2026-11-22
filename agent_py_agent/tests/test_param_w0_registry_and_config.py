@@ -424,3 +424,33 @@ def test_managed_owner_deployment_quota_overrides_are_preserved(tmp_path):
     assert not runtime.config_path
     changed = managed_owner_config(tmp_path, owner, replace(host, background_agent_idle_retire_hours=0))
     assert managed_config_digest(runtime) == managed_config_digest(changed)
+
+
+def test_managed_owner_idle_policy_refreshes_at_lease_without_changing_generation(tmp_path):
+    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import ManagedOwnerPool
+    from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
+    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    root = tmp_path / "host"
+    LocalUserLifecycle(LocalUserStore(root)).create("alice", idempotency_key="idle_config_alice")
+    path = tmp_path / "host.yaml"
+    key = "background_agent_idle_retire_hours"
+    path.write_text(f"{key}: 22\n", encoding="utf-8")
+    host = load_config(path)
+    pool = ManagedOwnerPool(root, host_options=host, max_agents=1)
+    owner = OwnerIdentity.local_user("alice")
+    with pool.acquire_pinned(owner) as agent:
+        assert agent.config.background_agent_idle_retire_hours == 22
+        assert not agent.config.config_path
+        generation = agent._managed_owner_generation.key
+    result = changes.set_parameter(
+        key, "0", paths=changes.WritePaths(user_path=path), origin=changes.ChangeOrigin("model", "测试关闭"),
+    )
+    assert result["ok"]
+    with pool.acquire_pinned(owner) as refreshed:
+        assert refreshed is agent
+        assert refreshed._managed_owner_generation.key == generation
+        assert refreshed.config.background_agent_idle_retire_hours == 0
+        assert not refreshed.config.config_path
+    assert pool.gauges()["pinned"] == 0

@@ -250,6 +250,22 @@ def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
     return enabled, profile.strip(), signature
 
 
+def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
+    """读取当前宿主的退役策略，保留显式的作用域覆盖。"""
+    key = "background_agent_idle_retire_hours"
+    with _LOCK:
+        binding = _register(config)
+        current = config.background_agent_idle_retire_hours
+        if binding is None:
+            return current
+        source = binding.source
+        _refresh_file_generation(source)
+        if (config.config_sources.get(key, {}) in ({}, *source.fresh.config_layers)
+                and _same_live_value(current, binding.applied[key])):
+            return source.fresh.background_agent_idle_retire_hours
+        return current
+
+
 # LLM: 同一锁内按文件代次解析并整值赋值；未变 YAML 一次 stat、零解析，近期 mtime 不缓存；只更新热刷新字段与守卫快照。
 # 函数用途: 把最新文件开关与闭环策略应用到所有已注册副本，并返回实际变化的键。
 def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[str]:
