@@ -1487,7 +1487,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             try:
                 report = prune_gateway_receipt_staging_slice(
                     paths, staging, now=now, max_entries=budget['items'],
-                    max_ms=max(0.001, (budget['deadline'] - time.monotonic()) * 1000),
+                    max_ms=min(25, max(0.001, (budget['deadline'] - time.monotonic()) * 1000)),
                     cursor=cursor.get('staging_cursor'),
                 )
             except GatewayArchiveCoveragePending:

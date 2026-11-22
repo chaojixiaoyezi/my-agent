@@ -284,3 +284,24 @@ def test_deployment_cli_switch_changes_next_owner_maintenance_and_keeps_mixed_re
     assert (paths.root / 'archive/receipts-seg-000000000003.jsonl').is_file()
     for key in ('initial-flat', 'enabled-monthly', 'disabled-flat-again'):
         assert _original_response(paths, key)['id'] == key
+
+
+def test_exact_presence_never_opens_any_flat_or_monthly_body(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _seal(paths, 'legacy')
+    for number in range(8):
+        _seal(paths, f'partition-{number}', partition_time=_time(2026, number + 1))
+    original = archive.read_bytes_beneath
+    calls = []
+
+    def manifest_only(root, relative, **kwargs):
+        assert relative == ('archive', 'receipts-manifest.json')
+        calls.append(relative)
+        return original(root, relative, **kwargs)
+
+    monkeypatch.setattr(archive, 'read_bytes_beneath', manifest_only)
+    for key in ('legacy', 'partition-2', 'partition-7'):
+        assert archive.gateway_terminal_exists(paths, key + '.json')
+    assert calls == []
+    assert not archive.gateway_terminal_exists(paths, 'absent.json')
+    assert calls == [('archive', 'receipts-manifest.json')]
