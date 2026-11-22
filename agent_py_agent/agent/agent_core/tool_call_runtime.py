@@ -496,6 +496,7 @@ def _promote_conversation_task_for_work_tool(
         classify_sqlite_operational_error,
         is_retryable_projection_read,
     )
+    from ..runtime_errors import DataCorruptionError
 
     try:
         promoted = promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
@@ -509,7 +510,8 @@ def _promote_conversation_task_for_work_tool(
         )
     except Exception as exc:
         # 这个步骤尚未进入工具处理器。交给原请求收口核已有账本，保留读取阶段和完整性事实。
-        if is_retryable_projection_read(exc) or classify_sqlite_operational_error(exc) == "integrity_review":
+        if (is_retryable_projection_read(exc) or isinstance(exc, DataCorruptionError)
+                or classify_sqlite_operational_error(exc) == "integrity_review"):
             raise
         _LOGGER.warning("promote conversation task failed: %s", exc, exc_info=True)
         promoted = None

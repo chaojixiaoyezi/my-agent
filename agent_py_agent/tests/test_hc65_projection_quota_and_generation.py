@@ -315,3 +315,42 @@ def test_structural_cause_disallows_localized_deferral():
     error.__cause__ = structural
     assert not is_retryable_projection_read(error)
     assert classify_sqlite_operational_error(error) == "integrity_review"
+
+
+def test_tool_promotion_propagates_typed_read_refusal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.tool_call_runtime import (
+        _promote_conversation_task_for_work_tool,
+    )
+    from agent_py_agent.agent.conversation import task_promotion
+
+    path = tmp_path / "projection.db"
+    _prepare(path)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    retained = _open(path)
+
+    def promote(*_):
+        with readonly_sqlite_connection(path, blocking=False):
+            pytest.fail("promotion entered a capacity-blocked projection")
+
+    monkeypatch.setattr(task_promotion, "promote_conversation_task_for_run", promote)
+    runtime = SimpleNamespace(handler=object(), runtime_policy=SimpleNamespace(promotes_task=True))
+    params = SimpleNamespace(
+        task_attributes={"conversation_thread_id": "thread-1"},
+        tool_runtime_snapshot=SimpleNamespace(runtime=lambda _name: runtime),
+    )
+    call = SimpleNamespace(arguments={})
+    request = SimpleNamespace(
+        agent=SimpleNamespace(_current_run_params=params),
+        call=call,
+        payload={"tool": "workflow"},
+        request=SimpleNamespace(params=params),
+    )
+    try:
+        with pytest.raises(ProjectionReadUnavailableError) as rejected:
+            _promote_conversation_task_for_work_tool(request)
+        assert rejected.value.reason == "sqlite_connection_capacity_database"
+        assert is_retryable_projection_read(rejected.value)
+    finally:
+        close_runtime_connection(retained)
