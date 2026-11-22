@@ -6,6 +6,7 @@ import collections
 import json
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -103,12 +104,20 @@ def test_one_ready_dispatch_reads_one_payload_at_future_scale(tmp_path, monkeypa
         return real_read(path, **options)
 
     claim_calls = []
+    locked_body_reads = collections.Counter()
+    original_read_bytes = Path.read_bytes
+
+    def track_body(path):
+        if path.parent == paths.inbox and path.suffix == ".json":
+            locked_body_reads[path.name] += 1
+        return original_read_bytes(path)
 
     def real_claim(paths, path, **options):
         claim_calls.append(path.name)
         return original_claim_read(paths, path, **options)
 
     monkeypatch.setattr(io, "read_json_snapshot", track)
+    monkeypatch.setattr(Path, "read_bytes", track_body)
     monkeypatch.setattr(request_worker, "claim_request", real_claim)
     monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
     submitted = []
@@ -121,11 +130,12 @@ def test_one_ready_dispatch_reads_one_payload_at_future_scale(tmp_path, monkeypa
     assert submitted == ["selected"]
     assert opened == {"selected.json": 1}
     assert claim_calls == ["selected.json"]
+    assert locked_body_reads == {"selected.json": 1}
     assert (paths.processing / "selected.json").is_file()
     assert not (paths.inbox / "selected.json").exists()
     print(f"L03 future={count} discovery_pages={pages} staging_s={census_start-created:.6f} discovery_s={census:.6f} "
           f"dispatch_ms={elapsed*1000:.3f} selected_payload_reads={sum(opened.values())} "
-          f"future_payload_reads=0 canonical_claims={len(claim_calls)}")
+          f"future_payload_reads=0 canonical_claim_reads={sum(locked_body_reads.values())} canonical_claims={len(claim_calls)}")
 
 
 def test_worker_selects_only_own_due_route_and_preserves_original_authority(setup, monkeypatch):  # noqa: F811
@@ -163,3 +173,23 @@ def test_worker_selects_only_own_due_route_and_preserves_original_authority(setu
     assert setup.owners == [setup.owner]
     assert foreign.is_file() and future.is_file()
     assert (setup.paths.terminal / due.name).is_file()
+
+
+def test_sparse_owner_joins_ready_page_behind_hot_owner_prefix(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    for i in range(260):
+        name = f"hot-{i:04d}"
+        _write(paths.inbox / f"{name}.json", dict(_payload(name), user_id="hot"))
+    sparse = paths.inbox / "sparse.json"
+    _write(sparse, dict(_payload("sparse"), created_at=99.0))
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    captured = []
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(1, 2), lambda claim, _owner, _lane: captured.append(claim.request_id),
+        scan_gate=request_worker.GatewayInboxScanGate(),
+    ) == 2
+    assert captured == ["hot-0000", "sparse"]
+    assert (paths.processing / sparse.name).is_file()
+    assert (paths.inbox / "hot-0259.json").is_file()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -33,6 +34,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
         conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
+        owner TEXT NOT NULL DEFAULT '',
         worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
@@ -41,6 +43,13 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
                   ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_dirty ON requests(name) WHERE dirty=1")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_owner_due
+                  ON requests(owner, rank, due, queued, name) WHERE dirty=0""")
+    db.execute("""CREATE TABLE IF NOT EXISTS owner_heads(
+        owner TEXT NOT NULL, rank INTEGER NOT NULL, name TEXT NOT NULL,
+        due REAL NOT NULL, queued REAL NOT NULL, PRIMARY KEY(owner, rank))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS owner_heads_due
+                  ON owner_heads(due, rank, queued, name)""")
     db.execute("""CREATE TABLE IF NOT EXISTS sweep(
         id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, cookie TEXT NOT NULL, complete INTEGER NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO sweep VALUES(1, '', '', 0)")
@@ -64,7 +73,33 @@ def _number(value: object) -> float:
     return 0.0 if math.isnan(number) else number
 
 
+def _owner_lane(db: sqlite3.Connection, name: str) -> tuple[str, int] | None:
+    return db.execute("SELECT owner, rank FROM requests WHERE name=?", (name,)).fetchone()
+
+
+def _refresh_owner_heads(db: sqlite3.Connection, *lanes: tuple[str, int] | None) -> None:
+    for lane in dict.fromkeys(lanes):
+        if lane is None or not lane[0]:
+            continue
+        head = db.execute("""SELECT name, due, queued FROM requests WHERE dirty=0 AND owner=? AND rank=?
+                           ORDER BY due, queued, name LIMIT 1""", lane).fetchone()
+        if head is None:
+            db.execute("DELETE FROM owner_heads WHERE owner=? AND rank=?", lane)
+        else:
+            db.execute("""INSERT INTO owner_heads VALUES(?,?,?,?,?)
+                       ON CONFLICT(owner,rank) DO UPDATE SET name=excluded.name,due=excluded.due,queued=excluded.queued""",
+                       (*lane, *head))
+
+
+def _forget(db: sqlite3.Connection, name: str, revision: str) -> None:
+    previous = _owner_lane(db, name)
+    deleted = db.execute("DELETE FROM requests WHERE name=? AND revision=?", (name, revision))
+    if deleted.rowcount:
+        _refresh_owner_heads(db, previous)
+
+
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
+    from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
     from .request_worker import _pending_admission_attempt_id, request_conversation_key
 
@@ -93,9 +128,13 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     work_due = _number(raw_due) if type(raw_due) in (int, float) else 0.0
     if not math.isfinite(work_due) or work_due < 0:
         work_due = 0.0  # W 原校验仍负责拒绝坏时间，并保留原错误码。
-    db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
-                    worker=?, work_due=?, dirty=0 WHERE name=? AND revision=?""",
-               (stamp, due, rank, queued, conversation, pin, worker, work_due, path.name, revision))
+    owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
+    previous = _owner_lane(db, path.name)
+    updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
+                    worker=?, work_due=?, owner=?, dirty=0 WHERE name=? AND revision=?""",
+               (stamp, due, rank, queued, conversation, pin, worker, work_due, owner, path.name, revision))
+    if updated.rowcount:
+        _refresh_owner_heads(db, previous, (owner, rank))
 
 
 @contextmanager
@@ -116,8 +155,10 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     try:
         with private_projection_connection(db_path, blocking=blocking and not terminal, deadline=deadline) as db:
             _initialize(db)
+            previous = _owner_lane(db, path.name)
             db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
                 ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
+            _refresh_owner_heads(db, previous)
     except _RETRYABLE:
         if not terminal:
             raise
@@ -130,7 +171,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
             stamp = projection_file_stamp(path)
             if stamp == "missing":
-                db.execute("DELETE FROM requests WHERE name=? AND revision=?", (path.name, revision))
+                _forget(db, path.name, revision)
             elif payload is not None:
                 db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
                 _publish(db, path, payload, revision, stamp)
@@ -217,7 +258,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                 revision = old[0]
                 db.execute("UPDATE requests SET dirty=1 WHERE name=? AND revision=?", (name, revision))
             if observed_stamp == "missing":
-                db.execute("DELETE FROM requests WHERE name=? AND revision=?", (name, revision))
+                _forget(db, name, revision)
             else:
                 _publish(db, path, payload, revision, observed_stamp)
                 if discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
@@ -239,28 +280,42 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
 
 
 @dataclass(frozen=True)
+class ReadyCursor:
+    queue: tuple[float, int, float, str] | None
+    owners: tuple[float, int, float, str] | None
+
+
+@dataclass(frozen=True)
 class ReadySelection:
     candidates: tuple[tuple[Path, dict], ...]
     more: bool
     next_due: float | None
-    cursor: tuple[float, int, float, str] | None = None
+    cursor: ReadyCursor | None = None
     stale_names: tuple[str, ...] = ()
     blocked_names: frozenset[str] = frozenset()
 
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,
-                          after: tuple[float, int, float, str] | None = None,
+                          after: ReadyCursor | None = None,
                           include_pins: bool = False,
                           worker: int | None = None) -> ReadySelection:
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
-    bound = after if after is not None else (-math.inf, -1, -math.inf, "")
+    initial = (-math.inf, -1, -math.inf, "")
+    bound = after.queue if after and after.queue is not None else initial
+    owner_bound = after.owners if after and after.owners is not None else initial
+    heads = []
     blocked = set()
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if worker is None:
             rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
                   WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
                   ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
+            heads = db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
+                FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+                WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
+                ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
+                (current, *owner_bound, _PAGE + 1)).fetchall()
             future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         else:
             rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
@@ -270,20 +325,20 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                                   WHERE dirty=0 AND worker=? AND work_due>?""", (worker, current)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        if include_pins and worker is None:
-            for name, previous, stamp in db.execute("""WITH selected AS (
-               SELECT name, conversation FROM requests
-               WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-               ORDER BY due, rank, queued, name LIMIT ?)
-               SELECT selected.name, pin.name, pin.stamp FROM selected JOIN requests AS pin
+        selected = list({row[0]: row for row in (*heads[:_PAGE], *rows[:_PAGE])}.values())[:_PAGE]
+        if include_pins and selected:
+            names = tuple(row[0] for row in selected)
+            placeholders = ",".join("?" for _ in names)
+            for name, previous, stamp in db.execute(f"""SELECT selected.name, pin.name, pin.stamp
+               FROM requests AS selected JOIN requests AS pin
                ON pin.name=(SELECT name FROM requests WHERE dirty=0 AND pin=1
                  AND conversation=selected.conversation AND conversation<>'' ORDER BY rank,queued,name LIMIT 1)
-               WHERE pin.name<>selected.name""", (current, *bound, _PAGE)):
+               WHERE pin.name<>selected.name AND selected.name IN ({placeholders})""", names):
                 if projection_file_stamp(inbox / projection_key(previous)) == stamp:
                     blocked.add(name)
     candidates = []
     stale = []
-    for name, stamp, *_ in sorted(rows[:_PAGE], key=lambda row: (row[3], row[4], row[0])):
+    for name, stamp, *_ in sorted(selected, key=lambda row: (row[3], row[4], row[0])):
         path = inbox / projection_key(name)
         if projection_file_stamp(path) != stamp:
             stale.append(name)
@@ -296,8 +351,14 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
             stale.append(name)
             continue
         candidates.append((path, observed[1]))
-    cursor = None
-    if len(rows) > _PAGE:
-        name, _, due, rank, queued = rows[_PAGE - 1]
-        cursor = due, rank, queued, name
+    queue_next = _next_cursor(rows)
+    owners_next = _next_cursor(heads)
+    cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
     return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked))
+
+
+def _next_cursor(rows: list[tuple]) -> tuple[float, int, float, str] | None:
+    if len(rows) <= _PAGE:
+        return None
+    name, _, due, rank, queued = rows[_PAGE - 1]
+    return due, rank, queued, name

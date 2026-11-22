@@ -304,8 +304,6 @@ class GatewayInboxScanGate:
     # 函数用途: 记录本轮结果；以扫描前样本为"已见过"的基线，扫描期间目录又变了就强制下一轮重扫。
     def record_scan(self, inbox: Path, *, processed: int, deferred_present: bool) -> None:
         self._last_mtime_ns = self._scan_started_mtime_ns
-        if processed:
-            self._ready_cursor = None
         changed_during_scan = self._inbox_mtime_ns(inbox) != self._last_mtime_ns
         self._scan_required = bool(
             processed or deferred_present or changed_during_scan or self._last_mtime_ns is None
