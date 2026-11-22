@@ -299,8 +299,10 @@ def _recover_one_processing_request(
         with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
             if not acquired:
                 return ""
-            with gateway_terminal_cleanup_scope():
-                action = recover_stale_processing(paths, request_path, payload, context, _settle_committed_terminal)
+            action = recover_stale_processing(
+                paths, request_path, payload, context, _settle_committed_terminal,
+                operation_scope=gateway_terminal_cleanup_scope,
+            )
             if action == "archived":
                 reap_terminal_closeout(paths, payload)
             return action
@@ -313,8 +315,10 @@ def _recover_one_processing_request(
             with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
                 if not acquired:
                     return ""
-                with gateway_terminal_cleanup_scope():
-                    return recover_stale_processing(paths, request_path, payload, context, _recover_terminal_closeout)
+                return recover_stale_processing(
+                    paths, request_path, payload, context, _recover_terminal_closeout,
+                    operation_scope=gateway_terminal_cleanup_scope,
+                )
     if not _processing_request_stale(payload, request_path, context):
         return ""
     if payload.get("status") == "pending":
@@ -1188,8 +1192,10 @@ def repair_gateway_terminal_projections(
             from .multiprocess_processing_recovery import recover_stale_processing
 
             context = recovery_context or _RecoveryContext(time.time(), 1, 1, False, agent, None)
-            with gateway_terminal_cleanup_scope():
-                recover_stale_processing(paths, canonical, report.payload, context, _settle_committed_terminal)
+            recover_stale_processing(
+                paths, canonical, report.payload, context, _settle_committed_terminal,
+                operation_scope=gateway_terminal_cleanup_scope,
+            )
         except Exception as exc:
             failure = runtime_error_report(
                 exc,

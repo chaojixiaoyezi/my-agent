@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
 
 from ..common.runtime_gate_registry import register_runtime_gate
@@ -162,8 +163,9 @@ class CoordinatorTakeover:
 
     # LLM: 只在当次实际P2签发与原P3/T/租约末门内消费同步元数据回调，不返回可保存授权或授予模型/工具权。
     # 函数用途: 原旧执行者停止已核准后，在同一原短窗内恢复该processing记录。
-    def recover_processing(self, gate, path, ownership, operation, after_operation=None):
-        return _perform_request_restamp(self, gate, path, ownership, operation=operation, after_operation=after_operation)
+    def recover_processing(self, gate, path, ownership, operation, after_operation=None, *, operation_scope=nullcontext):
+        return _perform_request_restamp(self, gate, path, ownership, operation=operation,
+                                        after_operation=after_operation, operation_scope=operation_scope)
 
     # LLM: 仅当前同步调用持有原对象/字节；锁内对照当次不可变覆盖快照，别的调用刷新共享缓存不能洗掉变化。
     # 函数用途: 在P3请求锁内复核临时授权、签发源快照、owner隔离与当前P1明细。
@@ -256,7 +258,8 @@ def _launch_current(controller, launch) -> bool:
 
 # LLM: 原P2长观察在T外；hot与T外post仍同一次issued同步pipeline，每leaf独立末门；finally撤销全部继承值，不返回可保存closure。
 # 函数用途: 为补章或恢复提供同一当次真实P2签发区间，不建立第二授权账。
-def _perform_request_restamp(controller, gate, path, ownership, *, operation=None, after_operation=None):
+def _perform_request_restamp(controller, gate, path, ownership, *, operation=None, after_operation=None,
+                             operation_scope=nullcontext):
     failure, prepared = _prepare_request_authority(controller, gate, path, ownership, recovery=operation is not None)
     if failure is not None:
         return failure
@@ -266,10 +269,12 @@ def _perform_request_restamp(controller, gate, path, ownership, *, operation=Non
     try:
         if operation is None:
             return gate.restamp_for_takeover(path, ownership, authority)
-        decision = gate.restamp_for_takeover(path, ownership, authority, operation=operation)
-        if after_operation is not None and not isinstance(decision, dict):
-            return after_operation(decision, authority)
-        return decision
+        # P2 停止预检有独立预算。P3、原落盘及后置投影共享同一个收尾范围。
+        with operation_scope():
+            decision = gate.restamp_for_takeover(path, ownership, authority, operation=operation)
+            if after_operation is not None and not isinstance(decision, dict):
+                return after_operation(decision, authority)
+            return decision
     finally:
         live[0] = False
         controller._issued.reset(token)

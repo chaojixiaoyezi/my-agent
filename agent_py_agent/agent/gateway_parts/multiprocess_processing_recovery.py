@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -100,15 +100,16 @@ def _rejection(payload, phase):
 
 # LLM: 长P2观察在原controller内且T外；Count0仅在原恢复确认归档/失败/回队并退出提交锁后交还精确Actor；有P3仍核原issued/政策。
 # 函数用途: 为旧processing选择原恢复或无路由收口，不剥标签、不重放旧请求。
-def recover_stale_processing(paths, request_path, payload, context, operation):
+def recover_stale_processing(paths, request_path, payload, context, operation, *, operation_scope=nullcontext):
     if not processing_recovery_required(context, payload):
-        outcome = operation(paths, request_path, payload, context)
-        if outcome in ("archived", "failed", "requeued"):
-            from .request_worker import _release_claimed_gateway_actor
+        with operation_scope():
+            outcome = operation(paths, request_path, payload, context)
+            if outcome in ("archived", "failed", "requeued"):
+                from .request_worker import _release_claimed_gateway_actor
 
-            _release_claimed_gateway_actor(paths, paths.processing / request_path.name, payload,
-                str(payload.get("execution_attempt_id") or ""), terminal=(outcome != "requeued"))
-        return outcome
+                _release_claimed_gateway_actor(paths, paths.processing / request_path.name, payload,
+                    str(payload.get("execution_attempt_id") or ""), terminal=(outcome != "requeued"))
+            return outcome
     gate = context.admission_gate
     from .multiprocess_unroutable_closeout import (
         close_out_unroutable_processing,
@@ -122,7 +123,8 @@ def recover_stale_processing(paths, request_path, payload, context, operation):
     if (gate is None and not managed_request_execution_required()
             and int(getattr(control, "coordinator_worker_count", 0) or 0) == 0
             and standalone_lifecycle_held_for(paths.root)):
-        return operation(paths, request_path, payload, context)
+        with operation_scope():
+            return operation(paths, request_path, payload, context)
     controller = getattr(gate, "_runtime_takeover", None)
     if (type(gate) is not PersistentAdmission or type(controller) is not CoordinatorTakeover
             or gate.paths != paths or gate.agent is not context.agent or not controller.active()):
@@ -131,18 +133,19 @@ def recover_stale_processing(paths, request_path, payload, context, operation):
     if reason:
         from .recovery import _settle_committed_terminal
 
-        if operation is _settle_committed_terminal:
-            if ((payload.get("terminal_response") or {}).get("error_code") == "GATEWAY_REQUEST_ROUTE_RETIRED"
-                    and not (paths.processing / request_path.name).exists()
-                    and not _complete_processing_claim(payload)):
-                from .multiprocess_unroutable_closeout import project_unroutable_closeout
+        with operation_scope():
+            if operation is _settle_committed_terminal:
+                if ((payload.get("terminal_response") or {}).get("error_code") == "GATEWAY_REQUEST_ROUTE_RETIRED"
+                        and not (paths.processing / request_path.name).exists()
+                        and not _complete_processing_claim(payload)):
+                    from .multiprocess_unroutable_closeout import project_unroutable_closeout
 
-                project_unroutable_closeout(paths, request_path.stem, admission_gate=gate)
-                return "archived"
-            return settle_unroutable_terminal(paths, request_path, payload, context, reason, operation)
-        if not unroutable_executor_dead(paths, request_path, payload, context):
-            raise _rejection(payload, "processing_recovery.executor_unproven")
-        return close_out_unroutable_processing(paths, request_path, payload, context, reason)
+                    project_unroutable_closeout(paths, request_path.stem, admission_gate=gate)
+                    return "archived"
+                return settle_unroutable_terminal(paths, request_path, payload, context, reason, operation)
+            if not unroutable_executor_dead(paths, request_path, payload, context):
+                raise _rejection(payload, "processing_recovery.executor_unproven")
+            return close_out_unroutable_processing(paths, request_path, payload, context, reason)
     from ..common.request_execution_ports import bind_request_context_rejection
     from .request_transactions import (
         missing_request_context_rejection,
@@ -208,7 +211,8 @@ def recover_stale_processing(paths, request_path, payload, context, operation):
             source._active = False
             _CURRENT.reset(token)
 
-    result = controller.recover_processing(gate, request_path, ownership, commit, finish)
+    result = controller.recover_processing(gate, request_path, ownership, commit, finish,
+                                            operation_scope=operation_scope)
     if isinstance(result, dict):
         raise _rejection(payload, "processing_recovery.p2")
     return result

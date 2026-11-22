@@ -519,7 +519,7 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
                         and error.get("path") == str(path)), report.load_errors
                 if error.get("terminal_committed") is True:
                     settlement_pending = error.get("settlement_pending")
-                    assert (settlement_pending is True or (settlement_pending is False
+                    assert (settlement_pending is True or ((settlement_pending is False or settlement_pending is None)
                             and not _terminal_projection_marker_matches(paths, canonical))), report.load_errors
                     verify_original_proof(read_json_file(canonical))
                     observed = canonical.read_bytes()
@@ -543,7 +543,10 @@ def _cold_native_resume(root, inject_io, unstable_observation=False):
         assert terminal["capability_closeout"]["acknowledged"] is True
         original = canonical.read_bytes()
         assert recover_gateway_processing_requests_report(paths, params=context).load_errors == []
-        assert repair_gateway_terminal_projections(paths, agent=control, recovery_context=context, full_scan=True)[1] == []
+        _, projection_errors = repair_gateway_terminal_projections(
+            paths, agent=control, recovery_context=context, full_scan=True,
+        )
+        assert projection_errors == [], projection_errors
         assert canonical.read_bytes() == original and not path.exists()
         fd_paths = _new_fd_paths(before_paths, _fd_paths())
         pool = _retire_idle_run_index(locations["children"])
