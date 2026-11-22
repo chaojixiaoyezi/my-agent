@@ -49,15 +49,19 @@ def test_safe_inode_immutable_to_wal_race_requeues_before_retry(tmp_path, monkey
     assert not ledger.path.with_name(ledger.path.name + "-wal").exists()
     original = sqlite_pool.open_budgeted_sqlite
     writer = None
+    injection_lock = threading.Lock()
 
     def publish(*args, **kwargs):
         nonlocal writer
         conn = original(*args, **kwargs)
-        if writer is None:
-            writer = sqlite3.connect(ledger.path)
-            writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
-                           ("foreign", "foreign", "request", 1, 0, "{}"))
-            writer.commit()
+        if args[0] == ledger.path:
+            with injection_lock:
+                if writer is None:
+                    # maintain 可能在独立维护线程进入；返回后才由测试主线程释放连接。
+                    writer = sqlite3.connect(ledger.path, check_same_thread=False)
+                    writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
+                                   ("foreign", "foreign", "request", 1, 0, "{}"))
+                    writer.commit()
         return conn
 
     assert request_context._schedule_history_repair(store, thread_id)
@@ -250,7 +254,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.settings.config import AgentConfig
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
     home = tmp_path / "home"
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -289,6 +293,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     assert proof["status"] == "ready"
     assert proof["required_revision"] == proof["covered_revision"] == proof["waiting_required_revision"] == required
     assert proof["thread_id"] == thread and proof["wait_generation"] == 2
+    assert proof["owner_id"] == resolve_owner_home(home, owner).owner_id
     assert proof["episode_id"] == "wait-episode" and len(proof["coverage_watermark"]) == 64
 
     _append(store, thread, "后来加入的原文")

@@ -692,17 +692,21 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
         if type(agent) is GatewayControlPlane:
             if agent.paths.root != paths.root:
                 return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
+            home = resolve_owner_home(agent.home_root, owner)
             store = authenticated_control_store(agent.config, agent.home_root, owner)
         else:
             if gateway_paths(agent).root != paths.root:
                 return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
             home = resolve_owner_home(agent.home_paths.root, owner)
             store = owner_conversation_store(agent, home_paths_with_owner(agent.home_paths, home), initialize=False)
+        wait["owner_id"] = home.owner_id
         root = Path(store.storage.root)
         namespace = _waiting_history_namespace(root)
         result = _waiting_history_state(store, thread_id, required)
         if _waiting_history_namespace(root) != namespace:
             return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED")
+    except HistoryNamespaceUnsafe as exc:
+        return dict(wait, status="failed", error_code=exc.error_code)
     except (OSError, ValueError, DataCorruptionError) as exc:
         return dict(wait, status="unknown", error_code=request_history.history_repair_error_code(exc))
     result.update(wait, namespace_revision=namespace)
@@ -712,13 +716,17 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
     return result
 
 
+class HistoryNamespaceUnsafe(DataCorruptionError):
+    error_code = "GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE"
+
+
 def _waiting_history_namespace(root):
     try:
         info = root.lstat()
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(info.st_mode):
-        raise DataCorruptionError("GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE: expected owner conversation directory")
+        raise HistoryNamespaceUnsafe("expected original owner conversation directory")
     return [info.st_dev, info.st_ino]
 
 

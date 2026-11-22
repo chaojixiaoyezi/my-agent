@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -1037,15 +1038,20 @@ def _legacy_source_stamp(directory):
 
 
 def history_repair_error_retryable(exc):
-    if isinstance(exc, (BlockingIOError, TimeoutError)):
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
+
+    if isinstance(exc, RuntimeDatabaseRecoveryRequired):
+        return False
+    if isinstance(exc, (RuntimeDatabaseDeferred, BlockingIOError, TimeoutError)):
+        # 后台重核无业务重放。即使连接代次暂不能重试请求，也保留历史等待责任。
         return True
     if isinstance(exc, sqlite3.OperationalError):
-        from ..runtime_db.recovery_guard import RuntimeDatabaseRecoveryRequired
-
         code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-        return (code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-                and not isinstance(exc, RuntimeDatabaseRecoveryRequired)
-                and getattr(exc, "retryable", True))
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                        sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL)
+    if isinstance(exc, OSError):
+        return exc.errno in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.EMFILE, errno.ENFILE,
+                             errno.ENOENT, errno.ENOSPC, errno.ETIMEDOUT)
     return getattr(exc, "retryable", False) is True and getattr(exc, "effect_outcome", None) == "not_started"
 
 
