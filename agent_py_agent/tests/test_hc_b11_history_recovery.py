@@ -65,3 +65,20 @@ def test_deleted_history_projection_restores_long_export_and_unprojected_termina
     assert not rebuilt.append(long_entry)
     assert not rebuilt.append(terminal_only)
     assert not (paths.inbox / "terminal-only.json").exists()
+
+
+
+def test_only_rebuildable_history_projection_uses_normal_sync(tmp_path):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    with GatewayHistoryIndex(paths).connection() as history:
+        assert history.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+    with RuntimeRepository(tmp_path / "authority.sqlite3").transaction() as authority:
+        assert authority.execute("PRAGMA synchronous").fetchone()[0] == 2
+    with private_projection_connection(paths.root / "other-projection.sqlite3") as other:
+        assert other.execute("PRAGMA synchronous").fetchone()[0] == 2

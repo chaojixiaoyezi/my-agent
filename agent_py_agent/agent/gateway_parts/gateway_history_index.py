@@ -29,6 +29,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
 )
 from ..memory_archive._storage_dates import _date_key as _day_key
+from .gateway_history_restore import history_restore_supported
 from .recovery_pending_index import maintain_private_projection, private_projection_connection
 
 _SCHEMA_VERSION = 1
@@ -161,6 +162,9 @@ class GatewayHistoryIndex:
             if version not in {0, _SCHEMA_VERSION}:
                 raise ValueError(f"unsupported gateway history schema version: {version}")
             conn.execute("PRAGMA journal_mode=WAL")
+            # 该库仅为已确认终态和规范导出的投影。未支持有界重建的平台保留 FULL。
+            if history_restore_supported():
+                conn.execute("PRAGMA synchronous=NORMAL")
             if version != _SCHEMA_VERSION:
                 with self._transaction(conn):
                     self._prepare_schema(conn)
