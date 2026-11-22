@@ -400,6 +400,13 @@ def test_claim_at_tick_start_does_not_cause_spurious_reconcile_yield(
     assert summaries[0]["yielded"] is False
 
 
+def _publish_ready_request(paths, request_id):
+    # 使用原子发布入口，保持规范收件箱和 ready 定位同步。
+    write_json_file_atomic(paths.inbox / f"{request_id}.json", {
+        "id": request_id, "kind": "ask", "goal": "g", "user_id": "user-a", "created_at": time.time(),
+    })
+
+
 def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_item_reconcile_and_redispatches(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
@@ -444,7 +451,7 @@ def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_i
         scan_count += 1
         if scan_count == 2:
             assert not page.candidates
-            _enqueue(paths, "req-after-listing", "user-a")
+            _publish_ready_request(paths, "req-after-listing")
         return page
 
     monkeypatch.setattr(rw, "select_ready_requests", publish_after_pre_reconcile_page)
@@ -509,7 +516,7 @@ def test_initial_tick_dispatch_post_listing_arrival_preserves_pre_scan_watermark
         assert inbox == paths.inbox
         if not injected:
             assert not page.candidates
-            _enqueue(paths, "req-initial-race", "user-a")
+            _publish_ready_request(paths, "req-initial-race")
             injected = True
         return page
 
