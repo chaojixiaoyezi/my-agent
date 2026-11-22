@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 from ..agent_core.runtime_mixin import RunParams
 from ..backends.errors import ProviderTimeoutError
-from ..backends.provider_backoff import provider_retry_scope
+from ..backends.provider_backoff import check_provider_retry_start, provider_retry_scope
 from ..command_catalog import system_slash_command_name
 from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
@@ -1772,6 +1772,9 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
 
         with _provider_retry_scope_for(context, request_eligible=eligible) as retry:
             try:
+                # 只判当前已认领的连续失败期。后续成功可以清锚，正文和收尾不继承这个截止。
+                if retry.resumed:
+                    check_provider_retry_start(retry, check_eligibility=False)
                 ask_context = request_context.GatewayAskRunContext(
                     context["agent"], ask_request, context["request_path"],
                     context["response_path"], context["request_id"], on_chunk, context.get("stage_timings"),
@@ -2347,9 +2350,11 @@ def _provider_transient_turn_resume_marker(
         # 验证成功后同一轮还可继续调用模型；只有当前文件知道旧失败期是否已确认结束。
         report = read_json_file_report(context["request_path"], context="gateway.provider_episode.replay_check")
         fresh = report.payload
-        identity_fields = ("id", "execution_attempt_id", "lease_epoch", "lease_owner")
+        identity_fields = ("id", "execution_attempt_id", "lease_epoch")
         if (report.load_error is not None or fresh.get("status") != "processing"
-                or any(fresh.get(key) != request.get(key) for key in identity_fields)):
+                or any(fresh.get(key) != request.get(key) for key in identity_fields)
+                # 旧请求心跳会把未登记的 owner 显式写为空；真实 owner 仍须精确匹配。
+                or fresh.get("lease_owner", "") != request.get("lease_owner", "")):
             return None
         request = fresh
     try:
