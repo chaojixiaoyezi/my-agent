@@ -505,7 +505,12 @@ def _attach_default_task_execution_cwd(boundary, agent, params) -> None:
     """以现存任务目录替换 owner 家目录缺省值，供全部工具在核验前使用。"""
     if (_text(getattr(params, "context_scope", "default")).lower() in {"task_local", "control_plane"}
             or "workspace_ref" in boundary or boundary.get("read_scope_mode") == "exact"
-            or not boundary.get("canonical_owner_home_root") or not _run_workspace(params)):
+            or getattr(getattr(params, "business_context", None), "task_id", "")
+            or not getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+            or not _text(_run_workspace(params).get("task_root"))):
+        return
+    original = getattr(params, "write_boundary", None)
+    if isinstance(original, dict) and _text(original.get("execution_cwd")):
         return
     attrs = getattr(params, "task_attributes", None)
     if isinstance(attrs, dict):
