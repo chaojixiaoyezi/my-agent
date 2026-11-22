@@ -1,3 +1,7 @@
+## 2026-11-21 X 高并发集成候选
+
+开发涉及 Gateway、运行池、队列或存储时，先核对[A/B 合同](DESIGN_LEDGER.md#2026-11-21-x-高并发集成合同)、[Gateway 运行边界](docs/modules/gateway/02-progress.md#2026-11-21-x-高并发集成候选)和[已验证范围](TESTS.md#2026-11-21-x-高并发集成验收)。本地 Gateway、编排与存储和可选分布式运行各有自己的权威记录。改读取、控制或恢复入口时，按真实 owner、请求、线程、尝试及领取代次验证权限与副作用。按同一候选区分组件、真实进程、带外部依赖的集成及真实模型验收。
+
 ## 2026-10-20 strict snapshot 的零链接copyout（源码候选）
 
 实际原生观察证明，原子发表期间stat可返回regular且nlink0的copyout；旧首次/读前/读后拒绝会把安全观察窗口当硬错。共享nofollow reader现在只废弃本轮，不接受零链接正文：首次regular0在open前丢弃；current0保原类型、多链接及A/B身份拒绝，准确原FD须同opened inode、regular0且mode/size/mtime稳定。已观察附着阶段四字段仍稳定；仅已脱链样本容unlink本身ctime变化。current1原路径、默认reader、最多三次、初始父链、预算及清理首因不变，无配置、依赖或领域分支。

@@ -1,3 +1,28 @@
+## 2026-11-21 X 高并发新增模块
+
+以原高并发基线 `c45e1eb4c` 至集成候选 `bf667999b` 的新增维护模块为准。
+
+```text
+agent_py_agent/agent/
+|-- agent_core/orchestration/dispatch/orphan_revive_ledger.py # 记录孤儿运行重试预算、退避和隔离原因
+|-- backends/provider_backoff.py                             # 计算供应商退避并复用可中断等待
+|-- common/continuation.py                                   # 驱动同步入口可以立即完成的续作步骤
+|-- concurrency/lease_scheduler.py                           # 共享续租期限调度，跟踪撤销和到期
+|-- gateway_parts/
+|   |-- conversation_status_view.py                          # 生成带作用域的会话状态只读投影
+|   |-- durable_commit.py                                   # 受理和终态的文件同步及 Darwin 介质屏障
+|   |-- inbox_fairness.py                                   # 待领请求按 owner 和全局额度预约，各车道轮转
+|   |-- process_lease.py                                    # 用原进程心跳和领取代次判断请求续租有效性
+|   |-- read_views.py                                        # 组装 Gateway 公开读取视图
+|   |-- request_continuation.py                              # 保留领取身份、让还物理执行槽并恢复请求
+|   |-- request_ready_index.py                              # 待派发请求的可重建索引和分批修复入口
+|   |-- request_timeline.py                                  # 记录请求阶段和排队时间
+|   `-- terminal_closeout_intent.py                          # 保存并核对原请求的终态收尾意图
+|-- memory_archive/artifact/offset_index.py                  # 产物历史定位的偏移索引
+|-- scale_delivery_outbox.py                                 # 分布式回复按分片持久记录发送、确认及对账
+`-- subagents/services/persistence/owner_capacity.py          # owner 跨工作区容量预留及回收核验
+```
+
 ## 2026-11-19 记忆系统第一波收口（Memory Wave-1：S1–S5）
 
 ```text
