@@ -86,8 +86,11 @@ def handle_client_models(handler, server) -> None:
             result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
     except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
             BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
-        handler._send_json(503, {"ok": False, "error_code": exc.error_code, "error_stage": "execution",
-                                 "message": "模型设置宿主暂不可用，原已存状态保持。"})
+        handler._send_json(503, {
+            "ok": False, "error_code": exc.error_code, "error_type": type(exc).__name__, "error_stage": "execution",
+            "effect_outcome": "unknown", "retryable": False, "message": "模型设置宿主未能确认本次操作结果。",
+            "next_action": "读取本窗口模型列表并核对线程、档案、服务商和选择版本。",
+        })
         return
     except BlockingIOError:
         # 冷启动短事务不得等待其它owner工作；只读列表可重读，保存结果须先核实而非盲目重送。
