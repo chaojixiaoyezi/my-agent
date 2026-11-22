@@ -21,6 +21,8 @@ from ..backends import ModelResponse, ProviderRequestOptions
 from ..backends.errors import ProviderTimeoutError
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.tool_ir import AssistantTurn, ToolResult
+from ..capability import runtime_config_reload
+from ..capability.config import CapabilityConfig
 from ..common.cancellation import raise_if_cancelled
 from ..common.fast_dataclass import fast_replace
 from ..concurrency.interrupt import (
@@ -879,7 +881,7 @@ def _begin_model_turn_identity(params: object, tool_rounds: int) -> str:
 # continues only to the existing TUI sink/model ledger; this projection stores phase and counts.
 # 函数用途: 在慢模型持续输出时定期刷新子代理状态，避免用户把长推理误认为卡死。
 def _publish_runner_model_stream_activity(
-    request: ModelGenerateParams,
+    request: ModelGenerateParams | _ModelGenerationState,
     chunk: object,
     *,
     stream_kind: str,
@@ -891,13 +893,9 @@ def _publish_runner_model_stream_activity(
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
         return
-    from ..capability.config import CapabilityConfig
-
     try:
-        from ..capability.runtime_config_reload import capability_config_for_agent
-
-        # 开关与间隔只来自 CapabilityConfig：缺文件是默认实例，坏文件（None）也落到默认值。
-        config = capability_config_for_agent(request.agent) or CapabilityConfig()
+        # 每块仍复核实时配置；导入留在模块级，避免流线程重复进入导入路径。
+        config = runtime_config_reload.capability_config_for_agent(request.agent) or CapabilityConfig()
         if not bool(config.subagent_stream_activity_projection_enabled):
             return
         interval = max(1.0, float(config.subagent_stream_activity_interval_seconds))
@@ -1986,14 +1984,9 @@ def _publish_tool_input_progress(
     sink: object,
     payload: dict[str, object],
 ) -> None:
-    request = ModelGenerateParams(
-        agent=state.agent,
-        params=state.params,
-        prompt="",
-        tool_rounds=state.tool_rounds,
-    )
+    # 本轮状态已经持有投影所需的身份，进度回调之间直接复用。
     _publish_runner_model_stream_activity(
-        request,
+        state,
         str(payload.get("received_chars") or ""),
         stream_kind="tool_input",
     )
