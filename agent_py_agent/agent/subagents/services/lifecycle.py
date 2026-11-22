@@ -18,6 +18,7 @@ from ...runtime_db.operations import RuntimeConflictError
 from ...runtime_errors import runtime_error_report
 from ..capability_request_identity import find_equivalent_capability_request
 from ..capability_scope import ensure_grant_path_scope_within_owner, normalized_capability_paths
+from ..model_capabilities import capability_request_requires_parent_resolution
 from ..models import (
     SUBAGENT_WAKE_STATUSES,
     CapabilityGap,
@@ -89,6 +90,23 @@ class RecordCapabilityGapParams:
     constraints: dict[str, str] | None = None
     escalation_chain: list[str] | None = None
     next_record_refs: list[str] | None = None
+    # 非空时缺口以 CLOSED 落账并写 constraints["resolution_kind"]（例如 owner 结构边界），
+    # 审计记录照留，但不再作为阻塞派发的 OPEN 缺口。
+    resolution_kind: str = ""
+
+
+# LLM: 结构性拒绝的重定向事实只含字符串审计字段；staging 来自 DelegationDecision.refusal 等
+#   既有裁决，不携带任何授权目录、工具或技能。
+# 类用途: record_capability_redirect 的参数包（申请号、结清类型、登记错误码与暂存位置）。
+@dataclass(frozen=True)
+class RecordCapabilityRedirectParams:
+    """Params bundle for record_capability_redirect."""
+
+    request_id: str
+    resolution_kind: str
+    code: str
+    reason: str = ""
+    staging: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -343,8 +361,52 @@ class SubAgentLifecycleService:
             current.updated_at = time.time()
             committed_gap.append(selected)
 
+        if params.resolution_kind:
+            gap.status = "CLOSED"
+            gap.constraints = {**dict(gap.constraints or {}), "resolution_kind": params.resolution_kind}
         self.manager.mutate(run_id, _gap_reducer)
         return committed_gap[0]
+
+    # LLM: 结构性拒绝（申请自身目录越过工作区、owner 或委托上界）与申请终态是同一次 canonical mutation：
+    #   只把 OPEN（或须 fail-closed 的非法状态）推进到既有终态 CLOSED，并写 resolution_* 字符串审计字段；
+    #   绝不改 allowed_tools、capability_grants、base_allowed_tools 或任何写目录。同申请同 resolution_kind
+    #   的重放幂等；已被其它裁决结清的申请拒绝晚到的冲突结果。
+    # 函数用途: 原子结清一条无法授权的能力申请，留下暂存重定向事实供子代理续跑与父级应用。
+    def record_capability_redirect(
+        self,
+        run_id: str,
+        params: RecordCapabilityRedirectParams,
+    ) -> CapabilityRequest:
+        request_id = str(params.request_id or "").strip()
+        kind = str(params.resolution_kind or "").strip()
+        if not request_id or not kind:
+            raise ValueError("capability_redirect_requires_request_id_and_kind")
+        facts = _redirect_resolution_facts(params)
+        committed: list[CapabilityRequest] = []
+
+        # LLM: 只在 persistence.mutate 锁内修改这一条申请的状态与 constraints，不做外部 IO。
+        # 函数用途: 在最新 canonical 上幂等写入 CLOSED 与重定向审计字段。
+        def _redirect_reducer(task: SubAgentTask) -> None:
+            request = next(
+                (item for item in task.capability_requests if str(item.id or "").strip() == request_id),
+                None,
+            )
+            if request is None:
+                raise ValueError("capability_redirect_missing_request")
+            current_status = str(request.status or "").strip()
+            constraints = dict(request.constraints or {})
+            if current_status == "CLOSED" and constraints.get("resolution_kind") == kind:
+                committed.append(request)
+                return
+            if not capability_request_requires_parent_resolution(current_status):
+                raise ValueError(f"capability_request_already_resolved:{current_status}")
+            request.status = "CLOSED"
+            request.constraints = {**constraints, **facts, "resolution_resolved_at": f"{time.time():.3f}"}
+            task.updated_at = time.time()
+            committed.append(request)
+
+        self.manager.mutate(run_id, _redirect_reducer)
+        return committed[0]
 
     def record_evidence(
         self,
@@ -554,6 +616,24 @@ def _reopen_capability_blocked_conversation_link(manager: Any, task: SubAgentTas
         )
         task.attributes = attrs
         manager.save(task)
+
+
+# LLM: constraints 合同是 dict[str, str]；这里只投影白名单里的暂存字段并统一加 resolution_ 前缀，
+#   覆盖子代理自填的同名键，避免申请方伪造结清事实。
+# 函数用途: 把重定向参数转换成写入申请 constraints 的字符串审计字段。
+def _redirect_resolution_facts(params: RecordCapabilityRedirectParams) -> dict[str, str]:
+    facts = {
+        "resolution_kind": str(params.resolution_kind or "").strip(),
+        "resolution_code": str(params.code or "").strip(),
+    }
+    if str(params.reason or "").strip():
+        facts["resolution_reason"] = str(params.reason).strip()[:500]
+    staging = params.staging if isinstance(params.staging, dict) else {}
+    for key in ("target_path", "staging_location", "staging_ref", "expected_relative_location", "parent_apply_tool"):
+        value = str(staging.get(key) or "").strip()
+        if value:
+            facts[f"resolution_{key}"] = value
+    return facts
 
 
 def _memory_route_load_error(report: dict[str, object]) -> dict[str, str]:

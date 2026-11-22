@@ -943,9 +943,13 @@ def test_grant_cannot_use_broad_agent_workspace_to_cross_owner_wall():
         reloaded = agent.subagents.load(task.id)
 
         assert result.ok is False and payload["ok"] is False
-        assert payload["errors"][0]["rejected_write_roots"] == [str(host_root.resolve())]
+        # RF-W1：根目录来自申请自身的结构性拒绝结清为暂存重定向（CLOSED），死申请不再永久挡住续跑；
+        # 仍不授任何目录/工具，回执保留登记拒绝码与确定失败。
+        assert payload["errors"] == [] and payload["resolved"] == []
+        assert payload["redirected"][0]["rejected_write_roots"] == [str(host_root.resolve())]
         assert result.error_code == "PATH_OUTSIDE_WORKSPACE" and result.effect_outcome == "failed"
-        assert next(item for item in reloaded.capability_requests if item.id == request.id).status == "OPEN"
+        closed = next(item for item in reloaded.capability_requests if item.id == request.id)
+        assert closed.status == "CLOSED" and closed.constraints["resolution_kind"] == "staging_redirect"
         assert reloaded.capability_grants == []
 
 
@@ -1272,9 +1276,10 @@ def test_command_only_cwd_scope_uses_original_safe_directory_gate(tmp_path, outs
     current = agent.subagents.load(task.id)
     if outside_owner:
         assert not result.ok, result.output
-        assert json.loads(result.output)['errors'][0]['error_code'] == 'PATH_OUTSIDE_WORKSPACE'
+        # RF-W1：cwd 来自申请自身，结构性越界结清为暂存重定向（CLOSED），不授任何目录或命令。
+        assert json.loads(result.output)['redirected'][0]['error_code'] == 'PATH_OUTSIDE_WORKSPACE'
         assert not current.capability_grants
-        assert next(item for item in current.capability_requests if item.id == request.id).status == 'OPEN'
+        assert next(item for item in current.capability_requests if item.id == request.id).status == 'CLOSED'
     else:
         assert result.ok, result.output
         assert current.capability_grants[0].path_scope == [cwd]

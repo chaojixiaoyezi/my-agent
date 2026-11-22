@@ -217,12 +217,15 @@ def _select_supervision_current_runs(
     runs = list(getattr(report, "runs", ()) or ())
     return [task for task in runs if predicate is None or predicate(task)]
 
-# 与 runner_completion_wake / capability_request_tool 发出的 reason 对齐。
+# 与 runner_completion_wake / capability_request_tool / capability_route_service 发出的 reason 对齐；
+# redirected/gap 是 RF-W1 的非授权终态通知，唤醒前同样先续派已排队的子代理。
 CAPABILITY_SWEEP_REASONS = frozenset(
     {
         "subagent_capability_request_open",
         "subagent_capability_granted",
         "subagent_capability_denied",
+        "subagent_capability_redirected",
+        "subagent_capability_gap",
         "subagent_runner_finished",
     }
 )

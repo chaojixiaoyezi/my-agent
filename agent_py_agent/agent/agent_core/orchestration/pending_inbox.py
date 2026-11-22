@@ -198,6 +198,13 @@ def _decision(child: Any, request: Any, state: str, continuation: dict[str, Any]
     if state == "CLOSED":
         if continuation is not None and continuation.get("decision") == _DENY_DECISION:
             return {"state": "denied", "evidence": "capability_resolution_continuation", "decided_at": None}
+        # RF-W1：结构性重定向由 record_capability_redirect 在同一 mutation 写下 resolution_* 事实。
+        constraints = getattr(request, "constraints", None) or {}
+        if str(constraints.get("resolution_kind") or "") == "staging_redirect":
+            return {"state": "redirected", "evidence": "capability_request_resolution",
+                    "resolution_code": str(constraints.get("resolution_code") or ""),
+                    "staging_location": str(constraints.get("resolution_staging_location") or ""),
+                    "decided_at": _float_or_none(constraints.get("resolution_resolved_at"))}
         return {"state": "closed_unattributed", "evidence": "none", "decided_at": None}
     if state == "GAP":
         return {"state": "gap", "evidence": "request_status", "decided_at": None}
@@ -408,6 +415,15 @@ def _plain(value: object) -> object:
     if isinstance(value, dict):
         return {str(key): item for key, item in value.items()}
     return value if isinstance(value, (str, int, float, bool)) or value is None else str(value)
+
+
+# 函数用途: 把 constraints 里的时间戳字符串安全转成正浮点数；缺失或非法时返回 None，不让收件箱因坏值失败。
+def _float_or_none(value: object) -> float | None:
+    try:
+        number = float(str(value or "").strip() or 0.0)
+    except ValueError:
+        return None
+    return number if number > 0 else None
 
 
 __all__ = ["MAX_EXAMINED_REQUESTS_COUNT", "MAX_PAGE_ITEMS_COUNT", "PendingInboxError", "SCHEMA_VERSION",

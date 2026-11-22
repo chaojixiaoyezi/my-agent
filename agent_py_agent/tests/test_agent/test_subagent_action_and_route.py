@@ -500,8 +500,8 @@ def test_capability_router_keeps_parent_grantable_tool_request_open():
         assert routed.capability_gaps == []
 
 
-def test_subagent_capability_route_turns_owner_scope_violation_into_gap_without_wake():
-    """语义路由命中工具也不能批准 owner 外路径，更不能唤醒同一 child 重跑。"""
+def test_subagent_capability_route_turns_owner_scope_violation_into_gap_without_grant_wake():
+    """语义路由命中工具也不能批准 owner 外路径，更不能发授权唤醒；RF-W1 起只按结构边界通知子代理改走暂存。"""
     with tempfile.TemporaryDirectory() as td:
         host_root = Path(td)
         owner_root = host_root / "owners" / "alice"
@@ -542,6 +542,7 @@ def test_subagent_capability_route_turns_owner_scope_violation_into_gap_without_
         assert next(item for item in routed.capability_requests if item.id == request.id).status == "GAP"
         assert routed.capability_grants == []
         assert routed.capability_gaps[0].constraints["route_rejection_code"] == "CAPABILITY_PATH_OUTSIDE_OWNER_SCOPE"
+        assert routed.capability_gaps[0].constraints["resolution_kind"] == "structural_boundary"
         assert "capability_grant_wake" not in routed.attributes
 
 

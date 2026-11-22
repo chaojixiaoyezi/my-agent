@@ -2,9 +2,10 @@
 #   子代理做能力申请裁决的单一显式入口（按 decision 参数复用，不为每种裁决新增工具）：
 #     - decision=grant：走 lifecycle.record_capability_grant（请求状态→GRANTED）；
 #     - decision=deny：请求状态→CLOSED（协议现有终态，不发明新状态）；
-#     grant/deny 都发 wake 唤醒子代理续跑；write_roots 越界（任务工作区与主代理
-#     workspace 之外）必须结构化拒绝，不允许静默放行；有拒绝时回执带登记错误码并声明确定失败，
-#     不能让宿主把它记成结果未知（见 _resolution_outcome）。
+#     只有已提交事实（GRANTED+授权记录 / CLOSED）才发 wake，event_type 与去重键由结果和申请号推导；
+#     write_roots 越界（任务工作区与主代理 workspace 之外）必须结构化拒绝，不允许静默放行：显式 write_roots
+#     越界保持 OPEN 报错，根目录全部来自申请自身时经 record_capability_redirect 结清为 CLOSED 并改走暂存；
+#     有拒绝时回执带登记错误码并声明确定失败，不能让宿主把它记成结果未知（见 _resolution_outcome）。
 #   改动时同步检查 tests/test_resolve_capability_requests_tool.py、
 #   子代理聚合记录与 docs/audits/R4-goattack-20260611.md。
 #   裁决后的排队必须在原 creation guard 内复读控制终态，不能由旧快照复活已停止的孩子。
@@ -15,13 +16,19 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ....capability.pack_tool_grant import pack_linked_tool_names
 from ....runtime_errors import runtime_error_report
+from ....subagents.capability_route_service import (
+    append_capability_resolution_guidance,
+    capability_resolution_observation,
+    capability_resolution_signal,
+    default_capability_staging,
+    queue_capability_continuation,
+)
 from ....subagents.capability_scope import (
     direct_parent_tool_authority,
     partition_capability_paths_by_owner,
@@ -31,13 +38,8 @@ from ....subagents.capability_scope import (
 from ....subagents.model_capabilities import capability_request_requires_parent_resolution
 from ....subagents.models import (
     SUBAGENT_ENDED_STATUSES,
-    TaskStatus,
-    VerificationStatus,
     task_status_in,
 )
-from ....subagents.runner_session_liveness import has_fresh_runner_session
-from ....subagents.task_control import task_control_blocks_execution
-from ....subagents.utils import _new_id
 from ....tooling.models import (
     BaseTool,
     EffectResolverPolicy,
@@ -65,12 +67,16 @@ _CAPABILITY_DECISIONS = {"grant", "deny"}
 
 @dataclass(frozen=True)
 class _ResolveContext:
-    """一次工具调用的裁决上下文（task + 决策 + 原始参数）。"""
+    """一次工具调用的裁决上下文（task + 决策 + 原始参数 + 已提交结果）。"""
 
     task: Any
     decision: str
     params: dict[str, object]
     reason: str
+    # 已提交事实推导出的终态结果（granted/redirected/denied）；空表示没有可通知的提交事实。
+    outcome: str = ""
+    request_ids: tuple[str, ...] = ()
+    staging: dict[str, object] | None = None
 
 
 def _resolve_param_error(run_id: str, decision: str, reason: str) -> ToolHandlerOutcome | None:
@@ -165,49 +171,111 @@ class ResolveCapabilityRequestsTool(BaseTool):
                 )
             return _no_pending_result(task, run_id, decision)
         ctx = _ResolveContext(task=task, decision=decision, params=params, reason=reason)
-        resolved, errors, pending_grants = self._judge_pending(ctx, pending)
+        resolved, errors, pending_grants, redirects = self._judge_pending(ctx, pending)
         if decision == "deny":
             self.agent.subagents.save(task)
         self._persist_grants(ctx, pending_grants)
+        redirected = self._persist_redirects(ctx, redirects, errors)
         task = self.agent.subagents.load(run_id)
+        outcome, outcome_ids, redirected_ids = _committed_outcome(task, decision, resolved, redirected)
+        _queue_redirect_guidance(self.agent, run_id, redirected, reason)
         continuation = _queue_resolved_child_continuation(
             self.agent,
             task,
             decision=decision,
             resolved=resolved,
             errors=errors,
+            outcome=outcome,
+            request_ids=list(dict.fromkeys([*outcome_ids, *redirected_ids])),
         )
         task = self.agent.subagents.load(run_id)
-        _wake_subagent(self.agent, _ResolveContext(task=task, decision=decision, params=params, reason=reason))
+        if outcome:
+            staging = redirected[0].get("staging") if outcome == "redirected" and redirected else None
+            _wake_subagent(self.agent, _ResolveContext(
+                task=task, decision=decision, params=params, reason=reason, outcome=outcome,
+                request_ids=tuple(outcome_ids), staging=staging if isinstance(staging, dict) else None,
+            ))
         _start_resolved_child_continuation(self.agent, task, continuation)
         _describe_unresolved_gaps(task, continuation)
         payload = {
-            "ok": bool(resolved) and not errors,
+            "ok": bool(resolved) and not errors and not redirected,
             "run_id": run_id,
             "decision": decision,
+            "outcome": outcome or "none",
             "resolved": resolved,
+            "redirected": redirected,
             "errors": errors,
             "continuation": continuation,
         }
+        if redirected:
+            payload["note"] = (
+                "redirected 中的申请目录越过可授权边界：已结清为 CLOSED（未授权、未改任何权限），并通知子代理把产物写到"
+                " staging.staging_location；子代理交付后用 staging.parent_apply_tool 应用。不要对同一申请重复 grant。"
+            )
         return _resolution_outcome(payload)
 
-    # 函数用途: 逐条裁决未决请求，返回 (resolved, errors, 待落盘的 grant 列表)。
+    # LLM: 结构性拒绝只有在根目录全部来自申请自身时才重定向（record 带 redirect=True）；显式 write_roots
+    #   全部越界、工具/Skill 超出父级等仍是 errors，申请保持 OPEN 供父级修正后重试。
+    # 函数用途: 逐条裁决未决请求，返回 (resolved, errors, 待落盘的 grant 列表, 待结清的重定向列表)。
     def _judge_pending(
         self,
         ctx: _ResolveContext,
         pending: list[Any],
-    ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[tuple[Any, dict[str, object]]]]:
+    ) -> tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        list[tuple[Any, dict[str, object]]],
+        list[dict[str, object]],
+    ]:
         resolved: list[dict[str, object]] = []
         errors: list[dict[str, object]] = []
         pending_grants: list[tuple[Any, dict[str, object]]] = []
+        redirects: list[dict[str, object]] = []
         for request in pending:
             record = self._judge_one(ctx, request, errors)
             if record is None:
                 continue
             if record.get("ok") and ctx.decision == "grant":
                 pending_grants.append((request, record))
-            (resolved if record.get("ok") else errors).append(record)
-        return resolved, errors, pending_grants
+            if record.get("ok"):
+                resolved.append(record)
+            elif record.get("redirect") is True:
+                redirects.append(record)
+            else:
+                errors.append(record)
+        return resolved, errors, pending_grants, redirects
+
+    # LLM: 每条重定向经 lifecycle.record_capability_redirect 一次 canonical mutation 结清为 CLOSED；
+    #   该入口不碰任何权限字段。结清失败（例如并发裁决已改终态）转成 errors，不报告未提交的重定向。
+    # 函数用途: 落盘结构性重定向，返回已提交的重定向记录。
+    def _persist_redirects(
+        self,
+        ctx: _ResolveContext,
+        redirects: list[dict[str, object]],
+        errors: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        from ....subagents.services.lifecycle import RecordCapabilityRedirectParams
+
+        committed: list[dict[str, object]] = []
+        for record in redirects:
+            staging = record.get("staging") if isinstance(record.get("staging"), dict) else {}
+            try:
+                self.agent.subagents.lifecycle.record_capability_redirect(
+                    ctx.task.id,
+                    RecordCapabilityRedirectParams(
+                        request_id=str(record.get("request_id") or ""),
+                        resolution_kind="staging_redirect",
+                        code=str(record.get("error_code") or ""),
+                        reason=ctx.reason,
+                        staging=staging,
+                    ),
+                )
+            except Exception as exc:
+                report = runtime_error_report(exc, context="resolve_capability_requests.redirect")
+                errors.append({**record, "redirect": False, "redirect_error": report})
+                continue
+            committed.append({**record, "status": "CLOSED", "resolution_kind": "staging_redirect"})
+        return committed
 
     # 函数用途: 裁决一条请求；异常转结构化 error（带 TOOL_ERROR 码）记入 errors 并返回 None。
     def _judge_one(self, ctx: _ResolveContext, request: Any, errors: list[dict[str, object]]) -> dict[str, object] | None:
@@ -254,25 +322,38 @@ class ResolveCapabilityRequestsTool(BaseTool):
             "initiating_request_id": ctx.task.initiating_request_id,
             "root_run_id": ctx.task.root_id, "parent_run_id": ctx.task.parent_id,
         }}, run_id=ctx.task.id, attempt_id=ctx.task.runner_active_attempt_id) if scope is not None else None
-        requested_roots = (_string_list(ctx.params.get("write_roots"))
+        explicit_roots = _string_list(ctx.params.get("write_roots"))
+        requested_roots = (explicit_roots
                            or _string_list(getattr(request, "path_scope", []))
                            or _string_list(getattr(request, "cwd_scope", [])))
         allowed_roots, rejected_roots = self._partition_safe_roots(ctx.task, requested_roots)
         if requested_roots and not allowed_roots:
-            details = {"rejected_write_roots": rejected_roots}
+            details = {"rejected_write_roots": rejected_roots,
+                       "root_source": "explicit" if explicit_roots else "request"}
             code = "PATH_OUTSIDE_WORKSPACE"
-            if scope is not None and rejected_roots:
-                path = resolve_capability_scope_path(self.agent.subagents, ctx.task, rejected_roots[0])
-                if path is not None:
-                    decision = delegable_path_decision(scope, path, purpose="grant")
-                    if not decision.allowed:
-                        code = decision.code
-                        details.update(decision.refusal(path, task_dir=Path(ctx.task.task_dir)))
+            path = (resolve_capability_scope_path(self.agent.subagents, ctx.task, rejected_roots[0])
+                    if rejected_roots else None)
+            if scope is not None and path is not None:
+                decision = delegable_path_decision(scope, path, purpose="grant")
+                if not decision.allowed:
+                    code = decision.code
+                    details.update(decision.refusal(path, task_dir=Path(ctx.task.task_dir)))
             if receipt is not None:
                 details.update(receipt)
-            return _refusal(request.id, code,
-                            "write_roots 全部越界（必须在任务工作区或主代理 workspace 内），未授权。",
-                            details)
+            refusal = _refusal(request.id, code,
+                               "write_roots 全部越界（必须在任务工作区或主代理 workspace 内），未授权。",
+                               details)
+            if not explicit_roots:
+                # 根目录全部来自申请自身且被结构性拒绝：结清为暂存重定向（不授任何目录/工具），
+                # 显式 write_roots 越界则保持原错误、申请留 OPEN 供父级修正。
+                staging = {key: details[key] for key in ("code", "target_path", "staging_location", "staging_ref",
+                                                         "expected_relative_location", "parent_apply_tool")
+                           if key in details}
+                if not staging.get("staging_location"):
+                    target = path if path is not None else (rejected_roots[0] if rejected_roots else "")
+                    staging = default_capability_staging(ctx.task, target, code=code)
+                refusal.update({"redirect": True, "staging": staging})
+            return refusal
         tools = _string_list(ctx.params.get("tools")) or _string_list(
             getattr(request, "requested_tools", [])
         )
@@ -505,7 +586,9 @@ def _known_children_hint(agent: Any) -> str:
 # LLM: 授权后排队在原创建锁内复读任务；未决请求已闭合且无活 runner 才排队，旧裁决快照不得跨过新控制终态。
 #   canonical PAUSED（或已落盘未投影的控制）时已落盘的授予/拒绝审计照常保留，但不写 PENDING、不重开 TaskLink，只等显式恢复。
 #   ORCH-02-R4: 每次裁决生成唯一 continuation_id 并按 request_id 维护有界因果索引，保留历史因果记录。
-# 函数用途: 把已完成的授权裁决转换成同一子代理的自动续跑状态，写入 continuation 及其按请求划分的因果字典。
+#   RF-W1: execute 传入已提交事实推导的 outcome；没有提交事实或"授权仍有错误"才短路 resolution_incomplete，
+#   纯重定向/拒绝也排队续跑。未传 outcome 的旧调用沿原口径（resolved 为空或有错误即不排队）。
+# 函数用途: 把已完成的能力裁决转换成同一子代理的自动续跑状态，写入 continuation 及其按请求划分的因果字典。
 def _queue_resolved_child_continuation(
     agent: Any,
     task: Any,
@@ -513,94 +596,64 @@ def _queue_resolved_child_continuation(
     decision: str,
     resolved: list[dict[str, object]],
     errors: list[dict[str, object]],
+    outcome: str | None = None,
+    request_ids: list[str] | None = None,
 ) -> dict[str, object]:
     run_id = str(getattr(task, "id", "") or "").strip()
-    if not resolved or errors:
+    if outcome is None:
+        if not resolved or errors:
+            return {"status": "not_queued", "run_id": run_id, "reason": "resolution_incomplete"}
+        request_ids = [str(item.get("request_id") or "") for item in resolved]
+    elif not outcome or (outcome == "granted" and errors):
         return {"status": "not_queued", "run_id": run_id, "reason": "resolution_incomplete"}
-    with agent.subagents.creation_guard():
-        task = agent.subagents.load(run_id)
-        if any(
-            capability_request_requires_parent_resolution(getattr(item, "status", "OPEN"))
-            for item in (getattr(task, "capability_requests", None) or [])
-        ):
-            return {"status": "not_queued", "run_id": run_id, "reason": "requests_still_open"}
-        if task_status_in(
-            getattr(task, "status", ""),
-            {
-                TaskStatus.CANCELLED.value,
-                TaskStatus.ABANDONED.value,
-                TaskStatus.TAKEN_OVER.value,
-            },
-        ):
-            return {"status": "not_queued", "run_id": run_id, "reason": "run_closed_by_control"}
-        if task_control_blocks_execution(task):
-            return {"status": "not_queued", "run_id": run_id, "reason": "run_paused_by_control"}
-        if has_fresh_runner_session(task):
-            return {"status": "already_running", "run_id": run_id, "reason": "fresh_runner_session"}
-        previous_status = str(getattr(task, "status", "") or "")
-        task.status = TaskStatus.PENDING.value
-        task.verification_status = VerificationStatus.UNVERIFIED.value
-        if str(getattr(task, "failure_type", "") or "") in {
-            "capability_request",
-            "permission_blocked",
-            "write_permission_blocked",
-        }:
-            task.failure_type = ""
-        now = time.time()
-        continuation_id = _new_id("cap_cont")
-        request_ids = [
-            str(item.get("request_id") or "")
-            for item in resolved
-            if str(item.get("request_id") or "").strip()
-        ]
-        continuation_record = {
-            "schema_version": "capability_resolution_continuation.v2",
-            "continuation_id": continuation_id,
-            "decision": decision,
-            "previous_status": previous_status,
-            "status": "queued",
-            "queued_at": now,
-            "request_ids": request_ids,
-        }
-        attrs = dict(getattr(task, "attributes", {}) or {})
-        attrs["capability_resolution_continuation"] = continuation_record
-        by_request = dict(attrs.get("capability_resolution_continuations_by_request") or {})
-        for req_id in request_ids:
-            by_request[req_id] = dict(continuation_record)
-        if len(by_request) > 64:
-            excess = len(by_request) - 64
-            for key in list(by_request.keys())[:excess]:
-                del by_request[key]
-        attrs["capability_resolution_continuations_by_request"] = by_request
-        task.attributes = attrs
-        agent.subagents.save(task, allow_terminal_reactivation=True)
-        _reactivate_child_conversation_link(agent, run_id)
-        return {
-            "status": "queued",
-            "run_id": run_id,
-            "continuation_id": continuation_id,
-            "previous_status": previous_status,
-            "next_status": TaskStatus.PENDING.value,
-        }
+    return queue_capability_continuation(
+        agent.subagents,
+        run_id,
+        decision=decision,
+        request_ids=list(request_ids or []),
+        outcome=outcome or "",
+        store=getattr(agent, "conversation_store", None),
+    )
 
 
-# LLM: 旧版错误可能已把含 OPEN request 的 child link 写成 completed；裁决后的
-# PENDING run 必须回到 active 索引，但已被 control 关闭的 run 在上游已被排除。
-# 函数用途: 让授权后续跑重新出现在对应会话的活动任务索引中。
-def _reactivate_child_conversation_link(agent: Any, run_id: str) -> None:
+# LLM: 只认重载后的 canonical：granted 必须同时是 GRANTED 且有同 request_id 的授权记录，denied/redirected
+#   必须已是 CLOSED；输入 decision 只决定看哪类事实，从不直接成为结果。混合批次以 granted 为主结果，
+#   重定向申请号另行返回供续跑因果索引。
+# 函数用途: 从已提交事实推导本次裁决的通知结果与申请号。
+def _committed_outcome(
+    task: Any,
+    decision: str,
+    resolved: list[dict[str, object]],
+    redirected: list[dict[str, object]],
+) -> tuple[str, list[str], list[str]]:
+    requests = {str(getattr(item, "id", "") or ""): item for item in (getattr(task, "capability_requests", None) or [])}
+    granted_requests = {str(getattr(item, "request_id", "") or "") for item in (getattr(task, "capability_grants", None) or [])}
+
+    def committed(records: list[dict[str, object]], status: str) -> list[str]:
+        ids = [str(item.get("request_id") or "") for item in records]
+        return [rid for rid in dict.fromkeys(ids) if rid and str(getattr(requests.get(rid), "status", "") or "") == status]
+
+    redirected_ids = committed(redirected, "CLOSED")
+    if decision == "grant":
+        granted = [rid for rid in committed(resolved, "GRANTED") if rid in granted_requests]
+        if granted:
+            return "granted", granted, redirected_ids
+        return ("redirected", redirected_ids, redirected_ids) if redirected_ids else ("", [], [])
+    denied = committed(resolved, "CLOSED")
+    return ("denied", denied, redirected_ids) if denied else ("", [], redirected_ids)
+
+
+# LLM: 每条已提交的重定向各写一条子代理消息（不同目标的暂存位置不同）；去重键带申请号，重放不重复。
+# 函数用途: 把结构性重定向的暂存指引排入子代理消息箱。
+def _queue_redirect_guidance(agent: Any, run_id: str, redirected: list[dict[str, object]], reason: str) -> None:
     store = getattr(agent, "conversation_store", None)
-    update = getattr(getattr(store, 'tasks', None), 'update_status', None)
-    if not callable(update):
-        return
-    try:
-        update({"task_id": run_id, "status": "active"})
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "capability continuation task-link reopen failed (run_id=%s): %s",
-            run_id,
-            exc,
-            exc_info=True,
+    for record in redirected:
+        staging = record.get("staging") if isinstance(record.get("staging"), dict) else None
+        receipt = append_capability_resolution_guidance(
+            store, run_id, outcome="redirected", request_ids=[str(record.get("request_id") or "")],
+            staging=staging, reason=str(record.get("error_code") or reason),
         )
+        record["child_guidance"] = receipt
 
 
 def _start_resolved_child_continuation(agent: Any, task: Any, continuation: dict[str, object]) -> None:
@@ -660,9 +713,9 @@ def _pending_requests(task: Any, request_id: str) -> list[Any]:
     return pending
 
 
-# LLM: grant/deny 都要唤醒子代理（wake observation + signal + attrs 账本），deny 的
-#   文案必须告诉子代理"按现有权限调整方案"，不能让它继续等待授权。
-#   决策账本必须先落盘（裁决事实比信号重要）；wake 信号失败/无 thread 只补记状态不抛。
+# LLM: 只有已提交事实（ctx.outcome = granted/redirected/denied）才唤醒（wake observation + signal + attrs 账本）；
+#   execute 在没有提交事实时根本不调用本函数。deny/重定向文案必须告诉子代理"按现有权限调整方案"或暂存位置，
+#   不能让它继续等待授权。决策账本必须先落盘（裁决事实比信号重要）；wake 信号失败/无 thread 只补记状态不抛。
 # 函数用途: 处理完请求后记录裁决账本并唤醒子代理续跑。
 def _wake_subagent(agent: Any, ctx: _ResolveContext) -> None:
     run_id = str(getattr(ctx.task, "id", "") or "")
@@ -697,47 +750,42 @@ def _wake_subagent(agent: Any, ctx: _ResolveContext) -> None:
             return
 
 
-# 函数用途: 构造裁决结果的 observation payload（告知子代理线程已授权/已拒绝）。
+# LLM: 旧直接调用方（未带 outcome 的上下文）按原裁决口径兜底；execute 总是传入已提交结果。
+# 函数用途: 取本次通知的终态结果与申请号。
+def _ctx_outcome(ctx: Any) -> tuple[str, list[str]]:
+    outcome = str(getattr(ctx, "outcome", "") or "")
+    if not outcome:
+        outcome = "granted" if getattr(ctx, "decision", "") == "grant" else "denied"
+    return outcome, [str(item) for item in (getattr(ctx, "request_ids", ()) or ())]
+
+
+# 函数用途: 构造裁决结果的 observation payload（event_type/摘要/元数据全部来自已提交结果）。
 def _resolution_observation(thread: Any, ctx: _ResolveContext, run_id: str) -> dict[str, object]:
-    summary = (
-        f"子代理 {run_id} 的 capability_request 已授权，继续同一任务后续执行。"
-        if ctx.decision == "grant"
-        else f"子代理 {run_id} 的 capability_request 已被显式拒绝（{ctx.reason}）；按现有权限调整方案或交付能完成的部分。"
+    outcome, request_ids = _ctx_outcome(ctx)
+    return capability_resolution_observation(
+        thread.thread_id, ctx.task, outcome=outcome, request_ids=request_ids,
+        staging=getattr(ctx, "staging", None), reason=ctx.reason, decision=ctx.decision,
     )
-    return {
-        "thread_id": thread.thread_id,
-        "event_type": f"subagent_capability_{'granted' if ctx.decision == 'grant' else 'denied'}",
-        "summary": summary,
-        "urgency": "normal",
-        "source_agent_id": run_id,
-        "parent_agent_id": str(getattr(ctx.task, "parent_id", "") or ""),
-        "root_task_id": str(getattr(ctx.task, "root_id", "") or run_id),
-        "requires_main_agent": False,
-        "metadata": {"run_id": run_id, "capability_resolution": ctx.decision},
-    }
 
 
-# 函数用途: 构造裁决结果的 wake signal payload（带去重键，让子代理续跑）。
+# 函数用途: 构造裁决结果的 wake signal payload（reason 与申请号摘要去重键来自已提交结果）。
 def _resolution_signal(thread: Any, ctx: _ResolveContext, run_id: str, observation: Any) -> dict[str, object]:
-    return {
-        "thread_id": thread.thread_id,
-        "observation": observation,
-        "urgency": "normal",
-        "reason": f"subagent_capability_{'granted' if ctx.decision == 'grant' else 'denied'}",
-        "source_agent_id": run_id,
-        "parent_agent_id": str(getattr(ctx.task, "parent_id", "") or ""),
-        "root_task_id": str(getattr(ctx.task, "root_id", "") or run_id),
-        "dedupe_key": f"capability-{ctx.decision}:{run_id}",
-        "metadata": {"run_id": run_id, "grant_wake": ctx.decision == "grant"},
-    }
+    outcome, request_ids = _ctx_outcome(ctx)
+    return capability_resolution_signal(
+        thread.thread_id, ctx.task, observation, outcome=outcome, request_ids=request_ids,
+        staging=getattr(ctx, "staging", None),
+    )
 
 
 # LLM: 裁决的 ctx.task 可能早于 runner 退出，只允许在 canonical 锁内修改 wake 字段；联测 session 完成与新 attempt，禁止全快照保存。
 # 函数用途: 记录授权事件的发布进度，保留期间已经更新的任务状态和执行会话。
 def _record_resolution_wake(agent: Any, ctx: _ResolveContext, *, status: str, wake_signal_id: str) -> None:
+    outcome, request_ids = _ctx_outcome(ctx)
     fact = {
         "schema_version": "capability_resolution_wake.v1",
         "decision": ctx.decision,
+        "outcome": outcome,
+        "request_ids": request_ids,
         "wake_signal_id": wake_signal_id,
         "status": status,
     }
@@ -798,8 +846,9 @@ def _resolution_outcome(payload: dict[str, object]) -> ToolHandlerOutcome:
     output = json.dumps(payload, ensure_ascii=False, indent=2)
     if payload["ok"]:
         return ToolHandlerOutcome("resolve_capability_requests", True, output)
-    errors = payload.get("errors") or []
-    error_code = str((errors[0] if errors else {}).get("error_code") or "TOOL_ERROR")
+    # 真实错误优先；只有结构性重定向时取第一条重定向的登记拒绝码（申请已结清，但本次未授权）。
+    failures = payload.get("errors") or payload.get("redirected") or []
+    error_code = str((failures[0] if failures else {}).get("error_code") or "TOOL_ERROR")
     return ToolHandlerOutcome(
         "resolve_capability_requests",
         False,
