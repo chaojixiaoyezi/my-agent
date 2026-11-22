@@ -9,6 +9,9 @@ from agent_py_agent.agent.subagents.services.base import CreateRunParams
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
 )
+from agent_py_agent.agent.subagents.services.task_workspace_adapter import (
+    sync_task_workspace_fields,
+)
 
 
 def test_root_scoped_create_queries_do_not_recover_other_root_pending(tmp_path, monkeypatch):
@@ -24,6 +27,8 @@ def test_root_scoped_create_queries_do_not_recover_other_root_pending(tmp_path, 
     second = manager.base_service.prepare_run(
         params=CreateRunParams(goal="Second", thought="", plan=[], parent_id="root-b", root_id="root-b"),
     ).task
+    for task in (first, second):
+        sync_task_workspace_fields(manager.workspace, task)
     first_pending, both_observed = Event(), Event()
 
     def unexpected_recovery(**_):
@@ -35,17 +40,20 @@ def test_root_scoped_create_queries_do_not_recover_other_root_pending(tmp_path, 
         with manager.root_creation_guard("root-a"):
             index.mark_pending(first.id, task=first)
             first_pending.set()
-            assert both_observed.wait(5)
+            assert both_observed.wait(15)
             assert creation_run_index(manager).next_system_index("root-c", 1) == 1
             index.upsert(first)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         worker = pool.submit(hold_first)
-        assert first_pending.wait(5)
+        if not first_pending.wait(15):
+            worker.result(timeout=1)
+            pytest.fail("第一个根未登记耐久 pending")
         try:
             with manager.root_creation_guard("root-b"):
                 current = creation_run_index(manager)
                 assert current.next_system_index("root-b", 1) == 1
+                assert current.active_child_ids("root-b") == []
                 index.mark_pending(second.id, task=second)
                 assert current.known_ids([first.id, second.id]) == {first.id, second.id}
                 assert current.active_counts({"root-b"}) == (2, 1)

@@ -740,7 +740,7 @@ class SubagentRunIndex:
     def active_child_ids(self, parent_id: str) -> list[str]:
         with self.committed() as db:
             db.execute("BEGIN")
-            self._require_complete(db)
+            self._require_parent_complete(db, text_value(parent_id))
             return [row[0] for row in db.execute(
                 "SELECT l.run_id FROM run_lookup l JOIN runs r ON r.run_id=l.run_id "
                 "WHERE l.parent_id=? AND l.cover_open=1 ORDER BY r.updated DESC,l.run_id",
