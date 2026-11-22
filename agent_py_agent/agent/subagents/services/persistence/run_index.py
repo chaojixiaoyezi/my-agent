@@ -309,11 +309,11 @@ class SubagentRunIndex:
             if write:
                 raise PermissionError("read-only subagent run index")
             return self._connect_existing()
-        return self._write_transaction() if write else self._pool.checkout()
+        return self._tracked_transaction(immediate=write)
 
     @contextmanager
-    def _write_transaction(self):
-        with self._pool.checkout(write=True) as db:
+    def _tracked_transaction(self, *, immediate):
+        with self._pool.checkout(write=immediate) as db:
             db.run_creation_basis_changed = False
             db.owner_capacity_changes = {}
             yield db
