@@ -4,11 +4,15 @@
 agent_py_agent/
 |-- agent/conversation/
 |   |-- background_idle_evidence.py                 # 有界核对原活动、未决义务与来源修订
-|   `-- background_idle_maintenance.py              # 按 owner 维护计划和续点定位并处理候选
+|   |-- background_idle_maintenance.py              # 按 owner 维护计划和续点定位并处理候选
+|   `-- background_idle_policy_evidence.py          # 逐页验证规范调度、订阅和待发布监控记录
 `-- tests/
     |-- test_background_idle_evidence.py             # 规范活动、未决义务与未知覆盖
     |-- test_background_idle_owner_maintenance.py    # 原维护轮次、热配置及有界候选推进
-    `-- test_background_idle_retirement.py           # 原身份退役、并发写入与资料保留
+    |-- test_background_idle_retirement.py           # 原身份退役、并发写入与资料保留
+    |-- test_background_idle_policy_evidence.py      # 大目录分页、来源换代及调度和绑定核验
+    |-- test_background_publication_retirement.py    # 唤醒、进度发布和退役在并发下的次序
+    `-- test_background_subscription_admission.py    # 订阅建单、恢复、改绑和退役的交错
 ```
 
 候选发现复用原后台身份定位索引。活动证据来自原会话、任务、运行与计划记录，`background_team_lifecycle.py` 负责提交原身份状态。配置与运维入口见 [后台代理额度与空闲退役](README.md#后台代理额度与空闲退役)。
@@ -17,6 +21,7 @@ agent_py_agent/
 
 ```text
 agent_py_agent/
+|-- agent/contracts/subagent_activity.py            # 状态查询与启动恢复共享的活动时间判据
 |-- cli/local_status_snapshot.py                    # 组装已提交 Gateway、队列、本地存储及子代理看板快照，标明分项覆盖
 `-- tests/
     |-- test_p0_background_agent_quota_tiers.py      # 各 owner 档位、身份占用与创建、恢复及状态口径
