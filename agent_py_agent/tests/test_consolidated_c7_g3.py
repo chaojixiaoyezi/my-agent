@@ -530,7 +530,7 @@ def test_route_status_reports_real_owner_quota_and_unlimited(business_host, limi
     from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
 
     agent, actor = business_host
-    agent.config.max_background_agents = limit
+    agent.config.max_background_agents_per_user = limit
     BackgroundAgentService(agent).create({'space_id': 'space-A', 'name': 'worker'},
         actor=actor, idempotency_key='route-count')
     thread = agent.conversation_store.threads.require(actor.source_thread_id)

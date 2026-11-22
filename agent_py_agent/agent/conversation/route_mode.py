@@ -142,6 +142,7 @@ def execute_route_control(agent, command, thread, *, actor_id: str = "", channel
 def _route_capacity(agent, thread, *, actor_id: str = '', channel: str = ''):
     from uuid import uuid4
 
+    from .background_agent_quota import unknown_background_agent_quota
     from .background_agents import BackgroundAgentService
     from .host_actor import HostChannelActor
 
@@ -151,8 +152,7 @@ def _route_capacity(agent, thread, *, actor_id: str = '', channel: str = ''):
         summary = BackgroundAgentService(agent).quota_summary(actor=actor)
         return {**summary, 'known': summary['coverage'] == 'complete'}
     except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
-        return {'known': False, 'used': None, 'limit': getattr(agent.config, 'max_background_agents', None),
-                'available': None, 'unassigned': None}
+        return {**unknown_background_agent_quota(agent), 'known': False}
 
 
 # LLM: 旧偏好仅在status按当前可信IM actor懒读；缺失不创建，坏记录只报告提示不可用，绝不写入route。

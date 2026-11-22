@@ -24,7 +24,7 @@ def test_limit_hint_names_reuse_and_drain_retire():
 
 def test_drain_retire_frees_the_slot_the_hint_points_to(business_host):  # noqa: F811
     host, actor = business_host
-    host.config.max_background_agents = 1
+    host.config.max_background_agents_per_user = 1
     service = BackgroundAgentService(host)
     first = service.create({"space_id": "space-A", "name": "idle"}, actor=actor, idempotency_key="idle-a")["agent"]
     with pytest.raises(ValueError, match="BACKGROUND_AGENT_LIMIT_REACHED") as caught:

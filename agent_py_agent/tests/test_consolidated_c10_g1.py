@@ -1995,7 +1995,7 @@ def _process_create(root, home, actor, key, start, output):
 
     host = SimpleNamespace(conversation_store=ConversationStore(root),
         home_paths=SimpleNamespace(owner_id="owner", owner_home_dir=home),
-        config=SimpleNamespace(max_background_agents=2))
+        config=SimpleNamespace(max_background_agents_per_user=2))
     start.wait(20)
     try:
         result = Service(host).create({"space_id": None, "name": key}, actor=actor, idempotency_key=key)
@@ -2032,7 +2032,7 @@ def test_config_default_validation_and_admin_boundary():
 # 函数用途: 验证并发创建仍遵守跨空间统一额度，幂等重放不多建助手。
 def test_atomic_thread_limit_replays_and_cross_space_usage(business_host):
     host, actor = business_host
-    host.config.max_background_agents = 2
+    host.config.max_background_agents_per_user = 2
     service = BackgroundAgentService(host)
 
     # LLM: 供本测试线程池与重放循环共用；向临时服务提交稳定幂等键，只将准确额度拒绝及其详情转为None，其它失败不能冒充预期拒绝。
@@ -2062,7 +2062,7 @@ def test_atomic_thread_limit_replays_and_cross_space_usage(business_host):
 # 函数用途: 检查额度变化与身份生命周期之间的占槽和幂等规则。
 def test_restore_checks_limit_and_lowering_never_kills_existing(business_host):
     host, actor = business_host
-    host.config.max_background_agents = 2
+    host.config.max_background_agents_per_user = 2
     service = BackgroundAgentService(host)
     first = service.create({"space_id": "space-A", "name": "first"}, actor=actor, idempotency_key="a")["agent"]
     retired = service.transition(first["agent_id"], "retire", actor=actor,
@@ -2070,7 +2070,7 @@ def test_restore_checks_limit_and_lowering_never_kills_existing(business_host):
     assert retired["identity_state"] == "retired"
     second = service.create({"space_id": "space-B", "name": "second"}, actor=actor, idempotency_key="b")["agent"]
     third = service.create({"space_id": "space-C", "name": "third"}, actor=actor, idempotency_key="c")["agent"]
-    host.config.max_background_agents = 1
+    host.config.max_background_agents_per_user = 1
     with pytest.raises(ValueError, match="BACKGROUND_AGENT_LIMIT_REACHED"):
         service.transition(first["agent_id"], "restore", actor=actor,
             expected_revision=retired["revision"], idempotency_key="restore")
@@ -2082,10 +2082,10 @@ def test_restore_checks_limit_and_lowering_never_kills_existing(business_host):
     assert _summary(host, actor)["used"] == 2
     service.transition(third["agent_id"], "resume", actor=actor,
         expected_revision=suspended["revision"], idempotency_key="resume")
-    host.config.max_background_agents = 0
+    host.config.max_background_agents_per_user = 0
     restored = service.transition(first["agent_id"], "restore", actor=actor,
         expected_revision=retired["revision"], idempotency_key="restore")
-    host.config.max_background_agents = 1
+    host.config.max_background_agents_per_user = 1
     replay = service.transition(first["agent_id"], "restore", actor=actor,
         expected_revision=retired["revision"], idempotency_key="restore")
     assert replay["agent"]["revision"] == restored["agent"]["revision"]
@@ -2146,7 +2146,7 @@ def test_retiring_is_counted_and_corrupt_canonical_never_becomes_zero(business_h
     from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 
     host, actor = business_host
-    host.config.max_background_agents = 1
+    host.config.max_background_agents_per_user = 1
     service = BackgroundAgentService(host)
     agent = service.create({"space_id": None, "name": "worker"}, actor=actor, idempotency_key="a")["agent"]
     host.conversation_store.session_tasks.create(SessionTaskDraft(actor.source_thread_id, agent["agent_id"], "pending"))

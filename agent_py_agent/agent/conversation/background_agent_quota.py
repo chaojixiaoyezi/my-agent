@@ -16,20 +16,35 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.io import locked_file_transition
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..settings.defaults import default_config_value
+from ..settings.model_scope import deployment_model_config
+from ..user_space.approval_mode import is_permission_admin
 from .background_team_lifecycle import background_identity
 from .business_access import BusinessError
 from .models import ConversationThread
 from .store_threads import _read_thread_record_report
 
 
-# LLM: 不缓存Owner配置；0只表示不限身份数，不绕过任何执行并发门。
-# 函数用途: 读取宿主已加载的管理员身份配额并拒绝无效配置。
-def _limit(service):
-    config = getattr(service, "quota_config", service.host.config)
-    value = getattr(config, "max_background_agents", default_config_value("max_background_agents"))
+def background_agent_limit(host, *, quota_config=None):
+    """使用已解析的 owner 及宿主配置。绑定管理员私聊由入口解析到同一 local/main。"""
+    home = getattr(host, "home_paths", None)
+    is_admin = is_permission_admin(home) and getattr(home, "owner_id", None) == "local/main"
+    key = "max_background_agents" if is_admin else "max_background_agents_per_user"
+    config = quota_config if quota_config is not None else deployment_model_config(host)
+    value = getattr(config, key) if hasattr(config, key) else default_config_value(key)
     if type(value) is not int or value < 0:
-        raise ValueError("max_background_agents必须是非负整数")
+        raise ValueError(f"{key} 必须是非负整数（0 表示不限制）")
     return value
+
+
+def unknown_background_agent_quota(host, *, quota_config=None):
+    """读取不可用时仍按同一可信档位展示上限；坏配置保持未知。"""
+    try:
+        limit = background_agent_limit(host, quota_config=quota_config)
+    except (AttributeError, TypeError, ValueError):
+        limit = None
+    return {"limit": limit, "used": None, "available": None, "unassigned": None,
+            "available_agents": None, "over_limit": None, "unlimited": limit == 0 if limit is not None else None,
+            "coverage": "unknown"}
 
 
 class BackgroundAgentQuota:
@@ -99,7 +114,7 @@ class BackgroundAgentQuota:
     # LLM: 只读取活跃定位集并重验canonical；生命周期自动退役不需要第二个状态同步写者。
     # 函数用途: 计算唯一口径的额度快照，不把未知、坏引用或未回填当作0。
     def snapshot(self):
-        limit = _limit(self.service)
+        limit = background_agent_limit(self.service.host, quota_config=getattr(self.service, "quota_config", None))
         used, available_agents, unassigned = 0, 0, 0
         with self._connection() as connection:
             coverage = self._bootstrap(connection)

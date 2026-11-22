@@ -17,7 +17,7 @@ from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..plugin_host.business_action_specs import business_action_spec
 from ..plugin_host.schemas import validate_object
 from ..runtime_errors import DataCorruptionError
-from .background_agent_quota import BackgroundAgentQuota
+from .background_agent_quota import BackgroundAgentQuota, unknown_background_agent_quota
 from .background_team_lifecycle import (
     BACKGROUND_IDENTITY_KEY,
     background_identity,
@@ -268,22 +268,15 @@ class BackgroundAgentService:
             with quota.guard():
                 return quota.snapshot()
         except (OSError, ValueError, TypeError, sqlite3.Error):
-            from ..settings.defaults import default_config_value
-
-            limit = getattr(self.host.config, "max_background_agents", default_config_value("max_background_agents"))
-            limit = limit if type(limit) is int and limit >= 0 else None
-            return {"limit": limit, "used": None, "available": None, "unassigned": None,
-                    "available_agents": None, "over_limit": None, "unlimited": limit == 0 if limit is not None else None,
-                    "coverage": "unknown"}
+            return unknown_background_agent_quota(self.host, quota_config=getattr(self, "quota_config", None))
 
     def _read_quota_projection(self):
         """从现有额度账只读投影，保留来源缺失、未回填与坏记录的不确定性。"""
-        from .background_agent_quota import _limit
-
         quota = BackgroundAgentQuota(self)
-        limit = _limit(self)
-        unknown = {"limit": limit, "used": None, "available": None, "unlimited": limit == 0,
-                   "over_limit": None, "available_agents": None, "unassigned": None, "coverage": "unknown"}
+        unknown = unknown_background_agent_quota(self.host, quota_config=getattr(self, "quota_config", None))
+        limit = unknown["limit"]
+        if limit is None:
+            return unknown
         used = available = unassigned = 0
         try:
             with readonly_sqlite_connection(quota.path, blocking=False) as conn:
