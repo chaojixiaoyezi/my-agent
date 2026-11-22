@@ -43,6 +43,7 @@ from .shared_model_catalog import (
     resolve_shared_model,
     set_initial_profile,
     set_shared_profile,
+    shared_model_provider_id,
     shared_profile_key,
 )
 
@@ -189,7 +190,7 @@ def _generation_paths(agent: object, profile_id: str) -> tuple[Path, ...]:
            for key in ("owner_provider", "owner_kind", "owner_id")):
         raise ModelProfileError("模型目录版本需要已验证的用户身份。")
     paths = [model_profiles_path(home)]
-    if shared_profile_key(profile_id):
+    if profile_id == "default" or shared_profile_key(profile_id):
         paths.extend((_admin_profiles_path(home), shared_catalog_path(home)))
     return tuple(dict.fromkeys(path.resolve() for path in paths))
 
@@ -333,6 +334,54 @@ def _with_point_diagnostics(agent: object, result: dict) -> dict:
             "diagnostics_window_hours": 24}
 
 
+class ModelSelectionConflict(ModelProfileError):
+    """条件写入未开始，调用方需读回原窗口再决定是否重新提交。"""
+
+    def __init__(self, field: str, expected: object, actual: object):
+        super().__init__(f"模型选择条件 {field} 不符（预期 {expected!r}，当前 {actual!r}）。请读取本窗口模型列表后重新确认。")
+        self.field = field
+
+
+def _select_model(agent, payload, thread_id, *, blocking):
+    from .thread_model_selection import thread_model_profile_id
+
+    if not thread_id:
+        raise ModelProfileError("选择模型需要当前会话；修改新会话默认值请使用 set_default。")
+    profile_id = str(payload.get("profile_id") or "")
+    expected_thread = payload.get("expected_thread_id")
+    expected_provider = payload.get("expected_provider_id")
+    expected_revision = payload.get("expected_revision")
+    if expected_thread is not None and (type(expected_thread) is not str or not expected_thread):
+        raise ModelProfileError("expected_thread_id 必须是模型列表返回的非空线程编号。")
+    if expected_provider is not None and (type(expected_provider) is not str or not expected_provider):
+        raise ModelProfileError("expected_provider_id 必须是模型列表返回的非空服务商编号。")
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+        raise ModelProfileError("expected_revision 必须是模型列表返回的非负整数。")
+    if expected_thread is not None and expected_thread != thread_id:
+        raise ModelSelectionConflict("expected_thread_id", expected_thread, thread_id)
+
+    path = model_profiles_path(agent.home_paths)
+    with group_capability_guard(agent, "assistant.configure", thread_id=thread_id, blocking=blocking):
+        # 目录与线程保持原加锁顺序；锁内完成条件核验及原线程 CAS，不进行网络操作。
+        with _locked_model_catalogs(agent, profile_id, blocking=blocking):
+            data = read_model_profiles(path)
+            if expected_provider is not None:
+                chosen = _default_for_owner(agent) if profile_id == "default" else profile_id
+                provider = (shared_model_provider_id(agent.home_paths, chosen) if shared_profile_key(chosen)
+                            else data["profiles"].get(chosen, {}).get("provider_id"))
+                if provider != expected_provider:
+                    raise ModelSelectionConflict("expected_provider_id", expected_provider, provider)
+            if expected_revision is not None:
+                actual = agent.conversation_store.threads.require(thread_id).model_selection_revision
+                if actual != expected_revision:
+                    raise ModelSelectionConflict("expected_revision", expected_revision, actual)
+            else:
+                # 旧线程在首次无条件选择前沿原语义物化默认。
+                thread_model_profile_id(agent, thread_id, blocking=blocking)
+            thread_model_profile_id(agent, thread_id, select=profile_id, expected_revision=expected_revision, blocking=blocking)
+            return _model_selection_projection(agent, data, thread_id, blocking=blocking)
+
+
 # LLM: 手动群目录写入先持原群授权策略锁；自动 seed/增强物化不走此手动门。select 只改 thread，set_default 只改未来默认，set_shared 只改管理员发布引用，
 #   set_initial 只改共享目录里的初始模型；select 可携带 expected_revision 原线程 CAS，save_profile 显式编辑独立连接；add_models 按连接批量新增。
 # LLM: blocking=False只由原C完整逻辑事务在T外层传入；同一目录/群/线程锁和原CAS不改，不授予新的操作或网络权限。
@@ -357,18 +406,12 @@ def execute_model_profile_operation(agent: object, operation: str, payload: dict
 
         return probe_decision_model(agent, payload, thread_id=thread_id)
     path = model_profiles_path(agent.home_paths)
-    if thread_id:
+    if operation == "select":
+        return _select_model(agent, payload, thread_id, blocking=blocking)
+    if thread_id and operation != "list":
         from .thread_model_selection import thread_model_profile_id
 
         thread_model_profile_id(agent, thread_id, **lock_options)
-    if operation == "select":
-        from .thread_model_selection import thread_model_profile_id
-
-        if not thread_id:
-            raise ModelProfileError("选择模型需要当前会话；修改新会话默认值请使用 set_default。")
-        thread_model_profile_id(agent, thread_id, select=str(payload.get("profile_id") or ""),
-                                expected_revision=payload.get("expected_revision"), **lock_options)
-        operation = "list"
     if operation == "set_shared":
         set_shared_profile(agent, payload.get("profile_id"), payload.get("enabled"))
         operation = "list"
@@ -438,12 +481,15 @@ def _model_selection_projection(agent: object, data: dict, thread_id: str, *, bl
     if thread_id:
         from .thread_model_selection import thread_model_profile_id
 
-        result["selected"] = thread_model_profile_id(agent, thread_id, **({} if blocking else {"blocking": False}))
         thread = agent.conversation_store.threads.require(thread_id)
+        if not thread.model_profile_id:
+            thread_model_profile_id(agent, thread_id, blocking=blocking)
+            thread = agent.conversation_store.threads.require(thread_id)
         result.update(selected=thread.model_profile_id, selection_revision=thread.model_selection_revision,
                       saved_at=thread.model_selection_selected_at, adoption_status="pending")
-    result["selection_available"] = any(row["id"] == result["selected"] and row.get("available", True)
-                                        for row in result["profiles"])
+    selected_row = next((row for row in result["profiles"] if row["id"] == result["selected"]), {})
+    result["selection_available"] = bool(selected_row and selected_row.get("available", True))
+    result["selected_provider_id"] = selected_row.get("provider_id")
     if not result["selection_available"]:
         # 共享目录读不出时管理员初始模型无从判定；保留目录不可用提示，不能误报成“尚未配置模型”。
         result["warning"] = (result["warning"]

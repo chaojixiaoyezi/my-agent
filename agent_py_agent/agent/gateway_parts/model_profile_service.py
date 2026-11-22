@@ -23,7 +23,11 @@ from ..settings.embedding_selection import (
     embedding_choices,
     execute_embedding_operation,
 )
-from ..settings.model_profiles import ModelProfileError, execute_model_profile_operation
+from ..settings.model_profiles import (
+    ModelProfileError,
+    ModelSelectionConflict,
+    execute_model_profile_operation,
+)
 from ..settings.thread_model_selection import AUXILIARY_MODEL_OPERATIONS
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -76,7 +80,8 @@ def handle_client_models(handler, server) -> None:
         elif operation in EMBEDDING_OPERATIONS:
             result = execute_embedding_operation(config_host, operation, body)
         else:
-            result = execute_model_profile_operation(config_host, operation, body, thread_id=thread.thread_id)
+            result = scoped_model_operation(config_host, operation, body, thread.thread_id, scope,
+                                            blocking=operation not in {"list", "select"})
         if operation == "list":
             result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
     except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
@@ -94,14 +99,24 @@ def handle_client_models(handler, server) -> None:
             "next_action": "重新读取本会话模型列表核实最新选择；不要原样重发保存或选模操作。",
         })
         return
+    except ModelSelectionConflict as exc:
+        handler._send_json(409, {"ok": False, "error_code": "MODEL_SELECTION_CONDITION_MISMATCH",
+                                 "field": exc.field, "effect_outcome": "not_started", "retryable": False,
+                                 "message": str(exc), "next_action": "读取本窗口的模型列表并依据最新版本重新确认。"})
+        return
     except json.JSONDecodeError:
         handler._send_json(400, {"ok": False, "message": "模型配置请求格式错误。"})
         return
     except (ModelProfileError, GroupAuthorizationError) as exc:
         handler._send_json(400, {"ok": False, "message": str(exc)})
         return
-    except Exception:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
-        handler._send_json(500, {"ok": False, "message": "无法读取或保存模型配置，原配置未被主动清除。"})
+    except Exception as exc:  # noqa: BLE001 异常摘要不含连接字段、内部路径或异常正文
+        handler._send_json(500, {
+            "ok": False, "error_code": "MODEL_METADATA_OPERATION_FAILED", "error_type": type(exc).__name__,
+            "effect_outcome": "unknown", "retryable": False, "error_stage": "model_metadata",
+            "message": "处理模型元数据时发生异常，保存结果无法确认。",
+            "next_action": "读取本窗口模型列表并核对线程、档案、服务商和选择版本。",
+        })
         return
     handler._send_json(200, result)
 
@@ -154,7 +169,7 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             return save_effort(host, thread, command, source=metadata_source)
         if command.operation == "vector":
             return _vector_text_control(host, command.value)
-        listing = _model_operation(host, "list", {}, thread.thread_id, metadata_source)
+        listing = _model_operation(host, "list", {}, thread.thread_id, metadata_source, scope)
         if command.operation == "view":
             if metadata_source is None:
                 listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread.thread_id)
@@ -172,7 +187,7 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             )
         from .session_setting_control import model_selection_payload
 
-        saved = _model_operation(host, command.operation, model_selection_payload(scope, command, row), thread.thread_id, metadata_source)
+        saved = _model_operation(host, command.operation, model_selection_payload(scope, command, row), thread.thread_id, metadata_source, scope)
     except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
             BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
@@ -182,6 +197,9 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
         return ConversationControlResult('model', False, failure['message'], error_code=failure['error_code'],
             delivery_status='unknown' if failure['effect_outcome'] == 'unknown' else 'rejected',
             details={key: failure[key] for key in ('effect_outcome', 'provider_code') if key in failure})
+    except BlockingIOError:
+        return ConversationControlResult("model", False, "模型元数据繁忙，请先读回本窗口的模型列表并核对选择版本。",
+            error_code="MODEL_METADATA_BUSY", delivery_status="unknown", details={"effect_outcome": "unknown"})
     except (ModelProfileError, GroupAuthorizationError) as exc:
         return ConversationControlResult("model", False, str(exc))
     except Exception:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
@@ -199,11 +217,27 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
     )
 
 
-# LLM: 原Count0仍直接调用settings虚调用缝；C只将同一实际非网络RMW交已验证领域source，不在配置锁中反取T。
-# 函数用途: 让client/models与文字model共用原目录和选择CAS。
-def _model_operation(host, operation, payload, thread_id, source):
+def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking,
+                           execute=execute_model_profile_operation):
+    """在原通道短锁内确认列表或选模仍针对同一个认证绑定。"""
+    if operation not in {"list", "select"}:
+        return execute(host, operation, payload, thread_id=thread_id, blocking=blocking)
+    threads = host.conversation_store.threads
+    selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
+                "channel_user_id": scope.user_id}
+    with threads.channel_transition(**selector, blocking=blocking):
+        resolved, error = threads.resolve_report(**selector)
+        if error is not None or resolved is None:
+            raise ModelSelectionConflict("channel_binding", thread_id, None)
+        if resolved.thread_id != thread_id:
+            raise ModelSelectionConflict("thread_id", thread_id, resolved.thread_id)
+        result = execute(host, operation, payload, thread_id=thread_id, blocking=blocking)
+        return {**result, "selection_binding": selector}
+
+
+def _model_operation(host, operation, payload, thread_id, source, scope):
     if source is None:
-        return execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=False)
+        return scoped_model_operation(host, operation, payload, thread_id, scope, blocking=False)
     from .model_metadata_transaction import model_operation
     return model_operation(source, host, operation, payload, thread_id)
 
