@@ -13,7 +13,6 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -650,15 +649,10 @@ def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths, *, commit_transit
             return JsonlMemory(memory_path, quota_enforcer=quota)
 
         memory = build() if commit_transition is None else commit_transition(build)
-        reclaim = memory.reclaim_text_cache_orphans
-        options = {} if commit_transition is None else {"commit_transition": commit_transition}
-        if "quota_blocking" in signature(reclaim).parameters:
-            # 普通维护已持状态锁，必须让竞争中的 quota→JSON 持有人先走。
-            options["quota_blocking"] = False
-        elif quota.max_bytes or not quota.policy_available:
-            # A 独立阶段的旧缓存写者不能携带峰值准入；有限配额下等合成点接上支持的写者。
-            return 0, "OWNER_QUOTA_BOUNDED_RECLAIM_UNAVAILABLE"
-        return reclaim(**options)
+        # 普通维护已持状态锁，必须让竞争中的 quota→JSON 持有人先走。
+        return memory.reclaim_text_cache_orphans(
+            commit_transition=commit_transition, quota_blocking=False,
+        )
     except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
             ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
