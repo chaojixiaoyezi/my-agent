@@ -26,9 +26,8 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from ..agent_core.runtime_mixin import RunParams
-from ..backends.errors import ProviderTimeoutError, ProviderTransientError
-from ..backends.provider_backoff import current_provider_circuit_deadline, provider_retry_scope
-from ..backends.request_scope import provider_request_budget
+from ..backends.errors import ProviderTimeoutError
+from ..backends.provider_backoff import provider_retry_scope
 from ..command_catalog import system_slash_command_name
 from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
@@ -167,7 +166,8 @@ def _measure_gateway_stage(stages: dict[str, object] | None, key: str):
 class _ModelRequestStageTiming:
     """记录同一请求的模型区间，合计时只计算一次重叠部分。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, attempt_id: str = "") -> None:
+        self._attempt_id = attempt_id
         self._lock = threading.Lock()
         self._stages: dict[str, object] | None = None
         self._agent: object = None
@@ -203,7 +203,7 @@ class _ModelRequestStageTiming:
             now = monotonic_ns()
             offset = (now - self._run_started) // 1_000_000
             stages.setdefault("first_model_request_ms", offset)
-            request_timeline.stamp(request_id, "first_model_call")
+            request_timeline.stamp(request_id, "first_model_call", attempt_id=self._attempt_id)
             if not self._active:
                 self._wait_started = now
             self._active += 1
@@ -459,30 +459,49 @@ def _run_gateway_ask(context: request_context.GatewayAskRunContext):
     return finish_immediate_steps(_run_gateway_ask_steps(context, park=False))
 
 
+class GatewayProjectionReadDeferred(RuntimeError):
+    """本次执行尚未进入正文，短暂配额故障仅影响前置投影读取。"""
+
+    error_code = "GATEWAY_PROJECTION_READ_DEFERRED"
+    effect_scope = "projection_read"
+    effect_outcome = "not_started"
+    retryable = True
+
+    def __init__(self, context, *, reason):
+        self.request_id = context.request_id
+        self.execution_attempt_id = context.request.get("execution_attempt_id")
+        self.lease_epoch = context.request.get("lease_epoch")
+        self.reason = reason
+        super().__init__("前置会话投影读取暂缓，当前执行代次尚未进入正文。原请求会保留并等待重新认领。")
+
+
+@contextmanager
+def _gateway_preparation_read(context):
+    try:
+        yield
+    except Exception as error:
+        from ..runtime_db.recovery_guard import is_retryable_projection_read
+
+        if is_retryable_projection_read(error):
+            raise GatewayProjectionReadDeferred(context, reason=error.reason) from error
+        raise
+
+
 def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, park=True):
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from ..settings.model_profiles import capture_selected_model_read
     from ..settings.model_scope import selected_model_scope
 
-    backoffs = (0.05, 0.15, 0.30)
-    for attempt in range(len(backoffs) + 1):
-        try:
-            prompt = str(context.request.get("prompt") or context.request.get("goal") or "").strip()
-            preflight = request_context.preflight_gateway_conversation(request_context.GatewayConversationLoadRequest(
-                context.agent, context.request, context.request_id, prompt, context.on_chunk,
-            ))
-            _require_gateway_conversation_ready(context.request, preflight)
-            with capture_selected_model_read() as captured, selected_model_scope(context.agent, thread_id=preflight.thread_id):
-                model = captured[0] if captured else None
-                if park:
-                    return (yield from _run_gateway_ask_with_model_steps(context, captured=model))
-                return _run_gateway_ask_with_model(context, captured=model)
-        except RuntimeDatabaseDeferred as exc:
-            reason = str(getattr(exc, "reason", "") or "")
-            if reason in {"recovery_pending", "generation_busy"} and attempt < len(backoffs):
-                time.sleep(backoffs[attempt])
-                continue
-            raise
+    prompt = str(context.request.get("prompt") or context.request.get("goal") or "").strip()
+    with _gateway_preparation_read(context):
+        preflight = request_context.preflight_gateway_conversation(request_context.GatewayConversationLoadRequest(
+            context.agent, context.request, context.request_id, prompt, context.on_chunk,
+        ))
+    _require_gateway_conversation_ready(context.request, preflight)
+    with capture_selected_model_read() as captured, selected_model_scope(context.agent, thread_id=preflight.thread_id):
+        model = captured[0] if captured else None
+        if park:
+            return (yield from _run_gateway_ask_with_model_steps(context, captured=model))
+        return _run_gateway_ask_with_model(context, captured=model)
 
 
 # LLM: 原模型快照覆盖排队；首次只加载Compact来源，完整准备后先压缩再选模，发送拒绝沿新上下文回退；重复执行不重新决策。
@@ -506,7 +525,8 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         prompt,
         context.on_chunk,
     )
-    preflight = request_context.preflight_gateway_conversation(load_request)
+    with _gateway_preparation_read(context):
+        preflight = request_context.preflight_gateway_conversation(load_request)
     _require_gateway_conversation_ready(request, preflight)
     request_binding.record_gateway_request_stage(context.request_path, request, "lock_wait_started_at")
     with request_binding.gateway_conversation_execution_lane(
@@ -522,8 +542,9 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         with observer.scope():
             try:
                 try:
-                    conversation = request_context.gateway_conversation_context(
-                        replace(load_request, defer_compact=True, allow_history_defer=True))
+                    with _gateway_preparation_read(context):
+                        conversation = request_context.gateway_conversation_context(
+                            replace(load_request, defer_compact=True, allow_history_defer=True))
                 finally:
                     _record_gateway_stage(context.stages, "conversation_prep_ms", _conversation_prep_started)
                 if isinstance(context.stages, dict):
@@ -532,6 +553,7 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
                         context.stages["conversation_prep_steps_ms"] = dict(prep_steps)
                 _require_gateway_conversation_ready(request, conversation)
                 _require_gateway_history_coverage(context, conversation, deferred=True)
+                _acknowledge_gateway_history_preparation(context, conversation)
                 _configure_gateway_main_activity(context, conversation)
                 if conversation.compact_generation > preflight.compact_generation:
                     _publish_gateway_compact_boundary(context.on_chunk, conversation.compact_generation)
@@ -650,7 +672,10 @@ def _execute_gateway_conversation_turn_steps(
         final_only = getattr(context.on_chunk, "set_final_only", None)
         if callable(final_only):
             final_only()
-    timing_scope = _ModelRequestStageTiming() if observer is not None and context.stages is not None else nullcontext()
+    timing_scope = (
+        _ModelRequestStageTiming(attempt_id=context.request.get("execution_attempt_id", ""))
+        if observer is not None and context.stages is not None else nullcontext()
+    )
     with timing_scope as stage_timing:
         if stage_timing is not None:
             observer.model_request_stage_timing = stage_timing
@@ -1215,6 +1240,29 @@ def _publish_gateway_turn_resumed(writer: BufferedChunkStreamWriter, request: di
     writer.write_turn_resumed(str(marker.get("cause") or "") if isinstance(marker, dict) else "")
 
 
+def _acknowledge_gateway_history_preparation(context, conversation):
+    request = context.request
+    if not any(key in request for key in (
+        "history_preparation_episode", "history_preparation_retry_count",
+        "history_preparation_first_deferred_at",
+    )):
+        return
+
+    from .paths import gateway_paths_from_root
+    from .queue_service import GatewayClaim
+    from .recovery import acknowledge_history_preparation
+    from .request_errors import GatewayHistoryRecoveryProofUnavailable
+
+    with _gateway_preparation_read(context):
+        proof = request_history.verify_gateway_history_preparation(context.agent, request, conversation)
+    claim = GatewayClaim(context.request_path, context.request_id, request.get("execution_attempt_id"),
+                         request.get("lease_epoch"), request.get("lease_owner"))
+    paths = gateway_paths_from_root(context.request_path.parent.parent.parent)
+    if not acknowledge_history_preparation(paths, claim, proof=proof):
+        raise GatewayHistoryRecoveryProofUnavailable(
+            "会话历史已读，但原请求与执行租约未能确认准备完成。请核对原请求状态，模型和工具尚未开始。")
+
+
 def _require_gateway_history_coverage(context, conversation, *, deferred):
     progress = conversation.history_repair_progress
     if not progress or progress.get("verified_read_only"):
@@ -1224,10 +1272,10 @@ def _require_gateway_history_coverage(context, conversation, *, deferred):
     cause = progress.get("history_repair_cause") or "history_state_unreadable"
     if deferred and cause == "canonical_history_changed":
         raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
-                                               {"preflight_reason": cause})
+                                               {**progress, "preflight_reason": cause})
     if deferred and progress.get("history_repair_enqueued"):
         raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
-                                               {"preflight_reason": "background_repair_pending"})
+                                               {**progress, "preflight_reason": "background_repair_pending"})
     if deferred:
         raise ConversationPersistenceError(
             f"会话原文覆盖未核实（{cause}）。本轮用户消息、模型和工具尚未开始；请等待后台核验原线程后再试。")
@@ -1656,22 +1704,38 @@ def _provider_retry_budget(agent) -> float:
     return float(runtime_guard_data(policy=policy)["provider_transient_auto_resume_total_budget_seconds"])
 
 
-def _provider_retry_scope_for(agent, request: dict, *, request_eligible=None):
+def _provider_retry_scope_for(context, *, request_eligible):
+    from .paths import gateway_paths_from_root
+    from .recovery import acknowledge_provider_retry_episode, provider_retry_episode
+
+    request = context["request"]
+    agent = context["agent"]
+    path = context["request_path"]
+    paths = gateway_paths_from_root(path.parent.parent.parent)
+    episode = provider_retry_episode(request) or {}
     first_failed_at, deadline_at = provider_retry_recovery_times(request)
     budget = _provider_retry_budget(agent)
     if deadline_at is None:
         deadline_at = first_failed_at + budget if first_failed_at and budget else 0.0
-    elif deadline_at == 0 and first_failed_at:
-        # 已有明确不限时的首个失败属于原策略，后续配置不重置这一回合。
-        budget = 0.0
     max_count = int(getattr(getattr(agent, "config", None), "provider_transient_turn_resume_max_count", 0) or 0)
     try:
         count = provider_resume_count(request)
     except DataCorruptionError:
         count = max_count
-    return provider_retry_scope(slot_release=count < max_count, deadline_wall=deadline_at,
-        resumed=first_failed_at > 0 or count > 0, first_failed_wall=first_failed_at,
-        budget_seconds=budget, request_eligible=request_eligible)
+
+    def acknowledge(logical_call_id, generation):
+        return acknowledge_provider_retry_episode(
+            paths, path, context["request_id"], execution_attempt_id=request.get("execution_attempt_id"),
+            lease_epoch=request.get("lease_epoch"), logical_call_id=logical_call_id, episode_generation=generation,
+        )
+
+    return provider_retry_scope(
+        slot_release=count < max_count, slot_release_after_success=max_count > 0, deadline_wall=deadline_at,
+        resumed=bool(episode) or first_failed_at > 0 or count > 0,
+        first_failed_wall=first_failed_at, budget_seconds=budget,
+        request_eligible=request_eligible, logical_call_id=episode.get("logical_call_id", ""),
+        episode_generation=episode.get("episode_generation", 0), acknowledge_episode=acknowledge,
+    )
 
 
 # LLM: ask沿原会话链；内部background只消费已由原P3/P5认领的canonical来源，不从prompt分流或新增客户端kind，未知仍沿原异常出口。
@@ -1706,29 +1770,17 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
         def eligible():
             return not request_binding.gateway_cancel_requested(context["request_path"], context["request_id"])
 
-        with _provider_retry_scope_for(context["agent"], context["request"], request_eligible=eligible) as retry:
+        with _provider_retry_scope_for(context, request_eligible=eligible) as retry:
             try:
-                remaining = retry.deadline_wall - time.time() if retry.deadline_wall else None
-                if remaining is not None and remaining <= 0:
-                    error = ProviderTransientError("供应商重试截止已到，当前回合停止续跑")
-                    error.error_code = "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
-                    raise error
-                with provider_request_budget(remaining) if remaining is not None else nullcontext():
-                    ask_context = request_context.GatewayAskRunContext(
-                        context["agent"],
-                        ask_request,
-                        context["request_path"],
-                        context["response_path"],
-                        context["request_id"],
-                        on_chunk,
-                        context.get("stage_timings"),
-                    )
-                    if park:
-                        result = yield from _run_gateway_ask_steps(ask_context)
-                    else:
-                        result = _run_gateway_ask(ask_context)
+                ask_context = request_context.GatewayAskRunContext(
+                    context["agent"], ask_request, context["request_path"],
+                    context["response_path"], context["request_id"], on_chunk, context.get("stage_timings"),
+                )
+                if park:
+                    result = yield from _run_gateway_ask_steps(ask_context)
+                else:
+                    result = _run_gateway_ask(ask_context)
             finally:
-                context["provider_closeout_deadline_mono"] = current_provider_circuit_deadline()
                 context["provider_replay_allowed"] = getattr(retry, "replay_allowed", True)
     except ValueError as exc:
         if str(exc) == _EMPTY_PROMPT_MESSAGE:
@@ -1822,7 +1874,8 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
         _copy_final_lease_fields(response, context["request_path"])
     response["ended_at"] = ended_at
     response["duration_seconds"] = round(ended_at - context["started_at"], 3)
-    request_timeline.stamp(context.get("request_id") or "", "body_end", ended_at)
+    request_timeline.stamp(context.get("request_id") or "", "body_end", ended_at,
+                           attempt_id=context["request"].get("execution_attempt_id", ""))
     # 原 worker 的真实结果随唯一终态一起提交，不能留下上一执行片的压缩/等待文案。
     response["updated_at"] = ended_at
     if response.get("status") in {"cancelled", "interrupted"}:
@@ -1987,7 +2040,8 @@ def _handle_gateway_request_steps(
 ):
     started_mono = time.monotonic()
     context = _prepare_gateway_request_context(agent, request_path)
-    request_timeline.stamp(context.get("request_id") or "", "admitted", context.get("started_at"))
+    request_timeline.stamp(context.get("request_id") or "", "admitted", context.get("started_at"),
+                           attempt_id=context["request"].get("execution_attempt_id", ""))
     stage_timings: dict[str, object] = context.setdefault("stage_timings", {})
     _record_gateway_stage(stage_timings, "request_read_ms", started_mono)
     response = context["response"]
@@ -2049,12 +2103,12 @@ def _handle_gateway_request_steps(
                     else:
                         _execute_gateway_request_body(execution_context, chunk_writer)
                 finally:
-                    context["provider_closeout_deadline_mono"] = execution_context.get("provider_closeout_deadline_mono")
                     context["provider_replay_allowed"] = execution_context.get("provider_replay_allowed", True)
         except Exception as exc:
             failure = exc
             # 取得车道前的让出（L01）与有进展的历史准备同属“业务未开始”：不记失败、不收口插话，交 worker 原代次回队。
-            if (type(exc) is GatewayHistoryPreparationPending and exc.retryable) or type(exc) is ConversationLaneDeferred:
+            if ((type(exc) is GatewayHistoryPreparationPending and exc.retryable)
+                    or type(exc) in (ConversationLaneDeferred, GatewayProjectionReadDeferred)):
                 history_preparation_pending = True
                 raise
             with _measure_gateway_stage(stage_timings, "execution_error_ms"):
@@ -2069,8 +2123,9 @@ def _handle_gateway_request_steps(
             # 原Call/心跳出处已核实的unknown在本线程清理后仍未结；source随finally失效不能反向变成可结算的普通结束。
             cleanup_only = retirement_observation.pending_error is failure and failure is not None
             with _measure_gateway_stage(stage_timings, "resume_check_ms"):
-                restart_marker = None if uncertain or cleanup_only else _host_shutdown_resume_marker(failure, request_path, context["request_id"])
-                resume_marker = None if uncertain or cleanup_only else restart_marker if restart_marker is not None else _provider_transient_turn_resume_marker(
+                skip_resume = uncertain or cleanup_only or history_preparation_pending
+                restart_marker = None if skip_resume else _host_shutdown_resume_marker(failure, request_path, context["request_id"])
+                resume_marker = None if skip_resume else restart_marker if restart_marker is not None else _provider_transient_turn_resume_marker(
                     agent, context, response, chunk_writer, failure=failure
                 )
             resume_field = "restart_resume" if restart_marker is not None else "provider_transient_resume"
@@ -2096,8 +2151,6 @@ def _handle_gateway_request_steps(
     _finalize_gateway_response(context, response)
     _complete_gateway_request_audit(agent, context, request_path, response)
     turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
-    if deadline := context.get("provider_closeout_deadline_mono"):
-        response["_provider_closeout_deadline_mono"] = deadline
     return response
 
 
@@ -2275,29 +2328,51 @@ def _provider_transient_turn_resume_marker(
     )
     if error_code == "MODEL_STREAM_INCOMPLETE" and tool_rounds <= 0:
         return None
+    from ..backends.provider_backoff import ProviderRetryBlocked, provider_retry_plan
+    from .recovery import provider_retry_episode
+
+    admission_deferred = isinstance(failure, ProviderRetryBlocked)
+
+    request = context["request"]
     try:
-        count = provider_resume_count(context["request"])
-    except Exception:  # noqa: BLE001 坏计数 fail-closed：不续跑，按失败收口
+        episode = provider_retry_episode(request)
+        has_prior_episode = episode is not None or provider_resume_count(request) > 0 or bool(
+            provider_retry_recovery_times(request)[0])
+    except DataCorruptionError:
         return None
-    if count >= max_count:
-        # 用满：不再续跑，但要让用户知道可以发“继续”手动接着做（TUI/IM 从 user_error/error 读同一句）。
+    if has_prior_episode:
+        # 验证成功后同一轮还可继续调用模型；只有当前文件知道旧失败期是否已确认结束。
+        report = read_json_file_report(context["request_path"], context="gateway.provider_episode.replay_check")
+        fresh = report.payload
+        identity_fields = ("id", "execution_attempt_id", "lease_epoch", "lease_owner")
+        if (report.load_error is not None or fresh.get("status") != "processing"
+                or any(fresh.get(key) != request.get(key) for key in identity_fields)):
+            return None
+        request = fresh
+    try:
+        episode = provider_retry_episode(request)
+        count = provider_resume_count(request)
+    except DataCorruptionError:
+        return None
+    if count >= max_count and not admission_deferred:
         response.update({"user_error": PROVIDER_RESUME_LIMIT_NOTICE, "error": PROVIDER_RESUME_LIMIT_NOTICE})
         return None
-    marker = {
-        "schema_version": "gateway_provider_transient_resume.v1",
-        "error_code": error_code or "TRANSIENT_ERROR",
-        "resume_count": count + 1,
-        "tool_rounds": tool_rounds,
-    }
-    from ..backends.provider_backoff import provider_retry_plan
 
-    first_failed_at, deadline_at = provider_retry_recovery_times(context["request"])
     plan = provider_retry_plan(failure)
     if plan is not None and getattr(plan, "eligible", True) is False:
         return None
+    logical_call_id = plan.logical_call_id if plan is not None else ""
+    generation = plan.episode_generation if plan is not None else 0
+    if episode is not None and episode.get("logical_call_id"):
+        if logical_call_id and (logical_call_id, generation) != (
+                episode["logical_call_id"], episode["episode_generation"]):
+            # 持久失败期仍在时，异代回执不能更新预算。
+            return None
+        logical_call_id, generation = episode["logical_call_id"], episode["episode_generation"]
+    first_failed_at, deadline_at = provider_retry_recovery_times(request)
     now = time.time()
     if not first_failed_at:
-        first_failed_at = plan.first_failed_at if plan is not None else now
+        first_failed_at = plan.first_failed_at if plan is not None else (0.0 if admission_deferred else now)
     if deadline_at is None:
         budget = _provider_retry_budget(agent)
         deadline_at = (plan.deadline_at if plan is not None and plan.deadline_at
@@ -2305,7 +2380,18 @@ def _provider_transient_turn_resume_marker(
     not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
     if deadline_at and max(now, not_before) >= deadline_at:
         return None
-    marker.update(first_failed_at=first_failed_at, deadline_at=deadline_at)
+    marker = {
+        "schema_version": "gateway_provider_transient_resume.v1",
+        "error_code": error_code or "TRANSIENT_ERROR",
+        "resume_count": count if admission_deferred else count + 1,
+        "tool_rounds": tool_rounds,
+        "first_failed_at": first_failed_at,
+        "deadline_at": deadline_at,
+        "logical_call_id": logical_call_id,
+        "episode_generation": generation,
+    }
+    if admission_deferred:
+        marker["admission_deferred"] = True
     if not_before:
         marker["not_before_at"] = not_before
     return marker
