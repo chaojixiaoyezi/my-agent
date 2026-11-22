@@ -49,6 +49,7 @@ RUNTIME_GUARD_SOURCE_TEXT = (
 # 原表 99 项减这一项得到 98；不擅自迁移另一项来凑总数。运行时不依赖任务目录或生成副本。
 # 宿主容量键保持显式字面量以供静态门禁解析；测试核对配置元数据，新增字段不得自动扩大权限集合。
 _HOST_CAPACITY_KEYS = frozenset({
+    "gateway_worker_idle_retire_seconds",
     "gateway_http_listen_backlog", "gateway_http_max_request_workers", "gateway_http_max_outstanding_requests",
     "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds", "gateway_http_birth_gate_timeout_seconds",
     "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes", "retention_scan_slice_ms",
