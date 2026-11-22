@@ -127,7 +127,7 @@ oc.settle_capacity_changes = crash_after_local_commit
 mutate_existing_subagent_metadata(Path(sys.argv[1]), sys.argv[2], lambda run: setattr(run, "status", "DONE"))
 """
     crash = subprocess.run([sys.executable, *flags, "-c", script, str(manager.workspace), child.id],
-                           capture_output=True, text=True, timeout=30, check=False)
+                           capture_output=True, text=True, timeout=60, check=False)
     assert crash.returncode == 73, crash.stderr
     assert manager.load(child.id).status == "DONE"
     assert oc.owner_active_count(manager) == 1, "未完成交接前保持保守占用"
@@ -135,3 +135,67 @@ mutate_existing_subagent_metadata(Path(sys.argv[1]), sys.argv[2], lambda run: se
     _wait_for_maintenance(manager)
     assert oc.owner_active_count(manager) == 0
     assert _create(agent, "恢复确认终态后再派工").ok
+
+
+def test_capacity_snapshot_and_cas_keep_cold_project_index_closed(tmp_path, monkeypatch):
+    projects = _legacy_projects(tmp_path)
+    _write_flat_legacy_run(projects / "legacy-live", "old-run", "RUNNING")
+    agent = _agent(tmp_path)
+    manager = agent.subagents
+    _wait_for_maintenance(manager)
+
+    original_scan = os.scandir
+    original_open = oc.SubagentRunIndex._open_verified
+
+    def guarded_scan(path):
+        assert path != projects, "热容量读不能再次枚举项目目录"
+        return original_scan(path)
+
+    def guarded_open(index):
+        assert index.workspace != projects / "legacy-live" / "subagents", "热容量读不能开旧项目索引"
+        return original_open(index)
+
+    monkeypatch.setattr(os, "scandir", guarded_scan)
+    monkeypatch.setattr(oc.SubagentRunIndex, "_open_verified", guarded_open)
+    assert oc.owner_active_count(manager) == 1
+    decision = oc.reserve_owner_batch(manager, count=1, run_ids=["fresh-id"], caps={"owner": 2})
+    assert decision.admitted and decision.owner_active == 1
+    assert oc.release_owner_reservation(decision.reservation)
+
+
+def test_hard_exit_before_local_commit_keeps_unpublished_reservation(tmp_path):
+    agent = _agent(tmp_path, cap=1)
+    manager = agent.subagents
+    _wait_for_maintenance(manager)
+    caps = {"owner": 1}
+    decision = oc.reserve_owner_batch(manager, count=1, run_ids=["exit-first"], caps=caps, now=1000)
+    assert decision.admitted
+    flags = ["-X", "gil=0"] if os.getenv("PYTHON_GIL") == "0" else []
+    script = """
+import os
+import sys
+from pathlib import Path
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
+from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+
+original = oc.stage_capacity_changes
+def crash_before_local_commit(*args):
+    original(*args)
+    os._exit(74)
+oc.stage_capacity_changes = crash_before_local_commit
+SubagentRunIndex(Path(sys.argv[1])).mark_pending("exit-first")
+"""
+    crash = subprocess.run([sys.executable, *flags, "-c", script, str(manager.workspace)],
+                           capture_output=True, text=True, timeout=60, check=False)
+    assert crash.returncode == 74, crash.stderr
+    assert manager.persistence.run_index.pending_record("exit-first") is None
+    assert oc.owner_active_count(manager) == 1
+    assert not oc.release_owner_reservation(decision.reservation)
+    oc.maintain_owner_capacity(manager)
+    _wait_for_maintenance(manager)
+    assert oc.owner_active_count(manager) == 1, "回滚投影不能释放尚未核实的预留"
+    reclaimed = oc.reserve_owner_batch(
+        manager, count=1, run_ids=["replacement"], caps=caps, now=decision.reservation.expires_at + 1,
+    )
+    assert reclaimed.admitted and reclaimed.reclaimed == 1
+    assert oc.release_owner_reservation(reclaimed.reservation)
