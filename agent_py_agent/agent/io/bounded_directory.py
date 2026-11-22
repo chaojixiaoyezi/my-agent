@@ -107,5 +107,3 @@ def directory_page(directory: Path, cookie: str = "", *, limit: int = 128) -> tu
         return tuple(names), next_cookie, count == 0
     finally:
         os.close(descriptor)
-
-
