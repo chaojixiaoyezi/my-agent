@@ -254,7 +254,7 @@ def test_http_birth_timeout_returns_503_without_fault(monkeypatch, gate_name):
         peer.settimeout(1)
         response = peer.recv(4096)
         assert response.startswith(b"HTTP/1.1 503 ") and b"GATEWAY_HTTP_BUSY" in response
-        reject.assert_called_once_with(request)
+        reject.assert_called_once_with(request, reason="HTTP_BIRTH_GATE_BUSY")
         failure.assert_not_called()
         submit.assert_not_called()
         assert not server._request_executor._threads

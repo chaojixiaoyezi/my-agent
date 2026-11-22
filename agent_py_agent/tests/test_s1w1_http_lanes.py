@@ -1,10 +1,13 @@
 """真实回环连接验证就绪分类、独立容量、排队过期及票据交错。"""
 from __future__ import annotations
 
+import json
 import math
 import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
@@ -23,6 +26,7 @@ from agent_py_agent.agent.gateway_parts.http_routes import (
     GATEWAY_HTTP_ROUTES,
     match_gateway_http_route,
 )
+from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
 
 
 class TinyServer(GatewayBoundedHTTPServer):
@@ -170,10 +174,24 @@ def test_queued_request_expires_while_workers_remain_blocked(server):
     try:
         eventually(lambda: server.started == server.max_request_workers)
         start = time.monotonic()
-        with request(server, 'POST', '/ask') as queued:
-            payload = response(queued)
-        assert b'503 Service Unavailable' in payload and b'GATEWAY_HTTP_BUSY' in payload
+        host, port = server.server_address
+        endpoint = f"http://{host}:{port}"
+        wire = NetworkGatewayObserver(SimpleNamespace(
+            config=SimpleNamespace(gateway_request_timeout=2),
+            gateway_request_identity=lambda: {"user_id": "receipt-owner", "channel": "feishu"},
+            gateway_network_headers=lambda: {},
+        ), endpoint)
+        status, payload = wire.request_json("POST", "/ask", {"prompt": "preserve original identity"})
+        assert status == 503 and payload["error_code"] == "GATEWAY_HTTP_BUSY"
+        assert payload["reason_code"] == "HTTP_QUEUE_EXPIRED"
+        assert payload["effect_outcome"] == "not_started"
         assert time.monotonic() - start < server.request_queue_timeout + 0.5
+        queued = urllib.request.Request(f"{endpoint}/ask", data=b"{}", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            urllib.request.urlopen(queued, timeout=2)
+        with rejected.value as response:
+            assert response.getheader("Retry-After") == "1"
+            assert json.load(response) == payload
         assert not server.release.is_set()
         assert server.started == server.max_request_workers
     finally:
