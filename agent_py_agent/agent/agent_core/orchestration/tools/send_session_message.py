@@ -263,6 +263,32 @@ def _queue_and_wake(
     sender_thread_id: str,
     target_thread: object,
 ) -> ToolHandlerOutcome:
+    from ....conversation.background_team_lifecycle import (
+        BACKGROUND_IDENTITY_KEY,
+        background_identity,
+        background_identity_transition,
+    )
+
+    if BACKGROUND_IDENTITY_KEY in (getattr(target_thread, "metadata", None) or {}):
+        store = agent.conversation_store
+        with background_identity_transition(store, parsed.target_thread_id):
+            current = store.threads.load(parsed.target_thread_id)
+            identity = background_identity(current)
+            if (current is None or current.owner_id != target_thread.owner_id or identity is None
+                    or identity.identity_state in {"retiring", "retired"}):
+                return _error("目标后台身份不接受新消息，消息未入队。请重新选择可用目标。",
+                              error_code="AGENT_NOT_AVAILABLE", effect_outcome="not_started")
+            return _queue_admitted_message(agent, parsed, sender_thread_id=sender_thread_id, target_thread=current)
+    return _queue_admitted_message(agent, parsed, sender_thread_id=sender_thread_id, target_thread=target_thread)
+
+
+def _queue_admitted_message(
+    agent: object,
+    parsed: _SendInput,
+    *,
+    sender_thread_id: str,
+    target_thread: object,
+) -> ToolHandlerOutcome:
     store = agent.conversation_store
     dedupe_key = session_message_dedupe_key(sender_thread_id, parsed.target_thread_id, parsed.send_id)
     metadata = {
@@ -326,6 +352,10 @@ def _record_pair(store: object, sender_thread_id: str, target_thread_id: str) ->
 #   返回 wake_signal_id 供回执展示，不承诺目标已消费。
 # 函数用途: 目标会话仍活跃时发起一次来源明确的唤醒。
 def _maybe_wake(store: object, target_thread: object, sender_thread_id: str, message_key: str) -> str:
+    from ....conversation.background_team_lifecycle import background_identity_allows_work
+
+    if not background_identity_allows_work(target_thread):
+        return ""
     status = str(getattr(target_thread, "status", "") or "active").strip()
     if status != "active":
         return ""

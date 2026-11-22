@@ -205,10 +205,57 @@ def dispatch_owned_background_task(agent, *, source_thread_id: str, target_threa
 
 
 
+def dispatch_session_task(
+    agent: object,
+    plan: SessionTaskDispatchPlan,
+    target_thread: object,
+    config: object,
+    *, count_pair: bool = True, host_message_context=None, host_channel_actor=None,
+    business_context_intent=None, business_context_factory=None, execution_profile=None,
+) -> ToolHandlerOutcome:
+    """在直接派发入口复核后台身份；普通会话沿原派发事务。"""
+    from .background_team_lifecycle import (
+        BACKGROUND_IDENTITY_KEY,
+        background_identity,
+        background_identity_admission_held,
+        background_identity_allows_work,
+        background_identity_transition,
+    )
+    from .session_tasks import SESSION_TASK_TERMINAL_STATUSES
+
+    args = dict(count_pair=count_pair, host_message_context=host_message_context,
+                host_channel_actor=host_channel_actor, business_context_intent=business_context_intent,
+                business_context_factory=business_context_factory, execution_profile=execution_profile)
+    if BACKGROUND_IDENTITY_KEY in (getattr(target_thread, "metadata", None) or {}):
+        store = agent.conversation_store
+        if background_identity_admission_held(store, plan.target_thread_id):
+            return _dispatch_session_task_admitted(agent, plan, target_thread, config, **args)
+        with background_identity_transition(store, plan.target_thread_id):
+            current = store.threads.load(plan.target_thread_id)
+            identity = background_identity(current)
+            if current is None or current.owner_id != target_thread.owner_id or identity is None:
+                return session_task_dispatch_error("目标后台身份已变更，任务未入队。请重新选择可用目标。",
+                                                   error_code=SESSION_IDENTITY_UNAVAILABLE)
+            if not background_identity_allows_work(current):
+                previous = store.session_tasks.find_by_dedupe_key(_task_dedupe_key(plan))
+                replay_allowed = previous is not None and (
+                    previous.status in SESSION_TASK_TERMINAL_STATUSES
+                    or identity.identity_state == "suspended"
+                    or background_identity_allows_work(current, existing=True)
+                )
+                if not replay_allowed:
+                    return session_task_dispatch_error(
+                        "目标后台身份不接收此任务，任务未入队。请调用 background_agents.list 选择可用目标。",
+                        error_code="AGENT_NOT_AVAILABLE",
+                    )
+            return _dispatch_session_task_admitted(agent, plan, current, config, **args)
+    return _dispatch_session_task_admitted(agent, plan, target_thread, config, **args)
+
+
 # LLM: 建记录 → 投正文（guidance，幂等）→ 目标 active 时唤醒。正文只存一份，记录里只留它的 id。
 #   记录先于正文写入，绑定准确 guidance id 后发布唤醒；只有显式委派目标需要写线程策略引用。
 # 函数用途: 在原记录冻结typed输入位置并投递正文；引用不进guidance正文/模型attrs，唤醒仍沿原队列。
-def dispatch_session_task(
+def _dispatch_session_task_admitted(
     agent: object,
     plan: SessionTaskDispatchPlan,
     target_thread: object,

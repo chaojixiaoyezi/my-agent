@@ -1,0 +1,175 @@
+"""后台身份通过真实线程、准入和 SQLite 配额路径正式退休。"""
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
+from agent_py_agent.agent.conversation.background_team_lifecycle import (
+    background_identity,
+    retire_idle_background_identity,
+)
+from agent_py_agent.agent.conversation.business_access import BusinessError
+from agent_py_agent.agent.conversation.session_messaging import queue_owned_background_message
+from agent_py_agent.tests.test_business_v12_f3_agents import business_host as business_host
+from agent_py_agent.tests.test_mega_background_lifecycle_controls import ready_index
+
+HOUR = 3600
+
+
+@pytest.fixture
+def idle_worker(business_host):
+    host, actor = business_host
+    host.config.background_agent_idle_retire_hours = 48
+    host.config.max_background_agents = 1
+    host.home_paths.owner_scheduler_dir = host.home_paths.owner_home_dir / "scheduler"
+    host.idle_subagent_workspace = host.home_paths.owner_home_dir / "subagents"
+    service = BackgroundAgentService(host)
+    view = service.create({"name": "worker", "space_id": "space-A"}, actor=actor, idempotency_key="create")["agent"]
+    ready_index(host.conversation_store)
+    return host, actor, service, view
+
+
+@pytest.mark.parametrize("suspended", [False, True])
+def test_idle_retirement_is_formal_idempotent_and_frees_quota(idle_worker, suspended):
+    host, actor, service, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    store.messages.append({"thread_id": identifier, "role": "assistant", "content": "保留历史"})
+    transcript = store.storage.message_path(identifier)
+    contents = transcript.read_bytes()
+    if suspended:
+        service.transition(identifier, "suspend", actor=actor, expected_revision=view["revision"],
+                           idempotency_key="suspend")
+    before = background_identity(store.threads.require(identifier))
+    now = time.time() + 49 * HOUR
+    with pytest.raises(BusinessError, match="BACKGROUND_AGENT_LIMIT_REACHED"):
+        service.create({"name": "next", "space_id": None}, actor=actor, idempotency_key="next")
+    host.config.background_agent_idle_retire_hours = 0
+    assert not retire_idle_background_identity(host, identifier, now=now)
+    host.config.background_agent_idle_retire_hours = 48
+    assert not retire_idle_background_identity(host, identifier, now=now - 2 * HOUR)
+    assert retire_idle_background_identity(host, identifier, now=now)
+    after = store.threads.require(identifier)
+    assert background_identity(after).identity_state == "retired"
+    assert background_identity(after).identity_revision == before.identity_revision + 1
+    assert after.metadata["background_retirement"]["disposition"] == "drain"
+    assert not retire_idle_background_identity(host, identifier, now=now + HOUR)
+    assert store.threads.require(identifier) == after
+    assert transcript.read_bytes() == contents
+    assert service.create({"name": "next", "space_id": None}, actor=actor, idempotency_key="next")["agent"]["agent_id"] != identifier
+
+
+@pytest.mark.parametrize("ingress", ["message", "task"])
+def test_new_obligation_winning_admission_prevents_retirement(idle_worker, monkeypatch, ingress):
+    from agent_py_agent.agent.conversation import background_agents, session_messaging
+
+    host, actor, service, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    admitted, release, retirement_started = Event(), Event(), Event()
+
+    if ingress == "message":
+        original = session_messaging._queue_owned_background_message_locked
+
+        def held(*args, **kwargs):
+            admitted.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(session_messaging, "_queue_owned_background_message_locked", held)
+
+        def enqueue():
+            return queue_owned_background_message(host, actor=actor, target=store.threads.require(identifier),
+                text="待处理的新消息", operation_key="message", input_kind="guidance")
+    else:
+        original = background_agents.BackgroundAgentService._dispatch_locked
+
+        def held(*args, **kwargs):
+            admitted.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(background_agents.BackgroundAgentService, "_dispatch_locked", held)
+
+        def enqueue():
+            return service.assign({"agent_id": identifier, "space_id": "space-A", "instruction": "待处理的新任务"},
+                                  actor=actor, idempotency_key="task")
+
+    def retire():
+        retirement_started.set()
+        return retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
+
+    with ThreadPoolExecutor(2) as pool:
+        writer = pool.submit(enqueue)
+        try:
+            assert admitted.wait(10)
+            maintenance = pool.submit(retire)
+            assert retirement_started.wait(10)
+        finally:
+            release.set()
+        assert writer.result(timeout=10)
+        assert maintenance.result(timeout=10) is False
+    assert background_identity(store.threads.require(identifier)).identity_state == "available"
+    assert store.guidance.pending("thread", identifier, limit=1)
+    assert not retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
+
+
+def test_concurrent_durable_message_invalidates_idle_source_cas(idle_worker, monkeypatch):
+    host, _, _, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    now = time.time() + 49 * HOUR
+    original = store.threads.update_atomic
+    before_cas, release = Event(), Event()
+
+    def held(thread_id, apply, **kwargs):
+        if thread_id == identifier:
+            before_cas.set()
+            assert release.wait(10)
+        return original(thread_id, apply, **kwargs)
+
+    monkeypatch.setattr(store.threads, "update_atomic", held)
+    with ThreadPoolExecutor(1) as pool:
+        maintenance = pool.submit(retire_idle_background_identity, host, identifier, now=now)
+        try:
+            assert before_cas.wait(10)
+            # 消息入口通过 Store 内原线程更新函数写入，与测试暂停点独立。
+            store.messages.append({"thread_id": identifier, "role": "user", "content": "这条消息刚到", "now": now})
+        finally:
+            release.set()
+        assert maintenance.result(timeout=10) is False
+    assert background_identity(store.threads.require(identifier)).identity_state == "available"
+
+
+@pytest.mark.parametrize("ingress", ["message", "task"])
+def test_stale_native_target_cannot_enqueue_after_retirement(idle_worker, ingress):
+    from agent_py_agent.agent.agent_core.orchestration.tools.send_session_message import (
+        _queue_and_wake,
+        _SendInput,
+    )
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+    from agent_py_agent.agent.conversation.session_task_dispatch import (
+        SessionTaskDispatchPlan,
+        dispatch_session_task,
+    )
+
+    host, actor, _, view = idle_worker
+    store = host.conversation_store
+    identifier = view["agent_id"]
+    stale = store.threads.require(identifier)
+    assert retire_idle_background_identity(host, identifier, now=time.time() + 49 * HOUR)
+
+    if ingress == "message":
+        result = _queue_and_wake(host, _SendInput(identifier, "迟到的消息", "native-message"),
+                                 sender_thread_id=actor.source_thread_id, target_thread=stale)
+    else:
+        plan = SessionTaskDispatchPlan(actor.source_thread_id, identifier, "迟到的任务")
+        result = dispatch_session_task(host, plan, stale, CapabilityConfig())
+    assert not result.ok
+    assert result.error_code == "AGENT_NOT_AVAILABLE"
+    assert result.effect_outcome == "not_started"
+    assert store.guidance.pending("thread", identifier, limit=1) == []
+    assert store.session_tasks.list_report(limit=1) == ([], [])
+    assert store.wakes.pending(limit=1) == []

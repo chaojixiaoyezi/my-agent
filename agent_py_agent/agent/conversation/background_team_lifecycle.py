@@ -6,22 +6,37 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import replace
-from threading import Lock
+from threading import Lock, local
 
 from ..gateway_parts.io import locked_file_transition
+from ..runtime_errors import DataCorruptionError
 from .business_contracts import BackgroundAgentIdentity
 from .session_tasks import SESSION_TASK_TERMINAL_STATUSES, _open_obligation
 from .session_tasks import has_open_obligation as session_task_has_open_obligation
 
 BACKGROUND_IDENTITY_KEY = "background_agent"
+_IDENTITY_ADMISSION = local()
+
+
+def _identity_admission_path(store, thread_id):
+    return store.storage.thread_path(thread_id).with_suffix(".admission")
+
+
+def background_identity_admission_held(store, thread_id):
+    return _identity_admission_path(store, thread_id) in getattr(_IDENTITY_ADMISSION, "paths", ())
 
 
 @contextmanager
-def background_identity_transition(store, thread_id):
+def background_identity_transition(store, thread_id, *, blocking=True):
     # 短控制事务只串行接单与身份变更，不领执行租约、不调用模型、不增加第二执行车道。
-    path = store.storage.thread_path(thread_id).with_suffix(".admission")
-    with locked_file_transition(path):
-        yield
+    path = _identity_admission_path(store, thread_id)
+    active = getattr(_IDENTITY_ADMISSION, "paths", ())
+    with locked_file_transition(path, blocking=blocking):
+        _IDENTITY_ADMISSION.paths = (*active, path)
+        try:
+            yield
+        finally:
+            _IDENTITY_ADMISSION.paths = active
 
 
 def background_identity(thread):
@@ -120,7 +135,8 @@ def _retirement_task_scan(task_store, thread_id, config):
     return None, False, version
 
 
-def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_first_task=False) -> tuple[list[str], list]:
+def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_first_task=False,
+                         idle_sources_verified=False) -> tuple[list[str], list]:
     """原存储的当前义务；partial/坏账/未知副作用都阻止retired，不拿PID/TTL猜已结束。"""
     store = host.conversation_store
     refs, tasks = [], []
@@ -176,7 +192,7 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
     if errors:
         refs.append("guidance:unreadable")
     repository = getattr(host, "scheduler_repository", None)
-    if repository is not None:
+    if repository is not None and not idle_sources_verified:
         jobs, errors = repository.list_jobs()
         from .managed_subscriptions import has_open_obligation as subscription_has_open_obligation
 
@@ -186,7 +202,7 @@ def identity_outstanding(host, thread, *, session_tasks_verified=False, stop_on_
         if errors:
             refs.append("subscriptions:unreadable")
     manager = getattr(host, "subagents", None)
-    if manager is not None:
+    if manager is not None and not idle_sources_verified:
         from ..subagents.model_capabilities import capability_request_requires_parent_resolution
         from ..subagents.models import TaskStatus, task_status_in
 
@@ -318,6 +334,58 @@ def reconcile_background_identity(host, thread_id: str):
         return _reconcile_background_identity_locked(host, thread_id)
 
 
+def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool:
+    """宿主维护入口：仅退休已证实闲置的原身份，不创建操作员身份，也不撤销工作。"""
+    from .background_agent_quota import BackgroundAgentQuota
+    from .background_agents import BackgroundAgentService
+    from .background_idle_evidence import idle_activity_evidence
+
+    config = getattr(host, "config", None)
+    hours = getattr(config, "background_agent_idle_retire_hours", 0)
+    if type(hours) not in (int, float) or not 0 < hours < float("inf"):
+        return False
+    store = host.conversation_store
+    quota = BackgroundAgentQuota(BackgroundAgentService(host))
+    try:
+        with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
+            thread = store.threads.load(thread_id)
+            if thread is None or thread.owner_id != quota.owner_id:
+                return False
+            identity = background_identity(thread)
+            if identity is None or identity.identity_state not in {"available", "suspended"}:
+                return False
+            evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
+            if not evidence.eligible:
+                return False
+
+            def apply(latest):
+                if (getattr(config, "background_agent_idle_retire_hours", 0) != hours
+                        or latest.owner_id != quota.owner_id or latest.updated_at != thread.updated_at
+                        or background_identity(latest) != identity):
+                    return latest
+                current = idle_activity_evidence(host, latest, now=now, idle_seconds=hours * 3600)
+                if not current.eligible or current != evidence:
+                    return latest
+                metadata = {**latest.metadata,
+                            "background_retirement": {"disposition": "drain", "reason": "idle"}}
+                return _commit_background_identity_state(replace(latest, metadata=metadata), identity, "retired")
+
+            updated = store.threads.update_atomic(thread_id, apply, blocking=False)
+            # 原配额投影在下次查询/预留时重新核对正式线程，已退休引用不占槽。
+            result = background_identity(updated)
+            return (result is not None and result.identity_state == "retired"
+                    and result.identity_revision == identity.identity_revision + 1)
+
+    except (OSError, ValueError, TypeError, KeyError, DataCorruptionError, SessionTaskCoverageUnknown):
+        return False
+
+
+def _commit_background_identity_state(thread, identity, state):
+    updated = replace(identity, identity_state=state, identity_revision=identity.identity_revision + 1)
+    return replace(thread, metadata={**thread.metadata, BACKGROUND_IDENTITY_KEY: updated.to_dict()},
+                   updated_at=time.time())
+
+
 # LLM: 复用中的可用身份没有迁移，不读全历史；实际迁移仍在原准入锁和身份CAS内完成。
 # 函数用途: 仅在请求退休或任务后策略确有状态变化时核对责任并迁移身份。
 def _reconcile_background_identity_locked(host, thread_id):
@@ -357,8 +425,7 @@ def _reconcile_background_identity_locked(host, thread_id):
         current = background_identity(latest)
         if current != identity or task_store.obligation_source_version() != version:
             return latest
-        updated = replace(current, identity_state=target, identity_revision=current.identity_revision + 1)
-        return replace(latest, metadata={**latest.metadata, BACKGROUND_IDENTITY_KEY: updated.to_dict()}, updated_at=time.time())
+        return _commit_background_identity_state(latest, current, target)
 
     return store.threads.update_atomic(thread_id, apply)
 
