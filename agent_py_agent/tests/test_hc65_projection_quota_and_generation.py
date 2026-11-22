@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import sqlite3
 import threading
@@ -42,6 +43,20 @@ def _prepare(path):
         close_runtime_connection(conn)
 
 
+def _in_fresh_process(check, *args):
+    """进程配额的分母包括所有数据库，所以这个场景使用自己的真实进程。"""
+    child = multiprocessing.get_context("spawn").Process(target=check, args=args)
+    child.start()
+    try:
+        child.join(30)
+        assert child.exitcode == 0, f"SQLite process capacity check exited with {child.exitcode}"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+
+
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 def test_stable_projection_uses_committed_pages_in_both_journal_modes(tmp_path, journal):
     path = tmp_path / "records.db"
@@ -77,11 +92,24 @@ def test_active_limit_reports_which_physical_budget_refused(tmp_path, monkeypatc
     first, second = tmp_path / "first.db", tmp_path / "second.db"
     _prepare(first)
     _prepare(second)
+    target = first if blocked_db == "same" else second
+    if setting == "SQLITE_CONNECTIONS_PER_PROCESS_COUNT":
+        _in_fresh_process(_check_active_process_capacity, first, target, reason)
+        return
     monkeypatch.setattr(sqlite_pool, setting, 1)
+    _check_active_refusal(first, target, reason)
+
+
+def _check_active_process_capacity(first, target, reason):
+    sqlite_pool.SQLITE_CONNECTIONS_PER_PROCESS_COUNT = 1
+    _check_active_refusal(first, target, reason)
+
+
+def _check_active_refusal(first, target, reason):
     conn = _open(first)
     try:
         with pytest.raises(ProjectionReadUnavailableError) as refused:
-            with readonly_sqlite_connection(first if blocked_db == "same" else second, blocking=False):
+            with readonly_sqlite_connection(target, blocking=False):
                 pytest.fail("physical budget exceeded")
         error = refused.value
         assert error.reason == reason
@@ -277,11 +305,15 @@ def test_cancelled_budget_wait_does_not_claim_active_connection(tmp_path, monkey
     assert str(path) not in sqlite_pool.connection_budget_snapshot()["sqlite"]["by_db"]
 
 
-def test_process_pressure_can_reuse_budget_from_idle_projection_scope(tmp_path, monkeypatch):
+def test_process_pressure_can_reuse_budget_from_idle_projection_scope(tmp_path):
     first, second = tmp_path / "first.db", tmp_path / "second.db"
     _prepare(first)
     _prepare(second)
-    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_PROCESS_COUNT", 1)
+    _in_fresh_process(_check_idle_process_capacity, first, second)
+
+
+def _check_idle_process_capacity(first, second):
+    sqlite_pool.SQLITE_CONNECTIONS_PER_PROCESS_COUNT = 1
     with sqlite_connection_scope(True):
         with readonly_sqlite_connection(first, blocking=False) as reader:
             assert reader.execute("SELECT value FROM proof").fetchone() == (17,)
