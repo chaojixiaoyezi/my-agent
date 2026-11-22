@@ -91,7 +91,12 @@ from .request_errors import (
 )
 from .request_execution import _handle_gateway_request, _handle_gateway_request_steps
 from .request_owner_binding import REQUEST_OWNER_KEY
-from .request_ready_index import move_pending_request, reconcile_ready_slice, select_ready_requests
+from .request_ready_index import (
+    ReadyConversationPin,
+    move_pending_request,
+    reconcile_ready_slice,
+    select_ready_requests,
+)
 from .response_renderer import read_gateway_terminal_response_file
 
 if TYPE_CHECKING:
@@ -248,7 +253,6 @@ class _PendingGatewayRequest:
     payload: dict
     # 扫描时记录锁忙（L02）：本轮不准入、不改写，留到下一轮重读。
     busy: bool = False
-    predecessor_pending: bool = False
 
 
 # LLM: L01 会话钉住只是调度提示，权威仍是持久 claim 文件；记录原请求、代次与会话线程，供准入在授槽前核对。
@@ -653,7 +657,7 @@ def dispatch_pending_requests(
     内部多进程模式由 admission_gate 接管准入(持久预留+盖章);默认 None 时进程内两层限流一字不变。"""
     ensure_gateway_folders(paths)
     if hold_reason:
-        requests, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
+        requests, _, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
         for request in requests:
             if request.busy:
                 continue
@@ -664,8 +668,10 @@ def dispatch_pending_requests(
         return 0
     claimed = 0
     blocked = 0
-    requests, deferred_present = _ready_dispatch_page(paths, scan_gate, include_pins=admission_gate is None, admission_gate=admission_gate)
-    pins = _reconcile_conversation_pins(paths, requests) if admission_gate is None else {}
+    requests, deferred_present, durable_pins = _ready_dispatch_page(
+        paths, scan_gate, include_pins=admission_gate is None, admission_gate=admission_gate,
+    )
+    pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins) if admission_gate is None else {}
     fairness = scan_gate._fairness if scan_gate is not None else GatewayLaneFairness()
     now = time.time()
     promoted = _promoted_recovery_names(requests, pins, now)
@@ -715,9 +721,6 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
         resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
-    if request.predecessor_pending:
-        _record_admission_wait(request, reason="conversation_busy")
-        return "blocked"
     if _request_deferred_until_later(request):
         # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
         _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
@@ -729,7 +732,8 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
 #   原请求已不在两处的钉住按“同一记录”复核后删除；再把本轮 pending 中带写前车道绑定的请求补登为钉住
 #   （只在该会话没有钉住时补登，重启后重建同一依赖）。返回本轮仍持钉住的会话快照。
 # 函数用途: 让过期钉住不永久扣住后继，同时让重启后的扫描先于后继认出原请求。
-def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGatewayRequest]) -> dict[str, ConversationPin]:
+def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGatewayRequest], *,
+                                durable_pins: tuple[ReadyConversationPin, ...] = ()) -> dict[str, ConversationPin]:
     pending_ids = {request.path.stem for request in requests}
     stale = []
     for conversation_key, pin in admission.conversation_pins().items():
@@ -737,6 +741,11 @@ def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGat
             stale.append((conversation_key, pin))
     if stale:
         admission.drop_stale_pins(stale)
+    for pin in durable_pins:
+        admission.pin_conversation(
+            pin.conversation, ConversationPin(pin.request_id, pin.lease_epoch, pin.thread_id, pin.execution_attempt_id),
+            replace=False,
+        )
     for request in requests:
         binding = request.payload.get("conversation_claim") if request.payload else None
         request_id = request.path.stem
@@ -751,6 +760,13 @@ def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGat
 def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
     name = f"{request_id}.json"
     try:
+        # 已存在的原请求足以保留阻挡提示；仅确认双处缺失才尝试取原 T。
+        for directory in (paths.processing, paths.inbox):
+            try:
+                (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            return False
         with try_gateway_turn_transition(paths, request_id) as acquired:
             if not acquired:
                 return False
@@ -1091,7 +1107,7 @@ def _process_gateway_requests(
     if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
         return 0
     processed = 0
-    requests, deferred_present = _ready_dispatch_page(paths, scan_gate)
+    requests, deferred_present, _ = _ready_dispatch_page(paths, scan_gate)
     for request in requests:
         if request.busy or _request_deferred_until_later(request):
             deferred_present = True
@@ -1109,7 +1125,8 @@ def _process_gateway_requests(
 
 
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
-                         include_pins: bool = False, admission_gate=None, worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool]:
+                         include_pins: bool = False, admission_gate=None,
+                         worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool, tuple[ReadyConversationPin, ...]]:
     from sqlite3 import Error as SQLiteError
 
     def record_discovered_retry(path, payload):
@@ -1124,22 +1141,22 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
         incomplete = True
     try:
         after = scan_gate._ready_cursor if scan_gate else None
-        page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+        now = time.time()
+        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
         if page.stale_names:
             incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
-            page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+            page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
     except (OSError, ValueError, SQLiteError) as exc:
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
-        return [], True
+        return [], True, ()
     if scan_gate is not None:
         scan_gate._ready_cursor = page.cursor
         scan_gate._next_due = page.next_due
-    requests = [_PendingGatewayRequest(path, payload, predecessor_pending=path.name in page.blocked_names)
-                for path, payload in page.candidates
+    requests = [_PendingGatewayRequest(path, payload) for path, payload in page.candidates
                 if _lock_sidecar_is_safe(path)]
     if worker is None:
         requests.sort(key=_pending_request_entry_sort_key)
-    return requests, incomplete or page.more
+    return requests, incomplete or page.more, page.pins
 
 
 def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:

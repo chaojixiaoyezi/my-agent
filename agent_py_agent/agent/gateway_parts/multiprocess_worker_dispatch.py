@@ -59,7 +59,7 @@ class WorkerRequestPump:
         if not self._scan_gate.should_scan(directory):
             return submitted
         before = self._scan_gate._ready_cursor
-        candidates, incomplete = _ready_dispatch_page(
+        candidates, incomplete, _ = _ready_dispatch_page(
             self.paths, self._scan_gate, worker=self.frozen.launch.partition.index,
         )
         for candidate in candidates:
