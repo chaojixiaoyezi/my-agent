@@ -5,14 +5,268 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import time
-from concurrent.futures import Future, TimeoutError
-from dataclasses import is_dataclass, replace
+from collections import OrderedDict
+from concurrent.futures import Future
+from contextlib import ExitStack
+from contextvars import Context
+from dataclasses import dataclass, is_dataclass
+from stat import S_IFMT
+from threading import Event, Lock
 
-from ...concurrency.interrupt import is_interrupted
+from ...common.continuation import finish_immediate_steps
+from ...common.fast_dataclass import fast_replace
+from ...concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+from ...concurrency.interrupt import is_interrupted, register_interrupt_wakeup
 from ...concurrency.work_item_pool import TOOL_WAIT_POOL, ParkedFutureGroup
+from ...conversation.active_turn_input import merge_active_turn_user_inputs
+from ...conversation.auxiliary_model_call import (
+    AuxiliaryModelCallRequest,
+    generate_auxiliary_model_response,
+)
+from ...conversation.guidance_reply_obligations import pending, settle
+from ...conversation.user_visible_text import sanitize_user_visible_text
+from ...gateway_parts.request_event_hub import subscribe_request_wake
+from ..model.call_runtime import model_call_ledger
+from ..model.response_provenance import stamp_response_provenance
+from ..model.visible_response import commit_visible_response
+from ..native_tool_protocol import native_tool_use_active
+from ..runtime.guidance import (
+    _thread_id_for_task,
+    acknowledge_injected_turn_input,
+    has_pending_turn_input,
+    inject_pending_turn_input,
+    mark_injected_turn_input_submitted,
+    restore_turn_input_after_failed_provider_call,
+)
+from ..runtime.task_identity import durable_task_id
+from ..tool_ir_history import record_user_turn_ir
 
 _LOG = logging.getLogger(__name__)
+
+
+_WATERMARK_INTERVAL = 0.5
+_WATERMARK_BATCH = 64
+_WATERMARK_BATCH_DELAY = 0.05
+
+
+def _stamp(path):
+    try:
+        stat = path.lstat()
+    except OSError as error:
+        return error.errno
+    return stat.st_dev, stat.st_ino, S_IFMT(stat.st_mode), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _input_watermark_paths(request):
+    """定位已有邮箱及原运输定位目录，不读取正文或取得消费权。"""
+    agent, params = request.agent, request.params
+    store = getattr(agent, "conversation_store", None)
+    guidance_path = getattr(getattr(store, "storage", None), "guidance_path", None)
+    request_id = str(getattr(params, "request_id", "") or "").strip()
+    run_id = str(getattr(params, "run_id", "") or "").strip()
+    child = getattr(params, "context_scope", "") == "task_local"
+    task_id = run_id if child else durable_task_id(params)
+    attributes = getattr(params, "task_attributes", None) or {}
+    paths = []
+    if callable(guidance_path) and (run_id or not child):
+        thread_id = (attributes.get("agent_thread_id") if child else
+                     _thread_id_for_task(store, task_id)[0] or attributes.get("conversation_thread_id"))
+        targets = (("request", request_id), ("request", task_id if not child else ""),
+                   ("agent_run", run_id), ("task", task_id), ("thread", thread_id))
+        paths.extend(guidance_path(kind, target) for kind, target in targets if target)
+    source = getattr(params, "pending_turn_input_source", None)
+    source_paths = getattr(source, "paths", None)
+    if source_paths is not None and request_id and not child:
+        digest = hashlib.sha256(request_id.encode()).hexdigest()
+        paths.append(source_paths.root / "input_receipts" / "by_turn" / digest)
+    return tuple(dict.fromkeys(paths)), source_paths
+
+
+@dataclass(slots=True)
+class _WatchedWatermark:
+    stamps: tuple
+    wake: object
+    interval: float
+    due: float
+
+
+class _InputWatermarks:
+    """一条共享定时队列，每拍只观察有限的活跃邮箱元数据。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending = OrderedDict()
+        self._scheduled = None
+        self._interval = _WATERMARK_INTERVAL
+        self._scheduler = SharedDeferredCalls("tool-input-watermarks")
+
+    def _schedule(self, delay):
+        call = Context().run(DeferredCall, self._sweep)
+        self._scheduled = call
+        self._scheduler.start(call, delay)
+
+    def subscribe(self, paths, wake, interval):
+        stamps = tuple(map(_stamp, paths))
+        registration = object()
+        with self._lock:
+            # 同一组原始路径由同一次 stat 批次检查。
+            row = _WatchedWatermark(stamps, wake, interval, time.monotonic() + interval)
+            self._pending.setdefault(paths, {})[registration] = row
+            self._interval = min(interval, self._interval)
+            if self._scheduled is None:
+                self._schedule(self._interval)
+
+        def unsubscribe():
+            with self._lock:
+                current = self._pending.get(paths)
+                if not current:
+                    return
+                current.pop(registration, None)
+                if not current:
+                    del self._pending[paths]
+
+        return unsubscribe
+
+    def _sweep(self):
+        now = time.monotonic()
+        with self._lock:
+            batch = []
+            count = len(self._pending)
+            for _ in range(min(count, _WATERMARK_BATCH)):
+                paths, watchers = self._pending.popitem(last=False)
+                self._pending[paths] = watchers
+                due = tuple((key, row) for key, row in watchers.items() if row.due <= now)
+                if due:
+                    batch.append((paths, due))
+        for paths, watchers in batch:
+            stamps = tuple(map(_stamp, paths))
+            changed = []
+            with self._lock:
+                current = self._pending.get(paths, {})
+                for key, row in watchers:
+                    if current.get(key) is not row:
+                        continue
+                    if stamps != row.stamps:
+                        row.stamps = stamps
+                        changed.append(row.wake)
+                    row.due = now + row.interval
+            for wake in changed:
+                try:
+                    wake()
+                except Exception:
+                    _LOG.exception("TOOL_INPUT_WATERMARK_WAKE_FAILED")
+        with self._lock:
+            self._scheduled = None
+            if self._pending:
+                self._schedule(min(self._interval, _WATERMARK_BATCH_DELAY)
+                               if len(self._pending) > _WATERMARK_BATCH else self._interval)
+            else:
+                self._interval = _WATERMARK_INTERVAL
+
+
+_input_watermarks = _InputWatermarks()
+
+
+def watch_request_watermark(path, wake):
+    """请求文件发生变化时唤醒原领取代次的只读复核。"""
+    return _input_watermarks.subscribe((path,), wake, _WATERMARK_INTERVAL)
+
+
+def _reset_input_watermarks():
+    global _input_watermarks
+    _input_watermarks = _InputWatermarks()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_input_watermarks)
+
+
+class _ToolWaitSignals:
+    def __init__(self, *, input_enabled):
+        self._lock = Lock()
+        # 上轮工具和本轮订阅之间必须补一次规范读取。
+        self._pending = self._input_enabled = input_enabled
+        self._callback = None
+        self._closed = False
+
+    def set(self, *, input_only=False):
+        with self._lock:
+            if self._closed or (input_only and not self._input_enabled):
+                return
+            self._pending = True
+            callback, self._callback = self._callback, None
+        if callback is not None:
+            callback()
+
+    def hint_input(self):
+        self.set(input_only=True)
+
+    def stop_input(self):
+        with self._lock:
+            self._input_enabled = False
+
+    def consume(self):
+        with self._lock:
+            self._pending = False
+            self._callback = None
+
+    def pending(self):
+        with self._lock:
+            return self._pending
+
+    def subscribe(self, callback):
+        with self._lock:
+            if self._closed:
+                return
+            if not self._pending:
+                self._callback = callback
+                return
+        callback()
+
+    def close(self):
+        with self._lock:
+            self._callback = None
+            self._closed = True
+
+
+class ToolWaitGroup(ParkedFutureGroup):
+    """一个 park 代次，共用原物理 future 的退出证明及合并唤醒。"""
+
+    def __init__(self, physical, signals):
+        self._physical = physical
+        self._signals = signals
+        self.deadline = None
+
+    def exited(self):
+        return self._physical.exited()
+
+    def ready(self):
+        return self.exited() or self._signals.pending() or (
+            self.deadline is not None and time.monotonic() >= self.deadline
+        )
+
+    def notify_when_ready(self, callback):
+        self._signals.subscribe(callback)
+
+    def hint_input(self):
+        self._signals.hint_input()
+
+
+def _subscribe_input_sources(stack, request, signals, token):
+    paths, transport = _input_watermark_paths(request)
+    if paths:
+        config = getattr(request.agent, "config", None)
+        interval = (getattr(config, "gateway_event_fallback_poll_seconds", 0)
+                    if getattr(config, "gateway_event_hub_ring_events", 0) else 0)
+        stack.callback(_input_watermarks.subscribe(paths, signals.hint_input, interval or _WATERMARK_INTERVAL))
+    if transport is not None:
+        stack.callback(subscribe_request_wake(transport, request.params.request_id, signals.hint_input, kinds={"input"}))
+    register = getattr(token, "register_callback", None)
+    if callable(register):
+        stack.enter_context(register(signals.set))
+    stack.enter_context(register_interrupt_wakeup(signals))
 
 
 def submit_wait_item(item):
@@ -47,8 +301,6 @@ def enabled(request):
 
 
 def await_tool_futures(request, futures, *, input_reply=None, before_input_error=None):
-    from ...common.continuation import finish_immediate_steps
-
     return finish_immediate_steps(await_tool_futures_steps(
         request, futures, input_reply=input_reply, before_input_error=before_input_error, park=False,
     ))
@@ -59,43 +311,37 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
     reply = input_reply or reply_to_pending_input
     failed = False
     input_error = None
-    next_input_probe = 0.0
+    signals = _ToolWaitSignals(input_enabled=enabled(request))
     try:
-        if park:
-            wait = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
-            while not wait.exited():
-                token = getattr(request.params, "cancellation_token", None)
-                can_probe = (enabled(request) and not failed and not is_interrupted()
-                             and not getattr(token, "cancelled", False))
-                wait.deadline = max(time.monotonic() + 0.1, next_input_probe) if can_probe else None
-                yield wait
-                if wait.exited() or wait.deadline is None or time.monotonic() < wait.deadline:
-                    continue
-                if is_interrupted() or getattr(token, "cancelled", False):
+        physical = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
+        physical.notify_when_ready(signals.set)
+        token = getattr(request.params, "cancellation_token", None)
+        with ExitStack() as inputs:
+            if enabled(request) and not physical.exited():
+                _subscribe_input_sources(inputs, request, signals, token)
+            while not physical.exited():
+                wait = ToolWaitGroup(physical, signals)
+                if park:
+                    yield wait
+                else:
+                    wake = Event()
+                    wait.notify_when_ready(wake.set)
+                    wake.wait()
+                signals.consume()
+                if physical.exited():
+                    break
+                if failed or not enabled(request) or is_interrupted() or getattr(token, "cancelled", False):
+                    signals.stop_input()
+                    inputs.close()
+                    # 已停输入探测，仍保留物理 future 的唤醒与退出所有权。
                     continue
                 try:
                     reply(request)
                 except Exception as error:
                     input_error = _report_input_reply_error(error)
                     failed = True
-                next_input_probe = time.monotonic() + 0.5
-        else:
-            for future in futures:
-                while not future.done():
-                    try:
-                        future.result(timeout=0.1)
-                    except TimeoutError:
-                        token = getattr(request.params, "cancellation_token", None)
-                        if (enabled(request) and not failed and not getattr(token, "cancelled", False)
-                                and time.monotonic() >= next_input_probe):
-                            next_input_probe = time.monotonic() + 0.5
-                            try:
-                                reply(request)
-                            except Exception as error:
-                                input_error = _report_input_reply_error(error)
-                                failed = True
-                    except Exception:
-                        break
+                    signals.stop_input()
+                    inputs.close()
         results = [future.result() for future in futures]
         if input_error is not None:
             # 已启动工具的真实结果先交原轮次按序记账。
@@ -113,6 +359,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                 cancel('interrupted')
         raise
     finally:
+        signals.close()
         for future in futures:
             try:
                 future.result()
@@ -135,7 +382,7 @@ def _reply_params(params):
     fields = dict(live_archive_state={}, tool_ir_history=[], tool_context=[],
                   runtime_injections=[], active_turn_user_inputs=[])
     if is_dataclass(params):
-        return replace(params, **fields)
+        return fast_replace(params, **fields)
     value = copy.copy(params)
     for key, item in fields.items():
         setattr(value, key, item)
@@ -143,8 +390,6 @@ def _reply_params(params):
 
 
 def _carry_reserved_input(original, params, packets):
-    from ...conversation.active_turn_input import merge_active_turn_user_inputs
-
     original.active_turn_user_inputs[:] = merge_active_turn_user_inputs(
         list(getattr(original, 'active_turn_user_inputs', ()) or ()), packets)
     for key in ('_guidance_ack_ids', '_guidance_ack_entries'):
@@ -165,9 +410,6 @@ def _queue_resume_inputs(params, packets):
 
 def flush_resume_inputs(params):
     """原工具轮全部配对后再追加UserTurn，保留媒体给下一次主模型出站。"""
-    from ..native_tool_protocol import native_tool_use_active
-    from ..tool_ir_history import record_user_turn_ir
-
     state = getattr(params, 'live_archive_state', None)
     if not isinstance(state, dict):
         return
@@ -181,24 +423,6 @@ def flush_resume_inputs(params):
 
 
 def reply_to_pending_input(request):
-    from ...conversation.active_turn_input import merge_active_turn_user_inputs
-    from ...conversation.auxiliary_model_call import (
-        AuxiliaryModelCallRequest,
-        generate_auxiliary_model_response,
-    )
-    from ...conversation.guidance_reply_obligations import pending, settle
-    from ...conversation.user_visible_text import sanitize_user_visible_text
-    from ..model.call_runtime import model_call_ledger
-    from ..model.response_provenance import stamp_response_provenance
-    from ..model.visible_response import commit_visible_response
-    from ..runtime.guidance import (
-        acknowledge_injected_turn_input,
-        has_pending_turn_input,
-        inject_pending_turn_input,
-        mark_injected_turn_input_submitted,
-        restore_turn_input_after_failed_provider_call,
-    )
-
     agent, original = request.agent, request.params
     if not has_pending_turn_input(agent, original, user_input_only=True):
         return False
@@ -280,8 +504,6 @@ def reply_to_pending_input(request):
     bindings = {binding.channel for binding in thread.channel_bindings}
     local_transport = source_channels == {'chat'} or (source_channels == {''} and bindings == {'chat'})
     local_delivery = delivered and local_transport
-    from ..native_tool_protocol import native_tool_use_active
-
     # native注入会投影成IR尾部事实；文本路径的注入区在旧工具历史之前，必须改沿原tool_context尾部追加。
     context = original.runtime_injections if native_tool_use_active(original) else original.tool_context
     context.append(('[工具等待时已向用户回复]' if local_delivery

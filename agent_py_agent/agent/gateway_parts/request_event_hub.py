@@ -529,8 +529,9 @@ def subscribe_request_wake(paths, request_id, wake, *, kinds):
     """登记纯提示回调并返回幂等撤销。调用方负责重读原持久事务。"""
     key, subscribers, lock = _request_wake_key(paths, request_id)
     registration = object()
+    subscription = (frozenset(kinds), wake)
     with lock:
-        subscribers.setdefault(key, {})[registration] = (frozenset(kinds), wake)
+        subscribers.setdefault(key, {})[registration] = subscription
 
     def unsubscribe():
         with lock:
@@ -554,6 +555,8 @@ def publish_request_wake(paths, request_id, kind):
                 wake()
             except Exception:
                 continue
+        if kind == "input" and (hub := hub_for_paths(paths)) is not None:
+            hub.publish(("input",), kind, request_id, {})
     except Exception:
         return
 
@@ -609,6 +612,8 @@ def notify_committed(paths, request_id: str, kind: str, *, payload=None, ref=Non
             hub.publish(("owner", owner_id), kind, request_id, ref or {})
         if kind in {"written", "claimed", "terminal", "released"}:
             hub.publish(("dispatch",), kind, request_id, {})
+        if kind == "terminal":
+            hub.publish(("terminal",), kind, request_id, {})
     except Exception:
         # 唤醒是可丢的提示，异常绝不能回滚已提交事实。
         return
