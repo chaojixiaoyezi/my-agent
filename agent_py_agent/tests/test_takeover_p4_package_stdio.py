@@ -68,3 +68,27 @@ def test_unrelated_stream_failures_keep_diagnostic(tmp_path, monkeypatch, capsys
     report = capsys.readouterr().err
     assert "stdio reconfigure failed stream=stdout error_code=OSError" in report
     assert os.strerror(err) in report
+
+
+def test_bounded_capture_keeps_inherited_bytes_and_drains_past_limit(tmp_path):
+    original, env = _cli(tmp_path)
+    log = tmp_path / "inherited.log"
+    env.update(MY_AGENT_BOUNDED_STDIO_PATH=str(log), MY_AGENT_BOUNDED_STDIO_MAX_BYTES="24")
+    script = """
+import os, subprocess, sys
+from agent_py_agent.agent.io.bounded_process_log import bounded_stdio_from_environment
+with bounded_stdio_from_environment():
+    os.write(1, b"parent-out|")
+    os.write(2, b"parent-err|")
+    child = subprocess.Popen([sys.executable, "-B", "-c", "import os; os.write(1, b'child-output'); os.write(2, b'child-error')"])
+assert child.wait(timeout=10) == 0
+"""
+    with log.open("wb") as output:
+        result = subprocess.run([*original[:original.index("-m")], "-c", script],
+                                cwd=tmp_path, env=env, input=b"", stdout=output, stderr=output, timeout=120)
+    receipt = json.loads(log.with_suffix(".capture.json").read_bytes())
+    assert result.returncode == 0, receipt
+    assert log.read_bytes() == b"parent-out|parent-err|ch"
+    assert receipt["eof"] is True and not receipt.get("error_types"), receipt
+    assert receipt["seen_bytes"] == len(b"parent-out|parent-err|child-outputchild-error")
+    assert receipt["seen_bytes"] == receipt["retained_bytes"] + receipt["discarded_bytes"]
