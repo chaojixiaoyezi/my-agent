@@ -390,49 +390,80 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
 
     from agent_py_agent.agent.gateway_parts import queue_service, request_worker
     from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+    from agent_py_agent.agent.gateway_parts.io import try_gateway_turn_transition
 
     paths, path = _claim_fixture(tmp_path)
     target = paths.processing / path.name
+    original = json.loads(path.read_text())
     write = queue_service.write_json_file_atomic
+    move = queue_service.move_pending_request
+    update = request_worker.update_json_file_atomic
     index = ready._database(paths.inbox)
     row = "SELECT revision, dirty FROM requests WHERE name=?"
-    before_projection, resume = Event(), Event()
-    revisions = []
-
-    move = queue_service.move_pending_request
+    before_projection, writer_blocked, resume = Event(), Event(), Event()
+    revisions = [_claim_row(index, row, path.name)[0]]
+    writer_reads = []
 
     def pause_before_projection(source, destination, *args):
         if (source, destination) == (path, target):
             before_projection.set()
             assert resume.wait(5)
-        return move(source, destination, *args)
+        result = move(source, destination, *args)
+        if (source, destination) == (target, path):
+            revision, dirty = _claim_row(index, row, path.name)
+            assert dirty == 0 and json.loads(path.read_text()) == original
+            revisions.append(revision)
+        return result
 
     def fail_claim_write(destination, *args, **kwargs):
         if destination == target:
-            revisions.append(_claim_row(index, row, path.name)[0])
-            assert not request_worker._write_admission_wait_field(
-                path, {"admission_wait_at": time.time(), "admission_wait_reason": "after_move"},
-            )
+            revision, dirty = _claim_row(index, row, path.name)
+            assert dirty == 1 and not path.exists() and target.is_file()
+            revisions.append(revision)
             raise OSError("injected failure writing the original processing lease")
         return write(destination, *args, **kwargs)
 
+    def record_update_read(destination, updater, **kwargs):
+        def observe(current):
+            writer_reads.append(current)
+            return updater(current)
+        return update(destination, observe, **kwargs)
+
+    def publish_metadata():
+        with try_gateway_turn_transition(paths, path.stem, create=False) as acquired:
+            assert not acquired
+        writer_blocked.set()
+        return request_worker._write_admission_wait_field(
+            path, {"admission_wait_at": time.time(), "admission_wait_reason": "queued"},
+            expected_payload=original,
+        )
+
     monkeypatch.setattr(queue_service, "move_pending_request", pause_before_projection)
     monkeypatch.setattr(queue_service, "write_json_file_atomic", fail_claim_write)
-    with ThreadPoolExecutor(1) as pool:
+    monkeypatch.setattr(request_worker, "update_json_file_atomic", record_update_read)
+    with ThreadPoolExecutor(2) as pool:
         claim = pool.submit(queue_service.claim_request, paths, path)
         try:
             assert before_projection.wait(5)
-            assert request_worker._write_admission_wait_field(
-                path, {"admission_wait_at": time.time(), "admission_wait_reason": "queued"},
-            )
-            revisions.append(_claim_row(index, row, path.name)[0])
+            metadata = pool.submit(publish_metadata)
+            assert writer_blocked.wait(5)
+            assert not metadata.done() and not writer_reads
         finally:
             resume.set()
-        assert claim.result() is None
+        assert claim.result(timeout=5) is None
+        assert metadata.result(timeout=5)
+
     assert path.is_file() and not target.exists()
-    restored_revision, dirty = _claim_row(index, row, path.name)
-    assert dirty == 0 and len({*revisions, restored_revision}) == 3
-    assert [item for item, _ in ready.select_ready_requests(paths.inbox).candidates] == [path]
+    assert writer_reads == [original]
+    updated_revision, dirty = _claim_row(index, row, path.name)
+    assert dirty == 0 and len({*revisions, updated_revision}) == 4
+    page = ready.select_ready_requests(paths.inbox)
+    assert [item for item, _ in page.candidates] == [path]
+    final = page.candidates[0][1]
+    assert {key: final[key] for key in original} == original
+    assert final["admission_wait_reason"] == "queued"
+    assert final["admission_wait_count"] == 1
+    assert "execution_attempt_id" not in final
 
 
 def test_partition_worker_claim_separates_pending_route_stamp_and_move_writers(worker_setup, monkeypatch):  # noqa: F811
