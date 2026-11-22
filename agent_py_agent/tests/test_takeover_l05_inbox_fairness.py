@@ -24,6 +24,14 @@ def _payload(request_id, owner, text="synthetic"):
     return {"id": request_id, "user_id": owner, "goal": text, "status": "pending"}
 
 
+def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
+    policy = GatewayInboxPolicy(10, 20, 1000, 2500)
+    configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)
+    default = gateway_paths_from_root(tmp_path)
+    assert vars(configured) == vars(default)
+    assert configured.inbox_policy is policy
+
+
 def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(4, 6, 0, 0))
     ensure_gateway_folders(paths)
@@ -104,14 +112,17 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 0, 0, 0))
     ensure_gateway_folders(paths)
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=None, bind_host="127.0.0.1"))
-    http = threading.Thread(target=server.serve_forever, daemon=True)
-    http.start()
+    server.start()
+    port = server.server.server_address[1]
 
     def offer(message_id, owner):
         body = {"goal": "synthetic contract", "user_id": owner,
                 "metadata": {"message_id": message_id, "delivery_intent": "queue"}}
-        return urlopen(Request(f"http://127.0.0.1:{server.server_port}/ask",
-                               data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}),
+        return urlopen(Request(f"http://127.0.0.1:{port}/ask",
+                               data=json.dumps(body).encode(), headers={
+                                   "Content-Type": "application/json",
+                                   "X-Gateway-Token": server._local_client_credential,
+                               }),
                        timeout=6)
 
     try:
@@ -132,6 +143,4 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
         with offer("other-owner", "user-two") as response:
             assert response.status == 202
     finally:
-        server.shutdown()
-        server.server_close()
-        http.join(6)
+        server.stop()
