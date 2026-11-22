@@ -390,6 +390,17 @@ class GatewayChatClientAgent:
             return body
         return {**(body or {"error_code": "GATEWAY_UNAVAILABLE"}), "ok": False, "http_status": status}
 
+    def renew_agent_approval_consumer(self, session_id: str) -> dict[str, object]:
+        """触发当前会话审批接收端的注册或续租，由 Gateway 核定原任务身份。"""
+        status, body = self.post_gateway_json(
+            "/client/agent-permission",
+            {"action": "renew_consumer", "conversation_id": str(session_id or "default")},
+            timeout=2.0,
+        )
+        if status == 200 and body.get("ok") is True and body.get("state") in ("renewed", "idle"):
+            return body
+        return {**body, "ok": False, "http_status": status}
+
     # LLM: Child guidance carries a stable client message id to the dedicated
     # mailbox endpoint. It cannot fall back to /ask or create a main-agent job.
     # 函数用途: 给正在工作的指定子代理插入一条普通自然语言补充要求。
