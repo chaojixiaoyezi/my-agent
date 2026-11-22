@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1613,
+  "count": 1776,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1284,6 +1284,14 @@
       "description": "单个资产文件允许读取的最大字节数上限。"
     },
     {
+      "name": "_ASSET_GENERATION",
+      "file": "agent_py_agent/agent/assets/__init__.py",
+      "value": 0,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "进程内单调序号只在真实提交时分配，淘汰不影响其它根的代次。"
+    },
+    {
       "name": "_ASSET_LOCK_POLL_MAX_SECONDS",
       "file": "agent_py_agent/agent/assets/__init__.py",
       "value": 0.016,
@@ -1297,7 +1305,7 @@
       "value": 4096,
       "unit": "条",
       "category": "比例阈值",
-      "description": "进程内最多跟踪的（根, 集合）代次条数；被淘汰的条目按已淘汰下限报代次，只会让缓存多失效一次，不会漏失效。"
+      "description": "进程内代次用于诊断，缓存以跨进程实际提交标记核对新旧。"
     },
     {
       "name": "_ASSET_ROOT_READERS_PER_PROCESS_COUNT",
@@ -1364,20 +1372,44 @@
       "description": "自动草稿退休时等待原记录集合锁的最大秒数。"
     },
     {
+      "name": "_ASSET_LIST_CHUNK_ROWS",
+      "file": "agent_py_agent/agent/assets/workspace_assets.py",
+      "value": 32,
+      "unit": "行",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_CATALOG_PAGE_ROWS",
+      "file": "agent_py_agent/agent/assets/workspace_assets.py",
+      "value": 256,
+      "unit": "行",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_CATALOG_REVALIDATE_SECONDS",
+      "file": "agent_py_agent/agent/assets/workspace_assets.py",
+      "value": 5.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "手工更改叶文件可能不刷新集合目录，完整验证须定期重做。"
+    },
+    {
+      "name": "_CATALOG_SCAN_SLICE_ENTRIES",
+      "file": "agent_py_agent/agent/assets/workspace_assets.py",
+      "value": 256,
+      "unit": "条",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_LIST_CACHE_MAX_ENTRIES",
       "file": "agent_py_agent/agent/assets/workspace_assets.py",
       "value": 256,
       "unit": "条",
       "category": "上限预算",
-      "description": "列表缓存最多保留的（来源根序列, kind）条目数，超过按最久未用淘汰。"
-    },
-    {
-      "name": "_LIST_CACHE_TTL_SECONDS",
-      "file": "agent_py_agent/agent/assets/workspace_assets.py",
-      "value": 5.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "脚本/工作流列表缓存的最长复用秒数：绕过根锁的手工改文件最多迟这么久可见，代次变化则立即失效。"
+      "description": "已提交集合的缓存上限。冷重建互斥锁表只保存持有者和等待者。"
     },
     {
       "name": "_CANCELLATION_POLL_SECONDS",
@@ -1890,6 +1922,46 @@
       "unit": "秒",
       "category": "其它",
       "description": "工具输入进度每 1 秒刷一次：控制推送频率，防刷屏。"
+    },
+    {
+      "name": "_CACHE_BYTES",
+      "file": "agent_py_agent/agent/backends/vision_capability.py",
+      "value": 0,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_CACHE_ENTRY_OVERHEAD",
+      "file": "agent_py_agent/agent/backends/vision_capability.py",
+      "value": 1024,
+      "unit": "",
+      "category": "其它",
+      "description": "容器、摘要、代次和对象的固定摊销保证短值也受数目上界约束。"
+    },
+    {
+      "name": "_CACHE_EPOCH",
+      "file": "agent_py_agent/agent/backends/vision_capability.py",
+      "value": 0,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/backends/vision_capability.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_CACHE_TTL_SECONDS",
+      "file": "agent_py_agent/agent/backends/vision_capability.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_PROBE_MAX_ATTEMPT_COUNT",
@@ -3548,6 +3620,22 @@
       "description": "close 后重开重试；超上限按锁竞争失败（BlockingIOError），与既有线程锁失败语义一致。"
     },
     {
+      "name": "_PATH_LOCK_ROOTS_PER_SHARD",
+      "file": "agent_py_agent/agent/common/json_io.py",
+      "value": 32,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_PATH_LOCK_SHARD_COUNT",
+      "file": "agent_py_agent/agent/common/json_io.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "分片只按规范路径；每片弱引用只保留仍被等待者或持有者引用的锁。"
+    },
+    {
       "name": "_TEXT_LINES_CACHE_MAX_COUNT",
       "file": "agent_py_agent/agent/common/json_io.py",
       "value": 64,
@@ -3596,12 +3684,108 @@
       "description": "页索引最多记录的分页点数；防止超长文件产生无界索引，超限时退化为顺序读取。"
     },
     {
+      "name": "DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/daemon_executor.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/daemon_executor.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "超时",
+      "description": ""
+    },
+    {
       "name": "_GRACEFUL_INTERRUPT_TIMEOUT_SECONDS",
       "file": "agent_py_agent/agent/concurrency/interrupt.py",
       "value": 0.1,
       "unit": "秒",
       "category": "超时",
       "description": "优雅中断等待的秒数；慢 socket 关闭不能拖住 IM/CLI 的停止响应（上限保护）。"
+    },
+    {
+      "name": "LEASE_RENEW_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 15.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_OWNER_QUEUE_LIMIT",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 256,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_OWNER_WORKERS",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 8,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_QUEUE_LIMIT",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_RETRY_DELAY_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 0.03,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_RETRY_LIMIT",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 2,
+      "unit": "",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "LEASE_RENEW_WORKER_COUNT",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 9,
+      "unit": "个",
+      "category": "其它",
+      "description": "单 owner 的八个慢续约仍给其他 owner 留出至少一个工位。"
+    },
+    {
+      "name": "_LEASE_RENEW_SCALE_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_LEASE_RENEW_SURPLUS_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/lease_scheduler.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_TIMING_SAMPLE_STRIDE",
+      "file": "agent_py_agent/agent/concurrency/lock_order.py",
+      "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_WAIT_SLICE_SECONDS",
@@ -5028,6 +5212,30 @@
       "description": "热层每 tick 只消费 wake_queue 到期字条(索引查询)。长期助手 分频同款。"
     },
     {
+      "name": "_LIST_CURSOR_TTL_SECONDS",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 120,
+      "unit": "秒",
+      "category": "其它",
+      "description": "展示游标只保留短时查询边界，过期后从首页重新建立。"
+    },
+    {
+      "name": "_LIST_PAGE_MAX_KEYS",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 100,
+      "unit": "",
+      "category": "上限预算",
+      "description": "一批展示最多读取的过滤键数及原文总量。"
+    },
+    {
+      "name": "_LIST_PAGE_SOURCE_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_LIST_PROJECTION_DDL_MEMO_ENTRIES",
       "file": "agent_py_agent/agent/conversation/session_list_index.py",
       "value": 4096,
@@ -5218,6 +5426,38 @@
       "unit": "字节",
       "category": "其它",
       "description": "线程记录只读缓存当前累计估算字节数，随缓存增删维护。"
+    },
+    {
+      "name": "USAGE_SOURCE_DRAIN_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/conversation/store_usage.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "USAGE_SOURCE_DRAIN_WORKERS_COUNT",
+      "file": "agent_py_agent/agent/conversation/store_usage.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "一个慢索引不阻塞其他 owner，忙库回退不占用物理工位。所有写后义务仍由持久凭据承担。"
+    },
+    {
+      "name": "USAGE_SOURCE_PENDING_PER_PATH_COUNT",
+      "file": "agent_py_agent/agent/conversation/store_usage.py",
+      "value": 32768,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "USAGE_SOURCE_PENDING_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/conversation/store_usage.py",
+      "value": 65536,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_UNKNOWN_PURPOSE_KEY_MAX_CHARS",
@@ -5508,6 +5748,46 @@
       "description": "单个步骤标签的最大字节数，超出即截断。"
     },
     {
+      "name": "_ATTACHMENT_FILES",
+      "file": "agent_py_agent/agent/delivery/service.py",
+      "value": 0,
+      "unit": "个文件",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ATTACHMENT_GLOBAL_BYTES",
+      "file": "agent_py_agent/agent/delivery/service.py",
+      "value": 536870912,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ATTACHMENT_GLOBAL_FILES",
+      "file": "agent_py_agent/agent/delivery/service.py",
+      "value": 256,
+      "unit": "个文件",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ATTACHMENT_OWNER_BYTES",
+      "file": "agent_py_agent/agent/delivery/service.py",
+      "value": 134217728,
+      "unit": "字节",
+      "category": "其它",
+      "description": "函数用途: 按原图片/文件选择规则冻结完整集合，任一失败不返回部分内容。"
+    },
+    {
+      "name": "_ATTACHMENT_TOTAL",
+      "file": "agent_py_agent/agent/delivery/service.py",
+      "value": 0,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "MODEL_SELECTION_PROMPT_MAX_CHARS",
       "file": "agent_py_agent/agent/gateway_model_observation.py",
       "value": 4000,
@@ -5562,6 +5842,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "资源报告轮询间隔 0.1 秒：接近实时又不过度占 CPU。"
+    },
+    {
+      "name": "_ORDINARY_HTTP_WORKER_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/bounded_http_server.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "普通池处理短请求。原队列空闲时优先淘汰冷线程，常规连续轮询仍复用最近的热线程。"
+    },
+    {
+      "name": "_BUSINESS_VIEW_REFRESH_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/business_api.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "名册读视图快照的最长复用秒数；线程/任务/认领/引导目录 stamp 变化会更早触发刷新。"
     },
     {
       "name": "_LIST_CONTROL_RESERVED_WORKERS_COUNT",
@@ -5724,6 +6020,14 @@
       "description": "各根只保留一个续扫句柄，上限防止长期开启的维护进程累计句柄。"
     },
     {
+      "name": "_VIEW_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/conversation_status_view.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_HOST_UUID_WAIT_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/daemon_metadata.py",
       "value": 5,
@@ -5740,12 +6044,76 @@
       "description": "只读进程出生时间观察缓存最多保留的条数，不作为接管授权依据。"
     },
     {
+      "name": "_GROUP_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/durable_commit.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_GROUP_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/durable_commit.py",
+      "value": 0.002,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_CANDIDATE_LIMIT_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/end_task_control.py",
       "value": 20,
       "unit": "个",
       "category": "上限预算",
       "description": "结束任务候选上限 20 条：列表有界，避免一次列出全部任务。"
+    },
+    {
+      "name": "_BATCH_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_index.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BATCH_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_index.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_BATCH_WAIT",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_index.py",
+      "value": 0.002,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BURST_GROUPS",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_index.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BYTE_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_restore.py",
+      "value": 262144,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_FILE_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_restore.py",
+      "value": 16,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "GATEWAY_STATE_MAX_BYTES",
@@ -5860,6 +6228,62 @@
       "description": "进程内只保存空页和源版本，不保存通知正文；独立事件中心容量，默认ring=0同样生效。"
     },
     {
+      "name": "_ABORTED_TICKETS_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_INBOX_RETRY_AFTER",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 2,
+      "unit": "",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "_LEDGER_RETURN_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 0.12,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_LEDGER_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_PROBE_DELAY",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 15.0,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECHECK_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 8,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_RECOVERY_RECHECK_DELAY",
+      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
+      "value": 5.0,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_CONSUMED_RECEIPT_STAMP_MAX_ENTRIES",
       "file": "agent_py_agent/agent/gateway_parts/input_delivery_service.py",
       "value": 512,
@@ -5913,7 +6337,7 @@
       "value": 5,
       "unit": "个",
       "category": "重试",
-      "description": "close 后重开重试。超上限按锁竞争失败（BlockingIOError），与既有线程锁失败语义一致。"
+      "description": ""
     },
     {
       "name": "_ORPHAN_LOCK_MIN_AGE_SECONDS",
@@ -6228,6 +6652,14 @@
       "description": "macOS 每秒确认直接父进程；同一节拍读控制，心跳仍独立保持 2 秒周期。"
     },
     {
+      "name": "_FIRST_STAGING_MONTH",
+      "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
+      "value": 23640,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_RECEIPT_MAX_FILE_BYTES",
       "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
       "value": 1048576,
@@ -6258,6 +6690,30 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条进程完成记录的读取上限为 1 MiB，防止损坏记录造成无界内存占用。"
+    },
+    {
+      "name": "COMPAT_LEASE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/process_lease.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "MIN_COMPAT_STALE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/process_lease.py",
+      "value": 90.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "给仍按旧请求列判断的进程留出调度和文件竞争余量。"
+    },
+    {
+      "name": "_PROCESS_HEARTBEAT_MAX_AGE",
+      "file": "agent_py_agent/agent/gateway_parts/process_lease.py",
+      "value": 15.0,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_ANCHOR_STRIDE_LINE_COUNT",
@@ -6300,6 +6756,86 @@
       "description": "单行读取块上限（字节）：正常进度行是 KB 级；超过即按超长行处理（跨块拼完整，内存按单行上限算）。"
     },
     {
+      "name": "READ_VIEW_EXPORT_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "READ_VIEW_EXPORT_MAX_FILES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 256,
+      "unit": "个文件",
+      "category": "上限预算",
+      "description": "每个视图导出目录最多保留的 scope 文件数，超过按最旧修改时间删除。"
+    },
+    {
+      "name": "READ_VIEW_EXPORT_OWNER_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "READ_VIEW_FIRST_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次读取（无快照也无导出）时最多等待首个发布的秒数，超过即返回 initializing。"
+    },
+    {
+      "name": "READ_VIEW_IDLE_WAKE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "刷新线程空闲时的唤醒周期秒数；只影响空转检查，不影响读取。"
+    },
+    {
+      "name": "READ_VIEW_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "READ_VIEW_OWNER_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "仅保留每个 scope 最新一代；独立读者获取独立解码数据。"
+    },
+    {
+      "name": "READ_VIEW_SCOPE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 1024,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "构建中或排队中的不淘汰；被淘汰的 scope 下次读取按冷 scope 重新开始。"
+    },
+    {
+      "name": "READ_VIEW_WRITER_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "每个视图最多记住的写者序号条数（读己之写），超过按最久未写淘汰。"
+    },
+    {
+      "name": "READ_VIEW_WRITE_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/read_views.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "写者自己随后的读最多等其写入被发布的秒数（读己之写）；超过仍返回旧快照。"
+    },
+    {
       "name": "MAX_UNPLANNED_RESUME_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 3,
@@ -6322,6 +6858,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。"
+    },
+    {
+      "name": "_PROJECTION_JOURNAL_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 1048576,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "MAX_PUSH_BYTES",
@@ -6364,12 +6908,92 @@
       "description": "会话上下文准备总耗时达到或超过该毫秒数时记录慢准备警告日志（1 秒）。"
     },
     {
+      "name": "_HISTORY_REPAIR_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 128,
+      "unit": "条",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_HISTORY_REPAIR_LIMIT",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 1024,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_HISTORY_REPAIR_SLICE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_LEDGER_READ_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 0.02,
+      "unit": "秒",
+      "category": "超时",
+      "description": ""
+    },
+    {
       "name": "_MAX_RECENT_TASK_WORKSPACES_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/request_context.py",
       "value": 4,
       "unit": "个",
       "category": "上限预算",
       "description": "上下文最近任务工作区最多保留 4 个：只给模型最近几个可续做的现场。"
+    },
+    {
+      "name": "_DEADLINE_HEAP_SLACK",
+      "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
+      "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_READY_DISPATCH_BATCH",
+      "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_READ_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "_RESUME_SUBMIT_RETRY_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/request_continuation.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "_SCOPE_LOCK_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/request_event_hub.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_PAGE",
+      "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
+      "value": 128,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "REQUEST_TIMELINE_MAX_ENTRIES",
@@ -7156,6 +7780,14 @@
       "description": "入队重试的基础退避毫秒数；退避按指数增长，基础值决定首退时间。"
     },
     {
+      "name": "_CLAIM_TOKEN_LOCK_NS",
+      "file": "agent_py_agent/agent/ingress_queue.py",
+      "value": 1836671348,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_LANE_LOCK_NS",
       "file": "agent_py_agent/agent/ingress_queue.py",
       "value": 1836671335,
@@ -7180,12 +7812,92 @@
       "description": "文件锁表容量水位；达到后清理不再使用的锁条目，防长跑进程锁表无界增长（无物理单位）。"
     },
     {
+      "name": "FD_SAMPLE_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_CACHE_PER_DB_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_CACHE_PER_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 96,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_CONNECTIONS_PER_DB_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 24,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_CONNECTIONS_PER_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_FDS_PER_CONNECTION_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。"
+    },
+    {
+      "name": "SQLITE_FD_RESERVE_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。"
+    },
+    {
+      "name": "SQLITE_POOLED_CAPACITY_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "SQLITE_POOL_IDLE_TIMEOUT_SECONDS",
       "file": "agent_py_agent/agent/io/sqlite_pool.py",
       "value": 60,
       "unit": "秒",
       "category": "超时",
       "description": "空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。"
+    },
+    {
+      "name": "SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 2,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_SQLITE_HEADER_FD_HINT_MAX_ENTRIES",
@@ -7204,12 +7916,44 @@
       "description": "一个 WAL 库约三个句柄；每作用域八条仅限制闲置缓存，不是进程上限，也不限制在用的嵌套短连接。"
     },
     {
+      "name": "_BATCH_DELAY_SECONDS",
+      "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
+      "value": 0.015,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BATCH_READY_DAYS",
+      "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
+      "value": 256,
+      "unit": "天",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_MAX_PENDING_DAYS",
+      "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
+      "value": 5000,
+      "unit": "天",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_MAX_RUN_COUNT",
       "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
       "value": 10000,
       "unit": "个",
       "category": "上限预算",
-      "description": "成本账本最多保留的 run 维度记录条数；超出逐出最旧（运行级成本是短期观测）。"
+      "description": ""
+    },
+    {
+      "name": "_MAX_TENANT_COUNT",
+      "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
+      "value": 5000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_MAX_TRANSPORT_SLOT_COUNT",
@@ -7492,12 +8236,196 @@
       "description": "每次派生文件清理最多检查的文件数量。"
     },
     {
+      "name": "ARTIFACT_OFFSET_APPEND_WITNESS_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 16384,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_BUILD_QUEUE",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 8,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 125829120,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每 worker 的工作集额度包括预发布表的数组预留和单桶排序临时对象。"
+    },
+    {
+      "name": "ARTIFACT_OFFSET_BUILD_WORKERS",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 2,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_CACHE_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 134217728,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_CANDIDATES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 512,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 8,
+      "unit": "条",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_LINE_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_LIVE_GENERATIONS",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 32,
+      "unit": "",
+      "category": "比例阈值",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_LOOKUP_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_SOURCE_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 536870912,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MAX_TABLE_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 100663296,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_MIN_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "ARTIFACT_OFFSET_SCAN_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ARTIFACT_OFFSET_BUILD_ARRAY_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 117440512,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BUCKET_COUNT",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_BUCKET_HASH_MASK",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 65535,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_REFERENCE_CHUNK_ITEMS",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 65536,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_REFERENCE_PAYLOAD_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 6,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ROW_PAYLOAD_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/artifact/offset_index.py",
+      "value": 8,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "ARTIFACT_DEFAULT_READ_CHARS",
       "file": "agent_py_agent/agent/memory_archive/artifact/read_modes.py",
       "value": 4000,
       "unit": "字符",
       "category": "其它",
       "description": "函数用途: 调用方没给 max_chars 时，一次 artifact 正文读取默认读多少字符。"
+    },
+    {
+      "name": "_ARTIFACT_INDEX_RETRY_AFTER_MS",
+      "file": "agent_py_agent/agent/memory_archive/artifact/reader.py",
+      "value": 250,
+      "unit": "毫秒",
+      "category": "重试",
+      "description": ""
     },
     {
       "name": "_BLOB_CHECKPOINT_CHARS",
@@ -7842,6 +8770,46 @@
       "unit": "个",
       "category": "超时",
       "description": "超时收缩最多 3 次、每次至少减半：把超大输入降到千字符量级；写死为护栏，不被配置放大成无界。"
+    },
+    {
+      "name": "_RECOVERY_CURSOR_BYTES",
+      "file": "agent_py_agent/agent/memory_store/curator_commit.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECOVERY_MANIFEST_BYTES",
+      "file": "agent_py_agent/agent/memory_store/curator_commit.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECOVERY_PAGE_ENTRIES",
+      "file": "agent_py_agent/agent/memory_store/curator_commit.py",
+      "value": 32,
+      "unit": "条",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECOVERY_RESCAN_SECONDS",
+      "file": "agent_py_agent/agent/memory_store/curator_commit.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECOVERY_SLICE_SECONDS",
+      "file": "agent_py_agent/agent/memory_store/curator_commit.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "FORMAL_QUERY_MAX_CHARS",
@@ -8332,6 +9300,14 @@
       "description": "迁移串行化用的 PG 事务级 advisory lock key（固定常量）；保证多进程迁移互斥（无物理单位）。"
     },
     {
+      "name": "_ONLINE_LOCK_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/migrations.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_RECENT_PAUSE_LIMIT_COUNT",
       "file": "agent_py_agent/agent/observability/gc_pause_meter.py",
       "value": 512,
@@ -8370,6 +9346,46 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "原生 daemon 日志单卷封口前的最大字节数。"
+    },
+    {
+      "name": "_LEGACY_SUMMARY_MAX_BYTES",
+      "file": "agent_py_agent/agent/observability/message_stage_timeline.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_RUNTIME_SUMMARY_BUDGET_SECONDS",
+      "file": "agent_py_agent/agent/observability/message_stage_timeline.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MAX_LABELS",
+      "file": "agent_py_agent/agent/observability/metrics.py",
+      "value": 16,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MAX_LABEL_LENGTH",
+      "file": "agent_py_agent/agent/observability/metrics.py",
+      "value": 256,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MAX_LABEL_SERIES",
+      "file": "agent_py_agent/agent/observability/metrics.py",
+      "value": 1024,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "TELEMETRY_RETENTION_DAYS",
@@ -8764,12 +9780,12 @@
       "description": "单进程保留当前审批发现轮次的最大作用域数量，避免闲置owner累积内存。"
     },
     {
-      "name": "RUNTIME_OBSERVATION_MAX_COUNT",
-      "file": "agent_py_agent/agent/plugin_host/gateway_runtime.py",
-      "value": 1024,
+      "name": "_PENDING_READ_COUNT",
+      "file": "agent_py_agent/agent/plugin_host/gateway_pending.py",
+      "value": 128,
       "unit": "个",
-      "category": "上限预算",
-      "description": "每次观察最多读取1024份原记录；超过预算失败关闭，不报告不完整零占用。"
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "RUNTIME_RECORD_MAX_BYTES",
@@ -8777,7 +9793,23 @@
       "value": 4194304,
       "unit": "字节",
       "category": "上限预算",
-      "description": "单条原claim或输入记录的读取上限，单位字节。"
+      "description": ""
+    },
+    {
+      "name": "RUNTIME_SCAN_MAX_BYTES",
+      "file": "agent_py_agent/agent/plugin_host/gateway_runtime.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "兼容目录发现按总字节和单次截止限制，记录数本身不是不可用的原因。"
+    },
+    {
+      "name": "RUNTIME_SCAN_MAX_SECONDS",
+      "file": "agent_py_agent/agent/plugin_host/gateway_runtime.py",
+      "value": 1.5,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "ANCHOR_SAMPLE_BYTES",
@@ -9284,6 +10316,14 @@
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
     },
     {
+      "name": "_ASSET_LOCK_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/repository.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "查询和显式恢复等原资产根锁时共用有界等待。"
+    },
+    {
       "name": "_MANUAL_DISPATCH_DELAY_SECONDS",
       "file": "agent_py_agent/agent/scheduler/repository.py",
       "value": 2.0,
@@ -9330,14 +10370,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "只读调度投影单容器最多估算的项数，超限即走原账本读取。"
-    },
-    {
-      "name": "_RESERVE_ASSET_LOCK_WAIT_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/repository.py",
-      "value": 2.0,
-      "unit": "秒",
-      "category": "上限预算",
-      "description": "到期预约整拍有界等待资产根锁（闸门、根读锁、根写锁共用）的秒数：超时本拍跳过并记 asset_lock_busy，下一拍再试。"
     },
     {
       "name": "_STORE_PAYLOAD_CACHE_MAX_BYTES",
@@ -9740,6 +10772,46 @@
       "description": "恢复简报里任务目标预览的最大字符数；超长截断，保持简报紧凑。"
     },
     {
+      "name": "POSTGRES_CONNECTIONS_PER_DB_COUNT",
+      "file": "agent_py_agent/agent/storage_backend.py",
+      "value": 30,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "POSTGRES_CONNECTIONS_PER_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/storage_backend.py",
+      "value": 96,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "POSTGRES_POOL_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/storage_backend.py",
+      "value": 0,
+      "unit": "秒",
+      "category": "超时",
+      "description": ""
+    },
+    {
+      "name": "POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT",
+      "file": "agent_py_agent/agent/storage_backend.py",
+      "value": 2,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "POSTGRES_RESERVED_CONNECTIONS_PER_PROCESS_COUNT",
+      "file": "agent_py_agent/agent/storage_backend.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "PARENT_CHAIN_COUNT",
       "file": "agent_py_agent/agent/subagents/authorization_gate.py",
       "value": 8,
@@ -9754,6 +10826,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "审计来源内联展示的最大字符数；超长截断，防止把整段来源塞进上下文。"
+    },
+    {
+      "name": "_CREATION_GENERATION_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/subagents/coordination.py",
+      "value": 1024,
+      "unit": "条",
+      "category": "比例阈值",
+      "description": "本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。"
     },
     {
       "name": "_PREVIEW_LIMIT_CHARS",
@@ -9810,6 +10890,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "SIGTERM 后给进程的清理宽限。"
+    },
+    {
+      "name": "_ROLE_TEMPLATE_STORE_CACHE_MAX_COUNT",
+      "file": "agent_py_agent/agent/subagents/role_templates.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "角色模板库缓存最多保留的（用户目录, 排除路径）组合数；超出淘汰最久未用的一组。"
     },
     {
       "name": "_COMPLETION_EVIDENCE_REF_COUNT",
@@ -9898,6 +10986,38 @@
       "unit": "秒",
       "category": "其它",
       "description": "指纹未变的解析记录至多复用这么多秒，到期按原路重读核验；与 owner 事实缓存兜底 TTL 同为 10 分钟。"
+    },
+    {
+      "name": "_OWNER_CAPACITY_LOCK_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "owner 预留短事务等待 owner 锁的上限；超时按账本忙碌拒绝，本批未启动。"
+    },
+    {
+      "name": "_OWNER_CAPACITY_MAX_LEDGER_BYTES",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 2097152,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_OWNER_CAPACITY_WORKSPACE_MAX_COUNT",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 256,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "一次统计最多读取的项目子代理索引数；超出按容量状态不可读拒绝，绝不把没数到的项目当零。"
+    },
+    {
+      "name": "_OWNER_RESERVATION_LEASE_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": "整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。"
     },
     {
       "name": "MAX_PROJECTION_LEDGER_LINE_COUNT",
@@ -10026,6 +11146,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "文件发现命令参数允许累计的最大字节数，避免超过系统参数上限。"
+    },
+    {
+      "name": "_DISCOVERY_DEADLINE_CAPACITY",
+      "file": "agent_py_agent/agent/tooling/_filesystem_helpers.py",
+      "value": 256,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_FALLBACK_SCAN_MAX_FILES",
@@ -10396,12 +11524,28 @@
       "description": "lsof 查监听表超时 2 秒：监听状态核对不能无限等外部命令。"
     },
     {
+      "name": "_DISPLAY_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/tooling/liveness.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_DISPLAY_JOIN_SECONDS",
       "file": "agent_py_agent/agent/tooling/liveness.py",
       "value": 0.1,
       "unit": "秒",
       "category": "其它",
-      "description": "展示心跳停止时最多等待的秒数，不延长工具执行或审批租约。"
+      "description": ""
+    },
+    {
+      "name": "_DISPLAY_WORKERS",
+      "file": "agent_py_agent/agent/tooling/liveness.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_DEFAULT_CONNECT_TIMEOUT_SECONDS",
@@ -10580,6 +11724,46 @@
       "description": "进程输出捕获默认上限 4 MiB：防止后台进程刷屏把内存/磁盘打爆。"
     },
     {
+      "name": "_WINDOWS_CAPTURE_POLL_SECONDS",
+      "file": "agent_py_agent/agent/tooling/process_output_capture.py",
+      "value": 0.01,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_WINDOWS_CAPTURE_WORKERS",
+      "file": "agent_py_agent/agent/tooling/process_output_capture.py",
+      "value": 128,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_NATIVE_COMMAND_BATCH",
+      "file": "agent_py_agent/agent/tooling/process_pipe_pump.py",
+      "value": 64,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_NATIVE_EXIT_TICK_SECONDS",
+      "file": "agent_py_agent/agent/tooling/process_pipe_pump.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_NATIVE_READ_LIMIT",
+      "file": "agent_py_agent/agent/tooling/process_pipe_pump.py",
+      "value": 1024,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_FINAL_CONFIRM_WITHOUT_HANDLE_SECONDS",
       "file": "agent_py_agent/agent/tooling/process_registry.py",
       "value": 2.0,
@@ -10660,6 +11844,14 @@
       "description": "日志退役台账已消费前缀达到该字节数时尝试压缩。"
     },
     {
+      "name": "_PROCESS_LIST_UPKEEP_MAX_MS",
+      "file": "agent_py_agent/agent/tooling/process_session_retention.py",
+      "value": 20,
+      "unit": "毫秒",
+      "category": "上限预算",
+      "description": "索引每次只使用本片剩余预算，最多留 20ms 给独立回收。"
+    },
+    {
       "name": "_PROCESS_SESSION_LANE_LOCK_WAIT_MS",
       "file": "agent_py_agent/agent/tooling/process_session_retention.py",
       "value": 20,
@@ -10676,12 +11868,28 @@
       "description": "对同一进程目录执行终态 TTL 裁剪的最短间隔秒数。"
     },
     {
+      "name": "PROCESS_SESSION_PAGE_MAX",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 100,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_LOG_RETIREMENT_DEFAULT_DAYS",
       "file": "agent_py_agent/agent/tooling/process_session_store.py",
       "value": 7,
       "unit": "天",
       "category": "其它",
       "description": "台账信息使用的默认保留天数，与维护通道 BACKGROUND_JOB_LOG_RETENTION_DAYS 保持一致。"
+    },
+    {
+      "name": "_PROCESS_LIST_MIGRATION_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 2048,
+      "unit": "条",
+      "category": "比例阈值",
+      "description": ""
     },
     {
       "name": "_PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS",
@@ -11508,6 +12716,14 @@
       "description": "配额账干净且上一轮已走完时，每拍配额对账默认的扫描时间额度（毫秒）。"
     },
     {
+      "name": "_REFUSAL_REASONS_MAX_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "一次整份拒绝写入摘要日志的原因条数上限；只截断日志，不影响维护状态里的完整 load_errors。"
+    },
+    {
       "name": "_MAINTENANCE_SOURCE_MAX_BYTES",
       "file": "agent_py_agent/agent/user_space/owner_maintenance_transition.py",
       "value": 1048576,
@@ -11780,6 +12996,14 @@
       "description": "准入 slot 等待超时秒数；超时按拒绝处理，避免请求无限排队。"
     },
     {
+      "name": "_WORKFLOW_DRAIN_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/workflows/batching.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_MAX_INT_DIGIT_COUNT",
       "file": "agent_py_agent/agent/workflows/conditions.py",
       "value": 1000,
@@ -11826,6 +13050,30 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "脚本工作上下文 JSON 的最大字节数。"
+    },
+    {
+      "name": "_SQL_MAX_BYTES",
+      "file": "agent_py_agent/agent/workflows/runtime_sdk.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_SQL_MAX_ROWS",
+      "file": "agent_py_agent/agent/workflows/runtime_sdk.py",
+      "value": 1024,
+      "unit": "行",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_SQL_MAX_SECONDS",
+      "file": "agent_py_agent/agent/workflows/runtime_sdk.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "MAX_OUTPUT_BYTES",
@@ -12668,12 +13916,36 @@
       "description": "后台同步每拍等待冷 owner 预热的上限秒数：快构建本拍即接上调度器，慢构建留在预热池里不拖住整拍。"
     },
     {
+      "name": "_CONNECTION_BUDGET_LOG_INTERVAL_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "进程连接/FD 预算清点日志的最短间隔秒数；清点逐个 fstat 全部 FD，只能低频做。"
+    },
+    {
+      "name": "_CONNECTION_BUDGET_LOG_TOP_DB_COUNT",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "预算日志里按连接数列出的库条数上限，其余只计入库总数。"
+    },
+    {
       "name": "_DISPATCH_SEGMENT_SLOW_LOG_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 1.0,
       "unit": "秒",
       "category": "其它",
       "description": "派发段或后台维护单拍超过该阈值时输出慢执行告警日志，只做观测不改行为。"
+    },
+    {
+      "name": "_GATEWAY_RUNNABLE_IDLE_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "Count0 短工位在没有可运行片时尽快归还线程；其它执行池沿各自原空闲策略。"
     },
     {
       "name": "_HEARTBEAT_INTERVAL_SECONDS",
@@ -12748,6 +14020,14 @@
       "description": "记忆策展并发 worker 数 2"
     },
     {
+      "name": "_OWNER_DISCOVERY_FAILURE_RETRY_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "一次失败最多等一秒再读同一页；新唤醒提示也不跳过磁盘错误冷却。"
+    },
+    {
       "name": "_OWNER_MAINTENANCE_MAX_PAGES_COUNT",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 256,
@@ -12778,6 +14058,30 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "单进程 owner 维护每拍最多使用的单调时钟秒数。"
+    },
+    {
+      "name": "_OWNER_SYNC_SLICE_COUNT",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_OWNER_WORKER_IDLE_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "冷构建或孤儿检查完成后尽快退役空闲工位，在跑的任务仍占原容量。"
+    },
+    {
+      "name": "_THREAD_PLAN_STAGE_BUDGET_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。"
     },
     {
       "name": "_NONBLOCKING_DRAIN_SECONDS",
