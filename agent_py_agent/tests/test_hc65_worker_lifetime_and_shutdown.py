@@ -329,3 +329,48 @@ def test_incomplete_host_drain_publishes_durable_exact_refs_before_state(tmp_pat
     assert hashlib.sha256(later_proof).hexdigest() == successor_state["drain_proof"]["sha256"] != sha256
     assert json.loads(later_proof)["process_identity"] == successor_identity
     assert gateway_process.read_json_file(processing) == original_claim
+
+
+def test_dispatch_idle_wait_wakes_once_on_host_stop_outside_subscription_lock():
+    stop = gateway_process._GatewayHostStop()
+    woken = threading.Event()
+    nested_wake = threading.Event()
+    removed = threading.Event()
+    modes = []
+
+    def wake():
+        # 唤醒回调可立即登记新的监听，这也验证没有在订阅锁内执行回调。
+        stop.subscribe_dispatch_stop(nested_wake.set)()
+        modes.append((stop.is_set(), stop.cancel_active))
+        woken.set()
+
+    stop.subscribe_dispatch_stop(wake)
+    unsubscribe = stop.subscribe_dispatch_stop(removed.set)
+    unsubscribe()
+    unsubscribe()
+    setter = threading.Thread(target=lambda: stop.begin(cancel_active=False), daemon=True)
+    setter.start()
+    assert woken.wait(3)
+    setter.join(3)
+    assert not setter.is_alive()
+    assert nested_wake.is_set() and not removed.is_set()
+    stop.set()
+    assert modes == [(True, False)]
+
+
+def test_dispatch_subscribing_during_host_stop_cannot_miss_wake():
+    stop = gateway_process._GatewayHostStop()
+    ready = threading.Barrier(2)
+    calls = []
+
+    def subscribe():
+        ready.wait(3)
+        stop.subscribe_dispatch_stop(lambda: calls.append("stopped"))
+
+    subscriber = threading.Thread(target=subscribe, daemon=True)
+    subscriber.start()
+    ready.wait(3)
+    stop.set()
+    subscriber.join(3)
+    assert not subscriber.is_alive()
+    assert calls == ["stopped"]
