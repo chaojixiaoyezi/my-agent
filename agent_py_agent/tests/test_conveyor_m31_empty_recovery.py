@@ -248,7 +248,11 @@ def test_repeated_segment_empty_changes_payload_or_stops(monkeypatch):
     request = _request("some source that can be narrowed")
     with pytest.raises(ConversationCompactError) as failure:
         compact.generate_bounded_compact_response(request)
-    assert failure.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+    # 缓存请求先遇到供应商窗口拒绝，后续三次分段才为空回复。
+    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+    attempt = compact.public_compact_attempt_facts(failure.value)
+    assert attempt["empty_count"] == 3 and attempt["exhausted_cause"] == "segment_empty_no_variant"
+    assert sent[0].messages is not None
     prompts = [item.prompt for item in sent[1:]]
     assert len(prompts) == len(set(prompts)) == 3
     original, repair, narrower = [segment_part(prompt) for prompt in prompts]
