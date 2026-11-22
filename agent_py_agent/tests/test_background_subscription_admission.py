@@ -247,7 +247,7 @@ def test_legacy_alias_new_obligation_uses_one_bounded_page_and_canonical_lock(ca
     monkeypatch.setattr(business_spaces, "write_bytes_atomic_beneath", inspect)
     subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding},
                           actor=actor, idempotency_key="legacy-alias-subscription")
-    assert pages == [{"limit": 100}]
+    assert pages == [{"limit": 100, "cursor": None}]
 
 
 def test_managed_source_cannot_activate_through_catalog_without_canonical_store(catalog_host):

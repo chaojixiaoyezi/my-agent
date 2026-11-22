@@ -288,7 +288,7 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                             **({'controller_thread_id': thread.thread_id} if identity_state and getattr(thread, 'owner_id', None) == owner_id else {}),
                         }
                     if controller_page_only:
-                        page, following, _ = _thread_reference_page(store.threads, limit=100)
+                        page, following, _ = _thread_reference_page(store.threads, limit=100, cursor=None)
                         candidates = page
                     else:
                         candidates = _iter_reference_threads(store.threads)
