@@ -57,7 +57,13 @@ def test_monthly_writer_legacy_flat_read_and_missing_locator_rebuild(tmp_path):
     with pytest.raises(archive.GatewayArchiveCoveragePending):
         _original_response(paths, 'january')
     assert not index.exists()
-    archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, staging_time=_time(2026, 2))
+    for _ in names:
+        try:
+            archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, staging_time=_time(2026, 2))
+        except archive.GatewayArchiveCoveragePending:
+            assert not index.exists()
+        else:
+            break
     assert index.is_file()
     for key, value in expected.items():
         assert _original_response(paths, key) == value
@@ -165,7 +171,9 @@ def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path)
 
 
 def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_path):
+    from contextlib import closing
     from dataclasses import replace
+    from sqlite3 import connect
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.recovery import (
@@ -190,18 +198,20 @@ def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_p
         return {file.relative_to(paths.root): (file.stat().st_mtime_ns, file.stat().st_size)
                 for file in paths.root.rglob('*')}
 
-    before = disk_state()
-    first = request_outcome_records(paths, query())
-    second = request_outcome_records(paths, query(cursor=first['next_cursor']))
-    ids = {row['request_id'] for page in (first, second) for row in page['entries']}
-    assert ids == {'r00000', 'r00001', 'r00002'}
-    for key in ids:
-        direct = request_outcome_records(paths, query(request_id=key))
-        assert direct['entries'][0]['source'] == 'terminal'
-        denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
-        assert denied['entries'] == []
-    assert disk_state() == before
-
+    # 已运行的原历史库持有正常 WAL 家族，审计不得在回执归档创建或修改任何文件。
+    with closing(connect(paths.root / 'history_index.sqlite3')) as source:
+        source.execute('SELECT 1 FROM history LIMIT 1').fetchone()
+        before = disk_state()
+        first = request_outcome_records(paths, query())
+        second = request_outcome_records(paths, query(cursor=first['next_cursor']))
+        ids = {row['request_id'] for page in (first, second) for row in page['entries']}
+        assert ids == {'r00000', 'r00001', 'r00002'}
+        for key in ids:
+            direct = request_outcome_records(paths, query(request_id=key))
+            assert direct['entries'][0]['source'] == 'terminal'
+            denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
+            assert denied['entries'] == []
+        assert disk_state() == before
 
 def test_partition_rebuild_persists_a_bounded_checkpoint_until_final_publication(tmp_path, monkeypatch):
     from contextlib import closing
