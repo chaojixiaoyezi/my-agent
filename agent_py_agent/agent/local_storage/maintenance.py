@@ -30,7 +30,7 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 
 from ..common.json_io import _sync_parent_directory, locked_json_path
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
 from .events import iter_event_jsonl_paths
@@ -321,13 +321,22 @@ class LocalStoreMaintenanceMixin:
 
     def _remove_content_files(self) -> None:
         """Best-effort cleanup for content files after database reset."""
-        if not self.files_dir.exists():
+        try:
+            if not stat.S_ISDIR(self.files_dir.lstat().st_mode):
+                return
+        except FileNotFoundError:
             return
-        for path in self.files_dir.glob("*.txt"):
+        for directory in (self.files_dir, *_record_bucket_directories(self.files_dir)):
             try:
-                path.unlink()
-            except OSError:
+                if not stat.S_ISDIR(directory.lstat().st_mode):
+                    continue
+            except FileNotFoundError:
                 continue
+            for path in directory.glob("*.txt"):
+                try:
+                    unlink_file_beneath(self.files_dir, path.relative_to(self.files_dir).parts)
+                except OSError:
+                    continue
 
     def count_records(self, *, source_type: str | None = None) -> int:
         """统计记录数，可按 source_type 过滤。"""
@@ -1167,9 +1176,15 @@ def _fts_managed_path(store, row):
             or any(char in record_id for char in ('/', '\\', '\x00'))):
         raise _FtsRebuildDeferred('fts rebuild deferred: unmanaged record body identity')
     path = Path(os.path.abspath(store._resolve_content_path(row['content_path'])))
-    expected = Path(os.path.abspath(store._content_file(record_id)))
-    if path != expected or store.files_dir.is_symlink():
+    expected = (store._content_file(record_id), store._legacy_content_file(record_id))
+    if path not in tuple(Path(os.path.abspath(candidate)) for candidate in expected):
         raise _FtsRebuildDeferred('fts rebuild deferred: unmanaged body path')
+    for directory in {store.files_dir, path.parent}:
+        try:
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise _FtsRebuildDeferred('fts rebuild deferred: linked or non-directory body parent')
+        except FileNotFoundError:
+            return path
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -1179,12 +1194,29 @@ def _fts_managed_path(store, row):
     return path
 
 
-# LLM: 所有受支持正文的实际父目录只有files_dir，门外与发表门内均核对代次。
-# 函数用途: 取得该目录的实际身份和原子替换代次。
+def _record_bucket_directories(root):
+    return (root / f"{number:02x}" for number in range(256))
+
+
 def _fts_directory(store):
-    if store.files_dir.is_symlink():
+    """沿已知分桶取有界目录代次，兼容旧的顶层文件和旧任务 fence。"""
+    root = store.files_dir
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode):
         raise _FtsRebuildDeferred('fts rebuild deferred: linked files directory')
-    return (str(store.files_dir.resolve()), *_rebuild_stat_generation(store.files_dir.stat()))
+    digest = hashlib.sha256()
+    for directory in _record_bucket_directories(root):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise _FtsRebuildDeferred('fts rebuild deferred: linked or non-directory body parent')
+        digest.update(json.dumps((directory.name, *_rebuild_stat_generation(info))).encode())
+    generation = _rebuild_stat_generation(root_info)
+    if _rebuild_stat_generation(root.lstat()) != generation:
+        raise BlockingIOError('local_store_rebuild_content_directory_changed')
+    return (f"{root.resolve()}:{digest.hexdigest()}", *generation)
 
 
 # LLM: copied来自持久文档计数，不是尝试次数，也不代表整个业务执行终态。
