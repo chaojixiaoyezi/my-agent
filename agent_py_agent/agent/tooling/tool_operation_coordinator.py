@@ -1108,19 +1108,23 @@ class _ToolLeaseRenewal:
                 self._schedule_locked(self.retry.next_delay(self.interval))
 
     def _tick(self) -> BaseException | None:
+        from ..io.sqlite_pool import sqlite_capacity_class
+
         # 领取 Future 和停止可能交错，只有经过本闸门才允许访问原权威。
         with self.gate:
             if self.stopped:
                 return None
         record = self.record
         try:
-            self.renew(
-                operation_id=record.operation_id,
-                holder_id=record.holder_id,
-                lease_expires_at=time.time() + self.interval * 2 + 5,
-                owner_id=record.owner_id,
-                run_id=record.run_id,
-            )
+            # 工具恢复其原 claim Context 后再标记，避免嵌套 Context.run 覆盖共享 worker 的标记。
+            with sqlite_capacity_class("renewal"):
+                self.renew(
+                    operation_id=record.operation_id,
+                    holder_id=record.holder_id,
+                    lease_expires_at=time.time() + self.interval * 2 + 5,
+                    owner_id=record.owner_id,
+                    run_id=record.run_id,
+                )
         except _RENEWAL_UNCERTAIN_ERRORS as error:
             return error
         except Exception:  # noqa: BLE001 - 普通续租失败后让原租约自然过期

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -1271,7 +1272,10 @@ class _RequestDispatcher:
             snapshot = connection_budget_snapshot()
             by_db = snapshot["sqlite"]["by_db"]
             top = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
-            snapshot["sqlite"]["by_db"] = dict(top[:_CONNECTION_BUDGET_LOG_TOP_DB_COUNT])
+            snapshot["sqlite"]["by_db"] = {
+                hashlib.blake2s(str(database).encode(), digest_size=8).hexdigest(): counts
+                for database, counts in top[:_CONNECTION_BUDGET_LOG_TOP_DB_COUNT]
+            }
             print("[gateway-connection-budget] " + hot_json.dumps(snapshot, ensure_ascii=False, sort_keys=True), flush=True)
         except Exception as budget_exc:
             loop_health.note_print_failure("gateway_connection_budget", budget_exc)
@@ -4100,7 +4104,7 @@ class _GatewayOwnerMaintenanceController:
 #   carried_refused；两键只在有续扫片时出现，无续扫时输出与旧摘要逐字相同。
 # 函数用途: 把一拍里各 owner 的维护结果汇总成扫描数、跑了几个、失败、被拒、隔离五个计数。
 def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) -> dict[str, int]:
-    fresh = [report for report in reports if not getattr(report, "carried", False)]
+    fresh = list(_fresh_maintenance_decisions(reports))
     carried = [report for report in reports if getattr(report, "carried", False)]
     summary = {
         "scanned": scanned,
@@ -4124,9 +4128,23 @@ def _maintenance_summary(reports: list[OwnerMaintenanceResult], scanned: int) ->
 # LLM: 只打印本轮新判定的整份拒绝（carried 已在原 epoch 打过）；每条带 epoch、目标 owner 目录与结构化原因（错误码@路径），
 #   不含文件正文；打印失败只交 loop_health 记账，不改变维护结果。
 # 函数用途: 让每次保留整份拒绝都在 Gateway 日志里留下 epoch、原因和目标。
-def _print_maintenance_refusals(reports: list[OwnerMaintenanceResult]) -> None:
+def _fresh_maintenance_decisions(reports):
+    seen = set()
     for report in reports:
-        if report.apply_outcome != "refused" or getattr(report, "carried", False):
+        if getattr(report, "carried", False):
+            continue
+        epoch, target = getattr(report, "epoch", 0), getattr(report, "target", "")
+        if epoch > 0 and target:
+            key = (target, epoch)
+            if key in seen:
+                continue
+            seen.add(key)
+        yield report
+
+
+def _print_maintenance_refusals(reports: list[OwnerMaintenanceResult]) -> None:
+    for report in _fresh_maintenance_decisions(reports):
+        if report.apply_outcome != "refused":
             continue
         try:
             print(
