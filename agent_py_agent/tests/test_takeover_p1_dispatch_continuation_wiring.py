@@ -64,7 +64,8 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
     monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
     configuration = AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False,
                                 gateway_http_max_request_workers=128, gateway_http_control_lane_workers=2,
-                                request_timeout=120, prompt_files=[])
+                                request_timeout=120, prompt_files=[],
+                                gateway_worker_idle_retire_seconds=0.25)
     agent = SimpleAgent(configuration, tmp_path / "ws")
     profile_id = "60664404-af4b-42c6-823a-6d746796912a"
     execute_model_profile_operation(agent, "add", {"profile_id": profile_id, "profile": {
@@ -122,7 +123,7 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         dispatcher, = dispatchers
         assert dispatcher._continuations is not None
         assert dispatcher._continuations._ready_executor is dispatcher._ready_executor
-        assert dispatcher._ready_executor._max_workers == 1
+        assert dispatcher._ready_executor._max_workers == min(dispatcher._executor._max_workers, 4)
         wait_for(lambda: physical_empty(dispatcher._executor), "parked provider retained its parent worker")
         assert len(model_threads) == 1 and model_threads[0].is_alive()
         marker = read_model_wait_closeout(json.loads(path.read_text()))
@@ -235,3 +236,47 @@ def test_completed_continuations_get_bounded_preference_per_owner(tmp_path, monk
         reactor._release(expected)
     assert not reactor._body_by_owner and not reactor._eligible
     assert not unfinished.done()
+
+
+def test_review_lanes_wake_on_dedicated_commit_topics(tmp_path):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.request_event_hub import (
+        bind_hub,
+        hub_from_config,
+        notify_committed,
+        unbind_hub,
+    )
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    hub = hub_from_config(AgentConfig(gateway_event_hub_ring_events=8))
+    assert hub is not None
+    bind_hub(paths, hub)
+    lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=paths))
+    workers = []
+    try:
+        for site, kind in ((gateway_loops._PROJECTION_SITE, "terminal"), (gateway_loops._RECONCILE_SITE, "input")):
+            first, next_iteration = threading.Event(), threading.Event()
+
+            def step():
+                if first.is_set():
+                    next_iteration.set()
+                first.set()
+                return 60.0
+
+            worker = threading.Thread(target=lanes._run, args=(site, step), daemon=True)
+            workers.append(worker)
+            worker.start()
+            assert first.wait(5)
+            notify_committed(paths, "request-for-maintenance", kind)
+            assert next_iteration.wait(5), kind
+            # 当前车道的回调关闭在 finally，下一车道再用独立订阅。
+            lanes._stop.set()
+            worker.join(5)
+            assert not worker.is_alive()
+            lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=paths))
+    finally:
+        lanes._stop.set()
+        for worker in workers:
+            worker.join(5)
+        unbind_hub(paths, hub)
+        hub.close()
