@@ -2276,6 +2276,7 @@ def _close_claimed_parent_capabilities(
         root_guard = getattr(manager, "root_creation_guard", None)
         observed_children = None
         observe_inventory = freeze_only and payload.get("capability_closeout") is None
+        observed_owner = payload.get("lease_owner") if observe_inventory else None
         if observe_inventory:
             from ..subagents.capability_request_expiry import capability_request_selection_boundary
 
@@ -2315,7 +2316,7 @@ def _close_claimed_parent_capabilities(
                 authority = gateway_runtime_authority(payload, request_id)
                 runtime = payload.get("conversation_runtime")
                 parent = str(authority.get("task_id") or (runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
-                if parent != observed_parent:
+                if parent != observed_parent or (observe_inventory and payload.get("lease_owner") != observed_owner):
                     raise SubagentCreationGuardBusy(str(processing_path))
                 with creation_guard():
                     proof = payload.get("capability_closeout")
@@ -2518,8 +2519,11 @@ def _finish_claimed_gateway_request_impl(
         # I4：宿主停机准入拒绝的回合不写终态，请求留在 processing，重启后由 recovery 按死进程重排续跑（见
         # request_execution._host_shutdown_resume_marker）。
         return
-    _close_claimed_parent_capabilities(paths, processing_path, request_id, response, execution_agent,
-                                      expected_execution_attempt_id, expected_lease_epoch, allow_deferred=True)
+    _close_claimed_parent_capabilities(
+        paths, processing_path, request_id, response, execution_agent,
+        expected_execution_attempt_id, expected_lease_epoch,
+        allow_deferred=bool(expected_execution_attempt_id and expected_lease_epoch),
+    )
     target_folder = gateway_terminal_projection_folder(paths, response)
     response_path = gateway_response_path(paths, request_id)
     try:
