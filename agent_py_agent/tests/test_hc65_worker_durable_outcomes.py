@@ -16,6 +16,7 @@ from agent_py_agent.agent.gateway_parts.io import (
     read_json_file,
     write_json_file_atomic,
 )
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import (
     claim_request,
     settle_pending_stop_locked,
@@ -27,7 +28,7 @@ from agent_py_agent.tests.test_opus60_0b_admission import admission as admission
 from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
 
 
-def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch):
+def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch, tmp_path):
     paths = gateway.paths
     now = time.time()
     _enqueue(paths, _ask("published", now))
@@ -52,7 +53,7 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
 
     monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
     claims = []
-    limits = worker.AdmissionLimits(user_inflight=1, global_inflight=4)
+    limits = worker.AdmissionLimits(user_inflight=1, global_inflight=5)
 
     def dispatch():
         return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
@@ -76,9 +77,22 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
     assert {claim.request_id for claim in claims} == {"published", "stale", "legacy"}
     stale = next(claim for claim in claims if claim.request_id == "stale")
     assert read_json_file(stale.path)["prompt"] == "new file revision"
-    direct = paths.inbox / "one-shot.json"
+    # 旧目录游标可能要先读完原页，再从新目录版本开始。
+    later = paths.inbox / "after-sweep.json"
+    later.write_text(json.dumps(_ask("after-sweep", now, owner="owner-later", session="later")), encoding="utf-8")
+    for _ in range(3):
+        if worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim)):
+            break
+    else:
+        pytest.fail("legacy request inserted after the sweep never became claimable")
+    assert claims[-1].request_id == "after-sweep"
+
+    # 一次性调用从无目录游标的冷根发现旧裸文件。
+    direct_paths = gateway_paths_from_root(tmp_path / "one-shot-gateway")
+    worker.ensure_gateway_folders(direct_paths)
+    direct = direct_paths.inbox / "one-shot.json"
     direct.write_text(json.dumps(_ask("one-shot", now, owner="owner-once", session="once")), encoding="utf-8")
-    assert worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim)) == 1
+    assert worker.dispatch_pending_requests(direct_paths, limits, lambda claim, *_: claims.append(claim)) == 1
     assert claims[-1].request_id == "one-shot"
 
 
