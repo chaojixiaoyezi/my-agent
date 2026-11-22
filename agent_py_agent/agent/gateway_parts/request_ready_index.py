@@ -32,14 +32,17 @@ def _database(inbox: Path) -> Path:
 def _initialize(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA journal_size_limit=1048576")
     version, = db.execute("PRAGMA user_version").fetchone()
-    if version == 2:
+    if version == 3:
         return
-    if version == 1:
+    if version in (1, 2):
         db.execute("BEGIN IMMEDIATE")
-        db.execute("ALTER TABLE requests ADD pin_thread TEXT NOT NULL DEFAULT ''")
-        db.execute("ALTER TABLE requests ADD pin_attempt TEXT NOT NULL DEFAULT ''")
-        db.execute("ALTER TABLE requests ADD pin_epoch TEXT NOT NULL DEFAULT '0'")
-        db.execute("PRAGMA user_version=2")
+        if version == 1:
+            db.execute("ALTER TABLE requests ADD pin_thread TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE requests ADD pin_attempt TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE requests ADD pin_epoch TEXT NOT NULL DEFAULT '0'")
+        db.execute("ALTER TABLE requests ADD history_wait INTEGER")
+        db.execute("CREATE INDEX requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
+        db.execute("PRAGMA user_version=3")
         return
     if version != 0:
         raise ValueError(f"unsupported Gateway ready schema version {version}")
@@ -52,7 +55,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         pin_epoch TEXT NOT NULL DEFAULT '0',
         owner TEXT NOT NULL DEFAULT '',
         worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
-        revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)""")
+        revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1, history_wait INTEGER)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_priority
                   ON requests(worker, rank, work_due, queued, name) WHERE dirty=0""")
@@ -77,7 +80,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL,
         dirty_after TEXT NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
-    db.execute("PRAGMA user_version=2")
+    db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
+    db.execute("PRAGMA user_version=3")
 
 
 def _inbox_stamp(inbox: Path) -> str:
@@ -120,6 +124,14 @@ def _forget(db: sqlite3.Connection, name: str, revision: str) -> None:
         _refresh_owner_heads(db, previous)
 
 
+def is_waiting_history_preparation(path: Path, payload: dict) -> bool:
+    episode = payload.get("history_preparation_episode")
+    return (isinstance(episode, dict)
+            and episode.get("schema_version") == "gateway_history_preparation_episode.v1"
+            and episode.get("request_id") == path.stem and episode.get("status") == "waiting"
+            and payload.get("cancel_requested") is not True)
+
+
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
@@ -138,10 +150,12 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     if not queued and stamp not in {"missing", "invalid"}:
         queued = int(stamp.split(":")[3]) / 1e9
     due = _number(payload.get("not_before_at"))
-    if stamp == "invalid":
+    terminal = projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
+    history_wait = not terminal and is_waiting_history_preparation(path, payload)
+    if stamp == "invalid" or history_wait:
         due = math.inf
-    elif projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing":
-        due = 0.0  # 已提交终态的补交优先于原退避。
+    elif terminal or payload.get("cancel_requested") is True:
+        due = 0.0  # 已提交终态的补交及停止结算优先于原退避。
     conversation = request_conversation_key(payload)
     binding = payload.get("conversation_claim")
     claimed = (isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
@@ -159,13 +173,17 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     work_due = _number(raw_due) if type(raw_due) in (int, float) else 0.0
     if not math.isfinite(work_due) or work_due < 0:
         work_due = 0.0  # W 原校验仍负责拒绝坏时间，并保留原错误码。
+    if history_wait:
+        work_due = math.inf
+    elif terminal or payload.get("cancel_requested") is True:
+        work_due = 0.0
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
     previous = _owner_lane(db, path.name)
     updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
-                    pin_thread=?, pin_attempt=?, pin_epoch=?, worker=?, work_due=?, owner=?, dirty=0
+                    pin_thread=?, pin_attempt=?, pin_epoch=?, worker=?, work_due=?, owner=?, history_wait=?, dirty=0
                     WHERE name=? AND revision=?""",
                (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
-                worker, work_due, owner, path.name, revision))
+                worker, work_due, owner, history_wait, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
 
@@ -260,7 +278,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
             audit_due = db.execute("SELECT next_at<=? FROM audit WHERE id=1", (now,)).fetchone()
-            current_schema = db.execute("PRAGMA user_version").fetchone() == (2,)
+            current_schema = db.execute("PRAGMA user_version").fetchone() == (3,)
             if current_schema and not stale_names and done and audit_due == (0,) and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
                 return False
     with private_projection_connection(db_path, blocking=False) as db:
@@ -281,13 +299,13 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     if names:
         with private_projection_connection(db_path, blocking=False) as db:
             rows = {row[0]: row[1:] for row in db.execute(
-                f"SELECT name, revision, stamp, dirty FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
+                f"SELECT name, revision, stamp, dirty, history_wait FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
         observations = {}
         for name in names:
             path = inbox / projection_key(name)
             row = rows.get(name)
             before = projection_file_stamp(path)
-            if row is not None and not row[2] and row[1] == before:
+            if row is not None and not row[2] and row[3] is not None and row[1] == before:
                 continue
             observed = _observe(inbox, path, before)
             if observed is not None:
@@ -439,9 +457,36 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         if observed is None:
             stale.append(name)
             continue
-        candidates.append((path, observed[1]))
+        payload = observed[1]
+        # 兼容尚在审计迁移的旧投影回执，仅 canonical 同代请求决定是否仍在等待。
+        if (is_waiting_history_preparation(path, payload)
+                and projection_file_stamp(inbox.parent / "terminal" / name) == "missing"):
+            continue
+        candidates.append((path, payload))
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
     return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked), tuple(pins.values()))
+
+
+def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tuple[tuple[tuple[Path, dict], ...], str]:
+    """从已发表的等待区按文件名续扫描，跳过读中变代，下一轮再复核。"""
+    if type(limit) is not int or not 1 <= limit <= _PAGE:
+        raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
+    try:
+        with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+            if db.execute("PRAGMA user_version").fetchone() != (3,):
+                return (), ""
+            rows = db.execute("""SELECT name, stamp FROM requests
+                WHERE dirty=0 AND history_wait=1 AND name>? ORDER BY name LIMIT ?""",
+                              (after, limit + 1)).fetchall()
+    except FileNotFoundError:
+        return (), ""
+    candidates = []
+    for name, stamp in rows[:limit]:
+        path = inbox / projection_key(name)
+        observed = _observe(inbox, path, stamp)
+        if observed is not None and is_waiting_history_preparation(path, observed[1]):
+            candidates.append((path, observed[1]))
+    return tuple(candidates), rows[limit - 1][0] if len(rows) > limit else ""
 
 
 def _include_ready_prefix(rows: list[tuple], selected: dict, *, capacity: int) -> tuple[float, int, float, str] | None:
