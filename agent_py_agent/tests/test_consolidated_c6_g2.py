@@ -2093,19 +2093,30 @@ def test_unknown_index_is_neither_empty_success_nor_history_fallback(tmp_path, m
     if damage == "missing":
         index.path.unlink()
     elif damage == "corrupt":
+        # 独立冷库没有活跃 WAL 能提供已提交快照，也不截断仍由 SQLite 持有的原库。
+        cold_root = tmp_path / "cold-broken-index"
+        cold_root.mkdir(mode=0o700)
+        index = manager.persistence.run_index = SubagentRunIndex(cold_root, read_only=True)
         index.path.write_bytes(b"not sqlite")
+        before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in cold_root.iterdir()}
     else:
         with index.connect() as db:
             db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     agent = _agent(manager, tmp_path)
-    _no_history(manager, monkeypatch)
+    reads, _ = _no_history(manager, monkeypatch)
     errors = (SubagentRunIndexUnavailable, FileNotFoundError, sqlite3.DatabaseError)
-    with pytest.raises(errors):
+    diagnostic = {"match": "SQLITE_NOTADB"} if damage == "corrupt" else {}
+    with pytest.raises(errors, **diagnostic):
         dispatch_scope_tasks(agent)
-    with pytest.raises(errors):
+    with pytest.raises(errors, **diagnostic):
         execute_runner_jobs(agent, _context(root_id="request"), _batch())
     selection = _resolve_run_ids(agent, {"root_id": "request"})
     assert not selection.ok and selection.error_payload["error"]
+    if damage == "corrupt":
+        assert not selection.run_ids and not reads
+        assert "SQLITE_NOTADB" in selection.error_payload["error"]["message"]
+        assert {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in cold_root.iterdir()} == before
 
 
 def test_display_limits_apply_before_canonical_body_reads(tmp_path, monkeypatch):
@@ -2274,10 +2285,35 @@ def test_remembered_current_run_keeps_its_canonical_root_obligations(tmp_path, m
 def test_pending_index_converges_through_original_bounded_repair(tmp_path, monkeypatch):
     manager = _selected_manager(tmp_path)
     _indexed(manager, [_task(manager, "one", root="request")])
+    service = manager.persistence
+    index = service.run_index
     path = manager.workspace / "one" / "task.json"
     before = path.read_bytes()
-    with manager.persistence.run_index.connect() as db:
+    with index.connect() as db:
         db.execute("UPDATE runs SET pending=1")
     _no_history(manager, monkeypatch)
-    assert [task.id for task in dispatch_scope_tasks(_agent(manager, tmp_path))] == ["one"]
-    assert manager.persistence.run_index.readiness()["pending"] == 0 and path.read_bytes() == before
+    original = service._maintain_run_index
+    entered, release = threading.Event(), threading.Event()
+
+    def held_maintenance():
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError("test did not release run index maintenance")
+        return original()
+
+    monkeypatch.setattr(service, "_maintain_run_index", held_maintenance)
+    agent = _agent(manager, tmp_path)
+    try:
+        with pytest.raises(SubagentRunIndexUnavailable, match="pending canonical commits"):
+            dispatch_scope_tasks(agent)
+        assert entered.wait(5) and index.readiness()["pending"]
+        assert path.read_bytes() == before
+    finally:
+        release.set()
+        worker = service._run_index_maintenance_thread
+        if worker is not None:
+            worker.join(10)
+            assert not worker.is_alive()
+    assert service._run_index_maintenance_report["recovered"] == 1
+    assert [task.id for task in dispatch_scope_tasks(agent)] == ["one"]
+    assert index.readiness()["pending"] == 0 and path.read_bytes() == before
