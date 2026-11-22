@@ -78,6 +78,7 @@ def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable
                 paths, path, episode_id=episode["episode_id"], proof={
                     "status": "failed", "error_code": code, "thread_id": gateway.thread_id,
                     "episode_id": episode["episode_id"],
+                    "owner_id": pending["owner_id"],
                     "wait_generation": episode["wait_generation"],
                     "waiting_required_revision": episode["required_revision"],
                 },
