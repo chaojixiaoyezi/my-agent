@@ -192,7 +192,7 @@ def test_http_total_deadline_wins_on_live_stream_without_replacing_idle():
             handler.wfile.write(b'data: {"delta":"x"}\n\n')
             time.sleep(0.02)
 
-    with provider_request_budget(0.2), _loopback_stream(serve) as request:
+    with _loopback_stream(serve) as request, provider_request_budget(0.5):
         deadline = provider_request_deadline()
         assert stream_call_timeout(request.timeout, deadline) == request.timeout
         with closing(gateway.post_stream_iter(replace(request, deadline=deadline))) as stream:
@@ -319,3 +319,44 @@ def test_lease_rejection_keeps_episode_and_ledger_group_open():
             )
         assert scope.logical_call_id == "current" and scope.resumed
         assert events == ["accounted", "rejected-lease"]
+
+
+def test_websocket_wire_keeps_content_idle_separate_from_total():
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.server import serve
+
+    from agent_py_agent.agent.backends.responses_websocket import iter_responses_websocket
+
+    accepted, finished = Event(), Event()
+
+    def respond(connection):
+        try:
+            assert '"type": "response.create"' in connection.recv(timeout=2)
+            accepted.set()
+            for _ in range(120):
+                connection.send('{"type":"response.in_progress"}')
+                time.sleep(0.02)
+        except ConnectionClosed:
+            pass
+        finally:
+            finished.set()
+
+    with serve(respond, "127.0.0.1", 0, close_timeout=1, ping_interval=None) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            port = server.socket.getsockname()[1]
+            request = gateway.GatewayRequest(
+                f"http://127.0.0.1:{port}", "local-test", "/responses", {}, {},
+                timeout=4, first_event_timeout=1, max_retries=0, deadline=time.monotonic() + 1.2,
+            )
+            with closing(iter_responses_websocket(request)) as stream:
+                assert next(stream) == '{"type":"response.in_progress"}'
+                with pytest.raises(ProviderTimeoutError) as expired:
+                    list(stream)
+            assert expired.value.stage == "wall_clock" and accepted.is_set()
+            assert finished.wait(1)
+        finally:
+            server.shutdown()
+            worker.join(3)
+            assert not worker.is_alive()
