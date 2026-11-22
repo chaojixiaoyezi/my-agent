@@ -264,3 +264,43 @@ def test_managed_source_cannot_activate_through_catalog_without_canonical_store(
                               actor=actor, idempotency_key="detached-managed")
     assert catalog._read() == baseline
     assert retire_idle_background_identity(host, worker, now=time.time() + 49 * 3600)
+
+
+def test_unresolved_legacy_alias_on_partial_page_never_publishes(catalog_host, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import business_host_ports
+
+    host, catalog, subscriptions, actor, space, worker = catalog_host
+    label = host.conversation_store.threads.require(worker).title
+    binding = catalog.call("interfaces.bind", {
+        "surface_ref": "cli", "name": "legacy alias", "space_ids": [space], "default_space_id": space,
+        "controller": {"mode": "agent", "agent_id": label},
+    }, actor=actor, idempotency_key="bind-partial-alias")["binding_id"]
+    legacy = catalog._read()
+    legacy["bindings"][binding].pop("controller_thread_id")
+    business_spaces.write_bytes_atomic_beneath(catalog.owner_root, catalog.state_parts, json.dumps(legacy).encode())
+    pages = []
+
+    def incomplete(_store, *, limit, cursor):
+        pages.append((limit, cursor))
+        return [], "further", 100
+
+    monkeypatch.setattr(business_host_ports, "_thread_reference_page", incomplete)
+    with pytest.raises(BusinessError, match="HOST_NOT_READY") as error:
+        subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding},
+                              actor=actor, idempotency_key="partial-alias-subscription")
+    assert error.value.details["reason"] == "BACKGROUND_CONTROLLER_ALIAS_UNRESOLVED"
+    assert catalog._read() == legacy
+    assert pages == [(100, None)]
+
+
+def test_unbound_ordinary_subscription_never_opens_background_admission(catalog_host, monkeypatch):
+    _, catalog, subscriptions, actor, space, _ = catalog_host
+    monkeypatch.setattr(business_bindings, "background_identity_transition",
+                        lambda *args: pytest.fail("unbound source has no background controller"))
+    receipt = subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": "ordinary-source"},
+                                    actor=actor, idempotency_key="ordinary-subscription")
+    identifier = receipt["subscription"]["subscription_id"]
+    result = subscriptions.execute("subscriptions.pause", {"subscription_id": identifier}, actor=actor,
+                                   expected_revision=0, idempotency_key="ordinary-subscription-pause")
+    assert result["state"] == "paused"
+    assert catalog._read()["subscriptions"][identifier]["source_ref"] == "ordinary-source"
