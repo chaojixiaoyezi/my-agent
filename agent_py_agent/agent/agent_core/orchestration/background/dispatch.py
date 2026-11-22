@@ -319,7 +319,8 @@ def _start_inprocess_dispatch(
     _remember_background_dispatch(agent, request.launch_id, request.run_ids, thread.name)
     try:
         thread.start()
-    except BaseException:
+    except RuntimeError:
+        # Thread.start 的创建错误有明确未出生语义；异步中断不用于裁决线程状态。
         if thread.ident is None:
             _remember_background_completion(agent, request.launch_id, {"status": "failed"})
         raise
