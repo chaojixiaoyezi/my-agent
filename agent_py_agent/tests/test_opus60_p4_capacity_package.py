@@ -179,3 +179,32 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
     finally:
         for backend in pools:
             backend.dispose()
+
+
+def test_readonly_projection_shares_capacity_without_creating_sidecars(monkeypatch, tmp_path):
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "existing.sqlite"
+    ordinary = _open(path)
+    try:
+        ordinary.execute("create table evidence(value integer)")
+        ordinary.execute("insert into evidence values (7)")
+        ordinary.commit()
+        names = sorted(p.name for p in tmp_path.iterdir())
+        before = _lanes()
+        with pytest.raises(ProjectionReadUnavailableError, match="sqlite_connection_capacity"):
+            with readonly_sqlite_connection(path, blocking=False):
+                pytest.fail("ordinary projection must not open beyond original capacity")
+        for lane in ("renewal", "control"):
+            with sqlite_pool.sqlite_capacity_class(lane):
+                with readonly_sqlite_connection(path, blocking=False) as projection:
+                    assert projection.execute("select value from evidence").fetchone() == (7,)
+                    assert _lanes()[lane] == before[lane] + 1
+        with pytest.raises(ProjectionReadUnavailableError, match="FileNotFoundError"):
+            with readonly_sqlite_connection(tmp_path / "missing.sqlite"):
+                pytest.fail("missing projection must not be created")
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+        assert _lanes() == before
+    finally:
+        close_runtime_connection(ordinary)
