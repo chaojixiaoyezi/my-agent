@@ -8351,11 +8351,14 @@ def test_foreground_claim_recovery_remains_with_exact_request(tmp_path, monkeypa
         "canonical_user_id": "owner", "channel": "chat",
         "channel_conversation_id": "session", "channel_user_id": "owner",
     })
+    previous_generation = {"execution_attempt_id": "attempt-1", "lease_epoch": 1}
+    successor_generation = {"execution_attempt_id": "attempt-2", "lease_epoch": 2}
     first = store.claims.acquire({
         "thread_id": thread.thread_id, "task_id": "gateway:request-1",
         "reason": "gateway_foreground_turn", "recover_same_task_only": True,
-        "lease_seconds": 10, "now": 10,
+        "gateway_execution_identity": previous_generation, "lease_seconds": 10, "now": 10,
     })
+    assert first is not None
     monkeypatch.setattr(store_module, "process_identity_is_live", lambda _: False)
     current = 30 if expired else 11
     for task_id in ("request-1", "gateway:request-2"):
@@ -8364,11 +8367,25 @@ def test_foreground_claim_recovery_remains_with_exact_request(tmp_path, monkeypa
             "reason": "subagent_runner_finished", "now": current,
         }) is None
     assert store.claims.load(thread.thread_id)["claim_id"] == first["claim_id"]
-    recovered = store.claims.acquire({
+    recovery = {
         "thread_id": thread.thread_id, "task_id": "gateway:request-1",
         "reason": "gateway_foreground_turn", "recover_same_task_only": True, "now": current,
-    })
+        "gateway_execution_identity": successor_generation,
+    }
+    transfer = {
+        "request_id": "request-1", "thread_id": thread.thread_id,
+        "predecessor": previous_generation, "successor": successor_generation,
+    }
+    # 同请求与已退出的旧执行者只能证明归属，仍须原运输代次证明才能接续。
+    assert store.claims.acquire(recovery) is None
+    assert store.claims.acquire({
+        **recovery, "claim_transfer": {**transfer, "predecessor": successor_generation},
+    }) is None
+    assert store.claims.load(thread.thread_id)["claim_id"] == first["claim_id"]
+    recovered = store.claims.acquire({**recovery, "claim_transfer": transfer})
     assert recovered and recovered["claim_id"] != first["claim_id"]
+    assert recovered["gateway_execution_identity"] == successor_generation
+    assert recovered["transfer"] == {**transfer, "predecessor_claim_id": first["claim_id"]}
     store.claims.finish({
         "thread_id": thread.thread_id, "claim_id": recovered["claim_id"], "status": "finished",
     })
