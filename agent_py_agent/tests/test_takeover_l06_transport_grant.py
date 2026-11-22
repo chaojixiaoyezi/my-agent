@@ -172,3 +172,25 @@ def test_provisional_gateway_grant_is_returned_when_endpoint_cap_tightens(tmp_pa
         third.result(timeout=5).release()
         assert shared.counts()["active"] == 0
         assert scope.provider_endpoint_counts(request) == (0, 0)
+
+
+def test_interruption_after_provisional_gateway_grant_releases_both(tmp_path, monkeypatch):
+    from agent_py_agent.agent.concurrency import interrupt
+
+    request = SimpleNamespace(api_base="http://cancel-grant.invalid", provider_max_concurrent_requests=1)
+    cancelled = threading.Event()
+    original = shared._try_slot
+
+    def probe(root, cursor):
+        lease = original(root, cursor)
+        if lease:
+            cancelled.set()
+        return lease
+
+    monkeypatch.setattr(shared, "_try_slot", probe)
+    monkeypatch.setattr(interrupt, "is_interrupted", cancelled.is_set)
+    with shared.gateway_transport_binding(tmp_path, 1):
+        with pytest.raises(InterruptedError):
+            scope.acquire_provider_request(request)
+        assert shared.counts()["active"] == 0
+        assert scope.provider_endpoint_counts(request) == (0, 0)

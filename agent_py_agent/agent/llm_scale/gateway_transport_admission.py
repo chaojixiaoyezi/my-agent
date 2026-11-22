@@ -210,7 +210,7 @@ def counts() -> dict:
     if not configured():
         return {'enabled': False, 'limit': 0, 'active': 0}
     root = Path(os.environ[_BINDING_ENV])
-    with locked_json_path(root / 'capacity.json'):
+    with shared_json_file_lock(root / 'capacity.json'):
         row = _record(root)
         active = 0
         for index in range(row['limit']):
