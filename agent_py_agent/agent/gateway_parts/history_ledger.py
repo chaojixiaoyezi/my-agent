@@ -131,9 +131,14 @@ class GatewayHistoryLedger:
             return identity, reader.end, json.dumps([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
 
     @staticmethod
-    def covered_revision(conn, thread):
+    def covered_revision(conn, thread, coverage):
         row = conn.execute('SELECT revision FROM coverage_revision WHERE thread=?', (thread,)).fetchone()
-        return row[0] if row is not None else None
+        if row is None or coverage is None:
+            return None
+        proof = json.loads(row[0])
+        if not isinstance(proof, dict) or proof.get("coverage") != list(coverage):
+            return None
+        return json.dumps(proof.get("revision"))
 
     def append_index_ready(self, conn, thread, *, progress=None):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
@@ -141,7 +146,7 @@ class GatewayHistoryLedger:
         row = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
         if row is not None and tuple(row) == (identity, end, stamp):
             revision = self.store.messages.history_revision(thread)
-            if self.covered_revision(conn, thread) == json.dumps(revision):
+            if self.covered_revision(conn, thread, row) == json.dumps(revision):
                 return True
             return self.catch_up(conn, thread, progress=progress)
         if end == 0 or (row is not None and row[0] == identity and 0 <= row[1] < end
@@ -221,7 +226,8 @@ class GatewayHistoryLedger:
         current_revision = self.store.messages.history_revision(thread)
         covered = cursor == current_end and current_revision == revision
         if covered:
-            conn.execute('INSERT OR REPLACE INTO coverage_revision VALUES(?,?)', (thread, json.dumps(revision)))
+            proof = {"revision": revision, "coverage": (identity, cursor, current_stamp)}
+            conn.execute('INSERT OR REPLACE INTO coverage_revision VALUES(?,?)', (thread, json.dumps(proof)))
         else:
             conn.execute('DELETE FROM coverage_revision WHERE thread=?', (thread,))
         if progress is not None:
