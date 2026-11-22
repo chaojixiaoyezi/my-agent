@@ -408,42 +408,75 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
     def measured_catch_up(*args, **kwargs):
         import sys
         ready = actual_catch_up(*args, **kwargs)
-        steps.append({'business_started': bool(calls), 'ready': ready,
-                      'caller': sys._getframe(1).f_code.co_name,
-                      'progress': dict(kwargs.get('progress') or {})})
+        if args[0].path == ledger.path:
+            steps.append({'business_started': bool(calls), 'ready': ready,
+                          'caller': sys._getframe(1).f_code.co_name,
+                          'progress': dict(kwargs.get('progress') or {})})
         return ready
     monkeypatch.setattr(GatewayHistoryLedger, 'catch_up', measured_catch_up)
-    if cancel_before_requeue:
-        from agent_py_agent.agent.gateway_parts import request_worker
-        from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
-        actual_requeue = request_worker._requeue_history_preparation
-        def stop_then_requeue(context, paths, pending):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+
+    deferred_proofs = []
+    actual_requeue = request_worker._requeue_history_preparation
+
+    def observe_requeue(context, paths, pending):
+        assert pending.request_id == request_id and pending.thread_id == thread.thread_id
+        assert pending.execution_attempt_id == context.request_payload['execution_attempt_id']
+        assert pending.lease_epoch == context.request_payload['lease_epoch']
+        assert pending.retryable and not pending.operation_entered
+        deferred_proofs.append(pending)
+        if cancel_before_requeue:
             update_json_file_atomic(context.processing_path,
                 lambda value: {**value, 'cancel_requested': True, 'turn_phase': 'closing'}, require_existing=True)
-            return actual_requeue(context, paths, pending)
-        monkeypatch.setattr(request_worker, '_requeue_history_preparation', stop_then_requeue)
+        return actual_requeue(context, paths, pending)
+
+    monkeypatch.setattr(request_worker, '_requeue_history_preparation', observe_requeue)
     deferred = 0
-    for _ in range(6):
+    previous_pending = None
+    retries_deadline = time.monotonic() + 12
+    while deferred < 6:
+        assert time.monotonic() < retries_deadline, (request_id, previous_pending)
+        if deferred:
+            # 手动派发没有宿主的独立历史维护车道，逐拍驱动原生产维护入口。
+            maintain_gateway_history_repairs(limit=4)
         step_start = len(steps)
-        _process_gateway_requests(agent, paths)
+        processed = _process_gateway_requests(agent, paths)
         if response.exists():
             break
-        preparation = steps[step_start:]
-        assert preparation and not any(step['business_started'] or step['ready'] for step in preparation)
-        assert len(request_user_rows()) == baseline_user_count, '未就绪片不能追加新用户消息'
-        for step in preparation:
-            progress = step['progress']
-            assert 0 < progress['cursor_after'] - progress['cursor_before'] <= 1024 * 1024
-            assert progress['cursor_after'] <= progress['source_end']
-        pending = json.loads((paths.inbox / (request_id + '.json')).read_text())
+        pending = json.loads(request_path.read_text())
         assert pending['status'] == 'pending' and pending['id'] == request_id
+        assert not pending.get('execution_attempt_id')
+        preparation = steps[step_start:]
+        if not processed:
+            # 空的候选页或尚未到期不计为准备轮，也不能改写原请求或开始业务。
+            assert not preparation and not calls
+            if previous_pending is not None:
+                assert pending == previous_pending
+            time.sleep(min(.01, max(0, retries_deadline - time.monotonic())))
+            continue
+        assert processed == 1 and len(deferred_proofs) == deferred + 1
+        if not preparation:
+            assert deferred_proofs[-1].progress['preflight_reason'] in {
+                'background_repair_pending', 'canonical_history_changed',
+            }
+        assert not any(step['business_started'] for step in preparation)
+        assert len(request_user_rows()) == baseline_user_count, '未就绪片不能追加新用户消息'
         assert pending['deferred_reason'] == 'GATEWAY_HISTORY_INDEX_PENDING'
         assert _pending_request_entry_sort_key(_PendingGatewayRequest(paths.inbox / (request_id + '.json'), pending))[0] == 1
         assert not calls and not (paths.failed / (request_id + '.json')).exists()
         if named_audit:
             assert not [link for link in store.tasks.list(thread.thread_id) if link.work_name == '冷索引准备']
         deferred += 1
-        time.sleep(0.11)
+        assert pending['history_preparation_retry_count'] == deferred
+        if previous_pending is not None:
+            assert pending['lease_epoch'] > previous_pending['lease_epoch']
+        previous_pending = pending
+        delay = max(0, pending['not_before_at'] - time.time())
+        assert delay < retries_deadline - time.monotonic()
+        time.sleep(delay)
+    assert response.is_file(), (request_id, previous_pending)
     result = json.loads(response.read_text())
     if cancel_before_requeue:
         assert result['status'] == 'interrupted', result
@@ -453,13 +486,19 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         assert not calls and not (paths.inbox / (request_id + '.json')).exists()
         return
     assert result['ok'], result
-    assert deferred >= 2 and len(calls) == 1
-    # 准入repair与最终append前repair均可复核已就绪索引；验证语义，不锁死内部读口次数。
+    assert deferred >= 1 and len(calls) == 1
+    repaired = [step for step in steps if not step['business_started'] and
+                step['progress'].get('cursor_after', 0) > step['progress'].get('cursor_before', 0)]
+    assert len(repaired) >= 2 and repaired[-1]['ready']
+    for step in repaired:
+        progress = step['progress']
+        assert 0 < progress['cursor_after'] - progress['cursor_before'] <= 1024 * 1024
+        assert progress['cursor_after'] <= progress['source_end']
+    # 历史维护先追平，最终 append 仍经原写入预检。
     final_steps = steps[step_start:]
     assert final_steps and all(step['ready'] for step in final_steps)
     record_property('ready_prebusiness_callers', json.dumps(
-        [step['caller'] for step in final_steps if not step['business_started']]))
-    assert any(not step['business_started'] for step in final_steps)
+        [step['caller'] for step in repaired]))
     assert any(step['business_started'] for step in final_steps), '助手结果需在唯一次正文之后持久化'
     _process_gateway_requests(agent, paths)
     assert len(calls) == 1
