@@ -13,13 +13,11 @@ _PAGE_SIZE = 8
 
 
 def _idle_config_hours(config):
-    from ..settings.live_switches import refresh_live_switches
+    from ..settings.live_switches import read_live_background_agent_idle_retire_hours
 
     if config is None or not hasattr(config, "background_agent_idle_retire_hours"):
         return 0
-    if getattr(config, "config_path", None):
-        refresh_live_switches(config)
-    value = config.background_agent_idle_retire_hours
+    value = read_live_background_agent_idle_retire_hours(config)
     if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
         return 0
     return value

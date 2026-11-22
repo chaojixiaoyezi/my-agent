@@ -234,3 +234,23 @@ def test_coordinator_gate_refusal_after_idle_proof_preserves_identity_and_slot(t
     assert seen == [False]
     assert lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id)).identity_state == "available"
     assert quota.snapshot()["used"] == 1
+
+
+def test_gateway_tick_reads_live_idle_disable_before_opening_quota(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.background_idle_maintenance import _idle_config_hours
+    from agent_py_agent.agent.settings.config import load_config
+
+    host = _host(ensure_my_agent_home(tmp_path / "home"), 24)
+    _thread(host, "live-disabled")
+    path = tmp_path / "agent.yaml"
+    path.write_text("background_agent_idle_retire_hours: 24\n", encoding="utf-8")
+    host.config = load_config(path)
+    assert _idle_config_hours(host.config) == 24
+    path.write_text("background_agent_idle_retire_hours: 0\n", encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        pytest.fail("an updated zero policy must bypass background discovery")
+
+    monkeypatch.setattr(BackgroundAgentQuota, "maintenance_active_page", refuse)
+    _tick(host, now=200_000)
+    assert not BackgroundAgentQuota(BackgroundAgentService(host)).path.exists()
