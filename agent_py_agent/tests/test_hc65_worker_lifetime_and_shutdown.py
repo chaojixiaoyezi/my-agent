@@ -10,8 +10,11 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.concurrency import work_item_pool
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
+from agent_py_agent.cli import gateway_process
 from agent_py_agent.tests.test_s1w1_http_lanes import eventually, request, response
 
 
@@ -184,3 +187,62 @@ def test_warm_worker_does_not_keep_creator_or_finished_item_context_alive():
         assert item_ref() is None
     finally:
         pool._executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("termination_status,unfinished", [("stopped", False), ("stopped", True), ("failed", True)])
+def test_host_drain_observes_original_work_before_settling_model_ledger(monkeypatch, termination_status, unfinished):
+    from agent_py_agent.agent.concurrency import restart_gate
+    from agent_py_agent.agent.conversation import background_shutdown
+    from agent_py_agent.agent.gateway_parts import request_worker
+
+    stop_event = gateway_process._GatewayHostStop()
+    claim_ref = {"reason": "foreground_turn_unsettled", "ref": "request-1", "execution_attempt_id": "attempt-1",
+                 "lease_epoch": 2, "side_effect_state": "unknown"}
+    terminal_committed = threading.Event()
+    order = []
+
+    def foreground_snapshot():
+        order.append("snapshot")
+        assert stop_event.is_set()
+        return [] if terminal_committed.is_set() else [claim_ref]
+
+    stop_event.bind_foreground_blockers(foreground_snapshot)
+    context = SimpleNamespace(agent=object(), paths=SimpleNamespace(pid=None, stop_request=None))
+    request = SimpleNamespace(context=context, stop_event=stop_event, pid=1, termination_status=termination_status,
+                              termination_reason="test_shutdown", http_server=None)
+
+    def join(registered_request):
+        assert registered_request is request and stop_event.is_set()
+        assert stop_event.cancel_active is (termination_status == "failed")
+        order.append("join")
+        if unfinished:
+            return ["request"]
+        terminal_committed.set()
+        return []
+
+    def settle(registered_request, *, drain_complete):
+        assert registered_request is request
+        assert stop_event.is_set() and drain_complete is (not unfinished)
+        order.append("settle")
+        return 0
+
+    monkeypatch.setattr(gateway_process, "_join_gateway_loops", join)
+    monkeypatch.setattr(gateway_process, "_settle_interrupted_model_calls", settle)
+    monkeypatch.setattr(gateway_process, "_cancel_active_decisions", lambda _request: None)
+    monkeypatch.setattr(gateway_process, "_mark_host_shutdown_executors", lambda _request: 0)
+    monkeypatch.setattr(gateway_process, "_record_surviving_background_sessions", lambda _request: 0)
+    monkeypatch.setattr(gateway_process, "_flush_decision_reach_counts", lambda _request: None)
+    monkeypatch.setattr(gateway_process, "remove_pid_file_if_owned", lambda _path: None)
+    monkeypatch.setattr(gateway_process, "remove_gateway_stop_request_if_owned", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda _context: {})
+    monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *args: None)
+    monkeypatch.setattr(restart_gate, "executing_tool_snapshot", lambda **kwargs: [])
+    monkeypatch.setattr(background_shutdown, "model_shutdown_blockers", lambda: [])
+    monkeypatch.setattr(request_worker, "admission", SimpleNamespace(snapshot=lambda: {"total": int(unfinished)}))
+
+    context.process_started_at = 0
+    report = gateway_process._cmd_gateway_run_cleanup(request)
+    assert report["drain_complete"] is (not unfinished)
+    assert report["unresolved_operation_refs"] == ([claim_ref] if unfinished else [])
+    assert order == ["join", "snapshot", "settle"]
