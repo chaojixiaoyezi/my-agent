@@ -196,3 +196,41 @@ def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_p
         denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
         assert denied['entries'] == []
     assert disk_state() == before
+
+
+def test_partition_rebuild_persists_a_bounded_checkpoint_until_final_publication(tmp_path, monkeypatch):
+    from contextlib import closing
+    from sqlite3 import connect
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    expected = {str(month): _seal(paths, str(month), partition_time=_time(2026, month))
+                for month in (1, 2, 3)}
+    directory = paths.root / 'archive'
+    index = directory / 'receipts-index.sqlite3'
+    index.unlink()
+    reads = []
+    original_read = archive._append_rebuilt_segment
+
+    def observe_segment(connection, actual_paths, name, **options):
+        reads.append(name)
+        return original_read(connection, actual_paths, name, **options)
+
+    monkeypatch.setattr(archive, '_append_rebuilt_segment', observe_segment)
+    stage = directory / 'receipt-locator-staging' / '202603' / 'unpublished.sqlite3'
+    for expected_next in (2, 3):
+        with pytest.raises(archive.GatewayArchiveCoveragePending):
+            archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, max_entries=1,
+                                                max_ms=1000, staging_time=_time(2026, expected_next + 3))
+        assert not index.exists() and stage.exists()
+        with closing(connect(stage.absolute().as_uri() + '?mode=ro', uri=True)) as connection:
+            assert connection.execute('SELECT next_seq FROM rebuild_progress').fetchone() == (expected_next,)
+        assert len(reads) == expected_next - 1
+        with pytest.raises(archive.GatewayArchiveCoveragePending):
+            archive.lookup_sealed_receipt(paths, 'requests/terminal/1.json')
+
+    archive.seal_gateway_receipts_slice(paths, before=100, rebuild_only=True, max_entries=1,
+                                       max_ms=1000, staging_time=_time(2026, 6))
+    assert index.exists() and not stage.exists()
+    assert len(reads) == 3 and len(set(reads)) == 3
+    for key, value in expected.items():
+        assert _original_response(paths, key) == value
