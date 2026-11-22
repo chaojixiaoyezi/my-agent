@@ -18,9 +18,13 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
-from ..common.value_parsing import non_negative_int, positive_int
+from ..common.value_parsing import positive_int
 from .home_layout import MyAgentHomePaths
-from .owner_quota import owner_logical_usage_bytes
+from .owner_quota import (
+    owner_logical_usage_bytes,
+    parse_owner_quota_disk_mb,
+    read_owner_quota_policy_report,
+)
 from .temporary_grants import list_temporary_grants
 
 _NETWORK_TOOL_NAMES = frozenset({"web_search", "web_fetch", "http_request"})
@@ -117,7 +121,7 @@ def read_owner_policy_bundle(home: MyAgentHomePaths) -> OwnerPolicyBundle:
 # 函数用途: 读取 owner 的原策略与错误，让调用方明确区分初次缺失和已存授权损坏。
 def read_owner_policy_bundle_report(home: MyAgentHomePaths) -> OwnerPolicyBundleReport:
     permissions = _read_permissions_report(home.owner_permissions_json)
-    quota = read_json_object_report(home.owner_quota_json, context="owner_policy.quota")
+    quota = read_owner_quota_policy_report(home.owner_quota_json)
     retention = read_json_object_report(home.owner_retention_json, context="owner_policy.retention")
     memory_policy = read_json_object_report(home.owner_memory_policy_json, context="owner_policy.memory_policy")
     skill_policy = read_json_object_report(home.owner_skill_policy_json, context="owner_policy.skill_policy")
@@ -168,6 +172,10 @@ def resolve_effective_owner_policy(
     disabled_tools = _effective_disabled_tools(tool_policy, network_enabled, parent_policy)
     memory_enabled = _effective_memory_enabled(memory_policy, parent_policy)
     skills_enabled = _effective_skills_enabled(skill_policy, parent_policy)
+    parent_quota_errors = (
+        tuple(error for error in parent_policy.load_errors if error.get("context") == "owner_policy.quota")
+        if parent_policy is not None else ()
+    )
 
     return EffectiveOwnerPolicy(
         owner_id=str(getattr(home, "owner_id", "") or "local:main:main"),
@@ -195,7 +203,7 @@ def resolve_effective_owner_policy(
             parent_policy.max_depth if parent_policy else 0,
         ),
         max_disk_mb=_child_capped_limit(
-            _non_negative_int(quota.get("max_disk_mb"), 0),
+            parse_owner_quota_disk_mb(quota.get("max_disk_mb", 0)) or 0,
             parent_policy.max_disk_mb if parent_policy else 0,
             zero_is_unlimited=True,
         ),
@@ -208,7 +216,7 @@ def resolve_effective_owner_policy(
             parent_policy.enabled_shared_skills if parent_policy else (),
         ),
         disabled_skills=_string_tuple(skill_policy.get("disabled_skills")),
-        load_errors=report.load_errors,
+        load_errors=report.load_errors + parent_quota_errors,
         active_grants=tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active")),
     )
 
@@ -471,10 +479,6 @@ def _string_tuple(value: object) -> tuple[str, ...]:
 
 def _positive_int(value: object, default: int) -> int:
     return positive_int(value, default=default) or default
-
-
-def _non_negative_int(value: object, default: int) -> int:
-    return non_negative_int(value, default=default)
 
 
 # LLM: Most limits use zero as an ordinary lower bound, while disk quota uses zero as unlimited;
