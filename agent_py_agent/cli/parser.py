@@ -18,7 +18,12 @@ import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from .argv_compat_v1 import CanonicalArgumentParser, CanonicalCommandRegistrar
+from .argv_compat_v1 import (
+    ROOT_COMMAND_HELP,
+    CanonicalArgumentParser,
+    CanonicalCommandRegistrar,
+    root_options_consume_argv,
+)
 from .bootstrap import configure_stdio, default_config_path
 from .chat_command_parser import add_chat_subcommands, add_workspace_arguments
 
@@ -91,12 +96,12 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     from .team_commands import cmd_team
     from .workflow_commands import cmd_workflow
 
-    for namespace, handler, help_desc in (
-        ('space', cmd_space, '本人业务空间管理'),
-        ('team', cmd_team, '后台团队管理'),
-        ('workflow', cmd_workflow, '工作流管理'),
+    for namespace, handler in (
+        ("space", cmd_space),
+        ("team", cmd_team),
+        ("workflow", cmd_workflow),
     ):
-        business = subparsers.add_parser(namespace, help=help_desc)
+        business = subparsers.add_parser(namespace, help=ROOT_COMMAND_HELP[namespace])
         business.add_argument('business_args', nargs=argparse.REMAINDER)
         business.set_defaults(func=handler, business_namespace=namespace)
     if extension_registry is not None:
@@ -223,6 +228,21 @@ def _is_help_or_version_invocation(argv: Sequence[str]) -> bool:
     return False
 
 
+def _try_root_introspection(argv: Sequence[str]) -> int | None:
+    """仅有根选项时，用原生 argparse 处理帮助、版本和参数错误。"""
+    parser = _build_root_parser()
+    if not root_options_consume_argv(parser, argv):
+        return None
+    commands = parser.add_subparsers(dest="command")
+    for name, description in ROOT_COMMAND_HELP.items():
+        commands.add_parser(name, help=description)
+    try:
+        parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return None
+
+
 # LLM: Dispatch interactive commands before extension/config bootstrap; all other routes preserve
 # the existing full parser and extension registration behavior. argv injection exists for tests.
 #   内部worker须先走原dispatcher核C启动模式，再进入任何配置/扩展引导；普通命令返回None，保原Count0路径。
@@ -242,6 +262,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.app_scrollback = not bool(getattr(args, "plain", False))
         return args.func(args)
 
+    introspection = _is_help_or_version_invocation(effective_argv)
+    if introspection:
+        root_exit = _try_root_introspection(effective_argv)
+        if root_exit is not None:
+            return root_exit
+
     from ..agent.extensions import load_extension_registry
     from ..agent.settings import load_config
     from .host_state_guard import host_state_read_only_guard
@@ -249,7 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # H3：在模型命令的沙箱里宿主状态只读，CLI 起不来时给结构化错误码（只看宿主设的标记和错误码，见 host_state_guard）。
     with host_state_read_only_guard():
         # BIZ-010: Help and version flags must succeed without loading external config.
-        if _is_help_or_version_invocation(effective_argv):
+        if introspection:
             parser = build_parser(None)
             try:
                 args = parser.parse_args(effective_argv)

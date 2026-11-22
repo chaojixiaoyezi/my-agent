@@ -9,6 +9,7 @@ domain modules. Keeping them together avoids one-file-per-subcommand facades.
 
 import argparse
 
+from ..argv_compat_v1 import ROOT_COMMAND_HELP
 from ..audit_log_cmd import cmd_audit_log
 from ..bench_model import cmd_bench_model
 from ..collaboration import (
@@ -55,7 +56,7 @@ def add_guidance_subcommand(sub: argparse._SubParsersAction) -> None:
 def add_collaboration_subcommands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     group = subparsers.add_parser(
         "collaboration",
-        help="查看通用多代理协作 case、请求和证据状态",
+        help=ROOT_COMMAND_HELP["collaboration"],
     )
     sub = group.add_subparsers(dest="collaboration_command")
 

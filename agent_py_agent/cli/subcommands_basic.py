@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 
+from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .chat_command_parser import add_chat_subcommands
 from .common import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches
 from .context_bundle_commands import cmd_context_bundle
@@ -65,13 +66,13 @@ def _add_context_bundle_command(sub: argparse._SubParsersAction) -> None:
 
 
 def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
-    status = sub.add_parser("status", help="查看 my-agent 全局状态")
+    status = sub.add_parser("status", help=ROOT_COMMAND_HELP["status"])
     status.add_argument("--limit", type=int, default=None, help="最多显示多少条 hot/recent/timeline 项；默认读配置")
     status.add_argument("--recent", action="store_true", help="显示最近子代理列表")
     status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     status.set_defaults(func=cmd_status)
 
-    timeline = sub.add_parser("timeline", help="查看本地事实源最近事件")
+    timeline = sub.add_parser("timeline", help=ROOT_COMMAND_HELP["timeline"])
     timeline.add_argument("--limit", type=int, default=None, help="最多显示多少条事件；默认读配置")
     timeline.add_argument("--source-type", help="按来源过滤，如 gateway_request/subagent_run")
     timeline.add_argument("--event-type", help="按事件类型过滤，如 gateway_request_completed")
@@ -79,7 +80,7 @@ def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
     timeline.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     timeline.set_defaults(func=cmd_timeline)
 
-    run = sub.add_parser("run", help="运行一次智能体对话")
+    run = sub.add_parser("run", help=ROOT_COMMAND_HELP["run"])
     run.add_argument(
         "prompt",
         nargs="?",

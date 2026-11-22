@@ -13,13 +13,14 @@ from ..agent.conversation import (
     ChannelMessageRuntime,
     FakeDeliveryService,
 )
+from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .common import make_agent
 
 
 def add_background_main_agent_subcommands(subparsers) -> None:
     group = subparsers.add_parser(
         "background-main-agent",
-        help="本地长期主代理线程、定时汇报和后台唤醒命令",
+        help=ROOT_COMMAND_HELP["background"],
     )
     sub = group.add_subparsers(dest="background_command")
 
