@@ -261,7 +261,8 @@ class ActorScheduler:
     """一个会话一个排空者；每次只处理一条，队尾重排给其他会话让路。"""
     def __init__(self, *, workers: int, sequencer=None):
         self.sequencer = sequencer if sequencer is not None else ConversationSequencer()
-        self._executor = DurableDaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix="conversation-mailbox")
+        self._executor = DurableDaemonThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="conversation-mailbox", idle_timeout_seconds=0.1)
         self._lock = threading.Lock()
         self._scheduled: set[str] = set()
         self._runners: dict[str, object] = {}

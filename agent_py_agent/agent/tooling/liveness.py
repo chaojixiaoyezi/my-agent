@@ -4,7 +4,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
-import sys
+import os
 import threading
 from collections.abc import Callable
 from contextvars import Context
@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from time import monotonic
 
 from ..common.cancellation import CancellationToken
-from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+from ..concurrency.daemon_executor import (
+    RUNTIME_DEADLINES,
+    DeferredCall,
+    DurableDaemonThreadPoolExecutor,
+)
 
 _DISPLAY_JOIN_SECONDS = 0.1
 _DISPLAY_WORKERS = 4
@@ -27,23 +31,18 @@ class _ActivityDeadlines:
         self._sequence = itertools.count()
         self._pending: dict[int, ActivityHeartbeat] = {}
         self._heap: list[tuple[float, int]] = []
-        self._thread: threading.Thread | None = None
+        self._call = None
+        self._call_at = None
         self._workers: DurableDaemonThreadPoolExecutor | None = None
         self._active = 0
-        self._idle_since = 0.0
 
     def schedule(self, beat: ActivityHeartbeat, deadline: float) -> None:
         """调用方持有 condition。堆仅含时间和序号，撤销立即释放观察对象。"""
-        if self._thread is None:
-            kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
-            thread = threading.Thread(target=self._run, name="execution-liveness-deadline", daemon=True, **kwargs)
-            thread.start()
-            self._thread = thread
         sequence = next(self._sequence)
         beat._sequence = sequence
         self._pending[sequence] = beat
         heapq.heappush(self._heap, (deadline, sequence))
-        self.condition.notify()
+        self._arm()
 
     def discard(self, beat: ActivityHeartbeat) -> None:
         """调用方持有 condition。惰性删除只保留在役规模内的空条目。"""
@@ -51,41 +50,42 @@ class _ActivityDeadlines:
         if len(self._heap) > 2 * len(self._pending):
             self._heap = [entry for entry in self._heap if entry[1] in self._pending]
             heapq.heapify(self._heap)
-        self.condition.notify()
+        self._arm()
 
-    def _run(self) -> None:
+    def _arm(self) -> None:
+        while self._heap and self._heap[0][1] not in self._pending:
+            heapq.heappop(self._heap)
+        due = self._heap[0][0] if self._heap and self._active < _DISPLAY_WORKERS else None
+        if self._call is not None:
+            if due == self._call_at:
+                return
+            self._call.cancel()
+            self._call = self._call_at = None
+        if due is not None:
+            call = Context().run(DeferredCall, lambda: self._wake(call))
+            self._call, self._call_at = call, due
+            RUNTIME_DEADLINES.start(call, max(0.0, due - monotonic()))
+
+    def _wake(self, call) -> None:
         with self.condition:
-            while True:
-                while self._heap and self._heap[0][1] not in self._pending:
-                    heapq.heappop(self._heap)
-                now = monotonic()
-                idle_deadline = self._idle_since + _DISPLAY_IDLE_SECONDS
-                if self._workers is not None and not self._active and now >= idle_deadline:
-                    self._workers.shutdown(wait=False)
-                    self._workers = None
-                if not self._pending and not self._active and self._workers is None:
-                    self._thread = None
-                    return
-                wait = None
-                if self._heap and self._active < _DISPLAY_WORKERS:
-                    deadline, sequence = self._heap[0]
-                    if deadline <= now:
-                        heapq.heappop(self._heap)
-                        self._dispatch(self._pending.pop(sequence))
-                        continue
-                    wait = deadline - now
-                if self._workers is not None and not self._active:
-                    worker_wait = idle_deadline - now
-                    wait = worker_wait if wait is None else min(wait, worker_wait)
-                self.condition.wait(min(wait, threading.TIMEOUT_MAX) if wait is not None else None)
+            if self._call is not call:
+                return
+            self._call = self._call_at = None
+            now = monotonic()
+            while self._heap and self._active < _DISPLAY_WORKERS and self._heap[0][0] <= now:
+                _, sequence = heapq.heappop(self._heap)
+                beat = self._pending.pop(sequence, None)
+                if beat is not None:
+                    self._dispatch(beat)
+            self._arm()
 
     def _dispatch(self, beat: ActivityHeartbeat) -> None:
         """仅有工位时提交。执行器异常由展示层收口。"""
         if self._workers is None:
             self._workers = DurableDaemonThreadPoolExecutor(
-                max_workers=_DISPLAY_WORKERS, thread_name_prefix="execution-liveness-sink"
+                max_workers=_DISPLAY_WORKERS, thread_name_prefix="execution-liveness-sink",
+                idle_timeout_seconds=_DISPLAY_IDLE_SECONDS
             )
-            self._idle_since = monotonic()
         beat._idle.clear()
         self._active += 1
         accepted = False
@@ -111,14 +111,14 @@ class _ActivityDeadlines:
             beat._worker = None
             beat._idle.set()
             self._active -= 1
-            if not self._active:
-                self._idle_since = monotonic()
             if repeat and not beat._stopped.is_set():
                 self.schedule(beat, monotonic() + beat.interval_seconds)
-            self.condition.notify()
+            self._arm()
 
 
 _DEADLINES = _ActivityDeadlines()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_DEADLINES.__init__)
 
 
 @dataclass

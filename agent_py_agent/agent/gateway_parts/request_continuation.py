@@ -10,8 +10,9 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
-from threading import Condition, Event, Thread
+from threading import Condition, Event
 
+from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
 from ..concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
@@ -27,6 +28,7 @@ from .queue_service import GatewayClaim
 _READ_RETRY_SECONDS = 0.05
 _DEADLINE_HEAP_SLACK = 16
 _RESUME_SUBMIT_RETRY_COUNT = 3
+_READY_DISPATCH_BATCH = 4
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
 _MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
@@ -211,7 +213,7 @@ class _RequestContinuation:
 
 
 class GatewayRequestContinuations:
-    """只登记活跃请求。共享观察线程等待模型，业务片仍由原 Gateway 执行池推进。"""
+    """活跃请求共享进程期限堆，原执行池分别推进探针片和业务片。"""
 
     def __init__(self, executor, *, max_running=None, max_owner_running=None, ready_executor=None) -> None:
         for name, value in (("max_running", max_running), ("max_owner_running", max_owner_running)):
@@ -232,7 +234,8 @@ class GatewayRequestContinuations:
         self._deadlines: list[tuple[float, int]] = []
         self._timed: dict[int, _RequestContinuation] = {}
         self._sequence = itertools.count()
-        self._observer: Thread | None = None
+        self._observer = None
+        self._observer_at = None
         self._drained: Future = Future()
         self._draining = False
 
@@ -244,8 +247,7 @@ class GatewayRequestContinuations:
             self._active.add(continuation)
             if self._eligible or not self._has_body_slot() or not self._owner_eligible(owner_key):
                 self._enqueue(continuation, "body")
-                self._ensure_observer()
-                self._gate.notify()
+                self._schedule_observer()
                 return continuation.result
             self._reserve(continuation, "body")
         try:
@@ -279,7 +281,7 @@ class GatewayRequestContinuations:
             for continuation in continuations:
                 continuation.shutdown_requested = True
             empty = not continuations
-            self._gate.notify()
+            self._schedule_observer()
         for continuation in continuations:
             continuation.interrupt.cancel()
         if empty:
@@ -303,7 +305,7 @@ class GatewayRequestContinuations:
             self._release(continuation)
             self._clear_timer(continuation)
             drained = self._draining and not self._active
-            self._gate.notify()
+            self._schedule_observer()
         if error is None:
             continuation.result.set_result(value)
         else:
@@ -327,7 +329,7 @@ class GatewayRequestContinuations:
                 deadline = time.monotonic() + _READ_RETRY_SECONDS * continuation.submit_failures
                 continuation.submit_retry_at = deadline
                 self._arm_timer(continuation, deadline)
-            self._gate.notify()
+            self._schedule_observer()
         if exhausted:
             # 保留可能仍持有物理调用的生成器，由原停机与进程退出证据接管。
             continuation.interrupt.cancel()
@@ -369,8 +371,7 @@ class GatewayRequestContinuations:
                 self._enqueue(continuation, "probe")
             elif runnable:
                 self._enqueue(continuation, "body")
-            self._ensure_observer()
-            self._gate.notify()
+            self._schedule_observer()
 
     def _signal(self, continuation, parked) -> None:
         # Callback 可能来自中断登记锁，只做轻量入队，绝不在此调度或调用其它业务。
@@ -379,14 +380,28 @@ class GatewayRequestContinuations:
                 return
             continuation.signalled = True
             self._enqueue(continuation, "probe")
-            self._gate.notify()
+            self._schedule_observer()
 
-    def _ensure_observer(self) -> None:
-        if self._observer is None:
-            self._observer = Thread(
-                target=contextvars.Context().run, args=(self._observe,), name="gateway-model-ready", daemon=True,
-            )
-            self._observer.start()
+    def _schedule_observer(self) -> None:
+        delay = None
+        if self._active:
+            delay = self._timer_delay()
+            if ((self._ready and not self._probe_running)
+                    or (self._eligible and self._has_body_slot())):
+                delay = 0.0
+        if delay is None:
+            if self._observer is not None:
+                self._observer.cancel()
+                self._observer = self._observer_at = None
+            return
+        due = time.monotonic() + delay
+        if self._observer is not None:
+            if self._observer_at <= due:
+                return
+            self._observer.cancel()
+        call = contextvars.Context().run(DeferredCall, lambda: self._observe(call))
+        self._observer, self._observer_at = call, due
+        RUNTIME_DEADLINES.start(call, delay)
 
     def _has_body_slot(self) -> bool:
         return self._max_running is None or self._body_running < self._max_running
@@ -486,17 +501,19 @@ class GatewayRequestContinuations:
                 self._enqueue(continuation, "body" if continuation.parked is None else "probe")
         return None
 
-    def _observe(self) -> None:
-        while True:
+    def _observe(self, call) -> None:
+        with self._gate:
+            if self._observer is not call:
+                return
+            self._observer = self._observer_at = None
+        for _ in range(_READY_DISPATCH_BATCH):
             with self._gate:
-                if not self._active:
-                    self._observer = None
-                    return
-                delay = self._timer_delay()
+                self._timer_delay()
                 ready = self._pick()
                 if ready is None:
-                    self._gate.wait(delay)
-                    continue
+                    break
                 continuation, lane = ready
                 self._reserve(continuation, lane)
             self._submit(continuation, lane)
+        with self._gate:
+            self._schedule_observer()

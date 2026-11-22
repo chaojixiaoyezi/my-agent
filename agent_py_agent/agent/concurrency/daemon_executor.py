@@ -15,6 +15,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
+import os
 import sys
 import threading
 import weakref
@@ -192,6 +193,10 @@ class SharedDeferredCalls:
         self._pending = {}
         self._cancelled = 0
 
+    def _reset_after_fork(self) -> None:
+        # 子进程仅能安排自己的期限，不能恢复父进程的线程、持锁对象或执行上下文。
+        self.__init__(self._name)
+
     def start(self, call: DeferredCall, delay: float) -> None:
         deadline = _monotonic() + max(0.0, float(delay))
         with self._cv, call._lock:
@@ -266,4 +271,9 @@ class SharedDeferredCalls:
                 del fn, context, pair
 
 
-__all__ = ["DeferredCall", "DurableDaemonThreadPoolExecutor", "SharedDeferredCalls"]
+RUNTIME_DEADLINES = SharedDeferredCalls("runtime-deadline")
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=RUNTIME_DEADLINES._reset_after_fork)
+
+
+__all__ = ["DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls"]

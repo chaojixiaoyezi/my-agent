@@ -13,7 +13,7 @@ from functools import partial
 from time import monotonic
 from typing import ParamSpec, TypeVar
 
-from .daemon_executor import DeferredCall, SharedDeferredCalls
+from .daemon_executor import RUNTIME_DEADLINES, DeferredCall
 
 # 单 owner 的八个慢续约仍给其他 owner 留出至少一个工位。
 LEASE_RENEW_WORKER_COUNT = 9
@@ -271,7 +271,7 @@ class RenewalRetryBudget:
         return min(LEASE_RENEW_RETRY_DELAY_SECONDS, interval / (LEASE_RENEW_RETRY_LIMIT + 1))
 
 
-LEASE_TICKS = SharedDeferredCalls("lease-scheduler")
+LEASE_TICKS = RUNTIME_DEADLINES
 LEASE_RENEWS = _FairRenewalExecutor(
     max_workers=LEASE_RENEW_WORKER_COUNT, owner_workers=LEASE_RENEW_OWNER_WORKERS,
     max_queued=LEASE_RENEW_QUEUE_LIMIT, owner_queue=LEASE_RENEW_OWNER_QUEUE_LIMIT,
