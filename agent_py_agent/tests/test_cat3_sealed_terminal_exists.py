@@ -206,7 +206,13 @@ def test_processing_recovery_never_requeues_sealed_request(sealed, corrupt):
 def test_worker_does_not_reopen_capability_closeout(sealed, corrupt):
     path = _processing(sealed)
     before = path.read_bytes()
-    manager = SimpleNamespace(creation_guard=nullcontext)
+    blocking_modes = []
+
+    def creation_guard(*, blocking=True):
+        blocking_modes.append(blocking)
+        return nullcontext()
+
+    manager = SimpleNamespace(creation_guard=creation_guard)
     agent = SimpleNamespace(subagents=manager)
     if corrupt:
         _corrupt_index(sealed)
@@ -216,6 +222,7 @@ def test_worker_does_not_reopen_capability_closeout(sealed, corrupt):
     else:
         request_worker._close_claimed_parent_capabilities(
             sealed.paths, path, sealed.key, sealed.response, agent, 'attempt-a', 1)
+    assert blocking_modes == [False]
     assert path.read_bytes() == before
     assert 'capability_closeout' not in read_json_file_report(path).payload
 
