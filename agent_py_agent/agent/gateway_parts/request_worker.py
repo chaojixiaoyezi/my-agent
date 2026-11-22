@@ -20,6 +20,7 @@ the worker creates a model turn.
 
 import copy
 import json
+import logging
 import os
 import stat
 import threading
@@ -51,6 +52,7 @@ from ..observability.concurrency_metrics import (
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError
+from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
     GatewayJsonReadReport,
     GatewayLockDeadlineExpired,
@@ -89,6 +91,7 @@ from .request_errors import (
 )
 from .request_execution import _handle_gateway_request, _handle_gateway_request_steps
 from .request_owner_binding import REQUEST_OWNER_KEY
+from .request_ready_index import move_pending_request, reconcile_ready_slice, select_ready_requests
 from .response_renderer import read_gateway_terminal_response_file
 
 if TYPE_CHECKING:
@@ -245,6 +248,7 @@ class _PendingGatewayRequest:
     payload: dict
     # 扫描时记录锁忙（L02）：本轮不准入、不改写，留到下一轮重读。
     busy: bool = False
+    predecessor_pending: bool = False
 
 
 # LLM: L01 会话钉住只是调度提示，权威仍是持久 claim 文件；记录原请求、代次与会话线程，供准入在授槽前核对。
@@ -280,6 +284,9 @@ class GatewayInboxScanGate:
         self._last_mtime_ns: int | None = None
         self._scan_started_mtime_ns: int | None = None
         self._scan_required = True
+        self._ready_cursor = None
+        self._fairness = GatewayLaneFairness()
+        self._next_due: float | None = None
 
     # LLM: 每次调用都先取样并保存（哪怕这轮不扫），record_scan 只认这份样本；返回 True 的三种情况按顺序：上轮要求重扫、
     #   目录不可读、mtime 变了；都不满足才看粗粒度保护窗口。取样不能挪到 glob 之后。
@@ -287,7 +294,8 @@ class GatewayInboxScanGate:
     def should_scan(self, inbox: Path) -> bool:
         mtime_ns = self._inbox_mtime_ns(inbox)
         self._scan_started_mtime_ns = mtime_ns
-        if self._scan_required or mtime_ns is None or mtime_ns != self._last_mtime_ns:
+        if (self._scan_required or mtime_ns is None or mtime_ns != self._last_mtime_ns
+                or (self._next_due is not None and time.time() >= self._next_due)):
             return True
         return (time.time() - mtime_ns / 1e9) < self._COARSE_MTIME_GUARD_SECONDS
 
@@ -645,7 +653,8 @@ def dispatch_pending_requests(
     内部多进程模式由 admission_gate 接管准入(持久预留+盖章);默认 None 时进程内两层限流一字不变。"""
     ensure_gateway_folders(paths)
     if hold_reason:
-        for request in _iter_pending_requests(paths):
+        requests, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
+        for request in requests:
             if request.busy:
                 continue
             with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
@@ -655,10 +664,20 @@ def dispatch_pending_requests(
         return 0
     claimed = 0
     blocked = 0
-    deferred_present = False
-    requests = _iter_pending_requests(paths)
+    requests, deferred_present = _ready_dispatch_page(paths, scan_gate, include_pins=admission_gate is None, admission_gate=admission_gate)
     pins = _reconcile_conversation_pins(paths, requests) if admission_gate is None else {}
-    for request in _fair_dispatch_order(requests, pins, time.time()):
+    fairness = scan_gate._fairness if scan_gate is not None else GatewayLaneFairness()
+    now = time.time()
+    promoted = _promoted_recovery_names(requests, pins, now)
+    ordered = _fair_dispatch_order(requests, pins, now, promoted=promoted)
+    lanes = {}
+    for request in ordered:
+        rank = 1 if request.path.stem in promoted else _pending_request_entry_sort_key(request)[0]
+        owner = gateway_inbox_owner(request.payload)
+        lanes.setdefault(rank, {}).setdefault(owner, []).append((owner, request))
+    scheduled = ((rank, owner, request) for rank, by_owner in sorted(lanes.items())
+                 for owner, request in fairness.ordered(rank, by_owner))
+    for rank, owner, request in scheduled:
         if request.busy:
             # L02：记录锁忙只延后本条，不阻塞其余 owner；下一轮必扫。
             deferred_present = True
@@ -668,6 +687,8 @@ def dispatch_pending_requests(
                 outcome = _dispatch_pending_request(paths, request, (limits, submit, admission_gate))
         except GatewayLockDeadlineExpired:
             outcome = "busy"  # 本候选首锁在截止内未取得且未开工：只延后本条，继续扫描其余 owner
+        if outcome in {"claimed", "dispatched"}:
+            fairness.served(rank, owner)
         claimed += 1 if outcome == "claimed" else 0
         blocked += 1 if outcome == "blocked" else 0
         deferred_present = deferred_present or outcome in {"deferred", "busy", "raced"}
@@ -694,6 +715,9 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
         resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
+    if request.predecessor_pending:
+        _record_admission_wait(request, reason="conversation_busy")
+        return "blocked"
     if _request_deferred_until_later(request):
         # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
         _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
@@ -746,19 +770,28 @@ def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
 #   每个 owner 每轮至多提升 GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT 条，按原 created_at 与新请求同级竞争；
 #   年龄取持久的 requeued_at/not_before_at，跨回队和重启保留。其余顺序与 _pending_request_entry_sort_key 一致。
 # 函数用途: 给本轮派发生成带老化与 owner 公平份额的顺序。
-def _fair_dispatch_order(
+def _promoted_recovery_names(
     requests: list[_PendingGatewayRequest], pins: dict[str, ConversationPin], now: float,
-) -> list[_PendingGatewayRequest]:
-    shares: dict[str, int] = {}
+) -> set[str]:
+    shares: dict[tuple[str, str, str], int] = {}
     promoted: set[str] = set()
     for request in requests:
         if not _recovery_promotable(request, pins, now):
             continue
-        owner = request_user_key(request.payload)
+        owner = gateway_inbox_owner(request.payload)
         if shares.get(owner, 0) >= GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT:
             continue
         shares[owner] = shares.get(owner, 0) + 1
         promoted.add(request.path.stem)
+    return promoted
+
+
+def _fair_dispatch_order(
+    requests: list[_PendingGatewayRequest], pins: dict[str, ConversationPin], now: float, *,
+    promoted: set[str] | None = None,
+) -> list[_PendingGatewayRequest]:
+    if promoted is None:
+        promoted = _promoted_recovery_names(requests, pins, now)
     if not promoted:
         return requests
 
@@ -950,6 +983,13 @@ def _has_queue_order_timestamp(payload: dict) -> bool:
 
 
 # 函数用途: 等待起点=首次记录的时刻,缺失时回退请求进队时刻(created_at/submitted_at)。
+def mark_pending_retry_wait(payload: dict, path: Path) -> None:
+    """退避发表时记录等待事实，以后未到期无需再打开正文。"""
+    if _request_deferred_until_later(_PendingGatewayRequest(path, payload)):
+        fields = {"admission_wait_at": time.time(), "admission_wait_reason": "retry_backoff"}
+        payload.update(_current_admission_wait_fields(payload, path, fields))
+
+
 def _admission_wait_since(payload: dict, request_path: Path) -> float:
     for key in ("admission_wait_since", "created_at", "submitted_at"):
         try:
@@ -1051,16 +1091,55 @@ def _process_gateway_requests(
     if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
         return 0
     processed = 0
-    deferred_present = False
-    for request in _iter_pending_requests(paths):
+    requests, deferred_present = _ready_dispatch_page(paths, scan_gate)
+    for request in requests:
         if request.busy or _request_deferred_until_later(request):
             deferred_present = True
             continue
-        if _process_gateway_request_path(agent, paths, request.path, worker_id):
+        try:
+            claimed = _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload)
+        except GatewayLockDeadlineExpired:
+            deferred_present = True
+            continue
+        if claimed:
             processed += 1
     if scan_gate is not None:
         scan_gate.record_scan(paths.inbox, processed=processed, deferred_present=deferred_present)
     return processed
+
+
+def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
+                         include_pins: bool = False, admission_gate=None, worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool]:
+    from sqlite3 import Error as SQLiteError
+
+    def record_discovered_retry(path, payload):
+        with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+            _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff",
+                                   paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+
+    try:
+        incomplete = reconcile_ready_slice(paths.inbox, discovered_future=record_discovered_retry if worker is None else None)
+    except (OSError, ValueError, SQLiteError) as exc:
+        logging.getLogger(__name__).debug("Gateway ready reconciliation deferred (%s): %s", type(exc).__name__, exc)
+        incomplete = True
+    try:
+        after = scan_gate._ready_cursor if scan_gate else None
+        page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+        if page.stale_names:
+            incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
+            page = select_ready_requests(paths.inbox, after=after, include_pins=include_pins, worker=worker)
+    except (OSError, ValueError, SQLiteError) as exc:
+        logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
+        return [], True
+    if scan_gate is not None:
+        scan_gate._ready_cursor = page.cursor
+        scan_gate._next_due = page.next_due
+    requests = [_PendingGatewayRequest(path, payload, predecessor_pending=path.name in page.blocked_names)
+                for path, payload in page.candidates
+                if _lock_sidecar_is_safe(path)]
+    if worker is None:
+        requests.sort(key=_pending_request_entry_sort_key)
+    return requests, incomplete or page.more
 
 
 def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:
@@ -1232,7 +1311,7 @@ def _request_created_at(payload: dict, request_path: Path) -> float:
     for key in ("created_at", "submitted_at", "requeued_at"):
         try:
             value = float(payload.get(key) or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = 0.0
         if value:
             return value
@@ -1248,7 +1327,7 @@ def _request_deferred_until_later(request: _PendingGatewayRequest) -> bool:
         return False
     try:
         not_before = float(payload.get("not_before_at") or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return bool(not_before and time.time() < not_before)
 
@@ -1620,8 +1699,10 @@ def _process_gateway_request_path(
     paths: GatewayPaths,
     request_path: Path,
     worker_id: str,
+    *,
+    admission_snapshot: dict | None = None,
 ) -> bool:
-    claim = claim_request(paths, request_path)
+    claim = claim_request(paths, request_path, admission_snapshot=admission_snapshot)
     if claim is None:
         return False
     # §6-A 量化探针:worker 忙数 gauge(上限=gateway_global_inflight_limit 两层限流)。贴着这个上限跑
@@ -1889,7 +1970,7 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
 
         requeued = update_json_file_atomic(processing_path, pending, require_existing=True)
         _record_admission_wait(_PendingGatewayRequest(processing_path, requeued), reason="owner_capacity")
-        processing_path.replace(target)
+        move_pending_request(processing_path, target, requeued)
     _release_claimed_gateway_actor(paths, processing_path, request_payload, transition.execution_attempt_id)
     return True
 

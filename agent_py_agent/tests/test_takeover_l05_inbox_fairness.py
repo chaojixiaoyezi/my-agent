@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts.inbox_fairness import (
+    GatewayInboxPolicy,
+    GatewayInboxRefused,
+    GatewayLaneFairness,
+    release_gateway_inbox,
+    reserve_gateway_inbox,
+)
+from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+
+
+def _payload(request_id, owner, text="synthetic"):
+    return {"id": request_id, "user_id": owner, "goal": text, "status": "pending"}
+
+
+def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
+    policy = GatewayInboxPolicy(10, 20, 1000, 2500)
+    configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)
+    default = gateway_paths_from_root(tmp_path)
+    assert vars(configured) == vars(default)
+    assert configured.inbox_policy is policy
+
+
+def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(4, 6, 0, 0))
+    ensure_gateway_folders(paths)
+    barrier = threading.Barrier(8)
+
+    def enqueue(i):
+        barrier.wait(5)
+        try:
+            return write_gateway_request(paths, _payload(f"ask-{i}", "owner-a"))
+        except GatewayInboxRefused as failure:
+            assert failure.effect_outcome == "not_started" and failure.bound == "owner_count"
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        accepted = [path for path in pool.map(enqueue, range(8)) if path is not None]
+    assert len(accepted) == len(list(paths.inbox.glob("*.json"))) == 4
+    for i in range(2):
+        write_gateway_request(paths, _payload(f"other-{i}", "owner-b"))
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("third", "owner-c"))
+    assert refused.value.bound == "gateway_count" and not (paths.inbox / "third.json").exists()
+
+    moved = accepted[0]
+    moved.replace(paths.processing / moved.name)
+    worker_paths = GatewayPaths(**vars(paths))
+    assert worker_paths.inbox_policy is None
+    release_gateway_inbox(worker_paths, moved.stem)
+    release_gateway_inbox(worker_paths, moved.stem)
+    assert write_gateway_request(paths, _payload("third", "owner-c")).exists()
+
+
+def test_prepublish_failure_refunds_reservation_and_keeps_accepted_replay(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    payload = _payload("first", "owner")
+    with pytest.raises(OSError), reserve_gateway_inbox(paths, payload, source="request"):
+        raise OSError("simulated writer failed before first durable commitment")
+    accepted = write_gateway_request(paths, _payload("second", "owner"))
+    with pytest.raises(GatewayInboxRefused):
+        write_gateway_request(paths, payload)
+    assert write_gateway_request(paths, _payload("second", "owner")) == accepted
+    assert not (paths.inbox / "first.json").exists()
+
+
+def test_bytes_are_measured_on_real_writer_format_before_commit(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(0, 0, 150, 0))
+    ensure_gateway_folders(paths)
+    first = _payload("first", "owner", "汉字")
+    accepted = write_gateway_request(paths, first)
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("second", "owner", "汉字"))
+    assert refused.value.bound == "owner_bytes"
+    assert refused.value.occupied == accepted.stat().st_size
+    with pytest.raises(GatewayInboxRefused) as oversized:
+        write_gateway_request(paths, _payload("huge", "other", "汉" * 100))
+    assert not oversized.value.retryable
+    assert not (paths.inbox / "second.json").exists() and not (paths.inbox / "huge.json").exists()
+
+
+def test_each_lane_rotates_only_after_a_real_admission():
+    state = GatewayLaneFairness()
+    rows = {"a": ["a1", "a2", "a3"], "b": ["b1", "b2"], "c": ["c1"]}
+    assert list(state.ordered("foreground", rows)) == ["a1", "b1", "c1", "a2", "b2", "a3"]
+
+    # a1 阻塞时不扣工位，b1 领取成功后只有前台车道移动。
+    state.served("foreground", "b")
+    rows = {"a": ["a1", "a2"], "b": ["b2"], "c": ["c1"]}
+    assert list(state.ordered("foreground", rows)) == ["a1", "c1", "b2", "a2"]
+    assert list(state.ordered("recovery", rows)) == ["a1", "b2", "c1", "a2"]
+    assert list(state.ordered("foreground", {})) == []
+    assert "foreground" not in state._lanes
+
+
+def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path):
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 0, 0, 0))
+    ensure_gateway_folders(paths)
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=None, bind_host="127.0.0.1"))
+    server.start()
+    port = server.server.server_address[1]
+
+    def offer(message_id, owner):
+        body = {"goal": "synthetic contract", "user_id": owner,
+                "metadata": {"message_id": message_id, "delivery_intent": "queue"}}
+        return urlopen(Request(f"http://127.0.0.1:{port}/ask",
+                               data=json.dumps(body).encode(), headers={
+                                   "Content-Type": "application/json",
+                                   "X-Gateway-Token": server._local_client_credential,
+                               }),
+                       timeout=6)
+
+    try:
+        with offer("original", "user-one") as response:
+            assert response.status == 202
+            first = json.load(response)["request_id"]
+        before = set((paths.root / "input_receipts").glob("*.json"))
+        with pytest.raises(HTTPError) as denied:
+            offer("new", "user-one")
+        with denied.value as response:
+            body = json.load(response)
+            assert response.code == 503 and response.headers["Retry-After"] == "2"
+            assert body["error_code"] == "GATEWAY_INBOX_SATURATED" and body["effect_outcome"] == "not_started"
+        assert before == set((paths.root / "input_receipts").glob("*.json"))
+
+        with offer("original", "user-one") as response:
+            assert response.status == 202 and json.load(response)["request_id"] == first
+        # 本地授权 token 始终是同一宿主 owner，正文 user_id 不能逃避子配额。
+        with pytest.raises(HTTPError) as spoofed:
+            offer("other-owner", "user-two")
+        with spoofed.value as response:
+            assert response.code == 503 and json.load(response)["bound"] == "owner_count"
+
+        original = paths.inbox / f"{first}.json"
+        original.replace(paths.processing / original.name)
+        release_gateway_inbox(GatewayPaths(**vars(paths)), first)
+        with offer("new", "user-one") as response:
+            assert response.status == 202
+    finally:
+        server.stop()
+
+
+def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+
+    def lock_busy(*args):
+        raise BlockingIOError("synthetic transient ledger lock")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox_fairness, "_remove", lock_busy)
+        with pytest.raises(RuntimeError, match="no durable offer"):
+            with reserve_gateway_inbox(paths, _payload("cancelled", "owner"), source="request"):
+                raise RuntimeError("no durable offer")
+    with inbox_fairness._connect(paths) as conn:
+        ticket, = conn.execute(
+            "SELECT ticket FROM inbox_reservations WHERE request_id='cancelled'"
+        ).fetchone()
+        conn.execute("UPDATE inbox_reservations SET probe_at=0 WHERE request_id='cancelled'")
+    assert write_gateway_request(paths, _payload("accepted", "owner")).exists()
+    assert ticket not in inbox_fairness._ABORTED_TICKETS
+
+
+def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    same = _payload("same", "owner")
+
+    with reserve_gateway_inbox(paths, same, source="request"):
+        with inbox_fairness._connect(paths) as conn:
+            stale, = conn.execute("SELECT ticket FROM inbox_reservations WHERE request_id='same'").fetchone()
+        assert write_gateway_request(paths, same).exists()
+        inbox_fairness._remove(paths, "same", stale)
+
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("different", "owner"))
+    assert refused.value.bound == "owner_count"
+
+
+def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path, monkeypatch):
+    import os
+
+    from agent_py_agent.agent.gateway_parts import inbox_fairness, recovery_pending_index
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(2, 2, 0, 0))
+    ensure_gateway_folders(paths)
+    born, second_at_gate, let_publish = threading.Event(), threading.Event(), threading.Event()
+    path = inbox_fairness._ledger(paths)
+    original_link = os.link
+    original_gate = recovery_pending_index.private_projection_connection
+
+    def hold_published_link(source, target, **options):
+        result = original_link(source, target, **options)
+        if os.path.basename(target) == path.name:
+            born.set()
+            assert let_publish.wait(2)
+        return result
+
+    def observe_gate(target, **options):
+        if target == path and born.is_set():
+            second_at_gate.set()
+        return original_gate(target, **options)
+
+    monkeypatch.setattr(os, "link", hold_published_link)
+    monkeypatch.setattr(recovery_pending_index, "private_projection_connection", observe_gate)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(write_gateway_request, paths, _payload("first", "owner"))
+        try:
+            assert born.wait(2)
+            assert path.lstat().st_nlink == 2
+            second = pool.submit(write_gateway_request, paths, _payload("second", "owner"))
+            assert second_at_gate.wait(2)
+        finally:
+            let_publish.set()
+        assert first.result(4).exists() and second.result(4).exists()
+    assert path.lstat().st_nlink == 1

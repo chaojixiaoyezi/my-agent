@@ -1,0 +1,207 @@
+"""持久就绪目录的领取、崩溃补偿和未来请求隔离。"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import io, request_worker
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.request_ready_index import (
+    pending_ready_change,
+    reconcile_ready_slice,
+    select_ready_requests,
+)
+from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import setup  # noqa: F401
+
+
+def _paths(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    request_worker.ensure_gateway_folders(paths)
+    return paths
+
+
+def _payload(name, *, due=0, **extra):
+    return {"id": name, "kind": "ask", "status": "pending", "user_id": name,
+            "created_at": 1.0, "not_before_at": due, **extra}
+
+
+def _write(path, payload):
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_discovery_keeps_opaque_cursor_and_repairs_interrupted_publication(tmp_path):
+    paths = _paths(tmp_path)
+    future = time.time() + 600
+    for i in range(400):
+        name = f"legacy-{i:04d}"
+        _write(paths.inbox / f"{name}.json", _payload(name, due=future))
+    assert reconcile_ready_slice(paths.inbox)
+    ready_path = paths.inbox / "ready.json"
+    with pytest.raises(RuntimeError, match="after rename"):
+        with pending_ready_change(ready_path, _payload("ready")):
+            _write(ready_path, _payload("ready"))
+            raise RuntimeError("after rename")
+    assert not select_ready_requests(paths.inbox).candidates
+    assert reconcile_ready_slice(paths.inbox)
+    assert [path for path, _ in select_ready_requests(paths.inbox).candidates] == [ready_path]
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    assert len(select_ready_requests(paths.inbox, now=future).candidates) == 128
+
+
+def test_old_future_predecessor_keeps_same_conversation_order_without_payload_read(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    future = time.time() + 600
+    conversation = {"canonical_user_id": "u", "channel": "local", "channel_conversation_id": "chat"}
+    predecessor = _payload("older", due=future, conversation=conversation, lease_epoch=1,
+                           pending_admission_attempt={"request_id": "older", "execution_attempt_id": "first", "lease_epoch": 1})
+    _write(paths.inbox / "older.json", predecessor)
+    _write(paths.inbox / "newer.json", _payload("newer", conversation=conversation))
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    opened = []
+    read_snapshot = io.read_json_snapshot
+
+    def track(path, **options):
+        opened.append(path.name)
+        return read_snapshot(path, **options)
+
+    monkeypatch.setattr(io, "read_json_snapshot", track)
+    page = select_ready_requests(paths.inbox, include_pins=True)
+    assert page.blocked_names == {"newer.json"}
+    assert opened == ["newer.json"]
+
+
+@pytest.mark.parametrize("count", [1_024, pytest.param(100_000, marks=pytest.mark.skipif(
+    os.environ.get("AGENT_L03_SCALE") != "1", reason="opt-in disk scale test"))])
+def test_one_ready_dispatch_reads_one_payload_at_future_scale(tmp_path, monkeypatch, count):
+    paths = _paths(tmp_path)
+    future = time.time() + 3_600
+    created = time.perf_counter()
+    for i in range(count):
+        name = f"future-{i:06d}"
+        _write(paths.inbox / f"{name}.json", _payload(name, due=future))
+    _write(paths.inbox / "selected.json", _payload("selected"))
+    census_start = time.perf_counter()
+    pages = 1
+    while reconcile_ready_slice(paths.inbox):
+        pages += 1
+        assert pages < count // 32
+    census = time.perf_counter() - census_start
+    opened = collections.Counter()
+    real_read = io.read_json_snapshot
+    original_claim_read = request_worker.claim_request
+
+    def track(path, **options):
+        if path.parent == paths.inbox:
+            opened[path.name] += 1
+        return real_read(path, **options)
+
+    claim_calls = []
+    locked_body_reads = collections.Counter()
+    original_read_bytes = Path.read_bytes
+
+    def track_body(path):
+        if path.parent == paths.inbox and path.suffix == ".json":
+            locked_body_reads[path.name] += 1
+        return original_read_bytes(path)
+
+    def real_claim(paths, path, **options):
+        claim_calls.append(path.name)
+        return original_claim_read(paths, path, **options)
+
+    monkeypatch.setattr(io, "read_json_snapshot", track)
+    monkeypatch.setattr(Path, "read_bytes", track_body)
+    monkeypatch.setattr(request_worker, "claim_request", real_claim)
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    submitted = []
+    started = time.perf_counter()
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(8, 32), lambda claim, _owner, _key: submitted.append(claim.request_id),
+        scan_gate=request_worker.GatewayInboxScanGate(),
+    ) == 1
+    elapsed = time.perf_counter() - started
+    assert submitted == ["selected"]
+    assert opened == {"selected.json": 1}
+    assert claim_calls == ["selected.json"]
+    assert locked_body_reads == {"selected.json": 1}
+    assert (paths.processing / "selected.json").is_file()
+    assert not (paths.inbox / "selected.json").exists()
+    print(f"L03 future={count} discovery_pages={pages} staging_s={census_start-created:.6f} discovery_s={census:.6f} "
+          f"dispatch_ms={elapsed*1000:.3f} selected_payload_reads={sum(opened.values())} "
+          f"future_payload_reads=0 canonical_claim_reads={sum(locked_body_reads.values())} canonical_claims={len(claim_calls)}")
+
+
+def test_worker_selects_only_own_due_route_and_preserves_original_authority(setup, monkeypatch):  # noqa: F811
+    from agent_py_agent.agent.gateway_parts import multiprocess_worker_dispatch as worker
+    from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import enqueue
+
+    current = setup.request
+    index = setup.frozen.launch.partition.index
+    due = enqueue(setup, current)
+    foreign = enqueue(setup, dict(current, id="l03-foreign", route={**current["route"], "worker": 1 - index}))
+    future = enqueue(setup, dict(current, id="l03-future", not_before_at=time.time() + 600))
+    while reconcile_ready_slice(setup.paths.inbox):
+        pass
+    opened = []
+    original_read = worker._read_locked_request
+
+    def track(path):
+        opened.append(path.name)
+        return original_read(path)
+
+    seen = []
+    def provider(context):
+        seen.append(context.request_id)
+        return {"id": context.request_id, "ok": True, "status": "done"}
+
+    monkeypatch.setattr(worker, "_read_locked_request", track)
+    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request", provider)
+    pump = worker.WorkerRequestPump(setup.frozen, setup.pool, 1)
+    try:
+        assert pump.poll() == 1
+    finally:
+        pump.close()
+    assert opened == [due.name]
+    assert seen == [due.stem]
+    assert setup.owners == [setup.owner]
+    assert foreign.is_file() and future.is_file()
+    assert (setup.paths.terminal / due.name).is_file()
+
+
+def test_sparse_owner_joins_ready_page_behind_hot_owner_prefix(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    for i in range(260):
+        name = f"hot-{i:04d}"
+        _write(paths.inbox / f"{name}.json", dict(_payload(name), user_id="hot"))
+    sparse = paths.inbox / "sparse.json"
+    _write(sparse, dict(_payload("sparse"), created_at=99.0))
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    captured = []
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(1, 2), lambda claim, _owner, _lane: captured.append(claim.request_id),
+        scan_gate=request_worker.GatewayInboxScanGate(),
+    ) == 2
+    assert captured == ["hot-0000", "sparse"]
+    assert (paths.processing / sparse.name).is_file()
+    assert (paths.inbox / "hot-0259.json").is_file()
+
+
+def test_published_due_requeues_keep_structured_wait_on_same_canonical_payload(tmp_path):
+    paths = _paths(tmp_path)
+    path = paths.processing / "retry.json"
+    payload = _payload("retry", due=time.time() + 600)
+    request_worker.mark_pending_retry_wait(payload, path)
+    assert payload["admission_wait_reason"] == "retry_backoff"
+    assert payload["admission_wait_count"] == 1
+    assert payload["admission_wait_at"] > 0
+    request_worker.mark_pending_retry_wait(payload, path)
+    assert payload["admission_wait_count"] == 1
