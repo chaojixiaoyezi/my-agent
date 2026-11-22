@@ -492,6 +492,10 @@ def bind_gateway_input_active_locked(
     )
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
     _write_active_turn_ref(paths, updated)
+    if updated.state == "active_pending":
+        from .request_event_hub import publish_request_wake
+
+        publish_request_wake(paths, target, "input")
     return updated
 
 

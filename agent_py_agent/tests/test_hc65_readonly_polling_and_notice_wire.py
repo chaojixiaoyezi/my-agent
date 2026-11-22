@@ -229,3 +229,38 @@ def test_client_session_list_reads_scoped_inflight_snapshot_under_writer(gateway
         assert status == 200 and result["ok"] and result["inflight_coverage"] == "complete", result
         assert any(row["thread_id"] == thread and row["active_request_id"] == request_id
                    for row in result["items"]), result
+
+
+def test_count_zero_active_binding_signals_only_after_published_receipt_and_ref(tmp_path):
+    from test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
+
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+        GatewayInputReceipt,
+        bind_gateway_input_active_locked,
+        read_gateway_input_receipt,
+        transport_turn_input_references,
+    )
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.request_event_hub import subscribe_request_wake
+
+    paths = gateway_paths_from_root(tmp_path)
+    request_id, turn_id = "input-commit", "original-turn"
+    receipt = GatewayInputReceipt.from_dict(_valid_receipt_dict(request_id, state="pending"))
+    observed = []
+
+    def wake():
+        current = read_gateway_input_receipt(paths, request_id, snapshot_only=True)
+        refs = transport_turn_input_references(paths, turn_id)
+        observed.append((current.state, current.target_turn_id, tuple(ref["request_id"] for ref in refs)))
+
+    unsubscribe = subscribe_request_wake(paths, turn_id, wake, kinds=("input",))
+    try:
+        with gateway_turn_transition(paths, request_id):
+            updated = bind_gateway_input_active_locked(
+                paths, receipt, target_turn_id=turn_id, guidance_dedupe_key=receipt.guidance_dedupe_key,
+            )
+        assert updated.state == "active_pending"
+        assert observed == [("active_pending", turn_id, (request_id,))]
+    finally:
+        unsubscribe()
