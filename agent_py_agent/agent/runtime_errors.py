@@ -308,8 +308,11 @@ def _sqlite_operational_report(exc: BaseException, *, context: str) -> dict[str,
     report = _report(exc, template, context=context)
     report["sqlite_operational_classification"] = classification
     if typed:
+        action = template.model_message
+        if retryable and exc.effect_scope == "projection_read":
+            action = "保留已有请求和工具回执，短暂退避后只重试同一投影读取。"
         report.update(reason=redact_diagnostic_text(exc.reason), retryable=retryable,
-                      effect_scope=exc.effect_scope, effect_outcome=exc.effect_outcome)
+                      effect_scope=exc.effect_scope, effect_outcome=exc.effect_outcome, next_action=action)
     recovery = getattr(exc, "runtime_db_recovery", None)
     native_code, native_name = getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None)
     if isinstance(recovery, dict):
