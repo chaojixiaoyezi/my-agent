@@ -480,8 +480,9 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
             refusal = initial
         if deadline <= _now():
             raise refusal from None
-    with (_CAPACITY.fifo_turn((path, "projection_directory") if directory_fds else path,
-                             deadline, refusal, cancellable=True),
+    lane = capacity_class()
+    wait_key = (path, lane, "projection_directory") if directory_fds else (path, lane)
+    with (_CAPACITY.fifo_turn(wait_key, deadline, refusal, cancellable=True),
           register_interrupt_callback(_CAPACITY.note_progress),
           register_cancellation_callback(_CAPACITY.note_progress)):
         while True:
@@ -883,7 +884,8 @@ class PooledSqlite:
         entry = cache.get(key)
         if entry is not None and self._reuse(registry, state, entry):
             return entry, True
-        queued_reason = _CAPACITY.waiter_refusal(self.path)
+        wait_key = self.path, capacity_class()
+        queued_reason = _CAPACITY.waiter_refusal(wait_key)
         if queued_reason is None:
             try:
                 return self._open_or_share(registry, state, cache, key, entry)
@@ -892,9 +894,10 @@ class PooledSqlite:
                     raise
                 refusal = error
         else:
-            refusal = RuntimeDatabaseDeferred(queued_reason)
+            refusal = RuntimeDatabaseDeferred(queued_reason, effect_scope="database_connection_admission",
+                                              effect_outcome="not_started")
         deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
-        with _CAPACITY.fifo_turn(self.path, deadline, refusal):
+        with _CAPACITY.fifo_turn(wait_key, deadline, refusal):
             while True:
                 sequence = _CAPACITY.progress()
                 try:
