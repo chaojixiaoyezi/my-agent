@@ -159,7 +159,13 @@ for module in sys.modules:
     def test_unknown_command_still_uses_full_parser(self) -> None:
         from agent_py_agent.cli.parser import _interactive_command
 
-        assert _interactive_command(["status"]) == ""
+        assert _interactive_command(["command-that-does-not-exist"]) == ""
+        assert _interactive_command(["timeline"]) == ""
+
+    def test_status_uses_builtin_read_only_route(self) -> None:
+        from agent_py_agent.cli.parser import _interactive_command
+
+        assert _interactive_command(["--config", "/tmp/config.yaml", "status", "--json"]) == "status"
 
     def test_main_bare_invocation_dispatches_lazy_chat_handler(self) -> None:
         from agent_py_agent.cli.parser import main

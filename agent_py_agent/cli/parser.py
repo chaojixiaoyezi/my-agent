@@ -178,11 +178,8 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# LLM: 预解析目录别名只为定位命令，不解释路径或签权；裸--dir启动仍走chat。
-# This pre-parser only recognizes the default fresh-chat route or explicit built-in
-# chat/resume structure. A bare invocation is the same fresh-session contract as `chat`; unknown
-# commands still fall through to the full parser without inspecting natural-language content.
-# 函数用途: 识别“直接运行 my-agent”以及显式 chat/resume，让普通 TUI 启动不加载全部管理命令。
+# 预解析只识别快速启动的内置命令。无命令仍为 chat，status 单独走只读诊断。
+# 目录参数和非内置命令由原解析器处理。
 def _interactive_command(argv: Sequence[str]) -> str:
     bootstrap = argparse.ArgumentParser(add_help=False)
     bootstrap.add_argument("--config")
