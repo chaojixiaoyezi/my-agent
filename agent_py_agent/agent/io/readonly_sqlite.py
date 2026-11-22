@@ -70,6 +70,25 @@ def _verify_sidefiles(path: Path) -> None:
         _regular_identity(path.with_name(path.name + suffix), require_owner=True)
 
 
+def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
+    """冷页需要精确文件版本；已有 WAL 由原生读事务固定提交快照。"""
+    observed = []
+    for leaf in (path, *(path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal'))):
+        identity = _regular_identity(leaf, require_owner=True)
+        info = leaf.lstat() if identity is not None else None
+        if info is not None and (info.st_dev, info.st_ino) != identity:
+            raise BlockingIOError(errno.EAGAIN, 'readonly SQLite file changed during observation')
+        observed.append(info)
+    main, wal, shm, journal = observed
+    if main is None:
+        raise FileNotFoundError(errno.ENOENT, 'readonly SQLite database is missing')
+    if journal is not None or (wal is None) != (shm is None):
+        raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL or journal coverage unavailable')
+    if wal is not None:
+        return False, tuple((item.st_dev, item.st_ino) for item in (main, wal, shm))
+    return True, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
+
+
 # LLM: 构造与复核共用同一信任门；仅以已打开FD收紧当前用户的.my-agent子树，不改普通私有组祖先。
 # 函数用途: 拒绝非可信属主和非sticky公共可写祖先，兼容当前用户的私有组目录。
 def _ensure_trusted_ancestor(descriptor, current_path: Path, parent_stat, *, read_only=False):
@@ -157,7 +176,8 @@ class ProjectionReadUnavailableError(OSError):
 
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
-                               require_private_directory: bool = True, timeout: float = 5.0):
+                               require_private_directory: bool = True, timeout: float = 5.0,
+                               stable_wal_snapshot: bool = False):
     from .sqlite_pool import (
         SQLITE_FDS_PER_CONNECTION_COUNT,
         physical_sqlite_close_confirmed,
@@ -180,16 +200,22 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             if identity is None:
                 raise FileNotFoundError(errno.ENOENT, 'readonly SQLite database is missing')
             _verify_sidefiles(path)
+            generation = _read_wal_generation(path) if stable_wal_snapshot else None
             verify()
             timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else timeout
-            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
-                                 timeout=timeout if blocking else 0.0)
+            uri = path.as_uri() + '?mode=ro'
+            if generation is not None and generation[0]:
+                uri += '&immutable=1'
+            options = {'cached_statements': 0} if stable_wal_snapshot else {}
+            db = sqlite3.connect(uri, uri=True, timeout=timeout if blocking else 0.0, **options)
             capacity.opened()
             try:
                 verify()
                 if _regular_identity(path, require_owner=True) != identity:
                     raise ValueError("projection identity changed during read")
                 _verify_sidefiles(path)
+                if generation is not None and _read_wal_generation(path) != generation:
+                    raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL generation changed before query')
                 # Schema与SQLite数值错误分类归领域读者；适配器不抢先执行SQL，避免越过原诊断入口。
                 try:
                     yield db
@@ -201,6 +227,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 if _regular_identity(path, require_owner=True) != identity:
                     raise ValueError("projection identity changed after read")
                 _verify_sidefiles(path)
+                if generation is not None and _read_wal_generation(path) != generation:
+                    raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL generation changed during query')
             finally:
                 try:
                     db.close()

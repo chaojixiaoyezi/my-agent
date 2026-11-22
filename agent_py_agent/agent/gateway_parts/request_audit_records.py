@@ -332,8 +332,8 @@ def _index_audit_page(index, query, *, window_only=False):
     import sqlite3
     import time
 
+    from ..io.readonly_sqlite import readonly_sqlite_connection
     from ..tooling.audit_lifecycle_topic import finite_number
-    from .recovery_pending_index import private_projection_connection
 
     _validate_query(query)
     entries, scanned, unreadable = [], 0, 0
@@ -360,7 +360,7 @@ def _index_audit_page(index, query, *, window_only=False):
     budget = {"bytes": 8 * 1024 * 1024}
     try:
         info = index.path.stat()
-        with private_projection_connection(index.path, read_only=True, blocking=False, deadline=deadline) as conn:
+        with readonly_sqlite_connection(index.path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as conn:
             conn.row_factory = sqlite3.Row
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
             conn.execute("BEGIN")

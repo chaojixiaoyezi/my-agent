@@ -171,9 +171,7 @@ def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path)
 
 
 def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_path):
-    from contextlib import closing
     from dataclasses import replace
-    from sqlite3 import connect
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.recovery import (
@@ -198,20 +196,17 @@ def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_p
         return {file.relative_to(paths.root): (file.stat().st_mtime_ns, file.stat().st_size)
                 for file in paths.root.rglob('*')}
 
-    # 已运行的原历史库持有正常 WAL 家族，审计不得在回执归档创建或修改任何文件。
-    with closing(connect(paths.root / 'history_index.sqlite3')) as source:
-        source.execute('SELECT 1 FROM history LIMIT 1').fetchone()
-        before = disk_state()
-        first = request_outcome_records(paths, query())
-        second = request_outcome_records(paths, query(cursor=first['next_cursor']))
-        ids = {row['request_id'] for page in (first, second) for row in page['entries']}
-        assert ids == {'r00000', 'r00001', 'r00002'}
-        for key in ids:
-            direct = request_outcome_records(paths, query(request_id=key))
-            assert direct['entries'][0]['source'] == 'terminal'
-            denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
-            assert denied['entries'] == []
-        assert disk_state() == before
+    before = disk_state()
+    first = request_outcome_records(paths, query())
+    second = request_outcome_records(paths, query(cursor=first['next_cursor']))
+    ids = {row['request_id'] for page in (first, second) for row in page['entries']}
+    assert ids == {'r00000', 'r00001', 'r00002'}
+    for key in ids:
+        direct = request_outcome_records(paths, query(request_id=key))
+        assert direct['entries'][0]['source'] == 'terminal'
+        denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
+        assert denied['entries'] == []
+    assert disk_state() == before
 
 def test_partition_rebuild_persists_a_bounded_checkpoint_until_final_publication(tmp_path, monkeypatch):
     from contextlib import closing
@@ -315,6 +310,67 @@ def test_exact_presence_never_opens_any_flat_or_monthly_body(tmp_path, monkeypat
     assert calls == []
     assert not archive.gateway_terminal_exists(paths, 'absent.json')
     assert calls == [('archive', 'receipts-manifest.json')]
+
+
+def test_audit_sqlite_cold_warm_and_missing_sidecar_never_birth_storage(tmp_path):
+    from contextlib import closing
+    from sqlite3 import connect
+
+    from agent_py_agent.agent.io.readonly_sqlite import (
+        ProjectionReadUnavailableError,
+        readonly_sqlite_connection,
+    )
+    from agent_py_agent.agent.io.sqlite_pool import connection_budget_snapshot
+
+    parent = tmp_path / 'nested' / 'private'
+    parent.mkdir(parents=True, mode=0o700)
+    index = parent / 'history.sqlite3'
+    wal = index.with_name(index.name + '-wal')
+    shm = index.with_name(index.name + '-shm')
+    with closing(connect(index)) as writer:
+        writer.execute('PRAGMA journal_mode=WAL').close()
+        writer.execute('CREATE TABLE history(body TEXT)').close()
+        writer.commit()
+        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
+        writer.execute("INSERT INTO history VALUES ('live WAL only')").close()
+        writer.commit()
+        assert wal.stat().st_size > 0 and shm.is_file()
+        source = wal.read_bytes()
+        with readonly_sqlite_connection(index, blocking=False, stable_wal_snapshot=True) as reader:
+            assert reader.execute('SELECT body FROM history').fetchall() == [('live WAL only',)]
+        assert wal.read_bytes() == source
+
+    assert not wal.exists() and not shm.exists()
+    watched = {(leaf.stat().st_dev, leaf.stat().st_ino) for leaf in (index, parent, parent.parent, tmp_path)}
+
+    def held_fds():
+        identified = set()
+        if os.path.isdir('/dev/fd'):
+            for name in os.listdir('/dev/fd'):
+                try:
+                    info = os.fstat(int(name))
+                except (ValueError, OSError):
+                    continue
+                if (info.st_dev, info.st_ino) in watched:
+                    identified.add(int(name))
+        return identified
+
+    # 真冷快照、WAL 不全、连接本身不存在三种结束路径都退回 SQLite 及父链资源。
+    before = held_fds()
+    capacity = connection_budget_snapshot()['fds']['pending_open_fds']
+    for _ in range(5):
+        with readonly_sqlite_connection(index, blocking=False, stable_wal_snapshot=True) as reader:
+            assert reader.execute('SELECT count(*) FROM history').fetchone() == (1,)
+        assert not wal.exists() and not shm.exists()
+        wal.write_bytes(source)
+        with pytest.raises(ProjectionReadUnavailableError):
+            with readonly_sqlite_connection(index, blocking=False, stable_wal_snapshot=True):
+                pytest.fail('缺 SHM 的活 WAL 不可降级为旧 immutable')
+        assert not shm.exists() and wal.read_bytes() == source
+        wal.unlink()
+    assert held_fds() == before
+    assert connection_budget_snapshot()['fds']['pending_open_fds'] == capacity
+    assert str(index) not in connection_budget_snapshot()['sqlite']['by_db']
 
 
 def test_disabled_policy_preserves_first_flat_publication_recovery(tmp_path, monkeypatch):
