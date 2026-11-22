@@ -244,12 +244,14 @@ def stage_capacity_changes(index, local, changes):
     workspace = index.workspace.resolve()
     if isinstance(index, _CapacityIndex):
         return None
-    directory = index.capacity_directory or _capacity_for_workspace(workspace)
+    directory = index.capacity_directory
     if directory is None and local.execute(
         "SELECT 1 FROM sqlite_master WHERE name='owner_capacity_binding' AND type='table'",
     ).fetchone():
         binding = local.execute("SELECT directory FROM owner_capacity_binding").fetchone()
         directory = Path(binding[0]) if binding else None
+    if directory is None:
+        directory = _capacity_for_workspace(workspace)
     if directory is None:
         return None
     project = str(workspace)
@@ -406,19 +408,19 @@ def _seed_project_capacity(projection, index):
     generation = _index_generation(index)
     with index.connect(write=True) as local, projection.connect(write=True) as db:
         _register_project(db, project, generation)
-        for run_id, token in db.execute(
+        intents = db.execute(
             "SELECT run_id,intent FROM occupancy WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, generation, _MIGRATION_PAGE),
-        ).fetchall():
+        ).fetchall()
+        for run_id, token in intents:
             row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
             _settle_run_intent(db, project, generation, run_id, token, row)
         complete, after_run = db.execute(
             "SELECT complete,after_run FROM projects WHERE path=?", (project,),
         ).fetchone()
-        if complete:
-            return True
-        if local.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
-            return False
+        more_intents = len(intents) == _MIGRATION_PAGE
+        if complete or local.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+            return more_intents
         if local.execute("SELECT 1 FROM inventory WHERE done=1 AND error_type!='' LIMIT 1").fetchone():
             # 旧的列表投影可隔离坏行，容量覆盖仍保留真实未知。
             raise OwnerCapacityUnavailable(f"项目 {index.workspace.parent.name} 有未核实的旧运行记录")
@@ -434,7 +436,7 @@ def _seed_project_capacity(projection, index):
         issue = "previous_generation_active_unconfirmed" if uncovered_prior and len(rows) < _MIGRATION_PAGE else ""
         db.execute("UPDATE projects SET complete=?,after_run=?,issue=? WHERE path=?",
                    (int(complete), rows[-1][0] if rows else after_run, issue, project))
-        return complete
+        return more_intents or len(rows) == _MIGRATION_PAGE
 
 
 def initialize_owner_capacity(service):
@@ -517,8 +519,8 @@ def _maintenance_pass(projection, after_project):
                 if report["errors"]:
                     _set_project_issue(projection, path, report["errors"][0]["error_type"])
                     continue
-            if not _seed_project_capacity(projection, service.run_index):
-                pending = True
+                pending |= not report["complete"] or bool(report["pending"])
+            pending |= _seed_project_capacity(projection, service.run_index)
         except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable,
                 SubagentRunIndexUnavailable) as error:
             _set_project_issue(projection, path, type(error).__name__)
@@ -619,7 +621,7 @@ def _reclaim_expired(directory, ledger, now):
         if len(set(run_ids)) != row["count"]:
             continue
         workspace = Path(row["workspace"])
-        if not workspace.is_dir():
+        if workspace.resolve() != workspace or not workspace.is_dir():
             continue
         with try_subagent_creation_guard(workspace) as acquired:
             if not acquired:
