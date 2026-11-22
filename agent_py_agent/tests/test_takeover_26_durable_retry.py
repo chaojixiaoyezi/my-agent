@@ -229,6 +229,8 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         with ExitStack() as stack:
             if lock_kind == "projection_index":
                 index = RecoveryPendingIndex(paths.root)
+                paths.terminal.mkdir(parents=True, exist_ok=True)
+                index.refresh("terminal", paths.terminal)
                 database = stack.enter_context(closing(sqlite3.connect(index.path)))
                 database.execute("BEGIN IMMEDIATE")
             elif lock_kind == "processing_json":
