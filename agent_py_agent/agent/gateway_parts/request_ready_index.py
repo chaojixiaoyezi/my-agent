@@ -30,6 +30,13 @@ def _database(inbox: Path) -> Path:
 
 
 def _initialize(db: sqlite3.Connection) -> None:
+    db.execute("PRAGMA journal_size_limit=1048576")
+    version, = db.execute("PRAGMA user_version").fetchone()
+    if version == 1:
+        return
+    if version != 0:
+        raise ValueError(f"unsupported Gateway ready schema version {version}")
+    db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("""CREATE TABLE IF NOT EXISTS requests(
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
@@ -61,6 +68,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL,
         dirty_after TEXT NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
+    db.execute("PRAGMA user_version=1")
 
 
 def _inbox_stamp(inbox: Path) -> str:
@@ -288,6 +296,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
             db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
                        (next_name, now if next_name else now + 30, *audit[:2]))
+            if covered and not next_name:
+                db.execute("PRAGMA incremental_vacuum(8)")
         if dirty_remain:
             dirty_after = dirty[-1][0] if len(dirty) == _PAGE else ""
             db.execute("UPDATE audit SET dirty_after=? WHERE id=1 AND dirty_after=?", (dirty_after, audit[2]))
