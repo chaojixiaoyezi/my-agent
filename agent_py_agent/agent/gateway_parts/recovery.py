@@ -2403,7 +2403,7 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, te
 
 # LLM: 仅当前原执行者明确返回可重排后调用；原T/P5与精确lease CAS保护原processing→pending，非终态不释放P3或改request ID。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
-def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0):
+def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False):
     from .queue_service import GatewayClaim
     from .request_binding import GatewayActiveTurnTransition
 
@@ -2418,13 +2418,13 @@ def requeue_current_processing_request(paths, claim, transition, *, not_before_a
         raise DataCorruptionError("current processing requeue identity is invalid")
     return transition("requeue", lambda: _requeue_current_processing_locked(paths, claim, not_before_at,
         preserve_priority=preserve_priority, deferred_reason=deferred_reason, conversation_store=conversation_store,
-        preserve_pin_identity=preserve_pin_identity, history_retry_limit=history_retry_limit))
+        preserve_pin_identity=preserve_pin_identity, history_retry_limit=history_retry_limit, lane_deferred=lane_deferred))
 
 
 
 # LLM: 原T已持有，transition已实读P5；再次核完整lease且不覆盖任何pending/terminal，异常不自动重放或制造释放回执。
 # 函数用途: 在精确执行代次仍一致时更新原运输状态并移动回pending。
-def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0):
+def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False):
     report = read_json_file_report(claim.path, context="gateway.recovery.current_requeue.read")
     fresh = report.payload
     if (report.load_error is not None or fresh.get("id") != claim.request_id
@@ -2446,7 +2446,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             return False
     retain_recovery_authority = False
     recovery = fresh.get("active_turn_recovery")
-    if (history_retry_limit and isinstance(recovery, dict)
+    if ((history_retry_limit or lane_deferred) and isinstance(recovery, dict)
             and recovery.get("cause") in ("provider_transient_resume", "gateway_restart",
                                          GATEWAY_SAFE_RESTART_CAUSE, "processing_lease_expired")
             and fresh.get("runtime_authority") is not None):
@@ -2464,13 +2464,14 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         binding = fresh.get("conversation_claim")
         if (not predecessor or predecessor["lease_epoch"] >= claim.lease_epoch
                 or authority["gateway_execution_attempt_id"] != predecessor["execution_attempt_id"]
-                or conversation_store is None or not isinstance(binding, dict)
+                or (conversation_store is None and not lane_deferred) or not isinstance(binding, dict)
                 or binding.get("schema_version") != "gateway_conversation_claim.v1"
                 or binding.get("request_id") != claim.request_id or binding.get("task_id") != f"gateway:{claim.request_id}"
                 or not isinstance(binding.get("thread_id"), str) or not binding["thread_id"].strip()):
             raise GatewayHistoryRecoveryProofUnavailable("原回合的执行代次、运行身份或会话绑定无法核对。")
         # 历史准备尚未创建新的 RuntimeDB 执行，只更换运输租约。保留原运行和原线程见证。
-        retain_recovery_authority = preserve_pin_identity = True
+        retain_recovery_authority = True
+        preserve_pin_identity = preserve_pin_identity or bool(history_retry_limit)
     if conversation_store is not None:
         # ask 的 pinned lane 原由终态收尾；准备回队先按原thread/task绑定释放，不能只删引用让下一片等待TTL。
         _finish_gateway_conversation_claim(fresh, claim.request_id, conversation_store, release_pin=False)

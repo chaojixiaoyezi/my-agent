@@ -1953,7 +1953,7 @@ def _requeue_lane_deferred(context, paths, deferred):
         paths, claim, transition, not_before_at=time.time() + GATEWAY_LANE_DEFER_SECONDS, preserve_priority=True,
         deferred_reason=f"{deferred.error_code}:{deferred.reason}",
         conversation_store=None if own_holder else context.agent.conversation_store,
-        preserve_pin_identity=deferred.reason != "conversation_pinned")
+        preserve_pin_identity=deferred.reason != "conversation_pinned", lane_deferred=True)
     if requeued:
         _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
     return requeued
