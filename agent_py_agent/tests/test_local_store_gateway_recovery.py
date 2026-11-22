@@ -231,6 +231,7 @@ def test_gateway_startup_requeued_request_does_not_block_fresh_pending():
             "request_id": "gwreq-old",
             "dead_execution_attempt_id": "",
             "requeued_at": old_payload["requeued_at"],
+            "first_eligible_at": old_payload["not_before_at"],
             "cause": "gateway_restart",
             "unplanned_resume_count": 1,
             "provider_resume_count": 0,
