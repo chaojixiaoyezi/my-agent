@@ -223,25 +223,51 @@ def promotion_resources(tmp_path):
     return service, quota, door
 
 
-def test_original_locks_hold_across_same_sync_embedding_outside_root(tmp_path):
+def test_promotion_holds_original_locks_and_quota_embedding_runs_in_maintenance(tmp_path, monkeypatch):
+    from agent_py_agent.agent.retrieval.text_vector_cache import index_text
+
     service, quota, door = promotion_resources(tmp_path)
-    seen = []
+    memory = service.long_term
+    candidate_path = service.candidates.path.resolve()
+    quota_lock = json_io._path_lock(quota._lock_anchor)
+    writes, embeds = [], []
+    apply_batch = memory.apply_batch
+
+    def observe_formal_commit(operations, *, _admission=None):
+        assert not door.inside
+        assert candidate_path in locks._OWNED.paths
+        assert quota_lock.lock.locked()
+        assert _admission.enabled and _admission._enforcer is quota
+        committed = apply_batch(operations, _admission=_admission)
+        assert candidate_path in locks._OWNED.paths and quota_lock.lock.locked()
+        writes.extend(record.entry_id for record in committed)
+        return committed
+
     class Embedder:
         protocol = "openai_compatible_embeddings"
         model = "j1-offline"
         api_base = "https://embedding.example.invalid/v1"
         dim = 2
+
         def embed(self, texts):
-            assert not door.inside
-            assert service.candidates.path.resolve() in locks._OWNED.paths
-            assert json_io._path_lock(quota._lock_anchor).lock.locked()
-            seen.extend(texts)
+            embeds.append((list(texts), door.inside, candidate_path in locks._OWNED.paths, quota_lock.lock.locked()))
             return [[1.0, 0.0] for _ in texts]
-    service.long_term._embedder = Embedder()
-    service.long_term._vector_identity = embedding_identity("j1-offline", service.long_term._embedder)
+
+    monkeypatch.setattr(memory, "apply_batch", observe_formal_commit)
+    memory._embedder = Embedder()
+    memory._vector_identity = embedding_identity("j1-offline", memory._embedder)
     with commits.global_write_commit_scope(door):
-        saved = remember_explicit(ExplicitRememberServices(service.candidates, service, service.long_term), "明确记忆事实")
-    assert seen == ["明确记忆事实"] and saved.content == "明确记忆事实"
+        saved = remember_explicit(ExplicitRememberServices(service.candidates, service, memory), "明确记忆事实")
+        assert writes == [saved.entry_id] and saved.content == "明确记忆事实"
+        assert not embeds
+        assert saved._extra_fields["vector_projection"] == memory._vector_obligation(saved)
+        assert not memory._vector_store().stored_vectors([saved.entry_id])
+        memory.index_all()
+        memory.index_all()
+
+    text = index_text(saved.content, saved.attributes)
+    assert embeds == [([text], False, False, False)]
+    assert memory._vector_store().stored_vectors([saved.entry_id])[saved.entry_id] == ([1.0, 0.0], text)
 
 
 @pytest.mark.parametrize("error_type", ERRORS)
