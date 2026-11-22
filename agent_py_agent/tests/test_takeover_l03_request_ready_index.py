@@ -215,3 +215,76 @@ def test_published_due_requeues_keep_structured_wait_on_same_canonical_payload(t
     assert payload["admission_wait_at"] > 0
     request_worker.mark_pending_retry_wait(payload, path)
     assert payload["admission_wait_count"] == 1
+
+
+def test_discovery_wait_writer_cannot_restore_claimed_count0_request(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.gateway_parts import queue_service
+
+    paths = _paths(tmp_path)
+    pending = paths.inbox / "legacy-retry.json"
+    due = time.time() + 1
+    _write(pending, _payload(pending.stem, due=due))
+    discovered, before_move, writer_ready, moved, run_writer, run_move, resume_write = (Event() for _ in range(7))
+    move = queue_service.move_pending_request
+    update = io._updated_json_dict
+    turn = request_worker.gateway_turn_transition
+    submitted = []
+
+    def after_discovery(path, payload):
+        discovered.set()
+        assert run_writer.wait(5)
+        request_worker.record_discovered_ready_retry(paths, path, payload)
+
+    def wait_before_move(source, target, *args):
+        if source == pending:
+            before_move.set()
+            assert run_move.wait(5)
+        result = move(source, target, *args)
+        if source == pending:
+            moved.set()
+        return result
+
+    def trace_update(updater, payload):
+        updated = update(updater, payload)
+        if updated.get("admission_wait_reason") == "retry_backoff":
+            writer_ready.set()
+            assert resume_write.wait(5)
+        return updated
+
+    def trace_turn(*args, **kwargs):
+        writer_ready.set()
+        return turn(*args, **kwargs)
+
+    monkeypatch.setattr(queue_service, "move_pending_request", wait_before_move)
+    monkeypatch.setattr(io, "_updated_json_dict", trace_update)
+    monkeypatch.setattr(request_worker, "gateway_turn_transition", trace_turn)
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    monkeypatch.setattr(request_worker, "GATEWAY_DISPATCH_LOCK_WAIT_SECONDS", 5)
+    scan_gate = request_worker.GatewayInboxScanGate()
+    scan_gate.ready_reconcile_in_background = True
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        maintenance = pool.submit(reconcile_ready_slice, paths.inbox, discovered_future=after_discovery)
+        try:
+            assert discovered.wait(5)
+            Event().wait(max(0, due - time.time()) + 0.01)
+            dispatch = pool.submit(
+                request_worker.dispatch_pending_requests, paths, request_worker.AdmissionLimits(1, 2),
+                lambda claim, *_: submitted.append(claim), scan_gate,
+            )
+            assert before_move.wait(5)
+            run_writer.set()
+            assert writer_ready.wait(5)
+            run_move.set()
+            assert moved.wait(5)
+        finally:
+            for event in (run_writer, run_move, resume_write):
+                event.set()
+        maintenance.result(timeout=5)
+        assert dispatch.result(timeout=5) == 1
+    assert len(submitted) == 1
+    assert submitted[0].lease_epoch == 1
+    assert submitted[0].path.is_file()
+    assert not pending.exists()
