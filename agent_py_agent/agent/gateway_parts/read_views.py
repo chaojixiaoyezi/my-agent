@@ -103,12 +103,13 @@ class ReadView:
     # 函数用途: 返回 (快照或 None, 视图元数据)。
     def read(self, scope: str, build: Callable[[], tuple[Any, str]], *, stamp: Callable[[], object] | None = None,
              reader: str | None = None, owner: str = '', wait_first: bool = True,
-             wait_fresh_seconds: float = 0.0) -> tuple[ViewSnapshot | None, dict[str, object]]:
+             wait_fresh_seconds: float = 0.0,
+             first_wait_seconds: float = READ_VIEW_FIRST_WAIT_SECONDS) -> tuple[ViewSnapshot | None, dict[str, object]]:
         entry = self._scope(scope, build, stamp, owner=owner)
         snapshot = entry.snapshot
         if snapshot is None:
             snapshot = self._kick_and_wait(entry, lambda current: current is not None,
-                                           READ_VIEW_FIRST_WAIT_SECONDS if wait_first else 0.0)
+                                           first_wait_seconds if wait_first else 0.0)
             if snapshot is None:
                 state = "unavailable" if entry.last_error else "initializing"
                 meta = {"generation": 0, "applied_seq": 0, "published_at": 0.0, "coverage": "unknown", "state": state}
@@ -161,14 +162,27 @@ class ReadView:
             for key, entry in self._scopes.items():
                 if key.startswith(prefix):
                     entry.write_seq = self._seq
-            if writer:
-                _, references = self._writers.get((owner, writer), (0, ()))
-                if reference and reference not in references:
-                    references = (*references[-99:], reference)
-                self._writers[owner, writer] = self._seq, references
-                self._writers.move_to_end((owner, writer))
-                while len(self._writers) > READ_VIEW_WRITER_MAX_ENTRIES:
-                    self._writers.popitem(last=False)
+            self._record_writer_locked(owner, writer, reference)
+
+    def note_scope_write(self, scope: str, *, owner: str = '', reference: str = '') -> None:
+        """原确认写口推进单一已知范围。重复观察同一个确认不再推水位。"""
+        with self._lock:
+            if reference and reference in self._writers.get((owner, scope), (0, ()))[1]:
+                return
+            self._seq += 1
+            if (entry := self._scopes.get(scope)) is not None:
+                entry.write_seq = self._seq
+            self._record_writer_locked(owner, scope, reference)
+
+    def _record_writer_locked(self, owner, writer, reference):
+        if writer:
+            _, references = self._writers.get((owner, writer), (0, ()))
+            if reference and reference not in references:
+                references = (*references[-99:], reference)
+            self._writers[owner, writer] = self._seq, references
+            self._writers.move_to_end((owner, writer))
+            while len(self._writers) > READ_VIEW_WRITER_MAX_ENTRIES:
+                self._writers.popitem(last=False)
 
     # 函数用途: 读者需要看到的最小写序号（读己之写）；未知读者为 0。
     def _writer_seq(self, owner: str, reader: str | None) -> int:

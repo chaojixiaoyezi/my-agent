@@ -55,6 +55,10 @@ def _handle_coordinator_input(handler, server, request):
 
         prompt_queued(server, receipt.prepared_request)
     source.require_original()
+    if receipt.state == 'queued':
+        from .conversation_status_view import note_accepted_conversation_status_input
+
+        note_accepted_conversation_status_input(server, receipt.prepared_request)
     handler._send_json(202, {**inputs.gateway_input_status_payload(receipt), **wait})
 
 

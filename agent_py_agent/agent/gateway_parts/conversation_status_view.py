@@ -6,6 +6,7 @@ import threading
 from functools import partial
 
 from ..command_catalog import COMMAND_INDEX, CommandAccessContext, command_access_error
+from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
 from ..user_space.owner_resolver import OwnerIdentity
@@ -15,10 +16,14 @@ from .control_service import (
     build_gateway_status_snapshot,
 )
 from .read_views import ReadView, directory_stamp, get_gateway_read_view, register_gateway_read_view
+from .request_owner_binding import frozen_request_owner
 from .request_worker import _resolve_request_owner_from_config, private_channel_identity
 
 _VIEW_INIT_LOCK = threading.Lock()
 _VIEW_INTERVAL_SECONDS = 2.0
+_FIRST_STATUS_WAIT_SECONDS = 1.0
+_ACCEPTED_INPUT_REFERENCE_PREFIX = "input:"
+_STATUS_INPUT_POINT_READ_MAX_ENTRIES = 8
 
 
 def is_snapshot_conversation_control(command) -> bool:
@@ -49,13 +54,27 @@ def note_conversation_status_stop(paths, scope, *, reference: str = "") -> None:
     view = get_gateway_read_view(paths, "conversation_status")
     if view is not None:
         owner_key, key = _scope_key(scope, scope.resolved_owner)
-        if not reference:
-            view.note_write(key, writer=key, owner=owner_key)
-            return
-        # 同一回执可能由 POST 重放和 GET 并发观察。共享 Gate 使查重与记忆发表相邻。
-        with _VIEW_INIT_LOCK:
-            if reference not in view.write_references(owner_key, key)[1]:
-                view.note_write(key, writer=key, owner=owner_key, reference=reference)
+        view.note_scope_write(key, owner=owner_key, reference=reference)
+
+
+def note_accepted_conversation_status_input(server, payload: dict) -> None:
+    """原输入写端确认排队后，只记可复核的原请求引用；不启动代写或加载 owner。"""
+    request_id = payload.get("id")
+    conversation = payload.get("conversation")
+    if payload.get("kind") != "ask" or not is_opaque_id(request_id, kind="request_id") or type(conversation) is not dict:
+        return
+    channel, actor, session = (conversation.get(field) for field in (
+        "channel", "channel_user_id", "channel_conversation_id",
+    ))
+    if not all(type(item) is str and item for item in (channel, actor, session)) or payload.get("user_id") != actor:
+        return
+    try:
+        owner = frozen_request_owner(payload)
+    except (DataCorruptionError, ValueError):
+        return
+    if owner is not None:
+        owner_key, key = _scope_key(GatewayControlScope(actor, channel, session), owner)
+        _view(server).note_scope_write(key, owner=owner_key, reference=_ACCEPTED_INPUT_REFERENCE_PREFIX + request_id)
 
 
 def note_completed_conversation_status_stop(paths, receipt) -> None:
@@ -97,17 +116,27 @@ def read_snapshot_conversation_control(server, scope) -> dict:
     paths = server.paths
     view_scope = GatewayControlScope(scope.user_id, scope.channel, scope.conversation_id)
     view = _view(server)
+
+    def build():
+        refs = view.write_references(owner_key, key)[1]
+        request_ids = tuple(ref.removeprefix(_ACCEPTED_INPUT_REFERENCE_PREFIX)
+                            for ref in refs if ref.startswith(_ACCEPTED_INPUT_REFERENCE_PREFIX))
+        return build_gateway_status_snapshot(
+            paths, view_scope, config, home_root, owner, request_ids[-_STATUS_INPUT_POINT_READ_MAX_ENTRIES:],
+        )
+
     snapshot, meta = view.read(
-        key, partial(build_gateway_status_snapshot, paths, view_scope, config, home_root, owner),
+        key, build, first_wait_seconds=_FIRST_STATUS_WAIT_SECONDS,
         stamp=partial(directory_stamp, paths.inbox, paths.processing), owner=owner_key, reader=key,
     )
-    if snapshot is None:
+    required = view.write_references(owner_key, key)[0]
+    if snapshot is None and not required:
         result = _unavailable(
             "CONVERSATION_STATUS_SNAPSHOT_PENDING", "当前会话状态尚未发布，稍后重新查询。",
         )
-    elif snapshot.applied_seq < view.write_references(owner_key, key)[0]:
+    elif snapshot is None or snapshot.applied_seq < required:
         result = _unavailable(
-            "CONVERSATION_STATUS_WRITE_PENDING", "本会话的停止已记录，状态快照尚待刷新，请重新查询。",
+            "CONVERSATION_STATUS_WRITE_PENDING", "本会话已有确认提交，状态快照尚待刷新。请重新查询同一会话。",
         )
     else:
         result = snapshot.data
