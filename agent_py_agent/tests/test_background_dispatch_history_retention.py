@@ -1,6 +1,6 @@
-from contextlib import contextmanager
 import subprocess
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from agent_py_agent.agent.agent_core.orchestration.background import dispatch
