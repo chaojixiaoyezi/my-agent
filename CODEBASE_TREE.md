@@ -1,6 +1,6 @@
 ## 2026-11-21 X 高并发新增模块
 
-以原高并发基线 `c45e1eb4c` 至集成候选 `bf667999b` 的新增维护模块为准。
+以原高并发基线 `c45e1eb4c` 至集成候选 `f9456cce5` 的新增维护模块为准。
 
 ```text
 agent_py_agent/agent/
@@ -11,6 +11,7 @@ agent_py_agent/agent/
 |-- gateway_parts/
 |   |-- conversation_status_view.py                          # 生成带作用域的会话状态只读投影
 |   |-- durable_commit.py                                   # 受理和终态的文件同步及 Darwin 介质屏障
+|   |-- gateway_history_restore.py                          # 从规范导出和已确认终态有界重建历史投影
 |   |-- inbox_fairness.py                                   # 待领请求按 owner 和全局额度预约，各车道轮转
 |   |-- process_lease.py                                    # 用原进程心跳和领取代次判断请求续租有效性
 |   |-- read_views.py                                        # 组装 Gateway 公开读取视图
