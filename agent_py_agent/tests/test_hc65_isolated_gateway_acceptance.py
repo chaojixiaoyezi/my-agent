@@ -54,7 +54,7 @@ def _command(*args):
 def _child(command, directory, *, stdin=None, stdout=None, env, name):
     with (directory / f"{name}.log").open("wb") as log:
         process = subprocess.Popen(
-            command, cwd=directory, env=env, start_new_session=True,
+            command, cwd=directory, env=env, close_fds=True, start_new_session=True,
             stdin=subprocess.DEVNULL if stdin is None else stdin,
             stdout=log if stdout is None else stdout, stderr=subprocess.STDOUT,
         )
@@ -350,13 +350,29 @@ def test_original_create_subagents_over_mixed_owner_roots(evidence):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.agent.subagents.model_task import SubAgentTask
+    from agent_py_agent.agent.subagents.services.persistence import owner_capacity
+    from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 
     agent_home = evidence / "subagent-home"
-    workspaces = [evidence / project for project in ("active-project", "new-project")]
-    for root in workspaces:
-        root.mkdir(mode=0o700)
+    roots = agent_home / "owners" / "local" / "main" / "workspace" / "runtime" / "workspaces"
+    lock_only = roots / "lock-only-project" / "subagents"
+    lock_only.mkdir(mode=0o700, parents=True)
+    (lock_only / ".create-subagents.guard.lock").touch(mode=0o600)
+    legacy_paths = []
+    for run_id, state in (("legacy-active", "RUNNING"), ("legacy-closed", "DONE")):
+        path = roots / "legacy-project" / "subagents" / run_id / "task.json"
+        path.parent.mkdir(mode=0o700, parents=True)
+        path.write_text(json.dumps(asdict(SubAgentTask(
+            id=run_id, goal="早期子代理记录", thought="", plan=[],
+            root_id="legacy-root", parent_id="legacy-root", status=state,
+        ))))
+        legacy_paths.append(path)
+    assert not (lock_only / ".run-index.sqlite3").exists()
+
     agents = []
-    for root in workspaces:
+    for project in ("active-project", "new-project"):
+        root = evidence / project
+        root.mkdir(mode=0o700)
         config = AgentConfig(
             model_backend="echo", max_subagents=100, subagent_hierarchy_max_children_per_tool_call=0,
             my_agent_home=str(agent_home), access_mode="full-access", enable_self_learning=False,
@@ -375,43 +391,33 @@ def test_original_create_subagents_over_mixed_owner_roots(evidence):
                error_code=result.error_code, effect_outcome=result.effect_outcome, output=result.output)
         return result
 
-    assert create(active, "已经正式登记的活跃工作").ok
-    roots = active.subagents.workspace.parent.parent
-    legacy = roots / "legacy-project" / "subagents" / "legacy-active"
-    lock_only = roots / "lock-only-project" / "subagents"
-    legacy.mkdir(mode=0o700, parents=True)
-    lock_only.mkdir(mode=0o700, parents=True)
-    legacy_path = legacy / "task.json"
-    legacy_path.write_text(json.dumps(asdict(SubAgentTask(
-        id="legacy-active", goal="早期活跃记录", thought="", plan=[],
-        root_id="legacy-active", status="RUNNING",
-    ))))
-    (lock_only / "creation.lock").touch(mode=0o600)
-    assert not (legacy.parent / ".run-index.sqlite3").exists()
-    refused = create(requester, "试图超额的第一项", "试图超额的第二项")
+    refused = create(requester, "冷覆盖第一项", "冷覆盖第二项", "冷覆盖第三项")
     assert not refused.ok and refused.effect_outcome == "not_started"
     assert refused.error_code in {"SUBAGENT_CAPACITY_EXCEEDED", "SUBAGENT_CAPACITY_UNAVAILABLE"}
-
-    from agent_py_agent.agent.subagents.services.persistence import owner_capacity
-    from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 
     assert hasattr(owner_capacity, "maintain_owner_capacity"), "基线没有正式 owner 容量维护入口"
     owner_capacity.maintain_owner_capacity(requester.subagents)
 
     def covered():
-        try:
-            count = owner_capacity.owner_active_count(requester.subagents)
-        except owner_capacity.OwnerCapacityUnavailable:
-            return None
-        assert count == 2, count
+        counts = []
+        for agent in agents:
+            try:
+                counts.append(owner_capacity.owner_active_count(agent.subagents))
+            except owner_capacity.OwnerCapacityUnavailable:
+                return None
+        assert counts == [1, 1], counts
         return SubagentRunIndex(lock_only, read_only=True).readiness()["complete"]
 
     _wait_until(covered, timeout=30)
+    _event(evidence, event="owner_coverage", legacy_active=1, legacy_closed=1, lock_only=1)
+    assert create(active, "已经正式登记的活跃工作").ok
+    refused = create(requester, "试图超额的第一项", "试图超额的第二项")
+    assert refused.error_code == "SUBAGENT_CAPACITY_EXCEEDED" and refused.effect_outcome == "not_started"
     assert create(requester, "使用应保留的最后一席").ok
     overflow = create(active, "超额追加")
     assert not overflow.ok and overflow.error_code == "SUBAGENT_CAPACITY_EXCEEDED"
     assert overflow.effect_outcome == "not_started"
-    assert legacy_path.is_file()
+    assert all(path.is_file() for path in legacy_paths)
 
 
 def test_gateway_term_with_real_inflight_request(gateway, evidence):
