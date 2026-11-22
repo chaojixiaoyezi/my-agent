@@ -322,6 +322,28 @@ def _current_process_lane_registered(data: dict[str, Any]) -> bool:
     return not claim_id or is_interruptible_registered(conversation_claim_interrupt_name(claim_id))
 
 
+def _lane_exit_matches_claim(data: dict) -> bool:
+    receipt = data.get("lane_exit")
+    owner = data.get("owner_process")
+    if not isinstance(receipt, dict) or not isinstance(owner, dict) or not data.get("claim_id"):
+        return False
+    recorded = receipt.get("owner_process")
+    return (
+        receipt.get("claim_id") == data["claim_id"] and isinstance(recorded, dict)
+        and isinstance(owner.get("host_id"), str) and bool(owner["host_id"])
+        and type(owner.get("pid")) is int and owner["pid"] > 0
+        and type(owner.get("start_time")) in (int, str) and owner["start_time"] != ""
+        and recorded == owner
+        and all(type(recorded.get(key)) is type(owner.get(key)) for key in ("pid", "start_time", "host_id"))
+    )
+
+
+def _lane_exit_confirmed(data: dict) -> bool:
+    return _lane_exit_matches_claim(data) and (
+        not _is_current_process_identity(data["owner_process"]) or not _current_process_lane_registered(data)
+    )
+
+
 # LLM: Serialize each claim in the owner store; death/TTL cannot transfer recoverable foreground
 # ownership to another task. Terminal cleanup is exact-task CAS, not a directory or quality lock.
 # 类用途: 管理前后台共用执行租约，确保重启恢复和请求结束都能正确交接。
@@ -408,7 +430,7 @@ class ClaimStore:
         if data.get("recover_same_task_only") is True and _is_gateway_claim(data):
             holder_live = (
                 not data.get("claim_id")
-                or (data.get("lane_exited_claim_id") != data["claim_id"] and owner_live is not False)
+                or (not _lane_exit_confirmed(data) and owner_live is not False)
             )
         elif float_value(data.get("expires_at")) <= current:
             holder_live = self._expired_running_claim_holder_live(data, owner_live)
@@ -477,7 +499,7 @@ class ClaimStore:
                 transfer = _claim_transfer_receipt(data, claim, request.get("claim_transfer"))
                 if transfer is not None:
                     old_owner = data.get("owner_process")
-                    exited = data.get("lane_exited_claim_id") == data["claim_id"]
+                    exited = _lane_exit_confirmed(data)
                     dead = not exited and _safe_process_identity_is_live(old_owner) is False
                     if exited or dead:
                         return accept(data, "same_task_released" if exited else "owner_process_stale", transfer)
@@ -594,7 +616,7 @@ class ClaimStore:
             if (
                 str(data.get("claim_id") or "") != str(claim_id or "")
                 or str(data.get("status") or "") != "running"
-                or data.get("lane_exited_claim_id") == claim_id
+                or _lane_exit_matches_claim(data)
             ):
                 renewed = False
                 return data
@@ -628,10 +650,10 @@ class ClaimStore:
                     or data.get("status") != "running" or data.get("recover_same_task_only") is not True
                     or not _is_current_process_identity(data.get("owner_process"))
                     or _current_process_lane_registered(data)
-                    or data.get("lane_exited_claim_id") == claim_id):
+                    or _lane_exit_matches_claim(data)):
                 return data
             recorded = True
-            return {**data, "lane_exited_claim_id": claim_id}
+            return {**data, "lane_exit": {"claim_id": claim_id, "owner_process": data["owner_process"]}}
 
         try:
             update_json_file_atomic(path, record, require_existing=True)
