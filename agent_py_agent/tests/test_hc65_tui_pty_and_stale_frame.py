@@ -331,3 +331,77 @@ def test_long_stream_metrics_advance_with_bounded_live_cache():
     for index in range(30):
         cache.render(replace(block, block_id=f"other-stream-{index}"), context)
     assert len(cache._live_last_key) == len(cache._live_last_at) <= cache.stats().entries <= 2
+
+
+def test_approval_heartbeat_cadence_and_failure_leave_notice_read_healthy(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation.agent_tool_approval import (
+        AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS,
+    )
+    from agent_py_agent.cli.chat_parts import tui_threading as polling
+
+    interval = AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS / 2
+    frames = [(0, False, 0), (0.5, False, 0), (1, True, 0), (1.5, True, 0),
+              (interval + 0.9, True, 0), (interval + 1, True, 0), (interval + 1.25, True, 1)]
+    index = [0]
+    events = []
+    health = []
+
+    def instant():
+        return frames[index[0]][0]
+
+    def renew(session):
+        events.append(("renew", instant(), session))
+        if instant() == 0:
+            raise TimeoutError
+        return {"ok": True, "state": "renewed"}
+
+    def consume(*args, **kwargs):
+        events.append(("read", instant(), args[1]))
+        return True
+
+    runtime = SimpleNamespace(
+        conversation_reset_generation=0,
+        has_active_background_task=lambda: frames[index[0]][1],
+        publish_background_sync_status=lambda *, ok: health.append(ok),
+    )
+
+    def wait(_delay):
+        index[0] += 1
+        if index[0] >= len(frames):
+            return True
+        runtime.conversation_reset_generation = frames[index[0]][2]
+        return False
+
+    agent = SimpleNamespace(renew_agent_approval_consumer=renew, request_background_notices=lambda: None)
+    stop = SimpleNamespace(is_set=lambda: False, wait=wait)
+    monkeypatch.setattr(polling.time, "monotonic", instant)
+    monkeypatch.setattr(polling, "_consume_background_notices", consume)
+    polling._background_notice_loop(stop, agent, "approval-scope", runtime, [None])
+
+    assert events[0:2] == [("renew", 0, "approval-scope"), ("read", 0, "approval-scope")]
+    assert [when for kind, when, _ in events if kind == "renew"] == [0, 1, interval + 1, interval + 1.25]
+    assert [when for kind, when, _ in events if kind == "read"] == [frame[0] for frame in frames]
+    assert health == [True] * len(frames)
+
+
+def test_embedded_approval_projection_is_readonly_and_renews_separately(isolated_gateway):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation import agent_tool_approval as approval
+    from agent_py_agent.cli.chat_parts import tui_threading as polling
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    agent = isolated_gateway
+    binding = (0, "captured-thread", "captured-root")
+    directory = approval._approval_root(agent, binding[2])
+    view = SimpleNamespace(workspace_task_id=binding[2])
+    runtime = TuiRuntime("embedded-approval")
+    publish = polling._prepare_local_agent_permissions(agent, view, runtime)
+    assert callable(publish)
+    publish()
+    assert not directory.exists()
+
+    polling._renew_local_approval_consumer(polling._ApprovalConsumerHeartbeat(), binding, True, agent)
+    assert approval._consumer_seen_at(directory, binding[2]) > 0

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import re
 import threading
 import time
@@ -64,6 +65,7 @@ class _BackgroundPollReport:
     binding_state: str = "unavailable"
     failure_kind: str = "corrupt_or_unknown"
     thread_id: str | None = None
+    approval_root_task_id: str = ""
     http_status: int = 0
     source: str = ""
     reason: str = ""
@@ -315,6 +317,36 @@ class _NoticeWarnDebounce:
         )
 
 
+class _ApprovalConsumerHeartbeat:
+    """每个 TUI 只跟踪当前已确认绑定的续期时钟。"""
+
+    def __init__(self) -> None:
+        from ...agent.conversation.agent_tool_approval import (
+            AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS,
+        )
+
+        self.interval = AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS / 2
+        self.binding = None
+        self.active = False
+        self.renew_at = 0.0
+
+    def renew(self, binding: tuple, active: bool, send: Callable[[], object]) -> None:
+        now = time.monotonic()
+        became_active = active and not self.active
+        self.active = active
+        if self.binding == binding and not became_active and now < self.renew_at:
+            return
+        self.binding = binding
+        self.renew_at = now + self.interval
+        try:
+            result = send()
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).debug("审批接收端续租未确认：%s", type(exc).__name__)
+            return
+        if isinstance(result, Mapping) and result.get("ok") is not True:
+            logging.getLogger(__name__).debug("审批接收端续租未确认，HTTP %s", result.get("http_status", 0))
+
+
 # LLM: 原stop与显示事件必须都能打断等待；单个daemon只阻塞原stop.wait，不周期轮询、不修改共享stop的set方法。
 # 类用途: 合并停止、导航与显示唤醒，安静时不新增定时CPU唤醒。
 class _WakeableStop:
@@ -451,9 +483,12 @@ class _NoticeRefreshWake:
 # 函数用途: 为原通知轮询接上交互唤醒并保证退出时清理。
 def _background_notice_loop(stop_event, agent, session_id, tui_runtime, app_ref, agent_navigation=None, foreground_running_ref=None):
     wake = _NoticeRefreshWake(tui_runtime, agent_navigation, stop_event)
+    heartbeat = (_ApprovalConsumerHeartbeat() if
+                 callable(getattr(agent, "renew_agent_approval_consumer", None))
+                 or getattr(agent, "conversation_store", None) is not None else None)
     try:
         _run_background_notice_loop(stop_event, agent, session_id, tui_runtime, app_ref,
-                                    agent_navigation, foreground_running_ref, wake)
+                                    agent_navigation, foreground_running_ref, wake, heartbeat)
     finally:
         wake.close()
 
@@ -469,6 +504,7 @@ def _run_background_notice_loop(
     agent_navigation: object | None = None,
     foreground_running_ref: list[bool] | None = None,
     wake: _NoticeRefreshWake | None = None,
+    heartbeat: _ApprovalConsumerHeartbeat | None = None,
 ) -> None:
     seen = TuiIdentityWindow()
     event_cursor = [0]
@@ -476,9 +512,18 @@ def _run_background_notice_loop(
     debounce = _NoticeWarnDebounce()
     idle_backoff = 0.0
     reads_gateway = callable(getattr(agent, "request_background_notices", None))
+    reads_local = heartbeat is not None and getattr(agent, "conversation_store", None) is not None
+    renew_gateway = getattr(agent, "renew_agent_approval_consumer", None) if heartbeat is not None and not reads_local else None
+    activity_reader = getattr(tui_runtime, "has_active_background_task", None)
     while not stop_event.is_set():
         observed: list[_BackgroundPollReport] = []
         before = _capture_background_poll_state(tui_runtime, event_cursor)
+        foreground_running = bool(foreground_running_ref and foreground_running_ref[0])
+        active = heartbeat is not None and (foreground_running or (callable(activity_reader) and bool(activity_reader())))
+        if callable(renew_gateway):
+            heartbeat.renew((before[0], before[4]), active, lambda: renew_gateway(session_id))
+        if stop_event.is_set():
+            break
         if wake is not None:
             wake.polling = True
         try:
@@ -490,7 +535,7 @@ def _run_background_notice_loop(
                 seen,
                 event_cursor,
                 agent_navigation,
-                **({"on_report": observed.append} if reads_gateway else {}),
+                **({"on_report": observed.append} if reads_gateway or reads_local else {}),
             )
         except Exception:
             # 监视失败不改业务状态；显示旧快照警告后沿原退避合同等待下一轮。
@@ -519,15 +564,12 @@ def _run_background_notice_loop(
                     changed = health_publisher(ok=snapshot_ok) or changed
         if changed and app_ref and app_ref[0] is not None:
             app_ref[0].invalidate()
+        if current and reads_local and report is not None and report.approval_root_task_id:
+            if not stop_event.is_set():
+                binding = (report.context[3], report.thread_id, report.approval_root_task_id)
+                _renew_local_approval_consumer(heartbeat, binding, active, agent)
         if snapshot_ok:
-            foreground_running = bool(
-                foreground_running_ref and foreground_running_ref[0]
-            )
-            activity_reader = getattr(
-                tui_runtime,
-                "has_active_background_task",
-                None,
-            )
+            foreground_running = bool(foreground_running_ref and foreground_running_ref[0])
             background_active = bool(activity_reader()) if callable(activity_reader) else False
             navigation_reader = getattr(agent_navigation, "snapshot", None)
             navigation_view = navigation_reader() if callable(navigation_reader) else None
@@ -923,6 +965,7 @@ def _consume_local_background_snapshot(
         report.binding_state, report.failure_kind = "invalid", "binding_invalid"
         return False
     report.binding_state, report.thread_id = "confirmed", thread_id
+    report.approval_root_task_id = str(getattr(thread, "workspace_task_id", "") or "").strip()
     with getattr(tui_runtime, "_lock", nullcontext()):
         current = generation == getattr(tui_runtime, "conversation_reset_generation", 0) and getattr(tui_runtime, "background_message_thread_id", "") == cursor_thread
         # 旧读取仍可完成原有锁外IO；只禁止它修改当前身份，提交时原guard会整页丢弃。
@@ -1023,7 +1066,13 @@ def _sync_gateway_agent_permissions(
     return bool(syncer(value, decision_writer=write_decision))
 
 
-# LLM: 审批续租/列表读取由调用方在reset锁外执行；仅返回内存面板发表闭包，续租不构成批准。
+def _renew_local_approval_consumer(heartbeat, binding, active: bool, agent: object) -> None:
+    from ...agent.conversation.agent_tool_approval import renew_agent_tool_approval_consumer
+
+    heartbeat.renew(binding, active, lambda: renew_agent_tool_approval_consumer(agent, root_task_id=binding[2]))
+
+
+# LLM: 审批列表在 reset 锁外只读；接收端续租由外层时钟单独驱动。
 # 函数用途: 预取本地主/子审批，并把纯显示提交交回原代次围栏。
 def _prepare_local_agent_permissions(
     agent: object,
@@ -1036,12 +1085,10 @@ def _prepare_local_agent_permissions(
         return None
     from ...agent.conversation.agent_tool_approval import (
         list_pending_agent_tool_approvals,
-        renew_agent_tool_approval_consumer,
         resolve_agent_tool_approval,
     )
 
     try:
-        renew_agent_tool_approval_consumer(agent, root_task_id=root_task_id)
         rows = list_pending_agent_tool_approvals(
             agent,
             root_task_id=root_task_id,
