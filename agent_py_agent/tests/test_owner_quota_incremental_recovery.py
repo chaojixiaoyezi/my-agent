@@ -1194,6 +1194,7 @@ def test_quota_reconcile_runs_when_retention_is_not_safe(tmp_path, reason):
 # 函数用途: 验证协调模式的配额对账只走调用方给出的transition。
 def test_coordinator_quota_reconcile_runs_only_through_transition_commit(tmp_path, monkeypatch):
     from contextvars import ContextVar
+
     from agent_py_agent.agent.user_space import owner_maintenance as maintenance
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
