@@ -16,17 +16,20 @@ from agent_py_agent.agent.llm_scale import gateway_transport_admission as shared
 from agent_py_agent.tests.test_provider_queue import wait_until
 
 
-def test_global_wait_has_no_partial_endpoint_lease_and_times_out_on_original_deadline(tmp_path):
+def test_global_wait_has_no_partial_endpoint_lease_and_times_out_on_original_deadline(tmp_path, record_property):
     request = SimpleNamespace(api_base="http://endpoint.invalid", provider_max_concurrent_requests=1,
                               deadline=time.monotonic() + 1)
     with shared.gateway_transport_binding(tmp_path, 1), ThreadPoolExecutor(max_workers=1) as executor:
         held = shared.acquire(time.monotonic() + 1)
         try:
+            started = time.monotonic()
             waiting = executor.submit(scope.acquire_provider_request, request)
             wait_until(lambda: scope.provider_endpoint_counts(request) == (0, 1))
             assert shared.counts()["active"] == 1
             with pytest.raises(ProviderQueueTimeoutError):
                 waiting.result(timeout=3)
+            record_property("gateway_capacity_wait_ms", round((time.monotonic() - started) * 1000))
+            record_property("partial_endpoint_active", scope.provider_endpoint_counts(request)[0])
             assert scope.provider_endpoint_counts(request) == (0, 0)
             assert shared.counts()["active"] == 1
         finally:
@@ -58,7 +61,7 @@ def _server(observe):
             thread.join(3)
 
 
-def test_real_endpoint_wait_does_not_prevent_another_endpoint_from_using_global_slot(tmp_path):
+def test_real_endpoint_wait_does_not_prevent_another_endpoint_from_using_global_slot(tmp_path, record_property):
     blocked, release = threading.Event(), threading.Event()
     physical = []
     active_guard = threading.Lock()
@@ -88,16 +91,19 @@ def test_real_endpoint_wait_does_not_prevent_another_endpoint_from_using_global_
         first = executor.submit(http.post_json, first_request)
         try:
             assert blocked.wait(4)
+            endpoint_wait_started = time.monotonic()
             second = executor.submit(http.post_json, request(a))
             wait_until(lambda: scope.provider_endpoint_counts(first_request) == (1, 1))
             assert shared.counts()["active"] == 1
             third = executor.submit(http.post_json, request(b))
             assert third.result(timeout=5) == {"ok": True}
             assert not second.done()
+            record_property("endpoint_wait_observed_lower_bound_ms", round((time.monotonic() - endpoint_wait_started) * 1000))
         finally:
             release.set()
         assert first.result(timeout=5) == second.result(timeout=5) == {"ok": True}
         assert max(physical) == 2
+        record_property("gateway_physical_peak", max(physical))
         assert shared.counts()["active"] == 0
         assert scope.provider_endpoint_counts(first_request) == (0, 0)
 
