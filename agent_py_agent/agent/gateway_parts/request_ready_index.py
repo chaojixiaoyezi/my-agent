@@ -124,12 +124,10 @@ def _forget(db: sqlite3.Connection, name: str, revision: str) -> None:
         _refresh_owner_heads(db, previous)
 
 
-def is_waiting_history_preparation(path: Path, payload: dict) -> bool:
-    episode = payload.get("history_preparation_episode")
-    return (isinstance(episode, dict)
-            and episode.get("schema_version") == "gateway_history_preparation_episode.v1"
-            and episode.get("request_id") == path.stem and episode.get("status") == "waiting"
-            and payload.get("cancel_requested") is not True)
+def _history_dependency_waiting(payload: dict) -> bool:
+    from .recovery import history_preparation_waiting
+
+    return payload.get("cancel_requested") is not True and history_preparation_waiting(payload)
 
 
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
@@ -151,7 +149,7 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
         queued = int(stamp.split(":")[3]) / 1e9
     due = _number(payload.get("not_before_at"))
     terminal = projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
-    history_wait = not terminal and is_waiting_history_preparation(path, payload)
+    history_wait = not terminal and _history_dependency_waiting(payload)
     if stamp == "invalid" or history_wait:
         due = math.inf
     elif terminal or payload.get("cancel_requested") is True:
@@ -459,7 +457,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
             continue
         payload = observed[1]
         # 兼容尚在审计迁移的旧投影回执，仅 canonical 同代请求决定是否仍在等待。
-        if (is_waiting_history_preparation(path, payload)
+        if (_history_dependency_waiting(payload)
                 and projection_file_stamp(inbox.parent / "terminal" / name) == "missing"):
             continue
         candidates.append((path, payload))
@@ -484,7 +482,7 @@ def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tup
     for name, stamp in rows[:limit]:
         path = inbox / projection_key(name)
         observed = _observe(inbox, path, stamp)
-        if observed is not None and is_waiting_history_preparation(path, observed[1]):
+        if observed is not None and _history_dependency_waiting(observed[1]):
             candidates.append((path, observed[1]))
     return tuple(candidates), rows[limit - 1][0] if len(rows) > limit else ""
 

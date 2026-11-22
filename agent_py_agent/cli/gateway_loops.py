@@ -653,7 +653,7 @@ class _GatewayHistoryWaitSweep:
             episode = payload["history_preparation_episode"]
             proof = waiting_history_preparation_proof(paths, payload, agent=agent)
             if proof.get("status") == "ready":
-                rearm_history_preparation(paths, path, episode_id=episode["episode_id"], proof=proof)
+                rearm_history_preparation(paths, path, episode_id=episode.get("episode_id"), proof=proof)
         self._after = next_page
         self._next_at = time.monotonic() + (0.5 if self._after else random.uniform(3.0, 5.0))
 
