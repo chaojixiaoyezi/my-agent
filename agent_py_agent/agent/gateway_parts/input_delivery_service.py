@@ -1738,6 +1738,11 @@ def _materialize_prepared_request_locked(
         write_json_file_atomic(target, receipt.prepared_request, durability="state")
     else:
         write_request(target, receipt.prepared_request)
+    if receipt.state != "pending":
+        from .inbox_fairness import track_gateway_inbox_requeue
+
+        # 回执证明该输入已受理；重建 pending 只能补实际存量，不能再次启用首次拒绝。
+        track_gateway_inbox_requeue(paths, receipt.prepared_request)
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()
