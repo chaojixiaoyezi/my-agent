@@ -25,7 +25,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -2142,6 +2142,9 @@ def handle_client_agent_permission(handler, server) -> None:
     body = _read_agent_control_body(handler, server)
     if body is None:
         return
+    if body.get("action") == "renew_consumer":
+        _renew_notice_approval_consumer(handler, server, body)
+        return
     request = body.get("request")
     decision = body.get("decision")
     if not isinstance(request, dict) or not isinstance(decision, dict):
@@ -2171,6 +2174,70 @@ def handle_client_agent_permission(handler, server) -> None:
         _send_agent_control_error(handler, exc)
         return
     handler._send_json(200, result)
+
+
+def _renew_notice_approval_consumer(handler, server, body):
+    """明确续租当前认证会话接收能力；不接受外来任务或线程标识。"""
+    from ..conversation.agent_tool_approval import (
+        AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS,
+        _consumer_seen_at,
+        renew_agent_tool_approval_consumer,
+    )
+
+    idle = {"ok": True, "state": "idle"}
+    if any(key in body for key in ("root_task_id", "task_id", "thread_id", "run_id", "decision", "request")):
+        handler._send_json(400, {
+            "ok": False, "error_code": "APPROVAL_CONSUMER_SCOPE_INVALID", "effect_outcome": "not_started",
+            "next_action": "只传 action=renew_consumer 和当前 conversation_id。",
+        })
+        return
+    user_id, channel = _request_channel(handler)
+    if channel != "chat":
+        handler._send_json(403, {
+            "ok": False, "error_code": "APPROVAL_CONSUMER_CHANNEL_DENIED", "effect_outcome": "not_started",
+            "next_action": "在原 chat 会话的客户端续接审批。",
+        })
+        return
+    from .request_worker import (
+        _resolve_loaded_request_agent_for_owner,
+        _resolve_request_agent_for_owner,
+    )
+
+    scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+    stage = "not_started"
+    state = "idle"
+    try:
+        owner = resolve_gateway_scope_owner(server.agent, scope)
+        # 只为已驻留会话续租；写入阶段按原 owner writer 租约固定同一宿主。
+        if _resolve_loaded_request_agent_for_owner(server.agent, owner) is None:
+            handler._send_json(200, idle)
+            return
+        with ExitStack() as leases:
+            owner_agent = _resolve_request_agent_for_owner(server.agent, owner, lease_stack=leases)
+            store = owner_agent.conversation_store
+            thread = _resolve_gateway_notice_thread(store, scope)
+            root_id = getattr(thread, "workspace_task_id", "")
+            link, error = store.tasks.load_report(root_id) if root_id else (None, None)
+            if error:
+                raise LookupError("approval consumer root link unavailable")
+            if (link is not None and link.thread_id == thread.thread_id and link.status == "active"
+                    and thread.owner_id == owner_agent.home_paths.owner_id and owner_agent.home_paths.owner_kind != "group"):
+                stage = "unknown"
+                lease = renew_agent_tool_approval_consumer(owner_agent, root_task_id=root_id)
+                seen_at = _consumer_seen_at(lease.parent, root_id)
+                if not seen_at or not 0 <= time.time() - seen_at <= AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS:
+                    raise LookupError("approval consumer lease was not published")
+                state = "renewed"
+    except GatewayLockDeadlineExpired:
+        raise
+    except (AgentControlError, OSError, LookupError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+        reason = _gateway_notice_failure_kind(exc, type(exc).__name__)
+        handler._send_json(403 if reason in {"permission_denied", "owner_mismatch"} else 503, {
+            "ok": False, "error_code": "APPROVAL_CONSUMER_UNAVAILABLE", "reason": reason,
+            "effect_outcome": stage, "next_action": "使用同一已认证会话重新续租审批接收能力。",
+        })
+        return
+    handler._send_json(200, {"ok": True, "state": state})
 
 
 # LLM: pending_tool_approvals owns current owner/session/lease discovery; only its exact validated DTO plus binding.run_id may address the original file waiter.
@@ -2637,8 +2704,7 @@ def _empty_gateway_notice_response(
     return payload
 
 
-# LLM: 仅显式声明 tool_approval 的客户端续租接收能力；返回行是当前主任务树的只读投影，不批准任何调用。
-# 函数用途: 为当前主任务树续接交互审批接收能力，并返回主/子后台等待请求。
+# 显式声明工具审批能力只选择本页子视图；租约由原审批写路由单独续接。
 def _gateway_agent_permission_requests(
     agent: object,
     thread: object,
@@ -2650,17 +2716,9 @@ def _gateway_agent_permission_requests(
     root_task_id = str(getattr(thread, "workspace_task_id", "") or "").strip()
     if not root_task_id:
         return []
-    from ..conversation.agent_tool_approval import (
-        list_pending_agent_tool_approvals,
-        renew_agent_tool_approval_consumer,
-    )
+    from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals
 
     try:
-        if interactive_approvals:
-            renew_agent_tool_approval_consumer(
-                agent,
-                root_task_id=root_task_id,
-            )
         return list_pending_agent_tool_approvals(
             agent,
             root_task_id=root_task_id,

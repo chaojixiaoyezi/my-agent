@@ -264,3 +264,100 @@ def test_count_zero_active_binding_signals_only_after_published_receipt_and_ref(
         assert observed == [("active_pending", turn_id, (request_id,))]
     finally:
         unsubscribe()
+
+
+def test_active_notices_with_approval_capability_and_held_writer_only_read(gateway, monkeypatch):
+    from agent_py_agent.agent.conversation.agent_tool_approval import (
+        _interactive_consumer_available,
+    )
+    from agent_py_agent.agent.conversation.tool_approval_scope import ToolApprovalScope
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+
+    server, agent, _client = gateway
+    session = "wire-active-root"
+    store = agent.conversation_store
+    thread = store.threads.get_or_create({
+        "canonical_user_id": "local-agent", "channel": "chat", "channel_conversation_id": session,
+        "channel_user_id": "local-agent", "owner_id": agent.home_paths.owner_id,
+        "owner_home": str(agent.home_paths.owner_home_dir),
+    })
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "root-task", "status": "active"})
+    store.tasks.select_workspace_task({"thread_id": thread.thread_id, "task_id": "root-task"})
+    request_id = "held-active-request"
+    task_id = f"gateway:{request_id}"
+    claim = store.claims.acquire({
+        "thread_id": thread.thread_id, "task_id": task_id, "reason": "gateway_foreground_turn",
+    })
+    request = server.paths.processing / f"{request_id}.json"
+    write_json_file_atomic(request, {
+        "id": request_id, "status": "processing", "turn_phase": "open", "execution_attempt_id": "attempt-a",
+        "conversation_claim": {"schema_version": "gateway_conversation_claim.v1", "request_id": request_id,
+                               "thread_id": thread.thread_id, "task_id": task_id},
+    })
+    lease = Path(store.storage.root) / "subagent_tool_approvals" / "root-task" / ".consumer.json"
+    body = {"conversation_id": session, "cursor_thread_id": thread.thread_id, "after": 0,
+            "client_capabilities": {"tool_approval": True}}
+    audit = _ReadAudit(monkeypatch, agent.home_paths.root)
+    claim_path = store.storage.background_claim_path(thread.thread_id)
+    with locked_json_path(request), locked_json_path(claim_path), audit.observe():
+        status, result = _http(server, "POST", "/client/notices", body)
+        assert status == 200 and result["snapshot_ok"], result
+        assert result["execution_target"]["turn_id"] == request_id
+        assert result["execution_target"]["claim_id"] == claim["claim_id"]
+        assert result["agent_permission_requests"] == []
+        assert not lease.exists()
+
+    heartbeat = {"conversation_id": session, "action": "renew_consumer"}
+    status, rejected = _http(server, "POST", "/client/agent-permission", {**heartbeat, "root_task_id": "foreign-root"})
+    assert status == 400 and rejected["effect_outcome"] == "not_started"
+    assert not lease.exists()
+    status, result = _http(server, "POST", "/client/agent-permission", {**heartbeat, "conversation_id": "other"})
+    assert status == 200 and result == {"ok": True, "state": "idle"}
+    assert not lease.exists()
+    status, result = _http(server, "POST", "/client/agent-permission", heartbeat)
+    assert status == 200 and result == {"ok": True, "state": "renewed"}
+    assert json.loads(lease.read_bytes())["root_task_id"] == "root-task"
+    assert _interactive_consumer_available(agent, ToolApprovalScope(
+        "worker-run", "root-task", thread.thread_id, "subagent", "worker", True,
+    ))
+    with audit.observe():
+        assert _http(server, "POST", "/client/agent-permission", heartbeat)[0] == 200
+        assert _http(server, "POST", "/client/notices", body)[0] == 200
+
+
+def test_local_store_passive_tree_cold_and_live_wal_reads_do_not_create_sidecars(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from test_local_store_control_plane import _parent_run_record
+
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    path = tmp_path / "local" / "local.db"
+    store = LocalStore(path)
+    record = _parent_run_record()
+    store.upsert_agent_run(record)
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    assert path.read_bytes()[18:20] == b"\x02\x02"
+    assert not wal.exists() and not shm.exists()
+    assert [row.run_id for row in store.list_agent_tree(record.root_task_id).runs] == [record.run_id]
+    assert not wal.exists() and not shm.exists()
+
+    cold_bytes = path.read_bytes()
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("UPDATE legacy_agent_runs SET latest_summary='published'")
+        writer.commit()
+        committed_wal = wal.read_bytes()
+        assert committed_wal and shm.exists()
+        writer.execute("UPDATE legacy_agent_runs SET latest_summary='uncommitted'")
+        assert store.list_agent_tree(record.root_task_id).runs[0].latest_summary == "published"
+        writer.rollback()
+    # 真实提交后的 WAL 仍可能留下，但 SHM 因崩溃或删除缺失。读取应保守返回未知，不创建共享侧车。
+    path.write_bytes(cold_bytes)
+    wal.write_bytes(committed_wal)
+    assert not shm.exists()
+    with pytest.raises(recovery.ProjectionReadUnavailableError):
+        store.list_agent_tree(record.root_task_id)
+    assert not shm.exists()
+    assert wal.read_bytes() == committed_wal

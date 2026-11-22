@@ -37,7 +37,10 @@ from agent_py_agent.agent.gateway_parts.io import (
     write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+    ProjectionReadUnavailableError,
+    RecoveryPendingIndex,
+)
 from agent_py_agent.agent.gateway_parts.request_worker import ensure_gateway_folders
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -391,7 +394,10 @@ def test_first_input_shares_deadline_with_projection_lock(server):
         _assert_prestart(_request(server, "POST", "/ask", payload))
         assert not gateway_input_receipt_path(paths, request_id).exists()
         assert not (paths.inbox / f"{request_id}.json").exists()
-    assert projection.page("receipt") == ()
+    assert not projection.path.exists()
+    with pytest.raises(ProjectionReadUnavailableError):
+        projection.page("receipt")
+    assert not projection.path.exists()
     status, _, body, _ = _request(server, "POST", "/ask", payload)
     assert status == 202 and json.loads(body)["request_id"] == request_id
     assert [key for key, _ in projection.page("receipt")] == [request_id]
