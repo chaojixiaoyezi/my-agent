@@ -1,4 +1,5 @@
 """真实持久化事实不把未知记录、晚写或无租约快照当作空闲。"""
+import time
 from dataclasses import replace
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -37,6 +38,15 @@ def world(tmp_path):
     return host, thread
 
 
+def refresh_task_fixture(tasks, thread):
+    for _ in range(5):
+        tasks.refresh_list_index(budget=RetentionScanBudget(128, 8 * 1024 * 1024, time.monotonic() + 2))
+        page = tasks.list_page(target_thread_id=thread.thread_id, limit=1, projection_only=True)
+        if page["coverage"] == "complete" and not page["load_errors"]:
+            return
+    pytest.fail(f"fixture failed to publish current task projection: {page['coverage']}")
+
+
 def evidence(world):
     host, thread = world
     return idle_activity_evidence(host, thread, now=1000, idle_seconds=100)
@@ -68,7 +78,7 @@ def test_session_task_current_or_recent_terminal_is_not_idle(world, status):
         tasks.advance(task.task_id, SessionTaskUpdate("accepted"), now=300)
     if status == "done":
         tasks.advance(task.task_id, SessionTaskUpdate("done"), now=950)
-    tasks.refresh_list_index(budget=RetentionScanBudget.default())
+    refresh_task_fixture(tasks, thread)
     observed = evidence(world)
     assert observed.reason == ("idle_session_task_recent" if status == "done" else "idle_session_task_outstanding")
 
@@ -79,7 +89,7 @@ def test_old_terminal_tasks_do_not_block_idle(world):
     task = tasks.create(SessionTaskDraft("origin", thread.thread_id, "work", dedupe_key="task-key"), now=200)
     tasks.advance(task.task_id, SessionTaskUpdate("accepted"), now=300)
     tasks.advance(task.task_id, SessionTaskUpdate("done"), now=400)
-    tasks.refresh_list_index(budget=RetentionScanBudget.default())
+    refresh_task_fixture(tasks, thread)
     observed = evidence(world)
     assert observed.eligible, observed.reason
 
@@ -179,3 +189,77 @@ def test_unreadable_cold_task_and_scheduler_do_not_prove_absence(world):
     host.home_paths.owner_scheduler_dir.mkdir()
     (host.home_paths.owner_scheduler_dir / "store.json").write_text("{")
     assert not evidence(world).eligible
+
+
+def test_legacy_owner_home_uses_canonical_scoped_store(world):
+    host, thread = world
+    old = replace(thread, owner_home="")
+    assert evidence((host, old)).eligible
+    assert not evidence((host, replace(old, owner_home=str(host.home_paths.owner_home_dir / "foreign")))).eligible
+
+
+def test_torn_message_tail_does_not_prove_idle(world):
+    host, thread = world
+    path = host.conversation_store.storage.message_path(thread.thread_id)
+    path.write_bytes(b'{"thread_id":')
+    assert evidence(world).reason == "idle_message_coverage_unknown"
+
+
+def test_cold_unindexed_legacy_empty_and_terminal_child_directories(world):
+    import json
+    from dataclasses import asdict
+
+    host, thread = world
+    workspace = host.idle_subagent_workspace
+    (workspace / "old-empty").mkdir(parents=True)
+    task_directory = workspace / "old-done"
+    task_directory.mkdir()
+    task = SubAgentTask(id=task_directory.name, goal="old", thought="", plan=[], status="TAKEN_OVER",
+                        attributes={"conversation_thread_id": thread.thread_id})
+    (task_directory / "task.json").write_text(json.dumps(asdict(task), default=lambda item: item.value))
+    observed = evidence(world)
+    assert observed.eligible, observed.reason
+
+
+def test_old_unrelated_policy_history_advances_across_bounded_pages(world):
+    host, thread = world
+    store = host.conversation_store
+    other = replace(thread, thread_id="other", metadata={})
+    store.threads.write(other)
+    for _ in range(20):
+        policy = store.progress.create({"thread_id": other.thread_id, "interval_seconds": 60})
+        store.progress.disable(policy.policy_id)
+    assert evidence(world).reason == "idle_current_obligation_scan_pending"
+    for _ in range(15):
+        observed = evidence(world)
+        if observed.eligible:
+            break
+    assert observed.eligible, observed.reason
+
+
+def test_runtime_current_child_scope_retained_across_pages(world):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
+    host, thread = world
+    runtime = RuntimeRepository(runtime_db_path(host.home_paths.owner_home_dir))
+    for index in range(20):
+        task = runtime.create_task(owner_id=thread.owner_id, thread_id="other")
+        run = runtime.create_task_run(task_id=task["task_id"])
+        runtime.create_agent_run(task_run_id=run["task_run_id"], run_id=f"other-{index:03d}")
+    for _ in range(5):
+        observed = evidence(world)
+        if observed.eligible:
+            break
+    assert observed.eligible, observed.reason
+    task = runtime.create_task(owner_id=thread.owner_id, thread_id=thread.thread_id)
+    run = runtime.create_task_run(task_id=task["task_id"])
+    parent = runtime.create_agent_run(task_run_id=run["task_run_id"], run_id="with-child")
+    runtime.create_agent_run(task_run_id=run["task_run_id"], run_id="with-child-pending",
+                             parent_agent_run_id=parent["agent_run_id"])
+    for _ in range(5):
+        observed = evidence(world)
+        assert not observed.eligible
+        if observed.reason == "idle_runtime_child_obligation_or_unknown":
+            break
+    assert observed.reason == "idle_runtime_child_obligation_or_unknown"

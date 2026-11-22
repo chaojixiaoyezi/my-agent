@@ -18,14 +18,10 @@ from ..memory_store.retention_scan_budget import RetentionScanBudget
 from ..runtime_db.current_obligations import _RUN_OPEN
 from ..runtime_db.schema import runtime_db_path
 from ..user_space.directory_paging import directory_page
-from .background_team_lifecycle import (
-    background_identity,
-    bound_subscription_controller,
-    identity_outstanding,
-)
+from .background_idle_policy_evidence import idle_policy_evidence
+from .background_team_lifecycle import background_identity, identity_outstanding
 from .claim_activity_projection import claim_activity_state
-from .managed_subscriptions import ManagedSubscriptionService
-from .managed_subscriptions import has_open_obligation as subscription_has_open_obligation
+from .message_scan import transcript_manifest
 from .models import ProgressPolicy, WakeSignal
 from .session_tasks import has_open_obligation
 
@@ -111,21 +107,42 @@ def _task_evidence(task_store, thread, cutoff):
     return version, latest
 
 
-def _shelf_proof(storage, directory, thread, model):
+def _directory_proof(root, directory, scope, verify_entry, *, pending_reason):
+    """复用原目录续点，预算用完只保留未读取的固定短页。"""
     version = _stamp(directory)
-    key = (str(directory), thread.owner_id, thread.thread_id)
+    key = (str(directory), *scope)
     with _SCAN_LOCK:
         saved = _SCANS.get(key)
-    cursor = saved[1] if saved is not None and saved[0] == version else {}
-    if cursor is None:
-        return directory, version
-    parts = directory.relative_to(storage.root).parts
-    names, following, complete = directory_page(storage.root, parts, cursor, _PAGE_LIMIT,
-                                                require_dir_fd=False)
-    for name in names:
+    if saved is not None and saved[0] == version:
+        _, cursor, remaining, complete = saved
+        if complete:
+            return directory, version
+    else:
+        cursor, remaining, complete = {}, (), False
+    parts = directory.relative_to(root).parts
+    deadline = time.monotonic() + .025
+    if not remaining and cursor is not None:
+        names, following, finished = directory_page(root, parts, cursor, 8, require_dir_fd=False)
+        if not finished and following == cursor:
+            raise ValueError("idle_current_obligation_changed")
+        cursor, remaining = (None if finished else following), tuple(names)
+    while remaining and time.monotonic() < deadline:
+        verify_entry(root, parts, remaining[0])
+        remaining = remaining[1:]
+    if _stamp(directory) != version:
+        raise ValueError("idle_current_obligation_changed")
+    complete = cursor is None and not remaining
+    _remember_scan(key, (version, cursor, remaining, complete))
+    if not complete:
+        raise ValueError(pending_reason)
+    return directory, version
+
+
+def _shelf_proof(storage, directory, thread, model):
+    def verify_entry(root, parts, name):
         if not name.endswith(".json"):
-            continue
-        raw = read_bytes_beneath(storage.root, (*parts, name), max_bytes=256 * 1024)
+            return
+        raw = read_bytes_beneath(root, (*parts, name), max_bytes=64 * 1024)
         row = json.loads(raw)
         if not isinstance(row, dict) or not isinstance(row.get("thread_id"), str) or not row["thread_id"]:
             raise ValueError("idle_current_obligation_unknown")
@@ -140,43 +157,27 @@ def _shelf_proof(storage, directory, thread, model):
             pending = item.status == "pending"
         if item.thread_id == thread.thread_id and pending:
             raise ValueError("idle_current_obligation_outstanding")
-    if _stamp(directory) != version or (not complete and following == cursor):
-        raise ValueError("idle_current_obligation_changed")
-    _remember_scan(key, (version, None if complete else following))
-    if not complete:
-        raise ValueError("idle_current_obligation_scan_pending")
-    return directory, version
+
+    return _directory_proof(storage.root, directory, (thread.owner_id, thread.thread_id), verify_entry,
+                            pending_reason="idle_current_obligation_scan_pending")
 
 
-def _catalog_evidence(host, thread):
-    storage = host.conversation_store.storage
-    versions = tuple(_shelf_proof(storage, directory, thread, model) for directory, model in (
+def _shelf_evidence(storage, thread):
+    return tuple(_shelf_proof(storage, directory, thread, model) for directory, model in (
         (storage.wake_queue_dir / "urgent", WakeSignal),
         (storage.wake_queue_dir / "normal", WakeSignal),
         (storage.policies_dir, ProgressPolicy),
     ))
-    paths = [storage.guidance_path("thread", thread.thread_id), storage.background_claims_dir]
-    catalog = getattr(host, "business_spaces_catalog", None)
-    if catalog is None:
-        from .business_spaces import BusinessSpaceService
 
-        catalog = BusinessSpaceService(host.home_paths.owner_home_dir, owner_id=thread.owner_id, enabled=True)
-    if catalog.owner_id != thread.owner_id:
-        raise ValueError("idle_business_catalog_scope_unknown")
-    path = Path(catalog.state_path)
-    version = _stamp(path)
-    if version is not None and version[-1] > 256 * 1024:
-        raise ValueError("idle_business_catalog_budget")
-    catalog_version = catalog.reference_source_identity()
-    state = catalog._read()
-    for sub in ManagedSubscriptionService(catalog)._rows(state).values():
-        if not subscription_has_open_obligation(sub):
-            continue
-        target = (bound_subscription_controller(state, sub, thread.owner_id)
-                  or sub.get("agent_id") or sub.get("target_agent_id") or sub.get("thread_id"))
-        if not target or target == thread.thread_id:
-            raise ValueError("idle_subscription_obligation_or_unknown")
-    return (*versions, *((path, _stamp(path)) for path in paths)), catalog, catalog_version
+
+def _guidance_evidence(store, thread):
+    index = store.guidance.ledger.pending_index()
+    paths = (store.storage.guidance_path("thread", thread.thread_id), index.dirty_dir,
+             index.journal_path, store.storage.guidance_delivered_path)
+    versions = tuple((path, _stamp(path)) for path in paths)
+    if index.pending_presence("thread", thread.thread_id) is not False:
+        raise ValueError("idle_guidance_obligation_or_unknown")
+    return versions
 
 
 def _message_evidence(store, thread, cutoff):
@@ -185,61 +186,21 @@ def _message_evidence(store, thread, cutoff):
     if before == (None, None):
         return before, 0.0
     budget = RetentionScanBudget(32, 256 * 1024, time.monotonic() + .025)
+    if before[1] is None:
+        raise ValueError("idle_message_coverage_unknown")
+    manifest = (transcript_manifest(store.storage.message_path(thread.thread_id))
+                if before[0] is not None else None)
+    if before[0] is not None and manifest is None:
+        raise ValueError("idle_message_coverage_unknown")
+    length = before[1][2] + (manifest["hot_base"] if manifest is not None else 0)
     page = message_store.history_page_report(thread.thread_id, limit=1, read_budget=budget)
-    if page.errors or budget.exhausted() or message_store.history_revision(thread.thread_id) != before:
+    if (page.errors or page.after != length or budget.exhausted()
+            or message_store.history_revision(thread.thread_id) != before):
         raise ValueError("idle_message_coverage_unknown")
     latest = max((_timestamp(row.created_at) for row in page.rows), default=0.0)
     if latest >= cutoff:
         raise ValueError("idle_message_recent")
     return before, latest
-
-
-def _scheduler_evidence(host, thread):
-    from ..assets.workspace_assets import _BATCH_FILE
-    from ..scheduler.repository import (
-        _ACTIVE_RUN_STATUSES,
-        _parse_json_object_bytes,
-        parse_scheduler_job,
-        validate_scheduler_store,
-    )
-
-    home = host.home_paths
-    repository = getattr(host, "scheduler_repository", None)
-    source = Path(home.owner_scheduler_dir) / "store.json"
-    if repository is not None and Path(repository.store_path) != source:
-        raise ValueError("idle_scheduler_scope_unknown")
-    owner = {"provider": home.owner_provider, "kind": home.owner_kind, "id": home.owner_id}
-    asset_batch = Path(home.owner_home_dir) / _BATCH_FILE
-    before = _stamp(source)
-    if _stamp(asset_batch) is not None:
-        raise ValueError("idle_scheduler_publication_pending")
-    if before is not None and before[-1] > 256 * 1024:
-        raise ValueError("idle_scheduler_budget")
-    if before is not None:
-        data = read_bytes_beneath(source.parent, (source.name,), max_bytes=256 * 1024)
-        if data is None or len(data) != before[-1]:
-            raise ValueError("idle_scheduler_changed")
-        payload, error = _parse_json_object_bytes(source, data)
-        snapshot = validate_scheduler_store(payload, error, owner)
-        associated = set()
-        for key, raw in snapshot["jobs"].items():
-            job, error = parse_scheduler_job(raw, owner)
-            if error or job["job_id"] != key:
-                raise ValueError("idle_scheduler_job_unknown")
-            if thread.thread_id not in {job["thread_id"], job.get("source_thread_id")}:
-                continue
-            associated.add(key)
-            if subscription_has_open_obligation({**job, "state": job["status"]}):
-                raise ValueError("idle_scheduler_job_outstanding")
-        for run in snapshot["runs"].values():
-            if (not isinstance(run, dict) or run.get("owner") != owner
-                    or run.get("status") not in _ACTIVE_RUN_STATUSES):
-                raise ValueError("idle_scheduler_run_unknown")
-            if run.get("job_id") in associated or thread.thread_id in {
-                run.get("thread_id"), run.get("source_thread_id"), run.get("origin_thread_id")
-            }:
-                raise ValueError("idle_scheduler_run_outstanding")
-    return ((source, before), (asset_batch, None))
 
 
 def _sqlite_stamps(path):
@@ -248,48 +209,146 @@ def _sqlite_stamps(path):
     ))
 
 
+def _legacy_child_inventory(workspace, owner_root, thread):
+    from ..subagents.model_capabilities import capability_request_requires_parent_resolution
+    from ..subagents.services.agent_run_state import (
+        canonical_state_path_from_payload,
+        is_agent_state_locator,
+    )
+    from ..subagents.services.persistence.run_index import (
+        _current_thread_id,
+        _inventory_has_locator,
+    )
+    from ..subagents.services.persistence.service import task_from_payload
+
+    def verify_entry(root, parts, name):
+        directory = root.joinpath(*parts, name)
+        mode = directory.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise ValueError("idle_child_index_unknown")
+        if not stat.S_ISDIR(mode) or not _inventory_has_locator(directory):
+            return
+        payload = read_bytes_beneath(root, (*parts, name, "task.json"), max_bytes=256 * 1024)
+        row = json.loads(payload)
+        if not isinstance(row, dict):
+            raise ValueError("idle_child_index_unknown")
+        canonical = canonical_state_path_from_payload(row, workspace=owner_root)
+        if canonical is not None:
+            relative = canonical.relative_to(owner_root)
+            raw = read_bytes_beneath(owner_root, relative.parts, max_bytes=256 * 1024)
+            row = json.loads(raw)
+        elif is_agent_state_locator(row):
+            raise ValueError("idle_child_index_unknown")
+        task = task_from_payload(row)
+        if task.id != name or not task.status:
+            raise ValueError("idle_child_index_unknown")
+        target = _current_thread_id(task)
+        if target and target != thread.thread_id:
+            return
+        if (task.status not in SUBAGENT_ENDED_STATUSES
+                or any(capability_request_requires_parent_resolution(request.status) for request in task.capability_requests)):
+            raise ValueError("idle_child_obligation_or_unknown")
+
+    return _directory_proof(workspace.parent, workspace, (thread.owner_id, thread.thread_id), verify_entry,
+                            pending_reason="idle_child_inventory_scan_pending")
+
+
+def _runtime_child_proof(runtime, thread, stamps):
+    # 按已安装的活跃索引原键续读，而非对全历史或全当前集无界JOIN。
+    key = (str(runtime), thread.owner_id, thread.thread_id)
+    with _SCAN_LOCK:
+        saved = _SCANS.get(key)
+    if saved is not None and saved[0] == stamps:
+        _, after, complete = saved
+        if complete:
+            return
+    else:
+        after = ("", "", 0)
+    deadline = time.monotonic() + .025
+    active = _RUN_OPEN.replace("status", "ar.status")
+    with readonly_sqlite_connection(runtime, blocking=False, deadline=deadline, stable_wal_snapshot=True) as conn:
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 64)
+        try:
+            rows = conn.execute(
+                "SELECT ar.run_id,ar.task_run_id,ar.rowid,ar.parent_agent_run_id,t.thread_id,t.owner_id "
+                "FROM agent_runs ar INDEXED BY idx_agent_runs_current_run "
+                "LEFT JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                "LEFT JOIN tasks t ON t.task_id=tr.task_id "
+                f"WHERE {active} AND (ar.run_id,ar.task_run_id,ar.rowid)>(?,?,?) "
+                "ORDER BY ar.run_id,ar.task_run_id,ar.rowid LIMIT ?", (*after, _PAGE_LIMIT),
+            ).fetchall()
+        finally:
+            conn.set_progress_handler(None, 0)
+    for row in rows:
+        if row[5] != thread.owner_id or row[3] and row[4] in {"", thread.thread_id}:
+            raise ValueError("idle_runtime_child_obligation_or_unknown")
+    complete = len(rows) < _PAGE_LIMIT
+    _remember_scan(key, (stamps, tuple(rows[-1][:3]) if rows else after, complete))
+    if not complete:
+        raise ValueError("idle_runtime_child_scan_pending")
+
+
+def _indexed_child_proof(index, thread, stamps):
+    key = (str(index.path), thread.owner_id, thread.thread_id)
+    with _SCAN_LOCK:
+        saved = _SCANS.get(key)
+    if saved is not None and saved[0] == stamps:
+        _, after, complete = saved
+        if complete:
+            return
+    else:
+        after = ""
+    deadline = time.monotonic() + .025
+    with index.committed() as conn:
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 64)
+        try:
+            conn.execute("BEGIN")
+            index._require_complete(conn)
+            rows = conn.execute(
+                "SELECT candidate.run_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(m.scope_id) END "
+                "FROM membership m WHERE m.run_id=candidate.run_id AND m.kind='thread') FROM ("
+                "SELECT run_id FROM runs INDEXED BY runs_active WHERE active=1 AND run_id>? "
+                "UNION SELECT run_id FROM membership WHERE scope_id='' AND kind='capability' AND run_id>? "
+                "ORDER BY run_id LIMIT ?) candidate",
+                (after, after, _PAGE_LIMIT),
+            ).fetchall()
+        finally:
+            conn.set_progress_handler(None, 0)
+    if any(target in {None, "", thread.thread_id} for _, target in rows):
+        raise ValueError("idle_child_obligation_or_unknown")
+    complete = len(rows) < _PAGE_LIMIT
+    _remember_scan(key, (stamps, rows[-1][0] if rows else after, complete))
+    if not complete:
+        raise ValueError("idle_child_index_scan_pending")
+
+
 def _child_evidence(host, thread):
-    from ..subagents.models import TaskStatus
     from ..subagents.services.persistence.run_index import SubagentRunIndex
 
     manager = getattr(host, "subagents", None)
-    workspace = Path(manager.workspace if manager is not None else host.idle_subagent_workspace)
+    if manager is None:
+        workspace = Path(host.idle_subagent_workspace)
+    else:
+        workspace = Path(manager.workspace)
+    owner_root = Path(host.home_paths.owner_home_dir)
+    if not workspace.absolute().is_relative_to(owner_root.absolute()):
+        raise ValueError("idle_child_workspace_scope_unknown")
     index = SubagentRunIndex(workspace, read_only=True)
     stamps = ((workspace, _stamp(workspace)), *_sqlite_stamps(index.path))
     if stamps[1][1] is not None:
-        active = tuple(s.value for s in TaskStatus if s.value not in SUBAGENT_ENDED_STATUSES)
-        page = index.candidate_page(statuses=active, thread_id=thread.thread_id,
-                                    include_unbound_thread=True, include_open_capabilities=True, limit=1)
-        if not page.complete or page.pending_ids or page.after or page.run_ids:
-            raise ValueError("idle_child_obligation_or_unknown")
+        stamps = tuple((path, stamp) for path, stamp in stamps if not path.name.endswith("-shm"))
+        _indexed_child_proof(index, thread, stamps)
+    elif any(stamp is not None for _path, stamp in stamps[2:]):
+        raise ValueError("idle_child_index_unknown")
     elif stamps[0][1] is not None:
-        names, _position, complete = directory_page(workspace.parent, (workspace.name,), {},
-                                                    _PAGE_LIMIT, require_dir_fd=False)
-        if names or not complete or any(stamp is not None for _path, stamp in stamps[2:]):
-            raise ValueError("idle_child_index_unknown")
+        _legacy_child_inventory(workspace, owner_root, thread)
 
-    runtime = runtime_db_path(host.home_paths.owner_home_dir)
+    runtime = runtime_db_path(owner_root)
     runtime_stamps = _sqlite_stamps(runtime)
     if runtime_stamps[0][1] is not None:
-        deadline = time.monotonic() + .025
-        active = _RUN_OPEN.replace("status", "ar.status")
-        with readonly_sqlite_connection(runtime, blocking=False, deadline=deadline,
-                                        stable_wal_snapshot=True) as conn:
-            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 64)
-            try:
-                child = conn.execute(
-                    "SELECT 1 FROM agent_runs ar INDEXED BY idx_agent_runs_current_run "
-                    "CROSS JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
-                    "CROSS JOIN tasks t ON t.task_id=tr.task_id "
-                    f"WHERE {active} AND ar.parent_agent_run_id != '' AND t.thread_id=? LIMIT 1",
-                    (thread.thread_id,),
-                ).fetchone()
-            finally:
-                conn.set_progress_handler(None, 0)
-        if child is not None:
-            raise ValueError("idle_runtime_child_outstanding")
-        # SQLite's read-only connection can update its SHM coordination file.
+        # SHM read-mark 由正常只读连接推进，不是提交代次。
         runtime_stamps = tuple((path, stamp) for path, stamp in runtime_stamps if path.suffix != ".db-shm")
+        _runtime_child_proof(runtime, thread, runtime_stamps)
     elif any(stamp is not None for _path, stamp in runtime_stamps[1:]):
         raise ValueError("idle_runtime_child_coverage_unknown")
     return (*stamps, *runtime_stamps)
@@ -302,7 +361,9 @@ def idle_activity_evidence(host, thread, *, now, idle_seconds):
         owner = host.home_paths.owner_id
         identity = background_identity(thread)
         if (not owner or owner != thread.owner_id or identity is None
-                or Path(thread.owner_home) != Path(host.home_paths.owner_home_dir)
+                or thread.owner_home and Path(thread.owner_home) != Path(host.home_paths.owner_home_dir)
+                or not host.conversation_store.storage.root.absolute().is_relative_to(
+                    Path(host.home_paths.owner_home_dir).absolute())
                 or identity.identity_state not in {"available", "suspended"}):
             return IdleActivityEvidence(False, "idle_scope_or_identity")
         created, updated = _timestamp(thread.created_at), _timestamp(thread.updated_at)
@@ -320,8 +381,11 @@ def idle_activity_evidence(host, thread, *, now, idle_seconds):
         if claim_state:
             return IdleActivityEvidence(False, "idle_claim_" + claim_state)
         message_revision, message_activity = _message_evidence(store, thread, cutoff)
-        stamps, catalog, catalog_version = _catalog_evidence(host, thread)
-        stamps = (*stamps, *_scheduler_evidence(host, thread), *_child_evidence(host, thread))
+        policy_stamps, catalog, catalog_version = idle_policy_evidence(host, thread)
+        claim_directory = store.storage.background_claims_dir
+        stamps = (*policy_stamps, (claim_directory, _stamp(claim_directory)),
+                  *_shelf_evidence(store.storage, thread), *_guidance_evidence(store, thread),
+                  *_child_evidence(host, thread))
         refs, _ = identity_outstanding(host, thread, session_tasks_verified=True, idle_sources_verified=True)
         if refs:
             return IdleActivityEvidence(False, "idle_obligations_outstanding")
