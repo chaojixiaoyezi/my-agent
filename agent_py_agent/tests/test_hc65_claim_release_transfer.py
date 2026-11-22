@@ -19,6 +19,7 @@ from agent_py_agent.agent.concurrency.interrupt import (
 )
 from agent_py_agent.agent.conversation.run_claim import (
     ConversationRunLaneRequest,
+    conversation_claim_interrupt_name,
     conversation_run_lane,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
@@ -90,6 +91,8 @@ def test_local_exit_transfer_fences_old_heartbeat_and_late_finish(lane):
         original_future.result(10)
         assert store.claims.renew({"thread_id": thread_id, "claim_id": seen["claim_id"]}) is None
         assert store.claims.acquire(_request(thread_id, _NEW)) is None
+        with register_interruptible(conversation_claim_interrupt_name(seen["claim_id"])):
+            assert store.claims.acquire(successor) is None
         contenders = [pool.submit(store.claims.acquire, successor) for _ in range(2)]
         winners = [future.result(10) for future in contenders]
     assert sum(row is not None for row in winners) == 1
@@ -120,6 +123,7 @@ def test_mismatched_proof_retains_pinned_authority(lane, field, value):
     )):
         pass
     before = store.claims.load(thread_id)
+    assert before["lane_exit"] == {"claim_id": before["claim_id"], "owner_process": before["owner_process"]}
     bad = {**_proof(thread_id), field: value}
     assert store.claims.acquire({**_request(thread_id, _NEW), "claim_transfer": bad}) is None
     assert store.claims.load(thread_id) == before
@@ -223,11 +227,15 @@ def test_native_process_exit_or_cross_process_release(lane, release):
 
 def test_expired_pinned_claim_from_unverifiable_source_is_not_replaced(lane):
     store, thread_id = lane
-    old = store.claims.acquire({**_request(thread_id, _OLD), "now": 1, "lease_seconds": 1})
+    with conversation_run_lane(_runner(
+        store, thread_id, gateway_execution_identity=_OLD, recover_same_task_only=True,
+    )) as old:
+        pass
     path = store.storage.background_claim_path(thread_id)
     unknown = update_json_file_atomic(path, lambda row: {
-        **row, "owner_process": {**row["owner_process"], "host_id": "unknown-source"},
+        **row, "expires_at": 2, "owner_process": {**row["owner_process"], "host_id": "unknown-source"},
     })
+    assert unknown["lane_exit"]["owner_process"] != unknown["owner_process"]
     refused = []
     assert store.claims.acquire({
         **_request(thread_id, _NEW), "claim_transfer": _proof(thread_id),
@@ -281,7 +289,7 @@ def test_logical_result_does_not_release_a_live_bounded_worker(lane, monkeypatch
         assert logical_result.is_set()
         assert threads[0].is_alive()
         old = store.claims.load(thread_id)
-        assert "lane_exited_claim_id" not in old
+        assert "lane_exit" not in old
         assert store.claims.acquire({**_request(thread_id, _NEW), "claim_transfer": _proof(thread_id)}) is None
         assert store.claims.load(thread_id) == old
     finally:
