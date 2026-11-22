@@ -217,13 +217,17 @@ def prune_gateway_receipt_staging_slice(paths, policy, *, now, max_entries, max_
     if (type(month) is not int or not _FIRST_STAGING_MONTH - 1 <= month <= latest
             or type(kept) is not int or kept < 0 or type(size) is not int or size < 0):
         raise ValueError('invalid_gateway_receipt_staging_cursor')
-    cutoff = now - policy.days * 86400 if policy.days else None
+    max_age = policy.days * 86400
     deadline = time.monotonic() + max_ms / 1000
     with locked_json_path(paths.root / 'archive' / 'receipts-maintenance', blocking=False):
         # 发布前或 locator 失去覆盖时不清理草稿。这里不会代替原封存阶段重建。
-        if not _read_receipt_manifest(paths):
-            return {**result, 'deferred_reason': 'committed_receipts_unavailable'}
-        _sealed_receipt_row(paths, 'projection_state/receipt_staging_probe.json')
+        manifest = _read_receipt_manifest(paths)
+        witness = manifest.get('last_segment', {}).get('locator_path')
+        if not isinstance(witness, str) or not witness:
+            return {**result, 'deferred_reason': 'committed_receipt_locator_witness_unavailable'}
+        row = _sealed_receipt_row(paths, witness)
+        if row is None or row[0] != manifest['last_segment']['name']:
+            raise GatewayArchiveCoveragePending('committed tail lacks its validated locator witness')
         while month >= _FIRST_STAGING_MONTH and result['scanned_entries'] < max_entries:
             if time.monotonic() >= deadline:
                 break
@@ -240,13 +244,26 @@ def prune_gateway_receipt_staging_slice(paths, policy, *, now, max_entries, max_
                     if family:
                         amount = sum(info.st_size for info in family.values())
                         newest = max(info.st_mtime for info in family.values())
-                        expires = cutoff is not None and newest < cutoff
+                        expires = max_age > 0 and now - newest > max_age
                         exceeds = ((policy.max_entries > 0 and kept >= policy.max_entries)
                                    or (policy.max_bytes > 0 and size + amount > policy.max_bytes))
                         if expires or exceeds:
                             _unlink_staging_family(directory, family)
                             result['removed_entries'] += 1
                             result['removed_bytes'] += amount
+                            parent = open_directory_beneath(paths.root, ('archive', _RECEIPT_STAGING_DIRECTORY),
+                                                            require_dir_fd=True)
+                            try:
+                                if os.path.samestat(os.fstat(directory), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                                    try:
+                                        os.rmdir(name, dir_fd=parent)
+                                    except OSError as error:
+                                        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                                            raise
+                                    else:
+                                        os.fsync(parent)
+                            finally:
+                                os.close(parent)
                         else:
                             kept += 1
                             size += amount
@@ -320,6 +337,7 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
     next_range = next(ranges, None)
     month = ''
     temporary = _prepare_receipt_locator_stage(paths, index, staging_time)
+    publish_legacy_witness = False
     try:
         connection = sqlite3.connect(temporary, timeout=0.05)
         try:
@@ -334,7 +352,7 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                                                  max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
                     if not encoded or not encoded.endswith(b'\n'):
                         raise DataCorruptionError('gateway_archive_segment_missing_or_invalid')
-                    offset, records = 0, 0
+                    offset, records, first_path = 0, 0, None
                     for line in encoded.splitlines(keepends=True):
                         record = json.loads(line)
                         require_schema_generation(record)
@@ -347,6 +365,8 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                             raise DataCorruptionError('gateway_archive_record_hash_mismatch')
                         connection.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?)',
                                            (relative, segment, offset, len(line), digest))
+                        if first_path is None:
+                            first_path = relative
                         offset += len(line)
                         records += 1
                     if number == sequence - 1:
@@ -354,6 +374,10 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                                     'sha256': hashlib.sha256(encoded).hexdigest()}
                         if any(manifest['last_segment'].get(key) != value for key, value in expected.items()):
                             raise DataCorruptionError('gateway_archive_segment_manifest_mismatch')
+                        if (staging_time is not None and first_path is not None
+                                and 'locator_path' not in manifest['last_segment']):
+                            manifest['last_segment']['locator_path'] = first_path
+                            publish_legacy_witness = True
                 if not _locator_has_manifest_tail(connection, manifest):
                     raise DataCorruptionError('gateway_archive_locator_witness_invalid')
         finally:
@@ -363,6 +387,9 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
         if corrupt_identity is not None:
             _quarantine_receipt_index(paths, index, corrupt_identity)
         os.replace(temporary, index)
+        if publish_legacy_witness:
+            write_bytes_atomic_beneath(paths.root, ('archive', 'receipts-manifest.json'),
+                                       json.dumps(manifest, sort_keys=True).encode())
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise DataCorruptionError('gateway_archive_segment_invalid') from exc
     finally:
@@ -734,7 +761,7 @@ def _receipt_bundle(paths, canonical, before):
 
 # LLM: 段先fsync发布，再manifest，最后一次SQLite事务发布全部定位；任何失败之前不删原件。
 # 函数用途: 将本拍多请求准确前像合并为一份不可变私有段。
-def _publish_receipt_segment(paths, bundles, *, partition_time=None):
+def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_locator=False):
     manifest_path = paths.root / 'archive' / 'receipts-manifest.json'
     manifest = _read_receipt_manifest(paths) or {'schema_generation': 1, 'next_seq': 1, 'segment_count': 0}
     sequence = manifest['next_seq']
@@ -771,7 +798,7 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None):
         manifest['segment_count'] = manifest.get('segment_count', 0) + 1
         manifest['last_segment'] = {'name': segment, 'bytes': len(encoded), 'records': len(index_rows),
                                    'sha256': hashlib.sha256(encoded).hexdigest()}
-        if partition_time is not None or 'partition_ranges' in manifest:
+        if certify_locator or partition_time is not None or 'partition_ranges' in manifest:
             manifest['last_segment']['locator_path'] = index_rows[0][0]
         manifest['next_seq'] = sequence + 1
         write_bytes_atomic_beneath(paths.root, ('archive', manifest_path.name), json.dumps(manifest, sort_keys=True).encode())
@@ -902,10 +929,11 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                 bundles.append(bundle)
                 size += weight
             if bundles:
-                if partition_time is None:
+                if partition_time is None and staging_time is None:
                     _publish_receipt_segment(paths, bundles)
                 else:
-                    _publish_receipt_segment(paths, bundles, partition_time=partition_time)
+                    _publish_receipt_segment(paths, bundles, partition_time=partition_time,
+                                             certify_locator=staging_time is not None)
                 result['archived_requests'] = len(bundles)
                 for key, bundle in bundles:
                     with processing_metadata_scope(paths, key):
