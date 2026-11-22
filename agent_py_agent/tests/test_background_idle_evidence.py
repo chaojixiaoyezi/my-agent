@@ -217,7 +217,10 @@ def test_cold_unindexed_legacy_empty_and_terminal_child_directories(world):
     task = SubAgentTask(id=task_directory.name, goal="old", thought="", plan=[], status="TAKEN_OVER",
                         attributes={"conversation_thread_id": thread.thread_id})
     (task_directory / "task.json").write_text(json.dumps(asdict(task), default=lambda item: item.value))
-    observed = evidence(world)
+    for _ in range(5):
+        observed = evidence(world)
+        if observed.reason != "idle_child_inventory_scan_pending":
+            break
     assert observed.eligible, observed.reason
 
 
