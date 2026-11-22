@@ -41,13 +41,11 @@ from agent_py_agent.agent.settings.parameter_changes import (
 )
 from agent_py_agent.agent.settings.secret_ref import resolve_secret_ref
 
-from .argv_compat_v1 import ROOT_COMMAND_HELP
-
 
 # LLM: 新 CAS 选项默认不提供，既有手动凭据/扫码命令形状与 parser 分派不变。
 # 函数用途: 注册飞书接入选项，不执行配置或网络操作。
 def add_feishu_subcommands(sub: argparse._SubParsersAction) -> None:
-    feishu = sub.add_parser("feishu", help=ROOT_COMMAND_HELP["feishu"])
+    feishu = sub.add_parser("feishu", help="飞书接入:扫码自助建应用 / 设凭据并连接")
     feishu_sub = feishu.add_subparsers(dest="feishu_command")
     connect = feishu_sub.add_parser(
         "connect", help="接入飞书:--scan 扫码自动建应用,或 --app-id/--app-secret 直接给凭据"

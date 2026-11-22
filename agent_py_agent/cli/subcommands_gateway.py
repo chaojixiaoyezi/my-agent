@@ -11,39 +11,7 @@ gateway、adapter、daemon 和 logs 命令注册逻辑集中在这里。
 
 import argparse
 
-from .adapter import (
-    cmd_adapter,
-    cmd_adapter_file,
-    cmd_adapter_start,
-    cmd_adapter_status,
-    cmd_adapter_stop,
-)
-from .argv_compat_v1 import ROOT_COMMAND_HELP
-from .common import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches
-from .daemon import cmd_daemon
-from .gateway_client import cmd_gateway, cmd_gateway_ask, cmd_gateway_result
-from .gateway_process import (
-    cmd_gateway_install,
-    cmd_gateway_logs,
-    cmd_gateway_restart,
-    cmd_gateway_run,
-    cmd_gateway_start,
-    cmd_gateway_status,
-    cmd_gateway_stop,
-    cmd_gateway_uninstall,
-)
-from .gateway_timeline import cmd_gateway_timeline
-from .supervisor import (
-    cmd_maintenance_lock,
-    cmd_maintenance_unlock,
-    cmd_start_all,
-    cmd_supervisor_install_service,
-    cmd_supervisor_run,
-    cmd_supervisor_start,
-    cmd_supervisor_status,
-    cmd_supervisor_stop,
-    cmd_supervisor_uninstall_service,
-)
+from .bootstrap import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches, deferred_cli_handler
 
 
 # LLM: 仅声明能力配置参数，解析阶段不读取或运行配置。
@@ -84,7 +52,7 @@ def add_daemon_subcommand(sub: argparse._SubParsersAction) -> None:
     daemon.add_argument("--take-over-by", help="接管动作的接管者，apply takeover 时必填")
     daemon.add_argument("--locked-file", action="append", help="接管时锁定的文件，可多次传入")
     daemon.add_argument("--skill-dir", action="append", help="额外 skill 目录，可多次传入")
-    daemon.set_defaults(func=cmd_daemon)
+    daemon.set_defaults(func=deferred_cli_handler(".daemon", "cmd_daemon"))
 
 
 # LLM: 原Gateway启停选项保持不变，注册不触及进程。
@@ -97,7 +65,7 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
         type=float,
         help="等待就绪的秒数，默认使用配置 gateway_ready_timeout_seconds；冷启动慢可显式加长",
     )
-    gateway_start.set_defaults(func=cmd_gateway_start)
+    gateway_start.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_start"))
 
     gateway_stop = gateway_sub.add_parser("stop", help="请求 gateway 停止")
     gateway_stop.add_argument("--timeout", type=float, help="等待正常停止的秒数，默认使用配置")
@@ -119,7 +87,7 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
         help="仅与 --stop-background 同用：只停止所属任务/运行已明确终态的后台进程，保留活跃与未知状态进程",
     )
     gateway_stop.add_argument("--drain", action="store_true", help="沿安全重启原排空合同停止，用于离线更新；超时不强杀")
-    gateway_stop.set_defaults(func=cmd_gateway_stop)
+    gateway_stop.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_stop"))
 
     gateway_restart = gateway_sub.add_parser("restart", help="安全重启 gateway：先排空在跑的回合和工具再换新进程")
     gateway_restart.add_argument(
@@ -135,11 +103,11 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
     gateway_restart.add_argument(
         "--force", action="store_true", help="跳过安全重启，立即先停后起（停止超时强制终止旧进程；在跑的回合会被切断）",
     )
-    gateway_restart.set_defaults(func=cmd_gateway_restart)
+    gateway_restart.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_restart"))
 
     gateway_logs = gateway_sub.add_parser("logs", help="显示 gateway 日志尾部")
     gateway_logs.add_argument("--lines", type=int, default=80, help="显示最后多少行日志，0 表示全部")
-    gateway_logs.set_defaults(func=cmd_gateway_logs)
+    gateway_logs.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_logs"))
 
 
 # LLM: 内部接班参数只注册，执行仍由原run处理器核验。
@@ -149,14 +117,14 @@ def _add_gateway_run_subcommand(gateway_sub):
     gateway_run.add_argument("--workspace-root", default="", help=argparse.SUPPRESS)
     # 安全重启的接班进程由旧进程带上这个参数：先等旧进程退出再启动恢复，不对用户公开。
     gateway_run.add_argument("--after-pid", type=int, default=0, help=argparse.SUPPRESS)
-    gateway_run.set_defaults(func=cmd_gateway_run)
+    gateway_run.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_run"))
 
     gateway_status = gateway_sub.add_parser("status", help="查看 gateway 状态")
-    gateway_status.set_defaults(func=cmd_gateway_status)
+    gateway_status.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_status"))
     timeline = gateway_sub.add_parser("timeline", help="只读查看一条请求从平台创建到回复送达的阶段耗时")
     timeline.add_argument("request_id", nargs="?", default="", help="Gateway 请求编号；省略时取最近结束的一条")
     timeline.add_argument("--json", action="store_true", help="输出完整 JSON")
-    timeline.set_defaults(func=cmd_gateway_timeline)
+    timeline.set_defaults(func=deferred_cli_handler(".gateway_timeline", "cmd_gateway_timeline"))
     migration = gateway_sub.add_parser('migrate-single-process', help='证明旧执行者退出后迁移为单进程')
     migration.add_argument('--dry-run', action='store_true', help='只读预览，不创建锁、日志或目录')
     migration.set_defaults(func=cmd_gateway_migrate_single_process)
@@ -202,13 +170,13 @@ def _add_gateway_ask_result_subcommands(gateway_sub):
     gateway_ask.add_argument("--no-wait", action="store_true", help="只投递请求并立即返回 request_id，适合长任务")
     gateway_ask.add_argument("--json", action="store_true", help="输出完整响应 JSON，方便脚本或聊天适配器读取")
     add_resume_context_switches(gateway_ask)
-    gateway_ask.set_defaults(func=cmd_gateway_ask)
+    gateway_ask.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway_ask"))
 
     gateway_result = gateway_sub.add_parser("result", help="读取某个 gateway 请求结果，通常配合 ask --no-wait 使用")
     gateway_result.add_argument("request_id", help="gateway 请求 ID")
     gateway_result.add_argument("--show-prompt", action="store_true", help="打印响应中保存的最终 prompt")
     gateway_result.add_argument("--json", action="store_true", help="输出完整响应 JSON，方便脚本或聊天适配器读取")
-    gateway_result.set_defaults(func=cmd_gateway_result)
+    gateway_result.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway_result"))
 
 
 # LLM: 注册不运行服务；目录选项未给出时不覆盖顶层显式目录，监护及安装维护保留原handler。
@@ -220,18 +188,18 @@ def _add_gateway_supervisor_subcommands(gateway_sub):
     supervisor_run.add_argument("--check-interval", type=float, default=10.0, help="健康检查间隔秒数")
     supervisor_run.add_argument("--max-restart-attempts", type=int, default=5, help="最大重启次数")
     supervisor_run.add_argument("--restart-cooldown", type=float, default=30.0, help="重启冷却时间（秒）")
-    supervisor_run.set_defaults(func=cmd_supervisor_run)
+    supervisor_run.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_run"))
     supervisor_sub = supervisor_run.add_subparsers(dest="supervisor_command")
     _add_gateway_maintenance_subcommands(gateway_sub, supervisor_sub)
     supervisor_start = supervisor_sub.add_parser("start", help="启动 gateway 看门狗进程（自动重启崩溃的 gateway）")
-    supervisor_start.set_defaults(func=cmd_supervisor_start)
+    supervisor_start.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_start"))
 
     supervisor_stop = supervisor_sub.add_parser("stop", help="停止 gateway 看门狗进程")
     supervisor_stop.add_argument("--timeout", type=float, help="等待停止的秒数")
-    supervisor_stop.set_defaults(func=cmd_supervisor_stop)
+    supervisor_stop.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_stop"))
 
     supervisor_status = supervisor_sub.add_parser("status", help="查看 supervisor 和 gateway 状态")
-    supervisor_status.set_defaults(func=cmd_supervisor_status)
+    supervisor_status.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_status"))
 
 # LLM: 只声明参数和处理器，无文件/进程副作用；unit和TTL在执行时校验。
 # 函数用途: 把服务安装与维护锁四个入口加入Gateway CLI。
@@ -239,16 +207,16 @@ def _add_gateway_maintenance_subcommands(gateway_sub, supervisor_sub):
     install = supervisor_sub.add_parser("install-service", help="安装用户级systemd看门狗服务")
     install.add_argument("--unit", default="my-agent-gw-supervisor.service")
     install.add_argument("--no-start", action="store_true", help="仅安装，不启用服务")
-    install.set_defaults(func=cmd_supervisor_install_service)
+    install.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_install_service"))
     uninstall = supervisor_sub.add_parser("uninstall-service", help="卸载用户级systemd看门狗服务")
     uninstall.add_argument("--unit", default="my-agent-gw-supervisor.service")
-    uninstall.set_defaults(func=cmd_supervisor_uninstall_service)
+    uninstall.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_supervisor_uninstall_service"))
     lock = gateway_sub.add_parser("maintenance-lock", help="暂停看门狗自动恢复直至解锁或到期")
     lock.add_argument("--reason", default="maintenance")
     lock.add_argument("--ttl", type=float, default=1800.0)
-    lock.set_defaults(func=cmd_maintenance_lock)
+    lock.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_maintenance_lock"))
     unlock = gateway_sub.add_parser("maintenance-unlock", help="解除看门狗维护锁")
-    unlock.set_defaults(func=cmd_maintenance_unlock)
+    unlock.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_maintenance_unlock"))
 
 
 # LLM: 原Gateway服务安装器与新supervisor用户服务分离，不互相替代。
@@ -261,22 +229,22 @@ def _add_gateway_service_subcommands(gateway_sub):
         default="all",
         help="启动哪些通道适配器；默认 all；none 表示不启动适配器",
     )
-    start_all.set_defaults(func=cmd_start_all)
+    start_all.set_defaults(func=deferred_cli_handler(".supervisor", "cmd_start_all"))
 
     gateway_install = gateway_sub.add_parser("install", help="安装 gateway 系统服务（Linux systemd 或 macOS launchd）")
     gateway_install.add_argument("--force", action="store_true", help="强制重新安装已存在的服务")
-    gateway_install.set_defaults(func=cmd_gateway_install)
+    gateway_install.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_install"))
 
     gateway_uninstall = gateway_sub.add_parser("uninstall", help="卸载 gateway 系统服务（Linux systemd 或 macOS launchd）")
-    gateway_uninstall.set_defaults(func=cmd_gateway_uninstall)
+    gateway_uninstall.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_uninstall"))
 
 
 # LLM: 组合参数注册，不在命令解析时创建Agent或操作文件。
 # 函数用途: 注册完整Gateway命令树。
 def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
-    gateway = sub.add_parser("gateway", help=ROOT_COMMAND_HELP["gateway"])
+    gateway = sub.add_parser("gateway", help="管理后台 gateway 进程")
     gateway_sub = gateway.add_subparsers(dest="gateway_command")
-    gateway.set_defaults(func=cmd_gateway)
+    gateway.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway"))
 
     _add_gateway_start_stop_subcommands(gateway_sub)
     _add_gateway_run_subcommand(gateway_sub)
@@ -288,9 +256,9 @@ def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
 # LLM: 适配器原参数语义不变，守护进程只在handler执行时创建。
 # 函数用途: 注册适配器文件协议与通道生命周期命令。
 def add_adapter_subcommand(sub: argparse._SubParsersAction) -> None:
-    adapter = sub.add_parser("adapter", help=ROOT_COMMAND_HELP["adapter"])
+    adapter = sub.add_parser("adapter", help="外部聊天工具 / TUI 适配器")
     adapter_sub = adapter.add_subparsers(dest="adapter_command")
-    adapter.set_defaults(func=cmd_adapter)
+    adapter.set_defaults(func=deferred_cli_handler(".adapter", "cmd_adapter"))
 
     adapter_file = adapter_sub.add_parser("file", help="文件协议适配器：inbox JSON -> gateway -> outbox JSON")
     adapter_file.add_argument("--root", help="适配器根目录；默认使用配置 adapter_workspace")
@@ -302,7 +270,7 @@ def add_adapter_subcommand(sub: argparse._SubParsersAction) -> None:
     adapter_file.add_argument("--limit", type=int, default=20, help="每轮最多处理多少条消息，0 表示不限制")
     adapter_file.add_argument("--timeout", type=float, help="等待 gateway 响应的秒数，默认使用配置 gateway_request_timeout")
     adapter_file.add_argument("--no-start-gateway", action="store_true", help="不自动启动 gateway；未运行时直接失败")
-    adapter_file.set_defaults(func=cmd_adapter_file)
+    adapter_file.set_defaults(func=deferred_cli_handler(".adapter", "cmd_adapter_file"))
 
     adapter_start = adapter_sub.add_parser("start", help="启动通道适配器（feishu / all）")
     adapter_start.add_argument(
@@ -313,13 +281,13 @@ def add_adapter_subcommand(sub: argparse._SubParsersAction) -> None:
     )
     adapter_start.add_argument("--daemon", action="store_true", help="以后台守护进程模式运行，写入 PID 文件")
     adapter_start.add_argument("--pid-file", help="指定 PID 文件路径；默认为 gateway workspace 下的 adapter.pid")
-    adapter_start.set_defaults(func=cmd_adapter_start)
+    adapter_start.set_defaults(func=deferred_cli_handler(".adapter", "cmd_adapter_start"))
 
     adapter_status = adapter_sub.add_parser("status", help="查看通道适配器状态")
     adapter_status.add_argument("--pid-file", help="指定 PID 文件路径；默认为 gateway workspace 下的 adapter.pid")
-    adapter_status.set_defaults(func=cmd_adapter_status)
+    adapter_status.set_defaults(func=deferred_cli_handler(".adapter", "cmd_adapter_status"))
 
     adapter_stop = adapter_sub.add_parser("stop", help="停止所有通道适配器")
     adapter_stop.add_argument("--pid-file", help="指定 PID 文件路径；默认为 gateway workspace 下的 adapter.pid")
     adapter_stop.add_argument("--timeout", type=float, default=10.0, help="等待优雅停止的超时秒数")
-    adapter_stop.set_defaults(func=cmd_adapter_stop)
+    adapter_stop.set_defaults(func=deferred_cli_handler(".adapter", "cmd_adapter_stop"))

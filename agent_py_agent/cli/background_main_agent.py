@@ -6,21 +6,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..agent.agent_core.agent_tree.status import agent_tree_status_payload
-from ..agent.conversation import (
-    BackgroundMainAgentRuntime,
-    BackgroundMainAgentScheduler,
-    ChannelMessageRuntime,
-    FakeDeliveryService,
-)
-from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .common import make_agent
 
 
 def add_background_main_agent_subcommands(subparsers) -> None:
     group = subparsers.add_parser(
         "background-main-agent",
-        help=ROOT_COMMAND_HELP["background"],
+        help="本地长期主代理线程、定时汇报和后台唤醒命令",
     )
     sub = group.add_subparsers(dest="background_command")
 
@@ -104,6 +96,12 @@ def _add_service_command(sub) -> None:
 
 
 def cmd_background_main_agent_message(args) -> int:
+    from ..agent.conversation import (
+        BackgroundMainAgentRuntime,
+        ChannelMessageRuntime,
+        FakeDeliveryService,
+    )
+
     agent = make_agent(args)
     channels = FakeDeliveryService()
     runtime = BackgroundMainAgentRuntime(
@@ -157,6 +155,8 @@ def cmd_background_main_agent_tick(args) -> int:
 
 
 def cmd_background_main_agent_status(args) -> int:
+    from ..agent.agent_core.agent_tree.status import agent_tree_status_payload
+
     agent = make_agent(args)
     store = agent.conversation_store
     threads = store.threads.list(limit=0)
@@ -281,6 +281,12 @@ def _render_status_text(payload: dict[str, Any]) -> str:
 
 
 def _run_tick(agent: object, *, now: float | None = None):
+    from ..agent.conversation import (
+        BackgroundMainAgentRuntime,
+        BackgroundMainAgentScheduler,
+        FakeDeliveryService,
+    )
+
     channels = FakeDeliveryService()
     runtime = BackgroundMainAgentRuntime(
         agent=agent,

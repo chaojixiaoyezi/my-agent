@@ -6,6 +6,7 @@ import errno
 import os
 import stat
 import sys
+from importlib import import_module
 from pathlib import Path
 
 from ..agent.common.config_paths import DEFAULT_CONFIG as DEFAULT_CONFIG
@@ -67,3 +68,12 @@ def _is_stdio_pipe(stream) -> bool:
         return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
     except (AttributeError, OSError, TypeError, ValueError):
         return False
+
+
+def deferred_cli_handler(module: str, name: str):
+    """从定义模块按需取得原处理器，解析、帮助和版本阶段只登记声明。"""
+    def invoke(args):
+        return getattr(import_module(module, __package__), name)(args)
+
+    invoke.__name__ = name
+    return invoke

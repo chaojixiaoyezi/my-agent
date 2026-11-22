@@ -9,7 +9,6 @@ import argparse
 import os
 import sys
 
-from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .bootstrap import add_resume_context_switches
 
 
@@ -17,14 +16,14 @@ from .bootstrap import add_resume_context_switches
 # authoritative option definition and route execution through lazy wrappers below.
 # 函数用途: 注册新建聊天与恢复聊天两个交互命令，并保持两条入口的公共选项一致。
 def add_chat_subcommands(sub: argparse._SubParsersAction) -> None:
-    chat = sub.add_parser("chat", help=ROOT_COMMAND_HELP["chat"])
+    chat = sub.add_parser("chat", help="启动交互循环，反复与智能体交流")
     _add_shared_chat_arguments(chat)
     chat.add_argument("--session-id", help="恢复指定会话，不传则创建新会话")
     chat.set_defaults(func=_cmd_chat)
 
     resume = sub.add_parser(
         "resume",
-        help=ROOT_COMMAND_HELP["resume"],
+        help="显式连接指定会话继续交流: resume <session_id> (不存在则报错退出)",
     )
     resume.add_argument("session_id", help="要恢复的会话 ID(如 sess_1712_abcd1234)")
     _add_shared_chat_arguments(resume)
