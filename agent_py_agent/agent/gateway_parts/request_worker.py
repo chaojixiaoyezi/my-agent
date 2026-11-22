@@ -1953,7 +1953,7 @@ def _requeue_lane_deferred(context, paths, deferred):
         paths, claim, transition, not_before_at=time.time() + GATEWAY_LANE_DEFER_SECONDS, preserve_priority=True,
         deferred_reason=f"{deferred.error_code}:{deferred.reason}",
         conversation_store=None if own_holder else context.agent.conversation_store,
-        preserve_pin_identity=deferred.reason != "conversation_pinned")
+        preserve_pin_identity=deferred.reason != "conversation_pinned", lane_deferred=True)
     if requeued:
         _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
     return requeued
@@ -2001,7 +2001,10 @@ def _execute_claimed_gateway_request(context: _ClaimedGatewayRequestContext, pat
 def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
     from ..conversation.run_claim import ConversationLaneDeferred
     from .request_binding import record_gateway_request_stage
-    from .request_errors import GatewayHistoryPreparationPending
+    from .request_errors import (
+        GatewayHistoryPreparationPending,
+        GatewayHistoryRecoveryProofUnavailable,
+    )
     from .request_transactions import request_transaction_ports_scope
 
     request_agent, processing_path = context.agent, context.processing_path
@@ -2047,6 +2050,19 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                                     error="原请求的上下文准备重试额度或截止时间已到，模型与工具未开始。"
                                           "请核实会话索引维护状态后重新发起。",
                                     effect_outcome="not_started", ended_at=now, updated_at=now)
+                except GatewayHistoryRecoveryProofUnavailable as error:
+                    from .request_execution import (
+                        _build_gateway_response_base,
+                        _GatewayResponseBaseContext,
+                    )
+
+                    now = time.time()
+                    response = _build_gateway_response_base(_GatewayResponseBaseContext(
+                        request_payload, processing_path, request_id, request_payload["kind"], now))
+                    response.update(ok=False, status="failed", error_code=error.error_code,
+                                    error=f"{type(error).__name__}: {error}",
+                                    user_error="旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。",
+                                    effect_outcome="unknown", ended_at=now, updated_at=now)
                 except InterruptedError:
                     # stop 可在准备完成与回队间到达；只有仍是原代次的明确取消才走既有取消收尾。
                     fresh = read_json_file_report(processing_path, context='gateway.history_preparation.cancel').payload

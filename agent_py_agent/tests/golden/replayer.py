@@ -6,7 +6,7 @@ import json
 import os
 import signal
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from itertools import islice
 from pathlib import Path
@@ -96,18 +96,56 @@ def _gateway_calendar(calendar_day):
         yield
 
 
+@contextmanager
+def _before_model_post_gate(path, alias):
+    """测试子进程在正式发表模型等待检查点前停住一次。"""
+    from threading import Event
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.gateway_parts import request_continuation
+
+    record_wait = request_continuation._record_model_wait
+
+    def record(claim, model_call_id, phase, **kwargs):
+        if phase != "prepared" or Path(path).exists():
+            return record_wait(claim, model_call_id, phase, **kwargs)
+        try:
+            row = json.loads(claim.path.read_bytes())
+        except FileNotFoundError:
+            return record_wait(claim, model_call_id, phase, **kwargs)
+        if row.get("metadata", {}).get("message_id") == alias:
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    json.dump({"pid": os.getpid(), "request_id": claim.request_id,
+                               "execution_attempt_id": claim.execution_attempt_id,
+                               "lease_epoch": claim.lease_epoch}, handle)
+                Event().wait()
+        return record_wait(claim, model_call_id, phase, **kwargs)
+
+    with patch.object(request_continuation, "_record_model_wait", record):
+        yield
+
+
 def _gateway_main():
     """在真实 Gateway 入口前安装测试日历，重启也从同一启动参数恢复。"""
     import runpy
 
     calendar_day = sys.argv.pop(1)
-    with _gateway_calendar(calendar_day):
+    gate_path = sys.argv.pop(1)
+    gate_alias = sys.argv.pop(1)
+    with _gateway_calendar(calendar_day), (_before_model_post_gate(gate_path, gate_alias) if gate_path else nullcontext()):
         runpy.run_module("agent_py_agent", run_name="__main__", alter_sys=True)
 
 
 class ReplayGatewayProcess(GatewayProcess):
-    def __init__(self, root, provider, parameters, overrides=None):
+    def __init__(self, root, provider, parameters, overrides=None, *, before_model_post_alias=""):
         super().__init__(root, provider, parameters, overrides)
+        self.before_model_post = Path(root) / "before-model-post.json" if before_model_post_alias else None
+        self.before_model_post_alias = before_model_post_alias
         from agent_py_agent.tests.support.ci_authenticated_gateway import seed_gateway_credential
 
         # 回放宿主先沿正式生成入口准备私有凭据，客户端不能仅凭匿名/status成功推断它已存在。
@@ -118,7 +156,8 @@ class ReplayGatewayProcess(GatewayProcess):
         command = super()._command()
         calendar_day = self.parameters["calendar_day"]
         bootstrap = "from agent_py_agent.tests.golden.replayer import _gateway_main; _gateway_main()"
-        return [command[0], "-c", bootstrap, calendar_day, *command[3:]]
+        return [command[0], "-c", bootstrap, calendar_day, str(self.before_model_post or ""),
+                self.before_model_post_alias, *command[3:]]
 
 
 class Replayer:
@@ -188,7 +227,8 @@ class Replayer:
         assert durable_receipt(result, self.gateway.paths()), result
         request_id = result["request_id"]
         self.aliases[alias] = request_id
-        self.requests[request_id] = {"session": session, "started": False, "finished": False}
+        self.requests[request_id] = {"session": session, "started": False, "finished": False,
+                                     "provider_count_before": before_calls}
         row = wait_until(lambda: self.payload(request_id), self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         self.recorder.raw("request_file", row)
         if step.get("wait") == "completed":
@@ -219,13 +259,15 @@ class Replayer:
 
     # LLM: Acknowledgement is not exit; canonical terminal capability closeout is verified separately.
     # 函数用途: Read completion, record the terminal fence, and deliver a deduplicated fake adapter receipt.
-    def complete(self, alias, *, cancelled=False):
+    def complete(self, alias, *, cancelled=False, uncertain=False):
         request_id = self.aliases[alias]
         self.observe_start(request_id)
         row = wait_until(lambda: self.payload(request_id, terminal=True), self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         state = self.requests[request_id]
         if state["finished"]:
             return row
+        if state.get("restart_before_provider_post"):
+            assert sum(not record["is_probe"] for record in self.provider.records) == state["provider_count_before"] + 1
         self.recorder.provider(self.provider, **self.fence(row))
         closeout = row.get("capability_closeout")
         if cancelled:
@@ -235,6 +277,11 @@ class Replayer:
             edge = self.recorder.event("queue", "exit_proof", **self.fence(row), confirmed=True,
                 proof_kind="canonical_capability_and_exact_pid_absent" if "shell_pid" in state else "canonical_capability_closeout")
             self.last_stopped = {**self.fence(row), "edge": edge}
+        elif uncertain:
+            response = row["terminal_response"]
+            assert row["status"] == "failed" and row["ok"] is False, row
+            assert response["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN", response
+            assert response["side_effect_state"] == "unknown", response
         else:
             assert row["status"] == "done" and row.get("ok") is True, row
         self.recorder.raw("terminal_file", row)
@@ -401,38 +448,120 @@ class Replayer:
     def restart(self, step):
         request_id = self.aliases[step["target"]]
         row = self.observe_start(request_id)
-        turn = self.requests[request_id]["provider_turn"]
-        # LLM: Holding the provider's publication lock prevents it completing between readiness proof and process death.
-        # 函数用途: Observe this exact call blocked on its unreleased phase before killing its real executor.
-        def blocked():
-            with self.provider.condition:
-                return self.provider.records[turn].get("waiting") is True
-        wait_until(blocked, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
-        with self.provider.condition:
-            record = self.provider.records[turn]
-            assert record.get("waiting") and not self.provider.phase_gate(record["gate_name"]).is_set()
-            os.killpg(self.gateway.proc.pid, signal.SIGKILL)
-            self.gateway.proc.wait(timeout=self.bounds["teardown_seconds"])
+        boundary = step.get("boundary")
+        if boundary == "before_provider_post":
+            self._stop_before_provider_post(row)
+            self.requests[request_id]["restart_before_provider_post"] = True
+        elif boundary in (None, "after_provider_post"):
+            self._stop_after_provider_post(request_id, require_checkpoint=boundary is not None)
+        else:
+            raise AssertionError(f"unsupported restart boundary: {boundary}")
         assert self.gateway.proc.poll() is not None
         edge = self.recorder.event("process", "exit_proof", **self.fence(row), confirmed=True, proof_kind="subprocess_wait")
         self.last_stopped = {**self.fence(row), "edge": edge}
-        self.provider.release_phase(record["gate_name"])
         self.gateway.start()
+        if boundary == "after_provider_post":
+            terminal = wait_until(lambda: self.payload(request_id, terminal=True),
+                                  self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            assert self.fence(terminal) == self.fence(row)
+            assert terminal["terminal_response"]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+            paths = self.gateway.paths()
+            wait_until(lambda: not any((base / f"{request_id}.json").exists()
+                                      for base in (paths.processing, paths.inbox)),
+                       self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            assert sum(not record["is_probe"] for record in self.provider.records) == (
+                self.requests[request_id]["provider_count_before"] + 1
+            )
+            return
+
         self.requests[request_id]["started"] = False
-        # LLM: A stale processing row from the dead process cannot be recorded as a replacement execution.
-        # 函数用途: Wait for both a different execution ID and a strictly newer durable lease epoch.
+        if boundary is None:
+            def replacement_claim():
+                candidate = self.payload(request_id)
+                return (candidate and candidate.get("execution_attempt_id") not in {None, "", row["execution_attempt_id"]}
+                        and candidate.get("lease_epoch", 0) > row["lease_epoch"])
+
+            wait_until(replacement_claim, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            self.observe_start(request_id)
+            return
+
+        # 旧进程必须已经退出。真正的替代业务调用可能在一个只做历史准备的运输代次之后出现。
         def replacement_claim():
-            candidate = self.payload(request_id)
-            return candidate and candidate.get("execution_attempt_id") not in {None, "", row["execution_attempt_id"]} and candidate.get("lease_epoch", 0) > row["lease_epoch"]
-        wait_until(replacement_claim, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            terminal = self.payload(request_id, terminal=True)
+            assert terminal is None, terminal
+            with self.provider.condition:
+                calls = [record for record in self.provider.records if not record["is_probe"]]
+                before = self.requests[request_id]["provider_count_before"]
+                if len(calls) == before:
+                    return None
+                assert len(calls) == before + 1
+                if not calls[-1].get("waiting"):
+                    return None
+                candidate = self.payload(request_id)
+                assert candidate and candidate["status"] == "processing"
+                assert candidate["conversation_claim"]["thread_id"] == row["conversation_claim"]["thread_id"]
+                assert candidate["execution_attempt_id"] != row["execution_attempt_id"]
+                assert candidate["lease_epoch"] > row["lease_epoch"]
+                return calls[-1]["gate_name"]
+
+        gate_name = wait_until(replacement_claim, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         self.observe_start(request_id)
+        self.provider.release_phase(gate_name)
+
+    def _stop_before_provider_post(self, row):
+        path = self.gateway.before_model_post
+        assert path is not None
+
+        def ready():
+            try:
+                return json.loads(path.read_bytes())
+            except (FileNotFoundError, json.JSONDecodeError):
+                return None
+
+        marker = wait_until(ready, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        request_id = row["id"]
+        assert marker == {"pid": self.gateway.proc.pid, "request_id": request_id,
+                          "execution_attempt_id": row["execution_attempt_id"], "lease_epoch": row["lease_epoch"]}
+        current = self.payload(request_id)
+        assert self.fence(current) == self.fence(row) and "model_wait_closeout" not in current
+        before = self.requests[request_id]["provider_count_before"]
+        with self.provider.condition:
+            assert sum(not record["is_probe"] for record in self.provider.records) == before
+            os.killpg(self.gateway.proc.pid, signal.SIGKILL)
+            self.gateway.proc.wait(timeout=self.bounds["teardown_seconds"])
+            assert sum(not record["is_probe"] for record in self.provider.records) == before
+        self.recorder.raw("pre_provider_post_exit", marker)
+
+    def _stop_after_provider_post(self, request_id, *, require_checkpoint):
+        turn = self.requests[request_id]["provider_turn"]
+
+        def blocked():
+            with self.provider.condition:
+                return self.provider.records[turn].get("waiting") is True
+
+        wait_until(blocked, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        with self.provider.condition:
+            record = self.provider.records[turn]
+            if require_checkpoint:
+                row = self.payload(request_id)
+                marker = row.get("model_wait_closeout") or {}
+                assert marker.get("phase") == "prepared" and marker["execution_attempt_id"] == row["execution_attempt_id"]
+            assert record.get("waiting") and not self.provider.phase_gate(record["gate_name"]).is_set()
+            os.killpg(self.gateway.proc.pid, signal.SIGKILL)
+            self.gateway.proc.wait(timeout=self.bounds["teardown_seconds"])
+        self.provider.release_phase(record["gate_name"])
 
     # LLM: Conditions are observable HTTP/files/provider facts; no scenario step is a fixed sleep.
     # 函数用途: Execute the scenario and return its normalized, invariant-ready trace.
     def run(self):
         self.provider.start()
         try:
-            self.gateway = ReplayGatewayProcess(self.root / "gateway", self.provider, self.bounds, self.scenario.get("config", {}))
+            before_model_post = [step["target"] for step in self.scenario["steps"]
+                                 if step.get("boundary") == "before_provider_post"]
+            assert len(before_model_post) <= 1
+            self.gateway = ReplayGatewayProcess(self.root / "gateway", self.provider, self.bounds,
+                                                self.scenario.get("config", {}),
+                                                before_model_post_alias=before_model_post[0] if before_model_post else "")
             self.recorder.gateway_origin = self.gateway.base_url
             self.provider.replacements = {"OWNER_HOME": str(self.gateway.home / "owners" / "local" / "main"),
                                           "PYTHON": _shell_python()}
@@ -465,7 +594,8 @@ class Replayer:
                     elif action == "release_provider":
                         self.provider.release_phase(step.get("phase", "default"))
                     elif action == "wait_terminal":
-                        self.complete(step["target"], cancelled=step.get("cancelled", False))
+                        self.complete(step["target"], cancelled=step.get("cancelled", False),
+                                      uncertain=step.get("uncertain", False))
                     elif action == "approve":
                         self.approve(step)
                     elif action == "wait_children":

@@ -5,12 +5,12 @@
       "action": "ask",
       "ref": "one",
       "session": "main",
-      "text": "fixture-question",
-      "wait": "provider_request"
+      "text": "fixture-question"
     },
     {
       "action": "restart",
-      "target": "one"
+      "target": "one",
+      "boundary": "before_provider_post"
     },
     {
       "action": "wait_terminal",
@@ -20,10 +20,9 @@
   ],
   "fake_model_script": [
     {
-      "wait_for_release": true,
+      "wait_for_release": "replacement-after-restart",
       "deadline_seconds": 10
-    },
-    {}
+    }
   ],
   "expected_effects": {
     "im_send": 1
