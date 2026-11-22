@@ -5,8 +5,8 @@
 - 原实现 deadline=0 让预算扫描直接跳过，等于从不查审批；
 - 原实现 `except Exception: pass` 把读失败当成"没有审批"，于是 retiring 错误地变成 retired。
 
-本测试只替换宿主 store 读口与审批读口，production 的 identity_outstanding 与
-_reconcile_background_identity_locked 原样执行；不启 Gateway、不跑模型。
+本测试使用真实会话任务目录、分页和版本核对，替换其余宿主读口与审批读口。
+identity_outstanding 与 _reconcile_background_identity_locked 原样执行。
 """
 import inspect
 from types import SimpleNamespace
@@ -19,9 +19,11 @@ from agent_py_agent.agent.conversation.background_team_lifecycle import (
     identity_outstanding,
 )
 from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskStore
+from agent_py_agent.agent.conversation.store_layout import ConversationStorage
 
 
-def _host(*, active_roots=()):
+def _host(root, *, active_roots=()):
     thread = ConversationThread(thread_id='worker', owner_id='local/test',
         canonical_user_id='local/test', metadata={'background_agent': {
             'agent_id': 'worker', 'managed_by_thread_id': 'controller',
@@ -41,8 +43,7 @@ def _host(*, active_roots=()):
     links = [SimpleNamespace(thread_id='worker', task_id=root) for root in active_roots]
     store = SimpleNamespace(
         threads=Threads(),
-        session_tasks=SimpleNamespace(list_page=lambda **kw: {
-            'items': [], 'coverage': 'complete', 'load_errors': [], 'next_cursor': None}),
+        session_tasks=SessionTaskStore(ConversationStorage(root)),
         tasks=SimpleNamespace(active_report=lambda _tid: (list(links), [])),
         claims=SimpleNamespace(load_report=lambda _tid: ({}, None)),
         wakes=SimpleNamespace(pending_report=lambda **kw: ([], [])),
@@ -79,8 +80,8 @@ def test_reader_signature_has_no_thread_id():
         assert 'root_task_id' in params and 'thread_id' not in params
 
 
-def test_empty_complete_approval_scan_releases(monkeypatch):
-    active_host = _host(active_roots=('root-work',))
+def test_empty_complete_approval_scan_releases(tmp_path, monkeypatch):
+    active_host = _host(tmp_path / 'active', active_roots=('root-work',))
     seen = []
     _patch_reader(monkeypatch, rows=(), complete=True, seen=seen)
     active_refs, _ = identity_outstanding(active_host, active_host.conversation_store.threads.require('worker'))
@@ -88,7 +89,7 @@ def test_empty_complete_approval_scan_releases(monkeypatch):
     assert [ref for ref in active_refs if str(ref).startswith('approval')] == []
 
     # active TaskLink 清空后不拿 thread_id 充当 root_task_id，完整无未决义务时放行 retired。
-    idle_host = _host()
+    idle_host = _host(tmp_path / 'idle')
     idle_seen = []
     _patch_reader(monkeypatch, rows=(), complete=True, seen=idle_seen)
     before = idle_host.conversation_store.threads.require('worker')
@@ -100,8 +101,8 @@ def test_empty_complete_approval_scan_releases(monkeypatch):
     assert state == 'retired'
 
 
-def test_pending_approval_keeps_retiring(monkeypatch):
-    host = _host(active_roots=('root-work',))
+def test_pending_approval_keeps_retiring(tmp_path, monkeypatch):
+    host = _host(tmp_path, active_roots=('root-work',))
     _patch_reader(monkeypatch, rows=[{'request': {'permission_id': 'pending-approval'}}], complete=True)
     before = host.conversation_store.threads.require('worker')
     refs, _ = identity_outstanding(host, before)
@@ -111,8 +112,8 @@ def test_pending_approval_keeps_retiring(monkeypatch):
     assert state == 'retiring'
 
 
-def test_unreadable_approval_store_keeps_retiring(monkeypatch):
-    host = _host(active_roots=('root-work',))
+def test_unreadable_approval_store_keeps_retiring(tmp_path, monkeypatch):
+    host = _host(tmp_path, active_roots=('root-work',))
     _patch_reader(monkeypatch, error=OSError('controlled approval read failure'), complete=False)
     before = host.conversation_store.threads.require('worker')
     refs, _ = identity_outstanding(host, before)
@@ -122,8 +123,8 @@ def test_unreadable_approval_store_keeps_retiring(monkeypatch):
     assert state == 'retiring'
 
 
-def test_incomplete_approval_scan_keeps_retiring(monkeypatch):
-    host = _host(active_roots=('root-work',))
+def test_incomplete_approval_scan_keeps_retiring(tmp_path, monkeypatch):
+    host = _host(tmp_path, active_roots=('root-work',))
     _patch_reader(monkeypatch, rows=[], complete=False)
     before = host.conversation_store.threads.require('worker')
     refs, _ = identity_outstanding(host, before)
