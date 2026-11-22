@@ -12,33 +12,12 @@ from __future__ import annotations
 
 import argparse
 
-from .argv_compat_v1 import ROOT_COMMAND_HELP
+from .bootstrap import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches, deferred_cli_handler
 from .chat_command_parser import add_chat_subcommands
-from .common import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches
-from .context_bundle_commands import cmd_context_bundle
 from .home_runtime_commands import add_home_runtime_subcommands
-from .local_commands import (
-    cmd_local_index_memory,
-    cmd_local_search,
-    cmd_local_store_status,
-    cmd_memory_list,
-    cmd_memory_search,
-    cmd_remember,
-    cmd_run,
-    cmd_status,
-    cmd_timeline,
-)
-from .local_repair_commands import cmd_local_doctor, cmd_local_rebuild
 from .memory_admin_parser import add_memory_admin_subcommands
-from .memory_archive_commands import (
-    cmd_memory_archive_list,
-    cmd_memory_archive_search,
-    cmd_memory_resume,
-)
-from .memory_artifact_commands import cmd_memory_artifact_read
-from .memory_commands import cmd_memory_route
-from .memory_compact_commands import cmd_memory_compact
-from .memory_fact_commands import cmd_memory_fact_write
+
+cmd_context_bundle = deferred_cli_handler(".context_bundle_commands", "cmd_context_bundle")
 
 
 def _add_capability_config_arg(p: argparse.ArgumentParser) -> None:
@@ -66,21 +45,21 @@ def _add_context_bundle_command(sub: argparse._SubParsersAction) -> None:
 
 
 def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
-    status = sub.add_parser("status", help=ROOT_COMMAND_HELP["status"])
+    status = sub.add_parser("status", help="查看 my-agent 全局状态")
     status.add_argument("--limit", type=int, default=None, help="最多显示多少条 hot/recent/timeline 项；默认读配置")
     status.add_argument("--recent", action="store_true", help="显示最近子代理列表")
     status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    status.set_defaults(func=cmd_status)
+    status.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_status"))
 
-    timeline = sub.add_parser("timeline", help=ROOT_COMMAND_HELP["timeline"])
+    timeline = sub.add_parser("timeline", help="查看本地事实源最近事件")
     timeline.add_argument("--limit", type=int, default=None, help="最多显示多少条事件；默认读配置")
     timeline.add_argument("--source-type", help="按来源过滤，如 gateway_request/subagent_run")
     timeline.add_argument("--event-type", help="按事件类型过滤，如 gateway_request_completed")
     timeline.add_argument("--details", action="store_true", help="显示事件 payload 摘要")
     timeline.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    timeline.set_defaults(func=cmd_timeline)
+    timeline.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_timeline"))
 
-    run = sub.add_parser("run", help=ROOT_COMMAND_HELP["run"])
+    run = sub.add_parser("run", help="运行一次智能体对话")
     run.add_argument(
         "prompt",
         nargs="?",
@@ -109,7 +88,7 @@ def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
     )
     run.add_argument("--delivery-contract-file", default="", help="结构化交付合同 JSON 文件")
     add_resume_context_switches(run)
-    run.set_defaults(func=cmd_run)
+    run.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_run"))
 
 
 def _add_memory_commands(sub: argparse._SubParsersAction) -> None:
@@ -121,16 +100,16 @@ def _add_memory_commands(sub: argparse._SubParsersAction) -> None:
         default="fact",
         help="正式知识类型：fact=事实，event=事件，project=项目知识；人格偏好使用 update_persona",
     )
-    remember.set_defaults(func=cmd_remember)
+    remember.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_remember"))
 
     memory_list = sub.add_parser("memory-list", help="列出最近记忆")
     memory_list.add_argument("--limit", type=int, default=None, help="最多显示条数；默认读配置")
-    memory_list.set_defaults(func=cmd_memory_list)
+    memory_list.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_memory_list"))
 
     memory_search = sub.add_parser("memory-search", help="搜索记忆")
     memory_search.add_argument("query", help="搜索关键词")
     memory_search.add_argument("--limit", type=int, default=None, help="最多显示条数；默认读配置")
-    memory_search.set_defaults(func=cmd_memory_search)
+    memory_search.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_memory_search"))
 
 def _add_archive_search_args(parser) -> None:
     parser.add_argument("--layer", choices=["all", "raw", "hook"], default="all", help="搜索哪一层归档")
@@ -251,7 +230,7 @@ def add_memory_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_route.add_argument("--limit", type=int, default=None, help="最多显示多少条命中 route；0 表示不截断；默认读配置")
     memory_route.add_argument("--auto-read-limit", type=int, help="最多升级多少条规则路径；默认使用配置")
     memory_route.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_route.set_defaults(func=cmd_memory_route)
+    memory_route.set_defaults(func=deferred_cli_handler(".memory_commands", "cmd_memory_route"))
 
     _add_memory_archive_subcommands(sub)
 
@@ -263,17 +242,17 @@ def _add_memory_archive_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_archive_list.add_argument("--level", type=int, choices=[0, 1, 2, 3], help="只查看指定 archive_level")
     memory_archive_list.add_argument("--limit", type=int, default=None, help="最多显示多少条记录；默认读配置")
     memory_archive_list.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_archive_list.set_defaults(func=cmd_memory_archive_list)
+    memory_archive_list.set_defaults(func=deferred_cli_handler(".memory_archive_commands", "cmd_memory_archive_list"))
 
     memory_archive_search = sub.add_parser("memory-archive-search", help="按字段搜索 memory raw/hook 归档")
     memory_archive_search.add_argument("query", nargs="?", default="", help="搜索关键词；可配合字段过滤")
     _add_archive_search_args(memory_archive_search)
-    memory_archive_search.set_defaults(func=cmd_memory_archive_search)
+    memory_archive_search.set_defaults(func=deferred_cli_handler(".memory_archive_commands", "cmd_memory_archive_search"))
 
     memory_resume = sub.add_parser("memory-resume", help="从归档和事实源生成恢复线索；--from-compact 属于调试/救援入口")
     memory_resume.add_argument("query", nargs="?", default="", help="恢复关键词；也可只传 request/run/session 过滤")
     _add_archive_resume_args(memory_resume)
-    memory_resume.set_defaults(func=cmd_memory_resume)
+    memory_resume.set_defaults(func=deferred_cli_handler(".memory_archive_commands", "cmd_memory_resume"))
 
     memory_artifact_read = sub.add_parser("memory-artifact-read", help="显式读取已登记 tool-output artifact 正文")
     memory_artifact_read.add_argument("artifact_ref", help="来自恢复包、manifest 或 tool output index 的 artifact path/hash/call_id")
@@ -282,20 +261,20 @@ def _add_memory_archive_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_artifact_read.add_argument("--mode", choices=["slice", "head", "tail", "search"], default="slice", help="读取模式")
     memory_artifact_read.add_argument("--query", default="", help="mode=search 时搜索的关键词")
     memory_artifact_read.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_artifact_read.set_defaults(func=cmd_memory_artifact_read)
+    memory_artifact_read.set_defaults(func=deferred_cli_handler(".memory_artifact_commands", "cmd_memory_artifact_read"))
 
     memory_fact_write = sub.add_parser("memory-fact-write", help="写入用户确认的 compact resume 补全事实")
     _add_memory_fact_write_args(memory_fact_write)
-    memory_fact_write.set_defaults(func=cmd_memory_fact_write)
+    memory_fact_write.set_defaults(func=deferred_cli_handler(".memory_fact_commands", "cmd_memory_fact_write"))
 
     memory_compact = sub.add_parser("memory-compact", help="手动/救援：预演 memory compact 计划；普通运行默认走自动 runtime compact")
     _add_memory_compact_args(memory_compact)
-    memory_compact.set_defaults(func=cmd_memory_compact)
+    memory_compact.set_defaults(func=deferred_cli_handler(".memory_compact_commands", "cmd_memory_compact"))
 
 
 def add_local_store_subcommands(sub: argparse._SubParsersAction) -> None:
     local_store_status = sub.add_parser("local-store-status", help="查看本地事实源状态")
-    local_store_status.set_defaults(func=cmd_local_store_status)
+    local_store_status.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_local_store_status"))
 
     local_search = sub.add_parser("local-search", help="搜索本地事实源 SQLite/FTS5 索引")
     local_search.add_argument("query", help="搜索关键词；为空时可用 local-store-status 看整体状态")
@@ -303,10 +282,10 @@ def add_local_store_subcommands(sub: argparse._SubParsersAction) -> None:
     local_search.add_argument("--source-type", help="按来源过滤，如 memory/gateway_request/subagent_run")
     local_search.add_argument("--visibility", help="按可见性过滤，默认不过滤")
     local_search.add_argument("--preview-chars", type=int, default=None, help="每条命中最多打印多少正文字符；-1 表示完整打印；默认读配置")
-    local_search.set_defaults(func=cmd_local_search)
+    local_search.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_local_search"))
 
     local_index_memory = sub.add_parser("local-index-memory", help="把现有 JSONL 记忆补建到本地事实源")
-    local_index_memory.set_defaults(func=cmd_local_index_memory)
+    local_index_memory.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_local_index_memory"))
 
     local_doctor = sub.add_parser("local-doctor", help="诊断 LocalStore、gateway 队列和 subagent 文件事实源")
     local_doctor.add_argument("--json", action="store_true", help="输出机器可读 JSON")
@@ -317,7 +296,7 @@ def add_local_store_subcommands(sub: argparse._SubParsersAction) -> None:
         default="",
         help="显式指定要诊断的工作区；诊断常驻服务时应传其 WorkingDirectory",
     )
-    local_doctor.set_defaults(func=cmd_local_doctor)
+    local_doctor.set_defaults(func=deferred_cli_handler(".local_repair_commands", "cmd_local_doctor"))
 
     local_rebuild = sub.add_parser("local-rebuild", help="从 memory/gateway/subagent 文件事实源重建 LocalStore")
     local_rebuild.add_argument(
@@ -332,4 +311,4 @@ def add_local_store_subcommands(sub: argparse._SubParsersAction) -> None:
         default="",
         help="显式指定要重建的工作区；应与对应运行实例的 workspace root 一致",
     )
-    local_rebuild.set_defaults(func=cmd_local_rebuild)
+    local_rebuild.set_defaults(func=deferred_cli_handler(".local_repair_commands", "cmd_local_rebuild"))

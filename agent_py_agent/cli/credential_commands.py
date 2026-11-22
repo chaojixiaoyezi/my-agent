@@ -6,13 +6,11 @@ import argparse
 import json
 from pathlib import Path
 
-from .argv_compat_v1 import ROOT_COMMAND_HELP
-
 
 # LLM: 只注册参数与处理器，解析阶段不读任何凭据。
 # 函数用途: 添加 credentials 子命令组。
 def add_credential_subcommands(sub: argparse._SubParsersAction) -> None:
-    credentials = sub.add_parser("credentials", help=ROOT_COMMAND_HELP["credentials"])
+    credentials = sub.add_parser("credentials", help="列出、查询或撤销私人凭据记录（只显示元数据，不显示秘密）")
     actions = credentials.add_subparsers(dest="credentials_action", required=True)
     for name, text in (("list", "列出 owner 的全部凭据记录元数据"), ("status", "查询一条凭据记录"),
                        ("revoke", "撤销一条凭据：删除全部密文并标记 revoked")):

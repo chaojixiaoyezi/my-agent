@@ -21,8 +21,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..agent.capability import CapabilityRouter
-from ..agent.gateway_parts.request_client import GatewayClientContext
 from ..agent.settings import load_config
 from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
 from .bootstrap import (
@@ -102,6 +100,8 @@ _default_make_agent = make_agent
 # LLM: 使用原CLI配置/owner权限/运行路径规则，默认不导入core、建目录或预检凭据；显式替换的原factory作为注入边界保留。
 # 函数用途: 为管理命令解析同源配置与服务地址，避免只为查状态或投递请求创建完整Agent。
 def make_lightweight_cli_agent_context(args, *, factory=None):
+    from ..agent.gateway_parts.request_client import GatewayClientContext
+
     selected = make_agent if factory is None or factory is _default_make_agent else factory
     if selected is not _default_make_agent:
         return selected(args)
@@ -152,6 +152,8 @@ def frozen_gateway_arguments(args):
 # LLM: 原技能目录和路由配置保持；仅挂接宿主准备回调，首次OPEN检索才连接，不在此处触发MCP。
 # 函数用途: 取得代理能力路由器并为CLI接通按需目录准备。
 def make_capability_router(agent: SimpleAgent, capability_config, skill_dirs: list[str] | None):
+    from ..agent.capability import CapabilityRouter
+
     service = getattr(agent, "skills_service", None)
     router = getattr(agent, "capability_router", None)
     if service is None or not isinstance(router, CapabilityRouter):

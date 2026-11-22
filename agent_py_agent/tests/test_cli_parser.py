@@ -7,34 +7,39 @@ from __future__ import annotations
 """
 
 import argparse
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 
-def test_root_introspection_uses_same_help_without_loading_runtime_parser(capsys, tmp_path):
-    from agent_py_agent.cli import parser
+def test_module_help_keeps_gateway_and_local_handlers_unloaded():
+    script = """
+import runpy
+import sys
 
-    missing_config = str(tmp_path / "missing.yaml")
-    full = parser.build_parser()
-    root_args = ["--config", missing_config, "--help"]
-    version_args = ["--config", missing_config, "--version"]
-    for argv in (root_args, version_args):
-        with pytest.raises(SystemExit) as exit_:
-            full.parse_args(argv)
-        assert exit_.value.code == 0
-        expected = capsys.readouterr()
-        with patch.object(parser, "build_parser", side_effect=AssertionError("help loaded command runtime")):
-            assert parser.main(argv) == 0
-        assert capsys.readouterr() == expected
-
-    gateway_args = ["--config", missing_config, "gateway", "--help"]
-    with pytest.raises(SystemExit) as exit_:
-        full.parse_args(gateway_args)
-    assert exit_.value.code == 0
-    expected = capsys.readouterr()
-    assert parser.main(gateway_args) == 0
-    assert capsys.readouterr() == expected
+sys.argv = ['my-agent', 'gateway', '--help']
+try:
+    runpy.run_module('agent_py_agent', run_name='__main__')
+except SystemExit as exc:
+    assert exc.code == 0
+else:
+    raise AssertionError("argparse did not exit")
+assert 'agent_py_agent.cli.gateway_client' not in sys.modules
+assert 'agent_py_agent.cli.local_commands' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage: my-agent gateway" in result.stdout
 
 
 class TestBuildParser:

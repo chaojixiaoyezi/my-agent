@@ -7,11 +7,8 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from ..agent.conversation.agent_activity import settle_orphaned_capability_requests
-from ..agent.conversation.runtime_reconciliation import reconcile_owner_runtime
 from ..agent.memory_api import DAILY_ACTORS, DAILY_EVENT_TYPES
 from ..agent.settings.defaults import default_config_int
-from ..agent.user_space.home_index_rebuild import rebuild_home_indexes
 from ..agent.user_space.home_retention import apply_owner_retention, plan_owner_retention
 from ..agent.user_space.home_runtime_query import (
     DailyMemoryQuery,
@@ -173,6 +170,8 @@ def cmd_home_retention(args) -> int:
 
 
 def cmd_home_index_rebuild(args) -> int:
+    from ..agent.user_space.home_index_rebuild import rebuild_home_indexes
+
     agent = make_agent(args)
     result = rebuild_home_indexes(agent.home_paths, apply=bool(getattr(args, "apply", False)))
     payload = {"ok": True, "home": str(agent.home_paths.root), "index_rebuild": result.to_dict()}
@@ -193,6 +192,8 @@ def _canonical_gateway_terminal_reason(paths, root_id: str) -> str | None:
 # LLM: 仅向conversation桥接层传入本owner的Gateway终态核验回调，不直接耦合subagents子模块。
 # 函数用途: 结清错失父级关闭窗口的孤立能力申请，并显式报告仍未证清的记录。
 def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[str, str]]]:
+    from ..agent.conversation.agent_activity import settle_orphaned_capability_requests
+
     subagents = getattr(agent, "subagents", None)
     workspace = getattr(subagents, "workspace", None)
     root = getattr(agent, "root", None)
@@ -211,6 +212,8 @@ def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[st
 
 
 def cmd_runtime_stale_attempts(args) -> int:
+    from ..agent.conversation.runtime_reconciliation import reconcile_owner_runtime
+
     agent = make_agent(args)
     repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
     if repo is None or not hasattr(repo, "unidentified_stale_attempts"):

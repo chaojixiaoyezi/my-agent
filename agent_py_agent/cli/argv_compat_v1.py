@@ -12,39 +12,9 @@ class _Unset:
 
 _UNSET = _Unset()
 
-# 顶层选项解析和完整命令注册共享同一份命令名称、顺序和帮助说明。
-ROOT_COMMAND_HELP = {
-    "status": "查看 my-agent 全局状态",
-    "timeline": "查看本地事实源最近事件",
-    "run": "运行一次智能体对话",
-    "memory": "统一管理 Memory v2 候选、后台策展、保留期、诊断与迁移",
-    "chat": "启动交互循环，反复与智能体交流",
-    "resume": "显式连接指定会话继续交流: resume <session_id> (不存在则报错退出)",
-    "context": "上下文快照与输入信息",
-    "dev": "开发调试、模型基准与合同检查",
-    "home": "用户空间状态、索引与保留期管理",
-    "task": "任务查询、控制与工作区管理",
-    "runtime": "运行状态与残留执行检查",
-    "skills": "管理自学习 Skill：子代理经验提案与自动总结的 Skill",
-    "local-store": "本地存储检索、索引与诊断",
-    "guidance": "向执行中的代理发送补充指导",
-    "subagents": "子代理创建、派工、查询与恢复",
-    "gateway": "管理后台 gateway 进程",
-    "adapter": "外部聊天工具 / TUI 适配器",
-    "audit": "审计记录查询",
-    "background": "本地长期主代理线程、定时汇报和后台唤醒命令",
-    "collaboration": "查看通用多代理协作 case、请求和证据状态",
-    "update": "自更新:拉取最新代码并刷新依赖",
-    "config": "配置读取与受控修改",
-    "feishu": "飞书接入:扫码自助建应用 / 设凭据并连接",
-    "admin": "管理员密码与渠道身份绑定",
-    "credentials": "列出、查询或撤销私人凭据记录（只显示元数据，不显示秘密）",
-    "space": "本人业务空间管理",
-    "team": "后台团队管理",
-    "workflow": "工作流管理",
-}
+CANONICAL_ROOTS = frozenset(['adapter', 'admin', 'audit', 'background', 'chat', 'collaboration', 'config', 'context', 'dev', 'feishu', 'gateway', 'guidance', 'home', 'local-store', 'memory', 'resume', 'run', 'runtime', 'skills', 'status', 'subagents', 'task', 'timeline', 'update'])
 
-CANONICAL_ROOTS = frozenset(ROOT_COMMAND_HELP)
+CANONICAL_ROOTS = CANONICAL_ROOTS | {'space', 'team'}
 
 CLI_ROOT_PATHS = {'space': ('space',), 'team': ('team',), 'status': ('status',),
  'timeline': ('timeline',),
@@ -275,16 +245,6 @@ def _command_offset(argv: Sequence[str], options: dict[str, bool]) -> int:
     return index
 
 
-def _root_option_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
-    if any(action.option_strings and action.nargs not in {None, 0} for action in parser._actions):
-        raise ValueError("根输入兼容仅支持零值或单值选项，拒绝猜测多值选项边界")
-    return {option: action.nargs != 0 for action in parser._actions for option in action.option_strings}
-
-
-def root_options_consume_argv(parser: argparse.ArgumentParser, argv: Sequence[str]) -> bool:
-    return _command_offset(argv, _root_option_arity(parser)) == len(argv)
-
-
 # LLM: 仅转换精确v1路由，未知输入交给规范parser拒绝；普通别名可按发布计划退役。
 # 安装器使用的 gateway supervisor-start/stop、gateway start/stop、adapter stop 与后台
 # subagents-dispatch 是跨版本冻结入口，在安装器/后台派工迁移完成前不得随普通别名删除。
@@ -406,24 +366,27 @@ class CanonicalArgumentParser(argparse.ArgumentParser):
         if self.legacy_input_boundary:
             import sys
             values = list(sys.argv[1:] if args is None else args)
-            args = decode_v1_argv(values, _root_option_arity(self), canonical_paths=_registered_command_paths(self))
+            if any(action.option_strings and action.nargs not in {None, 0} for action in self._actions):
+                raise ValueError("根输入兼容仅支持零值或单值选项，拒绝猜测多值选项边界")
+            options = {option: action.nargs != 0 for action in self._actions for option in action.option_strings}
+            args = decode_v1_argv(values, options, canonical_paths=_registered_command_paths(self))
         return super().parse_known_args(args, namespace)
 
 
 # 合成节点没有独立注册器，帮助文案必须在首次创建时就可读；完整注册随后可覆盖说明。
 _GROUP_HELP = {
     ("memory",): "记忆读取、候选管理与统一诊断",
-    ("context",): ROOT_COMMAND_HELP["context"],
-    ("dev",): ROOT_COMMAND_HELP["dev"],
-    ("home",): ROOT_COMMAND_HELP["home"],
-    ("task",): ROOT_COMMAND_HELP["task"],
-    ("runtime",): ROOT_COMMAND_HELP["runtime"],
-    ("local-store",): ROOT_COMMAND_HELP["local-store"],
-    ("guidance",): ROOT_COMMAND_HELP["guidance"],
-    ("subagents",): ROOT_COMMAND_HELP["subagents"],
-    ("audit",): ROOT_COMMAND_HELP["audit"],
-    ("config",): ROOT_COMMAND_HELP["config"],
-    ("admin",): ROOT_COMMAND_HELP["admin"],
+    ("context",): "上下文快照与输入信息",
+    ("dev",): "开发调试、模型基准与合同检查",
+    ("home",): "用户空间状态、索引与保留期管理",
+    ("task",): "任务查询、控制与工作区管理",
+    ("runtime",): "运行状态与残留执行检查",
+    ("local-store",): "本地存储检索、索引与诊断",
+    ("guidance",): "向执行中的代理发送补充指导",
+    ("subagents",): "子代理创建、派工、查询与恢复",
+    ("audit",): "审计记录查询",
+    ("config",): "配置读取与受控修改",
+    ("admin",): "管理员密码与渠道身份绑定",
     ("memory", "daily"): "记忆日记查询",
     ("memory", "archive"): "记忆归档查询、检索与恢复",
     ("memory", "artifact"): "记忆产物读取",

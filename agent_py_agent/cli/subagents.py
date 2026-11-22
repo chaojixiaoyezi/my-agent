@@ -12,34 +12,31 @@ from __future__ import annotations
 
 import argparse
 
-from agent_py_agent.cli._actions import (
-    cmd_subagents_apply_actions,
-    cmd_subagents_plan_actions,
-    cmd_subagents_route_capabilities,
-)
-from agent_py_agent.cli._board import cmd_spawn, cmd_subagent_detail, cmd_subagents
-from agent_py_agent.cli._dispatch import (
-    cmd_subagent_run,
-    cmd_subagents_dispatch,
-)
-from agent_py_agent.cli._hierarchy import cmd_subagents_hierarchy, cmd_subagents_recovery_tree
-from agent_py_agent.cli._inspection import (
-    cmd_subagent_context,
-    cmd_subagents_budget,
-    cmd_subagents_due_check,
-    cmd_subagents_probe,
-)
-from agent_py_agent.cli._leadership import (
-    cmd_subagents_leadership_recovery_apply,
-    cmd_subagents_leadership_recovery_plan,
-)
-from agent_py_agent.cli._review_tests import (
-    cmd_subagents_tests as _cmd_subagents_tests,
-)
 from agent_py_agent.cli.common import DEFAULT_CAPABILITY_CONFIG, make_agent
+
+from .bootstrap import deferred_cli_handler
+
+cmd_subagents_apply_actions = deferred_cli_handler("._actions", "cmd_subagents_apply_actions")
+cmd_subagents_plan_actions = deferred_cli_handler("._actions", "cmd_subagents_plan_actions")
+cmd_subagents_route_capabilities = deferred_cli_handler("._actions", "cmd_subagents_route_capabilities")
+cmd_spawn = deferred_cli_handler("._board", "cmd_spawn")
+cmd_subagent_detail = deferred_cli_handler("._board", "cmd_subagent_detail")
+cmd_subagents = deferred_cli_handler("._board", "cmd_subagents")
+cmd_subagent_run = deferred_cli_handler("._dispatch", "cmd_subagent_run")
+cmd_subagents_dispatch = deferred_cli_handler("._dispatch", "cmd_subagents_dispatch")
+cmd_subagents_hierarchy = deferred_cli_handler("._hierarchy", "cmd_subagents_hierarchy")
+cmd_subagents_recovery_tree = deferred_cli_handler("._hierarchy", "cmd_subagents_recovery_tree")
+cmd_subagent_context = deferred_cli_handler("._inspection", "cmd_subagent_context")
+cmd_subagents_budget = deferred_cli_handler("._inspection", "cmd_subagents_budget")
+cmd_subagents_due_check = deferred_cli_handler("._inspection", "cmd_subagents_due_check")
+cmd_subagents_probe = deferred_cli_handler("._inspection", "cmd_subagents_probe")
+cmd_subagents_leadership_recovery_apply = deferred_cli_handler("._leadership", "cmd_subagents_leadership_recovery_apply")
+cmd_subagents_leadership_recovery_plan = deferred_cli_handler("._leadership", "cmd_subagents_leadership_recovery_plan")
 
 
 def cmd_subagents_tests(args) -> int:
+    from ._review_tests import cmd_subagents_tests as _cmd_subagents_tests
+
     return _cmd_subagents_tests(args, make_agent_fn=make_agent)
 
 

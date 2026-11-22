@@ -18,8 +18,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .argv_compat_v1 import ROOT_COMMAND_HELP
-
 
 @dataclass(frozen=True)
 class InstallSource:
@@ -85,7 +83,7 @@ def _pip_install_editable(repo: Path) -> tuple[int, str]:
 
 
 def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
-    parser = sub.add_parser("update", help=ROOT_COMMAND_HELP["update"])
+    parser = sub.add_parser("update", help="自更新:拉取最新代码并刷新依赖")
     parser.add_argument("--check", action="store_true", help="只检查有没有更新,不实际更新")
     parser.add_argument("--package", type=Path, help="离线更新包 .run；保留当前安装目录、配置和数据")
     parser.set_defaults(func=cmd_update)

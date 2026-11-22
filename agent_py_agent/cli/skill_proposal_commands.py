@@ -30,7 +30,6 @@ from ..agent.user_space.owner_resolver import (
     owner_identity_from_config,
     resolve_owner_home,
 )
-from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .skill_learning_commands import add_learned_skill_subcommands
 
 _STATUS_HELP = "状态：pending_confirmation=待确认，committed=已确认并安装，rejected=已拒绝。"
@@ -53,7 +52,7 @@ class _ProposalCommandContext:
 def add_skill_subcommands(sub: argparse._SubParsersAction) -> None:
     parser = sub.add_parser(
         "skills",
-        help=ROOT_COMMAND_HELP["skills"],
+        help="管理自学习 Skill：子代理经验提案与自动总结的 Skill",
         description="自学习 Skill 的用户入口：proposals 管子代理经验提案，learned 管自动总结的 Skill。",
     )
     areas = parser.add_subparsers(dest="skills_area", required=True)

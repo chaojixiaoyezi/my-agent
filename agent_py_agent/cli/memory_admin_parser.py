@@ -12,7 +12,6 @@ from ..agent.memory_api import (
     PROMOTION_TARGETS,
     PROPOSED_ACTIONS,
 )
-from .argv_compat_v1 import ROOT_COMMAND_HELP
 from .memory_admin_commands import (
     cmd_memory_agents_cleanup,
     cmd_memory_candidates_list,
@@ -46,7 +45,7 @@ _TARGET_HELP = (
 def add_memory_admin_subcommands(sub: argparse._SubParsersAction) -> None:
     parser = sub.add_parser(
         "memory",
-        help=ROOT_COMMAND_HELP["memory"],
+        help="统一管理 Memory v2 候选、后台策展、保留期、诊断与迁移",
         description=(
             "统一 Memory v2 管理入口。所有子命令复用正式 Service，"
             "不会创建第二套候选账本或长期记忆写入路径。"
