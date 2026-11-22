@@ -36,6 +36,36 @@ class HistoryLedgerChanged(BlockingIOError):
     error_code = "GATEWAY_HISTORY_LEDGER_VERSION_BUSY"
 
 
+_LEDGER_CORE_TABLES = frozenset({"coverage", "facts", "repairs"})
+
+
+def _prepare_history_schema(conn, *, empty_birth):
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if tables >= _LEDGER_CORE_TABLES:
+        if "coverage_revision" not in tables:
+            conn.execute('CREATE TABLE IF NOT EXISTS coverage_revision(thread TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        return
+    if tables or not empty_birth:
+        raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair")
+    conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.executescript('''
+        BEGIN IMMEDIATE;
+        CREATE TABLE coverage(thread TEXT PRIMARY KEY, identity TEXT, cursor INTEGER, stamp TEXT);
+        CREATE TABLE coverage_revision(thread TEXT PRIMARY KEY, revision TEXT NOT NULL);
+        CREATE TABLE facts(thread TEXT, request TEXT, role TEXT, part TEXT,
+            attempt TEXT, reason TEXT, channel_message TEXT,
+            PRIMARY KEY(thread,request,role,part,attempt,reason,channel_message));
+        CREATE INDEX completed_lookup ON facts(thread,request,role,part,reason,attempt);
+        CREATE INDEX channel_lookup ON facts(thread,role,channel_message);
+        CREATE TABLE repairs(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
+            thread TEXT NOT NULL, request TEXT NOT NULL, final INTEGER NOT NULL,
+            queued INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE INDEX repair_order ON repairs(thread,queued,id);
+        COMMIT;
+    ''')
+
+
 class GatewayHistoryLedger:
     def __init__(self, store):
         self.store = store
@@ -59,6 +89,8 @@ class GatewayHistoryLedger:
             info = self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+            if repair_thread is None and stat.S_IMODE(info.st_mode) != 0o600:
+                os.chmod(self.path, 0o600, follow_symlinks=False)
 
             def connect():
                 uri = self.path.absolute().as_uri() + "?mode=rw"
@@ -67,21 +99,7 @@ class GatewayHistoryLedger:
                     conn.execute('PRAGMA synchronous=FULL')
                     conn.execute('PRAGMA journal_size_limit=1048576')
                     if repair_thread is None:
-                        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
-                        conn.execute('PRAGMA journal_mode=WAL')
-                        conn.executescript('''
-                            CREATE TABLE IF NOT EXISTS coverage(thread TEXT PRIMARY KEY, identity TEXT, cursor INTEGER, stamp TEXT);
-                            CREATE TABLE IF NOT EXISTS coverage_revision(thread TEXT PRIMARY KEY, revision TEXT NOT NULL);
-                            CREATE TABLE IF NOT EXISTS facts(thread TEXT, request TEXT, role TEXT, part TEXT,
-                                attempt TEXT, reason TEXT, channel_message TEXT,
-                                PRIMARY KEY(thread,request,role,part,attempt,reason,channel_message));
-                            CREATE INDEX IF NOT EXISTS completed_lookup ON facts(thread,request,role,part,reason,attempt);
-                            CREATE INDEX IF NOT EXISTS channel_lookup ON facts(thread,role,channel_message);
-                            CREATE TABLE IF NOT EXISTS repairs(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
-                                thread TEXT NOT NULL, request TEXT NOT NULL, final INTEGER NOT NULL,
-                                queued INTEGER NOT NULL, payload TEXT NOT NULL);
-                            CREATE INDEX IF NOT EXISTS repair_order ON repairs(thread,queued,id);
-                        ''')
+                        _prepare_history_schema(conn, empty_birth=not info.st_size)
                     return conn
                 except BaseException:
                     conn.close()

@@ -226,5 +226,8 @@ def test_bad_ledger_exposes_specific_hard_failure(tmp_path):
     assert report["status"] == "failed"
     assert report["error_code"] == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING"
     assert not request_context._schedule_history_repair(store, thread_id)
+    with pytest.raises(DataCorruptionError, match="GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING"):
+        with ledger.connection():
+            pass
     with closing(sqlite3.connect(ledger.path)) as reader:
         assert reader.execute("SELECT name FROM sqlite_schema WHERE name='repairs'").fetchone() is None

@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common.json_io import locked_json_path
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
     CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION,
@@ -415,12 +416,13 @@ def _repair_gateway_history(store, thread_id, load_errors, *, revision=None, def
     with _HISTORY_REPAIR_LOCK:
         failed = _HISTORY_REPAIR_FAILURES.get(key)
     enqueued = not failed and _schedule_history_repair(store, thread_id)
+    projected_cause = "history_state_unreadable" if cause == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING" else cause
     _degrade(load_errors, {
         "code": "history_repair_pending", "context": "gateway.conversation.history_repair",
         "coverage": "partial", "reason": cause,
     })
     return {"repair_thread_id": thread_id, "repairs_remaining": True,
-            "verified_read_only": False, "history_repair_cause": cause,
+            "verified_read_only": False, "history_repair_cause": projected_cause,
             "required_revision": json.loads(json.dumps(revision)) if revision is not None else None,
             "covered_revision": None, "history_repair_enqueued": enqueued,
             "error_code": failed or cause}
@@ -689,7 +691,14 @@ def _catch_up_history_index(store, thread_id):
         legacy_verified = stamp is None or _HISTORY_LEGACY_VERIFIED.get(str(ledger.path.parent)) == stamp
     present = _ledger_member(ledger.path)
     if present is not None and present.st_size:
-        _ledger_read_state(ledger.path, thread_id)
+        try:
+            _ledger_read_state(ledger.path, thread_id)
+        except DataCorruptionError as exc:
+            if request_history.history_repair_error_code(exc) != "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING":
+                raise
+            # 新账本在 WAL 事务提交前也可能尚未看到表；先排除同 owner 正在初始化。
+            with locked_json_path(ledger.path, blocking=False):
+                _ledger_read_state(ledger.path, thread_id)
     if not legacy_verified or present is None or not present.st_size:
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
             if not legacy_verified:
