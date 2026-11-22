@@ -522,6 +522,7 @@ class _GatewayHostStop(threading.Event):
     def __init__(self) -> None:
         super().__init__()
         self.cancel_active = True
+        self.planned_handover = False
         self._snapshot_lock = threading.Lock()
         self._foreground_snapshot: Callable[[], list[dict[str, object]]] | None = None
 
@@ -799,9 +800,11 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     if background is not None:
         background.stop()
     stop_event = request.stop_event
-    if isinstance(stop_event, _GatewayHostStop):
-        # 正常宿主停止只关领取入口，在活跃回合的排空预算内保留原请求取消权。
-        stop_event.begin(cancel_active=request.termination_status != "stopped")
+    host_stop = stop_event if isinstance(stop_event, _GatewayHostStop) else None
+    natural_drain = host_stop is not None and request.termination_status == "stopped" and not host_stop.planned_handover
+    if host_stop is not None:
+        # 正常宿主停止只关领取入口；显式接班仍走原可恢复的中断合同。
+        host_stop.begin(cancel_active=not natural_drain)
     else:
         stop_event.set()
     _cancel_active_decisions(request)
@@ -815,12 +818,15 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.gateway_parts.request_worker import admission
 
-    foreground_refs = stop_event.foreground_blockers() if isinstance(stop_event, _GatewayHostStop) else []
+    foreground_refs = host_stop.foreground_blockers() if natural_drain else []
     unresolved_refs = [*executing_tool_snapshot(limit=None), *foreground_refs]
     unidentified = int(admission.snapshot().get("total") or 0) - len(foreground_refs)
     if unidentified > 0:
-        unresolved_refs.append({"reason": "foreground_turn_unsettled", "ref": "gateway_admission",
-                                "count": unidentified, "side_effect_state": "unknown"})
+        unidentified_ref = {"reason": "foreground_turn_unsettled", "ref": "gateway_admission",
+                            "count": unidentified}
+        if natural_drain:
+            unidentified_ref["side_effect_state"] = "unknown"
+        unresolved_refs.append(unidentified_ref)
     # 先核对原物理执行职责，再关模型账本准入；账本结清不能代替执行结束证明。
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
     interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
@@ -1673,6 +1679,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         print(str(exc), file=sys.stderr)
         exit_code = 2
     finally:
+        if isinstance(stop_event, _GatewayHostStop):
+            stop_event.planned_handover = termination_kind in {"planned_restart", "planned_update_stop"}
         try:
             cleanup_report = _cmd_gateway_run_cleanup(
                 GatewayRunCleanupRequest(
