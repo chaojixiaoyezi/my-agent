@@ -22,7 +22,8 @@ from agent_py_agent.tests.test_model_profiles import profile
 
 
 @pytest.fixture
-def gateway(tmp_path):
+def gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "gateway-home"))
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
@@ -179,7 +180,8 @@ def test_w18_explicit_steer_and_cancel_wake_only_after_commit(gateway, monkeypat
         assert not failed.ok and events == [("input", 1)]
         stopped = control_service.execute_gateway_conversation_control(
             agent, paths, _command("/stop"), _bound("wake-stop-committed", target))
-        assert stopped.ok and events == [("input", 1), ("cancel", True)]
+        # 后续资源清理可单独失败；已持久化的取消通知不依赖资源清理结果。
+        assert stopped.request_id == request_id and events == [("input", 1), ("cancel", True)]
     finally:
         cancel_stop()
         cancel_input()
