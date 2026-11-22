@@ -153,3 +153,34 @@ def test_segmented_capped_append_recovers_unpublished_append_and_rotation(tmp_pa
     assert read_jsonl_objects(path) == []
     append(path, {"n": 3}, max_records=2, segmented=True)
     assert read_jsonl_objects(path) == [{"n": 3}]
+
+
+def test_segmented_capped_restarts_after_exit_during_rotation(tmp_path):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.common.json_io import append_private_jsonl_capped
+
+    path = tmp_path / "events.jsonl"
+    for n in range(3):
+        append_private_jsonl_capped(path, {"n": n}, max_records=3, segmented=True)
+    child = """
+import os
+import sys
+from pathlib import Path
+from agent_py_agent.agent.common import json_io
+
+path = Path(sys.argv[1])
+replace = json_io._replace_with_retry
+def exit_before_active(temporary, destination, **kwargs):
+    if destination == path:
+        os._exit(61)
+    return replace(temporary, destination, **kwargs)
+json_io._replace_with_retry = exit_before_active
+json_io.append_private_jsonl_capped(path, {"n": -1}, max_records=3, segmented=True)
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", child, str(path)], check=False, timeout=60)
+    assert result.returncode == 61
+    assert read_jsonl_objects(path) == [{"n": 0}, {"n": 1}, {"n": 2}]
+    append_private_jsonl_capped(path, {"n": 3}, max_records=3, segmented=True)
+    assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}, {"n": 3}]
