@@ -391,6 +391,7 @@ _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "c
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
+_READY_INDEX_SITE = _LoopSite("dispatcher", "gateway_ready_index.reconcile", "ready-index")
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
 _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS = 3600.0
 # 独立清扫线程每片的墙钟预算：到点即让出，清扫永远不在派发线程上跑，也不长时间独占磁盘元数据 I/O。
@@ -844,6 +845,9 @@ class _DispatcherMaintenanceLanes:
         self._stop = threading.Event()
         self._threads: tuple[threading.Thread, ...] = ()
         self._history_wake = threading.Event()
+        self._ready_wake = threading.Event()
+        self._ready_hint_gate = threading.Lock()
+        self._ready_hints: dict[str, None] = {}
         self.running = False
 
     # 函数用途: 为每个维护段启动一个车道线程；任一线程起不来就撤回已起的车道并上抛，维护段留在 tick 内联执行。
@@ -856,6 +860,7 @@ class _DispatcherMaintenanceLanes:
             (_PROJECTION_SITE, dispatcher._projection_lane_step),
             (_RECONCILE_SITE, dispatcher._reconcile_lane_step),
             (_HISTORY_REPAIR_SITE, dispatcher._history_repair_lane_step),
+            (_READY_INDEX_SITE, self._repair_ready_slice),
         )
         started: list[threading.Thread] = []
         self.running = True
@@ -871,6 +876,22 @@ class _DispatcherMaintenanceLanes:
             self.running = False
             raise
         self._threads = tuple(started)
+        dispatcher._scan_gate.note_ready_stale = self._note_ready_stale
+        dispatcher._scan_gate.ready_reconcile_in_background = True
+
+    def _note_ready_stale(self, names: tuple[str, ...]) -> None:
+        with self._ready_hint_gate:
+            for name in names:
+                if len(self._ready_hints) >= 128:
+                    break
+                self._ready_hints[name] = None
+        self._ready_wake.set()
+
+    def _repair_ready_slice(self) -> float:
+        with self._ready_hint_gate:
+            names = tuple(self._ready_hints)
+            self._ready_hints.clear()
+        return self._dispatcher._ready_index_lane_step(names)
 
     # LLM: 段内失败已由 _run_segment 记账并折算成本段推迟秒数；这里只兜段外代码（到期判断等）逃逸的异常与后台提交被拒，
     #   两步之间至少隔一个派发轮询间隔，绝不空转。
@@ -887,12 +908,13 @@ class _DispatcherMaintenanceLanes:
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
+        wake = self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE else None
         backoff = LoopErrorBackoff()
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
-                if history:
-                    self._history_wake.clear()
+                if wake is not None:
+                    wake.clear()
                 earliest = time.monotonic() + poll
                 try:
                     wait = step()
@@ -904,8 +926,8 @@ class _DispatcherMaintenanceLanes:
                 else:
                     backoff.record_success()
                 wait = max(poll, float(wait))
-                if unregister is not None:
-                    self._history_wake.wait(wait)
+                if wake is not None:
+                    wake.wait(wait)
                 elif signal is not None:
                     signal.wait(wait, self._stop)
                 else:
@@ -922,6 +944,7 @@ class _DispatcherMaintenanceLanes:
     def stop(self, timeout: float) -> None:
         self._stop.set()
         self._history_wake.set()
+        self._ready_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -1206,6 +1229,34 @@ class _RequestDispatcher:
         delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff,
                                   lambda: self._reconcile_inputs_once(yield_to_dispatch=False), lane=True)
         return max(0.75, delay)
+
+    def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
+        from ..agent.gateway_parts.request_event_hub import hub_for_paths
+        from ..agent.gateway_parts.request_ready_index import reconcile_ready_slice
+        from ..agent.gateway_parts.request_worker import record_discovered_ready_retry
+
+        backoff = self.__dict__.setdefault("_ready_index_backoff", LoopErrorBackoff())
+        incomplete = False
+
+        def mark_published() -> None:
+            self._scan_gate.mark_ready_index_changed()
+            hub = hub_for_paths(self.paths)
+            if hub is not None:
+                hub.publish(("dispatch",), "ready", "", {})
+
+        def maintain() -> None:
+            nonlocal incomplete
+            if self.paths.inbox.is_dir():
+                incomplete = reconcile_ready_slice(
+                    self.paths.inbox, stale_names=stale_names, on_change=mark_published,
+                    discovered_future=lambda path, payload: record_discovered_ready_retry(
+                        self.paths, path, payload, admission_gate=self._admission_gate,
+                    ),
+                )
+
+        delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
+        cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
+        return max(cadence, delay)
 
     def _history_repair_lane_step(self) -> float:
         backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())

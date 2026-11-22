@@ -118,11 +118,12 @@ def _refresh_owner_heads(db: sqlite3.Connection, *lanes: tuple[str, int] | None)
                        (*lane, *head))
 
 
-def _forget(db: sqlite3.Connection, name: str, revision: str) -> None:
+def _forget(db: sqlite3.Connection, name: str, revision: str) -> bool:
     previous = _owner_lane(db, name)
     deleted = db.execute("DELETE FROM requests WHERE name=? AND revision=?", (name, revision))
     if deleted.rowcount:
         _refresh_owner_heads(db, previous)
+    return bool(deleted.rowcount)
 
 
 def _history_dependency_waiting(payload: dict) -> bool:
@@ -131,7 +132,7 @@ def _history_dependency_waiting(payload: dict) -> bool:
     return payload.get("cancel_requested") is not True and history_preparation_waiting(payload)
 
 
-def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> None:
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> bool:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
     from .request_worker import (
@@ -185,6 +186,7 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                 worker, work_due, owner, history_wait, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
+    return bool(updated.rowcount)
 
 
 @contextmanager
@@ -268,7 +270,7 @@ def _valid_leaf(name: str) -> bool:
 
 
 def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
-                          discovered_future=None) -> bool:
+                          discovered_future=None, on_change=None) -> bool:
     """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
     db_path = _database(inbox)
     current = _inbox_stamp(inbox)
@@ -312,6 +314,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     else:
         rows, observations = {}, {}
     deferred = []
+    changed = False
     with private_projection_connection(db_path, blocking=False) as db:
         for name, (observed_stamp, payload) in observations.items():
             path = inbox / name
@@ -327,10 +330,11 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                 revision = old[0]
                 db.execute("UPDATE requests SET dirty=1 WHERE name=? AND revision=?", (name, revision))
             if observed_stamp == "missing":
-                _forget(db, name, revision)
+                changed |= _forget(db, name, revision)
             else:
-                _publish(db, path, payload, revision, observed_stamp)
-                if discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
+                published = _publish(db, path, payload, revision, observed_stamp)
+                changed |= published
+                if published and discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
                     deferred.append((path, payload))
         latest = _inbox_stamp(inbox)
         covered = eof and latest == stamp
@@ -348,6 +352,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
           WHERE id=1 AND stamp=? AND cookie=? AND complete=?""",
                    (stamp, next_cookie, covered, *sweep))
+    if changed and on_change is not None:
+        on_change()
     for path, payload in deferred:
         discovered_future(path, payload)
     return not covered or dirty_remain or bool(audit_names)
