@@ -35,10 +35,12 @@ def _host(home, hours):
     return SimpleNamespace(home_paths=home, config=config, conversation_store=ConversationStore(root))
 
 
-def _thread(host, thread_id, *, now=100, state="available"):
+def _thread(host, thread_id, *, now=100, state="available", owner_bound=True):
     identity = BackgroundAgentIdentity(thread_id, None, None, None, state, "reuse", 1)
     return create_thread_atomic(host.conversation_store.threads, ConversationThread(
-        thread_id, "test", owner_id=host.home_paths.owner_id, created_at=now, updated_at=now,
+        thread_id, "test", owner_id=host.home_paths.owner_id,
+        owner_home=str(host.home_paths.owner_home_dir) if owner_bound else "",
+        created_at=now, updated_at=now,
         metadata={lifecycle.BACKGROUND_IDENTITY_KEY: identity.to_dict()},
     ))
 
@@ -72,21 +74,35 @@ def test_gateway_owner_tick_does_not_open_idle_quota_when_disabled(tmp_path, mon
     assert lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id)).identity_state == "available"
 
 
-@pytest.mark.parametrize("obligation", [False, True])
+@pytest.mark.parametrize("obligation", [None, "task", "scheduler", "owner_unknown"])
 def test_gateway_owner_tick_checks_real_obligation_before_freeing_slot(tmp_path, obligation):
     host = _host(ensure_my_agent_home(tmp_path / "home"), 24)
-    identity = _thread(host, "old-background", state="suspended")
+    identity = _thread(host, "old-background", state="suspended", owner_bound=obligation != "owner_unknown")
     quota = _tracked(host, [identity.thread_id])
-    if obligation:
+    if obligation == "task":
         source = host.conversation_store.threads.create(owner_id=host.home_paths.owner_id)
         host.conversation_store.session_tasks.create(SessionTaskDraft(source.thread_id, identity.thread_id, "open work"),
                                                      now=200)
+    elif obligation == "scheduler":
+        from agent_py_agent.agent.scheduler.repository import (
+            SchedulerJobCreateRequest,
+            SchedulerRepository,
+        )
+
+        home = host.home_paths
+        repo = SchedulerRepository(home.owner_scheduler_dir, owner_provider=home.owner_provider,
+                                   owner_kind=home.owner_kind, owner_id=home.owner_id)
+        job, _ = repo.create_job(SchedulerJobCreateRequest(
+            name="periodic obligation", prompt="work", thread_id=identity.thread_id,
+            schedule={"kind": "every", "every_seconds": 3600, "anchor_at": 1000, "timezone": "UTC"}, now=200,
+        ))
+        assert job["status"] == "active"
 
     _tick(host, now=200_000)
 
     current = lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id))
     assert current.identity_state == ("suspended" if obligation else "retired")
-    assert quota.snapshot()["used"] == int(obligation)
+    assert quota.snapshot()["used"] == int(obligation is not None)
 
 
 def test_storage_maintenance_keeps_exact_owner_page_cursor_after_bad_item(tmp_path, monkeypatch):
