@@ -238,3 +238,122 @@ else:
                 child.kill()
                 child.wait()
     _assert_empty(store, thread_id)
+
+
+def _native_bind(host, thread_id, monkeypatch, *, interval=0):
+    from argparse import Namespace
+
+    from agent_py_agent.cli import background_main_agent
+
+    monkeypatch.setattr(background_main_agent, "make_agent", lambda _args: host)
+    args = Namespace(thread_id=thread_id, task_id="native-bind", goal="原任务",
+                     progress_interval_seconds=interval, now=None, route_channel="internal",
+                     route_target="", json=True)
+    return lambda: background_main_agent.cmd_background_main_agent_bind_task(args)
+
+
+@pytest.mark.parametrize("interval", [0, 60])
+def test_native_bind_rejects_retired_without_orphan_link(idle_worker, monkeypatch, interval):
+    host, _, _, view = idle_worker
+    store = host.conversation_store
+    thread_id = view["agent_id"]
+    bind = _native_bind(host, thread_id, monkeypatch, interval=interval)
+    assert lifecycle.retire_idle_background_identity(host, thread_id, now=time.time() + 49 * 3600)
+    before = store.storage.thread_path(thread_id).read_bytes()
+
+    with pytest.raises(BusinessError) as failure:
+        bind()
+
+    assert (failure.value.error_code, failure.value.effect_outcome) == ("AGENT_NOT_AVAILABLE", "not_started")
+    assert store.tasks.load("native-bind") is None
+    assert not store.storage.task_path("native-bind").exists()
+    assert store.storage.thread_path(thread_id).read_bytes() == before
+    _assert_empty(store, thread_id)
+
+
+def test_native_bind_in_flight_keeps_background_identity_live(idle_worker, monkeypatch):
+    from agent_py_agent.agent.conversation import store_tasks
+
+    host, _, _, view = idle_worker
+    store = host.conversation_store
+    thread_id = view["agent_id"]
+    bind = _native_bind(host, thread_id, monkeypatch)
+    admitted, release = Event(), Event()
+    original = store_tasks._merged_task_link
+
+    def pause(*args, **kwargs):
+        assert lifecycle.background_identity_admission_held(store, thread_id)
+        admitted.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store_tasks, "_merged_task_link", pause)
+    now = time.time() + 49 * 3600
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(bind)
+        try:
+            assert admitted.wait(10)
+            assert not lifecycle.retire_idle_background_identity(host, thread_id, now=now)
+        finally:
+            release.set()
+        assert pending.result(timeout=10) == 0
+
+    assert store.tasks.load("native-bind").status == "active"
+    assert "native-bind" in store.threads.require(thread_id).active_task_ids
+    assert not lifecycle.retire_idle_background_identity(host, thread_id, now=now)
+
+
+def test_native_bind_with_stale_snapshot_cannot_write_after_idle_commit(idle_worker, monkeypatch):
+    host, _, _, view = idle_worker
+    store = host.conversation_store
+    thread_id = view["agent_id"]
+    bind = _native_bind(host, thread_id, monkeypatch)
+    at_cas, saw_stale, release = Event(), Event(), Event()
+    original_commit = lifecycle._commit_background_identity_state
+    original_require = store.threads.require
+    stale = original_require(thread_id)
+
+    def pause(*args, **kwargs):
+        at_cas.set()
+        assert release.wait(10)
+        return original_commit(*args, **kwargs)
+
+    def require(identifier):
+        if not saw_stale.is_set():
+            saw_stale.set()
+            return stale
+        return original_require(identifier)
+
+    monkeypatch.setattr(lifecycle, "_commit_background_identity_state", pause)
+    monkeypatch.setattr(store.tasks, "_require_thread", require)
+    now = time.time() + 49 * 3600
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retirement = pool.submit(lifecycle.retire_idle_background_identity, host, thread_id, now=now)
+        try:
+            assert at_cas.wait(10)
+            pending = pool.submit(bind)
+            assert saw_stale.wait(10)
+        finally:
+            release.set()
+        assert retirement.result(timeout=10)
+        with pytest.raises(BusinessError, match="AGENT_NOT_AVAILABLE") as failure:
+            pending.result(timeout=10)
+
+    assert failure.value.effect_outcome == "not_started"
+    assert store.tasks.load("native-bind") is None
+    assert "native-bind" not in original_require(thread_id).active_task_ids
+
+
+def test_already_terminal_native_bind_replay_is_read_only_after_retirement(idle_worker, monkeypatch):
+    host, _, _, view = idle_worker
+    store = host.conversation_store
+    thread_id = view["agent_id"]
+    store.tasks.bind({"thread_id": thread_id, "task_id": "native-bind", "goal": "原任务", "status": "done"})
+    assert lifecycle.retire_idle_background_identity(host, thread_id, now=time.time() + 49 * 3600)
+    task_path, thread_path = store.storage.task_path("native-bind"), store.storage.thread_path(thread_id)
+    before = (task_path.read_bytes(), thread_path.read_bytes())
+
+    assert _native_bind(host, thread_id, monkeypatch)() == 0
+
+    assert (task_path.read_bytes(), thread_path.read_bytes()) == before
+    assert store.tasks.load("native-bind").status == "done"
