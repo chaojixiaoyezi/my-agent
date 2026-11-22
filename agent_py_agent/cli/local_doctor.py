@@ -14,8 +14,8 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ..agent.core import SimpleAgent
 from ..agent.gateway_parts import (
     gateway_paths,
     gateway_request_counts,
@@ -23,6 +23,9 @@ from ..agent.gateway_parts import (
     rebuild_gateway_index,
 )
 from .common import _memory_record_count
+
+if TYPE_CHECKING:
+    from ..agent.core import SimpleAgent
 
 
 @dataclass(frozen=True)

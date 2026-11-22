@@ -703,3 +703,20 @@ def test_status_keeps_invalid_pid_receipt(tmp_path, capsys):
     result = _status_body(args, capsys)
     assert result["gateway"]["alive"] is False
     assert paths.pid.read_bytes() == original
+
+
+def test_status_portable_queue_scan_refuses_parent_symlink(tmp_path, capsys, monkeypatch):
+    from agent_py_agent.cli import local_status_snapshot
+
+    args, _, paths = _status_fixture(tmp_path, json_mode=True)
+    monkeypatch.setattr(local_status_snapshot, "_SCANDIR_BY_FD", False)
+    # 同一个被测调用应保留正常目录计数，同时拒绝经父链接访问的项目。
+    _status_write(paths.responses / "response.json", {})
+    elsewhere = tmp_path / "other-project"
+    _status_write(elsewhere / "pending" / "must-not-count.json", {})
+    paths.inbox.parent.symlink_to(elsewhere, target_is_directory=True)
+    result = _status_body(args, capsys)
+    assert result["gateway"]["request_counts"]["pending"] is None
+    assert result["gateway"]["archive_request_counts"]["responses"] == 1
+    pending = result["coverage"]["gateway_queues"]["queues"]["pending"]
+    assert pending["load_error"]["error_type"] == "NoFollowPathError"

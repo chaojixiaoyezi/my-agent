@@ -6,13 +6,19 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..agent.common.nofollow_fs import open_directory_beneath, read_bytes_beneath
+from ..agent.common.nofollow_fs import (
+    NoFollowPathError,
+    _portable_directory,
+    open_directory_beneath,
+    read_bytes_beneath,
+)
 from ..agent.gateway_parts.daemon_control import RunningPidReport
 from ..agent.gateway_parts.daemon_metadata import complete_process_identity
 from ..agent.gateway_parts.paths import gateway_paths
@@ -25,6 +31,7 @@ _STATUS_ITEM_LIMIT = 100
 _STATUS_SCAN_ENTRIES = 4096
 _STATUS_SQLITE_SECONDS = 0.15
 _STATUS_TIMELINE_PAYLOAD_BYTES = 8192
+_SCANDIR_BY_FD = os.scandir in os.supports_fd
 
 
 def snapshot_issue(status, error_code, next_action, **facts):
@@ -76,13 +83,16 @@ def _queue_count(folder):
     path = Path(os.path.abspath(folder))
     descriptor = None
     try:
-        if os.scandir in os.supports_fd:
+        if _SCANDIR_BY_FD:
             descriptor = open_directory_beneath(Path(path.anchor), path.parts[1:])
             source = descriptor
         else:
-            if path.is_symlink():
-                raise ValueError("Gateway 队列目录是链接")
-            source = path
+            source = _portable_directory(Path(path.anchor), path.parts[1:], create=False)
+            if os.name == "nt" and any(
+                leaf.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                for leaf in (source, *source.parents)
+            ):
+                raise NoFollowPathError("Gateway 队列目录链含重解析点")
         with os.scandir(source) as entries:
             count = sum(entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
                         for entry in islice(entries, _STATUS_SCAN_ENTRIES))
