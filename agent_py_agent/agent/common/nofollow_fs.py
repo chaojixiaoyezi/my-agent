@@ -880,21 +880,25 @@ def open_directory_beneath(
         raise NoFollowPathError("strict no-follow opening is unavailable")
     checked: list[tuple[int, int]] = []
     options = {"observations": checked} if verify_identities else {}
-    descriptor = _open_verified_root(Path(root).expanduser(), **options)
+    expanded = Path(root).expanduser()
+    if expected_identities is None:
+        descriptor = _open_verified_root(expanded, **options)
+    else:
+        absolute = Path(os.path.abspath(os.path.normpath(str(expanded))))
+        descriptor = _reopen_observed_directory(absolute, expected_identities[0], checked)
     try:
-        if expected_identities is not None and checked[0] != expected_identities[0]:
-            raise NoFollowPathError("managed root identity changed")
         for depth, part in enumerate(relative_parts, start=1):
             if create:
                 try:
                     os.mkdir(part, mode=mode, dir_fd=descriptor)
                 except FileExistsError:
                     pass
-            child = _openat_directory(descriptor, part, **options)
+            if expected_identities is None:
+                child = _openat_directory(descriptor, part, **options)
+            else:
+                child = _reopen_observed_directory(part, expected_identities[depth], checked, parent_fd=descriptor)
             os.close(descriptor)
             descriptor = child
-            if expected_identities is not None and checked[depth] != expected_identities[depth]:
-                raise NoFollowPathError("managed parent directory identity changed")
         if observations is not None:
             observations.extend(checked)
         return descriptor
@@ -929,6 +933,22 @@ def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | Non
             raise NoFollowPathError("managed root changed during open")
         if observations is not None:
             observations.append((opened.st_dev, opened.st_ino))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _reopen_observed_directory(
+    path: str | Path, expected: tuple[int, int], observations: list[tuple[int, int]], *, parent_fd: int | None = None,
+) -> int:
+    """严格打开并核对先前已验证的目录身份。"""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent_fd)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != expected:
+            raise NoFollowPathError("managed directory identity changed")
+        observations.append(expected)
     except BaseException:
         os.close(descriptor)
         raise
