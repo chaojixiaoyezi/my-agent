@@ -1,0 +1,72 @@
+"""以真实 Gateway 文件认领及回队入口验证业务前的等待责任。"""
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import request_worker as worker
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_turn_transition,
+    read_json_file,
+    write_json_file_atomic,
+)
+from agent_py_agent.agent.gateway_parts.queue_service import (
+    claim_request,
+    settle_pending_stop_locked,
+)
+from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
+from agent_py_agent.agent.gateway_parts.request_execution import GatewayProjectionReadDeferred
+from agent_py_agent.tests.test_opus60_0b_admission import _ask, _enqueue
+from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
+
+
+@pytest.mark.parametrize("deferred", ["history", "projection"])
+def test_worker_requeues_unstarted_read_and_original_request_remains_cancellable(gateway, monkeypatch, deferred):
+    now = time.time()
+    paths = gateway.paths
+    waiting = _ask("waiting", now - 90)
+    if deferred == "history":
+        waiting.update(history_preparation_first_deferred_at=now - 60, history_preparation_retry_count=16)
+    path = _enqueue(paths, waiting)
+    claim = claim_request(paths, path)
+    original = read_json_file(claim.path)
+    invoked = []
+
+    def defer(context):
+        invoked.append(context.request_id)
+        if deferred == "history":
+            raise GatewayHistoryPreparationPending(context.request_payload, gateway.thread_id, {
+                "status": "running", "thread_id": gateway.thread_id, "required_revision": [None, None],
+                "preflight_reason": "background_repair_pending",
+            })
+        raise GatewayProjectionReadDeferred(
+            SimpleNamespace(request=context.request_payload, request_id=context.request_id),
+            reason="projection_quota",
+        )
+
+    monkeypatch.setattr(worker, "_process_claimed_gateway_request", defer)
+    assert worker._process_claimed_gateway_request_path(gateway.agent, paths, claim.path, "worker", claim=claim)
+    assert invoked == ["waiting"]
+    assert not claim.path.exists() and not (paths.terminal / path.name).exists()
+    pending = read_json_file(path)
+    assert pending["status"] == "pending"
+    assert pending["lease_epoch"] == original["lease_epoch"]
+    for key in ("id", "kind", "created_at", "priority", "request_fingerprint", "prompt"):
+        assert pending.get(key) == original.get(key)
+    if deferred == "history":
+        assert pending["history_preparation_first_deferred_at"] == waiting["history_preparation_first_deferred_at"]
+        assert pending["not_before_at"] > now + 1
+    else:
+        assert pending["deferred_reason"] == "GATEWAY_PROJECTION_READ_DEFERRED"
+    assert not read_json_file(paths.responses / path.name)
+
+    with gateway_turn_transition(paths, path.stem):
+        stopped = dict(pending, cancel_requested=True, cancel_requested_at=time.time(), turn_phase="closing")
+        write_json_file_atomic(path, stopped)
+        assert settle_pending_stop_locked(paths, path, stopped, conversation_store=gateway.store)
+    assert not path.exists()
+    terminal = read_json_file(paths.terminal / path.name)
+    assert terminal["terminal_response"]["cancel_stage"] == "queued"
+    assert invoked == ["waiting"]

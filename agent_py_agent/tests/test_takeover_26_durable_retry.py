@@ -200,7 +200,10 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
     from threading import Event, Thread
 
     from agent_py_agent.agent.common.json_io import locked_json_path
-    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_request_deadline_scope,
+        gateway_turn_transition,
+    )
     from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
         _path,
         read_terminal_closeout,
@@ -235,12 +238,12 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         executions.append(claim.request_id)
         response = {"id": claim.request_id, "kind": "ask", "ok": ok,
                     "status": "done" if ok else "failed", "response": "确定答复" if ok else "",
-                    "error_code": "" if ok else "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
-                    "_provider_closeout_deadline_mono": time.monotonic() - 1}
+                    "error_code": "" if ok else "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"}
         closeout_agent = agent if claim.request_id == "A" or lock_kind == "turn" else None
-        rw._finish_claimed_gateway_request(gateway_paths, path, claim.request_id, response,
-            execution_agent=closeout_agent, expected_execution_attempt_id=claim.execution_attempt_id,
-            expected_lease_epoch=claim.lease_epoch)
+        with gateway_request_deadline_scope(0, cleanup=True):
+            rw._finish_claimed_gateway_request(gateway_paths, path, claim.request_id, response,
+                execution_agent=closeout_agent, expected_execution_attempt_id=claim.execution_attempt_id,
+                expected_lease_epoch=claim.lease_epoch)
 
     def finish_steps(agent, gateway_paths, path, worker, *, claim, park=True):
         return (yield from _immediate_result(
@@ -306,7 +309,7 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
             holder.join(timeout=3)
         dispatcher._executor.shutdown(wait=True)
 
-    report = recovery.recover_gateway_processing_requests_report(paths, agent=gateway.agent)
+    report = recovery.recover_gateway_processing_requests_report(paths, startup=False, agent=gateway.agent)
     assert not report.load_errors, report.load_errors
     assert report.summary["archived"] == (0 if creation_locked else 1)
     if child_id:
