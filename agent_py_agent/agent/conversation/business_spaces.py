@@ -240,10 +240,15 @@ class BusinessSpaceService:
                     require_access(actor, action, service=self, space_id=selected, binding_id=row['binding_id'])
         return state
 
-    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None, allow_retired_controller=False):
+    def reference(self, kind, ref, *, actor, space_id=None, project_ref=None, allow_retired_controller=False,
+                  bounded_controller=False):
         require_actor(actor, self)
         _identifier(ref)
         resolver = self.reference_resolver
+        if bounded_controller:
+            resolver = getattr(resolver, 'bounded_controller', None)
+            if not callable(resolver):
+                raise BusinessError('REFERENCE_NOT_FOUND')
         if kind == 'package' and not callable(resolver):
             resolver = self.package_reference_resolver
         if not callable(resolver):

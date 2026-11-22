@@ -1,4 +1,5 @@
 """真实 catalog/线程提交串行新增订阅义务和闲置退役。"""
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -214,3 +215,36 @@ def test_managed_alias_persists_exact_background_reference_without_changing_labe
     subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding_id},
                           actor=actor, idempotency_key="alias-subscription")
     assert not retire_idle_background_identity(host, worker, now=time.time() + 49 * 3600)
+
+
+def test_legacy_alias_new_obligation_uses_one_bounded_page_and_canonical_lock(catalog_host, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import business_host_ports
+
+    host, catalog, subscriptions, actor, space, worker = catalog_host
+    label = host.conversation_store.threads.require(worker).title
+    binding = catalog.call("interfaces.bind", {
+        "surface_ref": "cli", "name": "legacy alias", "space_ids": [space], "default_space_id": space,
+        "controller": {"mode": "agent", "agent_id": label},
+    }, actor=actor, idempotency_key="bind-legacy-alias")["binding_id"]
+    legacy = catalog._read()
+    legacy["bindings"][binding].pop("controller_thread_id")
+    business_spaces.write_bytes_atomic_beneath(catalog.owner_root, catalog.state_parts, json.dumps(legacy).encode())
+    page = business_host_ports._thread_reference_page
+    pages = []
+    original = business_spaces.write_bytes_atomic_beneath
+    journal = business_spaces.ReceiptRows(catalog).journal
+
+    def count(*args, **kwargs):
+        pages.append(kwargs)
+        return page(*args, **kwargs)
+
+    def inspect(root, path, payload, *args, **kwargs):
+        if path == journal:
+            assert background_identity_admission_held(host.conversation_store, worker)
+        return original(root, path, payload, *args, **kwargs)
+
+    monkeypatch.setattr(business_host_ports, "_thread_reference_page", count)
+    monkeypatch.setattr(business_spaces, "write_bytes_atomic_beneath", inspect)
+    subscriptions.execute("subscriptions.create", {"space_id": space, "source_ref": binding},
+                          actor=actor, idempotency_key="legacy-alias-subscription")
+    assert pages == [{"limit": 100}]

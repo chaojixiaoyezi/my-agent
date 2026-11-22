@@ -8,6 +8,7 @@ import os
 import stat
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -218,7 +219,7 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
 
     # LLM: 解析单个指定类型的空间外部引用，支持 10 类规范资源。
     # 函数用途: 校验并定位外部引用对象是否存在且归属于当前 owner。
-    def space_reference_resolver(kind: str, ref_id: str, actor: Any) -> dict[str, Any] | None:
+    def space_reference_resolver(kind: str, ref_id: str, actor: Any, *, controller_page_only=False) -> dict[str, Any] | None:
         if not ref_id or not isinstance(ref_id, str):
             return None
 
@@ -262,6 +263,15 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
         if kind == 'agent':
             store = getattr(host, 'conversation_store', None)
             if store is not None and hasattr(store, 'threads'):
+                if controller_page_only:
+                    from ..common.opaque_id import OpaqueIdError, validate_opaque_id
+
+                    try:
+                        validate_opaque_id(ref_id, kind='thread_id')
+                    except OpaqueIdError:
+                        return None  # 原默认解析器也不接受非规范线程名称作为此引用。
+                following = None
+                partial_page = False
                 try:
                     thread = store.threads.load(str(ref_id)) if hasattr(store.threads, 'load') else store.threads.get(str(ref_id))
                     if thread is not None:
@@ -275,9 +285,14 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                             'state': 'retired' if is_retired else 'available',
                             'space_id': bg.get('space_id') if isinstance(bg, dict) else None,
                             'kind': 'agent',
-                            **({'controller_thread_id': thread.thread_id} if identity_state and thread.owner_id == owner_id else {}),
+                            **({'controller_thread_id': thread.thread_id} if identity_state and getattr(thread, 'owner_id', None) == owner_id else {}),
                         }
-                    for th in _iter_reference_threads(store.threads):
+                    if controller_page_only:
+                        page, following, _ = _thread_reference_page(store.threads, limit=100)
+                        candidates = page
+                    else:
+                        candidates = _iter_reference_threads(store.threads)
+                    for th in candidates:
                         th_title = getattr(th, 'title', '')
                         th_meta = getattr(th, 'metadata', None) or {}
                         th_bg = th_meta.get('background_agent') if isinstance(th_meta, dict) else {}
@@ -291,10 +306,13 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
                                 'state': 'retired' if is_retired else 'available',
                                 'space_id': th_bg.get('space_id') if isinstance(th_bg, dict) else None,
                                 'kind': 'agent',
-                                **({'controller_thread_id': th.thread_id} if identity_state and th.owner_id == owner_id else {}),
+                                **({'controller_thread_id': th.thread_id} if identity_state and getattr(th, 'owner_id', None) == owner_id else {}),
                             }
                 except (OSError, ValueError, RuntimeError):
-                    pass
+                    partial_page = controller_page_only
+                if partial_page or following is not None:
+                    _fail_host_not_ready('BACKGROUND_CONTROLLER_ALIAS_UNRESOLVED',
+                                        '请用控制器的规范线程编号更新来源绑定，再用原幂等键提交。')
             # 允许内置/已知命名代理身份
             if str(ref_id) in {'main', 'default', 'root', 'user', 'system'}:
                 return {
@@ -443,6 +461,7 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
 
         return None
 
+    space_reference_resolver.bounded_controller = partial(space_reference_resolver, controller_page_only=True)
     return space_reference_resolver
 
 

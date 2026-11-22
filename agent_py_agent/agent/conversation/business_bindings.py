@@ -32,6 +32,7 @@ def commit_background_obligation(catalog, action, params, *, actor, expected_rev
     for _ in range(3):
         desired = target(catalog.authorize_call(action, params, actor=actor), params)
         reference = None
+        resolution_error = None
         guarded = False
         if desired is None:
             thread_id = None
@@ -44,10 +45,11 @@ def commit_background_obligation(catalog, action, params, *, actor, expected_rev
             thread = store.threads.load(thread_id) if thread_id else None
             if canonical is None and thread is None and callable(catalog.reference_resolver):
                 try:
-                    reference = catalog.reference('agent', label, actor=actor, allow_retired_controller=True)
+                    reference = catalog.reference('agent', label, actor=actor, allow_retired_controller=True,
+                                                  bounded_controller=action.startswith('subscriptions.'))
                 except BusinessError as error:
-                    if error.code not in {'REFERENCE_NOT_FOUND', 'HOST_NOT_READY'}:
-                        raise
+                    if error.code != 'REFERENCE_NOT_FOUND':
+                        resolution_error = error
                 if reference and reference.get('controller_thread_id'):
                     thread_id = validate_opaque_id(reference['controller_thread_id'], kind='thread_id')
                     thread = store.threads.load(thread_id)
@@ -61,9 +63,13 @@ def commit_background_obligation(catalog, action, params, *, actor, expected_rev
         def guarded_mutation(state, request):
             if target(state, request) != desired:
                 raise _ObligationTargetChanged
+            if resolution_error is not None and action.startswith('interfaces.'):
+                raise resolution_error
             return mutate(state, request, reference=reference)
 
         def verify():
+            if resolution_error is not None:
+                raise resolution_error
             if thread_id is None:
                 return
             current, error = store.threads.load_report(thread_id)
