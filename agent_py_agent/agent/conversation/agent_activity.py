@@ -1588,9 +1588,8 @@ def persist_creation_root_retirement_intent(workspace, task_store, link) -> None
     )
 
 
-def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -> bool:
+def retire_terminal_creation_root(workspace, task_store, link) -> bool:
     """在原业务任务和项目屏障内核验关闭，清退不可再被旧等待者使用的创建锁。"""
-    import sqlite3
     from contextlib import contextmanager
 
     from ..common.json_io import locked_json_path
@@ -1612,17 +1611,24 @@ def retire_terminal_creation_root(workspace, task_store, link, *, defer=False) -
             yield valid and not SubagentRunIndex(Path(workspace), read_only=True).creation_root_has_live_references(link.task_id)
 
     try:
-        retired = retire_subagent_creation_root(workspace, link.task_id, verified_inactive=verified_inactive)
+        return retire_subagent_creation_root(workspace, link.task_id, verified_inactive=verified_inactive)
     except (OSError, SubagentRunIndexUnavailable):
-        retired = False
+        return False
+
+
+def close_task_creation_root(workspace, task_store, link) -> None:
+    """终态收尾先尝试即时退役，未能退役时保留可重试的维护定位。"""
+    import sqlite3
+
+    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
+
+    if retire_terminal_creation_root(workspace, task_store, link):
+        return
     try:
-        if retired or not defer:
-            return retired
         persist_creation_root_retirement_intent(workspace, task_store, link)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
         # 原任务终态已成立。索引、路径或锁不能核实则保留，不能回写终态。
         pass
-    return False
 
 
 def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):

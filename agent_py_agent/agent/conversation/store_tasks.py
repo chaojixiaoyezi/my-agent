@@ -1259,9 +1259,9 @@ def _close_terminal_task_effects(store: TaskStore, link: ThreadTaskLink, current
         return
     store._disable_task_progress_policies(link.task_id, now=current)
     if store._subagent_workspace is not None:
-        from .agent_activity import retire_terminal_creation_root
+        from .agent_activity import close_task_creation_root
 
-        retire_terminal_creation_root(store._subagent_workspace, store, link, defer=True)
+        close_task_creation_root(store._subagent_workspace, store, link)
 
 
 # LLM: 仅供TaskStore.update_status，保原JSON锁/CAS；两个幂等路径也补工作区及终态策略，全部一致才零写返回。
