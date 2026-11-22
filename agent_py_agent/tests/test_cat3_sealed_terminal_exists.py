@@ -73,15 +73,29 @@ def test_loose_terminal_short_circuits_without_opening_index(sealed, monkeypatch
 
 
 def test_sealed_presence_and_absence_use_index_without_reading_body(sealed, monkeypatch):
+    original = archive.read_bytes_beneath
+    metadata_reads = []
+    before = {path: (path.stat().st_size, path.stat().st_mtime_ns)
+              for path in sealed.paths.root.rglob('*')}
+
     def no_segment_read(*args, **kwargs):
         pytest.fail('存在判断不能读取归档段正文')
 
+    def manifest_only(root, relative, **kwargs):
+        assert relative == ('archive', 'receipts-manifest.json')
+        assert kwargs['max_bytes'] <= 1_048_576
+        metadata_reads.append(relative)
+        return original(root, relative, **kwargs)
+
     monkeypatch.setattr(archive, 'lookup_sealed_receipt', no_segment_read)
-    monkeypatch.setattr(archive, 'read_bytes_beneath', no_segment_read)
+    monkeypatch.setattr(archive, 'read_bytes_beneath', manifest_only)
     monkeypatch.setattr(archive, 'open_directory_beneath', no_segment_read)
     assert archive.gateway_terminal_exists(sealed.paths, f'{sealed.key}.json')
     assert not archive.gateway_terminal_exists(sealed.paths, 'never-existed.json')
     assert archive.sealed_receipt_exists(sealed.paths, f'requests/terminal/{sealed.key}.json')
+    assert metadata_reads == [('archive', 'receipts-manifest.json')]
+    assert {path: (path.stat().st_size, path.stat().st_mtime_ns)
+            for path in sealed.paths.root.rglob('*')} == before
 
 
 def test_no_manifest_only_checks_loose_terminal(sealed, monkeypatch):
