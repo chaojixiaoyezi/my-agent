@@ -78,11 +78,13 @@ def test_shell_pty_and_relative_file_use_same_task_directory(tmp_path):
                                         write_boundary=boundary))
             output += row["output"]
             cursor = row["cursor"]
-            if row["status"] == "exited":
+            if row["status"] == "exited" and "same directory" in output:
                 assert row["exit_code"] == 0, row
                 break
             time.sleep(0.05)
-        assert f"{task}\r\n" in output and "same directory" in output, output
+        else:
+            pytest.fail(f"PTY 未报告退出或未排空输出：{output!r}")
+        assert f"{task}\r\n" in output, output
     finally:
         _pty_result(execute_approved_registry_test_call(
             registry, "terminal_session", {"action": "close", "session_id": session},
@@ -90,7 +92,7 @@ def test_shell_pty_and_relative_file_use_same_task_directory(tmp_path):
         ))
 
 
-@pytest.mark.parametrize("kind", ["explicit-project", "explicit-home", "managed-child", "frozen", "missing", "foreign"])
+@pytest.mark.parametrize("kind", ["explicit-project", "explicit-home", "boundary-home", "managed-child", "frozen", "missing", "foreign"])
 def test_default_task_cwd_keeps_structural_authority(tmp_path, kind):
     registry, agent, params, owner, task = _workspace(tmp_path)
     project = owner / "project"
@@ -100,6 +102,8 @@ def test_default_task_cwd_keeps_structural_authority(tmp_path, kind):
         expected = project if kind == "explicit-project" else owner
         params.task_attributes["conversation_execution_cwd"] = str(expected)
         params.task_attributes[CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR] = True
+    elif kind == "boundary-home":
+        params.write_boundary["execution_cwd"] = str(owner)
     elif kind in {"managed-child", "frozen"}:
         expected = project
         params.write_boundary["execution_cwd"] = str(project)
@@ -154,5 +158,6 @@ def test_web_fetch_post_response_fault_is_not_an_argument_rejection(tmp_path, se
                       write_boundary={"allowed_private_hosts": ["127.0.0.1"]})
     assert server.request_paths == ["/page"]
     assert result.handler_executed and result.error_code == "TOOL_RUNTIME_ERROR"
-    assert result.effect_outcome != "not_started"
+    assert result.effect_outcome == "failed"
+    assert result.metadata["handler_details"]["http_response_received"] is True
     assert "isolated page projection failure" in result.output

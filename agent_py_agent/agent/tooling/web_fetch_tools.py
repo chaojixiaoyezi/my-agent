@@ -118,15 +118,10 @@ def _checked_field(field: str, check: Callable[[], Any]) -> Any:
         raise WebFetchFieldError(field, str(exc)) from exc
 
 
-# LLM: 请求尚未发出，effect_outcome 固定 not_started；带字段时回执给出字段名、期望格式和结构化 invalid_argument，
-#   不带字段的旧错误保持原文案，error_code 一律 TOOL_INVALID_ARGUMENTS。
-# 函数用途: 把 web_fetch 参数校验失败转换成指明字段的工具回执。
-def web_fetch_invalid_argument(exc: ValueError) -> ToolHandlerOutcome:
-    field = str(getattr(exc, "field", "") or "")
-    if not field:
-        return ToolHandlerOutcome("web_fetch", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started")
-    expected = WEB_FETCH_FIELD_EXPECTATIONS.get(field, "")
+def web_fetch_invalid_argument(exc: WebFetchFieldError) -> ToolHandlerOutcome:
+    """返回校验字段及仍未发送 HTTP 请求的证据。"""
+    field = exc.field
+    expected = WEB_FETCH_FIELD_EXPECTATIONS[field]
     message = (f"web_fetch 参数 {field} 无效：{exc}。期望：{expected}。"
                f"请求尚未发出（effect_outcome=not_started）；请只修正 {field} 后再调用，不要原样重试。")
     return ToolHandlerOutcome("web_fetch", False, message, error_code="TOOL_INVALID_ARGUMENTS",
@@ -673,7 +668,17 @@ def _execute_extract(tool: WebFetchTool, urls: list[str], parts: _WebFetchReques
             failures.append({"url": url, "error_code": response.error_code, "error": response.output})
             continue
         remaining_bytes -= len(response.body)
-        pages.append(page_payload_from_response(tool.artifact_root, url, response, max_chars))
+        try:
+            pages.append(page_payload_from_response(tool.artifact_root, url, response, max_chars))
+        except (OSError, ValueError) as exc:
+            # 端点已响应。本地投影失败无法确认变更类请求的外部效果。
+            effect = "failed" if parts.method in {"GET", "HEAD"} else "unknown"
+            return ToolHandlerOutcome(
+                "web_fetch", False, f"已收到 HTTP 响应，页面结果处理失败（{type(exc).__name__}）：{exc}",
+                error_code="TOOL_RUNTIME_ERROR", effect_outcome=effect,
+                result_envelope={"http_response_received": True, "pages": pages, "failures": failures},
+                next_action="请先核对已返回的页面和目标端状态；变更请求禁止原样盲目重放。",
+            )
     payload = {"pages": pages, "failures": failures, "mode": "extract",
                "complete": not failures and not remaining_urls, "remaining_urls": remaining_urls,
                "stop_reason": "cancelled" if cancellation_requested() else "budget" if remaining_urls else ""}
