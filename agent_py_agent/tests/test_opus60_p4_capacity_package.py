@@ -317,3 +317,29 @@ def test_default_sqlite_pool_handles_128_callers_without_unbounded_opens(tmp_pat
     assert 1 <= max(cached) <= sqlite_pool.SQLITE_CACHE_PER_DB_COUNT
     sqlite_pool.invalidate(path)
     assert sqlite_pool.connection_budget_snapshot()["fds"]["sqlite_by_lane"]["ordinary"] == baseline
+
+
+def test_postgres_retirement_keeps_an_active_record_in_same_pool(monkeypatch):
+    target = os.environ.get("ASTRA_K01_REAL_POSTGRES")
+    if not target:
+        pytest.skip("explicit isolated PostgreSQL K01 endpoint is required")
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+
+    from agent_py_agent.agent.storage_backend import StorageBackend
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 3600)
+    pool = StorageBackend(target, pool_size=2, max_overflow=0)
+    original_pool = pool.engine.pool
+    try:
+        with pool.begin() as active:
+            active_pid = active.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one()
+            idle_pid = pool.scalar("select pg_backend_pid()")
+            assert idle_pid != active_pid
+            assert original_pool.checkedout() == original_pool.checkedin() == 1
+            monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
+            assert sqlite_pool.retire_idle_connections() == 1
+            assert pool.engine.pool is original_pool
+            assert original_pool.checkedout() == 1 and original_pool.checkedin() == 0
+            assert active.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one() == active_pid
+    finally:
+        pool.dispose()
