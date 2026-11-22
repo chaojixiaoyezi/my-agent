@@ -846,6 +846,7 @@ class _DispatcherMaintenanceLanes:
         self._threads: tuple[threading.Thread, ...] = ()
         self._history_wake = threading.Event()
         self._ready_wake = threading.Event()
+        self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
         self.running = False
@@ -870,6 +871,8 @@ class _DispatcherMaintenanceLanes:
                                           name=f"gateway-lane-{site.worker_id}", daemon=True)
                 thread.start()
                 started.append(thread)
+                if site is _READY_INDEX_SITE:
+                    self._ready_thread = thread
         except BaseException:
             self._threads = tuple(started)
             self.stop(_MAINTENANCE_LANE_JOIN_SECONDS)
@@ -948,6 +951,10 @@ class _DispatcherMaintenanceLanes:
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._ready_thread is not None and not self._ready_thread.is_alive():
+            scan_gate = self._dispatcher._scan_gate
+            scan_gate.ready_reconcile_in_background = False
+            scan_gate.note_ready_stale = None
 
 
 # LLM: 只有真实构造器建好的派发者带车道；替身没有 maintenance_lanes 属性，维护段继续内联。车道起不来只打印，派发照常。

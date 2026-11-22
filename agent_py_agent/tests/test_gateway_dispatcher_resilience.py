@@ -694,6 +694,8 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
             consumer.join(5)
         lanes.stop(5)
     assert not any(thread.is_alive() for thread in lanes._threads)
+    assert not dispatcher._scan_gate.ready_reconcile_in_background
+    assert dispatcher._scan_gate.note_ready_stale is None
 
 
 def test_background_ready_writer_recovers_dirty_and_preserves_legacy_not_before(tmp_path, monkeypatch, fresh_admission):
