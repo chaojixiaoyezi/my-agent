@@ -45,7 +45,7 @@ def test_t8_missing_inventory_does_not_hold_capacity_and_mismatch_uses_one_slot(
              ("permanent-path", "NoFollowPathError"), ("mismatch", "InventoryCanonicalMismatch")),
         )
 
-    assert oc._maintenance_pass(aggregate, "") == (str(legacy.workspace), False)
+    assert not oc._maintenance_pass(aggregate, "")[1]
     with aggregate.committed() as db:
         assert db.execute("SELECT complete FROM projects WHERE path=?", (str(legacy.workspace),)).fetchone() == (1,)
         assert oc._require_owner_coverage(db) == 1
@@ -158,30 +158,35 @@ project.mark_pending('newly-active')
     assert oc.release_owner_reservation(decision.reservation, manager=manager)
 
 
-def test_complete_known_missing_inventory_resumes_past_4096(tmp_path):
+def test_one_pass_skips_4097_known_missing_and_1531_inactive_rows(tmp_path):
     manager, aggregate, legacy = _indexes(tmp_path)
     with legacy.connect(write=True) as db:
+        # 模拟升级前的索引。存量索引只由维护写者安装。
+        db.execute("DROP INDEX inventory_capacity_contributors")
         db.executemany("INSERT INTO inventory(run_id,done,error_type) VALUES(?,1,'FileNotFoundError')",
                        ((f"missing-{n:05d}",) for n in range(4097)))
-
+        db.executemany("INSERT INTO runs(run_id,active,updated) VALUES(?,0,0)",
+                       ((f"inactive-{n:05d}",) for n in range(1531)))
     assert oc._seed_project_capacity(aggregate, legacy)
-    with aggregate.committed() as db:
-        assert db.execute("SELECT inventory_after FROM projects WHERE path=?", (str(legacy.workspace),)).fetchone() == (
-            oc._MIGRATION_PAGE,
-        )
+    with legacy.committed() as db:
+        assert not oc.has_capacity_inventory_index(db)
     with pytest.raises(oc.OwnerCapacityUnavailable, match="未取得容量上界"):
         _reserve(manager, cap=1)
 
-    aggregate = oc._CapacityIndex(aggregate.workspace)
-    for _ in range(4097 // oc._MIGRATION_PAGE + 1):
-        if not oc._seed_project_capacity(aggregate, legacy):
-            break
-    else:
-        pytest.fail("项目未通过持久页游标收敛")
+    assert not oc._maintenance_pass(aggregate, "")[1]
     with aggregate.committed() as db:
         assert db.execute("SELECT complete,inventory_after FROM projects WHERE path=?",
                           (str(legacy.workspace),)).fetchone() == (1, -1)
+        assert db.execute("SELECT count(*) FROM occupancy WHERE project=?", (str(legacy.workspace),)).fetchone() == (0,)
     assert _reserve(manager, cap=1).admitted
+
+    # 已终结的历史不进入容量投影，原预留仍可按准确 ID 证明已发表。
+    known, in_flight = oc._read_publication_evidence(
+        aggregate.workspace, legacy, str(legacy.workspace), oc._index_generation(legacy),
+        ["inactive-00000", "inactive-01530", "not-published"],
+    )
+    assert known == {"inactive-00000", "inactive-01530"}
+    assert not in_flight
 
 
 def test_inventory_resolution_during_paging_cannot_drop_unverified_slots(tmp_path):
@@ -203,7 +208,6 @@ def test_inventory_resolution_during_paging_cannot_drop_unverified_slots(tmp_pat
     with legacy.connect(write=True) as db:
         db.execute("UPDATE inventory SET done=1,error_type='NotADirectoryError' WHERE done=0")
         db.execute("UPDATE meta SET value=1 WHERE key='complete'")
-    assert oc._seed_project_capacity(aggregate, legacy)
     assert not oc._seed_project_capacity(aggregate, legacy)
     assert oc.owner_active_count(manager) == 1
     assert _reserve(manager, cap=2).admitted

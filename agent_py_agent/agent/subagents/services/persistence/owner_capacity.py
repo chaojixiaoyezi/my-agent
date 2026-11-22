@@ -38,7 +38,12 @@ from ...coordination import (
     subagent_creation_guard,
     try_subagent_creation_guard,
 )
-from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable
+from .run_index import (
+    CAPACITY_INVENTORY_CONTRIBUTORS,
+    SubagentRunIndex,
+    SubagentRunIndexUnavailable,
+    has_capacity_inventory_index,
+)
 
 # 整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。
 _OWNER_RESERVATION_LEASE_SECONDS = 300
@@ -240,6 +245,7 @@ class _CapacityIndex(SubagentRunIndex):
                 issue TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS projects_incomplete ON projects(complete,path);
+            CREATE INDEX IF NOT EXISTS projects_retirement_registered ON projects(path) WHERE retirement_registered=1;
             CREATE TABLE IF NOT EXISTS occupancy (
                 project TEXT NOT NULL, run_id TEXT NOT NULL, active INTEGER NOT NULL,
                 generation TEXT NOT NULL, intent TEXT, PRIMARY KEY (project,run_id)
@@ -272,6 +278,7 @@ class _CapacityIndex(SubagentRunIndex):
             if name not in columns:
                 db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
         db.executescript("""
+            CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project,run_id) WHERE active=1;
             CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path)
                 WHERE complete=0 AND capacity_slots IS NULL;
             CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL);
@@ -450,6 +457,23 @@ def _publication_evidence(db, workspace, generation, run_ids):
             (workspace, run_id, generation),
         ).fetchone()
     }
+    return settled, in_flight
+
+
+def _read_publication_evidence(directory, local, workspace, generation, run_ids):
+    settled, in_flight = _read_capacity_snapshot(
+        directory, lambda db: _publication_evidence(db, workspace, generation, run_ids),
+    )
+    missing = set(run_ids) - settled - in_flight
+    if missing:
+        # 容量迁移不重写已终结历史。只有本批准确 ID、同一索引代次的已提交行可补齐发表证明。
+        with local.committed() as db:
+            db.execute("BEGIN")
+            settled.update(run_id for run_id in missing if db.execute(
+                "SELECT 1 FROM runs WHERE run_id=? AND active=0 AND pending=0", (run_id,),
+            ).fetchone())
+        if _index_generation(local) != generation:
+            raise OwnerCapacityUnavailable("核实预留发表时项目索引代次已变化")
     return settled, in_flight
 
 
@@ -637,12 +661,17 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
 
 def _capacity_inventory_page(local, after):
     # 两个稀疏索引按同一个 seq 上界推进。封闭名单中未知项结项后的占用只会减少。
+    if has_capacity_inventory_index(local):
+        indexed = f"inventory_capacity_contributors WHERE {CAPACITY_INVENTORY_CONTRIBUTORS}"
+    else:
+        # 热初始化不安装旧库索引。维护到来前仍可用原稀疏库存页有界推进。
+        indexed = "inventory_skipped WHERE done=1 AND error_type!=''"
     rows = local.execute(
         "SELECT seq,done,error_type FROM ("
         "SELECT seq,done,error_type FROM inventory INDEXED BY inventory_remaining "
         "WHERE done=0 AND seq>? ORDER BY seq LIMIT ?) "
-        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory INDEXED BY inventory_skipped "
-        "WHERE done=1 AND error_type!='' AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
+        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory "
+        f"INDEXED BY {indexed} AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
         (after, _MIGRATION_PAGE, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
     ).fetchall()
     slots = 0
@@ -657,25 +686,36 @@ def _capacity_inventory_page(local, after):
 
 
 def _seed_capacity_runs(local, db, project, generation, after_run):
-    # 正常恢复责任也在 runs；孤立的 pending_commits 只能证明仍需保留一槽。
-    rows = local.execute(
-        "WITH page_ids AS (SELECT run_id FROM (SELECT run_id FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?) "
-        "UNION SELECT run_id FROM (SELECT run_id FROM pending_commits WHERE run_id>? ORDER BY run_id LIMIT ?)) "
-        "SELECT page_ids.run_id,coalesce(r.active,1),r.run_id IS NOT NULL FROM page_ids "
-        "LEFT JOIN runs r USING(run_id) "
-        "ORDER BY page_ids.run_id LIMIT ?",
-        (after_run, _MIGRATION_PAGE, after_run, _MIGRATION_PAGE, _MIGRATION_PAGE),
+    # 四个稀疏来源合并同一个按 ID 的有界页，不遍历已终结历史。
+    page = _MIGRATION_PAGE
+    local_rows = local.execute(
+        "SELECT run_id FROM (SELECT run_id FROM runs INDEXED BY runs_active "
+        "WHERE active=1 AND run_id>? ORDER BY run_id LIMIT ?) "
+        "UNION SELECT run_id FROM (SELECT run_id FROM pending_commits WHERE run_id>? ORDER BY run_id LIMIT ?) "
+        "ORDER BY run_id LIMIT ?", (after_run, page, after_run, page, page),
     ).fetchall()
-    for run_id, active, indexed in rows:
+    owner_rows = db.execute(
+        "SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
+        "WHERE active=1 AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
+        "UNION SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_intents "
+        "WHERE intent IS NOT NULL AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
+        "ORDER BY run_id LIMIT ?", (project, after_run, page, project, after_run, page, page),
+    ).fetchall()
+    run_ids = sorted({run_id for (run_id,) in local_rows + owner_rows})[:page]
+    for run_id in run_ids:
+        row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None and not local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone():
+            continue
+        active = row[0] if row is not None else 1
         current = db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                              (project, run_id)).fetchone()
-        if current is None or current[1] is None and (current[0] == generation or active and indexed):
+        if current is None or current[1] is None and (current[0] == generation or active and row is not None):
             # 同一个已提交的活动 ID 可以移交代次。旧代 intent 或未证终态保留原占用。
             _set_run_occupancy(db, project, generation, run_id, (active,))
         elif current[0] != generation and active:
             db.execute("UPDATE occupancy SET active=1 WHERE project=? AND run_id=? AND active=0",
                        (project, run_id))
-    return rows[-1][0] if rows else after_run, len(rows) < _MIGRATION_PAGE
+    return run_ids[-1] if run_ids else after_run, len(run_ids) < page
 
 
 def _seed_project_capacity(projection, index):
@@ -785,6 +825,7 @@ def _legacy_project_service(directory, path):
     service = SubAgentPersistenceService(manager, capacity_directory=directory, start_maintenance=False)
     if _capacity_for_workspace(workspace) != directory:
         service.run_index.bind_capacity_directory(directory)
+    service.run_index.prepare_capacity_inventory_index()
     return service
 
 
@@ -1118,9 +1159,7 @@ def _reclaim_expired(directory, ledger, now):
             try:
                 local = SubagentRunIndex(workspace, read_only=True)
                 generation = _index_generation(local)
-                known, in_flight = _read_capacity_snapshot(
-                    directory, lambda db: _publication_evidence(db, row["workspace"], generation, run_ids),
-                )
+                known, in_flight = _read_publication_evidence(directory, local, row["workspace"], generation, run_ids)
             except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, FileNotFoundError) as error:
                 logger.debug("subagent capacity expiry deferred: %s", error)
                 continue
@@ -1204,9 +1243,8 @@ def release_owner_reservation(reservation: object, *, manager=None) -> bool:
         local = (manager.persistence.run_index if manager is not None and _workspace_key(manager.workspace) == str(path)
                  else SubagentRunIndex(path, read_only=True))
         generation = _index_generation(local)
-        known, in_flight = _read_capacity_snapshot(
-            reservation.directory,
-            lambda db: _publication_evidence(db, reservation.workspace, generation, expected["run_ids"]),
+        known, in_flight = _read_publication_evidence(
+            reservation.directory, local, reservation.workspace, generation, expected["run_ids"],
         )
         if in_flight or _unindexed_locators(path, expected["run_ids"], known):
             return False

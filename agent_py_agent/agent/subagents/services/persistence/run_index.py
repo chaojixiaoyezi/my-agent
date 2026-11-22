@@ -49,6 +49,26 @@ from ..contract_identity import (
 logger = logging.getLogger(__name__)
 
 
+# 与 backfill 的确定性结项契约对齐。占用为零的确认缺失不进入容量维护库存页。
+CAPACITY_INVENTORY_CONTRIBUTORS = (
+    "done=1 AND error_type!='' AND error_type NOT IN "
+    "('FileNotFoundError','NotADirectoryError','NoFollowPathError')"
+)
+
+
+def has_capacity_inventory_index(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='inventory_capacity_contributors'",
+    ).fetchone() is not None
+
+
+def _install_capacity_inventory_index(db):
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS inventory_capacity_contributors ON inventory(seq) "
+        f"WHERE {CAPACITY_INVENTORY_CONTRIBUTORS}",
+    )
+
+
 class SubagentRunIndexUnavailable(RecoverableRuntimeError):
     """索引或候选 canonical 尚不可用，不能当作空的当前集合。"""
 
@@ -212,6 +232,9 @@ class SubagentRunIndex:
                         run_id TEXT PRIMARY KEY, recovery TEXT NOT NULL, was_published INTEGER NOT NULL
                     );
         """)
+        # 新库为空。旧库的回填索引由独立维护写事务建立。
+        if db.execute("SELECT 1 FROM inventory LIMIT 1").fetchone() is None:
+            _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
         if db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() != (4,):
@@ -912,6 +935,14 @@ class SubagentRunIndex:
         with self.connect(write=True) as db:
             db.executemany("INSERT OR IGNORE INTO inventory(run_id) VALUES (?)", page)
             db.execute("UPDATE meta SET value=1 WHERE key='inventory_ready'")
+
+    def prepare_capacity_inventory_index(self):
+        """旧库的一次性索引构建，仅从维护车道进入。"""
+        with self.committed() as db:
+            if has_capacity_inventory_index(db):
+                return
+        with self.connect(write=True) as db:
+            _install_capacity_inventory_index(db)
 
     def prepare_inventory(self):
         """旧目录枚举在项目创建门之外，页内数据库写仍独立提交。"""
