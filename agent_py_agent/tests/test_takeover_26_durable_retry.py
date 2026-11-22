@@ -139,7 +139,11 @@ def test_restart_keeps_retry_budget_and_does_not_reconfigure_existing_deadline(g
         timeout_seconds=900, startup=True, agent=gateway.agent, lease_stale_seconds=None)
     queued["active_turn_recovery"] = recovery._active_turn_recovery_marker("A", "attempt-2", queued, recovery_context)
     assert recovery.provider_retry_recovery_times(queued) == (now - 30, now + 180)
-    with request_execution._provider_retry_scope_for(gateway.agent, queued) as scope:
+    request_context = {
+        "agent": gateway.agent, "request": queued, "request_id": "A",
+        "request_path": gateway.paths.processing / "A.json",
+    }
+    with request_execution._provider_retry_scope_for(request_context, request_eligible=lambda: True) as scope:
         assert scope.deadline_wall == now + 180
 
 
