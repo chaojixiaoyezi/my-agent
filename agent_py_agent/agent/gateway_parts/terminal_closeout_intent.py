@@ -140,21 +140,25 @@ def _require_same_record(paths, path, record):
         raise DataCorruptionError("existing terminal closeout intent conflicts with the original result") from None
 
 
-def retain_terminal_closeout(paths, request, response):
+def retain_terminal_closeout(paths, request, response, *, owner_epoch=None):
     request_id, attempt_id, epoch, owner = _identity(request)
     if (not request_id or not attempt_id or type(epoch) is not int or epoch <= 0
             or not owner or response.get("id") != request_id or request.get("status") != "processing"):
         raise DataCorruptionError("terminal closeout intent requires an exact processing lease")
+    if owner_epoch is not None and (type(owner_epoch) is not int or owner_epoch <= 0):
+        raise DataCorruptionError("terminal closeout intent requires a positive original owner epoch")
     path = _path(paths, request_id, attempt_id)
     record = {"schema_version": _SCHEMA, "request_id": request_id, "execution_attempt_id": attempt_id,
               "lease_epoch": epoch, "lease_owner": owner,
               "request_fingerprint": validated_gateway_request_fingerprint(request, request_id),
               "response": response, "response_sha256": _digest(response)}
+    if owner_epoch is not None:
+        record["owner_epoch"] = owner_epoch
     _publish_once(paths, path, record)
     return path
 
 
-def read_terminal_closeout(paths, request):
+def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
     request_id, attempt_id, epoch, owner = _identity(request)
     if not request_id or not attempt_id or type(epoch) is not int or epoch <= 0 or not owner:
         return None
@@ -171,11 +175,18 @@ def read_terminal_closeout(paths, request):
             or not isinstance(record.get("response"), dict) or record["response"].get("id") != request_id
             or record.get("response_sha256") != _digest(record["response"])):
         raise DataCorruptionError("terminal closeout intent does not match the exact processing lease or response")
+    owner_epoch = record.get("owner_epoch")
+    if "owner_epoch" in record and (type(owner_epoch) is not int or owner_epoch <= 0):
+        raise DataCorruptionError("terminal closeout intent owner epoch is invalid")
+    if include_owner_epoch:
+        return path, dict(record["response"]), owner_epoch
     return path, dict(record["response"])
 
 
 def clear_committed_terminal_closeout(paths, request, intent_path):
     request_id, attempt_id, epoch, owner = _identity(request)
+    if intent_path != _path(paths, request_id, attempt_id):
+        return False
     terminal = read_json_object_report(paths.terminal / f"{request_id}.json", context="gateway.terminal_closeout.committed")
     if (terminal.load_error is not None or terminal.payload.get("schema_version") != "gateway_terminal_request.v1"
             or _identity(terminal.payload) != (request_id, attempt_id, epoch, owner)):

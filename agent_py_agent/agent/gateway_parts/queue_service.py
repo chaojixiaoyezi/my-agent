@@ -452,13 +452,14 @@ def claim_request(
     gateway_request_claimed()  # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)
     if claim is not None:
         release_moved_lock_sidecar(request_path)
-        from .request_event_hub import notify_committed
-        notify_committed(paths, claim.request_id, "claimed", payload=locals().get("claimed_payload"),
-                         ref={"attempt_id": claim.execution_attempt_id})
         committed_payload = locals().get("claimed_payload")
         if isinstance(committed_payload, dict):
             from . import request_timeline
             request_timeline.stamp_claim(claim.request_id, committed_payload)
+        from .request_event_hub import notify_committed
+
+        notify_committed(paths, claim.request_id, "claimed", payload=committed_payload,
+                         ref={"attempt_id": claim.execution_attempt_id})
     return claim
 
 
