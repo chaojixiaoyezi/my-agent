@@ -6,7 +6,6 @@
 # 模块用途: 为审计工具提供 Gateway 请求记录里的决策观察和请求结果（谁的请求、成败、错误码与处理建议），不含任何对话内容。
 from __future__ import annotations
 
-import os
 import sqlite3
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
@@ -333,8 +332,8 @@ def _index_audit_page(index, query, *, window_only=False):
     import sqlite3
     import time
 
+    from ..io.readonly_sqlite import readonly_sqlite_connection
     from ..tooling.audit_lifecycle_topic import finite_number
-    from .recovery_pending_index import private_projection_connection
 
     _validate_query(query)
     entries, scanned, unreadable = [], 0, 0
@@ -361,7 +360,7 @@ def _index_audit_page(index, query, *, window_only=False):
     budget = {"bytes": 8 * 1024 * 1024}
     try:
         info = index.path.stat()
-        with private_projection_connection(index.path, read_only=True, blocking=False, deadline=deadline) as conn:
+        with readonly_sqlite_connection(index.path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as conn:
             conn.row_factory = sqlite3.Row
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
             conn.execute("BEGIN")
@@ -640,40 +639,14 @@ def message_lifecycle_records(paths, query):
 
 
 def _archived_request_bytes(paths, path):
-    """原封存定位器的只读点查；不调用会重建缺失索引的便利读口。"""
-    import base64
-    import hashlib
-    import json
-    import re
+    """沿实际只读封存定位器读取，复用扁平/月分区验证和未覆盖语义。"""
+    from ..runtime_errors import DataCorruptionError
+    from .owner_retention import lookup_sealed_receipt
 
-    from ..common.nofollow_fs import open_readonly_file_beneath
-    from ..contracts.optimization_contracts import require_schema_generation
-    from .recovery_pending_index import private_projection_connection
-
-    if not (paths.root / "archive" / "receipts-manifest.json").exists():
-        return None
-    relative = str(path.relative_to(paths.root))
-    with private_projection_connection(paths.root / "archive" / "receipts-index.sqlite3", read_only=True,
-                                       blocking=False) as conn:
-        row = conn.execute("SELECT segment,offset,length,digest FROM receipts WHERE path=?", (relative,)).fetchone()
-    if row is None:
-        return None
-    segment, offset, length, digest = row
-    if (not isinstance(segment, str) or not re.fullmatch(r"receipts-seg-[0-9]+\.jsonl", segment)
-            or type(offset) is not int or offset < 0 or type(length) is not int or not 0 < length <= 2 * 1024 * 1024):
-        raise ValueError("archive_locator_invalid")
-    descriptor = open_readonly_file_beneath(paths.root, ("archive", segment))
-    with os.fdopen(descriptor, "rb") as handle:
-        handle.seek(offset)
-        record = json.loads(handle.read(length))
     try:
-        require_schema_generation(record)
-    except RuntimeError as error:
-        raise ValueError("archive_schema_generation_unsupported") from error
-    body = base64.b64decode(record["body"], validate=True)
-    if record.get("path") != relative or record.get("digest") != digest or hashlib.sha256(body).hexdigest() != digest:
-        raise ValueError("archive_digest_mismatch")
-    return body
+        return lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix(), no_repair=True)
+    except DataCorruptionError as error:
+        raise ValueError('audit_archive_locator_or_segment_invalid') from error
 
 
 def _read_failure(error):

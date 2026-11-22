@@ -9,13 +9,17 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import sys
 import tempfile
 import time
 import uuid
+from bisect import bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
@@ -117,60 +121,331 @@ def _glibc_malloc_trim():
         return None
 
 
-# LLM: 调用方已持维护锁；仅投影manifest连续序号覆盖的不可变段，完整提交后原子发布，失败不改原段或manifest。
-# 函数用途: 从已提交分段重建私有回执定位器，不收录未提交孤儿段。
-def _rebuild_receipt_index(paths, index, *, corrupt_identity=None):
+_RECEIPT_MONTH_DIRECTORY = 'receipts-by-month'
+_RECEIPT_SEGMENT_NAME = re.compile(r'receipts-seg-([0-9]{12})[.]jsonl')
+_RECEIPT_PARTITION_MONTH = re.compile(r'[0-9]{4}(?:0[1-9]|1[0-2])')
+
+
+_RECEIPT_STAGING_DIRECTORY = 'receipt-locator-staging'
+_RECEIPT_STAGING_FILE = 'unpublished.sqlite3'
+_RECEIPT_STAGING_NAMES = (_RECEIPT_STAGING_FILE + '-journal', _RECEIPT_STAGING_FILE)
+_FIRST_STAGING_MONTH = 1970 * 12
+
+
+@dataclass(frozen=True)
+class GatewayReceiptStagingRetention:
+    days: int = 0
+    max_entries: int = 0
+    max_bytes: int = 0
+
+    def __post_init__(self):
+        if any(type(value) is not int or value < 0 for value in (self.days, self.max_entries, self.max_bytes)):
+            raise ValueError('invalid_gateway_receipt_staging_retention')
+
+    @property
+    def enabled(self):
+        return bool(self.days or self.max_entries or self.max_bytes)
+
+
+def _staging_family(directory):
+    family = {}
+    for suffix in ('-wal', '-shm'):
+        try:
+            os.stat(_RECEIPT_STAGING_FILE + suffix, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise DataCorruptionError('gateway_receipt_staging_unexpected_wal')
+    for name in _RECEIPT_STAGING_NAMES:
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (hasattr(os, 'geteuid') and info.st_uid != os.geteuid())):
+            raise DataCorruptionError('gateway_receipt_staging_family_untrusted')
+        family[name] = info
+    return family
+
+
+def _unlink_staging_family(directory, family):
+    # 持同一封存锁。任一暂存 inode 在核验后改变时整族保留。
+    if _staging_family(directory) != family:
+        raise BlockingIOError(errno.EAGAIN, 'gateway_receipt_staging_identity_changed')
+    for name in family:
+        os.unlink(name, dir_fd=directory)
+    os.fsync(directory)
+
+
+def _prepare_receipt_locator_stage(paths, index, staging_time, *, stage_month=None):
+    if staging_time is None:
+        descriptor, temporary = tempfile.mkstemp(prefix=f'.{index.name}.rebuild-', dir=index.parent)
+        os.close(descriptor)
+        return Path(temporary)
+    month = stage_month or datetime.fromtimestamp(staging_time, timezone.utc).strftime('%Y%m')
+    parts = ('archive', _RECEIPT_STAGING_DIRECTORY, month)
+    directory = open_directory_beneath(paths.root, parts, create=True, mode=0o700, require_dir_fd=True)
+    try:
+        family = _staging_family(directory)
+        if _RECEIPT_STAGING_FILE not in family:
+            if family:
+                _unlink_staging_family(directory, family)
+            descriptor = os.open(_RECEIPT_STAGING_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+    return paths.root.joinpath(*parts, _RECEIPT_STAGING_FILE)
+
+
+def prune_gateway_receipt_staging_slice(paths, policy, *, now, max_entries, max_ms, cursor=None):
+    """在既有封存选举锁内，从最近月份起按配置保留从未发表的定位草稿。"""
+    result = {'complete': True, 'cursor': {}, 'scanned_entries': 0, 'removed_entries': 0, 'removed_bytes': 0}
+    if not policy.enabled:
+        return result
+    root = paths.root / 'archive' / _RECEIPT_STAGING_DIRECTORY
+    if not root.exists():
+        return result
+    if (type(max_entries) is not int or max_entries < 1 or not math.isfinite(now)
+            or not math.isfinite(max_ms) or max_ms <= 0):
+        raise ValueError('invalid_gateway_receipt_staging_budget')
+    current = datetime.fromtimestamp(now, timezone.utc)
+    latest = current.year * 12 + current.month - 1
+    policy_key = [policy.days, policy.max_entries, policy.max_bytes, latest]
+    position = cursor if isinstance(cursor, dict) and cursor.get('policy') == policy_key else {}
+    month = position.get('month', latest)
+    kept = position.get('kept', 0)
+    size = position.get('bytes', 0)
+    if (type(month) is not int or not _FIRST_STAGING_MONTH - 1 <= month <= latest
+            or type(kept) is not int or kept < 0 or type(size) is not int or size < 0):
+        raise ValueError('invalid_gateway_receipt_staging_cursor')
+    max_age = policy.days * 86400
+    deadline = time.monotonic() + max_ms / 1000
+    with locked_json_path(paths.root / 'archive' / 'receipts-maintenance', blocking=False):
+        # 发布前或 locator 失去覆盖时不清理草稿。这里不会代替原封存阶段重建。
+        manifest = _read_receipt_manifest(paths)
+        witness = manifest.get('last_segment', {}).get('locator_path')
+        if not isinstance(witness, str) or not witness:
+            return {**result, 'deferred_reason': 'committed_receipt_locator_witness_unavailable'}
+        row = _sealed_receipt_row(paths, witness)
+        if row is None or row[0] != manifest['last_segment']['name']:
+            raise GatewayArchiveCoveragePending('committed tail lacks its validated locator witness')
+        while month >= _FIRST_STAGING_MONTH and result['scanned_entries'] < max_entries:
+            if time.monotonic() >= deadline:
+                break
+            year, offset = divmod(month, 12)
+            name = f'{year:04d}{offset + 1:02d}'
+            try:
+                directory = open_directory_beneath(paths.root, ('archive', _RECEIPT_STAGING_DIRECTORY, name),
+                                                   require_dir_fd=True)
+            except FileNotFoundError:
+                directory = None
+            if directory is not None:
+                try:
+                    family = _staging_family(directory)
+                    if family:
+                        amount = sum(info.st_size for info in family.values())
+                        newest = max(info.st_mtime for info in family.values())
+                        expires = max_age > 0 and now - newest > max_age
+                        exceeds = ((policy.max_entries > 0 and kept >= policy.max_entries)
+                                   or (policy.max_bytes > 0 and size + amount > policy.max_bytes))
+                        if expires or exceeds:
+                            _unlink_staging_family(directory, family)
+                            result['removed_entries'] += 1
+                            result['removed_bytes'] += amount
+                            parent = open_directory_beneath(paths.root, ('archive', _RECEIPT_STAGING_DIRECTORY),
+                                                            require_dir_fd=True)
+                            try:
+                                if os.path.samestat(os.fstat(directory), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                                    try:
+                                        os.rmdir(name, dir_fd=parent)
+                                    except OSError as error:
+                                        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                                            raise
+                                    else:
+                                        os.fsync(parent)
+                            finally:
+                                os.close(parent)
+                        else:
+                            kept += 1
+                            size += amount
+                finally:
+                    os.close(directory)
+            result['scanned_entries'] += 1
+            month -= 1
+    result['complete'] = month < _FIRST_STAGING_MONTH
+    if not result['complete']:
+        result['cursor'] = {'policy': policy_key, 'month': month, 'kept': kept, 'bytes': size}
+    return result
+
+
+def _receipt_segment_parts(segment):
+    parts = tuple(segment.split('/')) if isinstance(segment, str) else ()
+    if len(parts) == 1 and _RECEIPT_SEGMENT_NAME.fullmatch(parts[0]):
+        return ('archive', *parts)
+    if (len(parts) == 3 and parts[0] == _RECEIPT_MONTH_DIRECTORY
+            and _RECEIPT_PARTITION_MONTH.fullmatch(parts[1]) and _RECEIPT_SEGMENT_NAME.fullmatch(parts[2])):
+        return ('archive', *parts)
+    raise DataCorruptionError('gateway_archive_segment_locator_invalid')
+
+
+def _receipt_segment_name(sequence, month=''):
+    filename = f'receipts-seg-{sequence:012d}.jsonl'
+    return f'{_RECEIPT_MONTH_DIRECTORY}/{month}/{filename}' if month else filename
+
+
+def _receipt_partition_ranges(manifest, sequence):
+    ranges = manifest.get('partition_ranges', [])
+    if not isinstance(ranges, list) or len(ranges) > 12000:
+        raise DataCorruptionError('gateway_archive_partition_ranges_invalid')
+    previous = 0
+    for item in ranges:
+        if (not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int
+                or not previous < item[0] < sequence or not isinstance(item[1], str)
+                or item[1] and not _RECEIPT_PARTITION_MONTH.fullmatch(item[1])):
+            raise DataCorruptionError('gateway_archive_partition_ranges_invalid')
+        previous = item[0]
+    return ranges
+
+
+def _read_receipt_manifest(paths):
     raw = read_bytes_beneath(paths.root, ('archive', 'receipts-manifest.json'),
                              max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
     manifest = json.loads(raw) if raw is not None else {}
+    if manifest:
+        require_schema_generation(manifest)
+    return manifest
+
+
+def _locator_has_manifest_tail(connection, manifest):
+    last = manifest.get('last_segment', {})
+    path = last.get('locator_path')
+    if path is None:
+        return True  # 旧 manifest 未记录发表见证，沿原兼容语义。
+    if not isinstance(path, str) or not path or not isinstance(last.get('name'), str):
+        raise DataCorruptionError('gateway_archive_locator_witness_invalid')
+    return connection.execute('SELECT segment FROM receipts WHERE path=?', (path,)).fetchone() == (last['name'],)
+
+
+_RECEIPT_TABLE_SQL = ('CREATE TABLE IF NOT EXISTS receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, '
+                      'offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
+
+
+def _append_rebuilt_segment(connection, paths, segment, *, byte_limit):
+    encoded = read_bytes_beneath(paths.root, _receipt_segment_parts(segment),
+                                 max_bytes=byte_limit, require_dir_fd=True)
+    if not encoded or not encoded.endswith(b'\n'):
+        raise DataCorruptionError('gateway_archive_segment_missing_or_invalid')
+    offset, records, first_path = 0, 0, None
+    for line in encoded.splitlines(keepends=True):
+        record = json.loads(line)
+        require_schema_generation(record)
+        body = base64.b64decode(record['body'], validate=True)
+        relative, digest = record['path'], record['digest']
+        if (type(relative) is not str or not Path(relative).parts or Path(relative).is_absolute()
+                or str(Path(relative)) != relative or '..' in Path(relative).parts
+                or len(body) > _RECEIPT_MAX_FILE_BYTES or len(line) > 2 * _RECEIPT_MAX_FILE_BYTES
+                or hashlib.sha256(body).hexdigest() != digest):
+            raise DataCorruptionError('gateway_archive_record_hash_mismatch')
+        connection.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?)',
+                           (relative, segment, offset, len(line), digest))
+        if first_path is None:
+            first_path = relative
+        offset += len(line)
+        records += 1
+    return first_path, {'name': segment, 'bytes': len(encoded), 'records': records,
+                        'sha256': hashlib.sha256(encoded).hexdigest()}
+
+
+def _prepare_rebuild_progress(connection, fingerprint, sequence):
+    connection.execute(
+        'CREATE TABLE IF NOT EXISTS rebuild_progress '
+        '(id INTEGER PRIMARY KEY CHECK(id=1), fingerprint TEXT NOT NULL, next_seq INTEGER NOT NULL)',
+    )
+    row = connection.execute('SELECT fingerprint,next_seq FROM rebuild_progress WHERE id=1').fetchone()
+    if row is not None and row[0] == fingerprint and type(row[1]) is int and 1 <= row[1] < sequence:
+        return row[1]
+    connection.execute('DELETE FROM receipts')
+    return 1
+
+
+def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=None, rebuild_budget=None):
+    """原维护锁内重建 locator。新分区从可复验的草稿游标恢复，只发表完整定位覆盖。"""
+    manifest = _read_receipt_manifest(paths)
     require_schema_generation(manifest)
     sequence, count = manifest.get('next_seq'), manifest.get('segment_count')
     if type(sequence) is not int or type(count) is not int or count < 0 or sequence != count + 1:
         raise DataCorruptionError('gateway_archive_sequence_invalid')
-    descriptor, temporary = tempfile.mkstemp(prefix=f'.{index.name}.rebuild-', dir=index.parent)
-    os.close(descriptor)
+    ranges = _receipt_partition_ranges(manifest, sequence)
+    start_keys = [item[0] for item in ranges]
+    stage_month = next((month for _, month in reversed(ranges) if month), None)
+    sliced = rebuild_budget is not None and (staging_time is not None or bool(ranges))
+    if sliced and staging_time is None:
+        staging_time = time.time()
+    temporary = _prepare_receipt_locator_stage(paths, index, staging_time, stage_month=stage_month)
+    fingerprint = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    retain_draft = False
+    publish_legacy_witness = False
     try:
         connection = sqlite3.connect(temporary, timeout=0.05)
         try:
             with connection:
-                connection.execute('CREATE TABLE receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
-                for number in range(1, sequence):
-                    segment = f'receipts-seg-{number:012d}.jsonl'
-                    encoded = read_bytes_beneath(paths.root, ('archive', segment),
-                                                 max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
-                    if not encoded or not encoded.endswith(b'\n'):
-                        raise DataCorruptionError('gateway_archive_segment_missing_or_invalid')
-                    offset, records = 0, 0
-                    for line in encoded.splitlines(keepends=True):
-                        record = json.loads(line)
-                        require_schema_generation(record)
-                        body = base64.b64decode(record['body'], validate=True)
-                        relative, digest = record['path'], record['digest']
-                        if (type(relative) is not str or not Path(relative).parts or Path(relative).is_absolute()
-                                or str(Path(relative)) != relative or '..' in Path(relative).parts
-                                or len(body) > _RECEIPT_MAX_FILE_BYTES or len(line) > 2 * _RECEIPT_MAX_FILE_BYTES
-                                or hashlib.sha256(body).hexdigest() != digest):
-                            raise DataCorruptionError('gateway_archive_record_hash_mismatch')
-                        connection.execute('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?)',
-                                           (relative, segment, offset, len(line), digest))
-                        offset += len(line)
-                        records += 1
-                    if number == sequence - 1:
-                        expected = {'name': segment, 'bytes': len(encoded), 'records': records,
-                                    'sha256': hashlib.sha256(encoded).hexdigest()}
+                connection.execute(_RECEIPT_TABLE_SQL)
+                number = _prepare_rebuild_progress(connection, fingerprint, sequence) if sliced else 1
+                examined = consumed = 0
+                while number < sequence:
+                    selected = bisect_right(start_keys, number) - 1
+                    month = ranges[selected][1] if selected >= 0 else ''
+                    segment = _receipt_segment_name(number, month)
+                    byte_limit = _RECEIPT_MAX_SEGMENT_BYTES
+                    if sliced and examined:
+                        max_segments, max_bytes, deadline = rebuild_budget
+                        remaining = min(max_bytes - consumed, byte_limit)
+                        if examined >= max_segments or time.monotonic() >= deadline or remaining <= 0:
+                            break
+                        if paths.root.joinpath(*_receipt_segment_parts(segment)).lstat().st_size > remaining:
+                            break
+                        byte_limit = remaining
+                    first_path, expected = _append_rebuilt_segment(connection, paths, segment, byte_limit=byte_limit)
+                    examined += 1
+                    consumed += expected['bytes']
+                    number += 1
+                    if number == sequence:
                         if any(manifest['last_segment'].get(key) != value for key, value in expected.items()):
                             raise DataCorruptionError('gateway_archive_segment_manifest_mismatch')
+                        if (staging_time is not None and first_path is not None
+                                and 'locator_path' not in manifest['last_segment']):
+                            manifest['last_segment']['locator_path'] = first_path
+                            publish_legacy_witness = True
+                if number < sequence:
+                    connection.execute('INSERT OR REPLACE INTO rebuild_progress VALUES (1,?,?)', (fingerprint, number))
+                else:
+                    if not _locator_has_manifest_tail(connection, manifest):
+                        raise DataCorruptionError('gateway_archive_locator_witness_invalid')
+                    if sliced:
+                        connection.execute('DROP TABLE rebuild_progress')
+            retain_draft = number < sequence
         finally:
             connection.close()
+        if retain_draft:
+            raise GatewayArchiveCoveragePending('archive locator rebuild has more committed segments')
         if index.is_symlink() or index.parent.is_symlink():
             raise DataCorruptionError('gateway_archive_index_symlink')
         if corrupt_identity is not None:
             _quarantine_receipt_index(paths, index, corrupt_identity)
         os.replace(temporary, index)
+        directory = open_directory_beneath(paths.root, ('archive',), require_dir_fd=True)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        if publish_legacy_witness:
+            write_bytes_atomic_beneath(paths.root, ('archive', 'receipts-manifest.json'),
+                                       json.dumps(manifest, sort_keys=True).encode())
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise DataCorruptionError('gateway_archive_segment_invalid') from exc
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        if not retain_draft:
+            temporary.unlink(missing_ok=True)
 
 
 def _quarantine_receipt_index(paths, index, expected_identity):
@@ -216,7 +491,7 @@ def _quarantine_receipt_index(paths, index, expected_identity):
 
 # LLM: 正常读不取维护锁；缺库/缺schema时非阻塞竞选，锁内重核，写者必须已持同一维护锁。
 # 函数用途: 打开同一Gateway归档索引，必要时从已提交段一次性恢复定位投影。
-def _receipt_index(paths, *, writable=False):
+def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=None):
     if not writable:
         raise ValueError("gateway receipt index maintenance requires write authority")
     connection = None
@@ -241,23 +516,29 @@ def _receipt_index(paths, *, writable=False):
             if not (index.parent / 'receipts-manifest.json').exists():
                 raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_REBUILD_SOURCE_UNAVAILABLE: committed manifest missing; effect_outcome=not_started; next_action=preserve index and inspect canonical archive') from error
             # 先完整核验并构建规范分段投影，再隔离坏库并发表；重建失败不动原坏证据。
-            _rebuild_receipt_index(paths, index, corrupt_identity=identity)
+            _rebuild_receipt_index(paths, index, corrupt_identity=identity, staging_time=staging_time,
+                                   rebuild_budget=rebuild_budget)
             return sqlite3.connect(index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
         except BaseException:
             if connection is not None:
                 connection.close()
             raise
-        if {'path', 'segment', 'offset', 'length', 'digest'} <= columns:
-            return connection
+        try:
+            if ({'path', 'segment', 'offset', 'length', 'digest'} <= columns
+                    and _locator_has_manifest_tail(connection, _read_receipt_manifest(paths))):
+                return connection
+        except BaseException:
+            connection.close()
+            raise
         connection.close()
     if (index.parent / 'receipts-manifest.json').exists():
-        _rebuild_receipt_index(paths, index)
+        _rebuild_receipt_index(paths, index, staging_time=staging_time, rebuild_budget=rebuild_budget)
         return sqlite3.connect(index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
     if not index.exists():
         descriptor = os.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(descriptor)
     connection = sqlite3.connect(str(index), timeout=0.05)
-    connection.execute('CREATE TABLE IF NOT EXISTS receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
+    connection.execute(_RECEIPT_TABLE_SQL)
     return connection
 
 
@@ -292,9 +573,19 @@ def _sealed_receipt_row(paths, relative: str):
     try:
         with readonly_sqlite_connection(index, blocking=False, require_private_directory=False) as connection:
             try:
-                return connection.execute(
-                    'SELECT segment,offset,length,digest FROM receipts WHERE path=?', (relative,),
-                ).fetchone()
+                query = 'SELECT segment,offset,length,digest FROM receipts WHERE path=?'
+                row = connection.execute(query, (relative,)).fetchone()
+                if row is not None:
+                    return row
+                manifest = _read_receipt_manifest(paths)
+                if manifest.get('last_segment', {}).get('locator_path') is None:
+                    return None
+                # 缺主键时，在同一 SQLite 读代复核尾段发表，避免跨写者代次把未覆盖当作真缺失。
+                connection.execute('BEGIN')
+                row = connection.execute(query, (relative,)).fetchone()
+                if row is None and not _locator_has_manifest_tail(connection, manifest):
+                    raise GatewayArchiveCoveragePending('committed partition awaits locator publication')
+                return row
             except sqlite3.OperationalError as exc:
                 if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_ERROR:
                     columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
@@ -319,15 +610,15 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True) -> by
     if row is None:
         return None
     segment, offset, length, digest = row
-    if (not isinstance(segment, str) or not isinstance(digest, str)
-            or Path(segment).name != segment or not segment.startswith('receipts-seg-')
+    parts = _receipt_segment_parts(segment)
+    if (not isinstance(digest, str)
             or type(offset) is not int or offset < 0 or type(length) is not int
             or not 0 < length <= 2 * _RECEIPT_MAX_FILE_BYTES):
         raise DataCorruptionError('gateway_archive_index_invalid')
-    directory = open_directory_beneath(paths.root, ('archive',), require_dir_fd=True)
+    directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
     descriptor = -1
     try:
-        descriptor = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise DataCorruptionError('gateway_archive_segment_not_single_link_regular')
@@ -523,16 +814,22 @@ def _receipt_bundle(paths, canonical, before):
 
 # LLM: 段先fsync发布，再manifest，最后一次SQLite事务发布全部定位；任何失败之前不删原件。
 # 函数用途: 将本拍多请求准确前像合并为一份不可变私有段。
-def _publish_receipt_segment(paths, bundles):
+def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_locator=False):
     manifest_path = paths.root / 'archive' / 'receipts-manifest.json'
-    raw = read_bytes_beneath(paths.root, ('archive', manifest_path.name), max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
-    manifest = json.loads(raw) if raw is not None else {'schema_generation': 1, 'next_seq': 1, 'segment_count': 0}
-    require_schema_generation(manifest)
+    manifest = _read_receipt_manifest(paths) or {'schema_generation': 1, 'next_seq': 1, 'segment_count': 0}
     sequence = manifest['next_seq']
     if type(sequence) is not int or sequence < 1:
         raise DataCorruptionError('gateway_archive_sequence_invalid')
-    segment = f'receipts-seg-{sequence:012d}.jsonl'
-    existing = read_bytes_beneath(paths.root, ('archive', segment), max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
+    month = datetime.fromtimestamp(partition_time, timezone.utc).strftime('%Y%m') if partition_time is not None else ''
+    ranges = _receipt_partition_ranges(manifest, sequence)
+    if month != (ranges[-1][1] if ranges else ''):
+        manifest['partition_ranges'] = [*ranges, [sequence, month]]
+    segment = _receipt_segment_name(sequence, month)
+    parts = _receipt_segment_parts(segment)
+    try:
+        existing = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
+    except FileNotFoundError:
+        existing = None
     encoded, index_rows = bytearray(), []
     for key, bundle in bundles:
         for relative, body in bundle:
@@ -547,18 +844,25 @@ def _publish_receipt_segment(paths, bundles):
     if existing is not None and existing != bytes(encoded):
         raise DataCorruptionError('gateway_archive_unindexed_segment_conflict')
     if existing is None:
-        write_bytes_atomic_beneath(paths.root, ('archive', segment), bytes(encoded))
-    manifest['segment_count'] = manifest.get('segment_count', 0) + 1
-    manifest['last_segment'] = {'name': segment, 'bytes': len(encoded), 'records': len(index_rows),
-                               'sha256': hashlib.sha256(encoded).hexdigest()}
-    manifest['next_seq'] = sequence + 1
-    write_bytes_atomic_beneath(paths.root, ('archive', manifest_path.name), json.dumps(manifest, sort_keys=True).encode())
-    connection = _receipt_index(paths, writable=True)
+        write_bytes_atomic_beneath(paths.root, parts, bytes(encoded))
+    # 新版发表见证需要保留上一代 locator；未启用时保持原旧格式的先 manifest、后 locator 顺序。
+    witnessed = certify_locator or partition_time is not None or 'partition_ranges' in manifest
+    connection = _receipt_index(paths, writable=True) if witnessed else None
     try:
+        manifest['segment_count'] = manifest.get('segment_count', 0) + 1
+        manifest['last_segment'] = {'name': segment, 'bytes': len(encoded), 'records': len(index_rows),
+                                   'sha256': hashlib.sha256(encoded).hexdigest()}
+        if witnessed:
+            manifest['last_segment']['locator_path'] = index_rows[0][0]
+        manifest['next_seq'] = sequence + 1
+        write_bytes_atomic_beneath(paths.root, ('archive', manifest_path.name), json.dumps(manifest, sort_keys=True).encode())
+        if connection is None:
+            connection = _receipt_index(paths, writable=True)
         with connection:
             connection.executemany('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?)', index_rows)
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
@@ -589,7 +893,8 @@ def _remove_sealed_bundle(paths, bundle, *, remove_chunks=False):
 # 函数用途: 在总候选/时间/字节预算内封存一片原终态回执。
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True, rebuild_only: bool = False,
-                                resume_after: str = '') -> dict:
+                                resume_after: str = '', partition_time: float | None = None,
+                                staging_time: float | None = None) -> dict:
     from .io import (
         gateway_lock_writers_drained,
         gateway_terminal_references_drained,
@@ -609,7 +914,8 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
     anchor = paths.root / 'archive' / 'receipts-maintenance'
     with locked_json_path(anchor, blocking=False):
         if (anchor.parent / 'receipts-manifest.json').exists():
-            _receipt_index(paths, writable=True).close()
+            _receipt_index(paths, writable=True, staging_time=staging_time,
+                           rebuild_budget=(max_entries, max_bytes, deadline)).close()
         if rebuild_only or not paths.terminal.is_dir():
             return {**result, 'complete': True}
         identity = str(paths.root.absolute())
@@ -681,7 +987,11 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                 bundles.append(bundle)
                 size += weight
             if bundles:
-                _publish_receipt_segment(paths, bundles)
+                if partition_time is None and staging_time is None:
+                    _publish_receipt_segment(paths, bundles)
+                else:
+                    _publish_receipt_segment(paths, bundles, partition_time=partition_time,
+                                             certify_locator=staging_time is not None)
                 result['archived_requests'] = len(bundles)
                 for key, bundle in bundles:
                     with processing_metadata_scope(paths, key):
