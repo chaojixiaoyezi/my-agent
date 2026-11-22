@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1787,
+  "count": 1789,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11084,6 +11084,14 @@
       "description": "库存维护每次提交固定页，过期核验也有独立的单轮上限。"
     },
     {
+      "name": "_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 4194304,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_OWNER_CAPACITY_LOCK_WAIT_SECONDS",
       "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
       "value": 5,
@@ -11106,6 +11114,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。"
+    },
+    {
+      "name": "_PROJECT_DEFERRAL_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_RECLAIM_BATCH",
