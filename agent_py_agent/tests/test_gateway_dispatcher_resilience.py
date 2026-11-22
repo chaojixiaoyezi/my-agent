@@ -27,6 +27,7 @@ from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.loop_health import GatewayLoopHealth, loop_health
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
@@ -603,7 +604,8 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
     if case in {"pending_starved", "idle"}:
         loop_health.mark_tick_finished(0)
     if case == "pending_starved":
-        # /status 与心跳只观察已发表队列，原入队同时登记可读的就绪事实。
+        # 状态投影需要两个队列目录。复用网关启动和入队，提供完整的生产观察事实。
+        ensure_gateway_folders(paths)
         _enqueue(paths, "starved", "u", published=True)
     clock[0] += 121 if case != "idle" else 10800
     if case == "not_started":
