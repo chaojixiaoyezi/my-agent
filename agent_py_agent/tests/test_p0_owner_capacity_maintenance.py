@@ -442,20 +442,28 @@ def test_real_maintenance_ticks_keep_one_warm_writer_connection(tmp_path, monkey
     projection = oc._capacity_index(directory)
     with projection.connect(write=True) as db:
         db.execute("UPDATE coverage SET complete=1")
-    opened = []
-    original = oc._CapacityIndex._open_verified
+        # 三页验证工作迫使每次维护实际借用写者；无项目的空拍可以完全只读。
+        db.executemany("INSERT INTO projects(path,generation,complete) VALUES (?, '', 1)",
+                       ((str(tmp_path / f"p{index:04d}"),) for index in range(oc._MIGRATION_PAGE * 2 + 1)))
+    checkouts = []
+    connect = oc._CapacityIndex.connect
 
-    def count(self):
-        if not self.read_only and self.workspace == directory:
-            opened.append(threading.current_thread())
-        return original(self)
+    @contextmanager
+    def observe(self, *, write=False):
+        with connect(self, write=write) as db:
+            if write and self.workspace == directory:
+                checkouts.append((threading.current_thread(), db))
+            yield db
 
-    monkeypatch.setattr(oc._CapacityIndex, "_open_verified", count)
+    monkeypatch.setattr(oc._CapacityIndex, "connect", observe)
     try:
         for _ in range(3):
             assert oc._start_owner_capacity_maintenance(directory)
             with oc._MIGRATION_LOCK:
                 assert oc._MIGRATION_LOCK.wait_for(lambda: directory not in oc._MIGRATION_ACTIVE, timeout=5)
-        assert len(opened) == 1 and opened[0] is oc._MIGRATION_THREAD
+        assert len(checkouts) == 3
+        thread, writer = checkouts[0]
+        assert thread is oc._MIGRATION_THREAD
+        assert all(worker is thread and connection is writer for worker, connection in checkouts)
     finally:
         assert oc.shutdown_owner_capacity_maintenance(tmp_path)
