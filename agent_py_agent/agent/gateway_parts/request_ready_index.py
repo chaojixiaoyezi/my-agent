@@ -230,10 +230,10 @@ def move_pending_request(source: Path, target: Path, payload: dict | None = None
         track_gateway_inbox_requeue(gateway_paths_from_root(target.parents[2]), payload)
 
 
-def _observe(inbox: Path, path: Path) -> tuple[str, dict] | None:
+def _observe(inbox: Path, path: Path, stamp: str) -> tuple[str, dict] | None:
+    """复用调用方刚取得的读前版本，完整校验读后版本。"""
     from .io import read_json_snapshot
 
-    stamp = projection_file_stamp(path)
     if stamp in {"invalid", "missing"}:
         return stamp, {}
     report = read_json_snapshot(path, context="gateway.ready.snapshot", trusted_root=inbox.parent.parent)
@@ -286,9 +286,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         for name in names:
             path = inbox / projection_key(name)
             row = rows.get(name)
-            if row is not None and not row[2] and row[1] == projection_file_stamp(path):
+            before = projection_file_stamp(path)
+            if row is not None and not row[2] and row[1] == before:
                 continue
-            observed = _observe(inbox, path)
+            observed = _observe(inbox, path, before)
             if observed is not None:
                 observations[name] = observed
     else:
@@ -419,14 +420,15 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     stale = []
     for name, stamp, *_ in sorted(selected, key=lambda row: (row[3], row[4], row[0])):
         path = inbox / projection_key(name)
-        if projection_file_stamp(path) != stamp:
+        before = projection_file_stamp(path)
+        if before != stamp:
             stale.append(name)
             continue
         if worker is not None:
             candidates.append((path, {}))  # W 在原 T/P3 读路径读取并验证自己分区的正文。
             continue
-        observed = _observe(inbox, path)
-        if observed is None or observed[0] != stamp:
+        observed = _observe(inbox, path, before)
+        if observed is None:
             stale.append(name)
             continue
         candidates.append((path, observed[1]))
