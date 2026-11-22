@@ -867,8 +867,11 @@ def _append_jsonl_capped_unlocked(
 def _stage_capped_file(path: Path, data: bytes, *, private: bool) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o600 if private else 0o666), "wb") as handle:
-        if private and hasattr(os, "fchmod"):
-            os.fchmod(handle.fileno(), 0o600)
+        if private:
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o600)
+            elif os.chmod in os.supports_follow_symlinks:
+                os.chmod(path, 0o600, follow_symlinks=False)
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
@@ -885,6 +888,9 @@ def _encode_capped_state(state: _CappedState) -> bytes:
     return ("[" + ",".join(f"{field:20d}" for field in fields) + "]").encode("ascii")
 
 
+_CAPPED_STATE_BYTES = len(_encode_capped_state(_CappedState(0, (0, 0), (0, 0), 0, 0)))
+
+
 def _publish_capped_state(marker: Path, state: _CappedState, *, replace_once: bool = False) -> None:
     stage = _capped_sidecar(marker, "next")
     _stage_capped_file(stage, _encode_capped_state(state), private=True)
@@ -897,7 +903,9 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, p
     link = _capped_sidecar(path, "link")  # 清理旧版轮转可能遗留的 staging 链接。
     marker = _capped_sidecar(path, "state")
     state_pending = _capped_sidecar(marker, "next")
-    marker_size = len(_encode_capped_state(_CappedState(max_records, (0, 0), (0, 0), 0, 0)))
+    marker_size = _CAPPED_STATE_BYTES
+    if max_records >= 10**20:
+        marker_size = len(_encode_capped_state(_CappedState(max_records, (0, 0), (0, 0), 0, 0)))
     infos = {target: _capped_info(target) for target in (path, previous, pending, link, marker, state_pending)}
     physical = {target: info.st_size if info is not None else None for target, info in infos.items()}
     peak = physical.copy()

@@ -10,6 +10,7 @@ import pytest
 
 from agent_py_agent.agent.backends.provider_headers import provider_session_scope, request_headers
 from agent_py_agent.agent.capability import skill_learning as skill_learning_module
+from agent_py_agent.agent.capability import skill_learning_store as learning_store_module
 from agent_py_agent.agent.capability.skill_learning import (
     SkillLearningRuntime,
     SkillLearningService,
@@ -30,7 +31,10 @@ from agent_py_agent.agent.capability.skill_learning_publish import (
     revert_learned_skill,
 )
 from agent_py_agent.agent.capability.skill_learning_request import build_learning_request
-from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
+from agent_py_agent.agent.capability.skill_learning_store import (
+    SkillLearningEvent,
+    SkillLearningStore,
+)
 from agent_py_agent.agent.capability.skill_service import SkillsService
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
@@ -1171,3 +1175,80 @@ def test_rw_production_discovery_freezes_overflow_without_writes(tmp_path, monke
     assert {p.relative_to(ctx.home.owner_home_dir): p.read_bytes() for p in ctx.home.owner_home_dir.rglob("*") if p.is_file()} == before
     assert len(refs) == 1, "overflow learning source must survive production freeze_source validation"
     assert refs[0]["kind"] == "learning" and refs[0]["source_ref"] == original.relative_to(ctx.home.owner_home_dir).as_posix()
+
+
+def test_segmented_learning_events_preserve_legacy_order_and_logical_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(learning_store_module, "MAX_LEDGER_EVENTS", 3)
+    store = _runtime(tmp_path).store
+    store.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    store.ledger_path.write_text(
+        '{"event":"maintained","reason":"旧一"}\n坏记录\n'
+        '{"event":"published","skill_name":"demo","reason":"旧二"}\n',
+        encoding="utf-8",
+    )
+    store.ledger_path.chmod(0o600)
+    store.append_event(SkillLearningEvent("updated", skill_name="demo", reason="新一"))
+    assert [row["reason"] for row in store.events(limit=0)] == ["旧一", "旧二", "新一"]
+    store.append_event(SkillLearningEvent("maintained", reason="新二"))
+    store.append_event(SkillLearningEvent("updated", skill_name="demo", reason="新三"))
+    assert [row["reason"] for row in store.events(limit=0)] == ["新一", "新二", "新三"]
+    assert [row["reason"] for row in store.events("demo", limit=1)] == ["新三"]
+    reopened = SkillLearningStore(store.directory, store.skills_root)
+    assert reopened.events(limit=0) == store.events(limit=0)
+
+
+def test_proposal_resolution_uses_same_segmented_learning_ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(learning_store_module, "MAX_LEDGER_EVENTS", 2)
+    ctx = _runtime(tmp_path, _output())
+    ctx.store.append_event(SkillLearningEvent("maintained", reason="旧维护"))
+    _publish_first(ctx)
+    from agent_py_agent.agent.capability.skill_learning_proposals import (
+        list_learning_proposals,
+        resolve_learning_proposal,
+    )
+
+    [proposal] = [row for row in list_learning_proposals(ctx.store) if row["status"] == "committed"]
+    receipt = resolve_learning_proposal(
+        ctx.store, proposal["proposal_id"], proposal["revision"] - 1, decision="confirm",
+    )
+    assert receipt == proposal
+    assert [row["event"] for row in ctx.store.events(limit=0)] == ["proposed", "published"]
+
+
+def test_learning_ledger_rotation_respects_real_owner_peak_quota(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_quota import (
+        OwnerQuotaExceeded,
+        owner_logical_usage_bytes,
+        owner_quota_enforcer_from_policy,
+    )
+
+    monkeypatch.setattr(learning_store_module, "MAX_LEDGER_EVENTS", 1)
+    ctx = _runtime(tmp_path / "owner")
+    owner = ctx.home.owner_home_dir
+    store = ctx.store
+    store.append_event(SkillLearningEvent("maintained", reason="prior"))
+    other = _runtime(tmp_path / "other")
+    marker = SkillLearningEvent("maintained", reason="denied")
+    with owner_quota_enforcer_from_policy(other.home.owner_home_dir).admission() as wrong:
+        with pytest.raises(RuntimeError, match="本 owner"):
+            store._append_event_with_admission(marker, wrong)
+    quota_path = owner / "quota.json"
+    config = json.loads(quota_path.read_text())
+    config["max_disk_mb"] = 1
+    quota_path.write_text(json.dumps(config))
+    limit = 1024 * 1024
+    filler = owner / "quota-fill.bin"
+    filler.write_bytes(b"x" * (limit - owner_logical_usage_bytes(owner, exact=True)))
+    snapshot = store.events(limit=0)
+    at_cap = store.ledger_path.read_bytes()
+    with pytest.raises(OwnerQuotaExceeded):
+        store.append_event(marker)
+    assert store.events(limit=0) == snapshot
+    assert store.ledger_path.read_bytes() == at_cap
+    assert owner_logical_usage_bytes(owner, exact=True) == limit
+    filler.unlink()
+    store.append_event(marker)
+    assert [row["reason"] for row in store.events(limit=0)] == ["denied"]
+    quota = json.loads((owner / ".owner-quota-ledger.json").read_text())
+    assert quota["used_bytes"] == owner_logical_usage_bytes(owner, exact=True)
+    assert quota["reservations"] == {} and quota["reserved_bytes"] == 0

@@ -714,12 +714,20 @@ class SkillLearningStore:
     # LLM: 有界追加（保留最近 MAX_LEDGER_EVENTS 条），自带 per-path 锁，调用方不需要持 state_lock。
     # 函数用途: 往账本追加一条事件。
     def append_event(self, event: SkillLearningEvent) -> None:
-        row = event.to_record()
         with owner_quota_enforcer_from_policy(self.skills_root.parent).admission() as admission:
-            existing = read_jsonl_objects_report(self.ledger_path,context="skill_learning.ledger.quota").records if self.ledger_path.exists() else []
-            text = "".join(json.dumps(item,ensure_ascii=False,sort_keys=True)+"\n" for item in [*existing,row][-MAX_LEDGER_EVENTS:])
-            admission.check([OwnerQuotaChange(self.ledger_path,len(text.encode()))])
-            append_private_jsonl_capped(self.ledger_path, row, max_records=MAX_LEDGER_EVENTS)
+            self._append_event_with_admission(event, admission)
+
+    def _append_event_with_admission(self, event: SkillLearningEvent, admission: OwnerQuotaAdmission) -> None:
+        """在现有 owner 准入中追加一行，按分段写入的物理峰值核算。"""
+        if not _same_owner_admission(admission, self.skills_root.parent):
+            raise RuntimeError("学习账本写入缺少本 owner 原配额事务")
+        append_private_jsonl_capped(
+            self.ledger_path,
+            event.to_record(),
+            max_records=MAX_LEDGER_EVENTS,
+            segmented=True,
+            admit=lambda changes: admission.check(OwnerQuotaChange(path, size) for path, size in changes.items()),
+        )
 
     # LLM: 坏行由 read_jsonl_objects_report 跳过；name 为空时返回全部事件的最后 limit 条。
     # 函数用途: 读取某个 Skill（或全部）的最近事件。

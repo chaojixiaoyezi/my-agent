@@ -10,11 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 
-from ..common.json_io import (
-    append_private_jsonl_capped,
-    locked_json_path,
-    read_jsonl_objects_report,
-)
+from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     read_bytes_beneath,
@@ -34,7 +30,7 @@ from .skill_learning_publish import (
     publish_learned_skill,
     render_learned_skill,
 )
-from .skill_learning_store import MAX_LEDGER_EVENTS, SkillLearningEvent
+from .skill_learning_store import SkillLearningEvent
 from .skill_snapshot import skill_content_sha256
 
 # 单个用户待确认经验提案队列的软上限。
@@ -532,16 +528,6 @@ class _ProposalPublishStore:
         yield self._admission
 
 
-# LLM: resolve已持原owner准入；复用原有界私有JSONL写者而非append_event再次取quota，保留先记账后确认的崩溃重试点。
-# 函数用途: 在原准入中核算并追加确认事件，账本路径、容量与编码合同同SkillLearningStore.append_event。
-def _append_resolution_event(store, admission, event):
-    row = event.to_record()
-    existing = read_jsonl_objects_report(store.ledger_path,context='skill_learning.ledger.quota').records if store.ledger_path.exists() else []
-    text = ''.join(json.dumps(item,ensure_ascii=False,sort_keys=True)+'\n' for item in [*existing,row][-MAX_LEDGER_EVENTS:])
-    admission.check([OwnerQuotaChange(store.ledger_path,len(text.encode()))])
-    append_private_jsonl_capped(store.ledger_path,row,max_records=MAX_LEDGER_EVENTS)
-
-
 # LLM: 仅用户CLI/结构化控制调用；owner配额→state→候选锁贯穿原publisher和确认落盘，CAS/guard/actor不变。
 # 函数用途: 先恢复候选迁移再确认或拒绝准确草稿，不把开关或模型理由当确认。
 def resolve_learning_proposal(store, proposal_id, expected_revision, *, decision, guard_config=None, actor_id=""):
@@ -584,7 +570,7 @@ def resolve_learning_proposal(store, proposal_id, expected_revision, *, decision
                     row['max_skills'],guard_config,row['expected_revision'],row['expected_sha256']))
             if row.get('redacted'):
                 event = replace(event,code='SKILL_LEARNING_REDACTED')
-            _append_resolution_event(store,admission,event)
+            store._append_event_with_admission(event, admission)
             row.update(status='committed',receipt=event.to_record())
         else:
             row['status'] = 'rejected'
