@@ -1296,6 +1296,22 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         validate_lane_receipt,
     )
 
+    def advance_creation_root_retirement(state):
+        if retention.legal_hold or not (state_locked or (coordinator and commit_transition is not None)):
+            return
+        from ..conversation.agent_activity import maintain_registered_creation_roots
+
+        prior = previous.get('storage_maintenance', {}).get('creation_root_retirement', {})
+        after_project = prior.get('after_project', '') if isinstance(prior, dict) else ''
+        if not isinstance(after_project, str):
+            after_project = ''
+
+        def step():
+            return maintain_registered_creation_roots(home, after_project, now=now,
+                                                      deadline=time.monotonic() + 0.040, limit=24)
+
+        state['creation_root_retirement'] = commit_transition(step) if coordinator else step()
+
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
     if isinstance(home, MyAgentHomePaths) and not home.owner_id:
         from .owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -1439,6 +1455,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         state['pressure'] = pressure
         state['projection_source_revisions'] = source_revisions
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
+        advance_creation_root_retirement(state)
         return state
     if not state_locked:
         with locked_json_path(_maintenance_state_path(home.owner_home_dir)):
@@ -1654,6 +1671,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         (key != 'global_indexes' or global_allowed)
         for key in state['pending_kinds'])
     state['deletion_enabled'] = False
+    advance_creation_root_retirement(state)
     return state
 
 

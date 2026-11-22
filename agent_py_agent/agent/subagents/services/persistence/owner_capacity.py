@@ -74,7 +74,7 @@ class OwnerCapacityDecision:
 # LLM: 无 owner home（本地非托管）时没有跨项目 owner 范围，返回 None 由调用方沿用原项目内容量。
 # 函数用途: 返回 owner 级子代理容量账本目录。
 def owner_capacity_dir(manager: object) -> Path | None:
-    workspace = getattr(getattr(manager, "home_paths", None), "owner_workspace_dir", None)
+    workspace = getattr(getattr(manager, "home_paths", manager), "owner_workspace_dir", None)
     if not isinstance(workspace, str | Path) or not str(workspace).strip():
         owner_home = getattr(manager, "owner_home_dir", "")
         if not isinstance(owner_home, str | Path) or not str(owner_home).strip():
@@ -119,6 +119,17 @@ def _read_ledger(directory: Path) -> dict:
         except ValueError as exc:
             raise OwnerCapacityUnavailable("owner subagent capacity reservation run id is invalid") from exc
     return {"schema": 1, "workspaces": list(workspaces), "reservations": dict(reservations)}
+
+
+def registered_owner_creation_workspaces(home) -> tuple[Path, ...]:
+    """只消费 owner 容量宿主已登记项目，不发现陌生目录或竞争额度锁。"""
+    directory = owner_capacity_dir(home)
+    if directory is None:
+        return ()
+    registered = _read_ledger(directory)["workspaces"]
+    if len(registered) > _OWNER_CAPACITY_WORKSPACE_MAX_COUNT:
+        raise OwnerCapacityUnavailable("已登记项目超过维护核验上限")
+    return tuple(sorted({Path(path) for path in registered}))
 
 
 # LLM: 已持根创建锁、M/L 或任何高于 owner 预留级别的锁时只尝试一次（锁序 owner 预留→根创建锁，绝不反向等待）；
