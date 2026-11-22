@@ -189,11 +189,17 @@ class _ToolWaitSignals:
         # 上轮工具和本轮订阅之间必须补一次规范读取。
         self._pending = self._input_enabled = input_enabled
         self._callback = None
+        self._park = None
         self._closed = False
 
-    def set(self, *, input_only=False):
+    def arm(self, park):
         with self._lock:
-            if self._closed or (input_only and not self._input_enabled):
+            self._park = park
+
+    def set(self, *, input_only=False, park=None):
+        with self._lock:
+            if (self._closed or (input_only and not self._input_enabled)
+                    or (park is not None and self._park is not park)):
                 return
             self._pending = True
             callback, self._callback = self._callback, None
@@ -212,13 +218,13 @@ class _ToolWaitSignals:
             self._pending = False
             self._callback = None
 
-    def pending(self):
+    def pending(self, park):
         with self._lock:
-            return self._pending
+            return self._park is park and self._pending
 
-    def subscribe(self, callback):
+    def subscribe(self, park, callback):
         with self._lock:
-            if self._closed:
+            if self._closed or self._park is not park:
                 return
             if not self._pending:
                 self._callback = callback
@@ -227,7 +233,7 @@ class _ToolWaitSignals:
 
     def close(self):
         with self._lock:
-            self._callback = None
+            self._callback = self._park = None
             self._closed = True
 
 
@@ -238,20 +244,21 @@ class ToolWaitGroup(ParkedFutureGroup):
         self._physical = physical
         self._signals = signals
         self.deadline = None
+        self._signals.arm(self)
 
     def exited(self):
         return self._physical.exited()
 
     def ready(self):
-        return self.exited() or self._signals.pending() or (
+        return self.exited() or self._signals.pending(self) or (
             self.deadline is not None and time.monotonic() >= self.deadline
         )
 
     def notify_when_ready(self, callback):
-        self._signals.subscribe(callback)
+        self._signals.subscribe(self, callback)
 
     def hint_input(self):
-        self._signals.hint_input()
+        self._signals.set(input_only=True, park=self)
 
 
 def _subscribe_input_sources(stack, request, signals, token):
