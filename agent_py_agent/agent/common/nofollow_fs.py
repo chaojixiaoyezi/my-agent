@@ -1005,12 +1005,16 @@ def _is_transient_unlinked_open_race(
 # LLM: 只接受单链接普通文件；no-follow 与 inode 比较阻止替换，非阻塞打开避免预检后换成 FIFO 使线程卡住。
 #   打开与 fstat 之间若被同目录 os.replace 原子替换，原普通文件 inode 的 st_nlink 会降为 0，标记 transient_open_race=True。
 # 函数用途: 在已验证父目录中打开并复核最终文件，调用方负责关闭描述符。
-def _openat_file(parent_fd: int, name: str, flags: int, mode: int) -> int:
-    before: os.stat_result | None
-    try:
-        before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        before = None
+def _openat_file(
+    parent_fd: int, name: str, flags: int, mode: int, *, observed: os.stat_result | None = None,
+) -> int:
+    # 仅复用调用方对同一父描述符和名称取得的非跟随观测，仍与打开的 inode 比对。
+    before = observed
+    if before is None:
+        try:
+            before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
     if before is not None and (
         stat.S_ISLNK(before.st_mode)
         or not stat.S_ISREG(before.st_mode)
