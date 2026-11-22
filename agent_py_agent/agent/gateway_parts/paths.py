@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
+    from .inbox_fairness import GatewayInboxPolicy
 
 
 # LLM: 新角色位置用只读属性派生，保原构造字段兼容；任何路径不等于执行身份。
@@ -38,6 +39,7 @@ class GatewayPaths:
     failed: Path
     responses: Path
     history: Path
+    inbox_policy: GatewayInboxPolicy | None = None
 
     # LLM: 只定位原独立supervisor.pid，不得作为Gateway本体或ready来源。
     # 函数用途: 返回监护者自己的进程记录位置。
@@ -92,12 +94,21 @@ class AdapterPaths:
 # LLM: 路径来自已解析Agent及其配置，不另选home或初始化业务。
 # 函数用途: 取得当前Agent的Gateway规范路径。
 def gateway_paths(agent: SimpleAgent) -> GatewayPaths:
-    return gateway_paths_from_root(agent.root / agent.config.gateway_workspace)
+    from .inbox_fairness import GatewayInboxPolicy
+
+    return gateway_paths_from_root(
+        agent.root / agent.config.gateway_workspace, inbox_policy=GatewayInboxPolicy.from_config(agent.config),
+    )
 
 
 # LLM: Gateway 的 owner 代理可能处理基础网关领取的请求；已有权威队列路径时须沿该队列 root 构造，不能改用代理 home 另猜归属。
 # 函数用途: 根据已经确认的 Gateway 根目录构造完整路径合同。
-def gateway_paths_from_root(root: Path) -> GatewayPaths:
+def gateway_paths_from_root(root: Path, *, inbox_policy: GatewayInboxPolicy | None = None) -> GatewayPaths:
+    if inbox_policy is None:
+        from ..settings.config import AgentConfig
+        from .inbox_fairness import GatewayInboxPolicy
+
+        inbox_policy = GatewayInboxPolicy.from_config(AgentConfig)
     root = _canonical_gateway_root(Path(root))
     return GatewayPaths(
         root=root,
@@ -113,6 +124,7 @@ def gateway_paths_from_root(root: Path) -> GatewayPaths:
         failed=root / "requests" / "failed",
         responses=root / "responses",
         history=root / "gateway_requests.jsonl",
+        inbox_policy=inbox_policy,
     )
 
 
