@@ -1463,8 +1463,35 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if retention.legal_hold:
             return {'cursor': {**cursor, 'complete': True, 'deferred_reason': 'legal_hold'},
                     'complete': True, 'items': 0, 'bytes': 0}
+        from ..gateway_parts.owner_retention import GatewayReceiptStagingRetention
+        staging = GatewayReceiptStagingRetention(
+            getattr(config, 'gateway_receipt_staging_retention_days', 0),
+            getattr(config, 'gateway_receipt_staging_max_entries', 0),
+            getattr(config, 'gateway_receipt_staging_max_bytes', 0),
+        )
         # 上轮各阶段已完成时，新周期必须重新核terminal，不沿用旧阶段跳过本周期候选。
         phase = cursor.get('runtime_directory') if not cursor.get('complete') else None
+        if phase == 'receipt_locator_staging':
+            from ..gateway_parts.owner_retention import (
+                GatewayArchiveCoveragePending,
+                prune_gateway_receipt_staging_slice,
+            )
+
+            try:
+                report = prune_gateway_receipt_staging_slice(
+                    paths, staging, now=now, max_entries=budget['items'],
+                    max_ms=max(0.001, (budget['deadline'] - time.monotonic()) * 1000),
+                    cursor=cursor.get('staging_cursor'),
+                )
+            except GatewayArchiveCoveragePending:
+                return {'cursor': {**cursor, 'runtime_directory': None, 'complete': False},
+                        'complete': False, 'items': 0, 'bytes': 0}
+            next_phase = cursor.get('after_staging') if report['complete'] else phase
+            complete = next_phase is None
+            position = {**cursor, 'runtime_directory': next_phase, 'complete': complete,
+                        'staging_cursor': report['cursor'], 'staging_removed_entries': report['removed_entries'],
+                        'staging_removed_bytes': report['removed_bytes']}
+            return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': 0}
         if phase == 'archived_turn_locks':
             from ..gateway_parts.owner_retention import retire_archived_gateway_turn_locks_slice
 
@@ -1508,10 +1535,15 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                                'deferred_reason': 'no_safe_gateway_terminal'},
                     'complete': not runtime_pending, 'items': 0, 'bytes': 0}
         remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
+        options = {}
+        if getattr(config, 'gateway_receipt_monthly_partitions', False) is True:
+            options['partition_time'] = now
+        if staging.enabled:
+            options['staging_time'] = now
         report = seal_gateway_receipts_slice(paths, before=now - 7 * 86400, max_entries=budget['items'],
                                             max_bytes=budget['bytes'], max_ms=min(25, remaining_ms), remove_loose=True,
                                             rebuild_only=not safe_terminal,
-                                            resume_after=str(cursor.get('resume_after') or ''))
+                                            resume_after=str(cursor.get('resume_after') or ''), **options)
         prior_deferred = (cursor.get('deferred_requests') or ()
                           if (not cursor.get('complete') and cursor.get('runtime_directory') is None
                               and cursor.get('resume_after') and (report['complete'] or report['resume_after']))
@@ -1537,6 +1569,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 complete = False
             elif runtime_pending:
                 position.update(runtime_directory='input_receipts', complete=False)
+                complete = False
+            if staging.enabled and _real_owner_directory(home, archive / 'receipt-locator-staging'):
+                position.update(after_staging=position.get('runtime_directory'),
+                                runtime_directory='receipt_locator_staging', complete=False)
                 complete = False
         return {'cursor': position, 'complete': complete,
                 'items': report['scanned_entries'], 'bytes': report['bytes']}
