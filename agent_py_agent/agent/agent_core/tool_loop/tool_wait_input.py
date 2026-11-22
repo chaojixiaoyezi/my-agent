@@ -17,7 +17,7 @@ from threading import Event, Lock
 
 from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_replace
-from ...concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+from ...concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall, SharedDeferredCalls
 from ...concurrency.interrupt import is_interrupted, register_interrupt_wakeup
 from ...concurrency.work_item_pool import TOOL_WAIT_POOL, ParkedFutureGroup
 from ...conversation.active_turn_input import merge_active_turn_user_inputs
@@ -46,6 +46,7 @@ from ..tool_ir_history import record_user_turn_ir
 _LOG = logging.getLogger(__name__)
 
 
+_INITIAL_RECHECK_SECONDS = 0.1
 _WATERMARK_INTERVAL = 0.5
 _WATERMARK_BATCH = 64
 _WATERMARK_BATCH_DELAY = 0.05
@@ -186,8 +187,8 @@ if hasattr(os, "register_at_fork"):
 class _ToolWaitSignals:
     def __init__(self, *, input_enabled):
         self._lock = Lock()
-        # 上轮工具和本轮订阅之间必须补一次规范读取。
-        self._pending = self._input_enabled = input_enabled
+        self._pending = False
+        self._input_enabled = input_enabled
         self._callback = None
         self._park = None
         self._closed = False
@@ -318,14 +319,24 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
     reply = input_reply or reply_to_pending_input
     failed = False
     input_error = None
-    signals = _ToolWaitSignals(input_enabled=enabled(request))
+    input_enabled = enabled(request)
+    signals = _ToolWaitSignals(input_enabled=input_enabled)
     try:
+        if not park and not input_enabled:
+            # 同步关闭输入答复时，原 finally 直接 join 每项物理句柄。
+            return [future.result() for future in futures]
         physical = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
         physical.notify_when_ready(signals.set)
         token = getattr(request.params, "cancellation_token", None)
         with ExitStack() as inputs:
-            if enabled(request) and not physical.exited():
+            initial_recheck = None
+            if input_enabled and not physical.exited():
                 _subscribe_input_sources(inputs, request, signals, token)
+                # 注册后补一次规范读取，给无需等待的工具保留原先的短窗口。
+                # 新输入提示与物理退出均可在此之前推进，没有重复定时探测。
+                initial_recheck = Context().run(DeferredCall, signals.hint_input)
+                inputs.callback(initial_recheck.cancel)
+                RUNTIME_DEADLINES.start(initial_recheck, _INITIAL_RECHECK_SECONDS)
             while not physical.exited():
                 wait = ToolWaitGroup(physical, signals)
                 if park:
@@ -334,6 +345,9 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                     wake = Event()
                     wait.notify_when_ready(wake.set)
                     wake.wait()
+                if initial_recheck is not None:
+                    initial_recheck.cancel()
+                    initial_recheck = None
                 signals.consume()
                 if physical.exited():
                     break

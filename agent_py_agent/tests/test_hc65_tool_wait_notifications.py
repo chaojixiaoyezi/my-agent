@@ -47,6 +47,14 @@ def _pending(request):
     return [entry.message for entry in store.guidance.pending("request", request.params.request_id)]
 
 
+def _initial_probe(steps):
+    parked = next(steps)
+    ready = Event()
+    parked.notify_when_ready(ready.set)
+    assert ready.wait(_WAIT)
+    return parked, next(steps)
+
+
 def _complete(future, steps, parked):
     ready = Event()
     parked.notify_when_ready(ready.set)
@@ -83,9 +91,7 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
     monkeypatch.setattr(tool_wait._input_watermarks, "subscribe", race)
     steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda req: probes.append(_pending(req)))
     try:
-        initial = next(steps)
-        assert initial.ready()
-        parked = next(steps)
+        initial, parked = _initial_probe(steps)
         assert probes == [["before registration", "during registration"]]
         assert parked.deadline is None and not parked.ready()
         registered = subscribe_request_wake(paths, "request", parked.hint_input, kinds={"input"})
@@ -139,8 +145,7 @@ def test_shared_watermark_sweep_wakes_on_lost_hint_only_after_durable_change(tmp
     future = Future()
     steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda req: probes.append(_pending(req)))
     try:
-        next(steps)
-        parked = next(steps)
+        _, parked = _initial_probe(steps)
         ready = Event()
         parked.notify_when_ready(ready.set)
         armed.set()
@@ -156,6 +161,40 @@ def test_shared_watermark_sweep_wakes_on_lost_hint_only_after_durable_change(tmp
         if not future.done():
             future.set_result(None)
         steps.close()
+
+
+def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_gateway_active_input_transport import (
+        foreground,
+        params_for,
+        send,
+    )
+
+    monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 60)
+    monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
+    with foreground(tmp_path, monkeypatch) as (agent, _, _, _, _, server, claim, thread, _):
+        request = SimpleNamespace(agent=agent, params=params_for(agent, claim, thread))
+        future = Future()
+        probes = []
+        steps = tool_wait.await_tool_futures_steps(
+            request, [future],
+            input_reply=lambda req: probes.append(tool_wait.has_pending_turn_input(req.agent, req.params, user_input_only=True)),
+        )
+        try:
+            _, parked = _initial_probe(steps)
+            assert probes == [False]
+            ready = Event()
+            parked.notify_when_ready(ready.set)
+            code, reply = send(server)
+            assert code == 202 and reply["input_state"] == "pending", reply
+            assert ready.wait(_WAIT) and not parked.exited()
+            parked = next(steps)
+            assert probes == [False, True]
+            _complete(future, steps, parked)
+        finally:
+            if not future.done():
+                future.set_result(None)
+            steps.close()
 
 
 def test_cancellation_wakes_without_reply_or_early_physical_release(tmp_path):
@@ -176,8 +215,7 @@ def test_cancellation_wakes_without_reply_or_early_physical_release(tmp_path):
     probes = []
     steps = tool_wait.await_tool_futures_steps(request, [future], input_reply=lambda _: probes.append(True))
     try:
-        next(steps)
-        parked = next(steps)
+        _, parked = _initial_probe(steps)
         ready = Event()
         parked.notify_when_ready(ready.set)
         assert not parked.exited() and future.done()
