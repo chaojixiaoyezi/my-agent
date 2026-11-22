@@ -99,13 +99,33 @@ class _CombinedProviderLease(ProviderLease):
 
 
 def acquire_provider_request(request: object, notify=None) -> ProviderLease | None:
+    from .errors import ProviderQueueTimeoutError
+    from .gateway_request_limits import remaining_deadline_seconds
+    from .provider_backoff import (
+        check_current_provider_retry_start,
+        current_provider_circuit_deadline,
+    )
+
+    retry_deadline = current_provider_circuit_deadline()
+    request_deadline = provider_request_deadline(explicit=getattr(request, "deadline", None))
+    queue_deadline = min(value for value in (
+        time.monotonic() + PROVIDER_QUEUE_TIMEOUT_SECONDS, request_deadline, retry_deadline,
+    ) if value is not None)
+    try:
+        return _acquire_provider_request(request, notify, queue_deadline)
+    except ProviderQueueTimeoutError:
+        # 这里只界定入场等待。恢复期截止不会进入已发送请求的信封。
+        if retry_deadline is not None and (request_deadline is None or retry_deadline < request_deadline):
+            check_current_provider_retry_start()
+        remaining_deadline_seconds(request_deadline)
+        raise
+
+
+def _acquire_provider_request(request: object, notify, deadline: float) -> ProviderLease | None:
     from ..llm_scale import gateway_transport_admission as shared
 
     if not shared.configured():
-        return _acquire_endpoint_request(request, notify)
-    deadlines = (time.monotonic() + PROVIDER_QUEUE_TIMEOUT_SECONDS,
-                 _DEADLINE.get(), getattr(request, "deadline", None))
-    deadline = min(value for value in deadlines if value is not None)
+        return _acquire_endpoint_request(request, notify, deadline)
     limit = max(0, int(getattr(request, "provider_max_concurrent_requests", 0)))
     key = _endpoint_key(request) if limit else None
     if key is None:
@@ -185,7 +205,7 @@ def _commit_joint_endpoint(key, ticket, deadline):
 
 # LLM: 默认零在任何锁/身份/等待操作前返回；申请失败只撤本票据，授予与取消交错也不能丢名额。
 # 函数用途: 为一次物理请求申请可停止的公平名额，排队到期抛暂时性错误。
-def _acquire_endpoint_request(request: object, notify=None) -> ProviderLease | None:
+def _acquire_endpoint_request(request: object, notify, deadline: float) -> ProviderLease | None:
     limit = max(0, int(getattr(request, "provider_max_concurrent_requests", 0)))
     if limit == 0:
         return None
@@ -195,9 +215,7 @@ def _acquire_endpoint_request(request: object, notify=None) -> ProviderLease | N
     ticket = _QueueTicket(_OWNER.get())
     _enqueue_ticket(key, ticket, limit)
     try:
-        deadline = time.monotonic() + PROVIDER_QUEUE_TIMEOUT_SECONDS
-        deadlines = (deadline, _DEADLINE.get(), getattr(request, "deadline", None))
-        _wait_for_ticket(ticket, notify, min(value for value in deadlines if value is not None))
+        _wait_for_ticket(ticket, notify, deadline)
         return ProviderLease(key, ticket)
     except BaseException:
         _drop_ticket(key, ticket)

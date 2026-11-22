@@ -105,8 +105,21 @@ def sample_and_accept_model_response_steps(
     policy: RuntimeGuardPolicy | None = None,
     park: bool = True,
 ):
+    accounted = False
+
+    def accept_result(turn: ModelTurnRequest) -> bool:
+        nonlocal accounted
+        account_response(turn.params, turn.response)
+        accounted = True
+        return (
+            turn.response.runtime_status == "ok"
+            and not turn.response.truncated
+            and not turn.response.tool_protocol_violations
+        )
+
     callbacks = ProviderTransientRetryCallbacks(
         retry_guard=retry_allowed, should_retry_result=_stream_incomplete_retryable,
+        accept_result=accept_result,
     )
     if park:
         turn = yield from run_with_provider_transient_auto_resume_steps(
@@ -116,7 +129,8 @@ def sample_and_accept_model_response_steps(
         turn = run_with_provider_transient_auto_resume(
             request_response, on_chunk=on_chunk, policy=policy, callbacks=callbacks,
         )
-    account_response(turn.params, turn.response)
+    if not accounted:
+        account_response(turn.params, turn.response)
     if str(getattr(turn.response, "runtime_status", "") or "") == "context_overflow":
         if str(getattr(turn.response, "runtime_source", "") or "") == "provider_error":
             restore_rejected_input(turn.params)

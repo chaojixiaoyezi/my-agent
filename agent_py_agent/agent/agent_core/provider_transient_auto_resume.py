@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -23,8 +24,9 @@ from ..backends.provider_backoff import (
     current_provider_retry_scope,
     provider_attempt_scope,
     provider_gateway_retry_active,
+    reserve_known_provider_route,
 )
-from ..concurrency.interrupt import is_interrupted, wait_interruptibly
+from ..concurrency.interrupt import is_interrupted, register_interrupt_callback, wait_interruptibly
 from ..concurrency.retry import apply_retry_jitter
 from ..settings.runtime_guard_config import RuntimeGuardPolicy, runtime_guard_data
 
@@ -53,6 +55,7 @@ class _RetryNotice:
 class ProviderTransientRetryCallbacks:
     retry_guard: Callable[[], bool] | None = None
     should_retry_result: Callable[[object], bool] | None = None
+    accept_result: Callable[[object], bool] | None = None
 
 
 # LLM: 策略已严格验证且冻结，空阶梯关闭重试；此消费点不维护默认副本或修补坏配置。
@@ -100,6 +103,7 @@ def run_with_provider_transient_auto_resume_steps(
     delays = provider_transient_retry_delays(policy)
     budget = provider_transient_total_budget_seconds(policy)
     scope = current_provider_retry_scope()
+    identity = scope.begin_call()
     started = time.monotonic()
     index = 0
     last_failure: Exception | None = None
@@ -108,6 +112,7 @@ def run_with_provider_transient_auto_resume_steps(
     wait_started: float | None = None
     # 闸门拒绝未开工，不能耗去逻辑重试次数。没有总预算时也按原阶梯运作，不让单调用无限等。
     unlimited_gate_cutoff = started + max(PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS, sum(delays))
+    blocked_key = ""
     while True:
         _raise_if_interrupted()
         check_provider_retry_start(scope)
@@ -115,6 +120,8 @@ def run_with_provider_transient_auto_resume_steps(
         result = None
         with provider_attempt_scope(scope) as physical:
             try:
+                if blocked_key:
+                    reserve_known_provider_route(physical, blocked_key)
                 result = (yield from operation()) if park else operation()
             except (InterruptedError, ProviderRetryBudgetExpired):
                 raise
@@ -124,12 +131,18 @@ def run_with_provider_transient_auto_resume_steps(
                 shared = exc.wait if isinstance(exc, ProviderRetryBlocked) else physical.finish("failed")
             else:
                 if not (callable(resolved.should_retry_result) and resolved.should_retry_result(result)):
-                    physical.finish("success")
+                    accepted = resolved.accept_result is None or resolved.accept_result(result)
+                    physical.finish("success" if accepted else "abandoned")
+                    if accepted:
+                        scope.note_success(*identity)
                     return result
                 shared = physical.finish("failed")
 
         blocked = isinstance(error, ProviderRetryBlocked)
-        if not blocked:
+        if blocked:
+            blocked_key = error.key
+        else:
+            blocked_key = physical.endpoint_key
             last_failure = error
             incomplete_result = (result,) if error is None else None
         notice_error = error or ProviderStreamIncompleteError("model stream ended before completion")
@@ -157,22 +170,41 @@ def run_with_provider_transient_auto_resume_steps(
                 _mark_budget_exceeded(final, scope.budget_seconds or budget)
                 raise final
             return result
-        if wait_started is None:
-            wait_started = time.monotonic()
+        now = time.monotonic()
+        if not blocked and wait_started is None:
+            wait_started = now
+        slot_wait = now - wait_started if wait_started is not None and not blocked else 0.0
         if error is not None and scope.slot_release and (
-            time.monotonic() - wait_started + wait > PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS
+            slot_wait + wait > PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS
         ):
             final = last_failure or error
             scope.annotate(final, wait=wait)
             raise final
         if (not blocked and index >= len(delays)) or (
-            blocked and remaining is None and time.monotonic() + wait >= unlimited_gate_cutoff
+            blocked and remaining is None and now + wait >= unlimited_gate_cutoff
         ):
             if error is not None:
                 final = last_failure or error
                 scope.annotate(final)
                 raise final
             return result
+        if blocked and error.changed is not None:
+            limit = time.monotonic() + remaining if remaining is not None else unlimited_gate_cutoff
+            wake_at = min(limit, time.monotonic() + wait) if wait else limit
+            _emit_retry_notice(on_chunk, notice)
+            with error.changed.subscribe() as future, register_interrupt_callback(future.cancel):
+                if park:
+                    from ..concurrency.work_item_pool import ParkedFutureGroup
+
+                    wake = ParkedFutureGroup([future])
+                    wake.deadline = wake_at
+                    yield wake
+                else:
+                    try:
+                        future.result(timeout=max(0.0, wake_at - time.monotonic()))
+                    except (CancelledError, TimeoutError):
+                        pass
+            continue
         if not blocked:
             index += 1
         _wait_before_retry(on_chunk, notice)

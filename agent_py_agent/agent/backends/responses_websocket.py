@@ -19,19 +19,23 @@ from __future__ import annotations
 import email.message
 import io
 import json
+import socket
 import time
 import urllib.error
 from collections.abc import Iterator
-from threading import Event, Timer
+from contextlib import contextmanager
+from threading import Lock
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
+from ..concurrency.daemon_executor import DeferredCall
 from ..llm_scale.admission import admit_execution_provider, require_execution_authority
 from .errors import ProviderResponseError, ProviderTransientError
 from .gateway_helpers import (
     _PROVIDER_ATTEMPT_OBSERVER,
     _RETRYABLE_HTTP_DELAYS_SECONDS,
     _RETRYABLE_HTTP_STATUS_CODES,
+    _STREAM_WATCHDOG_CALLS,
     GatewayRequest,
     _admit_provider_attempt,
     _dump_provider_rejection,
@@ -47,11 +51,10 @@ from .gateway_helpers import (
     _should_retry_network_error,
     _stream_first_event_timeout,
     _stream_timeout_error,
-    _with_circuit_deadline,
     current_observer_previous_message_count,
     gateway_request_body,
 )
-from .gateway_request_limits import remaining_deadline_seconds
+from .gateway_request_limits import remaining_deadline_seconds, stream_deadline_phase
 from .provider_backoff import (
     check_current_provider_retry_start,
     finish_provider_transport_failure,
@@ -121,7 +124,6 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
     if "previous_response_id" in request.payload:
         raise ValueError("previous_response_id 只能由本次会话连接的完整历史锚点生成。")
     check_current_provider_retry_start()
-    request = _with_circuit_deadline(request)
     remaining_deadline_seconds(request.deadline)
     key = session_pool_key(request, provider_id)
     state = _POOL.state(key, idle_ttl_seconds, max_idle)
@@ -129,6 +131,8 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
         entry, connection, clean, retry, visible, terminal, done = None, None, False, False, False, None, []
         reused, terminal_text = False, ""
         try:
+            note_provider_endpoint(request.url, profile=request.backoff_profile,
+                                   credential="" if request.backoff_profile else request.api_key, reserve_only=True)
             entry = _POOL.take(key, state) if state is not None and attempt == 0 else None
             if entry is not None and not _socket_clean(entry.connection):
                 entry.discard()
@@ -143,12 +147,10 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
             else:
                 connection = entry.connection
                 connection._provider_request_lease = acquire_provider_request(sending, _emit_provider_queue)
-                note_provider_endpoint(sending.url, profile=sending.backoff_profile,
-                                       credential="" if sending.backoff_profile else sending.api_key, reserve_only=True)
                 _reused_attempt(request)
-            with _provider_interrupt_callback(connection.close_socket):
-                _send_create_message(connection, sending)
-                for text in _events(connection, sending):
+            with _websocket_interrupt_scope(connection):
+                first_event_deadline = _send_create_message(connection, sending)
+                for text in _events(connection, sending, first_event_deadline=first_event_deadline):
                     event = _protocol_event(text)
                     kind = event.get("type")
                     if reused and not visible and _previous_rejected(event) and attempt == 0 and request.max_retries != 0:
@@ -321,10 +323,10 @@ def _open_connection(request: GatewayRequest):
     last_attempt = len(_RETRYABLE_HTTP_DELAYS_SECONDS) if request.max_retries is None else request.max_retries
     for attempt in range(last_attempt + 1):
         connection = None
+        note_provider_endpoint(request.url, profile=request.backoff_profile,
+                               credential="" if request.backoff_profile else request.api_key, reserve_only=True)
         lease = acquire_provider_request(request, _emit_provider_queue)
         try:
-            note_provider_endpoint(request.url, profile=request.backoff_profile,
-                                   credential="" if request.backoff_profile else request.api_key, reserve_only=True)
             event = _attempt_event(request, attempt + 1)
             _admit_provider_attempt({**event, "billable": False})
             check_current_provider_retry_start()
@@ -386,8 +388,11 @@ def _connect(request: GatewayRequest):
     headers["OpenAI-Beta"] = BETA_HEADER_VALUE
     user_agent = next((value for name, value in (request.headers or {}).items() if name.lower() == "user-agent"),
                       _DEFAULT_USER_AGENT)
+    connect_timeout = max(1.0, float(request.connect_timeout or 10.0))
+    remaining = remaining_deadline_seconds(request.deadline)
     return connect(websocket_url(request.url), additional_headers=headers, user_agent_header=user_agent,
-                   open_timeout=max(1.0, float(request.connect_timeout or 10.0)), max_size=_MAX_MESSAGE_BYTES,
+                   open_timeout=min(connect_timeout, remaining) if remaining is not None else connect_timeout,
+                   max_size=_MAX_MESSAGE_BYTES,
                    ping_interval=None, ping_timeout=None, close_timeout=5)
 
 
@@ -397,7 +402,7 @@ def _connect(request: GatewayRequest):
 #   其余与 _events 同口径包成可恢复的 ProviderTransientError（阶段 send_request），原关闭异常保留为 __cause__，
 #   复用连接首轮仍由 _recoverable_reuse_error 识别后全量回退一次，非复用或回退后的失败交上层重试。
 # 函数用途: 为 response.create 的网络写入复用当前请求首包预算，避免连接建立后卡在发送阶段。
-def _send_create_message(connection, request: GatewayRequest) -> None:
+def _send_create_message(connection, request: GatewayRequest) -> float:
     from websockets.exceptions import ConnectionClosed
 
     check_current_provider_retry_start()
@@ -408,42 +413,74 @@ def _send_create_message(connection, request: GatewayRequest) -> None:
     #   改首包格式须同步 test_responses_websocket.py 的首包用例。
     message = gateway_request_body({"type": "response.create", **request.payload}).decode("utf-8")
     admit_execution_provider({"method": "WEBSOCKET", "model": request.payload.get("model")})
-    timed_out = Event()
-    timer = Timer(_stream_first_event_timeout(request), _expire_websocket_send, args=(connection, timed_out))
-    timer.daemon = True
     started = time.monotonic()
-    timer.start()
+    first_event_deadline = started + _stream_first_event_timeout(request)
+    deadline, timeout_stage = stream_deadline_phase(first_event_deadline, request.deadline, "first_event")
+    owner = _WebSocketInterrupt(connection)
+    timer = DeferredCall(owner.abort)
+    _STREAM_WATCHDOG_CALLS.start(timer, max(0.0, deadline - time.monotonic()))
     try:
         require_execution_authority()
         check_current_provider_retry_start()
+        remaining_deadline_seconds(request.deadline)
         mark_provider_transport_started()
         connection.send(message)
     except ConnectionClosed as exc:
         _raise_if_stopped(exc)
-        if timed_out.is_set():
-            raise _stream_timeout_error(request, "first_event") from exc
+        if time.monotonic() >= deadline:
+            raise _stream_timeout_error(request, timeout_stage) from exc
         raise ProviderTransientError(
             f"网络请求失败: 模型接口 WebSocket 在发送请求时断开（{request.url}；阶段 send_request，开始发送后 "
             f"{time.monotonic() - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
             f"底层错误: {type(exc).__name__}") from exc
     except Exception as exc:
-        if timed_out.is_set():
-            raise _stream_timeout_error(request, "first_event") from exc
+        _raise_if_stopped(exc)
+        if time.monotonic() >= deadline:
+            raise _stream_timeout_error(request, timeout_stage) from exc
         raise
     finally:
+        owner.release()
         timer.cancel()
-    if timed_out.is_set():
-        raise _stream_timeout_error(request, "first_event")
+    _raise_if_stopped()
+    if time.monotonic() >= deadline:
+        raise _stream_timeout_error(request, timeout_stage)
+    return first_event_deadline
 
 
-# LLM: 只触碰当前发送连接；置位后用库提供的 close_socket 直接 shutdown/close，避免拿协议锁等待对端回应。
-# 函数用途: 首包发送预算耗尽时关掉当前 WebSocket，唤醒阻塞的 sendall。
-def _expire_websocket_send(connection, timed_out: Event) -> None:
-    timed_out.set()
+class _WebSocketInterrupt:
+    """回调只能唤醒仍在本次调用所有权内的连接。"""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self._lock = Lock()
+
+    def abort(self) -> None:
+        with self._lock:
+            connection = self._connection
+            if connection is None:
+                return
+            transport = getattr(connection, "socket", None)
+            try:
+                if isinstance(transport, socket.socket):
+                    transport.shutdown(socket.SHUT_RDWR)
+                else:
+                    connection.close_socket()
+            except (OSError, ValueError):
+                pass
+
+    def release(self) -> None:
+        with self._lock:
+            self._connection = None
+
+
+@contextmanager
+def _websocket_interrupt_scope(connection):
+    owner = _WebSocketInterrupt(connection)
     try:
-        connection.close_socket()
-    except Exception:
-        return
+        with _provider_interrupt_callback(owner.abort):
+            yield
+    finally:
+        owner.release()
 
 
 # LLM: 首条事件用首包预算，之后每条有效消息把期限滚动到 request.timeout——信封带绝对期限
@@ -453,37 +490,42 @@ def _expire_websocket_send(connection, timed_out: Event) -> None:
 #   文本附当前阶段（first_event/stream_idle）、连接后秒数和关闭帧信息，只作诊断，不参与任何判定。
 #   终态事件（completed/incomplete/failed/error）产出后即结束，只读结构化 type 字段判断。
 # 函数用途: 逐条读取服务端事件，处理空闲超时、用户停止和中途断开。
-def _events(connection, request: GatewayRequest) -> Iterator[str]:
+def _events(connection, request: GatewayRequest, *, first_event_deadline: float | None = None) -> Iterator[str]:
     from websockets.exceptions import ConnectionClosed
 
     started = time.monotonic()
-    deadline, stage = started + _stream_first_event_timeout(request), "first_event"
+    deadline = first_event_deadline if first_event_deadline is not None else started + _stream_first_event_timeout(request)
+    stage = "first_event"
     while True:
+        _raise_if_stopped()
+        cutoff, cutoff_stage = stream_deadline_phase(deadline, request.deadline, stage)
+        remaining = cutoff - time.monotonic()
+        if remaining <= 0:
+            raise _stream_timeout_error(request, cutoff_stage)
         try:
-            message = connection.recv(timeout=max(0.01, min(_STOP_CHECK_SECONDS, deadline - time.monotonic())))
+            message = connection.recv(timeout=min(_STOP_CHECK_SECONDS, remaining))
         except TimeoutError:
-            _raise_if_stopped()
-            if time.monotonic() >= deadline:
-                raise _stream_timeout_error(request, stage) from None
             continue
         except ConnectionClosed as exc:
             _raise_if_stopped(exc)
+            if time.monotonic() >= cutoff:
+                raise _stream_timeout_error(request, cutoff_stage) from exc
             raise ProviderTransientError(
                 f"网络请求失败: 模型接口 WebSocket 在回复完成前断开（{request.url}；阶段 {stage}，连接后 "
                 f"{time.monotonic() - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
                 f"底层错误: {type(exc).__name__}") from exc
         _raise_if_stopped()
-        # LLM: 期限检查不能只放在 recv 超时分支：服务端持续滴事件时 recv 每次都成功，跳过检查会让
-        #   绝对期限永远不生效（wsdeadline 用例实测）。这里对每条已收消息也检查一次当前阶段截止。
-        if time.monotonic() >= deadline:
-            raise _stream_timeout_error(request, stage) from None
+        # 即使服务端持续发送数据，也必须在每条事件后复核原截止。
+        if time.monotonic() >= cutoff:
+            raise _stream_timeout_error(request, cutoff_stage)
         text = message if isinstance(message, str) else bytes(message).decode("utf-8", "replace")
+        event_kind = _event_type(text)
+        if event_kind:
+            deadline = time.monotonic() + max(1.0, float(request.timeout or 0))
+            stage = "stream_idle"
         yield text
-        if _event_type(text) in _TERMINAL_EVENT_TYPES:
+        if event_kind in _TERMINAL_EVENT_TYPES:
             return
-        idle_deadline = time.monotonic() + max(1.0, float(request.timeout or 0))
-        deadline = idle_deadline if request.deadline is None else min(idle_deadline, request.deadline)
-        stage = "stream_idle"
 
 
 # LLM: 只取 websockets 关闭异常上的结构化关闭帧（先看服务端 rcvd，再看本端 sent）；原因文本截到 120 字。
@@ -534,6 +576,7 @@ def _handshake_retry(exc: BaseException, request: GatewayRequest, attempt: int, 
 def _handshake_error(exc: BaseException, request: GatewayRequest) -> BaseException:
     if _provider_is_interrupted():
         return InterruptedError(_STOPPED_MESSAGE)
+    remaining_deadline_seconds(request.deadline)
     response = getattr(exc, "response", None)
     if not _status_code(exc) or response is None:
         if _is_timeout_exception(exc):

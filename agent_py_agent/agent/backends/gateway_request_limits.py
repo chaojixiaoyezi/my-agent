@@ -67,6 +67,15 @@ def remaining_deadline_seconds(deadline: float | None) -> float | None:
     return remaining
 
 
+def stream_deadline_phase(
+    phase_deadline: float, total_deadline: float | None, phase: str,
+) -> tuple[float, str]:
+    """比较绝对截止并保留最先到期的来源。"""
+    if total_deadline is not None and total_deadline <= phase_deadline:
+        return total_deadline, "wall_clock"
+    return phase_deadline, phase
+
+
 # LLM: 仅访问 CPython urllib 的已知响应及 HTTPError 外壳，不探测任意对象；guard 和有限读取共用这个 socket 事实源。
 # 函数用途: 取得成功或错误响应实际持有的 socket，供设置读取期限和中断关闭。
 def stdlib_response_socket(response: Any) -> socket.socket | None:

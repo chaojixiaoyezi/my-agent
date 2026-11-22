@@ -219,14 +219,18 @@ def test_real_http_attempt_circuit_denies_peer_and_expires_before_send(monkeypat
     with pb.provider_retry_scope(slot_release=True, budget_seconds=90):
         with pytest.raises(ProviderTransientError) as actual:
             retry.run_with_provider_transient_auto_resume(lambda: http.post_json(request))
-    assert pb.provider_retry_plan(actual.value) == pb.ProviderRetryPlan(base, base + 90, base + 45)
+    plan = pb.provider_retry_plan(actual.value)
+    assert plan is not None and plan.logical_call_id and plan.episode_generation == 1
+    assert (plan.first_failed_at, plan.deadline_at, plan.not_before_at) == (base, base + 90, base + 45)
     assert len(sent) == 1
 
     clock.now = base + 1
     with pb.provider_retry_scope(slot_release=True):
         with pytest.raises(pb.ProviderRetryBlocked) as peer:
             retry.run_with_provider_transient_auto_resume(lambda: http.post_json(request))
-    assert pb.provider_retry_plan(peer.value) == pb.ProviderRetryPlan(0.0, 0.0, base + 45)
+    peer_plan = pb.provider_retry_plan(peer.value)
+    assert peer_plan is not None and peer_plan.logical_call_id != plan.logical_call_id
+    assert (peer_plan.first_failed_at, peer_plan.deadline_at, peer_plan.not_before_at) == (0.0, 0.0, base + 45)
     assert len(sent) == 1
 
     # 新 profile 不消费别人的熔断。当前请求的过期恢复仍禁止物理发送。
@@ -361,7 +365,9 @@ def test_single_retry_plan_rejects_unsettled_input_dependency(monkeypatch):
             call, callbacks=retry.ProviderTransientRetryCallbacks(retry_guard=lambda: False),
         )
     assert caught.value is failure
-    assert pb.provider_retry_plan(failure) == pb.ProviderRetryPlan(0.0, 0.0, 0.0, eligible=False)
+    plan = pb.provider_retry_plan(failure)
+    assert plan is not None and not plan.eligible
+    assert (plan.first_failed_at, plan.deadline_at, plan.not_before_at) == (0.0, 0.0, 0.0)
     assert effects == ["original"]
 
 
