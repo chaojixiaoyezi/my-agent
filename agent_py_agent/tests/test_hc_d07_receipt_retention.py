@@ -315,3 +315,28 @@ def test_exact_presence_never_opens_any_flat_or_monthly_body(tmp_path, monkeypat
     assert calls == []
     assert not archive.gateway_terminal_exists(paths, 'absent.json')
     assert calls == [('archive', 'receipts-manifest.json')]
+
+
+def test_disabled_policy_preserves_first_flat_publication_recovery(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _, expected, _ = _settled(paths, key='legacy-first')
+    publish = archive.write_bytes_atomic_beneath
+
+    def abort_after_manifest(root, parts, content):
+        publish(root, parts, content)
+        if parts[-1] == 'receipts-manifest.json':
+            raise OSError('legacy publication interrupted')
+
+    folder = paths.root / 'archive'
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, 'write_bytes_atomic_beneath', abort_after_manifest)
+        report = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+    assert report['sealed_requests'] == 0 and report['errors']
+    assert not (folder / 'receipts-index.sqlite3').exists()
+    assert not (folder / 'receipts-by-month').exists()
+    assert (folder / 'receipts-seg-000000000001.jsonl').is_file()
+    assert (paths.terminal / 'legacy-first.json').is_file()
+    with pytest.raises(archive.GatewayArchiveCoveragePending):
+        _original_response(paths, 'legacy-first')
+    archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000, rebuild_only=True)
+    assert _original_response(paths, 'legacy-first') == expected
