@@ -26,6 +26,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     acknowledge_history_preparation,
     acknowledge_provider_retry_episode,
     provider_retry_episode,
+    rearm_history_preparation,
     recover_gateway_processing_requests,
     recover_gateway_processing_requests_report,
     repair_gateway_terminal_projections,
@@ -164,28 +165,40 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     rid = first.request_id
     source = read_json_file(first.path)
     first_deferred_at = time.time() - 45
-    write_json_file_atomic(first.path, dict(source, history_preparation_first_deferred_at=first_deferred_at))
+    conversation_claim = {"schema_version": "gateway_conversation_claim.v1",
+                          "request_id": rid, "task_id": f"gateway:{rid}", "thread_id": "thread-a"}
+    write_json_file_atomic(first.path, dict(source, history_preparation_first_deferred_at=first_deferred_at,
+                                            conversation_claim=conversation_claim))
     transition = GatewayActiveTurnTransition(first.path, rid, first.execution_attempt_id)
     required = [None, [1, 2, 3, 4, 5, 6]]
     progress = {"status": "running", "thread_id": "thread-a", "required_revision": required,
                 "error_code": "GATEWAY_HISTORY_PREPARATION_PENDING"}
     now = time.time()
-    assert requeue_current_processing_request(paths, first, transition, not_before_at=now + 0.1,
-                                               preserve_priority=True, history_retry_limit=1, history_preparation=progress)
+    assert requeue_current_processing_request(paths, first, transition, preserve_priority=True,
+                                               history_preparation=progress)
     pending = paths.inbox / first.path.name
     payload = read_json_file(pending)
-    assert payload["not_before_at"] >= now + 5.0
+    assert payload["not_before_at"] == 0.0
     assert payload["history_preparation_first_deferred_at"] == first_deferred_at
-    assert payload["history_preparation_episode"]["status"] == "waiting"
-    write_json_file_atomic(pending, dict(payload, not_before_at=now))
+    assert payload["conversation_claim"] == conversation_claim
+    episode = payload["history_preparation_episode"]
+    assert episode["status"] == "waiting" and episode["wait_generation"] == 1
+    assert claim_request(paths, pending) is None
+    assert claim_request(paths, pending, claim_mode="inline_direct") is None
+    proof = dict(progress, status="ready", covered_revision=required, waiting_required_revision=required,
+                 wait_generation=episode["wait_generation"])
+    assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
+                                         proof=dict(proof, covered_revision=[None, None]))
+    assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
+                                         proof=dict(proof, wait_generation=2))
+    assert rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
+    assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
     second = claim_request(paths, pending)
     assert second is not None
     payload = read_json_file(second.path)
     assert payload["first_claimed_at"] == source["first_claimed_at"]
     assert payload["attempt_ready_at"] >= now
-    assert payload["history_preparation_episode"]["episode_id"]
-    write_json_file_atomic(second.path, dict(payload, conversation_claim={"thread_id": "thread-a"}))
-    proof = dict(progress, status="ready", covered_revision=required)
+    assert payload["history_preparation_episode"]["episode_id"] == episode["episode_id"]
     assert not acknowledge_history_preparation(paths, second, proof=dict(proof, thread_id="thread-b"))
     assert not acknowledge_history_preparation(paths, second, proof=dict(proof, covered_revision=[None, None]))
     assert acknowledge_history_preparation(paths, second, proof=proof)

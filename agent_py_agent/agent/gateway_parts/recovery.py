@@ -2661,6 +2661,16 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, te
 
 # LLM: 仅当前原执行者明确返回可重排后调用；原T/P5与精确lease CAS保护原processing→pending，非终态不释放P3或改request ID。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
+_HISTORY_PREPARATION_EPISODE_SCHEMA = "gateway_history_preparation_episode.v1"
+_HISTORY_PREPARATION_RETRY_LIMIT = 16
+_HISTORY_PREPARATION_RETRY_SECONDS = 30.0
+
+
+def history_preparation_waiting(payload) -> bool:
+    episode = payload.get("history_preparation_episode")
+    return isinstance(episode, dict) and episode.get("status") == "waiting"
+
+
 def _history_revision_valid(revision) -> bool:
     return (
         isinstance(revision, list) and len(revision) == 2
@@ -2682,7 +2692,7 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
         raise DataCorruptionError("history preparation observation thread differs from conversation claim")
     current = {} if current is None else current
     if (not isinstance(current, dict) or (current and (
-            current.get("schema_version") != "gateway_history_preparation_episode.v1"
+            current.get("schema_version") != _HISTORY_PREPARATION_EPISODE_SCHEMA
             or current.get("request_id") != claim.request_id or current.get("thread_id") not in (None, thread_id)))):
         raise DataCorruptionError("history preparation observation changed request or thread identity")
     required = progress.get("required_revision")
@@ -2690,10 +2700,68 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
         required = current.get("required_revision")
     if required is not None and not _history_revision_valid(required):
         raise DataCorruptionError("invalid history preparation required_revision")
-    return {"schema_version": "gateway_history_preparation_episode.v1", "request_id": claim.request_id,
+    wait_generation = current.get("wait_generation", 0)
+    if type(wait_generation) is not int or wait_generation < 0:
+        raise DataCorruptionError("invalid history preparation wait_generation")
+    return {"schema_version": _HISTORY_PREPARATION_EPISODE_SCHEMA, "request_id": claim.request_id,
             "episode_id": current.get("episode_id") or uuid4().hex, "thread_id": thread_id,
             "status": "waiting" if exhausted else "active", "required_revision": required,
-            "error_code": progress.get("error_code")}
+            "wait_generation": wait_generation + int(exhausted), "error_code": progress.get("error_code")}
+
+
+def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool:
+    """只有同一等待代次的已核历史覆盖或确定失败可重新排入原请求。"""
+    request_id = pending_path.stem
+    if (pending_path != paths.inbox / f"{request_id}.json" or not isinstance(episode_id, str)
+            or not episode_id or not isinstance(proof, dict)):
+        return False
+    status = proof.get("status")
+    required = proof.get("required_revision")
+    covered = proof.get("covered_revision")
+    code = proof.get("error_code")
+    if status == "ready":
+        if not _history_revision_valid(required) or not _history_revision_valid(covered) or covered != required:
+            return False
+    elif status != "failed" or not isinstance(code, str) or not code or len(code) > 128:
+        return False
+    generation = proof.get("wait_generation")
+    if (type(generation) is not int or generation <= 0 or "waiting_required_revision" not in proof
+            or not proof.get("thread_id")):
+        return False
+    try:
+        with gateway_turn_transition(paths, request_id, blocking=False):
+            report = read_json_file_report(pending_path, blocking=False, context="gateway.history_preparation.rearm")
+            current = report.payload
+            if (report.load_error is not None or report.lock_busy or current.get("id") != request_id
+                    or current.get("status") != "pending" or current.get("cancel_requested")
+                    or not history_preparation_waiting(current)
+                    or (paths.processing / pending_path.name).exists()
+                    or gateway_terminal_exists(paths, pending_path.name)):
+                return False
+            episode = current["history_preparation_episode"]
+            if (episode.get("schema_version") != _HISTORY_PREPARATION_EPISODE_SCHEMA
+                    or episode.get("request_id") != request_id or episode.get("episode_id") != episode_id
+                    or episode.get("thread_id") != proof["thread_id"] or episode.get("wait_generation") != generation
+                    or episode.get("required_revision") != proof["waiting_required_revision"]):
+                return False
+            validated_gateway_request_fingerprint(current, request_id)
+            observation = {"status": status}
+            if status == "failed":
+                observation["error_code"] = code
+            else:
+                observation["covered_revision"] = covered
+            updated = dict(episode, status="active", last_observation=observation)
+            if status == "ready":
+                updated["required_revision"] = required
+            write_json_file_atomic(pending_path, dict(current, history_preparation_episode=updated,
+                                                      not_before_at=time.time()),
+                                   blocking=False, durability="state")
+    except BlockingIOError:
+        return False
+    from .request_event_hub import notify_request_written
+
+    notify_request_written(paths, pending_path)
+    return True
 
 
 def acknowledge_history_preparation(paths, claim, *, proof) -> bool:
@@ -2729,7 +2797,9 @@ def acknowledge_history_preparation(paths, claim, *, proof) -> bool:
         return False
 
 
-def requeue_current_processing_request(paths, claim, transition, *, not_before_at, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False, history_preparation=None):
+def requeue_current_processing_request(paths, claim, transition, *, not_before_at=None, preserve_priority=False,
+                                       deferred_reason="", conversation_store=None, preserve_pin_identity=False,
+                                       history_retry_limit=0, lane_deferred=False, history_preparation=None):
     from .queue_service import GatewayClaim
     from .request_binding import GatewayActiveTurnTransition
 
@@ -2737,11 +2807,15 @@ def requeue_current_processing_request(paths, claim, transition, *, not_before_a
             or claim.path != paths.processing / (claim.request_id + ".json")
             or transition.request_path != claim.path or transition.request_id != claim.request_id
             or transition.execution_attempt_id != claim.execution_attempt_id
-            or type(not_before_at) not in (int, float) or not math.isfinite(not_before_at)
-            or not_before_at < time.time() or type(preserve_priority) is not bool
+            or (not_before_at is None and history_preparation is None)
+            or (not_before_at is not None and (type(not_before_at) not in (int, float)
+                or not math.isfinite(not_before_at) or not_before_at < time.time()))
+            or type(preserve_priority) is not bool
             or not isinstance(deferred_reason, str) or len(deferred_reason) > 128
             or type(history_retry_limit) is not int or history_retry_limit < 0):
         raise DataCorruptionError("current processing requeue identity is invalid")
+    if history_preparation is not None and not history_retry_limit:
+        history_retry_limit = _HISTORY_PREPARATION_RETRY_LIMIT
     return transition("requeue", lambda: _requeue_current_processing_locked(paths, claim, not_before_at,
         preserve_priority=preserve_priority, deferred_reason=deferred_reason, conversation_store=conversation_store,
         preserve_pin_identity=preserve_pin_identity, history_retry_limit=history_retry_limit, lane_deferred=lane_deferred, history_preparation=history_preparation))
@@ -2776,7 +2850,11 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             raise DataCorruptionError("invalid history preparation observation")
         if history_preparation is not None and history_preparation.get("status") == "failed":
             return False
-        exhausted = history_count >= history_retry_limit or not_before_at >= history_first + 30.0
+        if history_preparation is not None:
+            active_delay = min(1.0, 0.1 * 2 ** min(history_count, 4))
+            not_before_at = max(not_before_at or 0.0, time.time() + active_delay)
+        exhausted = (history_count >= history_retry_limit
+                     or not_before_at >= history_first + _HISTORY_PREPARATION_RETRY_SECONDS)
         if exhausted and history_preparation is None:
             return False
         if history_preparation is not None:
@@ -2784,7 +2862,8 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
                 fresh, claim, history_episode, history_preparation, exhausted,
             )
         if exhausted:
-            not_before_at = max(not_before_at, time.time() + 5.0)
+            # 等待记录由历史进度唤醒；不再给调度器制造周期到期请求。
+            not_before_at = 0.0
     retain_recovery_authority = False
     recovery = fresh.get("active_turn_recovery")
     if ((history_retry_limit or lane_deferred) and isinstance(recovery, dict)
@@ -2841,7 +2920,14 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         requeued.pop(key, None)
     if not retain_recovery_authority:
         requeued.pop("runtime_authority", None)
-        requeued.pop("conversation_claim", None)
+        binding = fresh.get("conversation_claim")
+        observed_thread = history_episode.get("thread_id") if history_episode is not None else None
+        if not observed_thread or binding != {
+            "schema_version": "gateway_conversation_claim.v1",
+            "request_id": claim.request_id, "task_id": f"gateway:{claim.request_id}",
+            "thread_id": observed_thread,
+        }:
+            requeued.pop("conversation_claim", None)
     from .request_worker import mark_pending_retry_wait
 
     mark_pending_retry_wait(requeued, claim.path)
