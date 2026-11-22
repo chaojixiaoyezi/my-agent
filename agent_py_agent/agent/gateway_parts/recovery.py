@@ -22,7 +22,7 @@ import math
 import time
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -2709,11 +2709,33 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
             "wait_generation": wait_generation + int(exhausted), "error_code": progress.get("error_code")}
 
 
+def _freeze_history_preparation_owner(payload, progress) -> dict:
+    """以当前已认证的原执行 owner 固定旧文件入口的冷恢复归属。"""
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
+
+    owner_id = progress.get("owner_id")
+    if owner_id is None:
+        return payload
+    try:
+        owner = owner_identity_from_owner_id(owner_id)
+    except (TypeError, ValueError) as error:
+        raise DataCorruptionError("history preparation owner_id is not a canonical owner identity") from error
+    frozen = frozen_request_owner(payload)
+    metadata = payload.get("metadata")
+    ingress = metadata.get(REQUEST_OWNER_KEY) if isinstance(metadata, dict) else None
+    encoded = asdict(owner)
+    if ((frozen is not None and frozen != owner) or (ingress is not None and ingress != encoded)
+            or payload.get("owner_id") not in (None, "", owner_id)):
+        raise DataCorruptionError("history preparation owner differs from original request owner")
+    return dict(payload, **{REQUEST_OWNER_KEY: encoded, "owner_id": owner_id})
+
+
 def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool:
     """只有同一等待代次的已核历史覆盖或确定失败可重新排入原请求。"""
     request_id = pending_path.stem
     if (pending_path != paths.inbox / f"{request_id}.json" or not isinstance(episode_id, str)
-            or not episode_id or not isinstance(proof, dict)):
+            or not episode_id or not isinstance(proof, dict) or proof.get("episode_id") != episode_id):
         return False
     status = proof.get("status")
     required = proof.get("required_revision")
@@ -2725,7 +2747,9 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
     elif status != "failed" or not isinstance(code, str) or not code or len(code) > 128:
         return False
     generation = proof.get("wait_generation")
+    waiting_revision = proof.get("waiting_required_revision")
     if (type(generation) is not int or generation <= 0 or "waiting_required_revision" not in proof
+            or (waiting_revision is not None and not _history_revision_valid(waiting_revision))
             or not proof.get("thread_id")):
         return False
     try:
@@ -2742,7 +2766,7 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
             if (episode.get("schema_version") != _HISTORY_PREPARATION_EPISODE_SCHEMA
                     or episode.get("request_id") != request_id or episode.get("episode_id") != episode_id
                     or episode.get("thread_id") != proof["thread_id"] or episode.get("wait_generation") != generation
-                    or episode.get("required_revision") != proof["waiting_required_revision"]):
+                    or episode.get("required_revision") != waiting_revision):
                 return False
             validated_gateway_request_fingerprint(current, request_id)
             observation = {"status": status, "wait_generation": generation}
@@ -2861,6 +2885,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             history_episode = _history_preparation_episode(
                 fresh, claim, history_episode, history_preparation, exhausted,
             )
+            fresh = _freeze_history_preparation_owner(fresh, history_preparation)
         if exhausted:
             # 等待记录由历史进度唤醒；不再给调度器制造周期到期请求。
             not_before_at = 0.0

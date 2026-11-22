@@ -161,7 +161,7 @@ def test_provider_episode_admission_does_not_start_budget_and_success_clears_exa
 
 
 def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(tmp_path):
-    _, paths, first = _claim(tmp_path)
+    agent, paths, first = _claim(tmp_path)
     rid = first.request_id
     source = read_json_file(first.path)
     first_deferred_at = time.time() - 45
@@ -172,7 +172,8 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     transition = GatewayActiveTurnTransition(first.path, rid, first.execution_attempt_id)
     required = [None, [1, 2, 3, 4, 5, 6]]
     progress = {"status": "running", "thread_id": "thread-a", "required_revision": required,
-                "error_code": "GATEWAY_HISTORY_PREPARATION_PENDING"}
+                "error_code": "GATEWAY_HISTORY_PREPARATION_PENDING",
+                "owner_id": agent.home_paths.owner_id}
     now = time.time()
     assert requeue_current_processing_request(paths, first, transition, preserve_priority=True,
                                                history_preparation=progress)
@@ -181,12 +182,14 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
     assert payload["not_before_at"] == 0.0
     assert payload["history_preparation_first_deferred_at"] == first_deferred_at
     assert payload["conversation_claim"] == conversation_claim
+    assert payload["owner_id"] == agent.home_paths.owner_id
+    assert payload["host_request_owner.v1"] == {"provider": "local", "owner_kind": "main", "owner_id": "main"}
     episode = payload["history_preparation_episode"]
     assert episode["status"] == "waiting" and episode["wait_generation"] == 1
     assert claim_request(paths, pending) is None
     assert claim_request(paths, pending, claim_mode="inline_direct") is None
     proof = dict(progress, status="ready", covered_revision=required, waiting_required_revision=required,
-                 wait_generation=episode["wait_generation"])
+                 wait_generation=episode["wait_generation"], episode_id=episode["episode_id"])
     assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
                                          proof=dict(proof, covered_revision=[None, None]))
     assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
@@ -292,7 +295,7 @@ def test_history_waiting_remains_cancellable_without_rearm_after_restart(tmp_pat
         write_json_file_atomic(pending, cancelled)
     episode = waiting["history_preparation_episode"]
     proof = dict(progress, status="ready", waiting_required_revision=required, covered_revision=required,
-                 wait_generation=episode["wait_generation"])
+                 wait_generation=episode["wait_generation"], episode_id=episode["episode_id"])
     assert not rearm_history_preparation(reopened, pending, episode_id=episode["episode_id"], proof=proof)
     assert claim_request(reopened, pending) is None
     response = read_json_file(reopened.terminal / pending.name)["terminal_response"]
