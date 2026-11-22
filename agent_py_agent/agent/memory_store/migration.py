@@ -630,8 +630,8 @@ class _MigrationLegacyProjectionMixin:
                     with locked_json_path(target):
                         restore_private_capped_jsonl_snapshot_unlocked(target, raw)
                         if backup_info is not None:
-                            os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns),
-                                     follow_symlinks=False)
+                            options = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+                            os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns), **options)
                 elif backup is None:
                     target.unlink(missing_ok=True)
                 else:
