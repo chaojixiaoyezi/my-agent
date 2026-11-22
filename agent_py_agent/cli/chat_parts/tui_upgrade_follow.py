@@ -188,7 +188,7 @@ def _restore_original_tty() -> None:
     except ImportError:
         return
     try:
-        termios.tcsetattr(sys.__stdin__.fileno(), termios.TCSANOW, attrs)
+        termios.tcsetattr(sys.__stdin__.fileno(), termios.TCSAFLUSH, attrs)
     except (termios.error, OSError, ValueError, AttributeError):
         pass
 
