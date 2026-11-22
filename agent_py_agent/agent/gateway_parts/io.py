@@ -94,6 +94,7 @@ class GatewayJsonReadReport:
     # LLM: 取锁失败（身份核对重试耗尽、取锁被打断）是暂时竞争，不是数据损坏：单独置位，供调用方
     #   按“可重试的锁失败”处理；不读它、只看 load_error 的调用方行为保持原样。
     lock_busy: bool = False
+    durability_pending: bool = False
 
 
 # LLM: Gateway 指纹包含 owner、会话、提示、任务及不可变媒体引用等执行选项，不含可变租约/状态/投影；以调用方文件名 ID 覆盖正文别名，修改须联查幂等入队。
@@ -149,6 +150,7 @@ def write_json_file(path: Path, payload: dict) -> None:
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
 def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
+    durability: str = "",
 ) -> None:
     check_io_deadline(deadline)
     require_schema_generation(payload)
@@ -175,6 +177,10 @@ def write_json_file_atomic(
         _mark_gateway_request_started()
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
+        if durability:
+            from .durable_commit import durable_writer_options
+
+            options.update(durable_writer_options(durability))
         write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
 
 
@@ -1540,8 +1546,10 @@ def gateway_queue_ages(paths: GatewayPaths) -> dict[str, float]:
 # 函数用途: 把一个 Gateway 请求写进 inbox 队列并返回目标路径（仅本人可读写）。
 def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
     request_id = str(payload["id"])
+    from .durable_commit import durable_writer_options
+
     target = paths.inbox / f"{request_id}.json"
-    write_private_json_file_atomic_no_newline(target, payload, sort_keys=True)
+    write_private_json_file_atomic_no_newline(target, payload, sort_keys=True, **durable_writer_options("admission"))
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)

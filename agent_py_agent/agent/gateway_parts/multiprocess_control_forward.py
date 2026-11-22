@@ -81,7 +81,7 @@ def prepare_coordinator_remote_control(source, receipt, expected_raw):
                     materialize_coordinator_owner_home(source.control.home_root, source.owner)
                     source.require_current()
                 write_private_json_file_atomic_no_newline_unlocked(path, forwarded.to_dict(),
-                    sort_keys=True, deadline=source.deadline)
+                    sort_keys=True, deadline=source.deadline, durable=True)
                 results.append(forwarded)
 
     decision = source.controller.launch_owner_writer(owner_digest(source.owner), commit)

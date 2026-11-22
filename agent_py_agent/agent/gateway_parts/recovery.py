@@ -825,12 +825,23 @@ def mark_gateway_terminal_projection_complete(
             f"gateway terminal response projection is incomplete: {selected}"
         )
     marker = _terminal_projection_marker_path(paths, selected)
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+
+    token = canonical_report.payload.get(TERMINAL_COMMIT_TOKEN)
+    previous = read_json_file_report(marker).payload
+    if token and previous.get(TERMINAL_COMMIT_TOKEN) != token:
+        with gateway_turn_transition(paths, selected):
+            fresh = read_json_file_report(canonical).payload
+            if fresh.get(TERMINAL_COMMIT_TOKEN) != token:
+                raise DataCorruptionError("原终态持久确认代次发生变化")
+            _confirm_terminal_durability(canonical, fresh)
+            previous = read_json_file_report(marker).payload
     if settlement_pending is None:
-        # 旧无字段标记沿原Count0合同；已有未结事实不能被展示发布清掉。
-        settlement_pending = read_json_file_report(marker).payload.get("settlement_pending", False) is not False
+        settlement_pending = previous.get("settlement_pending", False) is not False
     write_json_file_atomic(
         marker,
         {
+            **({TERMINAL_COMMIT_TOKEN: token} if token else {}),
             "schema_version": _TERMINAL_PROJECTION_MARKER_SCHEMA,
             "display_derivation_version": 1,
             "request_id": selected,
@@ -1705,6 +1716,27 @@ def _archive_gateway_request(path: Path, target_dir: Path) -> Path:
     return target
 
 
+def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool = False) -> None:
+    from .durable_commit import (
+        TERMINAL_COMMIT_TOKEN,
+        reaffirm_durable_commit,
+        terminal_confirmation_path,
+    )
+
+    token = payload.get(TERMINAL_COMMIT_TOKEN)
+    if not token or not canonical.is_file():
+        return
+    marker = terminal_confirmation_path(canonical)
+    old = read_json_snapshot(marker, context="gateway.terminal_durability.confirmation")
+    if old.load_error is not None:
+        raise OSError("原终态持久确认不可读取")
+    if old.payload.get(TERMINAL_COMMIT_TOKEN) == token:
+        return
+    if not synced:
+        reaffirm_durable_commit(canonical, "terminal")
+    write_json_file_atomic(marker, {**old.payload, "request_id": canonical.stem, TERMINAL_COMMIT_TOKEN: token})
+
+
 # LLM: A Gateway request has exactly one canonical terminal file named by request id. Replays may
 # retire an identical processing copy, but conflicting terminal outcomes fail closed without suffixes.
 # 函数用途: 原子提交唯一终态归档，并修复 done/failed 展示投影。
@@ -1715,6 +1747,7 @@ def _commit_gateway_terminal_request(
     request_id: str,
     terminal_payload: dict,
 ) -> Path:
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .response_renderer import project_gateway_terminal_display
 
     display_source = terminal_payload
@@ -1732,6 +1765,7 @@ def _commit_gateway_terminal_request(
         ):
             raise RuntimeError(f"conflicting gateway terminal outcome: {request_id}")
         display_source = existing_report.payload
+        _confirm_terminal_durability(canonical, display_source)
         if path.exists() and path != canonical:
             hot_report = read_json_file_report(
                 path,
@@ -1754,7 +1788,12 @@ def _commit_gateway_terminal_request(
         # Commit the complete terminal authority before retiring the mutable
         # processing record. A crash can leave both files, but never leaves a
         # completed answer only inside a record that recovery may requeue.
-        write_json_file_atomic(canonical, project_gateway_terminal_display(terminal_payload))
+        import uuid
+
+        display_source = project_gateway_terminal_display(terminal_payload)
+        display_source[TERMINAL_COMMIT_TOKEN] = uuid.uuid4().hex
+        write_json_file_atomic(canonical, display_source, durability="terminal")
+        _confirm_terminal_durability(canonical, display_source, synced=True)
         if path.exists() and path != canonical:
             path.unlink()
             release_moved_lock_sidecar(path)
@@ -2079,7 +2118,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         # Seal the full provider result in the hot record before any
         # cross-ledger settlement. Startup recovery recognizes this schema
         # and can finish the commit without invoking the model again.
-        write_json_file_atomic(path, terminal_payload)
+        write_json_file_atomic(path, terminal_payload, durability="state")
     else:
         assert request_report is not None
         if request_report.load_error is not None or not request_report.payload:
@@ -2091,7 +2130,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
     ):
         terminal_payload = _terminal_gateway_request_payload(turn_id, terminal_payload, terminal_response)
     if terminal_response is not None and path.is_file():
-        write_json_file_atomic(path, terminal_payload)
+        write_json_file_atomic(path, terminal_payload, durability="state")
     _finish_gateway_conversation_claim(terminal_payload, turn_id, conversation_store)
     archived = _commit_gateway_terminal_request(
         paths,

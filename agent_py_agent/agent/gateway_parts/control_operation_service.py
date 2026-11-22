@@ -848,7 +848,9 @@ def _write_control_operation_json(path, payload, *, model_transaction=None, owne
             raise ValueError("control receipt source binding is invalid")
         owner_management_source.commit_control_receipt(payload)
     elif model_transaction is None:
-        write_json_file_atomic(path, payload)
+        from .durable_commit import control_receipt_durability
+
+        write_json_file_atomic(path, payload, durability=control_receipt_durability(payload))
     else:
         from .multiprocess_local_control import _write_original_control_receipt
 
@@ -1099,7 +1101,7 @@ def _reconcile_control_operation_locked(
         error={},
         updated_at=time.time(),
     )
-    write_json_file_atomic(gateway_control_operation_path(paths, receipt.operation_id), updated.to_dict())
+    _write_control_operation_json(gateway_control_operation_path(paths, receipt.operation_id), updated.to_dict())
     return updated
 
 
@@ -1173,7 +1175,7 @@ def _load_or_prepare_control_operation_locked(
         return forwarded
     with local_control_operation_scope(agent, paths, receipt) as source:
         if source is None:
-            write_json_file_atomic(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
+            _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
         else:
             _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict(),
                                           owner_management_source=source)

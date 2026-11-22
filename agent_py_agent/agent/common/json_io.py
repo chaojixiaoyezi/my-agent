@@ -524,9 +524,12 @@ def write_private_json_file_atomic_unlocked(path: Path, payload: object, *, sort
 # LLM: 少数既有入口（Gateway 队列文件）原来不带尾换行；要把它们改成私有写又不改内容，
 #   就需要一个不带尾换行的私有变体。缩进、sort_keys 与调用方原实现一致。
 # 函数用途: 以仅本人可读写的权限原子替换一个 JSON 文件，且不加尾换行（自取锁）。
-def write_private_json_file_atomic_no_newline(path: Path, payload: object, *, sort_keys: bool = True) -> None:
+def write_private_json_file_atomic_no_newline(
+    path: Path, payload: object, *, sort_keys: bool = True, durable: bool = False, commit_barrier=None,
+) -> None:
+    options = {"durable": durable, "commit_barrier": commit_barrier} if durable else {}
     with _locked_json_path(path):
-        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys)
+        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
 
 
 # LLM: 无尾换行私有 JSON 的规范序列化。内容去重（gateway_parts/io.update_json_file_atomic）必须用
@@ -541,12 +544,15 @@ def serialize_private_json_no_newline(payload: object, *, sort_keys: bool = True
 # 函数用途: 原子替换无尾换行私有JSON，固定C事务失败不sleep或重投；普通调用仍保原策略。
 def write_private_json_file_atomic_no_newline_unlocked(
     path: Path, payload: object, *, sort_keys: bool = True, deadline: float | None = None,
-    replace_once: bool = False,
+    replace_once: bool = False, durable: bool = False, commit_barrier=None,
 ) -> None:
     check_io_deadline(deadline)
     content = serialize_private_json_no_newline(payload, sort_keys=sort_keys) if deadline is not None else None
     check_io_deadline(deadline)
-    ensure_private_dir(path.parent)
+    if durable:
+        ensure_durable_private_dir(path.parent)
+    else:
+        ensure_private_dir(path.parent)
     check_io_deadline(deadline)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -556,11 +562,18 @@ def write_private_json_file_atomic_no_newline_unlocked(
             check_io_deadline(deadline)
             handle.write(_encode_text(content if deadline is not None
                                       else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
         if replace_once:
             options["replace_once"] = True
         _replace_with_retry(tmp, path, keep_mode=False, **options)
+        if durable:
+            _sync_parent_directory(path)
+            if commit_barrier is not None:
+                commit_barrier(path)
     finally:
         _unlink_tmp_file(tmp)
 
@@ -1286,6 +1299,18 @@ def _sync_parent_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def ensure_durable_private_dir(directory: Path) -> None:
+    """确保新建目录链逐层同步，既有目录沿原私有约定。"""
+    missing = []
+    current = directory
+    while not current.exists() and not current.is_symlink() and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    ensure_private_dir(directory)
+    for created in reversed(missing):
+        _sync_parent_directory(created)
 
 
 # LLM: 所有原子写（JSON、JSONL 账本、文本）都经这里替换；替换前先让临时文件带上目标原来的权限位，
