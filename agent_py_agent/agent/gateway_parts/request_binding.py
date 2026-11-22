@@ -92,10 +92,26 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
         accepted = current.get("created_at") or current.get("submitted_at")
         result.setdefault("accepted_at", float(accepted) if accepted else None)
         result.setdefault(stage, observed)
+        first_claimed = current.get("first_claimed_at")
+        current_claimed = current.get("lease_started_at")
+        current_ready = current.get("attempt_ready_at")
+        if type(first_claimed) in (int, float) and first_claimed > 0:
+            result.setdefault("first_claimed_at", first_claimed)
+        if type(current_claimed) in (int, float) and current_claimed > 0:
+            result.setdefault("attempt_claimed_at", current_claimed)
+        if type(current_ready) in (int, float) and current_ready > 0:
+            result.setdefault("attempt_ready_at", current_ready)
         for key, value in ingress.items():
             result.setdefault(key, value)
+        queue_start, queue_end = (
+            ("attempt_ready_at", "attempt_claimed_at")
+            if "attempt_ready_at" in result else ("accepted_at", "dispatched_at")
+        )
         for key, start, end in (("adapter_to_accept_ms", "adapter_received_at", "accepted_at"),
-                                ("queue_wait_ms", "accepted_at", "dispatched_at"),
+                                ("queue_wait_ms", queue_start, queue_end),
+                                ("first_claim_wait_ms", "accepted_at", "first_claimed_at"),
+                                ("request_age_at_claim_ms", "accepted_at", "attempt_claimed_at"),
+                                ("attempt_claim_to_dispatch_ms", "attempt_claimed_at", "dispatched_at"),
                                 ("agent_init_ms", "dispatched_at", "owner_agent_ready_at"),
                                 ("lock_wait_ms", "lock_wait_started_at", "lock_acquired_at")):
             if result.get(start) is not None and result.get(end) is not None:
@@ -721,7 +737,11 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
         context.request_path, request_id, context.request,
         str(context.request.get("execution_attempt_id") or "").strip() or request_id,
     ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch)
-    from .request_worker import gateway_conversation_execution_identity
+    from .request_worker import (
+        gateway_conversation_execution_identity,
+        request_conversation_key,
+        request_user_key,
+    )
 
     execution_identity = gateway_conversation_execution_identity(context.request)
     config = getattr(agent, "config", None)
@@ -746,7 +766,10 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
             interrupt_check=is_interrupted,
             runtime_facts={"execution_source": "gateway", "request_id": request_id},
             recover_same_task_only=True,
-            acquire_transition=partial(_pinned_lane_acquire, transition, thread_id, execution_identity),
+            acquire_transition=partial(
+                _pinned_lane_acquire, transition, thread_id, execution_identity,
+                expected_scope=(request_user_key(context.request), request_conversation_key(context.request)),
+            ),
             carries_user_input=True,
             wait_seconds=GATEWAY_CLAIM_WAIT_SECONDS,
             on_refused=partial(_gateway_lane_refused, context, thread_id),
@@ -758,13 +781,37 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
 # LLM: 领取仍在原请求 T 内经 GatewayActiveTurnTransition 核对精确代次；成功后才把会话钉给本请求（内存提示，
 #   权威仍是 claim 文件），后继在本请求终态前只能留在 inbox，不占准入名额。
 # 函数用途: 领取会话车道并在成功后登记会话钉住。
-def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, phase: str, operation):
-    from .request_worker import gateway_conversation_execution_identity, pin_gateway_conversation
+def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, phase: str, operation,
+                         *, expected_scope: tuple[str, str]):
+    from .request_worker import (
+        gateway_conversation_execution_identity,
+        pin_gateway_conversation,
+        request_conversation_key,
+        request_user_key,
+    )
 
     with transition.scope(phase) as fresh:
         if gateway_conversation_execution_identity(fresh) != expected_identity:
             raise InterruptedError("Gateway 执行车道的请求代次已变化。")
-        claim = operation()
+        predecessor = gateway_runtime_recovery_predecessor(fresh, transition.request_id)
+        binding = fresh.get("conversation_claim")
+        outcome = fresh.get("execution_outcome")
+        if (predecessor and not (isinstance(outcome, dict) and outcome.get("status") == "unknown")
+                and (request_user_key(fresh), request_conversation_key(fresh)) == expected_scope
+                and predecessor["lease_epoch"] < expected_identity["lease_epoch"]
+                and predecessor["execution_attempt_id"] != expected_identity["execution_attempt_id"]
+                and isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
+                and binding.get("request_id") == transition.request_id
+                and binding.get("task_id") == f"gateway:{transition.request_id}"
+                and binding.get("thread_id") == thread_id):
+            claim = operation(claim_transfer={
+                "request_id": transition.request_id,
+                "thread_id": thread_id,
+                "predecessor": predecessor,
+                "successor": expected_identity,
+            })
+        else:
+            claim = operation()
         if claim is not None:
             pin_gateway_conversation(fresh, transition.request_id, thread_id=thread_id)
         return claim
