@@ -1,0 +1,181 @@
+"""K01：真实候选在普通饱和时仍留两类预留，物理失败与退出能退票。"""
+
+import os
+import sqlite3
+from contextlib import ExitStack
+from pathlib import Path
+from threading import Event, Thread
+
+import pytest
+
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    close_runtime_connection,
+    guarded_runtime_connect,
+)
+
+_WAIT = 15
+
+
+def _open(path, factory=sqlite3.Connection):
+    return guarded_runtime_connect(path, lambda: sqlite3.connect(path, factory=factory))
+
+
+def _lanes():
+    return sqlite_pool.connection_budget_snapshot()["fds"]["sqlite_by_lane"]
+
+
+def test_sqlite_physical_budget_keeps_separate_renewal_and_control(monkeypatch, tmp_path):
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "db.sqlite"
+    before = _lanes()
+    with ExitStack() as close:
+        conn = _open(path)
+        close.callback(close_runtime_connection, conn)
+        conn.execute("create table evidence (value integer)")
+        conn.commit()
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+            _open(path)
+        for lane in ("renewal", "control"):
+            with sqlite_pool.sqlite_capacity_class(lane):
+                reserved = _open(path)
+                close.callback(close_runtime_connection, reserved)
+                assert reserved.execute("select count(*) from evidence").fetchone() == (0,)
+                with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+                    _open(path)
+        assert _lanes() == {lane: before[lane] + 1 for lane in before}
+        assert conn.execute("select count(*) from evidence").fetchone() == (0,)
+    assert _lanes() == before
+
+
+def test_opening_reserves_before_factory_and_rolls_back_on_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "db.sqlite"
+    opened, release = Event(), Event()
+    expected = RuntimeError("controlled init failure")
+    failures = []
+
+    def factory():
+        opened.set()
+        release.wait()
+        raise expected
+
+    def first():
+        try:
+            guarded_runtime_connect(path, factory)
+        except BaseException as error:
+            failures.append(error)
+
+    worker = Thread(target=first)
+    worker.start()
+    try:
+        assert opened.wait(_WAIT)
+        fds = sqlite_pool.connection_budget_snapshot()["fds"]
+        assert fds["pending_open_fds"] >= sqlite_pool.SQLITE_FDS_PER_CONNECTION_COUNT
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+            guarded_runtime_connect(path, lambda: pytest.fail("capacity rejection must precede physical open"))
+    finally:
+        release.set()
+        worker.join(_WAIT)
+    assert not worker.is_alive() and failures == [expected]
+    assert sqlite_pool.connection_budget_snapshot()["fds"]["pending_open_fds"] == 0
+    close_runtime_connection(_open(path))
+
+
+def test_failed_physical_close_retains_capacity_until_original_confirmation(monkeypatch, tmp_path):
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "db.sqlite"
+    may_close = Event()
+
+    class CloseBlocked(sqlite3.Connection):
+        def close(self):
+            if not may_close.is_set():
+                raise sqlite3.OperationalError("controlled close failure")
+            super().close()
+
+    conn = _open(path, CloseBlocked)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="controlled close"):
+            close_runtime_connection(conn)
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+            _open(path)
+        assert conn.execute("select 1").fetchone() == (1,)
+    finally:
+        may_close.set()
+        close_runtime_connection(conn)
+    close_runtime_connection(_open(path))
+
+
+def test_real_pipe_pressure_preserves_both_fd_reserves(monkeypatch, tmp_path):
+    resource = pytest.importorskip("resource")
+    initial = sqlite_pool.connection_budget_snapshot()["fds"]
+    if initial["total"] is None:
+        pytest.skip("host has no actual FD enumeration")
+    old_soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    low = initial["total"] + 28
+    if hard != resource.RLIM_INFINITY and hard < low:
+        pytest.skip("test process cannot set its own FD limit")
+    monkeypatch.setattr(sqlite_pool, "SQLITE_FD_RESERVE_COUNT", 16)
+    monkeypatch.setattr(sqlite_pool, "FD_SAMPLE_INTERVAL_SECONDS", 0)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (low, hard))
+    try:
+        with ExitStack() as close:
+            for _ in range(7):
+                for fd in os.pipe():
+                    close.callback(os.close, fd)
+            with pytest.raises(RuntimeDatabaseDeferred, match="fd_reserve_exhausted"):
+                _open(tmp_path / "ordinary.sqlite")
+            for lane in ("renewal", "control"):
+                with sqlite_pool.sqlite_capacity_class(lane):
+                    conn = _open(tmp_path / f"{lane}.sqlite")
+                    close.callback(close_runtime_connection, conn)
+                    assert conn.execute("select 1").fetchone() == (1,)
+            assert sqlite_pool.connection_budget_snapshot()["fds"]["total"] <= low
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (old_soft, hard))
+    assert sqlite_pool.connection_budget_snapshot()["fds"]["total"] == initial["total"]
+
+
+def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch):
+    target = os.environ.get("ASTRA_K01_REAL_POSTGRES")
+    if not target:
+        pytest.skip("explicit isolated PostgreSQL K01 endpoint is required")
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+
+    from agent_py_agent.agent import storage_backend
+
+    url = sqlalchemy.make_url(target)
+    assert Path(url.query["host"]).is_dir() and url.query["port"] == "55491"
+    monkeypatch.setattr(storage_backend, "POSTGRES_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(storage_backend, "POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOL_IDLE_TIMEOUT_SECONDS", 0)
+    pools = [storage_backend.StorageBackend(
+        url.set(query={**url.query, "application_name": f"k01-{index}"}).render_as_string(hide_password=False),
+    ) for index in range(3)]
+    try:
+        with ExitStack() as close:
+            first = close.enter_context(pools[0].begin())
+            pid = first.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one()
+            with pytest.raises(RuntimeDatabaseDeferred, match="postgres_connection_capacity"):
+                pools[1].table_names()
+            reservations = []
+            for index, lane in enumerate(("renewal", "control"), 1):
+                with sqlite_pool.sqlite_capacity_class(lane):
+                    reserved = close.enter_context(pools[index].connect())
+                    reservations.append(reserved.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one())
+            assert len(set(reservations + [pid])) == 3
+            [snapshot] = [row for row in sqlite_pool.connection_budget_snapshot()["pools"].values()
+                          if row["backend"] == "postgres"]
+            assert snapshot["in_use"] == 3 and snapshot["idle"] == 0 and len(snapshot["engines"]) == 3
+            assert sqlite_pool.retire_idle_connections() == 0
+            assert first.execute(sqlalchemy.text("select pg_backend_pid()")).scalar_one() == pid
+        [snapshot] = [row for row in sqlite_pool.connection_budget_snapshot()["pools"].values()
+                      if row["backend"] == "postgres"]
+        assert snapshot["in_use"] == 0 and snapshot["idle"] == 1
+        assert sqlite_pool.retire_idle_connections() == 1
+        assert pools[1].scalar("select 1") == 1
+    finally:
+        for backend in pools:
+            backend.dispose()
