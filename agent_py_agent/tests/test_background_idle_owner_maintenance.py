@@ -254,3 +254,42 @@ def test_gateway_tick_reads_live_idle_disable_before_opening_quota(tmp_path, mon
     monkeypatch.setattr(BackgroundAgentQuota, "maintenance_active_page", refuse)
     _tick(host, now=200_000)
     assert not BackgroundAgentQuota(BackgroundAgentService(host)).path.exists()
+
+
+def test_owner_policy_scan_cache_is_retained_but_does_not_evict_other_scope(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import background_idle_maintenance as idle
+
+    first = _host(ensure_my_agent_home(tmp_path / "first"), 24)
+    second = _host(ensure_my_agent_home(tmp_path / "second"), 24)
+    _tracked(first, ["first"])
+    _tracked(second, ["second"])
+    attempted = []
+    monkeypatch.setattr(idle, "_POLICY_CACHE_OWNERS", 1)
+    monkeypatch.setattr(idle, "_POLICY_CACHES", {})
+
+    def observe(host, thread_id, *, now, report, commit_transition=None):
+        attempted.append((thread_id, host.idle_policy_evidence_cache))
+        if len(attempted) == 1:
+            report({"scan_pending": True, "reason": "idle_policy_scan_pending"})
+        return False
+
+    monkeypatch.setattr(lifecycle, "retire_idle_background_identity", observe, raising=False)
+
+    def step(host, prior):
+        for _ in range(8):
+            result = idle.maintain_background_idle_page(host.home_paths, host.config, prior, now=200_000)
+            if "task_projection" not in result or "unavailable_reason" in result:
+                return result
+            prior = result
+        pytest.fail("task projection did not complete")
+
+    pending = step(first, {})
+    assert pending["pending_thread"] == "first"
+    busy = step(second, {})
+    assert busy["pending"] and busy["unavailable_reason"] == "BACKGROUND_AGENT_IDLE_POLICY_SCAN_CAPACITY"
+    assert [thread for thread, _ in attempted] == ["first"]
+    assert not step(first, pending)["pending"]
+    assert not step(second, busy)["pending"]
+    assert [thread for thread, _ in attempted] == ["first", "first", "second"]
+    assert attempted[0][1] is attempted[1][1]
+    assert attempted[0][1] is not attempted[2][1]

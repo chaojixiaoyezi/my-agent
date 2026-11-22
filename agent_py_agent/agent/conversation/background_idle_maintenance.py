@@ -4,12 +4,44 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import time
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 from ..runtime_errors import RecoverableRuntimeError
 
 _PAGE_SIZE = 8
+# 每份只保存当前 owner 的有限策略来源。已在分页的证明不被新 owner 挤出。
+_POLICY_CACHE_OWNERS = 16
+_POLICY_CACHE_LOCK = Lock()
+_POLICY_CACHES = {}
+
+
+def _policy_cache_for(host):
+    from .background_idle_policy_evidence import IdlePolicyEvidenceCache
+
+    key = host.home_paths.owner_home_dir
+    now = time.monotonic()
+    interval = getattr(host.config, "owner_maintenance_scan_interval_seconds", 0)
+    lifetime = max(3600, 3 * interval) if type(interval) in (int, float) and math.isfinite(interval) else 3600
+    with _POLICY_CACHE_LOCK:
+        for owner, (_, expires) in tuple(_POLICY_CACHES.items()):
+            if now >= expires:
+                del _POLICY_CACHES[owner]
+        prior = _POLICY_CACHES.get(key)
+        if prior is None and len(_POLICY_CACHES) >= _POLICY_CACHE_OWNERS:
+            return None
+        cache = prior[0] if prior is not None else IdlePolicyEvidenceCache()
+        _POLICY_CACHES[key] = cache, now + lifetime
+    return cache
+
+
+def _release_policy_cache(home, cache=None):
+    with _POLICY_CACHE_LOCK:
+        prior = _POLICY_CACHES.get(home.owner_home_dir)
+        if prior is not None and (cache is None or prior[0] is cache):
+            del _POLICY_CACHES[home.owner_home_dir]
 
 
 def _idle_config_hours(config):
@@ -75,12 +107,14 @@ def maintain_background_idle_page(home, config, prior, *, now, commit_transition
     """只保留规范身份定位续点，逐候选交原 retire 入口复核和提交。"""
     try:
         if not _idle_config_hours(config) or not home.owner_id:
+            _release_policy_cache(home)
             return None
         host = _idle_host(home, config)
         if not host.conversation_store.storage.threads_dir.is_dir():
             return None
     except (OSError, ValueError, RecoverableRuntimeError) as error:
-        return {**prior, "pending": False, "unavailable": type(error).__name__}
+        return {**prior, "pending": False, "unavailable": 1,
+                "unavailable_reason": getattr(error, "error_code", type(error).__name__)}
 
     from ..memory_store.retention_scan_budget import RetentionScanBudget
     from .background_team_lifecycle import retire_idle_background_identity
@@ -104,23 +138,36 @@ def maintain_background_idle_page(home, config, prior, *, now, commit_transition
             if tasks["coverage"] != "complete":
                 return {**prior, "pending": True, "task_projection": tasks}
     except (OSError, sqlite3.Error, ValueError, RecoverableRuntimeError) as error:
-        return {**prior, "pending": False, "unavailable": type(error).__name__}
+        return {**prior, "pending": False, "unavailable": 1,
+                "unavailable_reason": getattr(error, "error_code", type(error).__name__)}
 
+    cache = _policy_cache_for(host) if candidates else None
+    if candidates and cache is None:
+        return {**prior, "pending": True, "unavailable": 1,
+                "unavailable_reason": "BACKGROUND_AGENT_IDLE_POLICY_SCAN_CAPACITY"}
+    host.idle_policy_evidence_cache = cache
     retired = unavailable = 0
     pending_thread = ""
     pending_reason = ""
-    for identifier in candidates:
-        evidence = {}
-
-        try:
-            retired += bool(retire_idle_background_identity(
-                host, identifier, now=now, report=evidence.update, commit_transition=commit_transition,
-            ))
-        except (OSError, sqlite3.Error, ValueError, RecoverableRuntimeError):
-            # 坏引用只保留自己的状态。当前页的其他身份仍能经过正式核验。
-            unavailable += 1
-        if not pending_thread and evidence.get("scan_pending") is True:
-            pending_thread, pending_reason = identifier, evidence.get("reason", "")
+    policy_pending = False
+    try:
+        for identifier in candidates:
+            evidence = {}
+            try:
+                retired += bool(retire_idle_background_identity(
+                    host, identifier, now=now, report=evidence.update, commit_transition=commit_transition,
+                ))
+            except (OSError, sqlite3.Error, ValueError, RecoverableRuntimeError):
+                # 坏引用只保留自己的状态。当前页的其他身份仍能经过正式核验。
+                unavailable += 1
+            if evidence.get("scan_pending") is True:
+                reason = evidence.get("reason", "")
+                policy_pending |= reason == "idle_policy_scan_pending"
+                if not pending_thread:
+                    pending_thread, pending_reason = identifier, reason
+    finally:
+        if not policy_pending:
+            _release_policy_cache(home, cache)
     page_done = not (after or more)
     return {"after_thread": after, "legacy_cursor": legacy, "candidate_page_done": page_done,
             "pending_thread": pending_thread, "pending_reason": pending_reason,
