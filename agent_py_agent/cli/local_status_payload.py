@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ..agent.startup_recovery import is_recent_board_item
+from ..agent.subagents.reports import is_recent_board_item
 
 # 子代理看板里 goal 文本预览最多 180 字符
 _SUBAGENT_GOAL_PREVIEW_CHARS = 180

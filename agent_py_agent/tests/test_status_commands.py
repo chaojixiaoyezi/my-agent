@@ -720,3 +720,17 @@ def test_status_portable_queue_scan_refuses_parent_symlink(tmp_path, capsys, mon
     assert result["gateway"]["archive_request_counts"]["responses"] == 1
     pending = result["coverage"]["gateway_queues"]["queues"]["pending"]
     assert pending["load_error"]["error_type"] == "NoFollowPathError"
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_status_renders_without_importing_startup_recovery(tmp_path, capsys, monkeypatch, json_mode):
+    import sys
+
+    args, _, _ = _status_fixture(tmp_path, json_mode=json_mode)
+    monkeypatch.setitem(sys.modules, "agent_py_agent.agent.startup_recovery", None)
+    monkeypatch.setitem(sys.modules, "agent_py_agent.cli.shared_progress", None)
+    output = _status_body(args, capsys)
+    if json_mode:
+        assert output["gateway"]["status"] == "stopped"
+    else:
+        assert "status=stopped" in output

@@ -22,12 +22,11 @@ from .memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from .runtime_errors import runtime_error_report
 from .subagents.manager import SubAgentManager, SubagentRunIndexUnavailable, creation_run_index
 from .subagents.models import SubAgentBoardOptions, TaskStatus, task_status_in
+from .subagents.reports import is_recent_board_item
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
 
-# 启动恢复判定“近期活跃工作”的时间窗秒数（72 小时）；窗口外的不再尝试恢复。
-_ACTIVE_WORK_RECENT_SECONDS = 72 * 60 * 60
 # 恢复简报里任务目标预览的最大字符数；超长截断，保持简报紧凑。
 _RECENT_TASK_GOAL_PREVIEW_CHARS = 160
 
@@ -262,21 +261,6 @@ def _process_cmdline(pid: int) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     return (result.stdout or "").strip()
-
-
-def is_recent_board_item(item, *, now: float) -> bool:
-    progress_age = _float_attr(item, "seconds_since_progress")
-    if progress_age > _ACTIVE_WORK_RECENT_SECONDS:
-        return False
-    updated_at = _float_attr(item, "updated_at")
-    return not updated_at or now - updated_at <= _ACTIVE_WORK_RECENT_SECONDS
-
-
-def _float_attr(item, name: str) -> float:
-    try:
-        return float(getattr(item, name, 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
 
 
 def _task_goal_preview(goal: object) -> str:

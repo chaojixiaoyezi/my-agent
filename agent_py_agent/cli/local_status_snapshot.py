@@ -368,7 +368,6 @@ def cmd_status(args) -> int:
         build_status_payload,
         resolve_gateway_status,
     )
-    from .local_status_view import StatusPrintContext, print_status_human
 
     agent = make_lightweight_cli_agent_context(args)
     paths = gateway_paths(agent)
@@ -416,6 +415,8 @@ def cmd_status(args) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
     else:
+        from .local_status_view import StatusPrintContext, print_status_human
+
         print_status_human(StatusPrintContext(
             agent, paths, stats, board, timeline, gateway_status, pid, alive, age, None,
             active_counts, archive_counts, payload["suggestions"], gateway.state_error, gateway.heartbeat_error,
