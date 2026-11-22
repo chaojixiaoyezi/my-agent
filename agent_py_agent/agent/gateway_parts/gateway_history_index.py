@@ -12,9 +12,15 @@ import os
 import sqlite3
 import stat
 import time
+from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date
+from itertools import groupby
 from pathlib import Path
+from threading import Condition, Lock
+from weakref import WeakValueDictionary
 
 from ..common.json_io import append_private_jsonl_records, write_private_text_file_atomic
 from ..common.nofollow_fs import (
@@ -23,7 +29,117 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
 )
 from ..memory_archive._storage_dates import _date_key as _day_key
-from .recovery_pending_index import private_projection_connection
+from .recovery_pending_index import maintain_private_projection, private_projection_connection
+
+_SCHEMA_VERSION = 1
+_BATCH_LIMIT = 32
+_BATCH_BYTES = 1024 * 1024
+_BURST_GROUPS = 4
+_BATCH_WAIT = .002
+
+
+@dataclass
+class _Append:
+    request_id: str
+    payload: dict
+    body: str
+    size: int
+    digest: str
+    result: Future[bool] = field(default_factory=Future)
+
+
+class _HistoryWriter:
+    """同一路径同步调用者轮值写入；无常驻线程，无空闲连接。"""
+
+    def __init__(self):
+        self.ready = Condition()
+        self.pending: deque[_Append] = deque()
+        self.active = False
+
+    def submit(self, index: GatewayHistoryIndex, item: _Append) -> bool:
+        with self.ready:
+            self.ready.wait_for(lambda: len(self.pending) < _BATCH_LIMIT)
+            self.pending.append(item)
+            self.ready.notify_all()
+            self.ready.wait_for(
+                lambda: item.result.done() or (not self.active and self.pending[0] is item)
+            )
+            if item.result.done():
+                return item.result.result()
+            self.active = True
+
+        admitted = []
+        settled = []
+        try:
+            with self.ready:
+                self.ready.wait_for(lambda: len(self.pending) == _BATCH_LIMIT, timeout=_BATCH_WAIT)
+                batch = self._take_batch(admitted)
+            remaining = _BURST_GROUPS - 1
+
+            def take_next():
+                nonlocal remaining
+                with self.ready:
+                    if not remaining or not self.pending:
+                        return []
+                    remaining -= 1
+                    return self._take_batch(admitted)
+
+            with index._writer_connection() as conn:
+                index._write_appends(conn, batch, take_next, settled)
+        except BaseException as exc:
+            # 同批记录可能已留下耐久导出责任，未清完的一律由原入口恢复。
+            if not admitted:
+                with self.ready:
+                    self.pending.popleft()
+                raise
+            for entry in admitted[len(settled):]:
+                entry.result.set_exception(exc)
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            with self.ready:
+                for entry, changed in settled:
+                    entry.result.set_result(changed)
+                self.active = False
+                self.ready.notify_all()
+        return item.result.result()
+
+    def _take_batch(self, admitted: list[_Append]) -> list[_Append]:
+        batch = []
+        size = 0
+        while self.pending:
+            entry = self.pending[0]
+            if batch and size + entry.size > _BATCH_BYTES:
+                break
+            batch.append(self.pending.popleft())
+            size += entry.size
+        admitted.extend(batch)
+        self.ready.notify_all()
+        return batch
+
+
+_WRITERS: WeakValueDictionary[str, _HistoryWriter] = WeakValueDictionary()
+_WRITERS_LOCK = Lock()
+
+
+def _reset_writers_after_fork():
+    # daemon 子进程不能沿用父进程的等待队列或线程锁。
+    global _WRITERS, _WRITERS_LOCK
+    _WRITERS, _WRITERS_LOCK = WeakValueDictionary(), Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_writers_after_fork)
+
+
+def _history_writer(path: Path) -> _HistoryWriter:
+    key = str(path.absolute())
+    with _WRITERS_LOCK:
+        writer = _WRITERS.get(key)
+        if writer is None:
+            writer = _HistoryWriter()
+            _WRITERS[key] = writer
+        return writer
 
 
 # LLM: 单根投影只负责历史检索与导出，不产生请求完成事实；调用方仍核canonical。
@@ -36,39 +152,51 @@ class GatewayHistoryIndex:
         self.path = paths.root / "history_index.sqlite3"
         self.transition = paths.root / "history_transitions" / "history.transition"
 
-    # LLM: 保留原history→投影锁序；共享私有父链/叶/侧车拒门，连接逐次关闭，数据库不是权威。
-    # 函数用途: 打开一个私有、事务化的历史投影连接。
     @contextmanager
-    def connection(self):
+    def _writer_connection(self):
         from .io import locked_file_transition
         with locked_file_transition(self.transition), private_projection_connection(self.path) as conn:
             conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=FULL")
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("CREATE TABLE IF NOT EXISTS history (request_id TEXT PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL, origin TEXT NOT NULL, conflict INTEGER NOT NULL DEFAULT 0, export_pending INTEGER NOT NULL DEFAULT 0, export_path TEXT NOT NULL DEFAULT '', export_offset INTEGER NOT NULL DEFAULT 0, export_mode TEXT NOT NULL DEFAULT '')")
-                conn.execute("CREATE INDEX IF NOT EXISTS history_export_pending ON history(export_pending,request_id)")
-                conn.execute("CREATE INDEX IF NOT EXISTS history_export_path ON history(export_path)")
-                conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                conn.execute("CREATE TABLE IF NOT EXISTS migration_errors (line_number INTEGER PRIMARY KEY, context TEXT NOT NULL, reason TEXT NOT NULL)")
-                conn.execute("CREATE TABLE IF NOT EXISTS migration_fragment (singleton INTEGER PRIMARY KEY, body BLOB NOT NULL)")
-                conn.execute("CREATE TABLE IF NOT EXISTS audit_keys (request_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, thread_id TEXT NOT NULL, recorded_at REAL NOT NULL, status TEXT NOT NULL, error_code TEXT NOT NULL, channel TEXT NOT NULL)")
-                conn.execute("CREATE INDEX IF NOT EXISTS audit_owner ON audit_keys(owner_id,request_id)")
-                conn.execute("CREATE INDEX IF NOT EXISTS audit_time_seek ON audit_keys(recorded_at DESC,request_id DESC)")
-                conn.execute("CREATE INDEX IF NOT EXISTS audit_error_seek ON audit_keys(error_code,recorded_at DESC,request_id DESC)")
-                conn.execute("CREATE INDEX IF NOT EXISTS audit_channel_seek ON audit_keys(channel,recorded_at DESC,request_id DESC)")
-                conn.execute("CREATE TABLE IF NOT EXISTS history_publish (request_id TEXT PRIMARY KEY, publish_seq INTEGER NOT NULL)")
-                conn.execute("CREATE INDEX IF NOT EXISTS history_publish_seq ON history_publish(publish_seq,request_id)")
-                if self._meta(conn, "initialized") != "1":
-                    self._initialize(conn)
-                if not self._meta(conn, "append_seq"):
-                    self._initialize_publish(conn)
-                yield conn
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in {0, _SCHEMA_VERSION}:
+                raise ValueError(f"unsupported gateway history schema version: {version}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            if version != _SCHEMA_VERSION:
+                with self._transaction(conn):
+                    self._prepare_schema(conn)
+            yield conn
+
+    @contextmanager
+    def _transaction(self, conn):
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            yield
+
+    @contextmanager
+    def connection(self):
+        with self._writer_connection() as conn, self._transaction(conn):
+            yield conn
+
+    def _prepare_schema(self, conn):
+        conn.execute("CREATE TABLE IF NOT EXISTS history (request_id TEXT PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL, origin TEXT NOT NULL, conflict INTEGER NOT NULL DEFAULT 0, export_pending INTEGER NOT NULL DEFAULT 0, export_path TEXT NOT NULL DEFAULT '', export_offset INTEGER NOT NULL DEFAULT 0, export_mode TEXT NOT NULL DEFAULT '')")
+        conn.execute("DROP INDEX IF EXISTS history_export_pending")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_export_order ON history(export_path,export_offset,request_id) WHERE export_pending=1")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_export_path ON history(export_path)")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS migration_errors (line_number INTEGER PRIMARY KEY, context TEXT NOT NULL, reason TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS migration_fragment (singleton INTEGER PRIMARY KEY, body BLOB NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS audit_keys (request_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, thread_id TEXT NOT NULL, recorded_at REAL NOT NULL, status TEXT NOT NULL, error_code TEXT NOT NULL, channel TEXT NOT NULL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS audit_owner ON audit_keys(owner_id,request_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS audit_time_seek ON audit_keys(recorded_at DESC,request_id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS audit_error_seek ON audit_keys(error_code,recorded_at DESC,request_id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS audit_channel_seek ON audit_keys(channel,recorded_at DESC,request_id DESC)")
+        conn.execute("CREATE TABLE IF NOT EXISTS history_publish (request_id TEXT PRIMARY KEY, publish_seq INTEGER NOT NULL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_publish_seq ON history_publish(publish_seq,request_id)")
+        if self._meta(conn, "initialized") != "1":
+            self._initialize(conn)
+        if not self._meta(conn, "append_seq"):
+            self._initialize_publish(conn)
+        conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
     # LLM: 只取一个元数据键，默认值不代表记录已迁完。
     # 函数用途: 点读持久游标字段。
@@ -143,53 +271,112 @@ class GatewayHistoryIndex:
     def _upgrade_upper(self, conn):
         return int(self._meta(conn, "publish_legacy_upper")) if self._meta(conn, "publish_upgrade_done") != "1" else 0
 
-    # LLM: 每次append在同一历史锁内查一键；旧回填最多128行/256KiB，新写优先于旧行。
-    # 函数用途: 持久更新一个请求并重放它的有界导出，完全相同重放不写。
     def append(self, payload: dict) -> bool:
         request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
         if not request_id:
             raise ValueError("gateway history projection requires request_id")
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        with self.connection() as conn:
-            self._flush_pending(conn)
-            row = conn.execute("SELECT rowid,* FROM history WHERE request_id=?", (request_id,)).fetchone()
-            if row is not None and row["origin"] == "live" and row["digest"] == digest and not row["conflict"]:
-                return False
-            self._migrate_batch(conn)
-            row = conn.execute("SELECT rowid,* FROM history WHERE request_id=?", (request_id,)).fetchone()
-            if row is not None and row["digest"] == digest and not row["conflict"]:
-                return False
-            export_path, offset, mode = self._export_location(conn, row, body)
-            self._publish(conn, request_id, existing_rowid=row["rowid"] if row is not None else None,
-                          upgrade_upper=self._upgrade_upper(conn))
-            conn.execute("INSERT INTO history VALUES (?,?,?,'live',0,1,?,?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body,digest=excluded.digest,origin='live',conflict=0,export_pending=1,export_path=excluded.export_path,export_offset=excluded.export_offset,export_mode=excluded.export_mode",
-                         (request_id, body, digest, export_path, offset, mode))
-            self._audit_key(conn, request_id, payload)
-            # 意图先耐久；导出失败不能让已提交canonical责任消失，也不靠异常猜是否写成。
-            conn.commit()
-            self._flush_pending(conn)
-            return True
+        encoded = body.encode("utf-8")
+        entry = _Append(request_id, payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
+        del encoded
+        return _history_writer(self.path).submit(self, entry)
 
-    # 小热段规则保持不变；之后只stat当天日段，不随历史长度读取或改写旧正文。
-    # 函数用途: 在原历史锁内为本次追加固定日期和准确字节偏移。
-    def _export_location(self, conn, row, body):
-        size = len(body.encode("utf-8")) + 1
-        if row is not None and row["export_path"] == "@history" and self._meta(conn, "compat") == "1":
-            current = self.paths.history.stat().st_size if self.paths.history.exists() else 0
+    def _write_appends(self, conn, batch, take_next, settled):
+        previous = []
+        while batch or previous:
+            staged = []
+            preparing = False
+            try:
+                with self._transaction(conn):
+                    self._flush_pending(conn)
+                    if not batch:
+                        batch = take_next()
+                    if batch:
+                        preparing = True
+                        staged = self._stage_appends(conn, batch)
+            except BaseException:
+                if previous and preparing:
+                    # 下一批失败会回滚合并事务。单独结算前批已发表的导出，再报告新批失败。
+                    with self._transaction(conn):
+                        self._flush_pending(conn)
+                    settled.extend(previous)
+                raise
+            settled.extend(previous)
+            previous = []
+            if not staged:
+                break
+            batch = batch[len(staged):]
+            if any(changed for _, changed in staged):
+                previous = staged
+            else:
+                settled.extend(staged)
+                if not batch:
+                    batch = take_next()
+
+    def _stage_appends(self, conn, batch):
+        offsets = {}
+        staged = []
+        seen = set()
+        migrated = False
+        for entry in batch:
+            request_id = entry.request_id
+            # 同键更新和兼容段整段替换必须先发表前一批，避免覆盖未决责任或移动已预留字节。
+            if request_id in seen:
+                break
+            row = self._history_row(conn, request_id)
+            if row is not None and row["origin"] == "live" and row["digest"] == entry.digest and not row["conflict"]:
+                staged.append((entry, False))
+                seen.add(request_id)
+                continue
+            if not migrated:
+                self._migrate_batch(conn)
+                migrated = True
+                row = self._history_row(conn, request_id)
+            if row is not None and row["digest"] == entry.digest and not row["conflict"]:
+                staged.append((entry, False))
+                seen.add(request_id)
+                continue
+            if offsets and row is not None and row["export_path"] == "@history":
+                break
+            export_path, offset, mode = self._export_location(conn, row, entry.size, offsets)
+            self._stage_export(conn, entry, row, export_path, offset, mode)
+            staged.append((entry, True))
+            seen.add(request_id)
+            if mode == "replace":
+                break
+            offsets[export_path] = offset + entry.size
+        return staged
+
+    def _history_row(self, conn, request_id):
+        return conn.execute("SELECT rowid,* FROM history WHERE request_id=?", (request_id,)).fetchone()
+
+    def _stage_export(self, conn, entry, row, export_path, offset, mode):
+        self._publish(conn, entry.request_id, existing_rowid=row["rowid"] if row is not None else None,
+                      upgrade_upper=self._upgrade_upper(conn))
+        conn.execute("INSERT INTO history VALUES (?,?,?,'live',0,1,?,?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body,digest=excluded.digest,origin='live',conflict=0,export_pending=1,export_path=excluded.export_path,export_offset=excluded.export_offset,export_mode=excluded.export_mode",
+                     (entry.request_id, entry.body, entry.digest, export_path, offset, mode))
+        self._audit_key(conn, entry.request_id, entry.payload)
+
+    def _export_location(self, conn, row, size, offsets):
+        if (row is None or row["export_path"] == "@history") and self._meta(conn, "compat") == "1":
+            current = offsets.get("@history")
+            if current is None:
+                current = self.paths.history.stat().st_size if self.paths.history.exists() else 0
             if current + size <= 256 * 1024:
-                return "@history", 0, "replace"
-        count = int(self._meta(conn, "compat_count", "0"))
-        if row is None and self._meta(conn, "compat") == "1" and count < 128:
-            current = self.paths.history.stat().st_size if self.paths.history.exists() else 0
-            if current + size <= 256 * 1024:
-                self._set_meta(conn, "compat_count", count + 1)
-                return "@history", current, "append"
+                if row is not None and row["export_path"] == "@history":
+                    return "@history", 0, "replace"
+                if row is None:
+                    count = int(self._meta(conn, "compat_count", "0"))
+                    if count < 128:
+                        self._set_meta(conn, "compat_count", count + 1)
+                        return "@history", current, "append"
         export_path = f"history_segments/{_day_key(time.time())}.jsonl"
-        try:
-            offset = (self.paths.root / export_path).stat().st_size
-        except FileNotFoundError:
-            offset = 0
+        offset = offsets.get(export_path)
+        if offset is None:
+            try:
+                offset = (self.paths.root / export_path).stat().st_size
+            except FileNotFoundError:
+                offset = 0
         return export_path, offset, "append"
 
     def _append_daily_export(self, row, payload):
@@ -229,12 +416,46 @@ class GatewayHistoryIndex:
                 os.close(parent)
         append_private_jsonl_records(self.paths.root / row["export_path"], [payload], sort_keys=True)
 
-    # LLM: 单次最多重放一个意图；它成功前不会接纳下一个导出，避免未决队列失控。
-    # 函数用途: 根据已耐久的准确正文恢复一次私有JSONL导出。
     def _flush_pending(self, conn):
-        row = conn.execute("SELECT * FROM history WHERE export_pending=1 ORDER BY request_id LIMIT 1").fetchone()
-        if row is None:
-            return
+        # 顺序沿持久位置，确保同一文件的前缀先于后续意图发表。旧版最多留一个意图。
+        rows = conn.execute("SELECT * FROM history WHERE export_pending=1 "
+                            "ORDER BY export_path,export_offset,request_id LIMIT ?", (_BATCH_LIMIT,)).fetchall()
+        for path, pending in groupby(rows, key=lambda row: row["export_path"]):
+            group = list(pending)
+            if len(group) > 1 and self._append_export_group(path, group):
+                if path == "@history":
+                    self._record_legacy_export(conn)
+                for row in group:
+                    self._clear_export(conn, row)
+            else:
+                for row in group:
+                    self._flush_export(conn, row)
+
+    def _append_export_group(self, path, rows):
+        # 只有连续、尚未写入的尾部可在一次 fsync 中发表。已有前缀或半行仍走精确重放。
+        offset = start = rows[0]["export_offset"]
+        for row in rows:
+            if row["export_mode"] != "append" or row["export_offset"] != offset:
+                return False
+            offset += len(row["body"].encode("utf-8")) + 1
+        target = self.paths.history if path == "@history" else self.paths.root / path
+        try:
+            descriptor = open_readonly_file_beneath(self.paths.root, target.relative_to(self.paths.root).parts)
+        except FileNotFoundError:
+            if start:
+                return False
+        else:
+            with os.fdopen(descriptor, "rb") as handle:
+                if os.fstat(handle.fileno()).st_size != start:
+                    return False
+                if start:
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        return False
+        append_private_jsonl_records(target, [json.loads(row["body"]) for row in rows], sort_keys=True)
+        return True
+
+    def _flush_export(self, conn, row):
         payload = json.loads(row["body"])
         if row["export_path"] != "@history":
             target = self.paths.root / row["export_path"]
@@ -266,7 +487,6 @@ class GatewayHistoryIndex:
                     write_private_text_file_atomic(target, row["body"] + "\n")
                     self._set_meta(conn, "compat", 0)
                     conn.execute("UPDATE history SET export_path=?, export_pending=0 WHERE request_id=? AND digest=?", (str(target.relative_to(self.paths.root)), row["request_id"], row["digest"]))
-                    conn.commit()
                     return
                 append_private_jsonl_records(self.paths.history, [payload], sort_keys=True)
         else:
@@ -285,14 +505,19 @@ class GatewayHistoryIndex:
             retained.append(row["body"])
             write_private_text_file_atomic(self.paths.history, "\n".join(retained) + "\n")
         if row["export_path"] == "@history":
-            identity, size, stamp = self._legacy_source()
-            # 自己完整发表的小段已在唯一键表中；别让下一次no-op重放再迁自己。
-            self._set_meta(conn, "legacy_identity", identity)
-            self._set_meta(conn, "legacy_limit", size)
-            self._set_meta(conn, "legacy_observed_stamp", f"{size}:{stamp}")
-            self._set_meta(conn, "cursor", size)
+            self._record_legacy_export(conn)
+        self._clear_export(conn, row)
+
+    def _record_legacy_export(self, conn):
+        identity, size, stamp = self._legacy_source()
+        # 自己完整发表的小段已在唯一键表中；别让下一次重放再迁自己。
+        self._set_meta(conn, "legacy_identity", identity)
+        self._set_meta(conn, "legacy_limit", size)
+        self._set_meta(conn, "legacy_observed_stamp", f"{size}:{stamp}")
+        self._set_meta(conn, "cursor", size)
+
+    def _clear_export(self, conn, row):
         conn.execute("UPDATE history SET export_pending=0 WHERE request_id=? AND digest=?", (row["request_id"], row["digest"]))
-        conn.commit()
 
     # LLM: 固定预算持久化游标，重开对象/进程仍继续；只迁移原文件，不阻塞新请求。
     # 函数用途: 对旧JSONL执行一次可恢复的有界迁移。
@@ -440,13 +665,18 @@ class GatewayHistoryIndex:
 
     def maintenance_step(self, *, cutoff):
         """原lane的一次写门：先补缺失键，再沿原retention游标执行。"""
-        with self.connection() as conn:
-            if self._meta(conn, "audit_complete") != "1" or self._meta(conn, "publish_backfill_complete") != "1":
-                report = self._backfill_audit_step(conn, limit=1)
-                return {**report, "complete": False}
-            if cutoff is None:
-                return {"items": 0, "bytes": 0, "complete": True, "cursor": 0}
-            return self._prune_history_step(conn, cutoff=cutoff, max_rows=1)
+        with self._writer_connection() as conn:
+            with self._transaction(conn):
+                if self._meta(conn, "audit_complete") != "1" or self._meta(conn, "publish_backfill_complete") != "1":
+                    report = self._backfill_audit_step(conn, limit=1)
+                    return {**report, "complete": False}
+                if cutoff is None:
+                    report = {"items": 0, "bytes": 0, "complete": True, "cursor": 0}
+                else:
+                    report = self._prune_history_step(conn, cutoff=cutoff, max_rows=1)
+            if report["complete"]:
+                report["sqlite_maintenance"] = maintain_private_projection(conn)
+            return report
 
     def audit_page(self, query, *, window_only=False):
         """有界 keyset 只读；游标绑定来源身份、过滤和投影代次。"""

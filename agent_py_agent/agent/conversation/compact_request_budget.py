@@ -32,6 +32,7 @@ from ..backends.request_budget import (
     resolve_request_token_budget,
 )
 from ..backends.request_content import text_messages_supported
+from ..llm_scale.admission import admit_execution_provider
 from ..prompting_parts.cache_layout import CacheStructuredPrompt, prompt_cache_layout
 from ..tooling.runtime_contracts import ToolChoice
 from .auxiliary_model_call import (
@@ -650,6 +651,8 @@ def _send_compact_attempt(request, dispatch, budget, stage):
             if not budget.consume("transient"):
                 raise _compact_attempt_exhausted(budget, "transient")
             stage = "transient"
+        model = getattr(getattr(request.agent, "backend", None), "model_name", "")
+        admit_execution_provider({**event, "model": model})
         attempt_id = event["attempt_id"]
 
     try:

@@ -36,13 +36,17 @@ def _pg_backend() -> StorageBackend:
 
 @pytest.fixture(params=["sqlite", "postgres"])
 def queue(request):
+    from sqlalchemy import text
+
     backend = StorageBackend.in_memory() if request.param == "sqlite" else _pg_backend()
     q = IngressQueue(backend, QueueConfig(global_cap=100, lane_cap=3, max_attempts=2))
-    q._meta.drop_all(backend.engine)  # 干净起点(PG 表持久,清掉)
     q.ensure_schema()
+    with backend.begin() as conn:
+        conn.execute(text("DELETE FROM ingress_messages"))
     yield q
     try:
-        q._meta.drop_all(backend.engine)
+        with backend.begin() as conn:
+            conn.execute(text("DELETE FROM ingress_messages"))
     finally:
         backend.dispose()
 

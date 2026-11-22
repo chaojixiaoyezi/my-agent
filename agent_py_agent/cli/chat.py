@@ -201,13 +201,59 @@ def _setup_session(args, session_manager) -> str:
     return session.session_id
 
 
+class ChatQueueFull(queue.Full):
+    code = "CHAT_QUEUE_FULL"
+    side_effects = "not_started"
+
+    def __init__(self, *, oversized=False):
+        advice = "请缩短正文或减少附件后重新发送。" if oversized else "请等一条任务开始执行后重新发送。"
+        super().__init__(f"{self.code}：本地聊天队列容量不足，本条消息未入队。{advice}")
+
+
+def _chat_item_size(value):
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(_chat_item_size(key) + _chat_item_size(item) for key, item in value.items())
+    if isinstance(value, (tuple, list)):
+        return size + sum(map(_chat_item_size, value))
+    return size
+
+
+class _ChatJobQueue(queue.Queue):
+    """使用原 Queue 的出队和取回合同，字节账只保留有界的排队项。"""
+
+    def __init__(self, *, maxsize=32, max_bytes=4 << 20):
+        super().__init__(maxsize)
+        self.max_bytes = max_bytes
+        self._sizes = {}
+
+    def put(self, job, block=True, timeout=None):
+        self.put_with_receipt(job)
+
+    def put_with_receipt(self, job, receipt=None):
+        size = sys.getsizeof(job) + sum(_chat_item_size(getattr(job, name)) for name in job.__slots__)
+        if size > self.max_bytes:
+            raise ChatQueueFull(oversized=True)
+        with self.not_full:
+            # 原取回入口可在同一 mutex 内删任意作业；从仍在队中的至多 maxsize 条重算。
+            self._sizes = {id(item): self._sizes[id(item)] for item in self.queue}
+            if len(self.queue) >= self.maxsize or sum(self._sizes[id(item)] for item in self.queue) + size > self.max_bytes:
+                raise ChatQueueFull()
+            if receipt is not None:
+                receipt()
+            self._sizes[id(job)] = size
+            self._put(job)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+
 def _init_chat_state(agent):
     conversation_history: list[tuple[str, str]] = []
     history_lock = threading.Lock()
     state = dict(
         conversation_history=conversation_history,
         history_lock=history_lock,
-        jobs=queue.Queue(),
+        jobs=_ChatJobQueue(),
         state_lock=threading.Lock(),
         is_running=False,
         pending_jobs=0,
@@ -368,7 +414,7 @@ def _restore_missing_session_registration(agent, manager, session_id: str) -> bo
     try:
         created_at = float(getattr(thread, "created_at", 0.0) or 0.0)
         updated_at = float(getattr(thread, "updated_at", 0.0) or created_at)
-        manager.save_session(Session(
+        saved = manager.save_session(Session(
             session_id=session_id,
             user_id=user_id,
             created_at=created_at,
@@ -381,7 +427,7 @@ def _restore_missing_session_registration(agent, manager, session_id: str) -> bo
         ))
     except (OSError, TypeError, ValueError):
         return False
-    return True
+    return saved or manager.session_exists(session_id)
 
 
 # LLM: Both chat/resume decide the route before construction and before handoff redirects terminal output; MCP policy stays at the owning entrypoint.

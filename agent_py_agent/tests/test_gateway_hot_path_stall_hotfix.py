@@ -270,14 +270,13 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
     def gated(self, **budget):
         scans.append(self.root)
         entered.set()
-        assert release.wait(10)  # 封批前等同模式调用加入，避免依赖文件锁和轮询时序。
+        assert release.wait(10)  # 读者完成前让同模式请求加入，避免依赖文件锁和轮询时序。
         return original(self, **budget)
 
     monkeypatch.setattr(ProcessSessionStore, "_scan_records_projection", gated)
     counter = _TransactionCounter()
     counter.install(monkeypatch)
     query = authority.list_pending_completion_records_report if pending_only else authority.list_records
-    arrivals, arrivals_lock = [], threading.Lock()
     with ThreadPoolExecutor(max_workers=7) as pool:
         futures = [pool.submit(query)]
         try:
@@ -286,10 +285,8 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
             original_wait = batch.done.wait
 
             def joined(timeout=None):
-                with arrivals_lock:
-                    arrivals.append(True)
-                    if len(arrivals) == 6:
-                        followers_ready.set()
+                if batch.followers == 6:
+                    followers_ready.set()
                 return original_wait(timeout)
 
             monkeypatch.setattr(batch.done, "wait", joined)
@@ -300,7 +297,7 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
             release.set()
         results = [future.result(timeout=10) for future in futures]
     assert scans == [authority.root]
-    assert counter.calls == (0 if pending_only else 1)
+    assert counter.calls == 0
     assert len(results) == 7
     for result in results:
         records, errors = (result.records, result.load_errors) if pending_only else result

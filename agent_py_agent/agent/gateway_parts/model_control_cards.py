@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
-    write_private_text_file_atomic_unlocked,
 )
 from ..delivery import DeliveryContext
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
@@ -71,6 +70,12 @@ class _ModelCardDeliveryFailed(ValueError):
 def _record_path(home, control_id):
     control_id = str(UUID(control_id))
     return Path(home).joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS, 'model-' + control_id + '.json')
+
+
+def _write_model_control_record(path, row, *, blocking=True):
+    from ..plugin_host.gateway_pending import publish_pending_card
+
+    publish_pending_card(path, row, text=json.dumps(row, ensure_ascii=False), blocking=blocking)
 
 
 # LLM: 冷控制只组装原 owner store，不初始化后端、任务或运行器；owner 由已验签的结构身份给出。
@@ -224,7 +229,7 @@ def _send_model_control_card(base,host,owner,actor_id,context,listing,form_origi
         row = {**payload, 'reference': reference, 'message_id': receipt.message_id, 'chat_id': receipt.chat_id, 'status': 'active'}
         path = _record_path(host.home_paths.owner_home_dir, payload['control_id'])
         with locked_json_path(path, **({} if delivery is None else {"blocking":False})):
-            write_private_text_file_atomic_unlocked(path, json.dumps(row, ensure_ascii=False))
+            _write_model_control_record(path, row, blocking=delivery is None)
     if delivery is None:
         publish()
     else:
@@ -300,7 +305,7 @@ def _submit_model_control(base, host, owner, payload, body, actor_id, blocking):
         if result.get('ok') is not True:
             return result
         row.update(status='completed', decision=operation, submission_digest=submission_digest, result=result)
-        write_private_text_file_atomic_unlocked(path, json.dumps(row, ensure_ascii=False))
+        _write_model_control_record(path, row, blocking=blocking)
         return result
 
 

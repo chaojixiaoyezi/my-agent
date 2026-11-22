@@ -1,4 +1,4 @@
-"""运行列表只读投影：canonical JSON 决定事实，SQLite 只决定候选页。"""
+"""运行列表投影只提供候选，规范运行快照决定事实。"""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,6 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     list_names_beneath,
     open_directory_beneath,
-    read_text_beneath,
     write_text_atomic_beneath,
 )
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
@@ -29,14 +28,14 @@ from .models import safe_path, safe_path_part
 # LLM: 私有投影按私有索引模式打开：data目录FD、nofollow单链接叶、连接后核叶身份及实际新开FD；附属叶拒绝链接，短连接始终关闭。
 # 函数用途: 为一个 Owner 的私有投影库提供事务和连接寿命边界。
 @contextmanager
-def index_connection(owner_home, filename):
+def index_connection(owner_home, filename, *, directory=('data',)):
     root = Path(owner_home).absolute()
-    path = safe_path(root, 'data', filename)
+    path = safe_path(safe_path(root, *directory), filename)
     ensure_private_dir(path.parent, canonical_root=root)
     with locked_json_path(path):
-        safe_path(root, 'data', filename)
+        safe_path(safe_path(root, *directory), filename)
         if not path.exists():
-            write_text_atomic_beneath(root, ('data', filename), '')
+            write_text_atomic_beneath(root, (*directory, filename), '')
         for suffix in ('', '-wal', '-shm', '-journal'):
             target = path.with_name(path.name + suffix)
             try:
@@ -46,15 +45,19 @@ def index_connection(owner_home, filename):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError('运行投影库必须是单链接普通文件')
         # 私有投影与同Owner其它写者共用data/，只核本叶身份，不比较祖先ctime（兄弟文件增删会改变它）。
-        parent = open_directory_beneath(root, ('data',), require_dir_fd=True)
+        parent = open_directory_beneath(root, directory, require_dir_fd=True) if _supports_dir_fd() else None
+
+        def stat_current():
+            return os.stat(filename, dir_fd=parent, follow_symlinks=False) if parent is not None else path.lstat()
+
         try:
-            before = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+            before = stat_current()
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise ValueError('运行投影库必须是单链接普通文件')
             descriptors = _regular_fds()
             connection = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=5)
             try:
-                after = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+                after = stat_current()
                 if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
                     raise ValueError('workflow run projection was replaced')
                 # 连接窗口内路径可被换走再换回；只认SQLite实际新开的常规FD，不能以前后路径一致放行。
@@ -67,7 +70,8 @@ def index_connection(owner_home, filename):
                 connection.close()
                 raise
         finally:
-            os.close(parent)
+            if parent is not None:
+                os.close(parent)
         try:
             connection.row_factory = sqlite3.Row
             with connection:
@@ -392,26 +396,42 @@ class RunListIndex:
         return self.owner_home / 'data' / 'workflow_run_index.sqlite3'
 
     @contextmanager
-    def _readonly(self):
+    def _readonly(self, *, timeout=1.0):
         require_plain_sqlite_files(self.path, beneath=self.owner_home)
-        with closing(sqlite3.connect(sqlite_readonly_probe_uri(self.path), uri=True, timeout=1.0)) as conn:
+        with closing(sqlite3.connect(sqlite_readonly_probe_uri(self.path), uri=True, timeout=timeout)) as conn:
             conn.execute('BEGIN')
             yield conn
 
-    def health_page(self, workflow_id, *, after, limit):
-        """已有投影就地迁移；稳定版本只读取一个索引页。"""
-        with self._readonly() as conn:
+    def status_page(self, workflow_id, statuses, *, after, limit):
+        """每个状态只读取一个 keyset 前缀，以同一个 SQLite 快照合并和排序。"""
+        with self._readonly(timeout=0) as conn:
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version >= 5:
-                return self._health_page(conn, workflow_id, after, limit)
-        with self.connection() as conn:
+            if version < 2:
+                return [], True
+            queries, values = [], []
+            for status in statuses:
+                sql, args = self.query(workflow_id, status, after=after, limit=limit)
+                queries.append('SELECT * FROM (' + sql + ')')
+                values.extend(args)
+            sql = ' UNION ALL '.join(queries) + ' ORDER BY sort_time,run_id LIMIT ?'
+            incomplete = self._index_incomplete(conn)
+            return list(conn.execute(sql, (*values, limit))), incomplete
+
+    @staticmethod
+    def _index_incomplete(conn):
+        return (conn.execute('SELECT 1 FROM pending LIMIT 1').fetchone() is not None
+                or conn.execute('SELECT 1 FROM legacy LIMIT 1').fetchone() is not None)
+
+    def health_page(self, workflow_id, *, after, limit):
+        """健康视图读取同一代索引，缺少迁移只报告待恢复。"""
+        with self._readonly() as conn:
+            if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
+                return [], True
             return self._health_page(conn, workflow_id, after, limit)
 
     def _health_page(self, conn, workflow_id, after, limit):
         sql, args = self.query(workflow_id, after=after, limit=limit)
-        incomplete = conn.execute('SELECT 1 FROM pending LIMIT 1').fetchone() is not None
-        incomplete |= conn.execute('SELECT 1 FROM legacy LIMIT 1').fetchone() is not None
-        return [tuple(row) for row in conn.execute(sql, args)], incomplete
+        return [tuple(row) for row in conn.execute(sql, args)], self._index_incomplete(conn)
 
     def report_candidates(self, *, settled_statuses, referenced_ids, limit):
         """在现有投影内分配样本窗口；同一事务持久化最后发出的候选键。"""
@@ -623,9 +643,11 @@ class RunListIndex:
             try:
                 # ACK仍与canonical写互斥；忙时保留marker，不等整段脚本或LLM。
                 with store._lock(run_id, blocking=False):
-                    current = read_text_beneath(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'))
-                    if current is not None:
-                        data = json.loads(current)
+                    try:
+                        data = store._read(run_id, 'run.json', concurrent_publication=True)
+                    except FileNotFoundError:
+                        data = None
+                    if data is not None:
                         if data['workflow_run_id'] != run_id:
                             raise ValueError('运行身份与目录不匹配')
                         self.publish_rows([data])

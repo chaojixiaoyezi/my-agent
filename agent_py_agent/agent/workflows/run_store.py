@@ -1,5 +1,4 @@
-# LLM: Owner根nofollow写入共用run.json锁；只读原子快照不等执行锁，同线程写可重入，执行不可重复进入。
-# 模块用途: 脱敏并原子保存运行进度、冻结定义与步骤快照，支持跨平台互斥及断点恢复。
+"""工作流运行账本。旧 JSON 首次更新时迁入事务快照，运行锁继续负责执行互斥。"""
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +8,7 @@ import os
 import sqlite3
 import stat
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -36,8 +35,10 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
     operation_status_for_settlement,
 )
+from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
 from ..plugin_host.errors import HostAPIError
 from .models import (
+    StepExecutionRecord,
     WorkflowRunRecord,
     payload,
     redact_bearer_values,
@@ -45,6 +46,7 @@ from .models import (
     safe_path_part,
 )
 
+_SUCCESSFUL_STEPS = ('succeeded', 'escalated_recovered', 'skipped')
 _HELD_LOCKS = local()
 _COMPLETION_HANDOFF = ContextVar('workflow_completion_handoff', default=None)
 
@@ -126,7 +128,7 @@ def execution_receipt(record, *, phase=None, effect_outcome=None, definition_ref
             setattr(record, name, value)
     confirmed = []
     for step in record.steps:
-        if step.status not in ('succeeded', 'escalated_recovered', 'skipped'):
+        if step.status not in _SUCCESSFUL_STEPS:
             break
         try:
             payload(step)
@@ -553,17 +555,179 @@ class WorkflowRunStore:
 
     # LLM: name只由固定文件名与安全单段编号组成；缺失记录不能冒充空JSON。
     # 函数用途: 从Owner根读取一个工作流运行账本对象。
-    def _read(self, workflow_run_id, name, *, concurrent_publication=False):
+    def _read(self, workflow_run_id, name, *, concurrent_publication=False, include_steps=True, legacy_only=False):
+        if name == 'run.json' and not legacy_only:
+            data = self._read_published(workflow_run_id, include_steps=include_steps)
+            if data is not None:
+                return data
+        return self._read_legacy(workflow_run_id, name, concurrent_publication=concurrent_publication)
+
+    def _read_legacy(self, workflow_run_id, name, *, concurrent_publication=False, max_bytes=None):
         self._folder(workflow_run_id)
         try:
+            bounds = {} if max_bytes is None else {'max_bytes': max_bytes}
             raw = read_bytes_beneath(self.owner_home, ('data', 'workflow_runs', workflow_run_id, name),
-                                     snapshot_retries=2 if concurrent_publication and _supports_dir_fd() else 0)
+                                     snapshot_retries=2 if concurrent_publication and _supports_dir_fd() else 0,
+                                     **bounds)
         except FileNotFoundError:
             # 缺少整条目录与缺少叶是同一未找到事实；不把宿主内部父目录名暴露成领域错误。
             raise FileNotFoundError('工作流运行记录不存在') from None
         if raw is None:
             raise FileNotFoundError('工作流运行记录不存在')
         return json.loads(raw.decode('utf-8'))
+
+    @staticmethod
+    def _publication_parts(run_id):
+        return ('data', 'workflow_runs', run_id)
+
+    @contextmanager
+    def _publication_reader(self, run_id, *, timeout=1):
+        db = self._folder(run_id) / 'publication.sqlite3'
+        try:
+            require_plain_sqlite_files(db, beneath=self.owner_home)
+        except FileNotFoundError:
+            yield None
+            return
+        with closing(sqlite3.connect(sqlite_readonly_probe_uri(db), uri=True, timeout=timeout)) as conn:
+            conn.execute('BEGIN')
+            yield conn
+
+    def _published_header(self, conn, run_id, *, include_extras=True, max_bytes=None):
+        if conn is None or conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='publication' AND type='table'").fetchone() is None:
+            return None
+        if max_bytes is None:
+            row = conn.execute('SELECT body FROM publication WHERE slot=1').fetchone()
+        else:
+            row = conn.execute('''
+                SELECT CASE WHEN length(CAST(body AS BLOB)) <= ? THEN body END FROM publication WHERE slot=1
+            ''', (max_bytes,)).fetchone()
+        if row is None:
+            return None
+        if row[0] is None:
+            raise OverflowError('WORKFLOW_RUN_SNAPSHOT_READ_BUDGET')
+        data = json.loads(row[0])
+        if not isinstance(data, dict) or data.get('workflow_run_id') != run_id:
+            raise ValueError('运行身份与目录不匹配')
+        if include_extras:
+            data.update({key: json.loads(value) for key, value in conn.execute('SELECT name,body FROM publication_extras')})
+        return data
+
+    def _read_published(self, run_id, *, include_steps=True, include_extras=True):
+        with self._publication_reader(run_id) as conn:
+            data = self._published_header(conn, run_id, include_extras=include_extras)
+            if data is not None and include_steps:
+                data['steps'] = [json.loads(row[0]) for row in conn.execute(
+                    'SELECT body FROM published_steps ORDER BY position')]
+            return data
+
+    def read_publication_snapshot(self, run_id, *, max_bytes, max_steps):
+        """同一事务读取有限的已迁移运行快照；None 表示应读取旧冻结清单。"""
+        with self._publication_reader(run_id) as conn:
+            data = self._published_header(conn, run_id, include_extras=False, max_bytes=max_bytes)
+            if data is None:
+                return None
+            remaining = max_bytes - len(self._encode_publication(data).encode())
+            if remaining < 0:
+                raise OverflowError('WORKFLOW_RUN_SNAPSHOT_READ_BUDGET')
+            steps = []
+            for body, size in conn.execute("""
+                SELECT CASE WHEN length(CAST(body AS BLOB)) <= ? THEN body END, length(CAST(body AS BLOB))
+                FROM published_steps ORDER BY position LIMIT ?
+            """, (remaining, max_steps + 1)):
+                remaining -= size
+                if remaining < 0 or len(steps) >= max_steps:
+                    raise OverflowError('WORKFLOW_RUN_SNAPSHOT_READ_BUDGET')
+                steps.append(json.loads(body))
+            row = conn.execute("""
+                SELECT CASE WHEN length(CAST(body AS BLOB)) <= ? THEN body END
+                FROM publication_extras WHERE name='workflow_snapshot'
+            """, (remaining,)).fetchone()
+            if row:
+                if row[0] is None:
+                    raise OverflowError('WORKFLOW_RUN_SNAPSHOT_READ_BUDGET')
+                data['workflow_snapshot'] = json.loads(row[0])
+            data['steps'] = steps
+            return data
+
+    @contextmanager
+    def _publication_writer(self, run_id):
+        from .run_list_index import index_connection
+
+        with index_connection(self.owner_home, 'publication.sqlite3', directory=self._publication_parts(run_id)) as conn:
+            if conn.execute('PRAGMA user_version').fetchone()[0] == 0:
+                conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                conn.execute('PRAGMA journal_size_limit=1048576')
+                conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS publication(slot INTEGER PRIMARY KEY CHECK(slot=1), body TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS publication_extras(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS published_steps(step_id TEXT PRIMARY KEY, position INTEGER NOT NULL UNIQUE,
+                        status TEXT NOT NULL, body TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS published_steps_status ON published_steps(status, position);
+                    PRAGMA user_version=1;
+                """)
+            conn.execute('PRAGMA cache_spill=OFF')
+            conn.execute('BEGIN IMMEDIATE')
+            yield conn
+
+    @staticmethod
+    def _encode_publication(value):
+        return json.dumps(redact_bearer_values(payload(value)), ensure_ascii=False, allow_nan=False,
+                          separators=(',', ':'))
+
+    def _put_published_header(self, conn, head):
+        for name in ('workflow_snapshot', 'control_operations'):
+            if name in head:
+                conn.execute('INSERT INTO publication_extras VALUES (?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body',
+                             (name, self._encode_publication(head.pop(name))))
+        conn.execute('INSERT INTO publication VALUES (1,?) ON CONFLICT(slot) DO UPDATE SET body=excluded.body',
+                     (self._encode_publication(head),))
+
+    def _put_published_step(self, conn, step, position):
+        conn.execute("""INSERT INTO published_steps VALUES (?,?,?,?) ON CONFLICT(step_id)
+            DO UPDATE SET position=excluded.position,status=excluded.status,body=excluded.body""",
+            (step['step_id'], position, step['status'], self._encode_publication(step)))
+
+    def _replace_published_steps(self, conn, steps):
+        conn.execute('DELETE FROM published_steps')
+        for position, step in enumerate(steps):
+            self._put_published_step(conn, step, position)
+
+    def _commit_run_data(self, run_id, data, *, migrate=False, reconcile=False):
+        parts = (*self._publication_parts(run_id), 'run.json')
+        from .run_list_index import RunListIndex, WorkflowRunIndexRecoveryPending, commit_run
+
+        if reconcile:
+            index = RunListIndex(self.owner_home)
+            try:
+                index.replay(self, batch_size=8)
+            except (WorkflowRunIndexRecoveryPending, OSError, ValueError, sqlite3.Error):
+                # 待发表回执留给后续写端；索引恢复不改变本次运行的规范结果。
+                pass
+            try:
+                index.backfill(self, batch_size=8)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+        if not migrate and self._read_published(run_id, include_steps=False, include_extras=False) is None:
+            _write_json(self.owner_home, parts, data)
+            return
+        if data.get('status') == 'succeeded':
+            raise_if_cancelled()
+            if is_interrupted():
+                raise InterruptedError('workflow interrupted')
+        head = {key: value for key, value in data.items() if key not in ('steps', 'confirmed_step_refs')}
+
+        def commit():
+            with self._publication_writer(run_id) as conn:
+                if 'steps' in data:
+                    self._replace_published_steps(conn, data['steps'])
+                self._put_published_header(conn, head)
+                if data.get('status') == 'succeeded':
+                    raise_if_cancelled()
+                    if is_interrupted():
+                        raise InterruptedError('workflow interrupted')
+
+        commit_run(self.owner_home, data, commit)
 
     # LLM: 文件名要校验加上.json后的长度，避免先创建残缺运行；所有写都复用本次运行锁。
     # 函数用途: 原子保存一个步骤的脱敏副本。
@@ -687,9 +851,11 @@ class WorkflowRunStore:
         for step in record.steps:
             safe_path(self.root, step.step_id + '.json')
         with self._lock(record.workflow_run_id):
-            parts = ('data', 'workflow_runs', record.workflow_run_id, 'run.json')
-            raw = read_text_beneath(self.owner_home, parts)
-            data = json.loads(raw) if raw is not None else {}
+            try:
+                data = self._read(record.workflow_run_id, 'run.json', include_steps=False)
+            except FileNotFoundError:
+                data = {}
+            exists = bool(data)
             revision = data.get('revision', 0)
             if (record.revision != revision or expected_revision is not None and expected_revision != revision):
                 raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
@@ -698,56 +864,93 @@ class WorkflowRunStore:
                     or data.get('status') == 'failed' and record.status in ('queued', 'running', 'waiting_for_agent') and not resuming):
                 raise ValueError('WORKFLOW_RUN_TERMINAL')
             for name in ('business_context', 'scope_snapshot', 'scope_revision'):
-                if raw is not None and data.get(name, {} if name != 'scope_revision' else 0) != getattr(record, name):
+                if exists and data.get(name, {} if name != 'scope_revision' else 0) != getattr(record, name):
                     raise ValueError('WORKFLOW_RUN_BINDING_IMMUTABLE')
             data.update(_run_payload(record))
             data['revision'] = revision + 1
             if workflow_snapshot is not None:
                 data['workflow_snapshot'] = payload(workflow_snapshot)
-            for step in record.steps:
-                self._write_step(record.workflow_run_id, step)
-            _write_json(self.owner_home, parts, data)
+            if not exists:
+                for step in record.steps:
+                    self._write_step(record.workflow_run_id, step)
+            self._commit_run_data(record.workflow_run_id, data, migrate=exists, reconcile=True)
             record.revision = revision + 1
             # 先有原运行的耐久完成证明；返回给最外层在运行锁及资产锁之外发表附属计时。
             if record.status in ('succeeded', 'failed', 'cancelled'):
                 return (self.owner_home, deepcopy(record), data.get('workflow_snapshot'))
         return None
 
-    # LLM: 先发表独立快照再更新运行；全部终态拒绝普通晚到改写，显式恢复不允许复活cancelled。
-    # 函数用途: 保存已存在步骤并推进位置，保留终态保护及同状态运行元数据更新。
-    def save_step_result(self, workflow_run_id, step_record, *, resuming=False):
+    def save_step_result(self, workflow_run_id, step_record, *, resuming=False, known_run=None):
+        """在一个事务内推进步骤与运行修订；known_run 可复用同代运行的调用方快照。"""
         with self._lock(workflow_run_id):
-            record = self.load_run(workflow_run_id)
-            previous = next((s for s in record.steps if s.step_id == step_record.step_id), None)
-            if previous is not None:
-                before, after = previous.escalation_result, step_record.escalation_result
-                published = before.get('watermark_publication', {}).get('state') == 'published'
-                if published and before.get('attempt_id') == after.get('attempt_id'):
-                    step_record = replace(step_record, watermark=previous.watermark, escalation_result={
-                        **after, 'watermark_publication': before['watermark_publication'],
-                    })
-            changed = previous is not None and payload(previous) != payload(step_record)
-            if changed and (record.status == 'cancelled' or record.status in ('succeeded', 'failed', 'skipped') and not resuming):
-                raise ValueError('WORKFLOW_RUN_TERMINAL')
-            if previous is not None and not resuming:
-                old_retry = previous.escalation_result.get('retry', {})
-                new_retry = step_record.escalation_result.get('retry', {})
-                if new_retry.get('consumed_budget', 0) < old_retry.get('consumed_budget', 0):
-                    raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
-            if step_record.step_id not in {step.step_id for step in record.steps}:
+            updated = self._publish_step(workflow_run_id, step_record, resuming=resuming)
+            if (known_run is not None and known_run.workflow_run_id == workflow_run_id
+                    and known_run.revision == updated[0]['revision'] - 1
+                    and updated[0]['status'] not in ('paused_for_resume', 'failed', 'cancelled')):
+                data, step = updated
+                record = _decode_run(data)
+                record.steps = tuple(step if old.step_id == step.step_id else old for old in known_run.steps)
+                confirmed = []
+                for item in record.steps:
+                    if item.status not in _SUCCESSFUL_STEPS:
+                        break
+                    confirmed.append(item.step_id)
+                record.confirmed_step_refs = tuple(confirmed)
+                return record
+            return self.load_run(workflow_run_id)
+
+    def _publish_step(self, run_id, step, *, resuming=False, watermark=None):
+        safe_path(self.root, step.step_id + '.json')
+        with self._publication_writer(run_id) as conn:
+            data = self._published_header(conn, run_id, include_extras=False)
+            if data is None:
+                data = self._legacy_run_snapshot(run_id)
+                initial_steps = data.pop('steps', ())
+                self._replace_published_steps(conn, initial_steps)
+                data['completed_steps'] = sum(item['status'] in _SUCCESSFUL_STEPS for item in initial_steps)
+                data.pop('confirmed_step_refs', None)
+            row = conn.execute('SELECT position,body FROM published_steps WHERE step_id=?',
+                               (step.step_id,)).fetchone()
+            if row is None:
                 raise ValueError('运行中不存在该步骤')
-            self._write_step(workflow_run_id, step_record)
-            record = replace_run_record(record, dict(current_step_id=step_record.step_id,
-                             steps=tuple(step_record if s.step_id == step_record.step_id else s for s in record.steps)))
-            data = self._read(workflow_run_id, 'run.json')
-            execution_receipt(record, phase='step_publish', effect_outcome=(
-                'unknown' if step_record.escalation_result.get('effect_started')
-                or step_record.status not in ('pending', 'running') else getattr(record, 'effect_outcome', 'not_started')))
-            data.update(_run_payload(record))
-            data['revision'] = record.revision + 1
-            _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'run.json'), data)
-            record.revision = data['revision']
-            return record
+            position, before = row[0], json.loads(row[1])
+            previous = StepExecutionRecord.from_dict(before)
+            if watermark is not None:
+                value, publication, attempt_id = watermark
+                step = replace(previous, watermark=payload(value))
+                if publication is not None:
+                    facts = previous.escalation_result
+                    old_publication = facts.get('watermark_publication')
+                    if (facts.get('attempt_id', '') != attempt_id or not old_publication
+                            or old_publication['value'] != value
+                            or previous.status not in ('succeeded', 'escalated_recovered')):
+                        raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
+                    if old_publication['state'] == 'published':
+                        return data, previous
+                    step.escalation_result = {**facts, 'watermark_publication': publication}
+            else:
+                old_facts, new_facts = previous.escalation_result, step.escalation_result
+                if (old_facts.get('watermark_publication', {}).get('state') == 'published'
+                        and old_facts.get('attempt_id') == new_facts.get('attempt_id')):
+                    step = replace(step, watermark=previous.watermark, escalation_result={
+                        **new_facts, 'watermark_publication': old_facts['watermark_publication']})
+                if (payload(previous) != payload(step) and (data['status'] == 'cancelled'
+                        or data['status'] in ('succeeded', 'failed', 'skipped') and not resuming)):
+                    raise ValueError('WORKFLOW_RUN_TERMINAL')
+                if (not resuming and new_facts.get('retry', {}).get('consumed_budget', 0)
+                        < old_facts.get('retry', {}).get('consumed_budget', 0)):
+                    raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
+                data.update(current_step_id=step.step_id, phase='step_publish')
+                if step.escalation_result.get('effect_started') or step.status not in ('pending', 'running'):
+                    data['effect_outcome'] = 'unknown'
+                else:
+                    data.setdefault('effect_outcome', 'not_started')
+            data['revision'] = data.get('revision', 0) + 1
+            data['completed_steps'] = (data.get('completed_steps', 0)
+                                       + (step.status in _SUCCESSFUL_STEPS) - (previous.status in _SUCCESSFUL_STEPS))
+            self._put_published_step(conn, payload(step), position)
+            self._put_published_header(conn, data)
+            return data, step
 
     def reserve_step_retry(self, workflow_run_id, step, *, expected_attempt_id):
         """原运行锁内比较尝试身份和预算；只有获胜者获得下一次派发权。"""
@@ -811,7 +1014,7 @@ class WorkflowRunStore:
             if terminal_agent_reconciliation:
                 operations[operation_key]['terminal_agent_reconciliation'] = True
             data['revision'] = data.get('revision', 0) + 1
-            _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'run.json'), data)
+            self._commit_run_data(workflow_run_id, data)
             return False, self.load_run(workflow_run_id)
 
     def complete_control(self, workflow_run_id, operation_key):
@@ -824,17 +1027,24 @@ class WorkflowRunStore:
                 receipt = _run_payload(self.load_run(workflow_run_id))
                 receipt['revision'] = data['revision']
                 operation['receipt'] = receipt
-                _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'run.json'), data)
+                self._commit_run_data(workflow_run_id, data)
             return _decode_run(operation['receipt']) if operation.get('receipt') else self.load_run(workflow_run_id)
 
     # LLM: 序号先在原run锁内持久预留再发事件；revision与调用者同步，崩溃只允许序号有缺口而不重复。
     # 函数用途: 为同一运行领取一个耐久单调的进度序号。
     def reserve_progress_seq(self, workflow_run_id):
         with self._lock(workflow_run_id):
-            data = self._read(workflow_run_id, 'run.json')
-            data['progress_seq'] = data.get('progress_seq', 0) + 1
-            data['revision'] = data.get('revision', 0) + 1
-            _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'run.json'), data)
+            data = self._read_published(workflow_run_id, include_steps=False, include_extras=False)
+            if data is None:
+                data = self._read_legacy(workflow_run_id, 'run.json')
+                data['progress_seq'] = data.get('progress_seq', 0) + 1
+                data['revision'] = data.get('revision', 0) + 1
+                self._commit_run_data(workflow_run_id, data)
+            else:
+                with self._publication_writer(workflow_run_id) as conn:
+                    data['progress_seq'] = data.get('progress_seq', 0) + 1
+                    data['revision'] += 1
+                    self._put_published_header(conn, data)
             return data['progress_seq'], data['revision']
 
     # LLM: 准入回执附着原run，不更改run CAS或授予执行权；独立叶文件避免与已启动worker的步骤写回竞争。
@@ -944,7 +1154,7 @@ class WorkflowRunStore:
             return
         data['concurrency_claim'] = {'schema': 'workflow-concurrency-lifecycle.v1',
             'record': payload(lease.record), 'stamp': list(lease.stamp), 'phase': 'release_pending'}
-        _write_json(self.owner_home, ('data', 'workflow_runs', lease.record['run_id'], 'run.json'), data)
+        self._commit_run_data(lease.record['run_id'], data)
 
     # LLM: 新绑定和失败清理都先锚定并严格核验已有证明；released也不能借外来记录跳过核验。
     # 函数用途: 核验同运行前代，在旧叶已消失或换代后以一次重试收敛原 release_pending。
@@ -987,7 +1197,7 @@ class WorkflowRunStore:
             data['concurrency_claim'] = {'schema': 'workflow-concurrency-lifecycle.v1',
                 'record': payload(lease.record), 'stamp': list(lease.stamp), 'phase': 'executing',
                 'callback_identity': identity}
-            _write_json(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'), data)
+            self._commit_run_data(run_id, data)
 
     # LLM: 调用栈已证明本次callback未进入；读回已提交绑定，只清同代或已释放前代，未知原责任保持占用。
     # 函数用途: 绑定失败时先持久化准确清理证明，或把原运行未结义务恢复为retained。
@@ -1009,7 +1219,7 @@ class WorkflowRunStore:
                     'record': payload(lease.record), 'stamp': list(lease.stamp), 'phase': phase}
             else:
                 previous['phase'] = phase
-            _write_json(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'), data)
+            self._commit_run_data(run_id, data)
             return phase
 
     # LLM: 本次callback确已退出；已发表release_pending/released不倒退，原步骤责任仍是唯一结算依据。
@@ -1024,7 +1234,7 @@ class WorkflowRunStore:
             phase = 'release_pending' if _concurrency_settled(self.load_run(run_id)) else 'retained'
             if proof['phase'] != phase:
                 proof['phase'] = phase
-                _write_json(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'), data)
+                self._commit_run_data(run_id, data)
             return phase
 
     # LLM: 准入非阻塞核原run和完整租约；可靠进程退出才恢复，非终态或未知委派责任只保留retained。
@@ -1045,7 +1255,7 @@ class WorkflowRunStore:
                         and _concurrency_settled(record) else 'retained')
                     if proof['phase'] != phase:
                         proof['phase'] = phase
-                        _write_json(self.owner_home, ('data', 'workflow_runs', lease.record['run_id'], 'run.json'), data)
+                        self._commit_run_data(lease.record['run_id'], data)
             return proof['phase']
 
     # LLM: ACK可在替换后报错重放；已确认同代不重复写，不接受其它阶段或不同租约。
@@ -1060,7 +1270,7 @@ class WorkflowRunStore:
             if proof['phase'] != 'release_pending':
                 raise ValueError('WORKFLOW_CONCURRENCY_RELEASE_UNCONFIRMED')
             proof['phase'] = 'released'
-            _write_json(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'), data)
+            self._commit_run_data(run_id, data)
 
     def _concurrency_policy(self, workflow_run_id):
         data = self._read(workflow_run_id, 'run.json', concurrent_publication=True)
@@ -1076,10 +1286,17 @@ class WorkflowRunStore:
     # LLM: 独立步骤快照优先；只读已登记的步骤，不因目录里多出文件执行新步骤。
     # 函数用途: 加载运行并补齐最后一次原子发表的步骤结果。
     def load_run(self, workflow_run_id):
+        data = self._read_published(workflow_run_id)
+        if data is None:
+            data = self._legacy_run_snapshot(workflow_run_id)
+            # 迁移过程中旧快照保持完整，可直接线性化于首次检查 SQLite 之前。
+        return self._recover_reserved_effects(_decode_run(data), data.get('workflow_snapshot'))
+
+    def _legacy_run_snapshot(self, workflow_run_id):
         # 执行锁仍保护唯一执行体；原子发表的只读快照不能排在整段脚本/LLM之后。
         # 保留旧独立步骤恢复优先级；发现run修订交错时有界重读，最终退回完整run行。
         for _attempt in range(3):
-            data = self._read(workflow_run_id, 'run.json', concurrent_publication=True)
+            data = self._read(workflow_run_id, 'run.json', concurrent_publication=True, legacy_only=True)
             if data['workflow_run_id'] != workflow_run_id:
                 raise ValueError('运行身份与目录不匹配')
             for index, step in enumerate(data.get('steps', ())):
@@ -1092,12 +1309,12 @@ class WorkflowRunStore:
                     if snapshot['step_id'] != step['step_id']:
                         raise ValueError('步骤身份与目录不匹配')
                     data['steps'][index] = snapshot
-            latest = self._read(workflow_run_id, 'run.json', concurrent_publication=True)
+            latest = self._read(workflow_run_id, 'run.json', concurrent_publication=True, legacy_only=True)
             if latest['workflow_run_id'] != workflow_run_id:
                 raise ValueError('运行身份与目录不匹配')
             if latest.get('revision', 0) == data.get('revision', 0):
-                return self._recover_reserved_effects(_decode_run(data), data.get('workflow_snapshot'))
-        return self._recover_reserved_effects(_decode_run(latest), latest.get('workflow_snapshot'))
+                return data
+        return latest
 
     # LLM: 只加载run.json登记的步骤，不消费额外叶子，不把磁盘文件名当新的执行指令。
     # 函数用途: 按运行定义顺序返回恢复后的步骤记录。
@@ -1107,7 +1324,7 @@ class WorkflowRunStore:
     # 写方可能同时发表run.json；在同一可信目录内有限重读正常的原子替换，路径或身份错误仍须暴露。
     # DAG父线程持执行锁等worker，worker核验此定义时不能反向等待父锁；写入/CAS/执行互斥仍走原锁。
     def load_workflow_snapshot(self, workflow_run_id):
-        data = self._read(workflow_run_id, 'run.json', concurrent_publication=True)
+        data = self._read(workflow_run_id, 'run.json', concurrent_publication=True, include_steps=False)
         if data['workflow_run_id'] != workflow_run_id:
             raise ValueError('运行身份与目录不匹配')
         snapshot = data['workflow_snapshot']
@@ -1149,6 +1366,67 @@ class WorkflowRunStore:
             rows.append(data)
         return {'items': rows, 'next_cursor': None if complete else position, 'coverage': 'complete',
                 'read_count': position.get('last_scanned', 0)}
+
+    def status_page(self, workflow_id=None, *, statuses, limit=50, after=None):
+        """查询活动运行的一页权威摘要，读取期间不迁移或重放任何索引。"""
+        from .run_list_index import RunListIndex, _run_keyset_cursor
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError('limit 必须为 1 到 100 的整数')
+        if not statuses or not all(isinstance(item, str) and item for item in statuses):
+            raise ValueError('statuses 必须提供至少一个状态')
+        after = _run_keyset_cursor(after)
+        index = RunListIndex(self.owner_home)
+        page = {'runs': [], 'coverage': 'complete', 'truncated': False, 'next_cursor': None,
+                'read_count': 0, 'issues': []}
+        try:
+            candidates, incomplete = index.status_page(workflow_id, tuple(dict.fromkeys(statuses)),
+                                                        after=after, limit=limit + 1)
+        except (FileNotFoundError, sqlite3.Error) as exc:
+            page.update(coverage='partial', issues=[{'code': 'WORKFLOW_RUN_INDEX_UNAVAILABLE',
+                                                     'error_type': type(exc).__name__}])
+            return page
+        if incomplete:
+            page.update(coverage='partial', issues=[{'code': 'WORKFLOW_RUN_INDEX_RECOVERY_PENDING'}])
+        if len(candidates) > limit:
+            last_id, sort_time = candidates[limit - 1]
+            page.update(truncated=True, next_cursor=(sort_time, last_id))
+        for run_id, sort_time in candidates[:limit]:
+            page['read_count'] += 1
+            try:
+                data = self._status_snapshot(run_id)
+            except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+                page['issues'].append({'code': 'WORKFLOW_RUN_SNAPSHOT_UNAVAILABLE', 'error_type': type(exc).__name__})
+                page['coverage'] = 'partial'
+                continue
+            started_at = data.get('started_at') if isinstance(data, dict) else None
+            if (type(started_at) not in (int, float) or -started_at != sort_time
+                    or data.get('workflow_run_id') != run_id or data.get('status') not in statuses
+                    or workflow_id is not None and data.get('workflow_id') != workflow_id):
+                page['issues'].append({'code': 'WORKFLOW_RUN_INDEX_GENERATION_CHANGED'})
+                page['coverage'] = 'partial'
+                continue
+            page['runs'].append(data)
+        return page
+
+    def _status_snapshot(self, run_id):
+        with self._publication_reader(run_id, timeout=0) as conn:
+            data = self._published_header(conn, run_id, include_extras=False, max_bytes=256 * 1024)
+            if data is not None:
+                row = conn.execute('''
+                    SELECT step_id, status, json_extract(body,'$.batches_summary') FROM published_steps
+                    WHERE position = COALESCE(
+                        (SELECT position FROM published_steps WHERE status='running' ORDER BY position LIMIT 1),
+                        MIN(
+                            COALESCE((SELECT position FROM published_steps WHERE status='pending'
+                                      ORDER BY position LIMIT 1), 9223372036854775807),
+                            COALESCE((SELECT position FROM published_steps WHERE status='paused_for_resume'
+                                      ORDER BY position LIMIT 1), 9223372036854775807)))
+                ''').fetchone()
+                data['steps'] = [{'step_id': row[0], 'status': row[1],
+                                  'batches_summary': json.loads(row[2]) if row[2] else None}] if row else []
+                return data
+        return self._read_legacy(run_id, 'run.json', concurrent_publication=True, max_bytes=256 * 1024)
 
     def sample_runs_readonly(self, *, workflow_id, limit, after=None):
         """按工作流时间和运行 ID 读取有界候选页，事实仍由原快照核验。"""
@@ -1196,19 +1474,22 @@ class WorkflowRunStore:
             try:
                 self._folder(run_id)
                 result['read_count'] += 1
-                raw = read_bytes_beneath(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'),
-                                         max_bytes=result['max_file_bytes'], require_dir_fd=True)
-                if raw is None:
-                    incomplete('RUN_SNAPSHOT_MISSING')
-                    continue
-                row = _decode_run(json.loads(raw))
+                snapshot = self.read_publication_snapshot(run_id, max_bytes=result['max_file_bytes'], max_steps=1000)
+                if snapshot is None:
+                    raw = read_bytes_beneath(self.owner_home, ('data', 'workflow_runs', run_id, 'run.json'),
+                                             max_bytes=result['max_file_bytes'], require_dir_fd=True)
+                    if raw is None:
+                        incomplete('RUN_SNAPSHOT_MISSING')
+                        continue
+                    snapshot = json.loads(raw)
+                row = _decode_run(snapshot)
                 if row.workflow_run_id != run_id or row.workflow_id != workflow_id or -row.started_at != sort_time:
                     incomplete('RUN_IDENTITY_MISMATCH')
                     continue
                 result['runs'].append(row)
             except PermissionError:
                 raise
-            except (OSError, ValueError, TypeError, KeyError, UnicodeError) as error:
+            except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError, sqlite3.Error) as error:
                 incomplete('RUN_SNAPSHOT_UNREADABLE', error)
         return result
 
@@ -1270,7 +1551,7 @@ class WorkflowRunStore:
                     except PermissionError:
                         # 拒绝不是一份成功的空健康；由公开边界如实分类。
                         raise
-                    except (OSError, ValueError, TypeError, KeyError, UnicodeError) as error:
+                    except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError, sqlite3.Error) as error:
                         incomplete('RUN_SNAPSHOT_UNREADABLE', error)
                 else:
                     result.update(coverage='partial', truncated=True)
@@ -1317,11 +1598,10 @@ class WorkflowRunStore:
         for name in legacy:
             if name in seen:
                 continue
-            raw = read_bytes_beneath(self.owner_home, ('data', 'workflow_runs', name, 'run.json'),
-                snapshot_retries=2 if _supports_dir_fd() else 0)
-            if raw is None:
+            try:
+                record = _decode_run(self._read(name, 'run.json', concurrent_publication=True))
+            except FileNotFoundError:
                 continue
-            record = _decode_run(json.loads(raw))
             if record.workflow_run_id != name:
                 raise ValueError('运行身份与目录不匹配')
             if (workflow_id is None or record.workflow_id == workflow_id) and (status is None or record.status == status):
@@ -1335,29 +1615,10 @@ class WorkflowRunStore:
         if not isinstance(watermark, dict):
             raise TypeError('watermark 必须是字典')
         with self._lock(workflow_run_id):
-            record = self.load_run(workflow_run_id)
-            step = next((s for s in record.steps if s.step_id == step_id), None)
-            if step is None:
-                raise ValueError('运行中不存在该步骤')
-            updated_step = replace(step, watermark=payload(watermark))
-            if publication is not None:
-                facts = step.escalation_result
-                previous = facts.get('watermark_publication')
-                if (facts.get('attempt_id', '') != expected_attempt_id or not previous
-                        or previous['value'] != watermark or step.status not in ('succeeded', 'escalated_recovered')):
-                    raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
-                if previous['state'] == 'published':
-                    return step
-                updated_step.escalation_result = {**facts, 'watermark_publication': publication}
-            self._write_step(workflow_run_id, updated_step)
-            record = replace_run_record(record, dict(
-                steps=tuple(updated_step if s.step_id == step_id else s for s in record.steps)))
-            data = self._read(workflow_run_id, 'run.json')
-            data.update(_run_payload(record))
-            data['revision'] = record.revision + 1
-            _write_json(self.owner_home, ('data', 'workflow_runs', workflow_run_id, 'run.json'), data)
-            record.revision = data['revision']
-            return updated_step
+            candidate = StepExecutionRecord(step_id, '', '', 'pending', 0, 0, 0, False)
+            _, step = self._publish_step(workflow_run_id, candidate,
+                                        watermark=(watermark, publication, expected_attempt_id))
+            return step
 
     # LLM: 仅通过工作流运行锁快速读取已持久化步骤水位；不进行无界目录扫描，未找到步骤报 ValueError。
     # 函数用途: 加载步骤持久化水位 (WF-10)，缺失返回 None。

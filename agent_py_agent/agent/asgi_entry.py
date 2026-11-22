@@ -4,7 +4,10 @@
 → create_ingress_app(+ DrainState 就绪门)。``python -m ...asgi_entry`` 走 serve():
 装信号漏排后 uvicorn.run;容器 ENTRYPOINT tini 作 PID 1 转发 SIGTERM,触发就绪门转 503 优雅退出。
 
-env:DATABASE_URL、FEISHU_ENCRYPT_KEY、FEISHU_VERIFICATION_TOKEN、PORT(默认 8080)。
+环境变量：DATABASE_URL、FEISHU_ENCRYPT_KEY、FEISHU_VERIFICATION_TOKEN、PORT（默认 8080）。
+资源预算：INGRESS_MAX_BODY_BYTES（默认 1 MiB）、INGRESS_MAX_INFLIGHT（默认 16）、
+INGRESS_TIMEOUT_SECONDS（默认 10 秒）、INGRESS_READINESS_TIMEOUT_SECONDS（默认 1 秒）、
+INGRESS_CONSUMER_STALE_MS（集群默认 60000，本地默认 0，0 禁用消费停滞检测）。
 """
 
 from __future__ import annotations
@@ -76,7 +79,15 @@ def build_app(backend: StorageBackend | None = None, drain: DrainState | None = 
     app = create_ingress_app(
         queue,
         config,
-        IngressAppRuntime(drain=drain, readiness_checks=readiness_checks),
+        IngressAppRuntime(
+            drain=drain,
+            readiness_checks=readiness_checks,
+            max_body_bytes=env_int("INGRESS_MAX_BODY_BYTES", 1024 * 1024),
+            max_inflight=env_int("INGRESS_MAX_INFLIGHT", 16),
+            ingress_timeout=env_float("INGRESS_TIMEOUT_SECONDS", 10.0),
+            readiness_timeout=env_float("INGRESS_READINESS_TIMEOUT_SECONDS", 1.0),
+            consumer_stale_ms=env_int("INGRESS_CONSUMER_STALE_MS", 60_000 if runtime.is_scale else 0),
+        ),
     )
     configure_otel_from_env(
         service_name="my-agent-ingress",

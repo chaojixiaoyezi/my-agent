@@ -320,13 +320,17 @@ class OwnerQuotaAdmission:
 
     # LLM: 原 owner 锁内预留并按实际差额结算；永久资产独享实例配置的比例余量与待对账累计额度，观察失效仍拒绝增长。
     # 函数用途: 计算本批增长并在写入前持久预留。
-    def check(self, changes: Iterable[OwnerQuotaChange], *, bounded_control_growth_bytes: int = 0) -> OwnerQuotaProjection | None:
+    def check(self, changes: Iterable[OwnerQuotaChange], *, bounded_control_growth_bytes: int = 0,
+              staging_bytes: int = 0, reclaimable: bool = False) -> OwnerQuotaProjection | None:
+        """计入替换前同时占用的暂存字节；可重建投影使用常规容量上限。"""
         _check_quota_cancelled()
         if not self.enabled:
             return None
+        if type(staging_bytes) is not int or staging_bytes < 0:
+            raise ValueError("quota staging_bytes must be a non-negative integer")
         relevant = _normalized_owner_changes(self._enforcer.owner_root, changes)
-        bounded_host_control = _is_bounded_host_control_admission(self._enforcer.owner_root, relevant)
-        permanent_only = _permanent_only_changes(self._enforcer.owner_root, relevant)
+        bounded_host_control = not reclaimable and _is_bounded_host_control_admission(self._enforcer.owner_root, relevant)
+        permanent_only = not reclaimable and _permanent_only_changes(self._enforcer.owner_root, relevant)
         headroom = self._enforcer.max_bytes * self._enforcer.permanent_headroom_percent // 100 if permanent_only else 0
         if not relevant:
             return None
@@ -347,6 +351,7 @@ class OwnerQuotaAdmission:
             )
             for path, change in relevant.items()
         )
+        peak_growth = max(final - replaced, staging_bytes)
         for path, change in relevant.items():
             try:
                 info = path.stat(follow_symlinks=False)
@@ -397,7 +402,7 @@ class OwnerQuotaAdmission:
                    for path in relevant for depth in range(len(path.relative_to(root).parts))}
         # 同一准入中间结算留下的0字节标记只拦冷进程，本准入后续阶段照常核验基线。
         authoritative = not complete and not snapshot_invalidated and _verified_quota_baseline(
-            root, ledger, touched, reservation=self._reservation, verify_root=final > replaced)
+            root, ledger, touched, reservation=self._reservation, verify_root=peak_growth > 0)
         # 干净账核验失败不是仅等待对账：先持久失效，避免本次或后续控制写把偏低旧账当权威计数。
         # 复用结算的失效落盘/重试合同；普通dirty挂起未尝试核验，仍保留有界增长语义。
         if not complete and not authoritative and not snapshot_invalidated and ledger.get('dirty_since') is None:
@@ -420,19 +425,19 @@ class OwnerQuotaAdmission:
         bounded = bounded_host_control or (
             not complete and not authoritative and not snapshot_invalidated
             and type(bounded_control_growth_bytes) is int
-            and 0 < final - replaced <= bounded_control_growth_bytes
+            and 0 < peak_growth <= bounded_control_growth_bytes
             and _quota_control_baseline(root, ledger, reservation=self._reservation)
         )
         permanent_pending = False
-        if not complete and not authoritative and not bounded and final > replaced:
+        if not complete and not authoritative and not bounded and peak_growth > 0:
             spent = ledger.get('permanent_pending_growth_bytes', 0)
             pending_limit = self._enforcer.permanent_pending_growth_bytes
             spent = spent if type(spent) is int and spent >= 0 else pending_limit
             # 待对账余量只能借用同一 owner 的完整历史基线；缺账的默认零计数不能授权增长。
             if (permanent_only and not snapshot_invalidated
                     and _quota_control_baseline(root, ledger, reservation=self._reservation)
-                    and spent + (final - replaced) <= min(pending_limit, headroom)):
-                ledger['permanent_pending_growth_bytes'] = spent + (final - replaced)
+                    and spent + peak_growth <= min(pending_limit, headroom)):
+                ledger['permanent_pending_growth_bytes'] = spent + peak_growth
                 permanent_pending = True
             else:
                 ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
@@ -444,8 +449,8 @@ class OwnerQuotaAdmission:
             projected_bytes=max(0, used - replaced + final),
             max_bytes=self._enforcer.max_bytes,
         )
-        if not bounded_host_control and projection.projected_bytes > projection.max_bytes + headroom and projection.projected_bytes > used:
-            raise OwnerQuotaExceeded(projection)
+        if not bounded_host_control and peak_growth > 0 and used + peak_growth > projection.max_bytes + headroom:
+            raise OwnerQuotaExceeded(OwnerQuotaProjection(used, used + peak_growth, projection.max_bytes))
         rebased = None
         if complete:
             ledger.update(used_bytes=total, inode_count=count, dirty_since=None, usage_authoritative=True,
@@ -483,7 +488,7 @@ class OwnerQuotaAdmission:
         for path, size in current_sizes.items():
             self._before.setdefault(path, size)
             self._before_inodes.setdefault(path, _billed_file_inode(root, path))
-        delta = max(0, final - replaced)
+        delta = peak_growth
         ledger['reservations'][self._reservation] = {'bytes': delta, 'expires_at': time.time() + 300,
             'paths': [str(path.relative_to(root)) for path in self._before]}
         ledger['reserved_bytes'] = sum(row['bytes'] for row in ledger['reservations'].values())
@@ -715,7 +720,7 @@ class OwnerQuotaEnforcer:
             _remember_quota_finite_root(self.owner_root)
 
     # LLM: 默认轮询同一原锁直至取得或取消；非阻塞仍立即拒绝竞争，检查和完整写入始终在同一锁内。
-    # LLM: C只透传锁出生策略，原quota锁仍跨领域/同步embedding；max_bytes<=0不添scan或新限制。
+    # LLM: C只透传锁出生策略，原quota锁仅覆盖容量准入及实际写入；max_bytes<=0不添scan或新限制。
     # 函数用途: 持原owner配额锁供领域同一准入共享，等待在Root外。
     @contextmanager
     def admission(self, *, blocking: bool = True, should_cancel: Callable[[], bool] | None = None) -> Iterator[OwnerQuotaAdmission]:

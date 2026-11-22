@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 
+from ..common.cancellation import bind_cancellation_token
 from ..contracts.tool_approval import ToolApprovalRequest
 from ..plugin_events.decision_ledger import (
     PLUGIN_GATE_DECISION_EVIDENCE_KEY,
@@ -26,7 +27,8 @@ def tighten_plugin_decision(request: object, call: object, host: ActionDecision)
     gate_call = GateCall(call, host.resolved_effect, actor, context.get("interactive") is True,
                          _approved_gate_references(request, call))
     try:
-        reviews = request.plugin_gate_reviewer(gate_call)
+        with bind_cancellation_token(getattr(request, "cancellation_token", None)):
+            reviews = request.plugin_gate_reviewer(gate_call)
     except Exception:  # noqa: BLE001 读安装/取得共用池失败宁严，不把异常或路径回显给模型
         evidence = {**host.evidence, "plugin_gate_unavailable": True,
                     "plugin_gate_ref": _gate_reference(call, [])}

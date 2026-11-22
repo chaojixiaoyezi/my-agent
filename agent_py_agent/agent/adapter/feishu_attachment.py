@@ -2,7 +2,6 @@
 # 模块用途: 为飞书原适配器提供不可变附件上传能力，沿原token/multipart/uuid运输发送。
 from __future__ import annotations
 
-import hashlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,12 +13,9 @@ from .feishu_media import MAX_FILE_BYTES, MAX_IMAGE_BYTES, file_message_type, fi
 # 函数用途: 将原授权目标与冻结附件组成原multipart/消息API请求，保留文件名/类型/稳定uuid。
 def _send_frozen_feishu_attachment(adapter, target, item, idempotency_key, as_image, *,
                                   reply_to='', reply_in_thread=None):
-    from .feishu import _feishu_request_uuid, _send_feishu_media, _upload_feishu_bytes
+    from .feishu import _feishu_request_uuid, _send_feishu_media, _upload_feishu_snapshot
 
-    if (not isinstance(item, VerifiedAttachmentContent) or type(item.content) is not bytes
-        or len(item.content) != item.attachment.size_bytes
-        or len(item.content) > (MAX_IMAGE_BYTES if as_image else MAX_FILE_BYTES)
-        or hashlib.sha256(item.content).hexdigest() != item.attachment.sha256):
+    if not isinstance(item, VerifiedAttachmentContent) or item.size > (MAX_IMAGE_BYTES if as_image else MAX_FILE_BYTES):
         return False
     name = item.attachment.name
     token = adapter._get_tenant_access_token()
@@ -39,7 +35,7 @@ def _send_frozen_feishu_attachment(adapter, target, item, idempotency_key, as_im
     key = receipt.upload_ref if receipt is not None else None
     if not key:
         # 上传确认先落原组件账；first_dispatch_at 不包括这段耗时。
-        key = _upload_feishu_bytes(item.content, name, kind, fields, token)
+        key = _upload_feishu_snapshot(item, name, kind, fields, token)
         if key and state is not None:
             receipt = state.save(replace(receipt, phase='upload_confirmed', upload_ref=key))
     return bool(key) and _send_feishu_media(target, 'image' if as_image else file_message_type(Path(name)),

@@ -11,7 +11,7 @@ from pathlib import Path
 from sqlite3 import OperationalError
 
 from ..common import nofollow_fs
-from ..common.json_io import locked_json_path
+from ..common.json_io import locked_json_path, path_thread_lock
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
@@ -23,6 +23,12 @@ from .models import AGENT_CAPABILITY_STATUS_AVAILABLE, AgentCapability
 from .request_status import is_blocked_request_status, is_declined_request_status
 
 logger = logging.getLogger(__name__)
+
+
+class HandoffCoverageError(RuntimeError):
+    def __init__(self, reason):
+        super().__init__(f"HANDOFF_COVERAGE_UNAVAILABLE: {reason}。本次未修改账本（not_started）。"
+                         "请等待协作维护核验账本并重新提交索引后重试。")
 
 
 # LLM: 新能力登记只在此按 agent_id 原子 upsert；历史身份永久保留，活跃投影及 pending 路由独立维护。
@@ -93,6 +99,7 @@ class CollaborationHistoryIndex:
                     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS roster_seen (agent_id TEXT PRIMARY KEY);
         """)
+        self._install_handoffs(db)
         if not db.execute("SELECT 1 FROM meta WHERE key='cases_complete'").fetchone():
             try:
                 with os.scandir(self.root / "cases") as entries:
@@ -113,6 +120,140 @@ class CollaborationHistoryIndex:
                 raise
         self._install(db)
         return True
+
+    def _install_handoffs(self, db):
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS handoff_rows (
+                seq INTEGER PRIMARY KEY, case_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                state TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL,
+                UNIQUE(case_id,item_id)
+            );
+            CREATE INDEX IF NOT EXISTS handoff_case_order ON handoff_rows(case_id,seq);
+            CREATE TABLE IF NOT EXISTS handoff_routes (
+                scope TEXT NOT NULL, case_id TEXT NOT NULL, seq INTEGER NOT NULL
+                    REFERENCES handoff_rows(seq) ON DELETE CASCADE,
+                PRIMARY KEY(scope,case_id,seq)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS handoff_counts (scope TEXT PRIMARY KEY, n INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS handoff_sources (case_id TEXT PRIMARY KEY, signature TEXT);
+            CREATE INDEX IF NOT EXISTS handoff_dirty ON handoff_sources(case_id) WHERE signature IS NULL;
+        """)
+        complete = "0" if (self.root / "handoff_items").exists() else "1"
+        db.execute("INSERT OR IGNORE INTO meta VALUES ('handoffs_complete',?)", (complete,))
+
+    @contextmanager
+    def _read_handoffs(self):
+        # 只读连接不参与修复，不创建锁文件，忙立即报告覆盖不可用。
+        # SQLite 的 POSIX 文件锁与同进程额外 FD 共存，沿用写侧线程门防止并行 close。
+        handle = path_thread_lock(self.root / ".history-access")
+        if not handle.lock.acquire(blocking=False):
+            raise HandoffCoverageError("索引正提交")
+        try:
+            with ExitStack() as resources:
+                if nofollow_fs._supports_dir_fd():
+                    root = open_directory_beneath(self.root, (), require_dir_fd=True)
+                    resources.callback(os.close, root)
+                    opened = open_readonly_file_beneath(self.root, (self.path.name,))
+                    resources.callback(os.close, opened)
+                else:
+                    root = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
+                    opened = self.path.lstat()
+                pinned = [(self.path, opened)]
+                _verify_files(self.root, root, pinned)
+                uri = self.path.absolute().as_uri() + "?mode=ro"
+                db = sqlite3.connect(uri, uri=True, timeout=0)
+                resources.callback(db.close)
+                db.execute("BEGIN")
+                yield db
+                _verify_files(self.root, root, pinned)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise HandoffCoverageError(f"索引读取失败（{type(exc).__name__}）") from exc
+        finally:
+            handle.lock.release()
+
+    def mark_handoff_dirty(self, case_id):
+        with self.connect() as db:
+            previous = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case_id,)).fetchone()
+            db.execute("INSERT INTO handoff_sources VALUES (?,NULL) ON CONFLICT(case_id) "
+                       "DO UPDATE SET signature=NULL", (case_id,))
+            return previous[0] if previous else None
+
+    @staticmethod
+    def _handoff_scopes(case_id, state, actor):
+        return [_encode([c, s, a]) for c in (None, case_id)
+                for s in (None, state) for a in (None, actor)]
+
+    def publish_handoffs(self, case_id, signature, items, *, replace_case):
+        with self.connect() as db:
+            if replace_case:
+                previous = db.execute("SELECT seq,state,actor FROM handoff_rows WHERE case_id=?", (case_id,))
+                for seq, state, actor in previous.fetchall():
+                    self._remove_handoff_routes(db, case_id, seq, state, actor)
+                db.execute("DELETE FROM handoff_rows WHERE case_id=?", (case_id,))
+            for item in items:
+                old = db.execute("SELECT seq,state,actor FROM handoff_rows WHERE case_id=? AND item_id=?",
+                                 (case_id, item.item_id)).fetchone()
+                if old is not None:
+                    self._remove_handoff_routes(db, case_id, *old)
+                seq = db.execute(
+                    "INSERT INTO handoff_rows(case_id,item_id,state,actor,payload) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(case_id,item_id) DO UPDATE SET state=excluded.state,actor=excluded.actor,"
+                    "payload=excluded.payload RETURNING seq",
+                    (case_id, item.item_id, item.state, item.responsible_actor, _encode(item.to_dict()))
+                ).fetchone()[0]
+                scopes = self._handoff_scopes(case_id, item.state, item.responsible_actor)
+                db.executemany("INSERT INTO handoff_routes VALUES (?,?,?)", ((scope, case_id, seq) for scope in scopes))
+                db.executemany("INSERT INTO handoff_counts VALUES (?,1) ON CONFLICT(scope) "
+                               "DO UPDATE SET n=n+1", ((scope,) for scope in scopes))
+            db.execute("UPDATE handoff_sources SET signature=? WHERE case_id=?", (signature, case_id))
+
+    def _remove_handoff_routes(self, db, case_id, seq, state, actor):
+        scopes = self._handoff_scopes(case_id, state, actor)
+        db.executemany("DELETE FROM handoff_routes WHERE scope=? AND case_id=? AND seq=?",
+                       ((scope, case_id, seq) for scope in scopes))
+        db.executemany("UPDATE handoff_counts SET n=n-1 WHERE scope=?", ((scope,) for scope in scopes))
+        db.executemany("DELETE FROM handoff_counts WHERE scope=? AND n=0", ((scope,) for scope in scopes))
+
+    def handoff_coverage(self):
+        with self.connect() as db:
+            complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
+            dirty = db.execute("SELECT case_id FROM handoff_sources WHERE signature IS NULL "
+                               "ORDER BY case_id LIMIT ?", (self.PAGE_SIZE,)).fetchall()
+        return complete == ("1",), [row[0] for row in dirty]
+
+    def complete_handoffs(self):
+        with self.connect() as db:
+            db.execute("UPDATE meta SET value='1' WHERE key='handoffs_complete'")
+
+    def handoff_page(self, *, case_id, state, actor, after, limit):
+        scope = _encode([case_id, state, actor])
+        with self._read_handoffs() as db:
+            if case_id is None:
+                complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
+                dirty = db.execute("SELECT 1 FROM handoff_sources WHERE signature IS NULL LIMIT 1").fetchone()
+                if complete != ("1",) or dirty:
+                    raise HandoffCoverageError("全局覆盖尚未提交")
+            else:
+                current = file_signature(self.root / "handoff_items" / (case_id + ".jsonl"))
+                indexed = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case_id,)).fetchone()
+                if (indexed is None and current) or (indexed is not None and indexed[0] != current):
+                    raise HandoffCoverageError("该 case 的账本版本尚未提交")
+            count = db.execute("SELECT n FROM handoff_counts WHERE scope=?", (scope,)).fetchone()
+            rows = db.execute(
+                "SELECT route.case_id,route.seq,item.payload FROM handoff_routes route "
+                "CROSS JOIN handoff_rows item ON item.seq=route.seq "
+                "WHERE route.scope=? AND (route.case_id,route.seq)>(?,?) ORDER BY route.case_id,route.seq LIMIT ?",
+                (scope, *after, limit + 1)).fetchall()
+            if case_id is None:
+                for candidate in {row[0] for row in rows}:
+                    signature = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?",
+                                           (candidate,)).fetchone()
+                    current = file_signature(self.root / "handoff_items" / (candidate + ".jsonl"))
+                    if signature != (current,):
+                        raise HandoffCoverageError("分页中的账本版本尚未提交")
+            payloads = [json.loads(row[2]) for row in rows[:limit]]
+        next_key = rows[limit - 1][:2] if len(rows) > limit else None
+        return payloads, count[0] if count else 0, next_key
 
     # LLM: 原no-follow及访问锁不变；重装种子先提交，随后业务BEGIN和回滚不影响初始化。
     # 函数用途: 提供一次原子事务，拒绝索引、sidecar 或父目录身份被替换。

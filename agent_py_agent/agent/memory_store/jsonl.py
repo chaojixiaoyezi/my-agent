@@ -31,7 +31,12 @@ from ..common.json_io import (
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.text_norm import fold_key, nfc
 from ..retrieval.embedding_usage import EMBEDDING_USAGE, counted_as, embedding_input_type
-from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
+from ..user_space.owner_quota import (
+    OwnerQuotaAdmission,
+    OwnerQuotaChange,
+    OwnerQuotaExceeded,
+    OwnerQuotaUnavailable,
+)
 
 
 # LLM: 未知顶层字段单独保留，无损往返；内部_extra_fields不从磁盘授予canonical覆盖权。
@@ -161,6 +166,17 @@ def _quota_admission(
         return
     with enforcer.admission() as admission:
         yield admission
+
+
+def _projection_quota(admission):
+    if not getattr(admission, "enabled", False):
+        return {}
+
+    def admit(path, size, *, append):
+        admission.check([OwnerQuotaChange(path, size, append=append)],
+                        staging_bytes=0 if append else size, reclaimable=True)
+
+    return {"admit": admit}
 
 
 # LLM: 仅保留旧调用方导入名；20k现在是默认热工作集预算，不再作为正式写入拒绝条件。
@@ -360,11 +376,13 @@ class _JsonlMemoryIdentityMixin:
         self._semantic_status = dict(semantic_status or {"state": "configured" if embedder is not None else "disabled"})
         self._semantic_errors: dict[str, str] = {}
         self._vector_store_cache = None
+        self._vector_retry_after = ""
         self._text_vector_cache_obj = None
         self._vector_identity = dict(vector_identity) if vector_identity else None
         self.quota_enforcer = quota_enforcer
         # 访问信号缓冲:命中先累积内存,随下一次写原子落盘,避免每次召回都写一次文件。
         self._pending_access: dict[str, float] = {}
+        self._access_lock = threading.Lock()
         self._projection_cache_lock = threading.Lock()
         self._scope_pairs_cache: OrderedDict[
             str,
@@ -570,62 +588,13 @@ class _JsonlMemoryMutationMixin:
         committed: list[MemoryRecord]
         with _quota_admission(self.quota_enforcer, _admission) as admission, _managed_learning_batch_guard(self.path, operations):
             with self._locked_memory():
-                current_events = _strict_memory_events(self.path, include_tombstones=False)
-                working = _materialize_memory_events(current_events, include_expired=True)
-                active = {record.entry_id: record for record in working}
-                from .generation_manifest import StorageTombstones
-
-                barrier = StorageTombstones(self.path)
-                with barrier.snapshot() as snapshot:
-                    barriers = snapshot.entries(str(row.get("entry_id") or "").strip() for row in operations if isinstance(row, dict))
-                current_events.extend(barriers.values())
-                _require_memory_write_barriers(operations, barrier, barriers)
-                latest_events = {record.entry_id: record for record in current_events if record.action != "touch"}
-                committed = _prepare_memory_operations(
-                    operations,
-                    active,
-                    latest_events=latest_events,
-                )
+                result = self._commit_single_record(operations, admission)
+                if result is None:
+                    result = self._commit_memory_batch(operations, admission)
+                committed, persisted, final_removed_ids, removed_content_hashes, superseded_versions = result
                 if not committed:
                     return []
-                final_removed_ids = {
-                    record.entry_id
-                    for record in committed
-                    if record.action == "remove" and record.entry_id not in active
-                }
-                removed_content_hashes = {
-                    memory_content_hash(record.content)
-                    for record in [*current_events, *committed]
-                    if record.entry_id in final_removed_ids and record.content
-                }
-                removed_content_hashes.update(digest for record in current_events
-                    if record.entry_id in final_removed_ids for digest in record.removed_content_hashes)
-                removed_contents = {
-                    record.content
-                    for record in [*current_events, *committed]
-                    if record.entry_id in final_removed_ids and record.content
-                }
-                persisted = _persisted_remove_events(committed, current_events, final_removed_ids)
-                if final_removed_ids:
-                    batch_barriers = {**barriers, **{record.entry_id: record for record in persisted
-                                      if record.action == "remove"}}
-                    _require_memory_write_barriers(operations, barrier, batch_barriers)
-                # 被本次提交取代的旧正文：replace 会用新正文覆盖同 entry_id 的旧版本，
-                # 旧正文的缓存键必须在本次一并清掉，否则它只要事实还活着就永远留在缓存里（P2）。
-                superseded_versions = [
-                    prior
-                    for record in committed
-                    if record.action == "replace" and (prior := latest_events.get(record.entry_id)) is not None
-                ]
-                retained_events = [
-                    record for record in current_events if record.entry_id not in final_removed_ids
-                ]
-                pending_snapshot = dict(self._pending_access)
-                _write_compacted_memory(self, current_events, [*retained_events, *persisted], pending_snapshot, admission,
-                                        keep_history=len(retained_events) + len(persisted) <= 128,
-                                        redact_contents=removed_contents)
-                _consume_pending_snapshot(self, pending_snapshot)
-        from ._jsonl_indexing import removal_cleanup_phase
+        from ._jsonl_indexing import _active_vector_batch, removal_cleanup_phase
 
         with _quota_admission(self.quota_enforcer, _admission) as cleanup_admission, removal_cleanup_phase(
                 formal_memory_changed=True, enabled=bool(final_removed_ids)):
@@ -653,9 +622,171 @@ class _JsonlMemoryMutationMixin:
             # 已删除取全部历史版本；replace仅取被覆盖版本，新正文缓存不在清理范围内。
             if not final_removed_ids:
                 self._forget_cached_vectors(
-                    [(record.content, record.attributes) for record in superseded_versions if record.content]
+                    [(record.content, record.attributes) for record in superseded_versions if record.content],
+                    _admission=cleanup_admission,
                 )
+        if getattr(cleanup_admission, "enabled", False):
+            same_enforcer = getattr(cleanup_admission, "_enforcer", None) is self.quota_enforcer
+            if same_enforcer and (_admission is None or _active_vector_batch(self) is not None):
+                self._project_committed_vectors(persisted)
         return committed
+
+    def _commit_memory_batch(self, operations, admission):
+        current_events = _strict_memory_events(self.path, include_tombstones=False)
+        working = _materialize_memory_events(current_events, include_expired=True)
+        active = {record.entry_id: record for record in working}
+        from .generation_manifest import StorageTombstones
+
+        barrier = StorageTombstones(self.path)
+        with barrier.snapshot() as snapshot:
+            barriers = snapshot.entries(str(row.get("entry_id") or "").strip() for row in operations if isinstance(row, dict))
+        current_events.extend(barriers.values())
+        _require_memory_write_barriers(operations, barrier, barriers)
+        latest_events = {record.entry_id: record for record in current_events if record.action != "touch"}
+        committed = _prepare_memory_operations(
+            operations,
+            active,
+            latest_events=latest_events,
+        )
+        if not committed:
+            return [], [], set(), set(), []
+        final_removed_ids = {
+            record.entry_id
+            for record in committed
+            if record.action == "remove" and record.entry_id not in active
+        }
+        removed_content_hashes = {
+            memory_content_hash(record.content)
+            for record in [*current_events, *committed]
+            if record.entry_id in final_removed_ids and record.content
+        }
+        removed_content_hashes.update(digest for record in current_events
+            if record.entry_id in final_removed_ids for digest in record.removed_content_hashes)
+        removed_contents = {
+            record.content
+            for record in [*current_events, *committed]
+            if record.entry_id in final_removed_ids and record.content
+        }
+        persisted = _persisted_remove_events(committed, current_events, final_removed_ids)
+        self._attach_vector_obligations(persisted, admission)
+        if final_removed_ids:
+            batch_barriers = {**barriers, **{record.entry_id: record for record in persisted
+                              if record.action == "remove"}}
+            _require_memory_write_barriers(operations, barrier, batch_barriers)
+        # 被本次提交取代的旧正文：replace 会用新正文覆盖同 entry_id 的旧版本，
+        # 旧正文的缓存键必须在本次一并清掉，否则它只要事实还活着就永远留在缓存里（P2）。
+        superseded_versions = [
+            prior
+            for record in committed
+            if record.action == "replace" and (prior := latest_events.get(record.entry_id)) is not None
+        ]
+        retained_events = [
+            record for record in current_events if record.entry_id not in final_removed_ids
+        ]
+        pending_snapshot = self._access_snapshot()
+        _write_compacted_memory(self, current_events, [*retained_events, *persisted], pending_snapshot, admission,
+                                keep_history=len(retained_events) + len(persisted) <= 128,
+                                redact_contents=removed_contents)
+        _consume_pending_snapshot(self, pending_snapshot)
+        return committed, persisted, final_removed_ids, removed_content_hashes, superseded_versions
+
+    def _attach_vector_obligations(self, records, admission):
+        if not getattr(admission, "enabled", False) or self._embedder is None:
+            return
+        for record in records:
+            if record.action != "remove":
+                record._extra_fields["vector_projection"] = self._vector_obligation(record)
+
+    def _commit_single_record(self, operations, admission):
+        from ..user_space.managed_user_governance import managed_locked_memory_ids
+        from ._jsonl_maintenance import require_maintenance_event
+        from .generation_manifest import MemoryGenerationStore
+        from .read_index import MemoryReadIndex
+
+        if len(operations) != 1 or not isinstance(operation := operations[0], dict):
+            return None
+        action = str(operation.get("action") or "add").strip().lower()
+        if action not in {"add", "replace"}:
+            return None
+        store = MemoryGenerationStore(self.path)
+        root = store.manifest()
+        if root is None:
+            return None
+        entry_id = str(operation.get("entry_id") or "").strip()
+        index = MemoryReadIndex(self.path)
+        with store.tombstones.snapshot() as barrier:
+            if barrier.revision != root.get("barrier_revision"):
+                return None
+            entries = barrier.entries([entry_id]) if entry_id else {}
+        _require_memory_write_barriers(operations, store.tombstones, entries)
+        prior = segment = raw_rows = offset = None
+        if action == "replace":
+            location = (index.access_locations([entry_id], root) or {}).get(entry_id)
+            if location is None:
+                return None
+            segment, offset, version, digest = location
+            raw_rows = store.segment_rows(segment, _access={})
+            prior = _memory_record_from_obj(raw_rows[offset])
+            if (prior is None or prior.entry_id != entry_id or prior.version != version
+                    or memory_content_hash(prior.content) != digest):
+                raise ValueError("MEMORY_MUTATION_LOCATOR_CONFLICT")
+            require_maintenance_event(prior)
+            proposal = _replacement_memory_record(operation, prior, entry_id, version + 1, time.time(), 1)
+        else:
+            proposal = MemoryRecord(
+                role=str(operation.get("role") or "user").strip() or "user",
+                kind=str(operation.get("kind") or "fact").strip() or "fact",
+                content=str(operation.get("content") or "").strip(),
+                attributes=_operation_attributes(operation.get("attributes")),
+            )
+        if action == "add" or _memory_subject_key(proposal):
+            candidates = index.mutation_candidates(root, entry_id=entry_id, incoming=proposal, check_identity=action == "add")
+            if candidates is None:
+                return None
+        else:
+            candidates = [prior]
+        current = {record.entry_id: record for record in candidates}
+        if prior is not None and entry_id not in current:
+            return None
+        committed = _prepare_memory_operations(operations, current, latest_events=current)
+        if not committed:
+            return [], [], set(), set(), []
+        self._attach_vector_obligations(committed, admission)
+        snapshot = self._access_snapshot()
+        replacement = committed[0]
+        history = [prior, replacement] if prior is not None else committed
+        record, = _compact_memory_events(history, snapshot)
+        commit = _coordinator_memory_write if self.coordinator_io else None
+
+        def write(path, raw):
+            if commit is None:
+                write_private_text_file_atomic_unlocked(path, raw, preserve_bytes=True)
+            else:
+                commit(lambda: write_private_text_file_atomic_unlocked(path, raw, replace_once=True, preserve_bytes=True))
+
+        max_chars = self.memory_policy().active_library_max_chars
+        pinned_ids = managed_locked_memory_ids(self.path)
+        opts = {"write": write, "admission": admission, "commit": commit}
+        fixed_size = False
+        if segment is not None:
+            payload = _memory_events_text([record]).encode("utf-8")
+            original = (self.path.parent / segment["path"]).stat(follow_symlinks=False).st_size
+            replaced_bytes = len((json.dumps(raw_rows[offset], ensure_ascii=False) + "\n").encode("utf-8"))
+            fixed_size = segment["count"] == 1 or original - replaced_bytes + len(payload) <= _AUTHORITY_SCAN_MAX_BYTES // 2
+        if (prior is not None and prior.expires_at == record.expires_at and fixed_size
+                and root["active_chars"] <= max_chars
+                and ((segment["tier"] == "cold" and not _record_is_pinned(record, pinned_ids))
+                     or (segment["tier"] == "active"
+                         and (not record.expires_at or record.expires_at > time.time())
+                         and root["active_chars"] - len(prior.content) + len(record.content) <= max_chars))):
+            store.publish_fixed_row(root, segment, offset, raw_rows, record, max_chars=max_chars, **opts)
+            consumed = {entry_id: snapshot[entry_id]} if entry_id in snapshot else {}
+        else:
+            affected, active, cold, consumed = _single_record_layout(
+                store, root, segment, record, pinned_ids, index, snapshot, max_chars)
+            store.publish_row_layout(root, affected, active, cold, max_chars=max_chars, **opts)
+        _consume_pending_snapshot(self, consumed)
+        return committed, committed, set(), set(), [prior] if prior is not None else []
 
     # LLM: 此入口仅供显式 Memory schema migration 在已持久备份后清除 legacy active 正文；
     #   它留下 hash tombstone 并清派生索引，但刻意不清 Candidate/工具账本，因为旧正文已迁入新事实链。
@@ -907,7 +1038,7 @@ class _JsonlMemorySearchMixin:
 
         records = list(records)
         try:
-            fresh = MemoryReadIndex(self.path).resolve_ids(row.entry_id for row in records)
+            fresh = MemoryReadIndex(self.path).resolve_ids((row.entry_id for row in records), allow_partial=True)
         except MemoryReadIndexGenerationConflict:
             fresh = None
         if fresh is None:
@@ -1178,16 +1309,21 @@ class _JsonlMemorySearchMixin:
             return [], {**_scoped_retrieval_facts(None, 0, self._semantic_status),
                         "coverage": {"status": "complete", "result_truncated": False}}
 
+        revision = _search_authority_revision(self.path)
         embedder = None if lexical_only or not str(query or "").strip() else self._embedder
+        latency_safe = latency_safe or (
+            not self.coordinator_io and bool(getattr(self.quota_enforcer, "max_bytes", 0))
+        )
         options = {"scopes": scopes} if scopes is not None else {}
         if embedder is not None:
             options["include_semantic"] = True
         projected, coverage = self._search_tier_index(query, _AUTHORITY_SCAN_MAX_RECORDS, **options)
-        if projected is None:
+        if projected is None or coverage["status"] == "partial":
             from ._jsonl_indexing import bounded_authority_records
 
-            projected, scanned = bounded_authority_records(self, max_records=_AUTHORITY_SCAN_MAX_RECORDS,
+            source, scanned = bounded_authority_records(self, max_records=_AUTHORITY_SCAN_MAX_RECORDS,
                 max_bytes=_AUTHORITY_SCAN_MAX_BYTES)
+            projected = list({row.entry_id: row for row in [*(projected or []), *source]}.values())
             coverage = {**coverage, **scanned}
         from .read_index import record_index_scope
 
@@ -1239,6 +1375,28 @@ class _JsonlMemorySearchMixin:
         else:
             keyword = []
         selected = _rerank_memory_records(keyword, query, top_k, retrieval_ordered=True)
+        if selected and _search_authority_revision(self.path) != revision:
+            from ._jsonl_indexing import bounded_authority_records
+            from .read_index import MemoryReadIndex, MemoryReadIndexGenerationConflict
+
+            with self._locked_memory():
+                try:
+                    fresh = MemoryReadIndex(self.path).resolve_ids(
+                        (record.entry_id for record in selected), allow_partial=True)
+                except MemoryReadIndexGenerationConflict:
+                    fresh = None
+                if fresh is None:
+                    fresh, _scan = bounded_authority_records(self, max_records=_AUTHORITY_SCAN_MAX_RECORDS,
+                        max_bytes=_AUTHORITY_SCAN_MAX_BYTES)
+            by_id = {record.entry_id: record for record in fresh}
+            selected = [
+                current for original in selected if (current := by_id.get(original.entry_id)) is not None
+                and (current.version, current.content, current.attributes, current.expires_at) ==
+                    (original.version, original.content, original.attributes, original.expires_at)
+            ]
+        now = time.time()
+        selected = [record for record in selected if (not record.expires_at or record.expires_at > now)
+                    and (scopes is None or record_index_scope(record) in scopes) and predicate(record)]
         if record_access:
             for record in selected:
                 self._note_access(record.entry_id)
@@ -1300,7 +1458,8 @@ class _JsonlMemorySearchMixin:
             # 有效性强弱只由**这一处**判据决定：在缓存锁内按最新 active 重算有效键集合。
             # 锁外再放一套等价复核会变成永远测不到的冗余防御（变异验证会存活），故不做。
             # 它同时收口两件事：记录已删除/被替换（P5），以及复核之后、写入之前发生的删除（P5b）。
-            cache.put(rows, keep=lambda: self._live_cache_keys(fingerprint))
+            with _quota_admission(self.quota_enforcer) as admission:
+                cache.put(rows, keep=lambda: self._live_cache_keys(fingerprint), **_projection_quota(admission))
             self._record_semantic_health("cache_write")
             reported = getattr(cache, "last_write_error", None)
             if reported:
@@ -1319,11 +1478,39 @@ class _JsonlMemorySearchMixin:
     # 函数用途: 清理已无活跃引用的文本向量，保留当前仍有效的缓存。
     # LLM: C原清理native优先同对象抛，普通故障仍健康诊断；不因禁用embedding跳旧磁盘正文清理。
     # 函数用途: 沿原active事实回收正文缓存，保清理未结。
-    def _forget_cached_vectors(self, contents: Iterable[tuple[str, object]]) -> None:
+    def _forget_cached_vectors(self, contents: Iterable[tuple[str, object]], *, _admission=None) -> None:
+        from ..retrieval.text_vector_cache import index_text, text_content_hash
         from ._jsonl_indexing import _purge_text_vector_orphans
+        from .read_index import MemoryReadIndex
 
+        previous = list(contents)
+        if not previous or not (self.path.parent / "memory_text_vectors.json").exists():
+            return
+        index = MemoryReadIndex(self.path)
         try:
-            _purge_text_vector_orphans(self)
+            with _quota_admission(self.quota_enforcer, _admission) as admission:
+                with self._locked_memory():
+                    orphaned = set()
+                    for content, attributes in previous:
+                        rows = index.locate_for_write(content_hash=memory_content_hash(content))
+                        if rows is None:
+                            orphaned = None
+                            break
+                        text = index_text(content, attributes)
+                        if not any(index_text(row.content, row.attributes) == text for row in rows):
+                            orphaned.add(text_content_hash(text))
+                    if orphaned:
+                        cache = self._text_vector_cache_for_reclaim()
+                        if cache is not None:
+                            options = _projection_quota(admission)
+                            cache.remove_content_hashes(orphaned, **options)
+                            error = cache.last_write_error
+                            if options and isinstance(error, (OwnerQuotaExceeded, OwnerQuotaUnavailable)):
+                                cache.discard(**options)
+                            elif error is not None:
+                                raise error
+                if orphaned is None:
+                    _purge_text_vector_orphans(self, admission=admission)
             self._record_semantic_health("cache_purge")
         except Exception as exc:
             if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
@@ -1380,7 +1567,7 @@ class _JsonlMemorySearchMixin:
     def _search_report_state(self, query: str, top_k: int):
         candidate_limit = max(top_k * 4, top_k + 8)
         projected, coverage = self._search_tier_index(query, candidate_limit)
-        if projected is not None:
+        if projected is not None and coverage["status"] == "complete":
             diagnostics = ([{"context": "memory_store.read_index", "error_type": "MEMORY_READ_INDEX_TRUNCATED",
                              "coverage": coverage}] if coverage.get("result_truncated") else [])
             return (_rerank_memory_records(projected, query, top_k), diagnostics,
@@ -1399,6 +1586,7 @@ class _JsonlMemorySearchMixin:
         elif scanned["partial"]:
             load_errors.append({"context": "memory_store.read_index", "error_type": "MEMORY_AUTHORITY_SCAN_PARTIAL",
                 "coverage": coverage, "fallback": "bounded_authority_scan"})
+        active_records = list({row.entry_id: row for row in [*(projected or []), *active_records]}.values())
         lexical = _MemoryLexicalQuery(query)
         source_records = _search_memory_records(active_records, query, candidate_limit, lexical=lexical)
         return (_rerank_memory_records(source_records, query, top_k, lexical=lexical), load_errors,
@@ -1544,27 +1732,57 @@ class _JsonlMemoryLifecycleMixin:
     def _note_access(self, entry_id: str) -> None:
         if not entry_id:
             return
-        self._pending_access[entry_id] = time.time()
+        with self._access_lock:
+            self._pending_access[entry_id] = max(self._pending_access.get(entry_id, 0.0), time.time())
+
+    def _access_snapshot(self):
+        with self._access_lock:
+            return self._pending_access.copy()
+
+    def _flush_indexed_access(self, snapshot, admission, *, commit=None):
+        from .generation_manifest import MemoryGenerationStore
+        from .read_index import MemoryReadIndex
+
+        store = MemoryGenerationStore(self.path)
+        root = store.manifest()
+        if root is None:
+            return None
+        locations = MemoryReadIndex(self.path).access_locations(snapshot, root)
+        if locations is None:
+            return None
+        if commit is None and self.coordinator_io:
+            commit = _coordinator_memory_write
+
+        def write(path, raw):
+            if commit is None:
+                write_private_text_file_atomic_unlocked(path, raw)
+            else:
+                commit(lambda: write_private_text_file_atomic_unlocked(path, raw, replace_once=True))
+
+        return store.publish_access_delta(root, locations, snapshot, write=write, admission=admission, commit=commit)
 
     # LLM: 落盘仍是写路径职责(锁内原子);公开入口供无写场景时手动冲刷。
     # LLM: 遵循quota→policy→formal锁序（按parents[2]定位owner_home），不枚举永久删除账，折叠访问时间不改版本；成功后才比较清旧pending。
     # 函数用途: 原子压实访问热度，失败保留待刷信号。
     def flush_access_events(self) -> int:
-        if not self._pending_access:
+        if not self._access_snapshot():
             return 0
         resolved = self.path.absolute()
         owner_home = resolved.parents[2] if len(resolved.parents) >= 3 else resolved.parent.parent
         with _quota_admission(self.quota_enforcer, None) as admission, _managed_policy_scope(owner_home):
             with self._locked_memory():
-                if not self._pending_access:
+                snapshot = self._access_snapshot()
+                if not snapshot:
                     return 0
-                current_events = _strict_memory_events(self.path, include_tombstones=False)
-                active_ids = {record.entry_id for record in _materialize_memory_events(current_events)}
-                snapshot = dict(self._pending_access)
-                pending = {key: stamp for key, stamp in snapshot.items() if key in active_ids}
-                _write_compacted_memory(self, current_events, current_events, pending, admission)
+                count = self._flush_indexed_access(snapshot, admission)
+                if count is None:
+                    current_events = _strict_memory_events(self.path, include_tombstones=False)
+                    active_ids = {record.entry_id for record in _materialize_memory_events(current_events)}
+                    pending = {key: stamp for key, stamp in snapshot.items() if key in active_ids}
+                    _write_compacted_memory(self, current_events, current_events, pending, admission)
+                    count = len(pending)
                 _consume_pending_snapshot(self, snapshot)
-        return len(pending)
+        return count
 
     # LLM: 只给当前owner实际HTTP长scope使用；原formal锁在Root外持有，锁出生/固定一次replace各消费同source末门，失败保完整snapshot。
     #   只在成功search后显式调用，不在finally补写；原默认flush/apply_batch不变，C3-J另负责其它写链。
@@ -1573,7 +1791,7 @@ class _JsonlMemoryLifecycleMixin:
     def flush_access_events_from_source(self) -> int:
         from ..common.global_write_commit import execute_global_write
 
-        snapshot = dict(self._pending_access)
+        snapshot = self._access_snapshot()
         if not snapshot:
             return 0
 
@@ -1586,12 +1804,15 @@ class _JsonlMemoryLifecycleMixin:
         owner_home = resolved.parents[2] if len(resolved.parents) >= 3 else resolved.parent.parent
         with _quota_admission(self.quota_enforcer, None) as admission, _managed_policy_scope(owner_home):
             with locked_json_path(self.path, birth_commit=commit):
-                current_events = _strict_memory_events(self.path, require_source=True, include_tombstones=False)
-                active_ids = {record.entry_id for record in _materialize_memory_events(current_events)}
-                pending = {key: stamp for key, stamp in snapshot.items() if key in active_ids}
-                _write_compacted_memory(self, current_events, current_events, pending, admission, commit=commit)
+                count = self._flush_indexed_access(snapshot, admission, commit=commit)
+                if count is None:
+                    current_events = _strict_memory_events(self.path, require_source=True, include_tombstones=False)
+                    active_ids = {record.entry_id for record in _materialize_memory_events(current_events)}
+                    pending = {key: stamp for key, stamp in snapshot.items() if key in active_ids}
+                    _write_compacted_memory(self, current_events, current_events, pending, admission, commit=commit)
+                    count = len(pending)
         _consume_pending_snapshot(self, snapshot)
-        return len(pending)
+        return count
 
     # LLM: 原参数仅保留调用形状，条数/比例不再决定遗忘；只按字符预算同代转冷，返回搬迁条目而非删除事件。
     # 函数用途: 超热工作集预算时无损分层，彻底替代archive后remove的旧算法。
@@ -1827,6 +2048,21 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
             self._text_vector_cache_obj = TextVectorCache(self.path.parent / "memory_text_vectors.json", **({} if not self.coordinator_io else {"coordinator_io": True}))
         return self._text_vector_cache_obj
 
+    def _embedding_space(self):
+        from ..retrieval.text_vector_cache import embedder_fingerprint
+
+        embedder = self._embedder
+        return embedder, embedder_fingerprint(embedder), deepcopy(self._vector_identity), getattr(embedder, "dim", None)
+
+    def _vector_obligation(self, record):
+        _, fingerprint, identity, dimension = self._embedding_space()
+        return {"schema_version": 1, "version": record.version, "embedder": fingerprint,
+                "identity": identity, "dimension": dimension}
+
+    def _embedding_space_is_current(self, expected):
+        current = self._embedding_space()
+        return current[0] is expected[0] and current[1:] == expected[1:]
+
     # LLM: 向量写失败不改变权威提交；metadata 仍需携带可与 active JSONL 复核的完整身份。
     #   身份不一致时拒绝写入（不把新模型的向量混进旧库），降级状态可见，等重建修正。
     #   嵌入请求按“记忆写入”计入进程用量（S7，embedding_usage）。
@@ -1848,36 +2084,79 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
                 return
             from ..retrieval.text_vector_cache import index_text
 
+            space = self._embedding_space()
+            embedder = space[0]
             for offset in range(0, len(records), 32):
                 batch = records[offset:offset + 32]
                 texts = [index_text(record.content, record.attributes) for record in batch]
                 if self.coordinator_io:
                     _coordinator_memory_write(lambda: None)
                 with embedding_input_type("db"):
-                    vectors = self._embedder.embed(texts)
+                    vectors = embedder.embed(texts)
                 if len(vectors) != len(batch):
                     raise ValueError("embedding result count differs from memory batch")
-                if self._write_current_vectors(store, list(zip(batch, vectors, texts, strict=True))):
+                if self._write_current_vectors(store, list(zip(batch, vectors, texts, strict=True)), space=space):
                     self._record_semantic_health("index")
         except Exception as exc:
             if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
                 raise
             self._record_semantic_health("index", exc)
 
+    def _current_projection_records(self, ids):
+        from .generation_manifest import MemoryGenerationStore
+        from .read_index import MemoryReadIndex
+
+        if MemoryGenerationStore(self.path).manifest() is None:
+            return self._maintenance_records()
+        records = MemoryReadIndex(self.path).resolve_ids(ids, allow_partial=True)
+        if records is None and not getattr(self.quota_enforcer, "max_bytes", 0):
+            return self._maintenance_records()
+        return records or []
+
     # LLM: 网络embedding不占权威锁；真正落盘时持锁复核至写完，删除或替换先提交则拒绝旧正文。
     # LLM: 同一formal锁下只读一次当前逻辑库，逐项核对ID/版本/正文/范围后调用upsert_many；删除先行拒绝旧投影。
     # 函数用途: 将仍然有效的一批向量作为同一快照发表，返回实际入选条数。
-    def _write_current_vectors(self, store, embedded) -> int:
-        with locked_json_path(self.path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_memory_write})):
-            current = {row.entry_id: row for row in self._maintenance_records()}
+    def _write_current_vectors(self, store, embedded, *, space=None) -> int:
+        with _quota_admission(self.quota_enforcer) as admission, self._locked_memory():
+            if space is not None and not self._embedding_space_is_current(space):
+                from ..retrieval.vector_store import VectorIdentityError
+
+                raise VectorIdentityError("VECTOR_SPACE_CHANGED")
+            current = {row.entry_id: row for row in self._current_projection_records(
+                record.entry_id for record, _vector, _text in embedded)}
             rows = []
             for record, vector, text in embedded:
                 latest = current.get(record.entry_id)
                 if (latest is not None and latest.version == record.version and latest.content == record.content
                         and latest.attributes == record.attributes):
                     rows.append((_record_vec_id(record), vector, text, _record_payload(record)))
-            store.upsert_many(rows)
+            store.upsert_many(rows, **_projection_quota(admission))
             return len(rows)
+
+    def _retry_vector_obligations(self):
+        """重启后从正式事实继续，本地游标只用于有界轮巡。"""
+        from .read_index import MemoryReadIndex
+
+        enforcer = self.quota_enforcer
+        if not getattr(enforcer, "max_bytes", 0) or self._embedder is None:
+            return
+        index = MemoryReadIndex(self.path)
+        with self._locked_memory():
+            page = index.page_after(self._vector_retry_after, limit=32)
+            if page is None:
+                return
+            candidates, more, operation = page
+            records = index.resolve(candidates, operation_id=operation)
+            self._vector_retry_after = candidates[-1]["id"] if more and candidates else ""
+        requested = [record for record in records
+                     if record._extra_fields.get("vector_projection") == self._vector_obligation(record)]
+        if not requested:
+            return
+        store = self._vector_store()
+        ready = store.completed_projections({
+            record.entry_id: record._extra_fields["vector_projection"] for record in requested
+        })
+        self._index_vectors([record for record in requested if record.entry_id not in ready])
 
     # LLM: 显式维护只操作owner内读索引，先严格预检再迁移/重建；一次至多1000条，完整性另见coverage。
     # 函数用途: 推进正式记忆派生索引并返回实际已覆盖条数，不再清空或重写workspace。
@@ -1891,6 +2170,7 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
         self.migrate_tiers()
         progress = self.rebuild_read_index()
         self._retain_text_cache_keys()
+        self._retry_vector_obligations()
         return int(progress.get("indexed_records") or 0)
 
     # LLM: 维护与正式提交统一按活跃index_text回收全部指纹，不依赖embedder；软写失败必须可见。
@@ -1922,7 +2202,7 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
     # LLM: 可选原claim短门只覆盖cache最终改写；原keep集合长读取在T外，四实际类型原对象透传不作0成功。
     # LLM: C当前scope/source native同对象优先，原physical四类透传仍保；keep扫描门外，不把回收0当落盘成功。
     # 函数用途: 按原active文本清理孤儿缓存并保普通错误诊断。
-    def reclaim_text_cache_orphans(self, *, commit_transition=None) -> tuple[int, str]:
+    def reclaim_text_cache_orphans(self, *, commit_transition=None, _admission=None) -> tuple[int, str]:
         cache = self._text_vector_cache_for_reclaim()
         if cache is None:
             return 0, "cache_unavailable"
@@ -1936,9 +2216,15 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
             }
             # LLM: keep集合已在门外按原记录算出；这里只复用原cache锁内改写，不含embedder/网络。
             # 函数用途: 在原短提交门里回收派生缓存键。
-            def operation():
-                return cache.retain_content_hashes(keep_hashes)
-            dropped = operation() if commit_transition is None else commit_transition(operation)
+            with _quota_admission(self.quota_enforcer, _admission) as admission:
+                options = _projection_quota(admission)
+                if commit_transition is not None:
+                    options["commit"] = commit_transition
+                dropped = cache.retain_content_hashes(keep_hashes, **options)
+                if admission is not None and admission.enabled and isinstance(
+                        cache.last_write_error, (OwnerQuotaExceeded, OwnerQuotaUnavailable)):
+                    dropped = len(cache)
+                    cache.discard(**options)
         except Exception as exc:
             if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
                 raise
@@ -2046,13 +2332,14 @@ class _JsonlMemoryVectorAdminMixin:
             return {"ok": False, "reason": "MEMORY_AUTHORITY_UNREADABLE", "failed_stage": "read",
                     "attempted": 0, "embedded": 0, "failed": 0, "rebuilt": 0,
                     "active_count": None, "vector_count": store.summary()["vector_count"]}
+        space = self._embedding_space()
         rows, failure = self._embed_rebuild_rows(records)
         # failed 只数嵌入失败的记录（首个失败即停，所以是 0 或 1）；写盘失败看 failed_stage=write。
         failed = 0 if failure is None else 1
         counts = {"active_count": len(records), "attempted": len(rows) + failed, "embedded": len(rows), "failed": failed}
         if failure is None:
             try:
-                self._replace_current_vectors(store, records, rows, require_source=require_source)
+                self._replace_current_vectors(store, records, rows, require_source=require_source, space=space)
             except Exception as exc:
                 failure = ("write", getattr(exc, "reason", None) or type(exc).__name__)
         if failure is not None:
@@ -2065,10 +2352,12 @@ class _JsonlMemoryVectorAdminMixin:
 
     # LLM: 与删除共用权威锁；重读保留预览/首读已见源要求，不能把两次空列表相等当作来源有效。
     # 函数用途: 发布前验证来源及active版本，整份拒绝丢源/坏源/快照变化，禁止已删正文复活。
-    def _replace_current_vectors(self, store, records, rows, *, require_source=False) -> None:
+    def _replace_current_vectors(self, store, records, rows, *, require_source=False, space=None) -> None:
         from ..retrieval.vector_store import VectorStoreError
 
-        with locked_json_path(self.path):
+        with _quota_admission(self.quota_enforcer) as admission, self._locked_memory():
+            if space is not None and not self._embedding_space_is_current(space):
+                raise VectorStoreError("VECTOR_SPACE_CHANGED")
             try:
                 current = self._maintenance_snapshot(require_source=require_source).records
             except (OSError, ValueError, TypeError) as exc:
@@ -2076,7 +2365,7 @@ class _JsonlMemoryVectorAdminMixin:
             if [(r.entry_id, r.version, r.content, r.attributes) for r in current] != [
                     (r.entry_id, r.version, r.content, r.attributes) for r in records]:
                 raise VectorStoreError("MEMORY_SNAPSHOT_CHANGED")
-            store.replace_all(rows)
+            store.replace_all(rows, **_projection_quota(admission))
 
     # LLM: 重建的嵌入阶段：一次只嵌一条，便于准确计数；首个失败即停并返回 ("embed", 原因码或异常类型名)，不吞成功。
     #   与写入、召回同一段索引文本（index_text），条目 text 存这段文本，召回才能直接复用重建好的向量（S3）。
@@ -2149,6 +2438,64 @@ def _record_payload(record: MemoryRecord) -> dict:
         if not float(payload.get(key) or 0.0):
             payload.pop(key, None)
     return payload
+
+
+def _record_is_pinned(record, pinned_ids):
+    attrs = record.attributes or {}
+    return record.entry_id in pinned_ids or attrs.get("pinned") is True or attrs.get("hot_placement") == "pinned"
+
+
+def _single_record_layout(store, root, previous, replacement, pinned_ids, index, snapshot, max_chars):
+    from ._jsonl_maintenance import require_maintenance_event
+    from .generation_manifest import partition_records
+
+    selected, baseline = {}, {}
+    now = time.time()
+
+    def load(segment):
+        path = segment["path"]
+        if path not in selected:
+            rows = []
+            for payload in store.segment_rows(segment):
+                record = _memory_record_from_obj(payload)
+                require_maintenance_event(record)
+                rows.append(record)
+            selected[path] = (segment, rows)
+            baseline.update({record.entry_id: record for record in rows})
+        return selected[path][1]
+
+    for segment in root["segments"]:
+        if segment["tier"] == "active" or segment == previous:
+            load(segment)
+    if pinned_ids:
+        locations = index.access_locations(pinned_ids, root) or {}
+        for segment, _, _, _ in locations.values():
+            load(segment)
+    cold_ids = {record.entry_id for segment, rows in selected.values() if segment["tier"] == "cold"
+                for record in rows}
+    records = {**baseline, replacement.entry_id: replacement}
+    consumed = {}
+    for entry_id, record in records.items():
+        if entry_id in snapshot:
+            stamp = snapshot[entry_id]
+            consumed[entry_id] = stamp
+            records[entry_id] = replace(record, last_accessed_at=max(record.last_accessed_at, stamp))
+    visible = [record for record in records.values() if not record.expires_at or record.expires_at > now]
+    expired = [record for record in records.values() if record.expires_at and record.expires_at <= now]
+    active, cold = partition_records(visible, max_chars, cold_ids=cold_ids, pinned_ids=pinned_ids)
+    cold.extend(expired)
+    new_cold = [record for record in cold if record.entry_id not in cold_ids]
+    if new_cold:
+        groups = {record.expires_at for record in new_cold}
+        for expiry in groups:
+            for other in reversed(root["segments"]):
+                if (other["tier"] == "cold" and other.get("expires_before", 0) == expiry
+                        and other["path"] not in selected and other["count"] < 1000):
+                    cold.extend(load(other))
+                    break
+    active.sort(key=lambda record: (record.created_at, record.entry_id))
+    cold.sort(key=lambda record: (record.created_at, record.entry_id))
+    return list(selected.values()), active, cold, consumed
 
 
 # LLM: 正式 entry_id 优先；legacy fallback 只用于派生索引对齐，不能写回改变权威身份。
@@ -2728,9 +3075,10 @@ def _coordinator_memory_write(operation):
 # LLM: 仅原writer已成功后比较删除本次旧快照；新时间戳和任何失败保留原pending，不建第二账。
 # 函数用途: 清除已经耐久随formal写入的旧访问信号。
 def _consume_pending_snapshot(memory, snapshot):
-    for key, stamp in snapshot.items():
-        if memory._pending_access.get(key) == stamp:
-            del memory._pending_access[key]
+    with memory._access_lock:
+        for key, stamp in snapshot.items():
+            if memory._pending_access.get(key) == stamp:
+                del memory._pending_access[key]
 
 
 # LLM: 名字与正式库绑定；通用测试库不同basename也不能共享删除权威。
@@ -2751,6 +3099,7 @@ def _memory_stamp(path: Path) -> tuple:
     root = store.manifest()
     if root:
         sources.extend(path.parent / item["path"] for item in root["segments"])
+        sources.extend(path.parent / item["access_path"] for item in root["segments"] if "access_path" in item)
     for source in sources:
         try:
             stat = source.stat()
@@ -2871,8 +3220,10 @@ def _write_compacted_memory(memory, history, events, pending, admission, *, comm
     archive_text, text = _memory_events_text(archived), _memory_events_text(compacted)
     archive_path = _tombstone_path(memory.path)
     if admission is not None:
-        admission.check([OwnerQuotaChange(memory.path, len(text.encode("utf-8"))),
-                         OwnerQuotaChange(archive_path, len(archive_text.encode("utf-8")))])
+        changes = [OwnerQuotaChange(memory.path, len(text.encode("utf-8"))),
+                   OwnerQuotaChange(archive_path, len(archive_text.encode("utf-8")))]
+        options = {"staging_bytes": sum(change.final_size for change in changes)} if getattr(admission, "enabled", False) else {}
+        admission.check(changes, **options)
     if redact_contents:
         memory._redact_local_tool_ledgers(redact_contents)
     if commit is None and memory.coordinator_io:
@@ -3038,10 +3389,11 @@ def _run_vector_backfill(job):
         vectors = embedder.embed(texts) if texts else []
     if len(vectors) != len(records) or any(len(vector) != len(query_vector) for vector in vectors):
         return
-    with memory._locked_memory():
+    with _quota_admission(memory.quota_enforcer) as admission, memory._locked_memory():
         if not _backfill_identity_current(job):
             return
-        current = {record.entry_id: record for record in memory._maintenance_records()}
+        current = {record.entry_id: record for record in memory._current_projection_records(
+            record.entry_id for record in records)}
         rows = {}
         for record, text, vector in zip(records, texts, vectors):
             active = current.get(record.entry_id)
@@ -3050,7 +3402,7 @@ def _run_vector_backfill(job):
                 rows[memory._cache_key(fingerprint, text)] = vector
         cache = memory._text_vector_cache()
         if rows:
-            cache.put(rows)
+            cache.put(rows, **_projection_quota(admission))
         if cache.last_write_error is not None:
             raise cache.last_write_error
         _query_vector(memory, query, query_vector)

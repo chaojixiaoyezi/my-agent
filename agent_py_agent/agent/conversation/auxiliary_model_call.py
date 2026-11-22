@@ -717,7 +717,11 @@ def _record_auxiliary_cost(
     response: object,
 ) -> None:
     try:
-        from ..agent_core.model.llm_metrics import record_llm_cost, record_run_cost
+        from ..agent_core.model.llm_metrics import (
+            cost_ledger_for_agent,
+            record_llm_cost,
+            record_run_cost,
+        )
 
         model = model_name(request.agent)
         record_llm_cost(model, response)
@@ -727,6 +731,7 @@ def _record_auxiliary_cost(
             str(request.run_id or ""),
             model,
             response,
+            ledger=cost_ledger_for_agent(request.agent),
         )
     except Exception:
         pass

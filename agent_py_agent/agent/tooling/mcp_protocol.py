@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..common.cancellation import (
@@ -125,6 +126,12 @@ def require_mcp_wait(deadline: float, closed: threading.Event, *, allow_cancelle
 
 # LLM: 每个实例只服务一个固定进程；迟到响应不积压，目录变更只修改本连接的代次。
 # 类用途: 为读线程与等待请求提供独立响应箱，避免旧线程污染重连后的新连接。
+@dataclass
+class _PendingResponse:
+    deadline: float
+    ready: threading.Event = field(default_factory=threading.Event)
+
+
 class MCPInbox:
     # LLM: 创建纯内存状态；name 仅用于展示，不能当进程或插件身份。
     # 函数用途: 初始化当前连接的响应队列、关闭事件和目录变更计数。
@@ -132,8 +139,9 @@ class MCPInbox:
         self.name = name
         self.condition = threading.Condition()
         self.closed = threading.Event()
-        self.responses: dict[int, dict[str, Any]] = {}
         self.pending: set[int] = set()
+        self.responses: dict[int, dict[str, Any]] = {}
+        self._waiters: dict[int, _PendingResponse] = {}
         self.tools_generation = 0
         self.tools_changed = False
         self.stderr = MCPStderrTail(name)
@@ -143,7 +151,20 @@ class MCPInbox:
     def close(self) -> None:
         with self.condition:
             self.closed.set()
-            self.condition.notify_all()
+            for pending in self._waiters.values():
+                pending.ready.set()
+
+    def register(self, req_id: int, deadline: float) -> _PendingResponse:
+        pending = _PendingResponse(deadline)
+        self.pending.add(req_id)
+        self._waiters[req_id] = pending
+        return pending
+
+    def discard(self, req_id: int) -> None:
+        with self.condition:
+            self.pending.discard(req_id)
+            self._waiters.pop(req_id, None)
+            self.responses.pop(req_id, None)
 
     # LLM: 方法消息不能冒充响应；仅接受精确在途整数 ID，返回的 server 请求回包仍发送到原连接。
     # 函数用途: 消费通知或响应；对于服务端请求，返回应回复的 JSON-RPC 消息。
@@ -162,29 +183,25 @@ class MCPInbox:
                 if method == "notifications/tools/list_changed":
                     self.tools_generation += 1
                     self.tools_changed = True
-            elif type(msg_id) is int and ("result" in message) != ("error" in message) and msg_id in self.pending:
-                self.responses.setdefault(msg_id, message)
-                self.condition.notify_all()
+            elif type(msg_id) is int and ("result" in message) != ("error" in message):
+                pending = self._waiters.get(msg_id)
+                if pending is not None and time.monotonic() < pending.deadline:
+                    self.responses.setdefault(msg_id, message)
+                    pending.ready.set()
         return None
 
-    # LLM: 已有响应是已知事实；关闭只终止尚未取得结果的等待，超时不证明远端未执行。
-    # 函数用途: 在总期限内等原请求的响应，取消或断连时返回明确错误。
-    def await_response(self, req_id: int, method: str, deadline: float) -> Any:
-        with register_cancellation_callback(self.wake):
-            with self.condition:
-                while True:
+    def await_response(self, req_id: int, pending: _PendingResponse, method: str) -> Any:
+        with register_cancellation_callback(pending.ready.set):
+            while True:
+                with self.condition:
                     if cancellation_requested():
                         raise MCPError("MCP 调用已取消", code="MCP_CANCELLED")
-                    if req_id in self.responses:
-                        return unwrap_jsonrpc(self.name, self.responses.pop(req_id), method)
-                    require_mcp_wait(deadline, self.closed)
-                    self.condition.wait(timeout=min(max(0, deadline - time.monotonic()), 0.5))
-
-    # LLM: 取消回调只唤醒当前响应箱，不发请求、不结束其他连接。
-    # 函数用途: 使绑定取消 token 的请求及时重新检查取消状态。
-    def wake(self) -> None:
-        with self.condition:
-            self.condition.notify_all()
+                    response = self.responses.get(req_id)
+                    if response is not None:
+                        break
+                    require_mcp_wait(pending.deadline, self.closed)
+                pending.ready.wait(timeout=min(max(0, pending.deadline - time.monotonic()), 0.5))
+        return unwrap_jsonrpc(self.name, response, method)
 
 
 # LLM: result/error 判别已在消息入口验证；这里保留远端协议错误而不是返回空成功。

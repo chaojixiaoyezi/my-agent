@@ -94,15 +94,22 @@ _WORKFLOW_STOP_POLL_SECONDS = 0.2
 
 def wait_for_workflow_completion(futures, *, timeout=None):
     """Observe cancellation while leaves are queued or executing."""
+    futures = tuple(futures)
     deadline = None if timeout is None else time.monotonic() + timeout
-    while True:
+    while futures:
         _check_stop_cleanly()
+        # Future.cancel() 可在工作项获准前成功，普通 wait 不会观察到这种 CANCELLED。
+        done = {future for future in futures if future.done()}
+        if done:
+            return done
         delay = _WORKFLOW_STOP_POLL_SECONDS
         if deadline is not None:
             delay = max(0, min(delay, deadline - time.monotonic()))
         done, _ = wait(futures, timeout=delay, return_when=FIRST_COMPLETED)
         if done or deadline is not None and time.monotonic() >= deadline:
-            return done
+            return {future for future in futures if future.done()}
+    _check_stop_cleanly()
+    return set()
 
 
 def wait_for_retry(engine, deadline, *, sleeper=None):

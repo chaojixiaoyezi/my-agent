@@ -282,7 +282,7 @@ def _request_timeline(agent: object, candidates: tuple) -> dict | None:
         for request_id in candidates:
             if not isinstance(request_id, str) or not request_id:
                 continue
-            result = message_stage_timeline(gateway_root=root, request_id=request_id, owner_home=owner_home)
+            result = message_stage_timeline(gateway_root=root, request_id=request_id, owner_home=owner_home, summary_only=True)
             if result.get("ok"):
                 return {key: result[key] for key in ("request_id", "ok", "request_state", "summary", "coverage", "warnings")}
     except Exception:  # noqa: BLE001 - 状态面尽力附加，不得因诊断失败

@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +41,8 @@ from .batching import (
     BatchContinuation,
     BatchDispatch,
     batch_summary,
+    check_workflow_deadline,
+    current_workflow_deadline,
     dispatch_batches,
     merge_outputs,
     pack_items,
@@ -150,6 +153,7 @@ def _requires_terminal_publication_resume(record) -> bool:
 # 函数用途: 在步骤业务输出和运行终态发表前拒绝已接受的停止。
 def _check_stop():
     raise_if_cancelled()
+    check_workflow_deadline()
     if is_interrupted():
         raise InterruptedError('workflow interrupted')
 
@@ -196,6 +200,8 @@ def _script_pin(script_id, row):
 # LLM: 生命周期持有冻结定义、版本和断点合同，步骤调度由子类_drive提供，不建立另一执行器。
 # 类用途: 管理工作流创建、恢复与运行级合同，供公开引擎复用。
 class _WorkflowRunLifecycle:
+    _check_stop = staticmethod(_check_stop)
+
     # LLM: 构造不执行资产；外部debug执行器/分析器及Wave2扩展钩子只由可信宿主注入或模块延迟解析。
     # 函数用途: 绑定Owner存储、分析及可选通用扩展节点执行端口与生命周期钩子。
     def __init__(self, owner_home, *, escalation_handler=None, analysis_handler=None, skill_resolver=None,
@@ -476,6 +482,9 @@ class _WorkflowRunLifecycle:
             validate_definition_eligibility(definition)
             proof_steps = _terminal_agent_repair_steps(record)
             proof_only = terminal_agent_reconciliation or bool(proof_steps)
+            cleanup, cleanup_admission = (), None
+            if not proof_only and record.status not in ('cancelled', 'cancelling'):
+                cleanup, cleanup_admission = self._observe_resume_cleanup(record)
             if proof_only and any(option is not None for option in (
                     from_step_id, patched_step_output, updated_data_sources)):
                 raise ValueError('WORKFLOW_AGENT_COMPLETION_HOST_ONLY')
@@ -500,7 +509,12 @@ class _WorkflowRunLifecycle:
                 return self.store.complete_control(workflow_run_id, operation_key) if operation_key else record
             if record.status in ('cancelled', 'cancelling'):
                 raise ValueError('WORKFLOW_CANCELLED')
-            admission = self._authorize_run(record, 'resume')
+            if cleanup and (cleanup_admission is None or cleanup_admission.reconciled_output is None):
+                # 未启动证明可单独提交。已提交效果必须和原修复步骤一并落盘，
+                # 避免写到一半丢失会阻止重派的 cleanup_pending。
+                self._authorize_run(record, 'preflight')
+                self._publish_unstarted_cleanup(record, cleanup)
+            admission = cleanup_admission if cleanup_admission is not None else self._authorize_run(record, 'resume')
             from .step_watermarks import repair_pending_watermarks
 
             record = repair_pending_watermarks(self, record)
@@ -640,6 +654,87 @@ class _WorkflowRunLifecycle:
             return self.store.complete_control(workflow_run_id, operation_key) if operation_key else result
 
     resume_workflow = resume_workflow_run
+
+    def reconcile_pending_cleanup(self, workflow_run_id, observations):
+        """Owner 维护只附原操作身份证据或证明未启动，不执行原步骤。"""
+        from .orphan_maintenance import read_effect_cleanup_receipt
+
+        with self.store.execution_lock(workflow_run_id):
+            record = self.store.load_run(workflow_run_id)
+            if record.owner_id != self.owner_id:
+                return 0, ()
+            steps = self._observe_unstarted_cleanup(record)
+            if steps:
+                self._publish_unstarted_cleanup(record, steps)
+                return len(steps), ()
+            consumed = []
+            for step in record.steps:
+                facts = step.escalation_result
+                obligation = facts.get('cleanup_pending')
+                if not isinstance(obligation, dict):
+                    continue
+                evidence = read_effect_cleanup_receipt(observations, obligation)
+                if evidence is None:
+                    continue
+                binding, receipt = evidence
+                if (binding.get('owner_id') != record.owner_id
+                        or binding.get('execution_definition_ref') != record.execution_definition_ref):
+                    continue
+                facts.update(tool_operation_binding=binding, tool_receipt=receipt)
+                obligation['exit_proof'] = 'verified_operation_receipt'
+                consumed.append(obligation['effect_reservation_id'])
+            if consumed:
+                self.store.save_run(record)
+            return len(consumed), tuple(consumed)
+
+    def _observe_unstarted_cleanup(self, record):
+        from .dag_scheduler import cleanup_proves_not_started
+
+        pending = tuple(step for step in record.steps if step.escalation_result.get('cleanup_pending'))
+        if any(not cleanup_proves_not_started(self, record.workflow_run_id, step) for step in pending):
+            return None
+        return pending
+
+    def _observe_resume_cleanup(self, record):
+        from .dag_scheduler import cleanup_worker_exited
+        from .release_gate import WorkflowEffectAdmission
+
+        cleanup = self._observe_unstarted_cleanup(record)
+        if cleanup is not None:
+            return cleanup, None
+        pending = tuple(step for step in record.steps if step.escalation_result.get('cleanup_pending'))
+        if len(pending) == 1:
+            step = pending[0]
+            proof = step.escalation_result['cleanup_pending']
+            if (step.step_id == record.current_step_id
+                    and cleanup_worker_exited(self, record.workflow_run_id, step)
+                    and not proof['batch_attempt_ids']):
+                # 使用原治理端口的原attempt效果证明，不能把调用方传入的修复输出当成证据。
+                admission = self._authorize_run(record, 'resume')
+                if isinstance(admission, WorkflowEffectAdmission) and (
+                        admission.effect_not_started or admission.reconciled_output is not None
+                        and admission.reconciled_step_id == step.step_id):
+                    return pending, admission
+        raise ValueError('WORKFLOW_EFFECT_CLEANUP_PENDING: 原尝试效果未结算，请核对原运行及步骤回执')
+
+    def _publish_unstarted_cleanup(self, record, steps):
+        from .run_store import settle_step_effect
+
+        step_ids = {step.step_id for step in steps}
+        for step in record.steps:
+            if step.step_id not in step_ids:
+                continue
+            facts = step.escalation_result
+            proof = facts.pop('cleanup_pending')
+            settle_step_effect(step, marker=False, interrupted=True)
+            for row in step.batches:
+                if row.get('attempt_id') in proof['batch_attempt_ids']:
+                    row.update(status='pending', started_at=0, finished_at=0, error_code='')
+                    row.pop('attempt_id')
+            step.batches_summary = batch_summary(step.batches) if step.batches else {}
+        if not any(item.escalation_result.get('effect_started') for item in record.steps):
+            execution_receipt(record, effect_outcome='not_started')
+        self.store.save_run(record)
 
     def _authorize_run(self, record, phase, *, definition=None):
         """冻结选择不等于执行许可；新业务入口每次副作用都消费当前宿主授权。"""
@@ -893,7 +988,13 @@ class _WorkflowRunLifecycle:
                 return []
             record.status = 'cancelling'
             self.store.save_run(record)
-            outstanding = []
+            cleanup = self._observe_unstarted_cleanup(record)
+            if cleanup:
+                self._publish_unstarted_cleanup(record, cleanup)
+            outstanding = [
+                step.escalation_result['cleanup_pending'].get('attempt_id') or step.step_id
+                for step in record.steps if step.escalation_result.get('cleanup_pending')
+            ]
             obligations = []
             for step in record.steps:
                 if _agent_task_obligation(step) and not agent_step_settled(step):
@@ -1319,7 +1420,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         steps = tuple(replace(step, status='paused_for_resume', needs_repair=True, ended_at=time.time())
                       if step.status == 'running' else step for step in current.steps)
         breakpoint = {'error_code': 'WORKFLOW_PAUSED' if interrupted else 'WORKFLOW_EXECUTION_FAILED',
-                      'error_message': str(error), 'phase': state['phase'], 'can_resume': True}
+                      'error_message': str(error), 'phase': state['phase'],
+                      'can_resume': not any(step.escalation_result.get('cleanup_pending') for step in steps)}
         current = replace_run_record(current, dict(steps=steps, status='paused_for_resume', needs_repair=True,
             ended_at=time.time(), completed_steps=sum(step.status in SUCCESS for step in steps), breakpoint=breakpoint))
         execution_receipt(current, phase=state['phase'],
@@ -1352,8 +1454,13 @@ class WorkflowEngine(_WorkflowRunLifecycle):
     # 函数用途: 执行原顺序步骤并在每个IO边界更新当前事实。
     def _run_sequential_retry(self, step, spec, outputs, definition, record, state):
         """Keep the synchronous run coordinator across reservations and dispatch only eligible attempts."""
-        from .dag_scheduler import _run_step_worker, settle_batch_work
-        from .step_retry import RetryWake, start_retry, wait_for_retry, wait_for_workflow_completion
+        from .batching import (
+            drain_workflow_futures,
+            wait_for_workflow_work,
+            workflow_drain_deadline,
+        )
+        from .dag_scheduler import _run_step_worker, retain_unresolved_step, settle_batch_work
+        from .step_retry import RetryWake, start_retry, wait_for_retry
 
         def persist_batch(batch_step):
             nonlocal record
@@ -1388,22 +1495,24 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             local._defer_step_retry = True
             local._defer_foreach = True
             future = submit_workflow_step(self, local, _run_step_worker,
-                self, step, spec, dict(outputs), definition, local,
+                self, deepcopy(step), spec, dict(outputs), definition, local,
                 coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
             )
             try:
-                wait_for_workflow_completion((future,))
+                wait_for_workflow_work((future,))
                 step, result = future.result()
             except (KeyboardInterrupt, SystemExit, ToolCancelled, InterruptedError) as interruption:
                 from .run_store import settle_step_effect
 
-                if future.cancel():
+                drain_workflow_futures((future,), deadline=workflow_drain_deadline(), cancel_queued=True)
+                if future.cancelled():
                     settle_step_effect(step, marker=False, interrupted=True)
-                else:
-                    # Keep the run lock until the assigned attempt hands back its effect facts.
+                elif future.done() and future.exception() is None:
                     step, result = future.result()
                     if isinstance(result, BatchContinuation):
                         step, _ = result.settle_step(interruption)
+                else:
+                    retain_unresolved_step(self, record.workflow_run_id, step, future)
                 state['started'] = bool(step.escalation_result.get('effect_started') or any(
                     item.step_id != step.step_id and item.escalation_result.get('effect_started')
                     for item in record.steps
@@ -1468,7 +1577,9 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                     mark_condition_indeterminate(step, error)
                 else:
                     if matched:
-                        if spec.get('retry_policy') or record.parent_workflow_run_id and step.mode != 'subworkflow':
+                        if (spec.get('retry_policy') or spec.get('foreach') is not None
+                                or current_workflow_deadline() is not None
+                                or record.parent_workflow_run_id and step.mode != 'subworkflow'):
                             record, step, interrupted = self._run_sequential_retry(
                                 step, spec, outputs, definition, record, state,
                             )
@@ -1913,11 +2024,20 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             row.pop('attempt_id', None)
             persist()
 
+        def retain_unresolved(index, future):
+            from .dag_scheduler import retain_unresolved_step
+
+            row = record.batches[index]
+            row.update(status='failed', error_code='WORKFLOW_EFFECT_CLEANUP_PENDING', finished_at=time.time())
+            retain_unresolved_step(self, run.workflow_run_id, record, future, batch_attempt_id=row['attempt_id'])
+            persist()
+
         persist()
         indices = [row['index'] for row in record.batches if row['status'] != 'succeeded']
         dispatcher = BatchDispatch(
             indices, execute, publish, prepare=prepare, max_parallel=config['max_parallel'],
             fail_fast=config['on_batch_error'] == 'fail_fast', release_unstarted=release_unstarted,
+            retain_unresolved=retain_unresolved,
             submit=lambda fn, index: submit_workflow_step(self, run, fn, index, coordinator=record.mode == 'subworkflow'),
         )
 
@@ -2182,6 +2302,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         if not isinstance(output, dict):
             raise ValueError('分析回调必须返回 JSON 对象')
         record.output_snapshot = output
+        # 已返回且通过结构校验的分析结果有完成证明，主动暂停不会制造未知效果。
+        record.escalation_result['effect_outcome'] = 'confirmed'
         record.status = 'paused_for_resume' if output.get('_pause_for_resume') is True else 'succeeded'
         record.needs_repair = False
 

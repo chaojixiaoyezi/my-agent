@@ -283,8 +283,9 @@ def restore_tier_records(memory, records):
 
 # LLM: 原quota→policy→formal锁内先压实无根legacy为唯一现态再发表；保留历史hash和永久屏障，不重取quota锁。
 # 函数用途: 清除内部历史分片中的已删正文，并丢弃含旧正文的派生SQLite。
-def purge_tier_copies(memory, *, admission=None):
+def purge_tier_copies(memory, *, admission=None, entry_ids=None):
     from ..common.nofollow_fs import NoFollowPathError, read_text_beneath
+    from ..user_space.owner_quota import OwnerQuotaChange
     from . import jsonl
     from .generation_manifest import MemoryGenerationStore
     from .read_index import MemoryReadIndex
@@ -307,7 +308,11 @@ def purge_tier_copies(memory, *, admission=None):
             root = store.manifest()
         else:
             finish_tier_generation(memory, root, admission=admission)
-        MemoryReadIndex(memory.path, coordinator_io=memory.coordinator_io).invalidate()
+        index = MemoryReadIndex(memory.path, coordinator_io=memory.coordinator_io)
+        hashes = {digest for entry_id in entry_ids or () if (record := blocked.get(entry_id)) is not None
+                  for digest in record.removed_content_hashes}
+        if not entry_ids or not index.purge_entries(entry_ids, hashes, admission=admission):
+            index.invalidate(admission=admission)
         current = {item["path"] for item in root["segments"]}
         files = [memory.path.with_name(memory.path.name + ".archive.jsonl")]
         try:
@@ -334,8 +339,11 @@ def purge_tier_copies(memory, *, admission=None):
             if str(relative) in current:
                 raise ValueError("MEMORY_GENERATION_DELETE_INCONSISTENT")
             text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in retained)
+            if getattr(admission, "enabled", False):
+                size = len(text.encode("utf-8"))
+                admission.check([OwnerQuotaChange(path, size)], staging_bytes=size)
             if memory.coordinator_io:
                 jsonl._coordinator_memory_write(lambda target=path, value=text:
-                    jsonl.write_private_text_file_atomic_unlocked(target, value, replace_once=True))
+                    jsonl.write_private_text_file_atomic_unlocked(target, value, replace_once=True, preserve_bytes=True))
             else:
-                jsonl.write_private_text_file_atomic_unlocked(path, text)
+                jsonl.write_private_text_file_atomic_unlocked(path, text, preserve_bytes=True)

@@ -1,10 +1,15 @@
 
 from __future__ import annotations
 
+import secrets
+import shutil
 import time
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..common.directory_lock import locked_private_directory
 from ..common.json_io import read_json_object_report, write_private_json_object
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.opaque_id import validate_opaque_id
@@ -39,31 +44,18 @@ class SessionManager:
         if user_id is None:
             user_id = self.config.user_id
 
-        session_id = generate_session_id()
-        now_time = time.time()
-        write_private_json_object(
-            self._get_session_path(session_id),
-            {
-                "session_id": session_id,
-                "user_id": user_id,
-                "created_at": now_time,
-                "updated_at": now_time,
-                "last_active_channel": channel,
-                "metadata": metadata or {},
-            },
-        )
-
-        # 返回 Session 对象
-        session = Session(
-            session_id=session_id,
-            user_id=user_id,
-            created_at=now_time,
-            updated_at=now_time,
-            last_active_channel=channel,
-            metadata=metadata or {},
-        )
-        self._list_index().publish(self._get_session_path(session_id))
-        return session
+        while True:
+            now_time = time.time()
+            session = Session(
+                session_id=generate_session_id(),
+                user_id=user_id,
+                created_at=now_time,
+                updated_at=now_time,
+                last_active_channel=channel,
+                metadata=metadata or {},
+            )
+            if self.save_session(session):
+                return session
 
     def load_session(self, session_id: str) -> Session | None:
         session_file = self._get_session_path(session_id)
@@ -79,9 +71,34 @@ class SessionManager:
             return None, None
         return _read_session_report(session_file, session_id)
 
-    def save_session(self, session: Session) -> None:
-        write_private_json_object(self._get_session_path(session.session_id), session.to_dict())
-        self._list_index().publish(self._get_session_path(session.session_id))
+    def _session_lock(self, session_id: str):
+        # 锁在会话目录外，删除会话不切换锁身份；每个工作区最多留下 256 个锁。
+        bucket = sha256(session_id.encode()).hexdigest()[:2]
+        return locked_private_directory(self._session_root, lock_name=f".session-{bucket}.lock")
+
+    def _publish_session(self, path: Path, session: Session) -> None:
+        write_private_json_object(path, session.to_dict())
+        self._list_index().publish(path)
+
+    def save_session(self, session: Session) -> bool:
+        path = self._get_session_path(session.session_id)
+        with self._session_lock(session.session_id):
+            current = self.load_session(session.session_id)
+            if current is None:
+                if session.incarnation or session.revision or path.exists():
+                    return False
+            elif (session.incarnation, session.created_at, session.revision) != (
+                current.incarnation, current.created_at, current.revision
+            ):
+                return False
+            saved = replace(
+                session, incarnation=session.incarnation or secrets.token_hex(16), revision=session.revision + 1,
+            )
+            write_private_json_object(path, saved.to_dict())
+            session.incarnation = saved.incarnation
+            session.revision = saved.revision
+            self._list_index().publish(path)
+            return True
 
     def _list_index(self) -> SessionListIndex:
         def read(path):
@@ -95,13 +112,25 @@ class SessionManager:
         return {**page, "items": [Session.from_dict(item) for item in page["items"]]}
 
     def touch_session(self, session_id: str, channel: str | None = None) -> bool:
-        session = self.load_session(session_id)
-        if session is None:
+        observed_at = time.time()
+        path = self._get_session_path(session_id)
+        observed = self.load_session(session_id)
+        if observed is None:
             return False
-
-        session.touch(channel=channel)
-        self.save_session(session)
-        return True
+        with self._session_lock(session_id):
+            current = self.load_session(session_id)
+            if current is None or (current.incarnation, current.created_at) != (
+                observed.incarnation, observed.created_at
+            ):
+                return False
+            if observed_at <= current.updated_at:
+                return True
+            current.updated_at = observed_at
+            if channel:
+                current.last_active_channel = channel
+            current.revision += 1
+            self._publish_session(path, current)
+            return True
 
     def list_sessions(self, user_id: str | None = None) -> list[Session]:
         sessions, _load_errors = self.list_sessions_report(user_id)
@@ -128,14 +157,13 @@ class SessionManager:
         return sessions, load_errors
 
     def delete_session(self, session_id: str) -> bool:
-        session_dir = self._get_session_path(session_id).parent
-        if not session_dir.exists():
-            return False
-
-        import shutil
-        shutil.rmtree(session_dir)
-        self._list_index().publish(session_dir / "session.json")
-        return True
+        path = self._get_session_path(session_id)
+        with self._session_lock(session_id):
+            if not path.parent.exists():
+                return False
+            shutil.rmtree(path.parent)
+            self._list_index().publish(path)
+            return True
 
     def session_exists(self, session_id: str) -> bool:
         session_file = self._get_session_path(session_id)

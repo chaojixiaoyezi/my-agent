@@ -34,6 +34,7 @@ from .feishu_media import (
     file_message_type,
     file_upload_type,
     safe_media_filename,
+    stream_multipart,
 )
 from .feishu_observations import FeishuObservationMixin
 from .feishu_render import build_outbound_payload, split_message, strip_markdown_to_plain_text
@@ -141,6 +142,8 @@ def _feishu_msg_api_with_retry(
     path: str,
     body: dict[str, Any],
     token: str,
+    *,
+    require_active: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """只在请求带飞书原生 uuid 时重试传输故障；所有尝试复用同一 uuid。"""
     attempts = (
@@ -149,6 +152,8 @@ def _feishu_msg_api_with_retry(
         else 1
     )
     for attempt in range(attempts):
+        if require_active is not None:
+            require_active()
         try:
             return _feishu_msg_api(method, path, body, token)
         except Exception as exc:
@@ -184,6 +189,11 @@ def _feishu_request_uuid(
     return hashlib.sha256(payload).hexdigest()[:48]
 
 
+def feishu_reply_fragment_uuid(idempotency_key: str, index: int) -> str:
+    """为持久回复计划投影指定分片的飞书幂等键。"""
+    return _feishu_request_uuid(idempotency_key, component='reply', index=index)
+
+
 def _message_body(
     *,
     receive_id: str,
@@ -202,7 +212,7 @@ def _message_body(
 
 
 def _send_with_fallback(text: str, send: Callable[[str, str], dict[str, Any]], *,
-                        component_id: str = '', message_key: str = '', provider=None):
+                        component_id: str = '', message_key: str = '', provider=None, require_message_id: bool = False):
     """每段发送先提交原组件事实，未知响应不改正文或幂等键重发。"""
     from ..delivery.registry import current_component_delivery
 
@@ -219,14 +229,27 @@ def _send_with_fallback(text: str, send: Callable[[str, str], dict[str, Any]], *
         receipt = prepared
     result = send(msg_type, content_json)
     if result.get('code') == 0:
-        return state.finish(receipt, result) if state is not None else True
+        return _confirm_feishu_fragment(state, receipt, result, require_message_id=require_message_id)
+    if require_message_id:
+        return receipt
     if msg_type == 'post' and type(result.get('code')) is int:
         fallback = json.dumps({'text': strip_markdown_to_plain_text(text)}, ensure_ascii=False)
         result = send('text', fallback)
         if result.get('code') == 0:
-            return state.finish(receipt, result) if state is not None else True
+            return _confirm_feishu_fragment(state, receipt, result, require_message_id=require_message_id)
     logger.error('飞书发送失败 provider_code=%s', result.get('code') if type(result.get('code')) is int else None)
     return state.finish(receipt, result) if state is not None else False
+
+
+def _confirm_feishu_fragment(state, receipt, result: dict, *, require_message_id: bool):
+    if state is None:
+        return True
+    data = result.get('data')
+    remote_id = data.get('message_id') if isinstance(data, dict) else None
+    if require_message_id and (not isinstance(remote_id, str) or not remote_id.strip()):
+        # 成功状态缺少供应商证明，保留发送前已经持久化的不确定结果。
+        return receipt
+    return state.finish(receipt, result)
 
 
 # LLM: 地址来自原owner/origin投影；内部topic必须先由授权绑定选basechat，运输不自行剥topic借权，不回落管理员。
@@ -257,14 +280,25 @@ def _send_feishu_rendered(
 
 def _reply_feishu_rendered(
     reply_to: str, text: str, token: str, uuid_value: str = '', *,
-    reply_in_thread: bool | None = None, component_id: str = '', provider=None,
+    require_active: Callable[[], None] | None = None,
+    reply_in_thread: bool | None = None, component_id: str = '', provider=None, require_message_id: bool = False,
 ):
     """所有分片共用原锚点；话题策略只在提供方边界映射。"""
+    def check_dispatch() -> None:
+        from ..delivery.registry import current_component_delivery, provider_replay_allowed
+
+        if require_active is not None:
+            require_active()
+        state = current_component_delivery()
+        if require_message_id and (state is None or not provider_replay_allowed(provider, state.receipts[component_id])):
+            raise RuntimeError('FEISHU_FRAGMENT_RECONCILIATION_REQUIRED')
+
     return _send_with_fallback(text, lambda mt, cj: _feishu_msg_api_with_retry(
         'POST', f'/im/v1/messages/{reply_to}/reply',
         {'msg_type': mt, 'content': cj, **({'uuid': uuid_value} if uuid_value else {}),
-         **({'reply_in_thread': reply_in_thread} if reply_in_thread is not None else {})}, token),
-        component_id=component_id, message_key=uuid_value, provider=provider)
+         **({'reply_in_thread': reply_in_thread} if reply_in_thread is not None else {})}, token,
+        **({'require_active': check_dispatch} if require_active is not None or require_message_id else {})),
+        component_id=component_id, message_key=uuid_value, provider=provider, require_message_id=require_message_id)
 
 
 def _edit_feishu_rendered(message_id: str, text: str, token: str) -> bool:
@@ -290,8 +324,19 @@ def _upload_feishu_bytes(blob: bytes, name: str, kind: str, fields: dict[str, st
     if len(blob) > (MAX_IMAGE_BYTES if kind == 'image' else MAX_FILE_BYTES):
         return None
     body, content_type = build_multipart(fields, kind, name, blob)
+    return _upload_feishu_multipart(kind, body, len(body), content_type, token)
+
+
+def _upload_feishu_snapshot(item, name: str, kind: str, fields: dict[str, str], token: str) -> str | None:
+    if item.size > (MAX_IMAGE_BYTES if kind == 'image' else MAX_FILE_BYTES):
+        return None
+    body, content_type, length = stream_multipart(fields, kind, name, item.iter_chunks(), item.size)
+    return _upload_feishu_multipart(kind, body, length, content_type, token)
+
+
+def _upload_feishu_multipart(kind, body, length, content_type, token):
     req = urllib.request.Request(f"{_FEIHSU_API_BASE}/im/v1/{kind}s", data=body,
-        headers={"Content-Type": content_type, "Authorization": f"Bearer {token}"})
+        headers={"Content-Type": content_type, "Content-Length": str(length), "Authorization": f"Bearer {token}"})
     with open_authenticated_request(req, timeout=30) as resp:
         result = json.loads(resp.read().decode("utf-8", "replace"))
     data = result.get("data") or {}
@@ -1181,39 +1226,41 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         message_id: str,
         text: str,
         idempotency_key: str = "",
-        *, reply_in_thread: bool | None = None,
+        *,
+        reply_in_thread: bool | None = None,
+        require_fragment_receipts: bool = False,
+        require_active: Callable[[], None] | None = None,
+        fragments: tuple[str, ...] | None = None,
     ) -> bool:
-        """引用回复某条消息；长结果逐片引用，任一片失败则整体失败。"""
-        token = self._get_tenant_access_token()
-        if not token:
-            return False
-        # 与主动发送共用同一平台长度边界。不能让普通消息会分片、Gateway 最终引用回复
-        # 却把整篇长报告一次交给 Feishu API，否则长任务已经完成仍会在最后一步投递失败。
-        pieces = split_message(text)
-        results = []
+        """按原锚点顺序引用。持久回复要求每片都有供应商回执。"""
         from ..delivery.registry import current_component_delivery
 
         state = current_component_delivery()
-        for index, piece in enumerate(pieces):
-            uuid_value = _feishu_request_uuid(
-                idempotency_key,
-                component="reply",
-                index=index,
-            )
-            results.append(
-                _reply_feishu_rendered(
-                    message_id,
-                    piece,
-                    token,
-                    uuid_value,
-                    **({'reply_in_thread': reply_in_thread} if reply_in_thread is not None else {}),
-                    **({'component_id': f'text:{index}', 'provider': self} if state is not None else {}),
-                )
-                if uuid_value
-                else _reply_feishu_rendered(message_id, piece, token,
-                    **({'reply_in_thread': reply_in_thread} if reply_in_thread is not None else {}),
-                    **({'component_id': f'text:{index}', 'provider': self} if state is not None else {}))
-            )
+        if require_fragment_receipts and (not idempotency_key.strip() or state is None or state.persist is None):
+            raise ValueError('FEISHU_FRAGMENT_RECEIPTS_REQUIRED')
+        if fragments is not None and (not require_fragment_receipts or not fragments):
+            raise ValueError('FEISHU_FRAGMENT_PLAN_INVALID')
+        token = self._get_tenant_access_token()
+        if not token:
+            return False
+        options = {}
+        if reply_in_thread is not None:
+            options['reply_in_thread'] = reply_in_thread
+        if require_fragment_receipts:
+            options['require_message_id'] = True
+        if require_active is not None:
+            options['require_active'] = require_active
+        results = []
+        for index, piece in enumerate(split_message(text) if fragments is None else fragments):
+            uuid_value = feishu_reply_fragment_uuid(idempotency_key, index)
+            if state is not None:
+                options.update(component_id=f'text:{index}', provider=self)
+            args = (message_id, piece, token)
+            result = _reply_feishu_rendered(*args, uuid_value, **options) if uuid_value else _reply_feishu_rendered(
+                *args, **options)
+            if require_fragment_receipts and (not result or not result.provider_message_id):
+                return False
+            results.append(bool(result))
         return all(results)
 
     # LLM: 首次进度固定 text 类型并使用稳定 provider uuid，返回真实 message_id；不拆片、不唤醒会话、不伪造成功 ID。

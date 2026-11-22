@@ -2,11 +2,11 @@
 # 模块用途: 为生产D1组合提供原进度、调度及真人交互端口。
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 
 from .contracts import resolve_read_context
 from .errors import HostAPIError
-from .gateway_runtime import runtime_rows
 from .schemas import strict_json
 
 
@@ -60,7 +60,7 @@ class GatewayOperations:
                         else row
                     ),
                 )
-            _cancel_task_gateway_requests(read, paths, task, authorized.binding.installation_ref)
+            _cancel_task_gateway_request(self.services, authorized, read, paths, task)
         return {"cancel_requested": True, "resources_stopped": None}
 
     # LLM: 调度准入只允许原零工具Goal合同，不能用main的工具目录执行；当前来源仍经A末核。
@@ -112,6 +112,16 @@ class GatewayOperations:
         from .gateway_pending import pending_interactions
         return pending_interactions(self.services, authorized, thread_id)
 
+    def pending_page(self, authorized, payload, *, visible):
+        from .gateway_pending import pending_input_page
+
+        if authorized.call.action == "interactions.pending_inputs.list":
+            return pending_input_page(self.services, authorized, payload, visible=visible)
+        from .gateway_pending import pending_interactions
+
+        rows = pending_interactions(self.services, authorized, payload["thread_id"], include_inputs=False)
+        return self.services.page(authorized, [item for row in rows if (item := visible(row)) is not None])
+
     # LLM: 此方法仅接内部HumanResponse，原人工票据不含决定时不能自行补同意。
     # 函数用途: 将宿主签出的准确决定提交原卡服务。
     def respond(self, authorized, ticket):
@@ -119,29 +129,45 @@ class GatewayOperations:
         return respond_interaction(self.services, authorized, ticket)
 
 
-# LLM: 仅扫描同owner原inbox/processing目录，匹配目标任务或线程时进入单请求转换锁标记取消。
-# 函数用途: 将任务取消请求同步到当前关联的Gateway请求记录。
-def _cancel_task_gateway_requests(read, paths, task, installation_ref: str) -> None:
-    for folder in (paths.inbox, paths.processing):
-        for row in runtime_rows(read.owner_home, folder):
-            _mark_request_cancelled(paths, folder, row, task, installation_ref)
-
-
-# LLM: 在gateway_input_transition锁内原子写入cancel_requested=True，不伪造进程终止。
-# 函数用途: 当请求属于目标任务与同一插件安装时写入取消请求标记。
-def _mark_request_cancelled(paths, folder: Path, row: dict, task, installation_ref: str) -> None:
+def _cancel_task_gateway_request(services, authorized, read, paths, task):
+    """原 Gateway TaskLink 提供准确请求 ID，转换锁内核 owner、安装及线程。"""
+    from ..common.nofollow_fs import read_bytes_beneath
+    from ..common.opaque_id import validate_opaque_id
     from ..gateway_parts import input_delivery_service as inputs
     from ..gateway_parts.io import update_json_file_atomic
+    from .gateway_runtime import RUNTIME_RECORD_MAX_BYTES
+    from .requests import read_request_facts
 
-    rid = row.get("id")
-    if not isinstance(rid, str):
+    prefix, separator, request_id = task.task_id.partition(":")
+    if prefix != "gateway" or not separator or not request_id.startswith("plugin-"):
         return
-    provenance = ((row.get("metadata") or {}).get("plugin_provenance") or {})
-    if provenance.get("installation_ref") != installation_ref:
-        return
-    if f"gateway:{rid}" != task.task_id and row.get("task_id") != task.task_id:
-        return
-    with inputs.gateway_input_transition(paths, rid):
-        req_path = folder / f"{rid}.json"
-        if req_path.exists():
-            update_json_file_atomic(req_path, lambda r: {**r, "cancel_requested": True})
+    request_id = validate_opaque_id(request_id, kind="plugin_request")
+    installation_ref = authorized.binding.installation_ref
+    with inputs.gateway_input_transition(paths, request_id):
+        try:
+            facts = read_request_facts(paths, request_id, expected_owner=read.identity,
+                                       installation_ref=installation_ref)
+        except HostAPIError as exc:
+            if exc.code == "RESOURCE_NOT_FOUND":
+                return
+            raise
+        if facts["thread_id"] != task.thread_id:
+            raise HostAPIError("TARGET_DENIED", 403)
+        for folder in (paths.inbox, paths.processing):
+            path = folder / f"{request_id}.json"
+            raw = read_bytes_beneath(read.owner_home.root, path.relative_to(read.owner_home.root).parts,
+                                     max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)
+            if raw is None:
+                continue
+
+            def mark(row):
+                provenance = row.get("metadata", {}).get("plugin_provenance", {})
+                if (row.get("id") != request_id or row.get("host_request_owner.v1") != asdict(read.identity)
+                        or provenance.get("installation_ref") != installation_ref
+                        or provenance.get("thread_id") != task.thread_id):
+                    raise HostAPIError("TARGET_DENIED", 403)
+                services.revalidate(authorized)
+                return {**row, "cancel_requested": True}
+
+            update_json_file_atomic(path, mark)
+            return

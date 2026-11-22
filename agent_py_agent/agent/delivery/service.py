@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -208,14 +209,28 @@ class DeliveryService:
         policy = str(reply_policy if reply_policy is not None else getattr(context, 'reply_policy', '') or '')
         if policy not in {'', 'reference', 'thread'}:
             return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_DELIVERY_MODE_INVALID')
-        if state is None and self._host_delivery_store is not None and attempt.capabilities.component_receipts:
-            from ..adapter.delivery import deliver_host_envelope
+        with ExitStack() as cleanup:
+            try:
+                if envelope.attachments:
+                    attachments = _verified_delivery_attachments(envelope, attempt.capabilities, cleanup)
+                    attempt = replace(attempt, attachments=attachments)
+            except _AttachmentBudgetExhausted:
+                return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED')
+            except (OSError, ValueError, TypeError):
+                return replace(prepared.receipt, delivery_status='rejected', error_code='ARTIFACT_VALIDATION_FAILED')
+            if state is None and self._host_delivery_store is not None and attempt.capabilities.component_receipts:
+                from ..adapter.delivery import deliver_host_envelope
 
-            key = context.idempotency_key or context.request_id or context.task_id
-            if not key:
-                return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_SEND_FAILED')
-            return deliver_host_envelope(self, self._host_delivery_store,
-                replace(context, idempotency_key=key), envelope, reply_policy=policy)
+                key = context.idempotency_key or context.request_id or context.task_id
+                if not key:
+                    return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_SEND_FAILED')
+                attempt = replace(attempt, context=replace(context, idempotency_key=key))
+                return deliver_host_envelope(self, self._host_delivery_store, attempt.context, envelope,
+                    reply_policy=policy, send_prepared=lambda: self._deliver_prepared(
+                        attempt, prepared, policy, current_component_delivery()))
+            return self._deliver_prepared(attempt, prepared, policy, state)
+
+    def _deliver_prepared(self, attempt, prepared, policy, state) -> DeliveryReceipt:
         if state is None:
             state = ComponentDeliveryState(reply_policy=policy)
         elif policy and state.reply_policy and state.reply_policy != policy:
@@ -314,10 +329,6 @@ class DeliveryService:
                 or getattr(adapter, 'supports_frozen_attachment_content', False) is not True
                 or not callable(getattr(adapter, 'send_attachment_content', None))):
             return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_ATTACHMENT_CONTENT_UNSUPPORTED')
-        try:
-            attachments = _verified_delivery_attachments(envelope, prepared.capabilities)
-        except (OSError, ValueError, TypeError):
-            return replace(prepared.receipt, delivery_status='rejected', error_code='ARTIFACT_VALIDATION_FAILED')
         return _DeliveryAttempt(
             adapter=adapter,
             capabilities=prepared.capabilities,
@@ -325,7 +336,6 @@ class DeliveryService:
             envelope=envelope,
             content=prepared.content,
             projection_status=prepared.projection_status,
-            attachments=attachments,
         )
 
     # LLM: 文字/字节均已预检，普通回复仍保留引用/typing，异常日志只类型不放供应商正文或凭据。
@@ -457,16 +467,73 @@ class DeliveryService:
 
 # LLM: envelope只携带原引用，不信任serialized内容；能力决定原size上限，读取/核验完成前不发任何正文或附件。
 # 函数用途: 按原图片/文件选择规则冻结完整集合，任一失败不返回部分内容。
-def _verified_delivery_attachments(envelope: ReplyEnvelope, capabilities: ChannelCapabilities) -> tuple[VerifiedAttachmentContent, ...]:
-    prepared = []
+_ATTACHMENT_OWNER_BYTES = 128 * 1024 * 1024
+_ATTACHMENT_GLOBAL_BYTES = 512 * 1024 * 1024
+_ATTACHMENT_GLOBAL_FILES = 256
+_ATTACHMENT_LOCK = threading.Lock()
+_ATTACHMENT_RESERVED: dict[Path, int] = {}
+_ATTACHMENT_TOTAL = 0
+_ATTACHMENT_FILES = 0
+
+
+class _AttachmentBudgetExhausted(ValueError):
+    pass
+
+
+def _release_attachment_bytes(by_owner: dict[Path, int], total: int, files: int) -> None:
+    global _ATTACHMENT_TOTAL, _ATTACHMENT_FILES
+    with _ATTACHMENT_LOCK:
+        _ATTACHMENT_TOTAL -= total
+        _ATTACHMENT_FILES -= files
+        for owner, size in by_owner.items():
+            remaining = _ATTACHMENT_RESERVED[owner] - size
+            if remaining:
+                _ATTACHMENT_RESERVED[owner] = remaining
+            else:
+                del _ATTACHMENT_RESERVED[owner]
+
+
+def _verified_delivery_attachments(
+    envelope: ReplyEnvelope, capabilities: ChannelCapabilities, cleanup: ExitStack,
+) -> tuple[VerifiedAttachmentContent, ...]:
+    if len(envelope.attachments) > _ATTACHMENT_GLOBAL_FILES:
+        raise _AttachmentBudgetExhausted
+    by_owner: dict[Path, int] = {}
+    planned = []
     for attachment in envelope.attachments:
-        if not isinstance(attachment, ChannelAttachment):
+        if (not isinstance(attachment, ChannelAttachment) or not attachment.owner_root
+                or type(attachment.size_bytes) is not int or attachment.size_bytes < 0):
             raise ValueError('附件必须来自宿主引用投影')
         image = Path(attachment.path).suffix.lower() in _IMAGE_SUFFIXES and capabilities.images
         if not image and not capabilities.files:
             raise ValueError('通道不支持此附件类型')
         limit = capabilities.max_image_bytes if image else capabilities.max_file_bytes
-        prepared.append(verify_attachment_content(attachment, max_bytes=limit))
+        if limit and attachment.size_bytes > limit:
+            raise ValueError('附件超过通道上传上限')
+        owner = Path(attachment.owner_root).expanduser().resolve(strict=True)
+        if attachment.size_bytes:
+            by_owner[owner] = by_owner.get(owner, 0) + attachment.size_bytes
+        planned.append((attachment, limit))
+    total = sum(by_owner.values())
+    files = len(planned)
+    global _ATTACHMENT_TOTAL, _ATTACHMENT_FILES
+    with _ATTACHMENT_LOCK:
+        if (_ATTACHMENT_TOTAL + total > _ATTACHMENT_GLOBAL_BYTES
+                or _ATTACHMENT_FILES + files > _ATTACHMENT_GLOBAL_FILES or any(
+            _ATTACHMENT_RESERVED.get(owner, 0) + size > _ATTACHMENT_OWNER_BYTES for owner, size in by_owner.items()
+        )):
+            raise _AttachmentBudgetExhausted
+        for owner, size in by_owner.items():
+            _ATTACHMENT_RESERVED[owner] = _ATTACHMENT_RESERVED.get(owner, 0) + size
+        _ATTACHMENT_TOTAL += total
+        _ATTACHMENT_FILES += files
+    cleanup.callback(_release_attachment_bytes, by_owner, total, files)
+
+    prepared = []
+    for attachment, limit in planned:
+        snapshot = verify_attachment_content(attachment, max_bytes=limit)
+        cleanup.callback(snapshot.close)
+        prepared.append(snapshot)
     return tuple(prepared)
 
 

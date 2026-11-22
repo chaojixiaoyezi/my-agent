@@ -68,7 +68,7 @@ class GateReview:
     # 函数用途: 为故障与撤销覆盖不可信回复，未知故障按 error 收紧。
     def __post_init__(self) -> None:
         if self.outcome != "ok":
-            outcome = self.outcome if self.outcome in ("timeout", "error", "malformed", "unavailable", "revoked") else "error"
+            outcome = self.outcome if self.outcome in ("timeout", "cancelled", "error", "malformed", "unavailable", "revoked") else "error"
             object.__setattr__(self, "outcome", outcome)
             object.__setattr__(self, "reply", _failure_reply(outcome))
             object.__setattr__(self, "approval_applied", False)

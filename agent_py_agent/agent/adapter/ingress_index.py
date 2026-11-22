@@ -1,6 +1,7 @@
 """入站查找投影；规范 JSON 才是执行、租约与保留期的权威。"""
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from contextlib import contextmanager
@@ -9,6 +10,20 @@ from pathlib import Path
 from ..gateway_parts.recovery_pending_index import private_projection_connection
 
 logger = logging.getLogger(__name__)
+
+
+def ingress_lane(record) -> tuple[str, bool]:
+    from ..conversation.control_commands import parse_conversation_control
+
+    command = parse_conversation_control(record.content, allow_scoped_stop=True) if record.kind == 'message' else None
+    urgent = command is not None and command.kind == 'stop' and command.valid
+    scope = json.dumps((record.channel, record.conversation_id or record.user_id, urgent), separators=(',', ':'))
+    return scope, urgent
+
+
+def ingress_due_at(record) -> float:
+    return max(record.created_at, record.updated_at, record.next_attempt_at,
+               record.claim_expires_at if record.claim_owner else 0.0)
 
 
 # LLM: 每个 spool 独立建库，不缓存正文或长期持有 SQLite 连接。
@@ -34,6 +49,13 @@ class IngressIndex:
                     WHERE state != 'completed';
                 CREATE INDEX IF NOT EXISTS ingress_expires ON ingress(expires_at, ingress_id)
                     WHERE state = 'completed';
+                CREATE TABLE IF NOT EXISTS ingress_lanes (
+                    ingress_id TEXT PRIMARY KEY, scope TEXT NOT NULL, urgent INTEGER NOT NULL,
+                    due_at REAL NOT NULL, created_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS ingress_lane_order ON ingress_lanes(scope, created_at, ingress_id);
+                CREATE TABLE IF NOT EXISTS ingress_lane_heads (
+                    scope TEXT PRIMARY KEY, ingress_id TEXT NOT NULL, urgent INTEGER NOT NULL, due_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS ingress_lane_due ON ingress_lane_heads(urgent, due_at, ingress_id);
                 CREATE TABLE IF NOT EXISTS intents (ingress_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS quarantine (name TEXT PRIMARY KEY, expires_at REAL NOT NULL);
@@ -92,13 +114,51 @@ class IngressIndex:
                 db.execute("INSERT OR REPLACE INTO ingress_correlation(ingress_id,owner_id,message_ref,request_id,request_ref,target_turn_id) VALUES (?,?,?,?,?,?)",
                     (ingress_id, record.owner_id, provider_message_reference(record.provider_message_id), request_id,
                      provider_message_reference(request_id), str(submission.get('target_turn_id') or '')))
+            self._settle_lane(db, ingress_id, record)
             if unreadable:
                 db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (ingress_id,))
             else:
                 db.execute("DELETE FROM intents WHERE ingress_id = ?", (ingress_id,))
 
+    @staticmethod
+    def _settle_lane(db, ingress_id, record) -> None:
+        if record is None:
+            previous = db.execute("SELECT scope FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,)).fetchone()
+            if previous is None:
+                return
+            scope = previous[0]
+        else:
+            scope, urgent = ingress_lane(record)
+        if record is None or record.state == "completed":
+            db.execute("DELETE FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,))
+        else:
+            db.execute("INSERT OR REPLACE INTO ingress_lanes VALUES (?, ?, ?, ?, ?)",
+                       (ingress_id, scope, urgent, ingress_due_at(record), record.created_at))
+        head = db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lanes WHERE scope = ? "
+                          "ORDER BY created_at, ingress_id LIMIT 1", (scope,)).fetchone()
+        if head is None:
+            db.execute("DELETE FROM ingress_lane_heads WHERE scope = ?", (scope,))
+        else:
+            db.execute("INSERT OR REPLACE INTO ingress_lane_heads VALUES (?, ?, ?, ?)", head)
+
+    def lane_heads(self, *, now: float, urgent: bool, limit: int) -> list[str]:
+        with private_projection_connection(self.path, read_only=True) as db:
+            return [row[0] for row in db.execute(
+                "SELECT ingress_id FROM ingress_lane_heads WHERE urgent = ? AND due_at <= ? "
+                "ORDER BY due_at, ingress_id LIMIT ?", (urgent, now, limit))]
+
     # LLM: 三个查询均使用部分索引，不能在 Python 中筛选全部完成历史。
     # 函数用途: 取至多一批活跃、到期或终态过期候选。
+    @staticmethod
+    def pending_keys(path: Path, *, limit: int, after: tuple[float, str] | None) -> list[tuple[float, str]]:
+        if not path.exists():
+            return []
+        cursor = after or (float('-inf'), '')
+        with private_projection_connection(path, read_only=True) as db:
+            return db.execute(
+                "SELECT created_at, ingress_id FROM ingress WHERE state != 'completed' AND (created_at, ingress_id) > (?, ?) "
+                "ORDER BY created_at, ingress_id LIMIT ?", (*cursor, limit)).fetchall()
+
     def candidates(self, kind: str, *, now: float = 0.0, limit: int = 128) -> list[str]:
         queries = {
             "pending": ("SELECT ingress_id FROM ingress WHERE state != 'completed' "

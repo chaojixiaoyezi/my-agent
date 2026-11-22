@@ -38,9 +38,11 @@ import json
 import math
 import os
 import threading
-from collections.abc import Callable, Iterable
+from array import array
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from weakref import WeakValueDictionary
 
 from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
 from ..common.global_write_guard import GlobalWriteInWorkerError
@@ -55,6 +57,37 @@ class EmbeddingIdentity(Protocol):
     """能提供缓存键指纹所需的嵌入身份(实现类/端点/模型)。"""
 
     def __call__(self) -> str: ...
+
+
+class _TextSnapshot(Mapping):
+    """同进程同代只读 float64；调用方只展开实际命中的向量。"""
+
+    def __init__(self, rows):
+        offsets = {}
+        values = array("d")
+        for key, vector in rows.items():
+            offsets[key] = (len(values), len(vector))
+            values.extend(vector)
+        self._offsets = offsets
+        self.values = values.tobytes()
+
+    def __getitem__(self, key):
+        start, length = self._offsets[key]
+        return memoryview(self.values).cast("d")[start:start + length].tolist()
+
+    def __iter__(self):
+        return iter(self._offsets)
+
+    def __len__(self):
+        return len(self._offsets)
+
+    def __contains__(self, key):
+        return key in self._offsets
+
+
+_SNAPSHOT_GUARD = threading.Lock()
+_SNAPSHOTS = WeakValueDictionary()
+_LOAD_LOCKS = WeakValueDictionary()
 
 
 # LLM: 缓存只是派生索引，读失败/损坏一律等价于"没有缓存"（退回现嵌），检索结果不因此改变。
@@ -89,11 +122,8 @@ class TextVectorCache:
         #   而 `search_scoped` 抛异常会让整次检索失败，两者都违背"缓存是派生数据"的合同。
         #   写路径（_flush）反过来必须严格：读不出磁盘内容就不写，免得把整份缓存清空。
         self.last_read_error: Exception | None = None
-        try:
-            self._items: dict[str, list[float]] = self._load()
-        except OSError as exc:
-            self.last_read_error = exc
-            self._items = {}
+        self._items = {}
+        self._refresh_if_changed()
 
     # LLM: 读路径宽松，坏JSON/编码/IO或非对象根都记录故障；写路径必须经_load_for_write确认完整读取。
     #   逐键跳过坏值，保留好向量但记不完整错误，阻止写回丢值；完整读成功才清除旧错。
@@ -147,6 +177,7 @@ class TextVectorCache:
         added: dict[str, list[float]] | None = None,
         removed: frozenset[str] = frozenset(),
         keep: Callable[[], set[str]] | None = None,
+        admit=None,
     ) -> None:
         added = added or {}
         self._read_stamp = None
@@ -169,8 +200,10 @@ class TextVectorCache:
                 #   另一个实例写的键本实例内存里没有、盘上有（P5d），只看内存会漏写。
                 #   跳过写时**照常刷新 _items**，本实例内存视图与盘上保持一致。
                 if on_disk == before:
-                    self._items = on_disk
+                    self._items = _TextSnapshot(on_disk)
                     return
+                if admit is not None:
+                    admit(self._path, len(json.dumps(on_disk, ensure_ascii=False).encode()), append=False)
                 if self.coordinator_io:
                     _coordinator_cache_write(lambda: self._path.parent.mkdir(parents=True, exist_ok=True))
                 else:
@@ -178,19 +211,17 @@ class TextVectorCache:
                 if not _write_atomic_unlocked(self._path, on_disk, **({} if not self.coordinator_io else {"coordinator_io": True})):
                     # 拿到了锁但 rename 失败（如磁盘满）：必须留下错误（W1），否则健康状态看不出来。
                     self.last_write_error = OSError("cache write failed")
-                    self._items = on_disk
+                    self._items = _TextSnapshot(on_disk)
                     return
-                self._items = on_disk
+                self._items = _TextSnapshot(on_disk)
         except Exception as exc:
             # 拿不到跨进程锁时**不写盘**：此时磁盘内容不可信，写回会复活别的实例已删的键（X1b）。
-            # 只记错误，内存视图仍按本次增量更新，供本轮后续读取使用。
+            # 保留错误，下次读取重新验证磁盘代次。
             self.last_write_error = exc
             if self.coordinator_io and isinstance(exc, (GlobalWriteCommitUnavailable, GlobalWriteInWorkerError,
                         LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable)):
                 raise
-            for key in removed:
-                self._items.pop(key, None)
-            self._items.update(added)
+
 
     def __len__(self) -> int:
         return len(self._items)
@@ -200,14 +231,36 @@ class TextVectorCache:
     def _refresh_if_changed(self) -> None:
         try:
             try:
-                stat = self._path.stat()
-                stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                info = self._path.stat()
+                stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             except FileNotFoundError:
                 stamp = ()
-            if stamp != self._read_stamp or isinstance(self.last_read_error, OSError):
-                self.last_read_error = None
-                self._items = self._load()
-                # 用读取之前的指纹：期间若发生原子替换，下次get仍能发现它；确定性坏内容按指纹缓存，仅 OSError 重试。
+            if stamp == self._read_stamp and not isinstance(self.last_read_error, OSError):
+                return
+            self.last_read_error = None
+            if not stamp:
+                self._items, self._read_stamp = {}, stamp
+                return
+            path_key = self._path.absolute()
+            key = path_key, stamp
+            with _SNAPSHOT_GUARD:
+                load_lock = _LOAD_LOCKS.get(path_key)
+                if load_lock is None:
+                    load_lock = threading.Lock()
+                    _LOAD_LOCKS[path_key] = load_lock
+            with load_lock:
+                with _SNAPSHOT_GUARD:
+                    snapshot = _SNAPSHOTS.get(key)
+                if snapshot is None:
+                    snapshot = _TextSnapshot(self._load())
+                    current = self._path.stat()
+                    if stamp != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
+                        self._items, self._read_stamp = {}, None
+                        return
+                    if self.last_read_error is None:
+                        with _SNAPSHOT_GUARD:
+                            _SNAPSHOTS[key] = snapshot
+                self._items = snapshot
                 self._read_stamp = None if isinstance(self.last_read_error, OSError) else stamp
         except (OSError, UnicodeError) as exc:
             self.last_read_error = exc
@@ -219,14 +272,14 @@ class TextVectorCache:
     def get(self, keys: Iterable[str]) -> dict[str, list[float]]:
         with self._lock:
             self._refresh_if_changed()
-            return {key: list(self._items[key]) for key in keys if isinstance(self._items.get(key), list)}
+            return {key: self._items[key] for key in keys if key in self._items}
 
     # LLM: 写入只增补本文件的键，不触碰权威向量库；空输入直接返回，避免无意义 IO。
     #   `keep` 是调用方给的"这些键此刻仍然有效"的判据，在**同一把锁内**复核一遍再写：
     #   调用方在锁外做过一次复核，但复核之后、写入之前仍可能发生删除（P5b），
     #   这里把复核与写入收进同一临界区才真正关掉这个窗口。
     # 函数用途: 把本轮现嵌得到的向量按正文哈希写回缓存，写入前在锁内复核键仍然有效。
-    def put(self, rows: dict[str, list[float]], *, keep: Callable[[], set[str]] | None = None) -> None:
+    def put(self, rows: dict[str, list[float]], *, keep: Callable[[], set[str]] | None = None, admit=None) -> None:
         if not rows:
             return
         with self._lock:
@@ -240,10 +293,9 @@ class TextVectorCache:
                 added = {key: vector for key, vector in added.items() if key in valid}
             if not added:
                 return
-            self._items.update(added)
             # 复核传进 _flush，在跨进程文件锁内再算一次（P5c）：实例锁内这次只是先用结果过滤，
             # 真正决定写不写的是拿锁之后那次。
-            self._flush(added=added, keep=keep)
+            self._flush(added=added, keep=keep, admit=admit)
 
     # LLM: 删除**一律在文件锁内从磁盘上减掉请求的键**——不再要求"本实例内存里有这个键"。
     #   父代理与每个子代理 worker 各有自己的缓存实例，子代理删事实时本实例内存里往往没有那个键
@@ -258,8 +310,6 @@ class TextVectorCache:
             return 0
         with self._lock:
             dropped = sum(1 for key in targets if key in self._items)
-            for key in targets:
-                self._items.pop(key, None)
             # 本实例内存里没有 ≠ 盘上没有：另一个实例（父代理 vs worker）可能写过这个键（P5d）。
             # 所以不能只看内存就跳过写盘；由 _flush 在文件锁内按磁盘现状决定是否需要真写。
             self._flush(removed=targets)
@@ -274,38 +324,68 @@ class TextVectorCache:
     # LLM: 维护进程没有 embedder，算不出完整键（缺指纹），只能按键里的**正文哈希**判定。
     #   键形如 `<指纹>:<正文哈希>`；正文哈希是完整 64 位十六进制。
     # 函数用途: 按"正文哈希仍在 active 事实中"回收孤儿键，供无 embedder 的调用方使用。
-    def retain_content_hashes(self, keep_hashes: Iterable[str]) -> int:
+    def retain_content_hashes(self, keep_hashes: Iterable[str], *, admit=None, commit=None) -> int:
         keep = {h for h in keep_hashes if isinstance(h, str)}
-        return self.retain_matching(lambda key: _content_hash_of(key) in keep)
+        return self.retain_matching(lambda key: _content_hash_of(key) in keep, admit=admit, commit=commit)
+
+    def remove_content_hashes(self, hashes: Iterable[str], *, admit=None) -> int:
+        targets = frozenset(hashes)
+        return self.retain_matching(lambda key: _content_hash_of(key) not in targets, admit=admit)
 
     # LLM: 回收在文件锁内按磁盘现状重算；原子写返回False必须记入last_write_error，删除恢复不能误报完整。
     # 函数用途: 丢弃磁盘与内存中不满足keep判据的键，并暴露真实落盘故障。
     # LLM: C回收判据与读/删/编码在Root外；保原items/错误事实，实际来源拒绝不吞成回收0成功。
     # 函数用途: 从原磁盘快照回收失效键，保持跨实例删除。
-    def retain_matching(self, keep_key: Callable[[str], bool]) -> int:
+    def retain_matching(self, keep_key: Callable[[str], bool], *, admit=None, commit=None) -> int:
         with self._lock:
+            transition_error = False
+
+            def transition(operation):
+                nonlocal transition_error
+                try:
+                    return commit(operation)
+                except Exception:
+                    transition_error = True
+                    raise
+
             try:
                 from ..common.json_io import locked_json_path
 
                 self.last_write_error = None
                 self._read_stamp = None
-                with locked_json_path(self._path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_cache_write})):
+                birth = transition if commit is not None else (_coordinator_cache_write if self.coordinator_io else None)
+                with locked_json_path(self._path, **({"birth_commit": birth} if birth else {})):
                     on_disk = self._load_for_write()
                     dropped = frozenset(key for key in on_disk if not keep_key(key))
-                    if not dropped and on_disk == self._items:
-                        return 0
                     for key in dropped:
                         on_disk.pop(key, None)
-                    self._items = on_disk
                     if dropped:
-                        _persist_reclaimed(self._path, on_disk, **({} if not self.coordinator_io else {"coordinator_io": True}))
+                        options = {} if not self.coordinator_io else {"coordinator_io": True}
+                        if admit is not None:
+                            admit(self._path, len(json.dumps(on_disk, ensure_ascii=False).encode()), append=False)
+                        if commit is None:
+                            _persist_reclaimed(self._path, on_disk, **options)
+                        else:
+                            transition(lambda: _persist_reclaimed(self._path, on_disk, **options))
+                    self._items = _TextSnapshot(on_disk)
                     return len(dropped)
             except Exception as exc:
                 self.last_write_error = exc
-                if self.coordinator_io and isinstance(exc, (GlobalWriteCommitUnavailable, GlobalWriteInWorkerError,
-                        LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable)):
+                if transition_error or (self.coordinator_io and isinstance(exc, (GlobalWriteCommitUnavailable,
+                        GlobalWriteInWorkerError, LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable))):
                     raise
                 return 0
+
+    def discard(self, *, admit=None, commit=None) -> None:
+        from ..common.json_io import locked_json_path
+        from .vector_store import _discard_vector_projection
+
+        birth = commit or (_coordinator_cache_write if self.coordinator_io else None)
+        options = {"birth_commit": birth} if birth else {}
+        with self._lock, locked_json_path(self._path, **options):
+            _discard_vector_projection(self._path, admit=admit, coordinator_io=self.coordinator_io, commit=commit)
+            self._items, self._read_stamp = {}, None
+            self.last_write_error = self.last_read_error = None
 
     # LLM: 只读列键也复核同一文件指纹，避免另一个实例删除后诊断仍返回旧向量身份。
     # 函数用途: 返回缓存里所有键的快照。

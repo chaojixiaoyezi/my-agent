@@ -4,21 +4,175 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict, deque
+from contextlib import closing, contextmanager
 from functools import partial
 from types import SimpleNamespace
 
+from ..common.json_io import (
+    locked_json_path,
+    path_thread_lock,
+    write_private_text_file_atomic_unlocked,
+)
+from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    ensure_private_dir,
+    open_directory_beneath,
+    open_private_lock_beneath,
+    read_bytes_beneath,
+)
+from ..concurrency.lock_order import LockLevel
 from ..conversation.input_dependencies import InputDependencyAccess
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from ..subagents.services.persistence.service import load_subagent_task
 from ..user_space.interaction_refs import verify_interaction_reference
 from .contracts import resolve_read_context
+from .conversations import BoundCursor, digest
 from .errors import HostAPIError
-from .gateway_runtime import runtime_rows
+from .gateway_runtime import RUNTIME_RECORD_MAX_BYTES, runtime_rows
 from .interactions import approval_interaction, respond_approval
-from .schemas import thaw
+from .schemas import PAGE_MAX_BYTES, canonical_json, strict_json, thaw
+
+_PENDING_STATUSES = {"task_credential": "pending", "model_configuration": "active", "feishu_oauth": "pending"}
+_PENDING_INDEX_DIR = ".plugin-pending"
+_PENDING_READ_COUNT = 128
+
+
+def _pending_thread(row):
+    scope = row.get("scope")
+    thread = row.get("thread_id") or (scope.get("thread_id") if isinstance(scope, dict) else None)
+    return thread if isinstance(thread, str) and thread else None
+
+
+@contextmanager
+def _pending_db(root, *, write=False):
+    path = root / "index.sqlite3"
+    identity = root.lstat()
+    if not stat.S_ISDIR(identity.st_mode):
+        raise OSError("私卡索引目录形态无效")
+    if write:
+        descriptor = open_private_lock_beneath(root, (path.name,))
+        os.close(descriptor)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise OSError("私卡索引文件形态无效")
+    if os.name != "nt" and stat.S_IMODE(before.st_mode) & 0o077:
+        raise OSError("私卡索引文件权限无效")
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("私卡索引附属文件形态无效")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            raise OSError("私卡索引附属文件权限无效")
+    uri = path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+        current, current_root = path.lstat(), root.lstat()
+        if (before.st_dev, before.st_ino, identity.st_dev, identity.st_ino) != (
+                current.st_dev, current.st_ino, current_root.st_dev, current_root.st_ino):
+            raise OSError("私卡索引身份已变化")
+        if write:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("PRAGMA journal_size_limit=1048576")
+        with db:
+            yield db
+
+
+def _directory_identity(directory):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError("私卡目录形态无效")
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def publish_pending_card(path, row, *, text=None, blocking=True):
+    """原卡调用方持原记录锁。先登记不可用标记，原卡提交后原子发布路由。"""
+    directory = path.parent
+    if tuple(directory.parts[-len(PRIVATE_INTERACTIONS_OWNER_PARTS):]) != PRIVATE_INTERACTIONS_OWNER_PARTS:
+        raise ValueError("私卡规范目录不匹配")
+    index = directory / _PENDING_INDEX_DIR
+    ensure_private_dir(index)
+    with locked_json_path(index / ".publish", blocking=blocking, category=LockLevel.SQLITE):
+        with _pending_db(index, write=True) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS cards (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, thread TEXT NOT NULL,
+                    kind TEXT NOT NULL, state TEXT NOT NULL, expiry REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS card_thread_page ON cards(thread,seq);
+                CREATE INDEX IF NOT EXISTS card_expiry ON cards(expiry);
+                CREATE TABLE IF NOT EXISTS coverage (
+                    id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, revision INTEGER NOT NULL,
+                    complete INTEGER NOT NULL
+                );
+            """)
+            metadata = db.execute("SELECT stamp,revision,complete FROM coverage WHERE id=1").fetchone()
+            if metadata is None:
+                # 判断旧原卡覆盖只需找到首个 JSON，正文由旧目录读口核验。
+                with os.scandir(directory) as entries:
+                    complete = not any(entry.name.endswith(".json") and entry.name != "key.json"
+                                       for entry in entries)
+                revision = 0
+            else:
+                complete = bool(metadata[2]) and bool(metadata[0])
+                revision = metadata[1]
+            db.execute("INSERT INTO coverage VALUES (1,'',?,0) ON CONFLICT(id) "
+                       "DO UPDATE SET stamp='',complete=0", (revision,))
+        write_private_text_file_atomic_unlocked(path, text if text is not None else canonical_json(row))
+        with _pending_db(index, write=True) as db:
+            thread = _pending_thread(row)
+            kind, state = row.get("kind"), row.get("status")
+            if kind in _PENDING_STATUSES and state == _PENDING_STATUSES[kind]:
+                if thread is None:
+                    complete = False
+                else:
+                    db.execute("INSERT INTO cards(name,thread,kind,state,expiry) VALUES (?,?,?,?,?) "
+                               "ON CONFLICT(name) DO UPDATE SET thread=excluded.thread,kind=excluded.kind,"
+                               "state=excluded.state,expiry=excluded.expiry",
+                               (path.name, thread, kind, state, row["expires_at"]))
+            else:
+                db.execute("DELETE FROM cards WHERE name=?", (path.name,))
+            db.execute("DELETE FROM cards WHERE seq IN (SELECT seq FROM cards WHERE expiry<=? "
+                       "ORDER BY expiry LIMIT ?)", (time.time(), _PENDING_READ_COUNT))
+            db.execute("UPDATE coverage SET stamp=?,revision=?,complete=? WHERE id=1",
+                       (canonical_json(_directory_identity(directory)), revision + 1, int(complete)))
+            if revision % _PENDING_READ_COUNT == 0:
+                db.execute("PRAGMA incremental_vacuum(1)")
+
+
+def _indexed_candidates(context, thread_id, after):
+    directory = context.owner_home.home_dir.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS)
+    index = directory / _PENDING_INDEX_DIR
+    if not (index / "index.sqlite3").exists():
+        return None
+    handle = path_thread_lock(index / ".publish")
+    if not handle.lock.acquire(blocking=False):
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message="私卡索引正在提交，请稍后重试。")
+    try:
+        with _pending_db(index) as db:
+            db.execute("BEGIN")
+            meta = db.execute("SELECT stamp,revision,complete FROM coverage WHERE id=1").fetchone()
+            if meta is None or not meta[0]:
+                raise HostAPIError("STORE_UNAVAILABLE", 503, message="私卡提交覆盖未知，请由宿主重新核对提交后重试。")
+            if not meta[2]:
+                return None
+            rows = db.execute("SELECT seq,name FROM cards WHERE thread=? AND seq>? "
+                              "ORDER BY seq LIMIT ?", (thread_id, after, _PENDING_READ_COUNT + 1)).fetchall()
+            return meta[1], rows
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        if isinstance(exc, HostAPIError):
+            raise
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                           f"私卡索引无法校验（{type(exc).__name__}），请由宿主核验后重试。") from exc
+    finally:
+        handle.lock.release()
 
 
 # LLM: 只能借用已存在且owner完全相同的Agent来核其活动claim，不触发pool创建，不继承其执行器。
@@ -39,27 +193,132 @@ def read_inputs(services, context):
 
 # LLM: MAC、原owner和原输入current都需通过；过期卡不是活待办，坏签名不泄漏其原引用。
 # 函数用途: 从原私卡有界读取当前线程的安全内部交互投影。
-def pending_inputs(services, authorized, context, thread_id):
-    import time
-
+def _read_candidate(home, inputs, row, thread_id):
     from ..gateway_parts.private_interaction_service import read_plugin_pending_input
+
+    kind = row.get("kind")
+    if (kind not in _PENDING_STATUSES or row.get("status") != _PENDING_STATUSES[kind]
+            or row.get("expires_at", 0) <= time.time()):
+        return None
+    indexed_thread = _pending_thread(row)
+    if indexed_thread is not None and indexed_thread != thread_id:
+        return None
+    reference = row.get("reference") or row.get("state")
+    try:
+        payload = verify_interaction_reference(home.root, reference, channel=row["channel"], actor_id=row["actor_id"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message="待办私卡的宿主签名无效，请由宿主核验后重试。") from exc
+    presentation = "presentation-" + hashlib.sha256(reference.encode()).hexdigest()[:40]
+    item = read_plugin_pending_input(home.home_dir, inputs, payload, presentation_ref=presentation)
+    return {**item, "payload": payload} if item is not None and item["thread_id"] == thread_id else None
+
+
+def pending_inputs(services, authorized, context, thread_id, *, after=0, with_position=False):
+    """旧资料未覆盖时走有总字节预算的原目录发现。"""
     home = context.owner_home
-    rows = runtime_rows(home, home.home_dir.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS))
-    inputs, result = read_inputs(services, context), []
-    for row in rows:
-        kind = row.get("kind")
-        if kind not in {"task_credential", "model_configuration", "feishu_oauth"} or row.get("expires_at", 0) <= time.time():
-            continue
-        reference = row.get("reference") or row.get("state")
+    inputs = read_inputs(services, context)
+    directory = home.home_dir.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS)
+    with closing(runtime_rows(home, directory, after=after, with_position=True)) as rows:
+        for position, row in rows:
+            value = _read_candidate(home, inputs, row, thread_id)
+            if with_position:
+                yield position, value
+            elif value is not None:
+                yield value
+
+
+class _PendingCardPageBudgetReached(Exception):
+    """单条卡合法，但放进本页会超出累计读取预算。"""
+
+
+def _read_indexed_cards(services, context, thread_id, refs):
+    home = context.owner_home
+    directory = home.home_dir.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS).relative_to(home.root).parts
+    inputs = read_inputs(services, context)
+    remaining = RUNTIME_RECORD_MAX_BYTES
+    for position, name in refs:
         try:
-            payload = verify_interaction_reference(home.root, reference, channel=row["channel"], actor_id=row["actor_id"])
-        except (ValueError, KeyError, TypeError):
-            raise HostAPIError("STORE_UNAVAILABLE", 503) from None
-        presentation = "presentation-" + hashlib.sha256(reference.encode()).hexdigest()[:40]
-        item = read_plugin_pending_input(home.home_dir, inputs, payload, presentation_ref=presentation)
-        if item is not None and item["thread_id"] == thread_id:
-            result.append({**item, "payload": payload})
-    return result
+            raw = read_bytes_beneath(home.root, (*directory, name), max_bytes=remaining, require_dir_fd=True)
+            if raw is None:
+                yield position, None
+                continue
+            remaining -= len(raw)
+            row = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
+        except ManagedFileReadLimitExceeded as exc:
+            if exc.observed_bytes <= RUNTIME_RECORD_MAX_BYTES and remaining < RUNTIME_RECORD_MAX_BYTES:
+                raise _PendingCardPageBudgetReached from exc
+            raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                               f"私卡原记录超过 {RUNTIME_RECORD_MAX_BYTES} 字节，请由宿主核验后重试。") from exc
+        except (OSError, ValueError, TypeError) as exc:
+            raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                               f"私卡原记录无法验证（{type(exc).__name__}），请由宿主核验后重试。") from exc
+        yield position, _read_candidate(home, inputs, row, thread_id)
+
+
+def _pending_source_stamp(context):
+    home = context.owner_home
+    directory = home.home_dir.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS)
+    try:
+        descriptor = open_directory_beneath(home.root, directory.relative_to(home.root).parts)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise HostAPIError("STORE_UNAVAILABLE", 503) from exc
+    try:
+        info = os.fstat(descriptor)
+        return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+    finally:
+        os.close(descriptor)
+
+
+def pending_input_page(services, authorized, payload, *, visible):
+    context = resolve_read_context(authorized)
+    thread_id = payload["thread_id"]
+    cursor = BoundCursor(services.cursors, authorized, context, {k: v for k, v in payload.items() if k != "cursor"})
+    saved = cursor.decode(payload.get("cursor"))
+    stamp = _pending_source_stamp(context)
+    after = saved["offset"] if saved else 0
+    indexed = _indexed_candidates(context, thread_id, after)
+    anchor = {"source": stamp, "revision": indexed[0] if indexed else None, "view": "pending-inputs.v1"}
+    if saved is not None and saved["anchor"] != anchor:
+        raise HostAPIError("CURSOR_EXPIRED", 409)
+    items = []
+    count_limit = payload.get("limit", 50)
+    # 为游标和响应信封留出余量，逐条累计公开 DTO 字节。
+    remaining_bytes = PAGE_MAX_BYTES - 4096
+    refs = indexed[1] if indexed is not None else None
+    has_more = refs is not None and len(refs) > _PENDING_READ_COUNT
+    if refs is None:
+        candidates = pending_inputs(services, authorized, context, thread_id, after=after, with_position=True)
+    else:
+        candidates = _read_indexed_cards(services, context, thread_id, refs[:_PENDING_READ_COUNT])
+    try:
+        with closing(candidates) as rows:
+            for count, (position, row) in enumerate(rows, 1):
+                if count > _PENDING_READ_COUNT:
+                    has_more = True
+                    break
+                item = visible(row) if row is not None else None
+                if item is None:
+                    after = position
+                    continue
+                size = len(canonical_json(item).encode("utf-8")) + 1
+                if len(items) >= count_limit or size > remaining_bytes:
+                    if not items:
+                        raise HostAPIError("STORE_UNAVAILABLE", 503)
+                    has_more = True
+                    break
+                items.append(item)
+                after = position
+                remaining_bytes -= size
+    except _PendingCardPageBudgetReached:
+        has_more = True
+    if stamp != _pending_source_stamp(context):
+        raise HostAPIError("CURSOR_EXPIRED" if saved else "STORE_UNAVAILABLE", 409 if saved else 503)
+    services.revalidate(authorized)
+    token = cursor.encode(anchor, after, saved["expires"] if saved else time.time() + 900) if has_more else None
+    return {"items": items, "next_cursor": token, "snapshot_id": digest(anchor), "complete": not has_more,
+            "load_errors": []}
 
 
 # 单进程保留当前审批发现轮次的最大作用域数量，避免闲置owner累积内存。
@@ -230,7 +489,7 @@ def _pending_approval_round(agent, store, thread_id, roots, *, deadline):
 
 # LLM: 原TaskLink确定审批根；无加载主体且确有审批记录时无法核当前claim，应明确不可用而非伪空。
 # 函数用途: 汇合准确线程的原审批和原输入元数据。
-def pending_interactions(services, authorized, thread_id):
+def pending_interactions(services, authorized, thread_id, *, include_inputs=True):
     from ..conversation.task_promotion import conversation_thread_execution_state
 
     context = resolve_read_context(authorized)
@@ -253,7 +512,7 @@ def pending_interactions(services, authorized, thread_id):
         if not complete:
             raise HostAPIError('STORE_UNAVAILABLE', 503)
         roots.update(children)
-        result = pending_inputs(services, authorized, context, thread_id)
+        result = list(pending_inputs(services, authorized, context, thread_id)) if include_inputs else []
         agent = loaded_owner_agent(services, context)
         permitted = []
         for root in sorted(roots):

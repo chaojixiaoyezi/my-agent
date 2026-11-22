@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
 
+from ..common.cancellation import ToolCancelled, current_cancellation_token, raise_if_cancelled
 from ..plugin_channel import ChannelCall, PluginChannelRevoked, PluginChannelTimeout
+from ..tooling.nested_dispatch import DispatchCapacityExceeded, submit_shared_dispatch
 from .tool_gate import GateCall, GateReply, GateReview, GateTarget, PluginToolGate, failure_review
 
 
@@ -75,30 +79,53 @@ class PluginGateReviewer:
             return approved
         if time.monotonic() >= jobs[0].deadline:
             return (*approved, *(_failure(job.target, "timeout", job.started) for job in jobs))
-        executor = ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="plugin-gate")
-        futures = {executor.submit(self._exchange, job): job for job in jobs}
-        done, _pending = wait(futures, timeout=max(0, jobs[0].deadline - time.monotonic()))
-        results = tuple(future.result() if future in done else _failure(job.target, "timeout", job.started)
-                        for future, job in futures.items())
-        executor.shutdown(wait=False, cancel_futures=True)
-        return (*approved, *results)
+        deadline = jobs[0].deadline
+        owner_key = Path(self.wiring.owner.home_dir)
+        futures = {submit_shared_dispatch(partial(self._exchange, job), owner_key=owner_key,
+                                          plugin_key=job.target.plugin_id, deadline=deadline): job for job in jobs}
+        token = current_cancellation_token()
+        pending = set(futures)
+        done = set()
+        try:
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (token is not None and token.cancelled):
+                    break
+                interval = remaining if token is None else min(remaining, 0.05)
+                settled, pending = wait(pending, timeout=interval, return_when=FIRST_COMPLETED)
+                done.update(settled)
+            results = tuple(_settled_review(future, job) if future in done or future.done() else
+                            _failure(job.target, "cancelled" if token and token.cancelled else "timeout", job.started)
+                            for future, job in futures.items())
+            return (*approved, *results)
+        finally:
+            for future in pending:
+                future.cancel()
 
     # LLM: 每次请求先 acquire 刷新 last_used，再传剩余 timeout；握手在发送前校验，不采用额外回复字段。
     # 函数用途: 经 B2 完成一个固定代次征询，将结构化故障转换为 ask，撤销结果不参与收紧。
     def _exchange(self, job: _ReviewJob) -> GateReview:
         try:
-            remaining = job.deadline - time.monotonic()
-            if remaining <= 0:
+            raise_if_cancelled()
+            if time.monotonic() >= job.deadline:
                 return _failure(job.target, "timeout", job.started)
             pool = self.wiring.pool()
             if pool is None:
                 return _failure(job.target, "unavailable", job.started)
             connection = pool.acquire(str(self.wiring.owner.home_dir), job.row, time.monotonic())
+            raise_if_cancelled()
+            remaining = job.deadline - time.monotonic()
+            if remaining <= 0:
+                return _failure(job.target, "timeout", job.started)
             result = pool.request(connection, ChannelCall(
                 owner=self.wiring.owner, method="my-agent/tool-gate.review",
                 params=PluginToolGate.request_payload(job.target, job.call),
-                timeout=max(0, job.deadline - time.monotonic()), before_send=_require_capability))
+                timeout=remaining, before_send=partial(_review_before_send, job.deadline)))
+            if time.monotonic() >= job.deadline:
+                return _failure(job.target, "timeout", job.started)
             return replace(PluginToolGate.decode_reply(job.target, result), latency_ms=_latency(job.started))
+        except ToolCancelled:
+            return _failure(job.target, "cancelled", job.started)
         except PluginChannelRevoked:
             return _failure(job.target, "revoked", job.started)
         except _GateUnavailable:
@@ -106,8 +133,27 @@ class PluginGateReviewer:
         except (PluginChannelTimeout, TimeoutError):
             return _failure(job.target, "timeout", job.started)
         except Exception as exc:  # noqa: BLE001 插件错误不得使工具放行，异常正文不进入回复或账本
-            outcome = "timeout" if getattr(exc, "code", "") == "MCP_TIMEOUT" else "error"
+            code = getattr(exc, "code", "")
+            outcome = {"MCP_TIMEOUT": "timeout", "MCP_CANCELLED": "cancelled"}.get(code, "error")
             return _failure(job.target, outcome, job.started)
+
+
+def _settled_review(future, job: _ReviewJob) -> GateReview:
+    try:
+        return future.result()
+    except DispatchCapacityExceeded:
+        return _failure(job.target, "unavailable", job.started)
+    except TimeoutError:
+        return _failure(job.target, "timeout", job.started)
+    except RuntimeError:
+        return _failure(job.target, "error", job.started)
+
+
+def _review_before_send(deadline: float, client: object) -> None:
+    raise_if_cancelled()
+    if time.monotonic() >= deadline:
+        raise TimeoutError("插件征询已超过本次截止时间，未发送")
+    _require_capability(client)
 
 
 # LLM: 真实消费 AgentConfig 字段；旧配置缺项/非法类型回退默认，不把 bool 当整数，也不放大到范围外。

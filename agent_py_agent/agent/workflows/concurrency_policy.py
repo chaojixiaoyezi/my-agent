@@ -11,11 +11,13 @@ import stat
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
@@ -40,7 +42,6 @@ class _Scope:
     root: Path
     parts: tuple[str, ...]
     read_limit: int = 1_048_576
-    poll_seconds: float = 0.05
 
 
 # LLM: release绑定本次创建的完整记录与inode，不凭相同run_id删除后来者。
@@ -177,7 +178,7 @@ def _open_leaf(parent: int, name: str, flags: int, *, _with_stamp=False):
 # LLM: 永久gate不删除不替换；每次独立open的flock同时约束线程与本机进程。
 # 函数用途: 为一个作用域取得短事务门，callback绝不在门内执行。
 @contextmanager
-def _gate(scope: _Scope):
+def _gate(scope: _Scope, *, blocking=True):
     if fcntl is None:
         raise _StateError("严格跨进程事务门不可用")
     parent = open_directory_beneath(
@@ -191,7 +192,7 @@ def _gate(scope: _Scope):
             )
         except FileExistsError:
             descriptor = _open_leaf(parent, "gate", os.O_RDWR)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         opened = _stamp(os.fstat(descriptor))
         current = _stamp(os.stat("gate", dir_fd=parent, follow_symlinks=False))
         if opened != current:
@@ -471,6 +472,7 @@ def _release_locked(scope: _Scope, parent: int, lease: _Lease) -> None:
 # LLM: 回调结束只证明本栈退出；原工作流义务须由规范账本确认，清理不能覆盖业务返回或原异常。
 # 函数用途: 在门外执行一次真实回调，退出后保留或归还准确占位。
 def _execute(scope: _Scope, lease: _Lease, callback: Callable[[], Any]):
+    _QUEUE_ARBITER.executing(scope, callback)
     try:
         return callback()
     finally:
@@ -485,6 +487,8 @@ def _execute(scope: _Scope, lease: _Lease, callback: Callable[[], Any]):
                     _release_locked(scope, parent, lease)
         except Exception as exc:
             _log_failure('claim_cleanup', exc)
+        finally:
+            _QUEUE_ARBITER.exited(scope, callback)
 
 
 def _reconcile_workflow_claim(owner_home, asset_id, run_id):
@@ -504,36 +508,8 @@ def _reconcile_workflow_claim(owner_home, asset_id, run_id):
                 _release_locked(scope, parent, lease)
     except Exception as exc:
         _log_failure('control_cleanup', exc)
-
-
-# LLM: 磁盘记录只做FIFO匹配，只有worker内存中原始ticket及callback能够竞争自己的claim。
-# 函数用途: 尝试让排队首项获得执行权，返回票据是否仍存在及本次claim。
-def _take_ticket(scope: _Scope, ticket: dict[str, Any]):
-    with _gate(scope) as parent:
-        entries = _prune_queue(scope, parent)
-        matches = [
-            index for index, entry in enumerate(entries)
-            if entry["nonce"] == ticket["nonce"]
-        ]
-        if not matches:
-            return False, None
-        index = matches[0]
-        if entries[index] != ticket:
-            raise _StateError("当前排队票据已发生身份变化")
-        holder = _holder(scope, parent)
-        if index != 0 or holder is not None:
-            return True, None
-        lease = _create_claim(parent, ticket)
-        _bind_claim(scope, parent, lease)
-        try:
-            _write_queue(parent, entries[1:])
-        except BaseException:
-            # 原子发表后的 ACK 错误不等于票据仍在；已删除时继续消费本次准确占位。
-            if not any(entry['nonce'] == ticket['nonce'] for entry in _queue(scope, parent)):
-                return True, lease
-            _abort_binding(scope, parent, lease)
-            raise
-        return True, lease
+    finally:
+        _QUEUE_ARBITER.wake(scope)
 
 
 # LLM: 只删除当前内存ticket对应项；不清空队列、不推断其它请求的执行结果。
@@ -556,34 +532,172 @@ def _log_failure(phase: str, exc: BaseException) -> None:
     )
 
 
-# LLM: worker只执行原callback，不从文件恢复函数；Context由创建线程显式复制，不冒充线程局部run_params。
-# 函数用途: 等待FIFO执行权，执行后或失败时清理本次排队票据。
-def _queue_worker(scope: _Scope, ticket: dict[str, Any], callback: Callable[[], Any]) -> None:
-    """等待失败不消费已受理票据；取得占位之后绝不重试业务回调。"""
-    pause = threading.Event()
-    reported = False
-    while True:
-        try:
-            present, lease = _take_ticket(scope, ticket)
-        except OSError as exc:
-            if not reported:
-                _log_failure('wait', exc)
-                reported = True
-            pause.wait(scope.poll_seconds)
-            continue
-        except BaseException as exc:
-            # 无法解释的队列状态仍保留原票据，不能假装已经取消或完成。
-            _log_failure('wait_unconfirmed', exc)
+@dataclass(frozen=True)
+class _QueuedCall:
+    ticket: dict[str, Any]
+    context: Context
+    callback: Callable[[], Any]
+
+
+def _queue_worker(scope: _Scope, lease: _Lease, callback: Callable[[], Any]) -> None:
+    """执行已接管的队首，等待期间没有该票据的线程。"""
+    try:
+        _execute(scope, lease, callback)
+    except BaseException as exc:
+        _log_failure('execute', exc)
+
+
+class _AssetQueueArbiter:
+    """本地唤醒无轮询，跨进程释放由单个有界频率的调度线程发现。"""
+
+    _takeover_interval = 1.0
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._tickets = {}
+        self._ready = OrderedDict()
+        self._due = OrderedDict()
+        self._executing = {}
+        self._reported = set()
+        self._thread = None
+
+    def add(self, scope, call):
+        with self._changed:
+            if self._thread is None:
+                thread = threading.Thread(target=self._serve, name='workflow-asset-arbiter', daemon=True)
+                thread.start()
+                self._thread = thread
+            pending = self._tickets.setdefault(scope, {})
+            pending[call.ticket['nonce']] = call
+            if len(pending) == 1:
+                self._wake_locked(scope)
+
+    def executing(self, scope, callback):
+        with self._changed:
+            self._executing.setdefault(scope, set()).add(id(callback))
+
+    def exited(self, scope, callback):
+        with self._changed:
+            active = self._executing.get(scope)
+            if active is not None:
+                active.discard(id(callback))
+                if not active:
+                    del self._executing[scope]
+            self._wake_locked(scope)
+
+    def wake(self, scope):
+        with self._changed:
+            self._wake_locked(scope)
+
+    def _wake_locked(self, scope):
+        if scope not in self._tickets or scope in self._executing:
             return
-        if not present:
-            return
-        if lease is not None:
+        self._due.pop(scope, None)
+        self._ready[scope] = None
+        self._changed.notify()
+
+    def _next(self):
+        with self._changed:
+            while True:
+                if self._due:
+                    scope = next(iter(self._due))
+                    delay = self._due[scope] - monotonic()
+                    if delay <= 0:
+                        self._due.popitem(last=False)
+                        return scope
+                else:
+                    delay = None
+                if self._ready:
+                    return self._ready.popitem(last=False)[0]
+                self._changed.wait(delay)
+
+    def _serve(self):
+        while True:
+            scope = self._next()
             try:
-                _execute(scope, lease, callback)
-            except BaseException as exc:
-                _log_failure('execute', exc)
-            return
-        pause.wait(scope.poll_seconds)
+                self._take_head(scope)
+            except Exception as exc:
+                if not isinstance(exc, BlockingIOError) and scope not in self._reported:
+                    self._reported.add(scope)
+                    _log_failure('wait_unconfirmed', exc)
+            else:
+                self._reported.discard(scope)
+            with self._changed:
+                if scope in self._tickets and scope not in self._executing and scope not in self._ready:
+                    self._due[scope] = monotonic() + self._takeover_interval
+                elif scope not in self._tickets:
+                    self._reported.discard(scope)
+
+    def _take_head(self, scope):
+        with self._changed:
+            if scope in self._executing or scope not in self._tickets:
+                return
+        with _gate(scope, blocking=False) as parent:
+            if _holder(scope, parent) is not None:
+                return
+            entries = _queue(scope, parent)
+            index = 0
+            while index < len(entries) and _identity_live(entries[index].get('identity')) is False:
+                index += 1
+            if index:
+                entries = entries[index:]
+                _write_queue(parent, entries)
+            if not entries:
+                with self._changed:
+                    self._tickets.pop(scope, None)
+                return
+            ticket = entries[0]
+            nonce = ticket['nonce']
+            with self._changed:
+                call = self._tickets[scope].get(nonce)
+            if call is None:
+                return
+            if call.ticket != ticket:
+                raise _StateError('当前队首票据已发生身份变化')
+
+            lease = _create_claim(parent, ticket)
+            _bind_claim(scope, parent, lease)
+            try:
+                try:
+                    _write_queue(parent, entries[1:])
+                except OSError:
+                    # 原子替换后 ACK 失败时，以原票据是否还在为准。
+                    if any(entry['nonce'] == nonce for entry in _queue(scope, parent)):
+                        raise
+                worker = threading.Thread(
+                    target=call.context.run, args=(_queue_worker, scope, lease, call.callback),
+                    name=f'workflow-queue-{nonce}', daemon=True,
+                )
+                with self._changed:
+                    # 执行体启动成功之前先占本地槽。读取/写回 FIFO 仍受资产 gate 保护。
+                    self._executing[scope] = {id(call.callback)}
+                    try:
+                        worker.start()
+                    except BaseException:
+                        del self._executing[scope]
+                        raise
+                    pending = self._tickets[scope]
+                    pending.pop(nonce)
+                    if not pending:
+                        del self._tickets[scope]
+            except BaseException:
+                _abort_binding(scope, parent, lease)
+                if not any(entry['nonce'] == nonce for entry in _queue(scope, parent)):
+                    _write_queue(parent, entries)
+                raise
+
+
+_QUEUE_ARBITER = _AssetQueueArbiter()
+
+
+def _reset_after_fork():
+    global _QUEUE_ARBITER
+    _QUEUE_ARBITER = _AssetQueueArbiter()
+    _PENDING_RELEASES.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 # LLM: 非阻塞查询原工作流运行占位阶段；仅以原run.json中完整匹配的lifecycle证明与存活身份判定，不争抢运行锁，损坏或失配直接拒绝。
@@ -751,8 +865,11 @@ def dispatch(
         raise ValueError("工作流生命周期作用域不匹配")
     context = copy_context()
     with _gate(scope) as parent:
-        entries = _prune_queue(scope, parent)
+        entries = _queue(scope, parent)
         holder = _holder(scope, parent)
+        # 仅在存量票据将影响真实准入或容量时检查身份。
+        if entries and (holder is None or len(entries) >= queue_limit):
+            entries = _prune_queue(scope, parent)
         if operation_key is not None:
             original = _control_admission(
                 entries, holder, run_id, operation_key, operation_fingerprint, _lifecycle,
@@ -812,13 +929,7 @@ def dispatch(
             position = len(entries)
             try:
                 _write_queue(parent, entries)
-                worker = threading.Thread(
-                    target=context.run,
-                    args=(_queue_worker, scope, ticket, callback),
-                    name=f"workflow-queue-{ticket['nonce']}",
-                    daemon=True,
-                )
-                worker.start()
+                _QUEUE_ARBITER.add(scope, _QueuedCall(ticket, context, callback))
             except BaseException:
                 # 即使原子写在替换后报错，也读回并清理本次票据，不能留下活进程孤儿项。
                 _remove_ticket_locked(scope, parent, ticket)

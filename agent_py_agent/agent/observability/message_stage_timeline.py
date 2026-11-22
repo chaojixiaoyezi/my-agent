@@ -6,11 +6,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
 from ..adapter.ingress import gateway_ingress_id
+from ..common.nofollow_fs import open_readonly_file_beneath, read_bytes_beneath
+from ..local_storage.owner_read_index import (
+    _OWNER_INDEX_MAX_DOCUMENT_BYTES,
+    _OWNER_INDEX_MAX_ROW_BYTES,
+)
+from .task_rounds import _parts, _segment_parts, _snapshot, _validate_frame, add_timeline_round
+from .telemetry_ledger import TELEMETRY_TOTAL_MAX_BYTES
 
 # 与任务遥测文件名同一白名单：请求编号直接参与文件名，禁止路径分隔与特殊段。
 _request_id_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -23,6 +32,8 @@ _stage_rank = {"provider_created": 0, "adapter_received": 1, "gateway_accepted":
                "tool_settled": 8, "turn_finished": 9, "delivery_started": 10, "delivery_sent": 11}
 _round_ms_fields = ("request_prepare_ms", "pre_call_housekeeping_ms", "supervision_sweep_ms", "context_assembly_ms",
                     "inter_round_gap_ms", "first_token_wait_ms", "duration_ms")
+_LEGACY_SUMMARY_MAX_BYTES = 1024 * 1024
+_RUNTIME_SUMMARY_BUDGET_SECONDS = 0.050
 
 
 # LLM: 只接受有限正数时间；布尔、字符串、NaN、负数一律视为缺失。
@@ -109,29 +120,122 @@ def delivery_times(gateway_root: Path, request_id: str) -> dict:
     return {key: value for key, value in times.items() if value is not None}
 
 
-# LLM: 只读当前活动卷，跳过代次头帧和坏行；不加锁，读到半行即忽略；超卷封存的早期轮次不在此列。
-# 函数用途: 返回一条请求的已记录模型轮次行。
-def round_rows(owner_home: Path, request_id: str) -> list[dict]:
-    path = Path(owner_home) / "data" / "telemetry" / "task_calls" / f"{request_id}.rounds.jsonl"
+def _round_source(owner_home, request_id, *, summary_only):
+    """沿原轮次 manifest 读取已封存卷和活动卷，状态面直接使用受水位约束的数值摘要。"""
+    from .task_call_inspector import SCHEMA, _path
+
+    if not _request_id_pattern.fullmatch(request_id):
+        return [], {}, "missing"
+    active = _parts(request_id)
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return []
-    rows = []
-    for line in lines:
+        raw = read_bytes_beneath(owner_home, _path(request_id), max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES)
+        manifest = json.loads(raw) if raw is not None else None
+        if manifest is not None and (manifest.get("schema") != SCHEMA
+                                     or manifest.get("task_id") != request_id):
+            return [], {}, "partial:manifest_identity"
+        reference = manifest.get("_rounds") if manifest is not None else None
+        if reference and reference.get("retired"):
+            return [], {}, "partial:rounds_retired"
+        segments = reference.get("segments", []) if reference else []
+        sources = [(_segment_parts(request_id, segment["generation"]), segment) for segment in segments]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return [], {}, "partial:manifest_invalid"
+    sources.append((active, reference))
+
+    if summary_only and reference and isinstance(reference.get("timeline"), dict):
+        partial = ""
+        for source, expected in sources:
+            try:
+                if _snapshot(owner_home, request_id, source) != (expected["generation"], expected["stamp"]):
+                    partial = "partial:segment_changed"
+            except (OSError, ValueError, TypeError, KeyError):
+                partial = "partial:segment_missing_or_invalid"
+        if reference.get("capacity_limited") and not partial:
+            partial = "partial:rounds_capacity_limited"
+        return [], reference["timeline"], partial
+
+    rows, summary, previous, consumed = [], {}, 0, 0
+    partial = ""
+    limit = _LEGACY_SUMMARY_MAX_BYTES if summary_only else TELEMETRY_TOTAL_MAX_BYTES
+    for parts, expected in sources:
         try:
-            frame = json.loads(line)
-        except ValueError:
-            continue
-        row = frame.get("row") if isinstance(frame, dict) else None
-        if isinstance(row, dict) and _instant(row.get("started_at")) is not None:
-            rows.append(row)
-    return rows
+            descriptor = open_readonly_file_beneath(owner_home, parts)
+            with os.fdopen(descriptor, "rb") as stream:
+                generation = expected["generation"] if expected else None
+                while (line := stream.readline(min(limit - consumed, _OWNER_INDEX_MAX_ROW_BYTES) + 1)):
+                    consumed += len(line)
+                    if consumed > limit:
+                        return rows, summary, "partial:rounds_read_budget"
+                    if len(line) > _OWNER_INDEX_MAX_ROW_BYTES:
+                        partial = partial or "partial:round_frame_too_large"
+                        break
+                    try:
+                        frame = json.loads(line)
+                        if expected:
+                            _validate_frame(frame)
+                        sequence, row = frame["sequence"], frame["row"]
+                        if type(sequence) is not int or (sequence and not isinstance(row, dict)):
+                            raise ValueError("invalid round frame")
+                        if expected and (frame["generation"] != generation or not line.endswith(b"\n")):
+                            raise ValueError("round generation or commit boundary")
+                    except (ValueError, TypeError, KeyError):
+                        if expected:
+                            partial = partial or "partial:segment_invalid"
+                        continue
+                    if sequence <= 0:
+                        continue
+                    if expected and sequence != previous + 1:
+                        partial = partial or "partial:round_sequence_gap"
+                        if sequence <= previous:
+                            continue
+                    previous = sequence
+                    add_timeline_round(summary, row)
+                    if not summary_only and _instant(row.get("started_at")) is not None:
+                        rows.append((sequence, row))
+                if expected:
+                    result = os.fstat(stream.fileno())
+                    stamp = [result.st_dev, result.st_ino, result.st_size, result.st_mtime_ns, result.st_ctime_ns]
+                    if stamp != expected["stamp"]:
+                        partial = partial or "partial:segment_changed"
+        except FileNotFoundError:
+            partial = partial or ("partial:segment_missing" if expected else "missing")
+        except (OSError, ValueError, TypeError, KeyError):
+            partial = partial or "partial:segment_invalid"
+    if reference and (previous != reference.get("count") or reference.get("capacity_limited")) and not partial:
+        partial = "partial:round_watermark"
+    return rows, summary, partial or ("" if summary else "missing")
+
+
+def round_rows(owner_home: Path, request_id: str) -> list[dict]:
+    """保留公开的轮次列表接口，封存卷先于当前活动卷。"""
+    return [row for _, row in _round_source(owner_home, request_id, summary_only=False)[0]]
+
+
+_TOOL_QUERY = (
+    " FROM task_runs tr JOIN agent_runs ar ON ar.task_run_id = tr.task_run_id "
+    "JOIN tool_operations op ON op.agent_run_id = ar.agent_run_id WHERE tr.task_id=?"
+)
+
+
+def _runtime_summary(conn, request_id):
+    # SQLite 聚合只返回一行，摘要不会把每个历史操作排序并转成 Python 对象。
+    count, seconds = conn.execute(
+        "SELECT count(*), coalesce(sum(CASE WHEN op.created_at>0 AND op.settled_at>0 "
+        "AND op.settled_at>op.created_at THEN op.settled_at-op.created_at ELSE 0 END),0)" + _TOOL_QUERY,
+        (request_id,)).fetchone()
+    first = conn.execute(
+        "SELECT created_at FROM task_runs WHERE task_id=? ORDER BY created_at, task_run_id LIMIT 1",
+        (request_id,)).fetchone()
+    last = conn.execute(
+        "SELECT closed_at FROM task_runs WHERE task_id=? ORDER BY created_at DESC, task_run_id DESC LIMIT 1",
+        (request_id,)).fetchone()
+    runs = [{"created_at": first[0]}, {"closed_at": last[0]}] if first and last else []
+    return runs, {"count": count, "seconds": seconds}
 
 
 # LLM: 只读打开owner的runtime.db（零等待），按task_id=request_id连到回合与托管工具；打不开只记缺失原因类型。
 # 函数用途: 读取请求对应的回合记录和托管工具操作时间。
-def runtime_rows(owner_home: Path, request_id: str) -> tuple[list[dict], list[dict], str]:
+def runtime_rows(owner_home: Path, request_id: str, *, summary_only: bool = False) -> tuple[list[dict], list[dict] | dict, str]:
     import sqlite3
 
     from ..io.readonly_sqlite import readonly_sqlite_connection
@@ -141,15 +245,21 @@ def runtime_rows(owner_home: Path, request_id: str) -> tuple[list[dict], list[di
         return [], [], "runtime_db_missing"
     try:
         with readonly_sqlite_connection(database, timeout=0.0, require_private_directory=False) as conn:
+            conn.execute("BEGIN")
+            if summary_only:
+                deadline = time.monotonic() + _RUNTIME_SUMMARY_BUDGET_SECONDS
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                runs, totals = _runtime_summary(conn, request_id)
+                return runs, totals, ""
             runs = [dict(zip(("status", "created_at", "closed_at"), row)) for row in conn.execute(
                 "SELECT status, created_at, closed_at FROM task_runs WHERE task_id=? ORDER BY created_at", (request_id,))]
             operations = [dict(zip(("operation_type", "status", "created_at", "handler_started_at", "settled_at"), row))
                           for row in conn.execute(
                 "SELECT op.operation_type, op.status, op.created_at, op.handler_started_at, op.settled_at "
-                "FROM task_runs tr JOIN agent_runs ar ON ar.task_run_id = tr.task_run_id "
-                "JOIN tool_operations op ON op.agent_run_id = ar.agent_run_id "
-                "WHERE tr.task_id=? ORDER BY op.created_at", (request_id,))]
+                + _TOOL_QUERY + " ORDER BY op.created_at", (request_id,))]
     except (OSError, ValueError, sqlite3.Error) as error:
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            return [], [], "partial:runtime_summary_budget"
         return [], [], f"runtime_db_unavailable:{type(error).__name__}"
     return runs, operations, ""
 
@@ -179,7 +289,7 @@ def _span(start: float | None, end: float | None) -> float | None:
 #   平台创建时间来自平台时钟，若早于本机接收出现负差，只报告skew并改用本机原点计算端到端。
 # 函数用途: 组装一条请求从平台创建到回复送达的阶段时间线与汇总耗时。
 def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: Path | None = None,
-                           owner_home: Path | None = None) -> dict:
+                           owner_home: Path | None = None, summary_only: bool = False) -> dict:
     request_id = str(request_id or "").strip()
     if not _request_id_pattern.match(request_id):
         return {"request_id": "", "ok": False, "error_code": "REQUEST_ID_INVALID"}
@@ -199,16 +309,17 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
     if not delivery:
         coverage["delivery"] = "missing"
     home = owner_home or (request_owner_home(Path(owners_dir), request) if owners_dir is not None else None)
-    rows: list[dict] = []
+    rows: list[tuple[int, dict]] = []
+    rounds_summary: dict = {}
     runs: list[dict] = []
-    operations: list[dict] = []
+    operations: list[dict] | dict = []
     if home is None:
         coverage["owner"] = "unresolved"
     else:
-        rows = round_rows(home, request_id)
-        if not rows:
-            coverage["rounds"] = "missing"
-        runs, operations, runtime_error = runtime_rows(home, request_id)
+        rows, rounds_summary, round_coverage = _round_source(home, request_id, summary_only=summary_only)
+        if round_coverage:
+            coverage["rounds"] = round_coverage
+        runs, operations, runtime_error = runtime_rows(home, request_id, summary_only=summary_only)
         if runtime_error:
             coverage["runtime_db"] = runtime_error
         elif not runs:
@@ -228,8 +339,7 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
     turn_started = _instant(runs[0].get("created_at")) if runs else None
     if turn_started is not None:
         points.append(("turn_started", turn_started, {}))
-    model_ms = assembly_ms = 0.0
-    for index, row in enumerate(rows, 1):
+    for index, row in rows:
         started = _instant(row.get("started_at"))
         extra: dict = {"round": index, "model": str(row.get("model") or "")}
         extra.update({key: value for key in _round_ms_fields if (value := _millis(row.get(key))) is not None})
@@ -241,10 +351,12 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
         if "first_token_wait_ms" in extra:
             points.append(("first_token", started + extra["first_token_wait_ms"] / 1000.0, {"round": index}))
         if "duration_ms" in extra:
-            model_ms += extra["duration_ms"]
             points.append(("model_call_finished", started + extra["duration_ms"] / 1000.0, {"round": index}))
-        assembly_ms += extra.get("context_assembly_ms", 0.0)
-    tool_seconds = 0.0
+    if isinstance(operations, dict):
+        tool_count, tool_seconds = operations["count"], operations["seconds"]
+        operations = []
+    else:
+        tool_count, tool_seconds = len(operations), 0.0
     for operation in operations:
         created, settled = _instant(operation.get("created_at")), _instant(operation.get("settled_at"))
         extra = {"tool": str(operation.get("operation_type") or ""), "status": str(operation.get("status") or "")}
@@ -265,7 +377,9 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
     origin_key = ("provider_created_at" if provider_to_adapter is not None and provider_to_adapter >= 0
                   else "adapter_received_at" if "adapter_received_at" in ingress else "")
     start = ingress.get(origin_key) if origin_key else accepted
-    first_model = _instant(rows[0].get("started_at")) if rows else None
+    first_model = _instant(rounds_summary.get("first_started_at"))
+    round_values_known = bool(rounds_summary) or ("rounds" not in coverage and home is not None)
+    tool_values_known = "runtime_db" not in coverage and home is not None
     summary = {
         "provider_to_adapter_ms": provider_to_adapter,
         "adapter_to_gateway_ms": _span(ingress.get("adapter_received_at"), accepted),
@@ -273,14 +387,17 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
         "lane_wait_ms": _millis(timing.get("lock_wait_ms")),
         "accepted_to_turn_start_ms": _span(accepted, turn_started),
         "turn_start_to_first_model_ms": _span(turn_started, first_model),
-        "model_rounds": len(rows), "model_total_ms": round(model_ms, 1), "context_assembly_total_ms": round(assembly_ms, 1),
-        "managed_tool_count": len(operations), "managed_tool_total_ms": round(tool_seconds * 1000.0, 1),
+        "model_rounds": rounds_summary.get("model_rounds", 0) if round_values_known else None,
+        "model_total_ms": round(rounds_summary.get("model_total_ms", 0.0), 1) if round_values_known else None,
+        "context_assembly_total_ms": round(rounds_summary.get("context_assembly_total_ms", 0.0), 1) if round_values_known else None,
+        "managed_tool_count": tool_count if tool_values_known else None,
+        "managed_tool_total_ms": round(tool_seconds * 1000.0, 1) if tool_values_known else None,
         "turn_ms": _span(turn_started, turn_finished),
         "finish_to_delivery_ms": _span(turn_finished, delivery.get("delivery_sent_at")),
         "end_to_end_ms": _span(start, delivery.get("delivery_sent_at") or turn_finished),
         "end_to_end_origin": (origin_key[:-3] if origin_key else "gateway_accepted") if start is not None else None,
     }
-    stages, origin_stage = _ordered(points)
+    stages, origin_stage = ([], "") if summary_only else _ordered(points)
     return {"request_id": request_id, "ok": True, "request_state": state, "origin_stage": origin_stage,
             "summary": {key: value for key, value in summary.items() if value is not None},
             "stages": stages, "coverage": coverage, "warnings": warnings}

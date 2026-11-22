@@ -21,7 +21,6 @@ from ..capability.runtime_config_reload import capability_config_for_agent
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
-    write_private_text_file_atomic_unlocked,
 )
 from ..conversation.im_tool_approval import approval_recipient
 from ..conversation.tool_approval_scope import tool_approval_scope, tool_approval_scope_is_current
@@ -477,10 +476,12 @@ def _credential_mutation(agent,path):
 
 # LLM: 检查最终 UTF-8 字节而非字符，原子 0600 写入只在同一配额和记录锁内调用。
 # 函数用途: 安全保存待输入或加密状态，不产生普通聊天和秘密日志。
-def _save_credential_row(admission,path,row):
+def _save_credential_row(admission,path,row,*,blocking=True):
     text=json.dumps(row,ensure_ascii=False)
     admission.check([OwnerQuotaChange(path,len(text.encode()))])
-    write_private_text_file_atomic_unlocked(path,text)
+    from ..plugin_host.gateway_pending import publish_pending_card
+
+    publish_pending_card(path, row, text=text, blocking=blocking)
 
 
 # LLM: 展示只读原access_scope和结构字段；username为text，其它凭据password且无default，show_icon不控制明文眼睛；提交仍经原MAC/成员门。
@@ -1347,7 +1348,7 @@ def submit_credential_card_for_owner(home, capability, inputs, payload, body, *,
                         verification_status='unverified',submitted_at=time.time(),ready_expires_at=(time.time()+ttl if ttl else 0))
                 else:
                     raise ValueError('提交动作无效')
-                _save_credential_row(admission,path,row)
+                _save_credential_row(admission,path,row,blocking=inputs.blocking)
                 if body['decision'] == 'submit' and row.get('access_scope') == 'owner' and not task_current:
                     return row, 'retire_inactive', None
                 should_publish = True

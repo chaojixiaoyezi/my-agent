@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("sqlalchemy")
-from sqlalchemy import inspect, text  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 
 from agent_py_agent.agent.ingress_queue import IngressQueue  # noqa: E402
 from agent_py_agent.agent.storage_backend import StorageBackend  # noqa: E402
@@ -28,7 +28,7 @@ def _enqueue_and_complete(q: IngressQueue, key: str, lane: str, now_ms: int) -> 
     q.enqueue(key, lane, {}, now_ms=now_ms)
     msg = q.claim(now_ms=now_ms)
     assert msg is not None
-    q.complete(msg.claim_token)
+    assert q.complete(msg.claim_token, now_ms=now_ms)
 
 
 def test_purge_removes_old_terminal_keeps_recent_and_inflight(tmp_path) -> None:
@@ -77,7 +77,8 @@ def test_purge_batch_limit_caps_one_call(tmp_path) -> None:
 
 def test_claim_index_present_after_ensure_schema(tmp_path) -> None:
     q = _q(tmp_path)
-    names = {ix["name"] for ix in inspect(q._backend.engine).get_indexes("ingress_messages")}
+    with q._backend.connect() as conn:
+        names = set(conn.execute(text("SELECT name FROM sqlite_master WHERE type = 'index'")).scalars())
     assert "ix_ingress_status_visible" in names  # 复合索引真落库(claim 扫描不再全表)
 
 
@@ -86,5 +87,6 @@ def test_ensure_schema_recreates_missing_index_idempotent(tmp_path) -> None:
     with q._backend.begin() as conn:
         conn.execute(text("DROP INDEX ix_ingress_status_visible"))  # 模拟旧库无索引
     q.ensure_schema()  # 幂等:补回缺失索引,不报错(老客户库可安全升级)
-    names = {ix["name"] for ix in inspect(q._backend.engine).get_indexes("ingress_messages")}
+    with q._backend.connect() as conn:
+        names = set(conn.execute(text("SELECT name FROM sqlite_master WHERE type = 'index'")).scalars())
     assert "ix_ingress_status_visible" in names

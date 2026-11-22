@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import errno
 import hashlib
 import json
+import logging
 import os
 import shutil
 import socket
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from bisect import bisect_left
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from agent_py_agent.agent.common.directory_lock import locked_private_directory
 from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_unlocked
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError, _snapshot_stat_fields_match
 from agent_py_agent.agent.owner_change_journal import OwnerChangeJournal
@@ -83,6 +89,14 @@ class OwnerSnapshotLeaseLost(RuntimeError):
     """数据库拒绝了当前租约代次。"""
 
 
+class OwnerSnapshotConflict(RuntimeError):
+    """执行期间权威清单修改了同一路径或上/下级路径，不能发布陈旧写入。"""
+
+    def __init__(self, reason_code: str, detail: str):
+        self.reason_code = reason_code
+        super().__init__(f"{reason_code}: {detail}，清单和回复未发布，请核对本轮外部效果后再决定重试")
+
+
 # LLM: COMMIT 连接失败不能推断提交或回滚；下轮从权威清单恢复。
 # 类用途: 表示数据库提交结果无法确认。
 class OwnerSnapshotCommitUnknown(RuntimeError):
@@ -106,8 +120,14 @@ class _OwnerSnapshotHead:
     # LLM: 仅空闲或已过期租约可被取得；无返回行是正常竞争，不抛队列异常。
     # 函数用途: 用数据库时间尝试获取 owner 的租约。
     def acquire(self, tenant: str, kind: str, owner: str, *, holder: str,
-                incarnation: str, ttl_seconds: float) -> int | None:
+                incarnation: str, ttl_seconds: float, serialize_acquire: bool = False) -> int | None:
         with tenant_session(self._backend, tenant) as conn:
+            if serialize_acquire:
+                owner_ref = f"{tenant}\x1f{kind}\x1f{owner}"
+                locked = conn.execute(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:ref, 0))"),
+                                      {"ref": owner_ref}).scalar_one()
+                if not locked:
+                    return None
             version = conn.execute(text(
                 "INSERT INTO owner_snapshot_head (tenant, owner_kind, owner_id, version, holder, holder_incarnation, lease_expires_at, updated_at) VALUES (:tenant, :kind, :owner, 0, :holder, :inc, now() + make_interval(secs => :ttl), :now_ms) ON CONFLICT (tenant, owner_kind, owner_id) DO UPDATE SET holder = EXCLUDED.holder, holder_incarnation = EXCLUDED.holder_incarnation, lease_expires_at = EXCLUDED.lease_expires_at, updated_at = EXCLUDED.updated_at WHERE owner_snapshot_head.lease_expires_at IS NULL OR owner_snapshot_head.lease_expires_at <= now() RETURNING version"
             ), {"tenant": tenant, "kind": kind, "owner": owner, "holder": holder,
@@ -135,7 +155,8 @@ class _OwnerSnapshotHead:
     # LLM: CAS 必须先于任何清单变更，且所有语句共享租户事务；仅退出提交阶段的连接故障归为结果未知。
     # 函数用途: 原子提交租约版本和文件清单增量。
     def commit(self, tenant: str, kind: str, owner: str, *, incarnation: str,
-               removed: list[str], changed: list[OwnerFile], expected_version: int | None = None) -> int:
+               removed: list[str], changed: list[OwnerFile], expected_version: int | None = None,
+               publish: Callable[[Any], None] | None = None) -> int:
         exiting = False
         now_ms = int(time.time() * 1000)
         try:
@@ -167,6 +188,8 @@ class _OwnerSnapshotHead:
                 if version is None:
                     raise OwnerSnapshotLeaseLost('owner 快照提交头消失')
                 version = int(version)
+                if publish is not None:
+                    publish(conn)
                 exiting = True
         except (ConnectionError, OSError, DBAPIError) as exc:
             if exiting:
@@ -181,6 +204,97 @@ class _OwnerSnapshotHead:
             conn.execute(text(
                 "UPDATE owner_snapshot_head SET holder = NULL, holder_incarnation = NULL, lease_expires_at = NULL WHERE tenant = :tenant AND owner_kind = :kind AND owner_id = :owner AND holder_incarnation = :inc"
             ), {"tenant": tenant, "kind": kind, "owner": owner, "inc": incarnation})
+
+
+def _directory_identity_matches(info, expected):
+    return stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == expected
+
+
+def _generation_name(value):
+    if (isinstance(value, str) and len(value) == 37 and value.startswith("home-")
+            and all(char in "0123456789abcdef" for char in value[5:])):
+        return value
+    return None
+
+
+class _AtomicExchangeUnavailable(RuntimeError):
+    pass
+
+
+def _native_exchange_supported():
+    name = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    return name is not None and getattr(ctypes.CDLL(None), name, None) is not None
+
+
+def _exchange_snapshot_dirs(parent_fd, staged, destination):
+    library = ctypes.CDLL(None, use_errno=True)
+    platform_call = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    exchange = getattr(library, platform_call, None) if platform_call else None
+    if exchange is None or parent_fd is None:
+        raise _AtomicExchangeUnavailable("OWNER_ATOMIC_RESTORE_UNAVAILABLE: 无法原子换代，原目录保留，请核对宿主文件系统")
+    exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    if exchange(parent_fd, os.fsencode(staged), parent_fd, os.fsencode(destination), 2) != 0:
+        error = ctypes.get_errno()
+        if error in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.EXDEV}:
+            raise _AtomicExchangeUnavailable("OWNER_ATOMIC_RESTORE_UNAVAILABLE: 文件系统不支持目录交换")
+        raise OSError(error, os.strerror(error), destination)
+
+
+def _remove_retired_tree(parent, entry, exhausted, removed):
+    subtree = (*parent.parts, entry)
+    parts = subtree
+    while not exhausted():
+        # 逐层关闭目录句柄。深树的第一片叶子不会因递归深度或累计 fd 耗尽而一直无法删除。
+        with SnapshotParent(parent.root, parts[:-1], expected_root=parent.root_identity) as level:
+            name = parts[-1]
+            info = level.info(name)
+            if stat.S_ISDIR(info.st_mode):
+                with SnapshotParent(parent.root, parts, expected_root=parent.root_identity) as child:
+                    with os.scandir(child.fd if child.fd is not None else child.path) as entries:
+                        item = next(entries, None)
+                if item is not None:
+                    parts = (*parts, item.name)
+                    continue
+            if exhausted():
+                return False
+            level.remove(name, info, recursive=False)
+        removed()
+        if parts == subtree:
+            return True
+        parts = parts[:-1]
+    return False
+
+
+def _sweep_retired_generations(root, *, max_entries=128, max_seconds=0.025):
+    count = 0
+    deadline = time.monotonic() + max_seconds
+
+    def exhausted():
+        # 一次调度至少完成一个删除；否则每轮超时都可能从同一个深目录重新开始。
+        return count >= max_entries or (count > 0 and time.monotonic() >= deadline)
+
+    def removed():
+        nonlocal count
+        count += 1
+
+    try:
+        with SnapshotParent(root) as parent:
+            with os.scandir(parent.fd if parent.fd is not None else parent.path) as entries:
+                for item in entries:
+                    if exhausted():
+                        return
+                    if item.name.startswith(".snapshot-") and item.is_dir(follow_symlinks=False):
+                        if not _remove_retired_tree(parent, item.name, exhausted, removed):
+                            return
+                    elif time.monotonic() >= deadline:
+                        return
+    except FileNotFoundError:
+        return
+    except (OSError, RecursionError, NoFollowPathError) as exc:
+        logging.getLogger(__name__).warning(
+            "OWNER_RETIREMENT_DEFERRED error_type=%s，保留退役目录，下次有界清理", type(exc).__name__,
+        )
 
 
 class OwnerSnapshotStore:
@@ -209,12 +323,77 @@ class OwnerSnapshotStore:
         self._kms_key = config.kms_key
         self._head = _OwnerSnapshotHead(backend)
 
-    # LLM: advisory 在租约之前获取；DIRTY 先于家目录写入，只有 CAS 提交和索引保存成功才发布 CLEAN。
+    @contextmanager
+    def _lease(self, tenant, kind, owner, *, ttl, serialize, require_active):
+        head = self._head
+        incarnation = uuid.uuid4().hex
+        holder = f"{socket.gethostname()}:{os.getpid()}"
+        interval = ttl / 3
+        options = {"serialize_acquire": True} if serialize else {}
+        version = None
+        while version is None:
+            if require_active is not None:
+                require_active()
+            version = head.acquire(tenant, kind, owner, holder=holder, incarnation=incarnation,
+                                   ttl_seconds=ttl, **options)
+            if version is None:
+                remaining = head.seconds_until_expiry(tenant, kind, owner)
+                time.sleep(min(interval, max(0.01, remaining), 0.25 if require_active else interval))
+        stop, lost = threading.Event(), threading.Event()
+
+        def renew():
+            while not stop.wait(interval):
+                try:
+                    current = head.renew(tenant, kind, owner, incarnation=incarnation, ttl_seconds=ttl)
+                except (ConnectionError, OSError, DBAPIError):
+                    continue
+                if not current:
+                    lost.set()
+                    return
+
+        thread = threading.Thread(target=renew, name="owner-snapshot-lease-renew", daemon=True)
+        try:
+            thread.start()
+            yield version, incarnation, lost
+        finally:
+            stop.set()
+            if thread.ident is not None:
+                thread.join(timeout=interval)
+            # 租约代次绑定释放，数据库暂时不可用时按 TTL 退出。
+            try:
+                head.release(tenant, kind, owner, incarnation=incarnation)
+            except (ConnectionError, OSError, DBAPIError):
+                pass
+
+    def _validate_concurrent_delta(self, tenant, kind, owner, *, base, current, removed, changed):
+        local = sorted(set(removed) | {row.relative_path for row in changed})
+        if not local:
+            return
+        remote = self._read_manifest_delta(tenant, kind, owner, after=base, through=current)
+        if not remote.complete:
+            raise OwnerSnapshotConflict(
+                "OWNER_DELTA_COVERAGE_LOST", f"基线代次无完整变更证明（{remote.reason}）",
+            )
+        remote_paths = {path for path, _ in remote.entries}
+        for path in local:
+            ancestors = PurePosixPath(path).parents
+            if path in remote_paths or any(parent.as_posix() in remote_paths for parent in ancestors):
+                raise OwnerSnapshotConflict("OWNER_DELTA_PATH_CONFLICT", "共享文件在执行期间变更")
+        for path in remote_paths:
+            prefix = path + "/"
+            i = bisect_left(local, prefix)
+            if i < len(local) and local[i].startswith(prefix):
+                raise OwnerSnapshotConflict("OWNER_DELTA_PATH_CONFLICT", "共享目录在执行期间变更")
+
+    # DIRTY 先于家目录写入，只有 CAS 提交和索引保存成功才发布 CLEAN。
     # 函数用途: 在可续期租约内校对温缓存、执行回合并提交增量。
     @contextmanager
     def checkout_delta(
         self, tenant: str, owner_kind: str, owner_id: str, owner_home: Path, *,
         warm_dir: Path, lease_ttl_seconds: float, hold_advisory_lock: bool,
+        publish: Callable[[Any], None] | None = None,
+        require_active: Callable[[], None] | None = None,
+        isolated_execution: bool = False,
     ) -> Iterator[Path]:
         head = self._head
         if head is None:
@@ -226,14 +405,49 @@ class OwnerSnapshotStore:
         owner_home = lexical_path(owner_home)
         if not owner_home.is_relative_to(home_root):
             raise ValueError("owner_home 必须位于 warm_dir/home 内")
-        incarnation = uuid.uuid4().hex
-        holder = f"{socket.gethostname()}:{os.getpid()}"
-        renew_interval = lease_ttl_seconds / 3
+        lease_options = {
+            "ttl": lease_ttl_seconds, "serialize": hold_advisory_lock, "require_active": require_active,
+        }
         with ExitStack() as stack:
             warm_guard = stack.enter_context(SnapshotParent(warm_dir, create=True))
-            home_guard = stack.enter_context(SnapshotParent(warm_dir, ('home',), create=True,
-                                                           expected_root=warm_guard.root_identity))
+            stack.enter_context(locked_private_directory(
+                warm_dir, lock_name=".owner-generation.lock", wait_check=require_active,
+            ))
             owner_parts = owner_home.relative_to(home_root).parts
+            state_path = warm_dir / "state.json"
+            try:
+                previous = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                previous = {}
+            if not isinstance(previous, dict):
+                previous = {}
+            generation = _generation_name(previous.get("generation"))
+            portable = generation is not None or not _native_exchange_supported()
+            clean = previous.get("state") == "CLEAN" and (not portable or generation is not None)
+
+            def write_state(state, *, building=None, displaced=None):
+                record = {"state": state}
+                if generation is not None:
+                    record["generation"] = generation
+                if building is not None:
+                    record["building"] = building
+                if displaced is not None:
+                    record["displaced"] = displaced
+                write_private_json_file_atomic_unlocked(state_path, record)
+
+            retirement = warm_dir / "retired-generations"
+            for field in ("building", "displaced"):
+                stale = previous.get(field)
+                known = _generation_name(stale) or ("home" if field == "displaced" and stale == "home" else None)
+                if known is not None and known != generation:
+                    self._retire_portable_home(warm_guard, known, retirement)
+            _sweep_retired_generations(retirement)
+            home_name = generation or "home"
+            home_root = warm_dir / home_name
+            owner_home = home_root.joinpath(*owner_parts)
+            home_guard = stack.enter_context(SnapshotParent(
+                warm_dir, (home_name,), create=True, expected_root=warm_guard.root_identity,
+            ))
             try:
                 with SnapshotParent(home_root, owner_parts, expected_root=home_guard.identity) as before_owner:
                     original_owner_identity = before_owner.identity
@@ -244,48 +458,11 @@ class OwnerSnapshotStore:
             if original_owner_identity is not None and owner_guard.identity != original_owner_identity:
                 raise NoFollowPathError('owner snapshot lexical owner binding changed')
             owner_identity, home_identity = owner_guard.identity, home_guard.identity
-            if hold_advisory_lock:
-                stack.enter_context(self._owner_lock(tenant, owner_kind, owner_id))
-            version = None
-            while version is None:
-                version = head.acquire(tenant, owner_kind, owner_id, holder=holder,
-                                       incarnation=incarnation, ttl_seconds=lease_ttl_seconds)
-                if version is None:
-                    time.sleep(min(renew_interval, head.seconds_until_expiry(tenant, owner_kind, owner_id)))
-
-            # LLM: 释放失败不覆盖已知提交结果；连接故障只让租约按 TTL 到期。
-            # 函数用途: 尽力释放当前租约代次。
-            def release() -> None:
-                try:
-                    head.release(tenant, owner_kind, owner_id, incarnation=incarnation)
-                except (ConnectionError, OSError, DBAPIError):
-                    pass
-
-            stack.callback(release)
-            stop, lost = threading.Event(), threading.Event()
-
-            # LLM: 续租观察不替代提交 CAS；暂时连接失败不推断租约仍然有效。
-            # 函数用途: 在独立短事务中周期性续租。
-            def renew() -> None:
-                while not stop.wait(renew_interval):
-                    try:
-                        if not head.renew(tenant, owner_kind, owner_id, incarnation=incarnation,
-                                          ttl_seconds=lease_ttl_seconds):
-                            lost.set()
-                    except Exception:
-                        continue
-
-            thread = threading.Thread(target=renew, name="owner-snapshot-lease-renew", daemon=True)
-            thread.start()
-            stack.callback(thread.join, timeout=renew_interval)
-            stack.callback(stop.set)
-            state_path = warm_dir / "state.json"
-            try:
-                previous = json.loads(state_path.read_text(encoding="utf-8"))
-                clean = isinstance(previous, dict) and previous.get("state") == "CLEAN"
-            except (OSError, ValueError, UnicodeError, RecursionError):
-                clean = False
-            write_private_json_file_atomic_unlocked(state_path, {"state": "DIRTY"})
+            initial_lease = stack.enter_context(ExitStack())
+            version, incarnation, lost = initial_lease.enter_context(
+                self._lease(tenant, owner_kind, owner_id, **lease_options),
+            )
+            write_state("DIRTY")
             projection = warm_dir / 'snapshot-index.sqlite3'
             recovered_index = False
             try:
@@ -345,7 +522,35 @@ class OwnerSnapshotStore:
                 if restored:
                     if owner_home.exists() and not owner_home.is_dir():
                         raise NoFollowPathError('owner snapshot root is not a directory; original entry preserved')
-                    self.restore(tenant, owner_kind, owner_id, owner_home, expected_root=owner_identity)
+                    try:
+                        if portable:
+                            raise _AtomicExchangeUnavailable()
+                        self.restore(tenant, owner_kind, owner_id, owner_home,
+                                     expected_root=owner_identity, _rows=rows, _retirement_root=retirement)
+                    except _AtomicExchangeUnavailable:
+                        next_name = f"home-{uuid.uuid4().hex}"
+                        next_root = warm_dir / next_name
+                        next_owner = next_root.joinpath(*owner_parts)
+                        write_state("DIRTY", building=next_name)
+                        self._materialize_rows(rows, next_owner)
+                        owner_guard.__exit__()
+                        home_guard.__exit__()
+                        generation = next_name
+                        write_state("DIRTY", displaced=home_name)
+                        self._retire_portable_home(warm_guard, home_name, retirement)
+                        write_state("DIRTY")
+                        home_name, home_root, owner_home = next_name, next_root, next_owner
+                        home_guard = stack.enter_context(SnapshotParent(
+                            warm_dir, (home_name,), expected_root=warm_guard.root_identity,
+                        ))
+                        home_identity = home_guard.identity
+                        identity = [tenant, owner_kind, owner_id, str(owner_home)]
+                    else:
+                        owner_guard.__exit__()
+                    owner_guard = stack.enter_context(SnapshotParent(
+                        home_root, owner_parts, expected_root=home_identity,
+                    ))
+                    owner_identity = owner_guard.identity
                     index.reset(rows)
                     for row in rows:
                         index.record(row.relative_path, (owner_home / _safe_relative(row.relative_path)).lstat(),
@@ -390,6 +595,12 @@ class OwnerSnapshotStore:
                 else:
                     raise RuntimeError('owner 温缓存持续变动，保留 DIRTY 等待重试')
             start_clock = batch.clock
+            if isolated_execution:
+                if lost.is_set():
+                    raise OwnerSnapshotLeaseLost("owner 快照准备租约已失效，保留 DIRTY")
+                initial_lease.close()
+            if require_active is not None:
+                require_active()
             yield owner_home
             changed_batch = observe(start_clock)
             if changed_batch.complete:
@@ -422,8 +633,25 @@ class OwnerSnapshotStore:
             warm_guard.verify()
             home_guard.verify()
             owner_guard.verify()
-            committed = head.commit(tenant, owner_kind, owner_id, incarnation=incarnation, removed=removed, changed=changed,
-                                    expected_version=version)
+            cache_base = None
+            if isolated_execution:
+                base = version
+                version, incarnation, lost = stack.enter_context(
+                    self._lease(tenant, owner_kind, owner_id, **lease_options),
+                )
+                if version != base:
+                    self._validate_concurrent_delta(
+                        tenant, owner_kind, owner_id, base=base, current=version,
+                        removed=removed, changed=changed,
+                    )
+                    # 工作副本尚未应用其它会话的增量，下次从执行基线补齐。
+                    cache_base = base
+            if lost.is_set():
+                raise OwnerSnapshotLeaseLost("owner 快照续租已失效，保留 DIRTY 等待重新认领")
+            commit_options = {"publish": publish} if publish is not None else {}
+            committed = head.commit(tenant, owner_kind, owner_id, incarnation=incarnation,
+                                    removed=removed, changed=changed, expected_version=version,
+                                    **commit_options)
             warm_guard.verify()
             home_guard.verify()
             owner_guard.verify()
@@ -431,11 +659,11 @@ class OwnerSnapshotStore:
                 index.forget(relative)
             for row in changed:
                 index.set_manifest(row)
-            index.set_metadata({'identity': identity, 'version': committed, 'clock': changed_batch.clock,
+            index.set_metadata({'identity': identity, 'version': committed if cache_base is None else cache_base, 'clock': changed_batch.clock,
                                 'mode': 'full_reconcile' if reason else 'incremental', 'reason': reason,
                                 'recovered_index': recovered_index})
             index.conn.commit()
-            write_private_json_file_atomic_unlocked(state_path, {"state": "CLEAN"})
+            write_state("CLEAN")
             with SnapshotParent(warm_dir) as control:
                 for name in ('stat-index.json', 'staging'):
                     try:
@@ -456,7 +684,13 @@ class OwnerSnapshotStore:
     def release_warm(self, warm_dir):
         journal = getattr(self, '_changes', None)
         if journal is not None:
-            journal.release(Path(warm_dir) / 'home')
+            warm_dir = Path(warm_dir)
+            try:
+                state = json.loads((warm_dir / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                state = {}
+            label = _generation_name(state.get("generation")) if isinstance(state, dict) else None
+            journal.release(warm_dir / (label or "home"))
 
     def close(self):
         journal = getattr(self, '_changes', None)
@@ -798,27 +1032,108 @@ class OwnerSnapshotStore:
             raise
         raise RuntimeError("owner object bucket 保留的 missing probe key 不应存在")
 
-    def restore(self, tenant: str, owner_kind: str, owner_id: str, owner_home: Path, *, expected_root=None) -> int:
-        rows = self._read_manifest(tenant, owner_kind, owner_id)
+    def _materialize_rows(self, rows, owner_home, *, expected_root=None):
+        relatives = [_safe_relative(row.relative_path) for row in rows]
+        with SnapshotParent(owner_home, create=True, expected_root=expected_root) as staged:
+            identity = staged.root_identity
+            with DownloadedObjects(self._client, self._bucket) as batch:
+                for row, relative in zip(rows, relatives, strict=True):
+                    name = batch.fetch(row)
+                    with batch.open(name, row) as source:
+                        with SnapshotParent(owner_home, relative.parts[:-1],
+                                            create=True, expected_root=identity) as target:
+                            target.publish(relative.name, source, row)
+        return identity
+
+    def _retire_portable_home(self, warm, old_name, retirement):
+        self._journal().release(warm.path / old_name)
+        try:
+            with SnapshotParent(retirement, create=True) as destination:
+                name = f".snapshot-{uuid.uuid4().hex}"
+                warm.verify()
+                destination.verify()
+                if warm.fd is None:
+                    os.replace(warm.path / old_name, destination.path / name)
+                else:
+                    os.rename(old_name, name, src_dir_fd=warm.fd, dst_dir_fd=destination.fd)
+                    os.fsync(destination.fd)
+                    os.fsync(warm.fd)
+        except FileNotFoundError:
+            pass
+
+    def restore(self, tenant: str, owner_kind: str, owner_id: str, owner_home: Path, *,
+                expected_root=None, _rows: list[OwnerFile] | None = None, _retirement_root: Path | None = None) -> int:
+        rows = self._read_manifest(tenant, owner_kind, owner_id) if _rows is None else _rows
         for row in rows:
             _safe_relative(row.relative_path)
+        owner_home = lexical_path(owner_home)
+        if expected_root is None and not os.path.lexists(owner_home):
+            with SnapshotParent(owner_home.parent, create=True) as parent:
+                staging = f".snapshot-{uuid.uuid4().hex}"
+                try:
+                    identity = self._materialize_rows(rows, parent.path / staging)
+                    parent.verify()
+                    if not _directory_identity_matches(parent.info(staging), identity):
+                        raise NoFollowPathError("owner snapshot direct staging changed")
+                    if os.path.lexists(owner_home):
+                        raise NoFollowPathError("owner snapshot destination appeared during restore")
+                    if parent.fd is None:
+                        os.rename(parent.path / staging, owner_home)
+                    else:
+                        os.rename(staging, owner_home.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+                        os.fsync(parent.fd)
+                finally:
+                    if os.path.lexists(parent.path / staging):
+                        parent.remove(staging, parent.info(staging))
+            return len(rows)
         with SnapshotParent(owner_home, create=True, expected_root=expected_root) as original:
             root_identity = original.root_identity
             before = tree_snapshot(original)
-        with DownloadedObjects(self._client, self._bucket) as batch:
-            ready = [(row, batch.fetch(row)) for row in rows]
-            # 所有远端hash通过后才清理；下载期间目录/文件变动则保留原树和替换者，交DIRTY恢复。
-            with SnapshotParent(owner_home, expected_root=root_identity) as parent:
-                if tree_snapshot(parent) != before:
-                    raise NoFollowPathError('owner snapshot restore source tree changed')
-                for name in parent.names():
-                    parent.remove(name, parent.info(name))
-            for row, name in ready:
-                relative = _safe_relative(row.relative_path)
-                with batch.open(name, row) as source:
-                    with SnapshotParent(owner_home, relative.parts[:-1], create=True,
-                                        expected_root=root_identity) as parent:
-                        parent.publish(relative.name, source, row)
+        with SnapshotParent(owner_home.parent) as parent:
+            if parent.fd is None:
+                raise _AtomicExchangeUnavailable("OWNER_ATOMIC_RESTORE_UNAVAILABLE: 宿主缺目录句柄，原目录保留")
+            staging = f".snapshot-{uuid.uuid4().hex}"
+            os.mkdir(staging, mode=0o700, dir_fd=parent.fd)
+            staged_info = parent.info(staging)
+            staged_identity = (staged_info.st_dev, staged_info.st_ino)
+            cleanup = staged_info
+            try:
+                self._materialize_rows(rows, owner_home.parent / staging, expected_root=staged_identity)
+                with SnapshotParent(owner_home, expected_root=root_identity) as original:
+                    if tree_snapshot(original) != before:
+                        raise NoFollowPathError("owner snapshot restore source tree changed")
+                    original.verify()
+                    parent.verify()
+                    current = parent.info(owner_home.name)
+                    if (current.st_dev, current.st_ino) != root_identity:
+                        raise NoFollowPathError("owner snapshot restore target changed")
+                    if not _directory_identity_matches(parent.info(staging), staged_identity):
+                        raise NoFollowPathError("owner snapshot restore staging changed")
+                    try:
+                        _exchange_snapshot_dirs(parent.fd, staging, owner_home.name)
+                    except _AtomicExchangeUnavailable:
+                        if before or _retirement_root is not None:
+                            raise
+                        # POSIX 允许原子替换空目录；已有内容必须保留到本机成功交换。
+                        os.rename(staging, owner_home.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+                    os.fsync(parent.fd)
+                    cleanup = current
+                with SnapshotParent(owner_home, expected_root=staged_identity):
+                    pass
+            finally:
+                # 只回收本次明确持有的一代，身份变化时保留现场供恢复核对。
+                try:
+                    retired = parent.info(staging)
+                    if _directory_identity_matches(retired, (cleanup.st_dev, cleanup.st_ino)):
+                        if _retirement_root is None:
+                            parent.remove(staging, retired)
+                        else:
+                            with SnapshotParent(_retirement_root, create=True) as destination:
+                                os.rename(staging, staging, src_dir_fd=parent.fd, dst_dir_fd=destination.fd)
+                                os.fsync(destination.fd)
+                                os.fsync(parent.fd)
+                except FileNotFoundError:
+                    pass
         return len(rows)
 
     def commit(self, tenant: str, owner_kind: str, owner_id: str, owner_home: Path) -> int:
@@ -865,22 +1180,6 @@ class OwnerSnapshotStore:
                         os.close(descriptor)
             self._replace_manifest(tenant, owner_kind, owner_id, rows)
         return len(rows)
-
-    @contextmanager
-    def _owner_lock(self, tenant: str, owner_kind: str, owner_id: str) -> Iterator[None]:
-        owner_ref = f"{tenant}\x1f{owner_kind}\x1f{owner_id}"
-        with self._backend.connect() as conn:
-            conn.execute(
-                text("SELECT pg_advisory_lock(hashtextextended(:owner_ref, 0))"),
-                {"owner_ref": owner_ref},
-            )
-            try:
-                yield
-            finally:
-                conn.execute(
-                    text("SELECT pg_advisory_unlock(hashtextextended(:owner_ref, 0))"),
-                    {"owner_ref": owner_ref},
-                )
 
     def _read_manifest_delta(self, tenant, owner_kind, owner_id, *, after, through):
         with tenant_session(self._backend, tenant) as conn:

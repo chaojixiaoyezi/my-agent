@@ -25,6 +25,7 @@ from ..io.readonly_sqlite import (
 )
 
 _logger = logging.getLogger(__name__)
+_PROJECTION_JOURNAL_LIMIT = 1024 * 1024
 
 
 # LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
@@ -62,6 +63,10 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             if _regular_identity(path) != identity:
                 raise ValueError("projection identity changed during connect")
             db.execute("PRAGMA synchronous=FULL")
+            if os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False).st_size == 0:
+                # 空库还没有数据页，可以在建表前设置增量回收。旧库需离线转换。
+                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute(f"PRAGMA journal_size_limit={_PROJECTION_JOURNAL_LIMIT}")
             db.execute("PRAGMA cache_size=-256")
             with db:
                 yield db
@@ -73,6 +78,48 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         finally:
             if db is not None:
                 db.close()
+
+
+def maintain_private_projection(db: sqlite3.Connection, *, max_pages: int = 16,
+                                max_checkpoint_pages: int = 256) -> dict:
+    """在低频维护中借用已锁定的写连接，先完成业务事务再调用。"""
+    if type(max_pages) is not int or not 1 <= max_pages <= 256:
+        raise ValueError("projection vacuum requires max_pages between 1 and 256 (not_started)")
+    if type(max_checkpoint_pages) is not int or not 1 <= max_checkpoint_pages <= 1024:
+        raise ValueError("projection checkpoint requires max_checkpoint_pages between 1 and 1024 (not_started)")
+    if db.in_transaction:
+        raise ValueError("projection maintenance requires a settled writer transaction (not_started)")
+    mode = db.execute("PRAGMA auto_vacuum").fetchone()[0]
+    before = db.execute("PRAGMA freelist_count").fetchone()[0]
+    result = {"auto_vacuum": mode, "offline_rebuild_required": mode == 0, "vacuumed_pages": 0,
+              "checkpoint": {"state": "no_wal"}}
+    if mode == 2 and before:
+        db.execute(f"PRAGMA incremental_vacuum({max_pages})").fetchall()
+        db.commit()
+        result["vacuumed_pages"] = before - db.execute("PRAGMA freelist_count").fetchone()[0]
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        return result
+
+    # SQLite 的 PASSIVE 无页数参数。原写锁下只检查一段能落在预算内的 WAL。
+    main = db.execute("PRAGMA database_list").fetchone()[2]
+    wal = Path(main + "-wal")
+    try:
+        info = wal.lstat()
+    except FileNotFoundError:
+        return result
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("projection maintenance requires a single-link WAL (checkpoint=not_started)")
+    size = info.st_size
+    if size <= 32:
+        return result
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    if size > 32 + max_checkpoint_pages * (page_size + 24):
+        result["checkpoint"] = {"state": "over_budget"}
+        return result
+    busy, frames, written = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    result["checkpoint"] = {"state": "partial" if busy or frames != written else "complete",
+                            "frames": frames, "written": written}
+    return result
 
 
 # LLM: cookie保存内核块位置与至多32KiB未解码尾部；每页最多读取一个块、解码128项并关闭FD。

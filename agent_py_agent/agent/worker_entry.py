@@ -77,8 +77,7 @@ def drain_worker_components(pool: WorkerPool, reaper: StaleReaper, *, timeout: f
     if deadline is not None:
         until = min(until, deadline)
     # 先关闭全部消费者准入，心跳仍随原handler存活；维护线程不再领取新的回收工作。
-    for worker in pool._pool:
-        worker.stop(deadline=until)
+    pool.request_stop(deadline=until)
     reaper.stop()
     result = pool.stop(deadline=until)
     if reaper.is_alive():
@@ -135,14 +134,29 @@ def serve() -> int:  # pragma: no cover - 真进程入口(容器内跑)
         reaper = StaleReaper(queue)  # 周期回收崩溃 worker 的租约,防会话永久卡死
 
         install_sigterm_drain(drain)
+        healthy = True
+        last_health = None
+        next_health_log = 0.0
         try:
             pool.start()
             reaper.start()
-            drain.wait()
+            while not drain.wait(timeout=1.0):
+                health = {**pool.health(), **reaper.health()}
+                condition = tuple(health[key] for key in (
+                    'live_consumers', 'ready_consumers', 'reaper_alive', 'recover_error', 'purge_error',
+                ))
+                now = time.monotonic()
+                if condition != last_health or now >= next_health_log:
+                    print(json.dumps({'event': 'worker_health', **health}), flush=True)
+                    last_health = condition
+                    next_health_log = now + 60
+                if health['live_consumers'] == 0 or not health['reaper_alive']:
+                    healthy = False
+                    break
         finally:
             result = drain_worker_components(pool, reaper, timeout=env_int('WORKER_DRAIN_SECONDS', 110))
             print(json.dumps({'event': 'worker_drain', 'budget_source': 'WORKER_DRAIN_SECONDS/default110', **result.to_dict()}), flush=True)
-        return 0 if result.drained else 1
+        return 0 if healthy and result.drained else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

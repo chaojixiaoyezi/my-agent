@@ -45,6 +45,19 @@ def _source(owner, parts):
 
 
 
+def _run_source(runs, owner, run_id):
+    try:
+        run = runs.read_publication_snapshot(run_id, max_bytes=_SOURCE_BYTES, max_steps=1000)
+    except OverflowError as error:
+        raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_SOURCE_READ_BUDGET', '原运行清单超过只读预算；未读取完整清单，不声称产物不存在。') from error
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_SOURCE_UNREADABLE', '原运行清单无法解析；恢复原记录后再查询。') from error
+    legacy = run is None
+    if legacy:
+        run = _source(owner, ('data', 'workflow_runs', run_id, 'run.json'))
+    return run, legacy
+
+
 def _attempt_candidates(steps, attempt_id):
     """只消费登记的步骤/批attempt；跨步骤或跨批重号必须拒绝，绝不选第一项。"""
     matches, batch_count = [], 0
@@ -95,14 +108,13 @@ def workflow_artifact(source, artifact_id, version_ref=None, *, with_content=Tru
     if source.store is None:
         raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_TASK_SOURCE_UNAVAILABLE', '原任务与授权来源尚未就绪；不能按编号直接导出文件。')
     owner = Path(source.home)
-    # 复用原Store规范定位；load_run持写锁且读全部步骤，公开点读只读取指定run及候选step。
+    # 已迁移运行从同一事务读步骤与上下文；旧运行继续核对原始双清单。
     try:
         runs = WorkflowRunStore(owner)
         runs._folder(run_id)
     except (OSError, ValueError, TypeError) as error:
         raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_RUN_LOCATOR_INVALID', '原运行位置无法安全核验；未读取内容，不能跳转其它位置。') from error
-    run_parts = ('data', 'workflow_runs', run_id, 'run.json')
-    run = _source(owner, run_parts)
+    run, legacy = _run_source(runs, owner, run_id)
     if run.get('workflow_run_id') != run_id or run.get('owner_id') != source.owner:
         raise _error('OBSERVATION_NOT_FOUND', 'WORKFLOW_ARTIFACT_OWNER_RUN_MISMATCH', '原运行不属于当前Owner或编号不匹配。')
     if run.get('business_context') is None or run.get('business_context') == {}:
@@ -148,10 +160,11 @@ def workflow_artifact(source, artifact_id, version_ref=None, *, with_content=Tru
     step_id = step.get('step_id')
     if not isinstance(step_id, str) or not step_id or step_id in {'.', '..'} or '/' in step_id or '\\' in step_id:
         raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_STEP_INVALID', '原步骤身份无效；恢复原运行记录后重试。')
-    snapshot = _source(owner, ('data', 'workflow_runs', run_id, 'steps', step_id + '.json'))
     fields = ('step_id', 'status', 'error_code', 'escalation_result', 'output_dir', 'output_artifacts', 'batches')
-    if any(snapshot.get(key) != parent_step.get(key) for key in fields):
-        raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_PUBLICATION_PENDING', '步骤与运行清单尚未一致发表；稍后重读，不使用旧清单或新路径替代。')
+    if legacy:
+        snapshot = _source(owner, ('data', 'workflow_runs', run_id, 'steps', step_id + '.json'))
+        if any(snapshot.get(key) != parent_step.get(key) for key in fields):
+            raise _error('HOST_NOT_READY', 'WORKFLOW_ARTIFACT_PUBLICATION_PENDING', '步骤与运行清单尚未一致发表；稍后重读，不使用旧清单或新路径替代。')
     if step.get('status') not in {'succeeded', 'escalated_recovered'} or step.get('error_code'):
         raise _error('OBSERVATION_NOT_FOUND', 'WORKFLOW_ARTIFACT_STEP_NOT_SUCCEEDED', '该attempt未成功提交正式归档；不能把残留文件当作交付。')
     manifest = step.get('output_artifacts')
@@ -212,7 +225,7 @@ def workflow_artifact(source, artifact_id, version_ref=None, *, with_content=Tru
                 present = True
             finally:
                 os.close(fd)
-    latest = _source(owner, run_parts)
+    latest, _ = _run_source(runs, owner, run_id)
     latest_steps = latest.get('steps')
     latest_matches = _attempt_candidates(latest_steps, attempt_id) if isinstance(latest_steps, list) and len(latest_steps) <= 1000 else []
     if (any(latest.get(key) != run.get(key) for key in ('workflow_run_id', 'owner_id', 'business_context', 'ephemeral_debug'))

@@ -1064,9 +1064,7 @@ def test_scenario_f_archive_closed_items_pruning_and_active_index(
     )
     handoff_service.close_item(case_id=case_b.case_id, item_id=item_b.item_id, reason="done")
 
-    # Before archiving: active index has both cases
-    active_idx_path = collab_store.handoff_items_dir / ".active_cases.json"
-    assert active_idx_path.exists()
+    # The committed projection exposes the open case before and after archive.
     assert case_a.case_id in collab_store.list_all_handoff_items(state="published")[0].case_id
 
     # Archive closed items

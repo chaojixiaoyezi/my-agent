@@ -383,6 +383,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         if self.tui_default_verbose_level not in {"off", "on", "full", "stream"}:
             raise ValueError("tui_default_verbose_level 必须是 off/on/full/stream")
         validate_gateway_worker_process_count(self.gateway_worker_process_count)
+        if not isinstance(self.local_cost_persistence, str) or self.local_cost_persistence not in {"daily", "memory"}:
+            raise ValueError("local_cost_persistence 必须是 daily 或 memory；请修改配置后重新加载")
         if type(self.max_background_agents) is not int or self.max_background_agents < 0:
             raise ValueError("max_background_agents 必须是非负整数（0 表示不限制）")
         self.host_exclusive_path_roots = tuple(str(path) for path in configured_host_source_paths(self))
@@ -639,6 +641,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 多用户通道默认按 X-User-Id/channel 解析独立 owner；远程身份缺失或 owner 创建失败时
     # fail-closed，绝不回退共享 main。单机 CLI 无远程 provider 身份时仍使用 local main。
     gateway_per_user_owner_scoping: bool = True
+    # 仅宿主配置选择本地估算成本的持久化模式，两个记录入口读取同一字段。
+    local_cost_persistence: str = field(default="daily", metadata={"range": "daily|memory"})
     # 用管理员密码（本机 CLI 设置）在 IM 一对一私聊里 /admin 绑定过的身份按本机主用户 local/main 运行，
     # Gateway 为这些私聊开启聊天内工具审批（/approve、/deny）。关闭时 /admin 拒绝、已有绑定不生效（文件保留）。
     admin_channel_identity_enabled: bool = True
