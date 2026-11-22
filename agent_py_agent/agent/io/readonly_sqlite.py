@@ -158,11 +158,21 @@ class ProjectionReadUnavailableError(OSError):
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0):
+    from .sqlite_pool import (
+        SQLITE_FDS_PER_CONNECTION_COUNT,
+        physical_sqlite_close_confirmed,
+        reserve_sqlite_connection,
+    )
+
     check_io_deadline(deadline)
     path = Path(path).absolute()
     db = None
+    capacity = None
+    closed = False
     caller_error = False
     try:
+        directory_fds = 0 if _windows_sqlite_platform() else len(path.parent.parts)
+        capacity = reserve_sqlite_connection(path, fds=SQLITE_FDS_PER_CONNECTION_COUNT + directory_fds)
         with _projection_directory(path, read_only=True, require_private_directory=require_private_directory) as (_parent_fd, verify):
             # POSIX 下关闭任一同 inode 裸 FD 会释放本进程全部 SQLite record locks。
             # 主库只能由 SQLite 打开/关闭；nofollow 检查仅用受信父链和 lstat 身份。
@@ -174,6 +184,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else timeout
             db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
                                  timeout=timeout if blocking else 0.0)
+            capacity.opened()
             try:
                 verify()
                 if _regular_identity(path, require_owner=True) != identity:
@@ -191,7 +202,10 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     raise ValueError("projection identity changed after read")
                 _verify_sidefiles(path)
             finally:
-                db.close()
+                try:
+                    db.close()
+                finally:
+                    closed = physical_sqlite_close_confirmed(db)
     except (OSError, ValueError, sqlite3.Error) as exc:
         if caller_error:
             raise
@@ -203,3 +217,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             "next_action=retain unknown and retry existing projection later") from exc
 
 
+    finally:
+        # 持原父 FD 链到业务退出。只有原 DB 已关闭或完全没打开才退容量票。
+        if capacity is not None and (db is None or closed):
+            capacity.release()

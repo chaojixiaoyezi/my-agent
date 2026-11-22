@@ -480,7 +480,9 @@ def _ledger_read_state(path: Path, thread_id: str):
     if live_wal and not shm.exists():
         raise OSError("history WAL without a verified shared-memory file")
     uri = path.absolute().as_uri() + ("?mode=ro" if live_wal else "?mode=ro&immutable=1")
-    with closing(sqlite3.connect(uri, uri=True, timeout=_LEDGER_READ_TIMEOUT_SECONDS,
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
+    with closing(open_budgeted_sqlite(path, uri, uri=True, timeout=_LEDGER_READ_TIMEOUT_SECONDS,
                                  factory=sqlite_connection_factory())) as conn:
         conn.execute("BEGIN")
         pending = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()

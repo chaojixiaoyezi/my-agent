@@ -179,3 +179,59 @@ def test_real_postgres_reserves_across_engines_and_retires_only_idle(monkeypatch
     finally:
         for backend in pools:
             backend.dispose()
+
+
+def test_readonly_projection_shares_capacity_without_creating_sidecars(monkeypatch, tmp_path):
+    from agent_py_agent.agent.io.readonly_sqlite import (
+        ProjectionReadUnavailableError,
+        readonly_sqlite_connection,
+    )
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "existing.sqlite"
+    ordinary = _open(path)
+    try:
+        ordinary.execute("create table evidence(value integer)")
+        ordinary.execute("insert into evidence values (7)")
+        ordinary.commit()
+        names = sorted(p.name for p in tmp_path.iterdir())
+        before = _lanes()
+        with pytest.raises(ProjectionReadUnavailableError, match="sqlite_connection_capacity"):
+            with readonly_sqlite_connection(path, blocking=False):
+                pytest.fail("ordinary projection must not open beyond original capacity")
+        for lane in ("renewal", "control"):
+            with sqlite_pool.sqlite_capacity_class(lane):
+                with readonly_sqlite_connection(path, blocking=False) as projection:
+                    assert projection.execute("select value from evidence").fetchone() == (7,)
+                    assert _lanes()[lane] == before[lane] + 1
+        with pytest.raises(ProjectionReadUnavailableError, match="FileNotFoundError"):
+            with readonly_sqlite_connection(tmp_path / "missing.sqlite"):
+                pytest.fail("missing projection must not be created")
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+        assert _lanes() == before
+    finally:
+        close_runtime_connection(ordinary)
+
+
+def test_history_projection_read_attaches_original_short_close_without_side_effects(monkeypatch, tmp_path):
+    from agent_py_agent.agent.gateway_parts.request_context import _ledger_read_state
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    path = tmp_path / "original-ledger.sqlite"
+    first = _open(path)
+    try:
+        first.execute("create table repairs(thread text)")
+        first.execute("create table coverage(thread text, identity text, cursor integer, stamp text)")
+        first.execute("insert into repairs values ('original')")
+        first.execute("insert into coverage values ('original', 'inode', 4, 'stamp')")
+        first.commit()
+        names = sorted(p.name for p in tmp_path.iterdir())
+        before = _lanes()
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_connection_capacity"):
+            _ledger_read_state(path, "original")
+        with sqlite_pool.sqlite_capacity_class("control"):
+            assert _ledger_read_state(path, "original") == (True, ("inode", 4, "stamp"))
+        assert _lanes() == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+    finally:
+        close_runtime_connection(first)

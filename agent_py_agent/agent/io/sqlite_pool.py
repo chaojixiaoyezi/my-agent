@@ -332,6 +332,52 @@ def reserve_sqlite_connection(path, *, fds=None):
     )
 
 
+def physical_sqlite_close_confirmed(connection) -> bool:
+    try:
+        sqlite3.Connection.in_transaction.__get__(connection)
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+class _CapacityBoundSqlite:
+    def close(self):
+        try:
+            super().close()
+        finally:
+            ticket = getattr(self, "_capacity_ticket", None)
+            if ticket is not None and physical_sqlite_close_confirmed(self):
+                ticket.release()
+                self._capacity_ticket = None
+
+
+class _BudgetedSQLiteConnection(_CapacityBoundSqlite, sqlite3.Connection):
+    pass
+
+
+class _BudgetedTrackedSQLiteConnection(_CapacityBoundSqlite, TrackedSQLiteConnection):
+    pass
+
+
+def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **options):
+    """打开独立短连接，延续原 URI/事务选项，关闭时凭原物理对象归还容量。"""
+    if factory is sqlite3.Connection:
+        concrete_factory = _BudgetedSQLiteConnection
+    elif factory is TrackedSQLiteConnection:
+        concrete_factory = _BudgetedTrackedSQLiteConnection
+    else:
+        raise TypeError("unsupported SQLite factory for an independent capacity-managed connection")
+    capacity = reserve_sqlite_connection(path)
+    try:
+        connection = sqlite3.connect(path if target is None else target, factory=concrete_factory, **options)
+    except BaseException:
+        capacity.release()
+        raise
+    connection._capacity_ticket = capacity
+    capacity.opened()
+    return connection
+
+
 def sqlite_cache_has_room(path, *, per_db, total):
     if capacity_class() != "ordinary":
         return False

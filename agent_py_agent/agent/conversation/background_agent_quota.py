@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.io import locked_file_transition
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..settings.defaults import default_config_value
 from .background_team_lifecycle import background_identity
 from .business_access import BusinessError
@@ -62,7 +63,7 @@ class BackgroundAgentQuota:
             info = self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("额度投影不是私有普通文件")
-            connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=5.0)
+            connection = open_budgeted_sqlite(self.path, f"{self.path.as_uri()}?mode=rw", uri=True, timeout=5.0)
             try:
                 connection.execute("CREATE TABLE IF NOT EXISTS active_refs (owner_id TEXT, thread_id TEXT, PRIMARY KEY(owner_id,thread_id))")
                 connection.execute("CREATE TABLE IF NOT EXISTS bootstrap (owner_id TEXT PRIMARY KEY, cursor TEXT, complete INTEGER NOT NULL)")
