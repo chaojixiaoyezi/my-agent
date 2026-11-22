@@ -20,7 +20,13 @@ from .tui_params import (
     TuiHandleCommandParams,
     TuiRunParams,
 )
-from .tui_terminal import TuiExitSignal, capture_tui_exit_signals
+from .tui_terminal import (
+    TuiExitSignal,
+    capture_terminal_mode,
+    capture_tui_exit_signals,
+    release_tui_mouse_input,
+    restore_terminal_mode,
+)
 from .tui_threading import _start_worker_threads
 
 try:
@@ -218,6 +224,7 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
     result = 0
     failure = None
     notification = getattr(ctx, "exit_signal", None)
+    original_mode = capture_terminal_mode(ctx.app)
 
     def pre_run() -> None:
         if notification is not None:
@@ -243,11 +250,13 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
         ctx.refresh_stop.set()
         set_tui_output_sink(None)
         # 原地切换来的进程要在这里把终端还原成第一代保存的设置（prompt_toolkit 只会还原成它启动时看到的 raw 模式）。
-        from .tui_terminal import release_tui_mouse_input
         from .tui_upgrade_follow import terminal_released
 
-        release_tui_mouse_input(ctx.app)
-        terminal_released()
+        try:
+            release_tui_mouse_input(ctx.app)
+        finally:
+            restore_terminal_mode(original_mode)
+            terminal_released()
         title_controller = getattr(ctx.app, "_my_agent_title_controller", None)
         if title_controller is not None:
             title_controller.clear(ctx.app.output)

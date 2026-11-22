@@ -151,6 +151,32 @@ __all__ = [
 ]
 
 
+def capture_terminal_mode(app: object) -> tuple[int, list] | None:
+    try:
+        import os
+        import termios
+    except ImportError:
+        return None
+    try:
+        fd = app.input.fileno()
+        return (fd, termios.tcgetattr(fd)) if os.isatty(fd) else None
+    except (OSError, termios.error, ValueError, AttributeError):
+        return None
+
+
+def restore_terminal_mode(saved: tuple[int, list] | None) -> None:
+    if saved is None:
+        return
+    import termios
+
+    fd, attributes = saved
+    try:
+        # Darwin 在 TCSANOW 恢复 canonical 模式时留下 PENDIN。最后一次复原同时冲洗在途输入。
+        termios.tcsetattr(fd, termios.TCSAFLUSH, attributes)
+    except (OSError, termios.error, ValueError):
+        pass
+
+
 # LLM: 退出清理只对当前 TTY 生效，先关闭所有鼠标跟踪再丢弃退出前及在途输入；不消费管道、不读取/记录内容。
 # 函数用途: 防止残留鼠标转义序列进入 shell 被当作命令；POSIX 最多等待 250ms，非 POSIX 只恢复输出模式。
 def release_tui_mouse_input(app: object) -> None:
