@@ -11,6 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -34,6 +35,38 @@ _BACKOFF_EXPONENT_MAX_COUNT = 16
 _KEY_SECRET = secrets.token_bytes(32)
 
 
+class _CircuitChange:
+    """每代仅保留仍在等待的订阅者，取消或到期后立即移除。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[Future[None]] = set()
+        self._changed = False
+
+    @contextmanager
+    def subscribe(self) -> Iterator[Future[None]]:
+        waiter: Future[None] = Future()
+        with self._lock:
+            if self._changed:
+                waiter.set_result(None)
+            else:
+                self._subscribers.add(waiter)
+        try:
+            yield waiter
+        finally:
+            with self._lock:
+                self._subscribers.discard(waiter)
+            waiter.cancel()
+
+    def notify(self) -> None:
+        with self._lock:
+            self._changed = True
+            subscribers, self._subscribers = self._subscribers, set()
+        for waiter in subscribers:
+            if waiter.set_running_or_notify_cancel():
+                waiter.set_result(None)
+
+
 @dataclass
 class _Circuit:
     generation: int = 0
@@ -42,6 +75,7 @@ class _Circuit:
     open_until: float = 0.0
     probing: bool = False
     recovered_until: float = 0.0
+    changed: _CircuitChange = field(default_factory=_CircuitChange)
 
 
 @dataclass(frozen=True)
@@ -62,8 +96,12 @@ class ProviderBackoff:
         self._circuits: OrderedDict[str, _Circuit] = OrderedDict()
 
     def acquire(self, key: str, *, resumed: bool = False) -> tuple[_Attempt | None, float]:
+        permit, wait, change = self.reserve(key, resumed=resumed)
+        return permit, wait or (PROVIDER_HALF_OPEN_POLL_SECONDS if change is not None else 0.0)
+
+    def reserve(self, key: str, *, resumed: bool = False) -> tuple[_Attempt | None, float, _CircuitChange | None]:
         if not key:
-            return None, 0.0
+            return None, 0.0, None
         with self._lock:
             now = self._clock()
             circuit = self._circuits.get(key)
@@ -74,7 +112,7 @@ class ProviderBackoff:
                                       not row.failures or now >= row.open_until + PROVIDER_SHARED_BACKOFF_MAX_SECONDS
                                   )), None)
                     if evict is None:
-                        return None, PROVIDER_HALF_OPEN_POLL_SECONDS
+                        return None, PROVIDER_HALF_OPEN_POLL_SECONDS, None
                     del self._circuits[evict]
                 circuit = self._circuits[key] = _Circuit()
             self._circuits.move_to_end(key)
@@ -82,22 +120,25 @@ class ProviderBackoff:
                 # 重启会丢失进程表。已到期的持久重排只先给一次探针，观察结果后再展开。
                 circuit.failures = 1
             if circuit.open_until > now:
-                return None, circuit.open_until - now
+                return None, circuit.open_until - now, circuit.changed
             if circuit.probing:
-                return None, PROVIDER_HALF_OPEN_POLL_SECONDS
+                return None, 0.0, circuit.changed
             probe = bool(circuit.failures)
             circuit.probing = probe
             circuit.active += 1
-            return _Attempt(key, circuit, circuit.generation, probe), 0.0
+            return _Attempt(key, circuit, circuit.generation, probe), 0.0, None
 
     def finish(self, permit: _Attempt | None, *, outcome: str, minimum_delay: float = 0.0) -> float:
         if permit is None:
             return 0.0
+        changed = None
         with self._lock:
             row = permit.circuit
             row.active -= 1
             now = self._clock()
             if row.generation == permit.generation:
+                if permit.probe or outcome == "failed":
+                    changed, row.changed = row.changed, _CircuitChange()
                 if permit.probe:
                     row.probing = False
                 if outcome == "failed":
@@ -113,7 +154,10 @@ class ProviderBackoff:
                     row.generation += 1
             if not row.active and not row.failures and now >= row.recovered_until:
                 self._circuits.pop(permit.key, None)
-            return max(0.0, row.open_until - now)
+            wait = max(0.0, row.open_until - now)
+        if changed is not None:
+            changed.notify()
+        return wait
 
 
 SHARED_PROVIDER_BACKOFF = ProviderBackoff()
@@ -125,6 +169,8 @@ class ProviderRetryPlan:
     deadline_at: float
     not_before_at: float
     eligible: bool = True
+    logical_call_id: str = ""
+    episode_generation: int = 0
 
 
 def _positive(value: object) -> float:
@@ -140,8 +186,10 @@ def provider_retry_plan(error: BaseException | None) -> ProviderRetryPlan | None
             _positive(getattr(error, "provider_retry_deadline_at", None)),
             _positive(getattr(error, "provider_retry_not_before_at", None)),
             getattr(error, "provider_retry_eligible", True) is not False,
+            getattr(error, "provider_logical_call_id", ""),
+            getattr(error, "provider_episode_generation", 0),
         )
-        if not plan.eligible or any((plan.first_failed_at, plan.deadline_at, plan.not_before_at)):
+        if not plan.eligible or any((plan.first_failed_at, plan.deadline_at, plan.not_before_at, plan.logical_call_id)):
             return plan
         error = error.__cause__ or error.__context__
     return None
@@ -155,14 +203,43 @@ class ProviderRetryScope:
     budget_seconds: float = 0.0
     resumed: bool = False
     request_eligible: Callable[[], bool] | None = field(default=None, repr=False)
+    logical_call_id: str = ""
+    episode_generation: int = 0
+    acknowledge_episode: Callable[[str, int], bool] | None = field(default=None, repr=False)
+    slot_release_after_success: bool | None = None
+    _persisted_identity: tuple[str, int] = field(default=("", 0), init=False, repr=False)
     replay_allowed: bool = field(default=True, init=False)
     _deadline_monotonic: float | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self):
+        self._persisted_identity = self.logical_call_id, self.episode_generation
         self._deadline_monotonic = (
             time.monotonic() + (self.deadline_wall - time.time()) if self.deadline_wall > 0 else None
         )
+
+    def begin_call(self) -> tuple[str, int]:
+        with self._lock:
+            if not self.logical_call_id:
+                self.logical_call_id = secrets.token_hex(16)
+                self.episode_generation += 1
+            return self.logical_call_id, self.episode_generation
+
+    def note_success(self, logical_call_id: str, generation: int) -> None:
+        with self._lock:
+            if (logical_call_id, generation) != (self.logical_call_id, self.episode_generation):
+                return
+            callback = self.acknowledge_episode if self.resumed else None
+        if callback is not None and not callback(*self._persisted_identity):
+            raise InterruptedError("供应商回复已记录，恢复期确认未获当前执行资格。")
+        with self._lock:
+            if (logical_call_id, generation) == (self.logical_call_id, self.episode_generation):
+                self.logical_call_id = ""
+                self.first_failed_wall = self.deadline_wall = 0.0
+                self._deadline_monotonic = None
+                self.resumed = False
+                if self.slot_release_after_success is not None:
+                    self.slot_release = self.slot_release_after_success
 
     def note_failure(self, failed_at: float = 0.0) -> None:
         with self._lock:
@@ -177,8 +254,22 @@ class ProviderRetryScope:
             deadline = self._deadline_monotonic
         return deadline - time.monotonic() if deadline is not None else None
 
+    def retry_plan(self) -> ProviderRetryPlan:
+        with self._lock:
+            return ProviderRetryPlan(
+                first_failed_at=self.first_failed_wall,
+                deadline_at=self.deadline_wall,
+                not_before_at=0.0,
+                eligible=self.replay_allowed,
+                logical_call_id=self.logical_call_id,
+                episode_generation=self.episode_generation,
+            )
+
     def annotate(self, error: BaseException, *, wait: float = 0.0) -> None:
         with self._lock:
+            if self.logical_call_id:
+                error.provider_logical_call_id = self.logical_call_id
+                error.provider_episode_generation = self.episode_generation
             if self.first_failed_wall:
                 error.provider_first_failed_at = self.first_failed_wall
             if self.deadline_wall:
@@ -194,9 +285,11 @@ class ProviderRetryBudgetExpired(ProviderTransientError):
 
 
 class ProviderRetryBlocked(ProviderTransientError):
-    def __init__(self, wait: float):
+    def __init__(self, wait: float, changed: _CircuitChange | None = None, *, key: str = ""):
         super().__init__("供应商共享退避窗口尚未放行，本次未发起请求。")
         self.wait = wait
+        self.changed = changed
+        self.key = key
 
 
 _RETRY_SCOPE: ContextVar[ProviderRetryScope | None] = ContextVar("provider_retry_scope", default=None)
@@ -206,9 +299,13 @@ _RETRY_SCOPE: ContextVar[ProviderRetryScope | None] = ContextVar("provider_retry
 def provider_retry_scope(
     *, slot_release: bool, deadline_wall: float = 0.0, resumed: bool = False, first_failed_wall: float = 0.0,
     budget_seconds: float = 0.0, request_eligible: Callable[[], bool] | None = None,
+    logical_call_id: str = "", episode_generation: int = 0,
+    acknowledge_episode: Callable[[str, int], bool] | None = None,
+    slot_release_after_success: bool | None = None,
 ) -> Iterator[ProviderRetryScope]:
     scope = ProviderRetryScope(slot_release, _positive(deadline_wall), _positive(first_failed_wall),
-                               _positive(budget_seconds), resumed, request_eligible)
+                               _positive(budget_seconds), resumed, request_eligible,
+                               logical_call_id, episode_generation, acknowledge_episode, slot_release_after_success)
     token = _RETRY_SCOPE.set(scope)
     try:
         yield scope
@@ -217,7 +314,13 @@ def provider_retry_scope(
 
 
 def current_provider_retry_scope() -> ProviderRetryScope:
-    return _RETRY_SCOPE.get() or ProviderRetryScope()
+    scope = _RETRY_SCOPE.get()
+    if scope is None:
+        return ProviderRetryScope()
+    if _ATTEMPT.get() is not None:
+        # 嵌套辅助采样有自己的连续失败预算，不确认父采样的持久期。
+        return ProviderRetryScope(budget_seconds=scope.budget_seconds, request_eligible=scope.request_eligible)
+    return scope
 
 
 def current_provider_circuit_deadline() -> float | None:
@@ -248,6 +351,7 @@ class _AttemptScope:
     permit: _Attempt | None = None
     reserved: bool = False
     started: bool = False
+    endpoint_key: str = ""
     failed_wait: float = 0.0
     failed_at: float = 0.0
     transports: int = 0
@@ -343,19 +447,32 @@ def note_provider_endpoint(
         return
     origin = provider_endpoint_key(url)
     key = provider_backoff_digest(origin, profile, credential) if origin else ""
+    _reserve_provider_attempt(attempt, key, start=not reserve_only)
+
+
+def reserve_known_provider_route(attempt: _AttemptScope, key: str) -> None:
+    """让已知线路的半开排队先于下一次昂贵的采样准备。"""
+    _reserve_provider_attempt(attempt, key, start=False)
+
+
+def _reserve_provider_attempt(attempt: _AttemptScope, key: str, *, start: bool) -> None:
     with attempt._lock:
         if attempt.reserved:
+            if not attempt.started and attempt.endpoint_key == key:
+                attempt.started = start
+                return
             if attempt.pending is not None:
                 attempt._finish_locked(*attempt.pending)
                 attempt.pending = None
             else:
                 attempt._finish_locked("abandoned", 0.0)
-        permit, wait = SHARED_PROVIDER_BACKOFF.acquire(key, resumed=scope.resumed)
-        if wait > 0:
-            raise ProviderRetryBlocked(wait)
+        attempt.endpoint_key = key
+        permit, wait, changed = SHARED_PROVIDER_BACKOFF.reserve(key, resumed=attempt.retry_scope.resumed)
+        if wait > 0 or changed is not None:
+            raise ProviderRetryBlocked(wait, changed, key=key)
         attempt.permit = permit
         attempt.reserved = True
-        attempt.started = not reserve_only
+        attempt.started = start
 
 
 def mark_provider_transport_started() -> None:

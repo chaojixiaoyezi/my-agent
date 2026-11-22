@@ -1177,7 +1177,7 @@ def test_watchdog_hard_deadline_earlier_than_idle_fires_at_start():
         fired = guard.aborted.wait(timeout=1.6)
         assert fired, "hard 早于 idle 时，首次排程就必须覆盖 hard（旧缺陷：只按 idle 排）"
         assert watchdog.timed_out, "到点必须记 timed_out（不是 failed）"
-        assert watchdog.timeout_stage in {"first_event", "stream_idle"}
+        assert watchdog.timeout_stage == "wall_clock"
     finally:
         watchdog.cancel()
 

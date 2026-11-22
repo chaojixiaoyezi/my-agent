@@ -693,11 +693,9 @@ def stream_call_deadline(options: StreamCallOptions) -> float | None:
 
 
 def stream_call_timeout(default: float, deadline: float | None) -> float:
-    """Check the frozen deadline and retain the unscoped idle timeout."""
-    from .request_scope import provider_request_deadline
-
-    remaining = remaining_deadline_seconds(deadline)
-    return remaining if remaining is not None and provider_request_deadline() is not None else default
+    """校验总期限，保留独立的流式空闲配置。"""
+    remaining_deadline_seconds(deadline)
+    return default
 
 
 # LLM: 所有内置 HTTP backend 都必须把 system_instruction 映射到供应商真实高优先级字段，而非拼回 user prompt。
@@ -1133,7 +1131,7 @@ class HttpBackend(BaseBackend):
         from .provider_backoff import provider_backoff_digest, provider_backoff_route_identity
 
         return getattr(self, "_provider_backoff_profile", "") or provider_backoff_digest(
-            type(self).__qualname__, self.model_name, provider_backoff_route_identity(self.api_base),
+            type(self).__qualname__, getattr(self, "model_name", ""), provider_backoff_route_identity(self.api_base),
             _route_header_fingerprint(self),
             _credential_fingerprint(self),
         )

@@ -294,10 +294,8 @@ def test_oauth_backends_accept_the_base_stream_call_and_deadline_options(tmp_pat
         assert before + 30.0 <= json_request.deadline <= time.monotonic() + 30.0
 
 
-# LLM: fix3ar 实测：OAuth 的 _gateway_request 原先用裸 request_timeout，后台预算（provider_request_budget）在
-#   订阅账号上既收不紧也放不宽单次 HTTP 超时；现在与基类一样走 provider_request_timeout。
-# 函数用途: 钉住 OAuth 信封的单次超时跟随后台预算的剩余时长。
-def test_oauth_envelope_timeout_follows_provider_request_budget(tmp_path, monkeypatch):
+# OAuth 与普通 HTTP 共享绝对总期限和独立滚动空闲窗口。
+def test_oauth_envelope_keeps_idle_timeout_with_provider_request_budget(tmp_path, monkeypatch):
     from agent_py_agent.agent.backends.http import StreamCall
     from agent_py_agent.agent.backends.request_scope import provider_request_budget
 
@@ -310,8 +308,9 @@ def test_oauth_envelope_timeout_follows_provider_request_budget(tmp_path, monkey
     call = StreamCall(path="/responses", payload={"model": "m"}, headers={})
     assert backend._gateway_request(call).timeout == backend.request_timeout
     with provider_request_budget(3.0):
-        budgeted = backend._gateway_request(call).timeout
-    assert 0 < budgeted <= 3.0 and budgeted != backend.request_timeout
+        budgeted = backend._gateway_request(call)
+        assert 0 < budgeted.deadline - time.monotonic() <= 3.0
+    assert budgeted.timeout == backend.request_timeout
 
 # ---------------------------------------------------------------- 握手超时归 first_event（2026-10-03）
 
@@ -541,7 +540,7 @@ class DripConnection:
 
 # LLM: wsdeadline：idle 阶段的截止取「常规空闲窗口」与「信封绝对期限」更早者（与 HTTP 路径
 #   _StreamIdleWatchdog 的 hard_deadline 同口径）。服务端持续滴非终止事件时，绝对期限必须终止流：
-#   结构化 ProviderTimeoutError（stage=stream_idle，与 HTTP 硬期限在见过数据后的取值一致）、连接已关、
+#   结构化 ProviderTimeoutError（stage=wall_clock）、连接已关、
 #   不把半截事件当完成。3 秒上限保护：实现回退时用例变红而不是挂起。
 # 函数用途: 钉住 WebSocket 流在信封绝对期限处收口。
 def test_websocket_stream_stops_at_envelope_deadline_despite_live_events(monkeypatch):
@@ -565,7 +564,7 @@ def test_websocket_stream_stops_at_envelope_deadline_despite_live_events(monkeyp
     finally:
         generator.close()
     elapsed = time.monotonic() - started
-    assert hit_stage == "stream_idle", f"绝对期限未按 stream_idle 收口（hit={hit_stage!r}，{elapsed:.2f}s）"
+    assert hit_stage == "wall_clock", f"绝对期限未按 wall_clock 收口（hit={hit_stage!r}，{elapsed:.2f}s）"
     assert elapsed < 2.0, f"应在 0.5s 期限附近收口，实际 {elapsed:.2f}s"
     assert connection.closed_socket, "到期后必须关 socket，不能泄漏连接"
     assert connection.count < 30, f"不得跑满 3 秒的滴数（实际 {connection.count}）"
@@ -652,7 +651,7 @@ class ScriptedSocket:
         self.closed = True
 
 
-# LLM: 计时器到期由 _expire_websocket_send 调 close_socket 唤醒阻塞的发送，真实库随后以 ConnectionClosed 报出写失败。
+# 计时器到期唤醒阻塞发送，真实库随后以 ConnectionClosed 报出写失败。
 # 类用途: 模拟发送卡住、直到本端关 socket 才失败的连接。
 class BlockedSendSocket:
     # 函数用途: 初始化发送阻塞开关。
@@ -739,7 +738,7 @@ def test_user_stop_during_send_is_an_interruption(monkeypatch):
 
 
 # LLM: 首包预算到期由计时器关 socket，真实库随后报 ConnectionClosed；这仍是 first_event 超时，不能被新的断开分支改判。
-#   无绝对期限时发送预算取 timeout 与 first_event_timeout 的较大者且最少 1 秒，所以这里用 timeout=1。
+#   此处未配置专用首包预算，使用 timeout=1。
 # 函数用途: 钉住发送阶段超时的分类不变。
 def test_send_budget_expiry_stays_a_first_event_timeout():
     connection = BlockedSendSocket()

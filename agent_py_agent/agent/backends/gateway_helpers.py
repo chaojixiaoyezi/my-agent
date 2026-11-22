@@ -18,7 +18,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..common import hot_json
@@ -40,6 +40,7 @@ from .gateway_request_limits import (
     read_response_body,
     remaining_deadline_seconds,
     stdlib_response_socket,
+    stream_deadline_phase,
     validate_request_limits,
 )
 from .keepalive_transport import (
@@ -51,7 +52,6 @@ from .keepalive_transport import (
 )
 from .provider_backoff import (
     check_current_provider_retry_start,
-    current_provider_circuit_deadline,
     finish_provider_transport_failure,
     mark_provider_transport_started,
     note_provider_endpoint,
@@ -355,10 +355,9 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
     # 函数用途: 完成一次有界 HTTP 正文读取，所有出口释放当前响应。
     def _once() -> bytes:
         with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
-            effective = _with_circuit_deadline(request)
-            with _provider_interrupt_callback(response_guard.abort):
-                with _request_deadline_scope(effective, response_guard):
-                    return finish_body_read(resp, read_response_body(resp, effective))
+            with _provider_interrupt_callback(response_guard.interrupt):
+                with _request_deadline_scope(request, response_guard):
+                    return finish_body_read(resp, read_response_body(resp, request))
 
     try:
         raw = _retry_unlabeled_rejection(_once) if request.max_retries is None else _once()
@@ -386,7 +385,7 @@ def get_json(request: GatewayRequest) -> dict[str, Any]:
     req = urllib.request.Request(request.url, method="GET", headers=request.headers)
     try:
         with _gateway_response_scope(_gateway_urlopen(req, request)) as (resp, response_guard):
-            with _provider_interrupt_callback(response_guard.abort):
+            with _provider_interrupt_callback(response_guard.interrupt):
                 raw = resp.read()
     except InterruptedError:
         raise
@@ -439,6 +438,7 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
         if _provider_is_interrupted():
             raise InterruptedError("模型接口流式请求已被用户停止") from exc
         if _is_timeout_exception(exc):
+            remaining_deadline_seconds(request.deadline)
             raise _stream_timeout_error(request, "first_event") from exc
         raise _runtime_network_error(exc, request) from exc
 
@@ -447,15 +447,16 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
 # 函数用途: 读取模型流并及时收回超时连接；因超时关闭产生的断流仍记真实超时阶段。
 def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
     with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
-        request = _with_circuit_deadline(request)
-        with _provider_interrupt_callback(response_guard.abort):
+        with _provider_interrupt_callback(response_guard.interrupt):
             if _provider_is_interrupted():
                 raise InterruptedError("模型接口流式请求已被用户停止")
             # 会话运行时 对每次 stream.next() 使用 idle timeout：首包可按 prompt
             # 大小给更长预算，首条有效 data 到达后统一回到常规空闲窗口。
             # 持续有效 data 不得再被整次请求的总墙钟误杀；真正停止由 /stop、
             # provider 断流或完整空闲窗口负责。
-            initial_deadline = time.monotonic() + _stream_first_event_timeout(request)
+            initial_deadline = getattr(resp, "_provider_first_event_deadline", None)
+            if not isinstance(initial_deadline, (int, float)):
+                initial_deadline = time.monotonic() + _stream_first_event_timeout(request)
             watchdog = _StreamIdleWatchdog(
                 response_guard,
                 request.timeout,
@@ -479,14 +480,17 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                     url=request.url,
                     on_data_line=_touch_data_line,
                     initial_deadline=initial_deadline,
+                    hard_deadline=request.deadline,
                 )
                 if watchdog.timed_out:
                     raise _stream_timeout_error(request, watchdog.timeout_stage)
+                remaining_deadline_seconds(request.deadline)
             except (*_NETWORK_IO_ERRORS, ValueError) as exc:
-                if watchdog.timed_out:
+                if _provider_is_interrupted():
+                    raise InterruptedError("模型接口流式请求已被用户停止") from exc
+                if watchdog.timed_out or _is_timeout_exception(exc):
                     raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
-                if _is_timeout_exception(exc):
-                    raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
+                remaining_deadline_seconds(request.deadline)
                 raise
             except AttributeError as exc:
                 # ``HTTPResponse.close()`` may clear the buffered reader while
@@ -506,7 +510,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
 
 
 # 每条在途模型流的空闲/硬期限检查共用一条常驻延时线程（3.14t 下每流一条 Timer 线程既常驻又随创建次数涨 RSS）；
-# 回调只做 socket shutdown/close，不读不等，不会拖住其它流的到期检查。
+# 回调只 shutdown 当前 socket。响应所属传输执行可能阻塞的 close。
 _STREAM_WATCHDOG_CALLS = SharedDeferredCalls("stream-idle-watchdog")
 
 
@@ -540,18 +544,12 @@ class _StreamIdleWatchdog:
 
     def start(self) -> None:
         with self._lock:
-            # LLM: cabfix2：touch 只推 idle、**不重排定时器**（重排只发生在 _check 里），所以首次
-            #   排程必须自己把 hard 算进去——否则 idle（首包预算，可配到 10800 秒）远大于 hard
-            #   （辅助流 1800 秒档）时，硬期限要等第一次 _check 才参与，等于首包阶段没有硬顶。
-            #   hard 为 None 时退化为原语义（只按 idle 排）。
-            self._schedule_locked(self._first_deadline_locked() - time.monotonic())
+            deadline, _ = self._deadline_phase_locked()
+            self._schedule_locked(deadline - time.monotonic())
 
-    # LLM: 首次定时器要覆盖的最早期限：空闲期限与（可选的）硬期限取更早的那个；两者都没有时用 idle。
-    # 函数用途: 算出首次排程应使用的绝对时刻（monotonic）。
-    def _first_deadline_locked(self) -> float:
-        if self._hard_deadline is None:
-            return self._idle_deadline
-        return min(self._idle_deadline, self._hard_deadline)
+    def _deadline_phase_locked(self) -> tuple[float, str]:
+        phase = "stream_idle" if self._seen_data else "first_event"
+        return stream_deadline_phase(self._idle_deadline, self._hard_deadline, phase)
 
     # LLM: A touch is valid only for parsed SSE data and atomically switches the watchdog into rolling-idle phase.
     # 函数用途: 记录真实模型事件并延长下一事件的空闲截止时间。
@@ -578,26 +576,23 @@ class _StreamIdleWatchdog:
     # 函数用途: 告诉账本超时发生在首事件前，还是首事件后的流空闲阶段。
     @property
     def timeout_stage(self) -> str:
-        """Return whether the blocked read died before or after the first data event."""
         with self._lock:
-            return "stream_idle" if self._seen_data else "first_event"
+            return self._deadline_phase_locked()[1]
 
     def _check(self) -> None:
         with self._lock:
             if self._cancelled:
                 return
-            now = time.monotonic()
-            remaining = self._idle_deadline - now
-            # LLM: 硬期限与空闲期限取更早的那个：事件只推后 idle，永远推不动 hard。
-            if self._hard_deadline is not None:
-                remaining = min(remaining, self._hard_deadline - now)
+            deadline, _ = self._deadline_phase_locked()
+            remaining = deadline - time.monotonic()
             if remaining > 0:
                 self._schedule_locked(remaining)
                 return
             self._cancelled = True
             self._timed_out = True
             self._timer = None
-        self._response_guard.abort()
+        interrupt = getattr(self._response_guard, "interrupt", self._response_guard.abort)
+        interrupt()
 
     def _schedule_locked(self, delay: float) -> None:
         timer = DeferredCall(self._check)
@@ -610,6 +605,8 @@ class _StreamIdleWatchdog:
 #   握手超时仍由调用方显式要求 stage="first_event"（修法 A 的回归规则），这里只额外标注 "handshake"。
 # 函数用途: 为首事件、流空闲和握手超时生成一致的结构化超时异常与用户可读诊断。
 def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str = "") -> ProviderTimeoutError:
+    if stage == "wall_clock":
+        return ProviderTimeoutError("模型接口请求总期限已耗尽", stage="wall_clock")
     if stage == "first_event":
         return ProviderTimeoutError(
             "模型接口等待首个流式事件超时: "
@@ -644,9 +641,9 @@ class _GatewayResponseGuard:
 
     # LLM: 当前响应的关闭只走这个串行 guard；socket 获取与严格读取共用唯一 helper，不关闭其它请求资源。
     #   aborted 记下“被中断/到期/读失败中止过”，长连接收尾据此拒绝把这条连接放回池。
-    # 函数用途: 先 shutdown 唤醒阻塞读取，再幂等关闭响应并忽略清理噪声。
-    def abort(self) -> None:
-        """Cancel a blocked read and close exactly once without surfacing cleanup noise."""
+    # 中断线程只唤醒当前读操作；请求线程独占可能阻塞的响应关闭。
+    def interrupt(self) -> None:
+        """唤醒当前阻塞的读取，禁止该连接回到空闲池。"""
         with self._lock:
             self.aborted = True
             if self._closed:
@@ -657,22 +654,22 @@ class _GatewayResponseGuard:
                     transport.shutdown(socket.SHUT_RDWR)
                 except (OSError, ValueError):
                     pass
-            self._close_locked(suppress_errors=True)
+
+    def abort(self) -> None:
+        """传输线程清理失败的响应。"""
+        self.interrupt()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
-        """Close exactly once on the owning request thread."""
+        """由响应所属传输执行可能阻塞的 close。"""
         with self._lock:
-            self._close_locked(suppress_errors=False)
-
-    def _close_locked(self, *, suppress_errors: bool) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self.response.close()
-        except Exception:
-            if not suppress_errors:
-                raise
+            if self._closed:
+                return
+            self._closed = True
+        self.response.close()
 
 
 # LLM: 有池租约时先证明 EOF 再关闭；消费者停止可零等待读取尾部，异常或中止不归还连接，无池路径保持原收尾。
@@ -787,24 +784,18 @@ def _physical_admission_enabled(request):
     return request.provider_max_concurrent_requests > 0 or configured()
 
 
-def _with_circuit_deadline(request: GatewayRequest) -> GatewayRequest:
-    cutoff = current_provider_circuit_deadline()
-    if cutoff is None or (request.deadline is not None and request.deadline <= cutoff):
-        return request
-    return replace(request, deadline=cutoff)
-
-
 # LLM: 显式 max_retries 是整次 HTTP 调用的唯一重试计数；None 维持普通请求既有策略，期限耗尽前不再发请求。
 # 函数用途: 每次重试先取得物理名额再执行有限次 HTTP open；零重试仍在每次物理发送前生效。
 def _open_gateway_request(request: GatewayRequest):
     schedule = request.retry_backoff_seconds or _RETRYABLE_HTTP_DELAYS_SECONDS
     last_attempt = len(schedule) if request.max_retries is None else request.max_retries
     for attempt in range(last_attempt + 1):
-        current = _with_circuit_deadline(request)
-        remaining_deadline_seconds(current.deadline)
-        response = (_gateway_admitted_attempt(current, attempt, last_attempt)
-                    if _physical_admission_enabled(current)
-                    else _gateway_request_attempt(current, attempt, last_attempt))
+        remaining_deadline_seconds(request.deadline)
+        note_provider_endpoint(request.url, profile=request.backoff_profile,
+                               credential="" if request.backoff_profile else request.api_key, reserve_only=True)
+        response = (_gateway_admitted_attempt(request, attempt, last_attempt)
+                    if _physical_admission_enabled(request)
+                    else _gateway_request_attempt(request, attempt, last_attempt))
         if response is not None:
             return response
     raise RuntimeError("unreachable gateway retry state")
@@ -831,11 +822,8 @@ def _gateway_admitted_attempt(request: GatewayRequest, attempt: int, last_attemp
 # Responses可选响应头观察者只接收宿主响应头；失败不改变请求或重试，默认None保持其它协议不变。
 # 函数用途: 在准入完成后发送一次连接及响应头请求，登记真实失败或有限退避，不重放半截正文。
 def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt: int, *, provider_lease=None):
-    request = _with_circuit_deadline(request)
-    req = _urllib_request(request)
     remaining_deadline_seconds(request.deadline)
-    note_provider_endpoint(request.url, profile=request.backoff_profile,
-                           credential="" if request.backoff_profile else request.api_key, reserve_only=True)
+    req = _urllib_request(request)
     if request.send_permit is not None:
         # 许可拒绝抛 ProviderSendRefused（不属于下面的网络异常族）；观察者抛错也无法越过这一步。
         request.send_permit.admit(provider_send_attempt(req, request.payload, attempt))
@@ -872,7 +860,7 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
             note_provider_transport_failure_time()
             after = _retry_after_header_seconds(exc)
             finish_provider_transport_failure(minimum_delay=min(after or 0.0, _MAX_RETRY_AFTER_SECONDS))
-        retry_scheduled = _request_http_retry(exc, _with_circuit_deadline(request), attempt, last_attempt)
+        retry_scheduled = _request_http_retry(exc, request, attempt, last_attempt)
         if controlled and (exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500):
             retry_scheduled = False
         retry_wait_seconds = _retry_delay_seconds(exc, attempt, request=request) if retry_scheduled else 0.0
@@ -950,9 +938,9 @@ def _attempt_timing(base_event: dict[str, object], req: urllib.request.Request) 
 # LLM: 重试退避不得绕过请求绝对期限；仍复用原可中断等待，不新增定时任务或给下一次重置预算。
 # 函数用途: 最多等待剩余预算，退避期间到期就结束整次请求。
 def _request_retry_wait(request: GatewayRequest, seconds: float) -> None:
-    remaining = remaining_deadline_seconds(_with_circuit_deadline(request).deadline)
+    remaining = remaining_deadline_seconds(request.deadline)
     _provider_retry_wait(min(seconds, remaining) if remaining is not None else seconds)
-    remaining_deadline_seconds(_with_circuit_deadline(request).deadline)
+    remaining_deadline_seconds(request.deadline)
 
 
 # LLM: 零重试错误立即结束；只跳过开启限流时已在名额内消费的缓存，默认关仍走原严格正文清理合同。
@@ -967,7 +955,7 @@ def _request_http_retry(exc: urllib.error.HTTPError, request: GatewayRequest, at
         getattr(exc, "_my_agent_provider_error_detail", None), str)
     if (request.deadline is not None or request.max_response_bytes is not None) and not admitted_body_cached:
         with _gateway_response_scope(exc) as (response, guard):
-            with _provider_interrupt_callback(guard.abort), _request_deadline_scope(request, guard):
+            with _provider_interrupt_callback(guard.interrupt), _request_deadline_scope(request, guard):
                 body = read_response_body(response, request)
                 setattr(exc, _HTTP_ERROR_DETAIL_ATTR, body.decode("utf-8", "replace"))
     retry = _should_retry_http_error(exc, attempt, last_attempt)
@@ -1004,7 +992,7 @@ def _read_admitted_http_error(exc: urllib.error.HTTPError, request: GatewayReque
         if request.max_retries == 0:
             setattr(exc, _HTTP_ERROR_DETAIL_ATTR, "")
             return
-        with _provider_interrupt_callback(guard.abort), _request_deadline_scope(request, guard):
+        with _provider_interrupt_callback(guard.interrupt), _request_deadline_scope(request, guard):
             raw = read_response_body(response, request)
             setattr(exc, _HTTP_ERROR_DETAIL_ATTR, raw.decode("utf-8", "replace"))
 
@@ -1038,7 +1026,8 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
     read_timeout = _request_initial_read_timeout(request)
     # 带连接池且能安全复用的目标改走保活打开；不能复用（代理带凭据、明文经代理）时仍走原 urllib 路径。
     target = keepalive_target(request.connection_pool, req.full_url)
-    open_guard = _GatewayOpenGuard()
+    stream = request.payload.get("stream") is True
+    open_guard = _GatewayOpenGuard(_stream_first_event_timeout(request) if stream else None)
     transport_options = _SplitTimeoutOptions(connect_timeout, read_timeout, open_guard, request.deadline,
                                              getattr(req, "_my_agent_attempt_timing", None))
     handlers = [
@@ -1059,9 +1048,19 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
             response[0] = (pooled_urlopen(target, req, transport_options) if target is not None
                            else opener.open(req, timeout=read_timeout))
             _ensure_provider_open_active(open_guard)
+            first_event_deadline = open_guard.release()
+            if stream:
+                if first_event_deadline is not None and time.monotonic() >= first_event_deadline:
+                    raise _stream_timeout_error(request, "first_event")
+                response[0]._provider_first_event_deadline = first_event_deadline
             return response[0]
     except Exception as exc:
         _close_failed_provider_open(response[0], exc)
+        if stream:
+            remaining_deadline_seconds(request.deadline)
+            if open_guard.first_event_expired or _is_timeout_exception(exc):
+                phase = "" if open_guard.first_event_deadline is not None else "handshake"
+                raise _stream_timeout_error(request, "first_event", wait_phase=phase) from exc
         raise
     finally:
         open_guard.release()
@@ -1093,7 +1092,8 @@ def _ensure_provider_open_active(guard) -> None:
 # 函数用途: 清理打开阶段失败的响应，保留原异常或改抛用户停止异常。
 def _close_failed_provider_open(response, exc: BaseException) -> None:
     if response is not None and response is not exc:
-        _GatewayResponseGuard(response).abort()
+        with _gateway_response_scope(response) as (_, guard):
+            guard.abort()
     if _provider_is_interrupted():
         raise InterruptedError("模型接口请求已被用户停止") from exc
 
@@ -1126,15 +1126,18 @@ def _is_loopback_host(host: str) -> bool:
 # LLM: 严格请求连接窗口不得超过剩余期限；普通请求保留既有最小连接等待以维持默认模型语义。
 # 函数用途: 将连接等待限制在本请求允许的读取/总期限之内。
 def _bounded_connect_timeout(request: GatewayRequest) -> float:
-    read_timeout = _request_initial_read_timeout(request)
+    remaining = remaining_deadline_seconds(request.deadline)
     configured = max(0.2, float(request.connect_timeout or 0))
-    return min(configured, read_timeout)
+    return min(configured, remaining) if remaining is not None else configured
 
 
 # LLM: 严格请求使用原始小数秒及剩余 deadline，不经过 SSE 的一秒下限；None 保持既有首包和滚动 idle 语义。
 # 函数用途: 计算当前响应头允许等待的时间，不延长短期限，也不修改共享 backend。
 def _request_initial_read_timeout(request: GatewayRequest) -> float:
     remaining = remaining_deadline_seconds(request.deadline)
+    if request.payload.get("stream") is True:
+        first_event = _stream_first_event_timeout(request)
+        return min(first_event, remaining) if remaining is not None else first_event
     if remaining is not None:
         configured = max(float(request.timeout), float(request.first_event_timeout or 0))
         return min(remaining, configured)
@@ -1161,11 +1164,15 @@ def _set_response_read_timeout(response: Any, timeout: int | float) -> None:
 class _GatewayOpenGuard:
     # LLM: 新 guard 初始未中断且未移交；锁保护连接构造、停止回调和响应移交之间的竞态。
     # 函数用途: 创建一次 provider open 阶段的连接守卫。
-    def __init__(self) -> None:
+    def __init__(self, first_event_timeout: float | None = None) -> None:
         self._lock = threading.Lock()
         self._connection: Any | None = None
         self._aborted = False
         self._released = False
+        self._first_event_timeout = first_event_timeout
+        self._first_event_timer: DeferredCall | None = None
+        self.first_event_deadline: float | None = None
+        self.first_event_expired = False
 
     # LLM: attach 只接受当前 attempt 创建的连接；若停止已先到达，连接必须在锁外立即关闭。
     # 函数用途: 登记 urllib 刚创建、可能正等待连接或响应头的 HTTP 连接。
@@ -1178,23 +1185,46 @@ class _GatewayOpenGuard:
             abort_now = self._aborted
         if abort_now:
             _abort_http_connection(connection)
+        elif isinstance(getattr(connection, "sock", None), socket.socket):
+            self.connected()
+
+    def connected(self) -> None:
+        with self._lock:
+            if self._first_event_timeout is None or self._released or self._aborted:
+                return
+            self.first_event_deadline = time.monotonic() + self._first_event_timeout
+            timer = self._first_event_timer = DeferredCall(self._expire_first_event)
+            _STREAM_WATCHDOG_CALLS.start(timer, self._first_event_timeout)
+
+    def _expire_first_event(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self.first_event_expired = True
+            if self._connection is not None:
+                _shutdown_http_connection(self._connection)
 
     # LLM: abort 是幂等中断回调；它只关闭已绑定的本 attempt 连接，且不能持锁调用第三方 close。
     # 函数用途: 关闭尚在 connect/TLS/响应头阶段的 provider 连接以唤醒模型线程。
     def abort(self) -> None:
-        connection: Any | None
         with self._lock:
+            if self._released:
+                return
             self._aborted = True
-            connection = self._connection
-        if connection is not None:
-            _abort_http_connection(connection)
+            if self._connection is not None:
+                _shutdown_http_connection(self._connection)
 
     # LLM: release 表示 HTTPResponse 已移交给 response guard 或 open 已失败；后续 callback 不得再碰该连接。
     # 函数用途: 清除 open 阶段连接引用并结束守卫生命周期。
-    def release(self) -> None:
+    def release(self) -> float | None:
         with self._lock:
             self._released = True
             self._connection = None
+            timer, self._first_event_timer = self._first_event_timer, None
+            deadline = self.first_event_deadline
+        if timer is not None:
+            timer.cancel()
+        return deadline
 
     # LLM: aborted 是只读 typed flag，连接线程用它拒绝在停止后继续建立或移交传输。
     # 函数用途: 判断当前 provider open attempt 是否已收到中断。
@@ -1206,13 +1236,16 @@ class _GatewayOpenGuard:
 
 # LLM: 连接关闭必须先 shutdown socket 再调用 HTTPConnection.close，确保另一个线程阻塞在 getresponse/read 时被唤醒。
 # 函数用途: 尽力终止一个 urllib/http.client 连接且吞掉清理噪声。
-def _abort_http_connection(connection: Any) -> None:
+def _shutdown_http_connection(connection: Any) -> None:
     transport = getattr(connection, "sock", None)
     if isinstance(transport, socket.socket):
         try:
             transport.shutdown(socket.SHUT_RDWR)
         except (OSError, ValueError):
             pass
+
+def _abort_http_connection(connection: Any) -> None:
+    _shutdown_http_connection(connection)
     try:
         connection.close()
     except Exception:
@@ -1273,6 +1306,8 @@ class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
         if self._provider_open_guard is not None and self._provider_open_guard.aborted:
             _abort_http_connection(self)
             raise InterruptedError("模型接口请求已被用户停止")
+        if self._provider_open_guard is not None:
+            self._provider_open_guard.connected()
         if self.sock is not None:
             remaining = remaining_deadline_seconds(self._provider_deadline)
             self.sock.settimeout(min(self._provider_read_timeout, remaining) if remaining is not None else self._provider_read_timeout)
@@ -1321,6 +1356,8 @@ class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
         if self._provider_open_guard is not None and self._provider_open_guard.aborted:
             _abort_http_connection(self)
             raise InterruptedError("模型接口请求已被用户停止")
+        if self._provider_open_guard is not None:
+            self._provider_open_guard.connected()
         if self.sock is not None:
             remaining = remaining_deadline_seconds(self._provider_deadline)
             self.sock.settimeout(min(self._provider_read_timeout, remaining) if remaining is not None else self._provider_read_timeout)
@@ -1770,7 +1807,8 @@ def _stream_deadline(timeout: int | float) -> float:
 # 函数用途: 返回当前请求等待首个 SSE data 的预算；未单独配置时沿用常规空闲窗口。
 def _stream_first_event_timeout(request: GatewayRequest) -> float:
     """Return the request-local first SSE event budget."""
-    return _request_initial_read_timeout(request)
+    return _stream_deadline_offset(request.first_event_timeout if request.first_event_timeout is not None
+                                   else request.timeout)
 
 
 # SSE 正文单次块读取的上限（字节）；与 read_response_body 的块大小一致，read1 一次至多一次底层读取。
@@ -1812,6 +1850,7 @@ def _iter_sse_data_lines(
     url: str,
     on_data_line,
     initial_deadline: float | None = None,
+    hard_deadline: float | None = None,
 ) -> Iterator[str]:
     if initial_deadline is None:
         initial_deadline = time.monotonic() + _stream_deadline_offset(timeout)
@@ -1820,8 +1859,10 @@ def _iter_sse_data_lines(
     for raw_line in _iter_sse_raw_lines(response):
         if _provider_is_interrupted():
             raise InterruptedError("模型接口流式请求已被用户停止")
-        if time.monotonic() > idle_deadline:
-            stage = "stream_idle" if seen_data else "first_event"
+        deadline, stage = stream_deadline_phase(idle_deadline, hard_deadline, "stream_idle" if seen_data else "first_event")
+        if time.monotonic() >= deadline:
+            if stage == "wall_clock":
+                remaining_deadline_seconds(hard_deadline)
             label = "流式响应空闲" if seen_data else "等待首个流式事件"
             raise ProviderTimeoutError(
                 f"模型接口{label}超时: timeout={timeout}s url={url}",
@@ -1838,5 +1879,5 @@ def _iter_sse_data_lines(
 
 
 def _is_sse_data_line(line: str) -> bool:
-    """Return True for SSE data lines; the caller handles terminal markers."""
-    return bool(line and line.startswith("data:"))
+    """只有非空的数据记录可以续期，注释和空 data 不算流进展。"""
+    return line.startswith("data:") and bool(line[5:].strip())
