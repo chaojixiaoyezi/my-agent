@@ -99,7 +99,12 @@ def _signal_and_wait(process, directory, sig, *, after_signal=None, pump=None):
 
 
 @pytest.fixture
-def gateway(evidence):
+def expected_drain():
+    return True
+
+
+@pytest.fixture
+def gateway(evidence, expected_drain):
     home = evidence / "home"
     agent_home = evidence / "agent-home"
     workspace = evidence / "workspace"
@@ -112,7 +117,7 @@ def gateway(evidence):
     config.write_text(
         f'gateway_port: {port}\ngateway_bind_host: 127.0.0.1\ngateway_worker_process_count: 0\n'
         'enable_self_learning: false\nenable_plugins: false\nbusiness_spaces_enabled: false\n'
-        'enable_tools: false\n'
+        'enable_tools: false\ngateway_user_inflight_limit: 1\n'
         f'my_agent_home: {agent_home}\n'
     )
     import agent_py_agent
@@ -156,8 +161,9 @@ def gateway(evidence):
         _event(evidence, event="ready", health=health, port=port, state=path)
         yield process, env, workspace, path, effective
         if process.poll() is None:
-            assert _signal_and_wait(process, evidence, signal.SIGTERM) == 0
-        _assert_gateway_drained(path, evidence)
+            assert _signal_and_wait(process, evidence, signal.SIGTERM) == (0 if expected_drain else 2)
+        if expected_drain:
+            _assert_gateway_drained(path, evidence)
 
 
 def _assert_gateway_drained(path, evidence):
@@ -432,7 +438,8 @@ def test_original_create_subagents_over_mixed_owner_roots(evidence):
     assert all(path.is_file() for path in legacy_paths)
 
 
-def test_gateway_term_with_real_inflight_request(gateway, evidence):
+@pytest.mark.parametrize("expected_drain", [True, False], ids=["timely", "past_budget"])
+def test_gateway_term_with_real_inflight_request(gateway, evidence, expected_drain):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Event, Thread
     from uuid import uuid4
@@ -447,12 +454,14 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
     user_text = "HC65 test: return the isolated response."
     response_text = "isolated reply"
     generations = []
+    unexpected = []
 
     class HeldModelResponse(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             user_messages = [item.get("content") for item in request.get("messages", []) if item.get("role") == "user"]
             if self.path != "/v1/chat/completions" or not any(user_text in str(text) for text in user_messages):
+                unexpected.append(self.path)
                 _event(evidence, event="unexpected_model_request", path=self.path, purpose="non_user_generation")
                 self.send_error(422)
                 return
@@ -510,9 +519,30 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             }, timeout=5)
             _event(evidence, event="ask", http_status=status, reply=reply)
             assert status in (200, 202)
-            assert entered.wait(10), reply
+            assert entered.wait(20), reply
             assert not delivered.is_set()
-            _event(evidence, event="inflight_before_signal", request_id=reply.get("request_id"))
+            request_id = reply["request_id"]
+            assert request_id and Path(request_id).name == request_id
+            service = state_path.parent
+            processing = service / "requests" / "processing" / f"{request_id}.json"
+            identity_fields = ("id", "execution_attempt_id", "lease_epoch", "lease_owner")
+            before = json.loads(processing.read_text())
+            assert all(before.get(key) for key in identity_fields)
+            _event(evidence, event="inflight_before_signal", request_id=request_id,
+                   claim={key: before[key] for key in identity_fields})
+            queued = None
+            if not expected_drain:
+                queued_status, queued_reply = agent.post_gateway_json("/ask", {
+                    "goal": "HC65 test: queued text must not enter provider.",
+                    "conversation_id": session,
+                    "workspace": {"cwd": str(root), "roots": [str(root)]},
+                }, timeout=5)
+                queued_id = queued_reply.get("request_id")
+                _event(evidence, event="ask_queued_before_stop", http_status=queued_status, reply=queued_reply)
+                assert queued_status == 202 and queued_id and Path(queued_id).name == queued_id
+                assert queued_id != request_id
+                queued = service / "requests" / "pending" / f"{queued_id}.json"
+                assert queued.is_file()
 
             def release_response():
                 stop_request = state_path.with_name("gateway_stop.request")
@@ -528,16 +558,31 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
 
                 mark = _wait_until(observed_signal, timeout=2)
                 _event(evidence, event="gateway_signal_observed", signal=mark)
-                # 等原 Gateway 主循环有机会消费停止标记，避免仅测到信号处理前已经返回的调用。
-                time.sleep(0.30)
-                _event(evidence, event="local_model_released", released_at=time.time())
-                delivered.set()
+                if expected_drain:
+                    # 等原 Gateway 主循环有机会消费停止标记，避免仅测到信号处理前已经返回的调用。
+                    time.sleep(0.30)
+                    _event(evidence, event="local_model_released", released_at=time.time())
+                    delivered.set()
 
-            assert _signal_and_wait(process, evidence, signal.SIGTERM, after_signal=release_response) == 0
-            request_id = reply["request_id"]
-            assert request_id and Path(request_id).name == request_id
-            terminal = state_path.parent / "requests" / "terminal" / f"{request_id}.json"
-            response = state_path.parent / "responses" / f"{request_id}.json"
+            code = _signal_and_wait(process, evidence, signal.SIGTERM, after_signal=release_response)
+            terminal = service / "requests" / "terminal" / f"{request_id}.json"
+            response = service / "responses" / f"{request_id}.json"
+            if not expected_drain:
+                state = json.loads(state_path.read_text())
+                durable = json.loads(processing.read_text()) if processing.is_file() else None
+                queued_after = json.loads(queued.read_text()) if queued.is_file() else None
+                _event(evidence, event="inflight_unsettled", request_id=request_id, state=state,
+                       durable=durable, queued=queued_after, terminal_exists=terminal.is_file(),
+                       response_exists=response.is_file(), unexpected_provider_requests=unexpected)
+                assert code == 2 and not delivered.is_set()
+                _assert_owned_drain_expiry(state, durable, before, identity_fields)
+                assert not terminal.exists() and not response.exists()
+                assert not terminal_confirmation_path(terminal).exists()
+                assert queued_after and queued_after["id"] == queued.stem
+                assert not queued_after.get("execution_attempt_id") and not queued_after.get("started_at")
+                assert generations == ["hc65-transport-fixture"] and not unexpected
+                return
+            assert code == 0
             confirmation_path = terminal_confirmation_path(terminal)
             assert terminal.is_file() and response.is_file() and confirmation_path.is_file()
             canonical = json.loads(terminal.read_text())
@@ -557,3 +602,19 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             server.shutdown()
             serving.join(timeout=5)
             assert not serving.is_alive()
+
+
+def _assert_owned_drain_expiry(state, durable, before, identity_fields):
+    assert state["status"] == "failed" and state["error_code"] == "GATEWAY_DRAIN_INCOMPLETE"
+    assert state["termination_kind"] == "drain_incomplete" and state["exit_code"] == 2
+    cleanup = state["cleanup_result"]
+    assert cleanup["drain_complete"] is False
+    assert durable["status"] == "processing" and not durable.get("cancel_requested")
+    assert all(durable[key] == before[key] for key in identity_fields)
+    assert any(
+        ref.get("ref") == before["id"]
+        and ref.get("execution_attempt_id") == before["execution_attempt_id"]
+        and ref.get("lease_epoch") == before["lease_epoch"]
+        and ref.get("side_effect_state") == "unknown"
+        for ref in cleanup["unresolved_operation_refs"]
+    ), cleanup
