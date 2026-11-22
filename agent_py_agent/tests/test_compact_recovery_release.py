@@ -18,6 +18,7 @@ from agent_py_agent.agent.conversation.compact_checkpoint import committed_compa
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.model_request_selection import _HOST
+from agent_py_agent.tests.test_background_compact_recovery import _http_with_live_summary
 from agent_py_agent.tests.test_compact_native_ir_recovery import _native_ir_attempt
 from agent_py_agent.tests.test_gateway_compact_recovery import _history_request
 from agent_py_agent.tests.test_gateway_model_adoption import fake_http
@@ -171,7 +172,7 @@ def test_background_recovery_closeout_never_reads_released_history(tmp_path, mon
     agent, store, thread, execution, sink, history, params, context, _recorded = _native_ir_attempt(
         tmp_path, monkeypatch, backend="anthropic_compatible", full_result="FULL-CONTENT-" + "y" * 5_000,
     )
-    reads, released, summaries = [], [], []
+    reads, released, summaries, candidates = [], [], [], []
     original_project = recovery_core._project_mixed_recovery_material
     original_summary = active_turn_compact._active_turn_replacement_summary
     original_ceiling = compact._compact_request_input_ceiling
@@ -188,8 +189,11 @@ def test_background_recovery_closeout_never_reads_released_history(tmp_path, mon
             in_summary = False
 
     def project(*args):
-        if failure == "cancel" and args[1].is_candidate:
-            raise InterruptedError("测试取消原生IR候选")
+        if args[1].is_candidate:
+            assert summaries, "只有辅助模型完成交接后才进入候选投影"
+            candidates.append(True)
+            if failure == "cancel":
+                raise InterruptedError("测试取消原生IR候选")
         return original_project(*args)
 
     def on_http(wire, _number):
@@ -203,13 +207,21 @@ def test_background_recovery_closeout_never_reads_released_history(tmp_path, mon
     if failure == "too_large":
         monkeypatch.setattr(compact, "_compact_request_input_ceiling",
                             lambda *args: 1 if summaries else original_ceiling(*args))
-    _http(monkeypatch, backend="anthropic_compatible", on_business=on_http)
+    # 普通回答会在六段交接校验时失败，尚不能进入本用例的候选投影取消点。
+    _http_with_live_summary(
+        monkeypatch, backend="anthropic_compatible", on_business=on_http, is_summary=lambda: in_summary,
+    )
     expected = InterruptedError if failure == "cancel" else ConversationCompactError
-    with pytest.raises(expected):
+    with pytest.raises(expected) as caught:
         background_execution._run_background_recovery_attempt(
             execution, "继续核对完整工具结果", params, history, context, recovering=True, activity_sink=sink,
         )
+    assert len(summaries) == 1 and candidates
     assert released == [True] and reads == []
+    if failure == "cancel":
+        assert str(caught.value) == "测试取消原生IR候选"
+    else:
+        assert caught.value.code == "COMPACT_CANDIDATE_TOO_LARGE"
     assert store.threads.require(thread.thread_id).compact_generation == 0
 
 
