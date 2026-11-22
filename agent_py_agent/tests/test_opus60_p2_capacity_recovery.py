@@ -164,7 +164,7 @@ def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
     managers = [agent.subagents for agent in agents]
     assert sorted(result.ok for result in results) == [False, True], [result.output[:200] for result in results]
     refused = next(result for result in results if not result.ok)
-    assert refused.error_code == "SUBAGENT_CAPACITY_EXCEEDED" and refused.effect_outcome == "not_started"
+    assert refused.error_code == "SUBAGENT_CAPACITY_EXCEEDED" and refused.effect_outcome == "not_started", refused.output
     assert _active(*managers) == 3
     # 锁内原容量检查不重复计入本批自己的预留：上限内的下一批照常放行，满额后拒绝
     loser = results.index(refused)
