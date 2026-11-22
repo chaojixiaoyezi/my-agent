@@ -17,6 +17,7 @@ tests, and runtime entrypoints all target the same command surface.
 import argparse
 import faulthandler
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -625,7 +626,7 @@ class _StateOwnedElsewhere(Exception):
 
 # LLM: 原state文件事务内比较本代身份；迟到终态只被拒绝，不触碰新代状态或发完成事件。
 # 函数用途: 用原代次引用保护生命周期末写，兼容无context的旧调用。
-def _commit_gateway_state(paths, payload: dict, *, context=None, pid=None, replace=False) -> bool:
+def _commit_gateway_state(paths, payload: dict, *, context=None, pid=None, replace=False, drain_proof=None) -> bool:
     from ..agent.gateway_parts.gateway_state_bounds import (
         GATEWAY_STATE_WRITE_MAX_BYTES,
         GatewayStateOversized,
@@ -642,8 +643,16 @@ def _commit_gateway_state(paths, payload: dict, *, context=None, pid=None, repla
             started = float(context.process_started_at or 0)
             if started and current.get("started_at") and float(current["started_at"]) != started:
                 raise _StateOwnedElsewhere
-        # GW-18/C1：最终合并结果按 16 KiB 写预算核对；拒绝或非本代都在 updater 内抛出，原文件逐字节保留、缺失时不新建。
-        return fit_or_refuse({**({} if replace else current), **payload})
+        # GW-18/C1：合并结果先核紧凑状态预算；证明只由通过同代校验的原写者发布。
+        fitted = fit_or_refuse({**({} if replace else current), **payload})
+        if drain_proof is not None:
+            try:
+                write_json_file_atomic(paths.root / _GATEWAY_DRAIN_PROOF_NAME, drain_proof, durability="state")
+            except (OSError, RuntimeError, ValueError) as exc:
+                # 写者可能已经重命名文件。未确证同步时只公布失败事实，不让读者把残存文件当确认。
+                payload["drain_proof"] = {"status": "write_unconfirmed", "error_type": type(exc).__name__}
+                fitted["drain_proof"] = payload["drain_proof"]
+        return fitted
     try:
         update_json_file_atomic(paths.state, update)
     except _StateOwnedElsewhere:
@@ -812,10 +821,8 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         request.http_server.stop()
     alive_threads = _join_gateway_loops(request)
     background_blockers = background.wait() if background is not None else []
-    from ..agent.conversation.background_shutdown import model_shutdown_blockers
-
-    background_blockers.extend(model_shutdown_blockers())
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
+    from ..agent.conversation.background_shutdown import model_shutdown_blockers
     from ..agent.gateway_parts.request_worker import admission
 
     foreground_refs = host_stop.foreground_blockers() if natural_drain else []
@@ -827,9 +834,11 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         if natural_drain:
             unidentified_ref["side_effect_state"] = "unknown"
         unresolved_refs.append(unidentified_ref)
-    # 先核对原物理执行职责，再关模型账本准入；账本结清不能代替执行结束证明。
+    # 先核原前台、后台及工具职责。逻辑账结清后仍保留物理模型 handle，继续作为排空阻塞。
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
     interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
+    background_blockers.extend(model_shutdown_blockers())
+    drain_complete = drain_complete and not background_blockers
     host_shutdown_executors = _mark_host_shutdown_executors(request)
     surviving_background_sessions = _record_surviving_background_sessions(request)
     _flush_decision_reach_counts(request)
@@ -853,6 +862,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         "pid": request.pid,
         "termination_status": request.termination_status,
         "termination_reason": request.termination_reason,
+        "shutdown_mode": "host_drain" if natural_drain else "cancel_active",
         "drain_complete": drain_complete,
         "alive_threads": alive_threads,
         "background_blockers": background_blockers,
@@ -1320,6 +1330,9 @@ def _gateway_termination_identity_fields(paths: GatewayPaths, context: GatewayRu
     return fields
 
 
+_GATEWAY_DRAIN_PROOF_NAME = "gateway_drain_incomplete.json"
+
+
 # LLM: 只原子更新既有state的排空失败事实，不以文件截断制造Supervisor假身份错误。
 # 函数用途: 保留未退出线程诊断并发布排空未完成终态。
 def _record_gateway_drain_failure(
@@ -1343,7 +1356,33 @@ def _record_gateway_drain_failure(
         "updated_at": time.time(),
         "exit_code": 2,
     }
-    if _commit_gateway_state(paths, payload, context=context, pid=pid):
+    drain_proof = None
+    if context is not None and cleanup.get("shutdown_mode") == "host_drain":
+        from ..agent.common.json_io import serialize_private_json_no_newline
+        from ..agent.gateway_parts.gateway_state_bounds import refs_digest
+
+        unresolved = list(cleanup.get("unresolved_operation_refs") or [])
+        background = list(cleanup.get("background_blockers") or [])
+        digest = refs_digest([*unresolved, *background])
+        drain_proof = {
+            "schema_version": "gateway_drain_incomplete.v1",
+            "pid": pid,
+            "process_identity": dict(context.process_identity),
+            "process_started_at": context.process_started_at,
+            "side_effect_state": "unknown",
+            "unresolved_operation_refs": unresolved,
+            "background_blockers": background,
+            "alive_threads": payload["alive_threads"],
+            "refs_digest": digest,
+            "observed_at": payload["updated_at"],
+        }
+        serialized = serialize_private_json_no_newline(drain_proof, sort_keys=True).encode("utf-8")
+        # 挂在 state 上的是本代最后一次观察，不影响原 processing 领取和恢复记录的所有权。
+        payload["drain_proof"] = {
+            "status": "durable", "ref": _GATEWAY_DRAIN_PROOF_NAME, "refs_digest": digest,
+            "sha256": hashlib.sha256(serialized).hexdigest(),
+        }
+    if _commit_gateway_state(paths, payload, context=context, pid=pid, drain_proof=drain_proof):
         log_gateway_event(agent, "gateway_run_failed", payload)
 
 
