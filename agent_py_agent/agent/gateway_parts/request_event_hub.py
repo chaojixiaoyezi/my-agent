@@ -514,6 +514,60 @@ def unbind_hub(paths, hub: RequestEventHub) -> None:
                 del _registry[key]
 
 
+# 只登记活跃的等待者。事件回放环关闭时，本地单次唤醒仍可工作。
+_request_wakes = tuple({} for _ in range(_SCOPE_LOCK_COUNT))
+_request_wake_locks = tuple(threading.Lock() for _ in _request_wakes)
+
+
+def _request_wake_key(paths, request_id):
+    key = (_root_key(paths), request_id)
+    index = hash(key) % _SCOPE_LOCK_COUNT
+    return key, _request_wakes[index], _request_wake_locks[index]
+
+
+def subscribe_request_wake(paths, request_id, wake, *, kinds):
+    """登记纯提示回调并返回幂等撤销。调用方负责重读原持久事务。"""
+    key, subscribers, lock = _request_wake_key(paths, request_id)
+    registration = object()
+    with lock:
+        subscribers.setdefault(key, {})[registration] = (frozenset(kinds), wake)
+
+    def unsubscribe():
+        with lock:
+            current = subscribers.get(key)
+            if current is not None:
+                current.pop(registration, None)
+                if not current:
+                    del subscribers[key]
+
+    return unsubscribe
+
+
+def publish_request_wake(paths, request_id, kind):
+    """发表原事务已提交的提示，回调失败不影响原事务或其余消费者。"""
+    try:
+        key, subscribers, lock = _request_wake_key(paths, request_id)
+        with lock:
+            callbacks = tuple(wake for kinds, wake in subscribers.get(key, {}).values() if kind in kinds)
+        for wake in callbacks:
+            try:
+                wake()
+            except Exception:
+                continue
+    except Exception:
+        return
+
+
+def _reset_request_wakes_after_fork():
+    global _request_wakes, _request_wake_locks
+    _request_wakes = tuple({} for _ in range(_SCOPE_LOCK_COUNT))
+    _request_wake_locks = tuple(threading.Lock() for _ in _request_wakes)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_request_wakes_after_fork)
+
+
 # LLM: Publish post-write hints only; never inspect request contents.
 # 函数用途: 请求写入成功后，通知该请求的订阅者和调度订阅者。
 def notify_request_written(paths, request_path) -> None:
@@ -531,6 +585,8 @@ def notify_request_written(paths, request_path) -> None:
 # LLM: Only trusted post-commit callers pass frozen payloads; owner hints are bounded, non-authoritative and never expose paths/content in events.
 # 函数用途: 持久提交后按请求和冻结owner唤醒读者；缺失提示仍由磁盘兜底，不决定完成或投递。
 def notify_committed(paths, request_id: str, kind: str, *, payload=None, ref=None) -> None:
+    if kind in {"input", "cancel"}:
+        publish_request_wake(paths, request_id, kind)
     hub = hub_for_paths(paths)
     if hub is None:
         return
