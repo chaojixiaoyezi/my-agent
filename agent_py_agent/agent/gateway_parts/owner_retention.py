@@ -845,20 +845,24 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_loc
         raise DataCorruptionError('gateway_archive_unindexed_segment_conflict')
     if existing is None:
         write_bytes_atomic_beneath(paths.root, parts, bytes(encoded))
-    # 先打开上一个已发表的定位覆盖；下一代 manifest 出现后，读口随即能区分 pending。
-    connection = _receipt_index(paths, writable=True)
+    # 新版发表见证需要保留上一代 locator；未启用时保持原旧格式的先 manifest、后 locator 顺序。
+    witnessed = certify_locator or partition_time is not None or 'partition_ranges' in manifest
+    connection = _receipt_index(paths, writable=True) if witnessed else None
     try:
         manifest['segment_count'] = manifest.get('segment_count', 0) + 1
         manifest['last_segment'] = {'name': segment, 'bytes': len(encoded), 'records': len(index_rows),
                                    'sha256': hashlib.sha256(encoded).hexdigest()}
-        if certify_locator or partition_time is not None or 'partition_ranges' in manifest:
+        if witnessed:
             manifest['last_segment']['locator_path'] = index_rows[0][0]
         manifest['next_seq'] = sequence + 1
         write_bytes_atomic_beneath(paths.root, ('archive', manifest_path.name), json.dumps(manifest, sort_keys=True).encode())
+        if connection is None:
+            connection = _receipt_index(paths, writable=True)
         with connection:
             connection.executemany('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?)', index_rows)
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
