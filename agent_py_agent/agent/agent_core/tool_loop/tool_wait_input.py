@@ -318,13 +318,17 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
     reply = input_reply or reply_to_pending_input
     failed = False
     input_error = None
-    signals = _ToolWaitSignals(input_enabled=enabled(request))
+    input_enabled = enabled(request)
+    signals = _ToolWaitSignals(input_enabled=input_enabled)
     try:
+        if not park and not input_enabled:
+            # 同步关闭输入答复时，原 finally 直接 join 每项物理句柄。
+            return [future.result() for future in futures]
         physical = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
         physical.notify_when_ready(signals.set)
         token = getattr(request.params, "cancellation_token", None)
         with ExitStack() as inputs:
-            if enabled(request) and not physical.exited():
+            if input_enabled and not physical.exited():
                 _subscribe_input_sources(inputs, request, signals, token)
             while not physical.exited():
                 wait = ToolWaitGroup(physical, signals)
