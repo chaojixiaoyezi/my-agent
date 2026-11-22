@@ -152,7 +152,7 @@ def test_public_lookup_waits_for_inflight_append_witness(tmp_path, monkeypatch, 
     assert done.wait(10)
     assert indexes.ready((str(tmp_path), str(path)))
 
-    bytes_written, release = threading.Event(), threading.Event()
+    bytes_written, release, published = (threading.Event() for _ in range(3))
     original_publish = writer._publish_append_witness
     original_open = reader._ArtifactIndexSource.open_append_witness
 
@@ -160,12 +160,14 @@ def test_public_lookup_waits_for_inflight_append_witness(tmp_path, monkeypatch, 
         bytes_written.set()
         assert release.wait(10)
         original_publish(*args)
+        published.set()
 
     def observe_witness(source):
         try:
             return original_open(source)
         finally:
             release.set()
+            assert published.wait(10)
 
     monkeypatch.setattr(writer, "_publish_append_witness", hold_witness)
     monkeypatch.setattr(reader._ArtifactIndexSource, "open_append_witness", observe_witness)
