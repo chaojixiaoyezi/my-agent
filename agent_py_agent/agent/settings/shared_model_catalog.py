@@ -126,6 +126,11 @@ def resolve_shared_model(home: object, profile_id: str, *, capability: str = "ag
     return resolved_model(data, shared_profile_key(profile_id), capability=capability, require_enabled=require_enabled)
 
 
+def shared_model_provider_id(home: object, profile_id: str) -> str:
+    data, _ = _shared_source(home, profile_id)
+    return data["profiles"][shared_profile_key(profile_id)]["provider_id"]
+
+
 # LLM: 公开投影不带代次、其他私有模型或凭据；旧发布目录只读，不触发初始化或改变原 available 语义。
 # 函数用途: 给模型选择框补充已开放选项，已删除来源不再展示。
 def public_shared_profiles(home: object) -> list[dict]:

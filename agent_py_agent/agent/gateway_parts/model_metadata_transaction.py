@@ -116,7 +116,12 @@ def scoped_model_host(source, scope):
 # LLM: 原settings目录/选择CAS是唯一写者；整个同步非网络操作在原source门内，字段和权限仍由原validator处理。
 # 函数用途: 为冷菜单与文字控制执行同一个原模型操作。
 def model_operation(source, host, operation, payload, thread_id):
-    return source.perform(lambda: execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=False))
+    from .model_profile_service import scoped_model_operation
+
+    return source.perform(lambda: scoped_model_operation(
+        host, operation, payload, thread_id, source._model_scope, blocking=False,
+        execute=execute_model_profile_operation,
+    ))
 
 
 # LLM: capability来源只用原constructor root/override，不从ownerhome猜；没有实际来源立即拒绝，不把缺省None当授权。

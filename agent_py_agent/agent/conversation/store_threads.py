@@ -454,17 +454,20 @@ class ThreadStore:
                          expected_revision: int | None = None) -> ConversationThread:
         return _switch_thread_workspace(self, thread_id, workspace_dir, expected_revision=expected_revision)
 
+    def channel_transition(self, *, channel: str, channel_conversation_id: str, channel_user_id: str,
+                           blocking: bool = True):
+        """复用同一通道的原建档和继任锁，调用方可在锁内重新解析绑定。"""
+        identity = _binding_key(channel, channel_conversation_id, channel_user_id)
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        return locked_file_transition(self.storage.threads_dir / f".channel-{digest}", blocking=blocking)
+
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 通道绑定的查找与创建共用短事务锁；不能与单文件索引锁同路径，不锁模型执行或串行不同会话。
     # 函数用途: 两个窗口首次同时打开同一 session 时只生成一个 thread，避免之后模型选择和消息各走一份。
     def get_or_create(self, request: dict, *, blocking: bool = True) -> ConversationThread:
-        identity = _binding_key(
-            request.get("channel", ""),
-            request.get("channel_conversation_id", ""),
-            request.get("channel_user_id", ""),
-        )
-        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-        with locked_file_transition(self.storage.threads_dir / f".channel-{digest}", **({} if blocking else {"blocking": False})):
+        with self.channel_transition(channel=request.get("channel", ""),
+                                     channel_conversation_id=request.get("channel_conversation_id", ""),
+                                     channel_user_id=request.get("channel_user_id", ""), blocking=blocking):
             thread = _get_or_create_bound_thread(self, request, **({} if blocking else {"blocking": False}))
             return self.adopt_verbose_default(thread, request, blocking=blocking)
 
@@ -1238,9 +1241,8 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
     if (bindings and selected is None) or selected is not None and selected not in bindings:
         raise ValueError("THREAD_SUCCESSOR_CHANNEL_AMBIGUOUS")
     scope = [selected.channel, selected.channel_user_id, selected.channel_conversation_id] if selected else ["", "", ""]
-    digest = hashlib.sha256(_binding_key(scope[0], scope[2], scope[1]).encode()).hexdigest()
     created, created_written = None, False
-    with locked_file_transition(threads.storage.threads_dir / f".channel-{digest}"), ExitStack() as activity_locks:
+    with threads.channel_transition(channel=scope[0], channel_conversation_id=scope[2], channel_user_id=scope[1]), ExitStack() as activity_locks:
         # LLM: updater只由原文件锁调用；重复提交不分叉，偏好取同锁最新值，旧运行索引完整保留。
         # 函数用途: 准备新记录，并把前后关系与旧视图归档一起写入原线程的单次提交。
         def apply(latest):
