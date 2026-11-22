@@ -617,9 +617,7 @@ class SessionListIndex:
             if not self.path.is_file():
                 return pages
             source = _stamp(self.root)
-            with readonly_sqlite_connection(self.path, blocking=False) as conn:
-                if self._projection_header()[18:20] != b"\x01\x01":
-                    return pages
+            with readonly_sqlite_connection(self.path, blocking=False, stable_wal_snapshot=True) as conn:
                 conn.row_factory = sqlite3.Row
                 ticks_left = max(64, len(keys) * (limit + 1))
                 def meter():

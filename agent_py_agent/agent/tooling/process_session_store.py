@@ -856,15 +856,20 @@ class ProcessSessionStore:
             raise ValueError("invalid process list page scope, cursor or limit")
         scope = process_list_scope_key(asdict(access_scope))
         key = (str(self.root), "page", scope, cursor, limit)
+        deadline = time.monotonic() + _PROCESS_SESSION_SCAN_BASE_MS / 1000
+
+        def unavailable(reason):
+            return ProcessSessionPage([], self._incomplete_list(reason)[1], cursor)
+
         result = self._bounded_list_read(
             key,
-            lambda: self._read_list_page(access_scope, scope, limit, cursor),
-            time.monotonic() + _PROCESS_SESSION_SCAN_BASE_MS / 1000,
-            lambda reason: ProcessSessionPage([], self._incomplete_list(reason)[1]),
+            lambda: self._read_list_page(access_scope, scope, limit, cursor, deadline),
+            deadline,
+            unavailable,
         )
         return deepcopy(result)
 
-    def _read_list_page(self, access_scope, scope, limit, cursor) -> ProcessSessionPage:
+    def _read_list_page(self, access_scope, scope, limit, cursor, deadline) -> ProcessSessionPage:
         try:
             try:
                 stamp = _process_list_stamp(self.root)
@@ -872,16 +877,29 @@ class ProcessSessionStore:
                 return ProcessSessionPage([], [])
             _raise_if_process_redo_pending(self.root)
             try:
-                rows, next_cursor = read_process_list_page(self.root, scope, stamp, cursor, limit)
+                rows, next_cursor, generation = read_process_list_page(
+                    self.root, scope, stamp, cursor, limit, include_generation=True
+                )
             except FileNotFoundError as exc:
                 raise ProcessSessionScanIncomplete("projection_uninitialized") from exc
             except ProcessListProjectionUnavailable as exc:
                 raise ProcessSessionScanIncomplete(exc.reason) from exc
             except sqlite3.Error as exc:
                 raise ProcessSessionScanIncomplete(f"projection_{type(exc).__name__}") from exc
+            except ValueError as exc:
+                if cursor:
+                    raise ProcessSessionScanIncomplete("cursor_invalid") from exc
+                raise
             records = []
             errors = []
+            last_examined = ""
             for session_id, digest in rows:
+                # 留少量时间给原目录/redo末检；预算用完只交接已扫描的前缀。
+                if time.monotonic() >= deadline - 0.01:
+                    errors.extend(self._incomplete_list("deadline")[1])
+                    next_cursor = f"{generation}:{last_examined}" if last_examined else cursor
+                    break
+                last_examined = session_id
                 try:
                     name = f"{validate_session_id(session_id)}.json"
                     raw = read_bytes_beneath(
@@ -905,7 +923,9 @@ class ProcessSessionStore:
                 raise ProcessSessionScanIncomplete("directory_changed")
             return ProcessSessionPage(records, errors, next_cursor)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            return ProcessSessionPage([], [process_session_error_report(exc, "process_session_store.page", path=self.root)])
+            error = process_session_error_report(exc, "process_session_store.page", path=self.root)
+            invalid_cursor = isinstance(exc, ProcessSessionScanIncomplete) and exc.reason.startswith("cursor_")
+            return ProcessSessionPage([], [error], "" if invalid_cursor or isinstance(exc, ValueError) else cursor)
 
     # LLM: 先取完整未过滤快照，再在存储层筛选并只复制命中；空规范目标{}不欠通知，错误不被过滤。
     # 函数用途: 提供完成协调专用查询，避免每tick深拷贝全部历史记录。
@@ -1107,6 +1127,8 @@ def process_session_error_report(
             action = "用相同访问范围从第一页重新读取，不传旧 cursor。"
         elif exc.reason.startswith("projection_"):
             action = "通过原 session_id 查看单条状态，待原会话写入或后台维护重新发布摘要后刷新列表。"
+        elif exc.reason == "deadline":
+            action = "用本次返回的 next_cursor 续读；若该字段为空，使用同一访问范围重新读取第一页。"
         else:
             action = "通过已知的会话 ID 查询单条状态，或等原读操作结束后刷新列表。"
         report.update(

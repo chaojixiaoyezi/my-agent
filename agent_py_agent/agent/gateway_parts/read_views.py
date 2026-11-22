@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
+from ..common.nofollow_fs import read_bytes_beneath
+
 # 首次读取（无快照也无导出）时最多等待首个发布的秒数，超过即返回 initializing。
 READ_VIEW_FIRST_WAIT_SECONDS = 0.05
 # 写者自己随后的读最多等其写入被发布的秒数（读己之写）；超过仍返回旧快照。
@@ -463,15 +465,18 @@ class ReadView:
         if path is None:
             return
         try:
-            with path.open('rb') as stream:
-                payload = json.loads(stream.read(READ_VIEW_OWNER_MAX_BYTES + 4096))
+            maximum = READ_VIEW_EXPORT_OWNER_MAX_BYTES if entry.owner else READ_VIEW_EXPORT_MAX_BYTES
+            raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=maximum + 4096)
+            if raw is None:
+                return
+            payload = json.loads(raw)
             if not isinstance(payload, dict) or payload.get("view") != self.name or payload.get("scope") != entry.key:
                 return
             encoded = json.dumps(payload["data"], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             published_at = float(payload["published_at"])
             if not math.isfinite(published_at) or published_at < 0:
                 return
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return
         with self._published:
             if entry.snapshot is not None or self._scopes.get(entry.key) is not entry:

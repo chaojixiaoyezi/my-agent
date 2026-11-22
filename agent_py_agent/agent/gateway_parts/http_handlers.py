@@ -21,6 +21,7 @@ or queue writes so their syntax never reaches transcript or model execution.
 
 import hashlib
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -348,9 +349,11 @@ def handle_status(handler, server) -> None:
     view, scope = _status_counts_view(server), str(paths.root)
 
     def build_counts():
-        if None in counts_stamp():
+        before = counts_stamp()
+        if None in before:
             return {}, "unavailable"
-        return gateway_request_counts(paths, include_archives=False), "complete"
+        counts = gateway_request_counts(paths, include_archives=False)
+        return counts, "complete" if counts_stamp() == before else "partial"
 
     def counts_stamp():
         return directory_stamp(paths.inbox, paths.processing)
@@ -502,12 +505,16 @@ def handle_input_status(handler, server) -> None:
         handler._send_json(400, {"error": "invalid request id"})
         return
     try:
-        receipt = read_gateway_input_receipt(server.paths, request_id)
-    except DataCorruptionError:
-        handler._send_json(
-            503,
-            {"error": "input delivery status is unavailable", "request_id": request_id},
-        )
+        receipt = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
+    except (OSError, sqlite3.Error, DataCorruptionError) as exc:
+        handler._send_json(503, {
+            "error": "输入回执暂时无法核验。",
+            "error_code": "INPUT_STATUS_UNAVAILABLE",
+            "reason": getattr(exc, "reason_code", None) or type(exc).__name__,
+            "request_id": request_id,
+            "effect_outcome": "not_started",
+            "next_action": "通过原 request_id 重读输入状态。",
+        })
         return
     if receipt is None:
         handler._send_json(404, _denial_body(handler, {"error": "not found", "request_id": request_id}))
@@ -2339,6 +2346,27 @@ def _resolve_gateway_notice_thread(store: object, scope: GatewayControlScope) ->
     return thread
 
 
+def _notice_view_errors(messages_ok, activity=None):
+    """按已知子视图覆盖报告错误，保留其它已核对结果及游标。"""
+    views = [] if messages_ok else ["messages"]
+    if activity is not None:
+        for view, field in (
+            ("active_tasks", "active_task_projection_ok"),
+            ("goal", "goal_projection_ok"),
+            ("subagents", "subagent_projection_ok"),
+            ("task_progress", "task_progress_projection_ok"),
+            ("context_usage", "context_usage_projection_ok"),
+        ):
+            if activity.get(field) is False:
+                views.append(view)
+    return [{
+        "view": view,
+        "error_code": "NOTICE_VIEW_UNAVAILABLE",
+        "effect_outcome": "not_started",
+        "next_action": "使用同一会话和该视图上次有效的游标重读。",
+    } for view in views]
+
+
 # LLM: 规范线程持有任务候选，每个类型化任务链接负责自己的生命周期。响应从规范run添加有界直属子任务显示投影；
 # 通知及投影都不能创建任务状态、授权工作、重试或决定完成。进程流身份和事件序列共同回显，与持久消息字节游标独立。
 # 函数用途: 投影线程身份、正文与执行绑定及独立失败原因；消息页失败不伪报绑定失信，轮询不初始化owner。
@@ -2438,6 +2466,7 @@ def read_gateway_client_notices(
     payload = {
         "ok": notices_ok,
         "snapshot_ok": notices_ok,
+        "view_errors": _notice_view_errors(notices_ok, activity_payload),
         "binding_state": "confirmed",
         "failure_kind": "" if notices_ok else "corrupt_or_unknown",
         "thread_id": thread_id,
@@ -2550,6 +2579,7 @@ def _read_cold_owner_notice_projection(
         payload["snapshot_ok"] = False
         payload["failure_kind"] = "corrupt_or_unknown"
         payload["error"] = "notices read failed"
+        payload["view_errors"] = _notice_view_errors(False)
         return payload
     payload["notices"] = notices
     payload["cursor"] = cursor
@@ -2586,6 +2616,7 @@ def _empty_gateway_notice_response(
     payload: dict[str, object] = {
         "ok": bool(ok),
         "snapshot_ok": bool(ok),
+        "view_errors": [],
         "binding_state": binding_state if binding_state is not None else "empty" if ok else "unavailable",
         "failure_kind": failure_kind if failure_kind is not None else "" if ok else "corrupt_or_unknown",
         "thread_id": "",

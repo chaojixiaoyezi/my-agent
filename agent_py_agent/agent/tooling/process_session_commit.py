@@ -234,8 +234,8 @@ def process_list_publication(root: Path) -> tuple[str, str] | None:
 
 
 def read_process_list_page(
-    root: Path, scope_key: str, stamp: str, cursor: str, limit: int,
-) -> tuple[list[tuple[str, str]], str]:
+    root: Path, scope_key: str, stamp: str, cursor: str, limit: int, *, include_generation: bool = False,
+) -> tuple[list[tuple[str, str]], str] | tuple[list[tuple[str, str]], str, str]:
     with _read_process_list_db(root) as connection:
         connection.execute("BEGIN")
         published = connection.execute("SELECT generation, stamp FROM publication LIMIT 1").fetchone()
@@ -261,7 +261,8 @@ def read_process_list_page(
             (scope_key, *boundary, limit + 1),
         ).fetchall()
         next_cursor = f"{generation}:{rows[limit - 1][0]}" if len(rows) > limit else ""
-        return rows[:limit], next_cursor
+        page = rows[:limit], next_cursor
+        return (*page, generation) if include_generation else page
 
 
 class ProcessListProjectionUnavailable(RuntimeError):
