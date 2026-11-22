@@ -199,12 +199,15 @@ def test_one_child_io_error_reads_canonical_and_retries_in_original_window(tmp_p
         assert case.agent.subagents.load(child).capability_requests[0].status == "CLOSED"
 
 
-def test_source_validation_rejection_is_not_io_retry(tmp_path, monkeypatch):
+def test_source_validation_rejection_is_not_io_retry(tmp_path, monkeypatch, capsys):
+    import json
+
     from agent_py_agent.agent.conversation import agent_activity
+    from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import read_terminal_closeout
 
     with coordinated(tmp_path, monkeypatch) as case:
         with coordinator_execution_scope(case.gate, case.claim, case.agent), request_transaction_ports_scope(case.agent):
-            _blocked(case.agent, case.claim.request_id)
+            child, child_request = _blocked(case.agent, case.claim.request_id)
             calls = []
 
             def rejected(*args, **kwargs):
@@ -213,11 +216,32 @@ def test_source_validation_rejection_is_not_io_retry(tmp_path, monkeypatch):
 
             monkeypatch.setattr(agent_activity, "close_parent_capability_requests", rejected)
             before = _fd_count()
-            with pytest.raises(RequestExecutionOutcomeUncertainError):
-                _finish(case)
+            capsys.readouterr()
+            _finish(case)
             assert _fd_count() - before == 0 and calls == [True]
-        proof = read_json_file(case.claim.path)["capability_closeout"]
+
+        prefix = "[gateway-side-effect-error] "
+        (report,) = [json.loads(line.removeprefix(prefix))
+                     for line in capsys.readouterr().err.splitlines() if line.startswith(prefix)]
+        assert report["operation"] == "defer_gateway_terminal_closeout"
+        assert report["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+        assert report["error_type"] == "RequestExecutionOutcomeUncertainError"
+        assert report["phase"] == "release" and report["operation_entered"] is False
+        assert report["recoverable"] is False
+        assert (report["request_id"], report["execution_attempt_id"], report["lease_epoch"], report["lease_owner"]) == (
+            case.claim.request_id, case.claim.execution_attempt_id, case.claim.lease_epoch, case.claim.lease_owner,
+        )
+
+        current = read_json_file(case.claim.path)
+        proof = current["capability_closeout"]
         assert proof["acknowledged"] is False and proof["terminal_response"]["response"] == "original result"
+        intent = read_terminal_closeout(case.paths, current)
+        assert intent is not None and intent[1] == proof["terminal_response"]
+        assert not (case.paths.terminal / case.claim.path.name).exists()
+        assert not (case.paths.responses / case.claim.path.name).exists()
+        assert {req.id: req.status for req in case.agent.subagents.load(child).capability_requests} == {
+            child_request: "OPEN",
+        }
 
 
 def test_actual_worker_issued_source_closes_child_and_preserves_claim(worker):
