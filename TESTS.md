@@ -1,3 +1,9 @@
+## 2026-11-22 启动与旧库存修复的回归入口
+
+启动延迟、PID 复用和父子写入交错见 `test_p0_gateway_birth_readiness.py`。顶层和 Gateway 子命令的状态投影分别由 `test_status_commands.py`、`test_gateway_commands.py` 及 `test_gateway_public_topology.py` 验证。
+
+项目迁移、剩余配额、维护队列和 WAL 分别由 `test_p0_owner_capacity_bounds.py` 与 `test_p0_owner_capacity_maintenance.py` 验证。历史终态补记、业务冲突、隔离和实际结算调用由 `test_p0_legacy_terminal_quarantine.py` 验证。发行验收另外记录现场字节副本的可用性、实际安装的 wheel 标识、双解释器 Gateway 和 TUI 的启动与退出。
+
 ## 2026-11-21 X 高并发集成验收
 
 下表为确认的本地结果。Python 3.14t 使用关闭 GIL 的解释器；重叠候选和节点分别记账。

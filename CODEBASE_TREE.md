@@ -1,3 +1,15 @@
+## 2026-11-22 Gateway 就绪、容量与终态回归
+
+```text
+agent_py_agent/
+|-- cli/local_status_snapshot.py                    # 组装已提交 Gateway、队列、本地存储及子代理看板快照，标明分项覆盖
+`-- tests/
+    |-- test_p0_gateway_birth_readiness.py           # 进程出生、启动交错、重启接班与监督器就绪
+    |-- test_p0_owner_capacity_bounds.py             # 项目容量上界、跨代责任、旧库存与真实预留
+    |-- test_p0_owner_capacity_maintenance.py        # 注册读序、持久翻页、写放大、WAL 和维护线程退出
+    `-- test_p0_legacy_terminal_quarantine.py        # 冻结诊断、版本复验与隔离欠账
+```
+
 ## 2026-11-21 HC65 并发回归入口
 
 与冻结基线 `7b940d827` 相比，集成候选 `07818d3d4` 的生产模块继续沿原路径维护。以下入口记录新增或关键共享的行为回归。
