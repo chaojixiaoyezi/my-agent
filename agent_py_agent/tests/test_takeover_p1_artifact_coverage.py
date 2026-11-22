@@ -241,6 +241,23 @@ def test_prepared_artifact_rechecks_current_directories_and_index(tmp_path, monk
     assert actual["error_code"] == expected
 
 
+def test_prepared_hit_does_not_follow_replaced_parent_alias(tmp_path, monkeypatch):
+    root = tmp_path / "active"
+    indexes, source = _fixture(root, monkeypatch)
+    result = _write(root, "first")
+    request = _requested(root, result["scoped_call_id"])
+    _ready(indexes, root, source, _read(root, request.artifact_ref))
+    prepared = reader.prepare_tool_output_artifact_read(request)
+    assert prepared.primary_binding is not None
+
+    parked = tmp_path / "parked"
+    source.parent.rename(parked)
+    source.parent.symlink_to(parked, target_is_directory=True)
+    actual = reader.read_tool_output_artifact(request, prepared=prepared)
+    assert not actual["ok"]
+    assert not actual["reads_artifact_body"]
+
+
 def test_prepared_absence_reopens_changed_primary_generation(tmp_path, monkeypatch):
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")

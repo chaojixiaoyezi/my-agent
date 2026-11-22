@@ -189,29 +189,49 @@ def test_idle_busy_oldest_does_not_starve_healthy_thread(tmp_path, monkeypatch):
 
 def test_repair_arriving_between_final_prepare_and_append_reloads_context(tmp_path, monkeypatch):
     from contextlib import contextmanager
+
+    from agent_py_agent.agent.gateway_parts import request_context
+
     store = ConversationStore(tmp_path)
     thread = store.threads.create()
     agent = SimpleNamespace(conversation_store=store)
-    conversation = SimpleNamespace(thread_id=thread.thread_id)
+    monkeypatch.setattr(history, 'index_conversation_message', lambda *args: None)
+    conversation = request_context.GatewayConversationContext(
+        thread_id=thread.thread_id, history_revision=store.messages.history_revision(thread.thread_id),
+        history_repair_progress={"verified_read_only": True, "legacy_source_stamp": None})
     original = history.GatewayHistoryLedger.connection
-    with original(history.GatewayHistoryLedger(store)):
-        pass
     injected = False
+
     @contextmanager
-    def interleave(ledger):
+    def interleave(ledger, **kwargs):
         nonlocal injected
-        with original(ledger) as conn:
-            yield conn
         if not injected:
             injected = True
             history._queue_gateway_conversation_repair(agent, {}, conversation,
                 request_id='old', role='assistant', content='old reply')
+        with original(ledger, **kwargs) as conn:
+            yield conn
+
     monkeypatch.setattr(history.GatewayHistoryLedger, 'connection', interleave)
     with pytest.raises(GatewayHistoryPreparationPending) as error:
         history.append_gateway_conversation_message(agent, {}, conversation,
             request_id='new', role='user', content='new', defer_index_pending=True)
-    assert error.value.progressed
-    assert [row.role for row in store.messages.recent(thread.thread_id, limit=10)] == ['assistant']
+    assert injected and error.value.retryable and not error.value.progressed
+    assert store.messages.recent(thread.thread_id, limit=10) == []
+    for _ in range(16):
+        request_context.maintain_gateway_history_repairs(limit=4)
+        if store.messages.recent(thread.thread_id, limit=10):
+            break
+    assert [(row.role, row.content) for row in store.messages.recent(thread.thread_id, limit=10)] == [
+        ('assistant', 'old reply')]
+    verified, cause = request_context._verified_history_progress(store, thread.thread_id)
+    assert verified is not None and not cause
+    reloaded = request_context.GatewayConversationContext(thread_id=thread.thread_id,
+        history_revision=store.messages.history_revision(thread.thread_id), history_repair_progress=verified)
+    assert history.append_gateway_conversation_message(agent, {}, reloaded,
+        request_id='new', role='user', content='new', defer_index_pending=True)
+    assert [(row.role, row.content) for row in store.messages.recent(thread.thread_id, limit=10)] == [
+        ('assistant', 'old reply'), ('user', 'new')]
 
 
 def test_idle_no_work_does_not_create_ledger_or_repair_directory(tmp_path):
