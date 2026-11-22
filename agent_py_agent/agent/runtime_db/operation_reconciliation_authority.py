@@ -7,6 +7,7 @@ import json
 
 from ..local_storage.tool_operations import ToolOperationOwnershipError
 from .operations import OP_UNKNOWN, RUN_STATUS_LEGACY_CREATED, RuntimeConflictError
+from .schema import TOOL_OPERATION_EQUIVALENT_KEYS, TOOL_OPERATION_EQUIVALENT_UNKNOWN
 
 # 历史失败只在存有明确的未知效果时纳入核对，损坏的 JSON 不遮蔽后续行。
 _PENDING_OPERATION_SQL = (
@@ -126,9 +127,9 @@ def assert_operation_request_identity(conn, row, request):
 def equivalent_managed_unknown(conn, agent_run_id, request):
     if request.idempotency_scope != 'operation':
         return None
+    args_hash, scope, namespace = TOOL_OPERATION_EQUIVALENT_KEYS
     return conn.execute(
-        "SELECT o.* FROM tool_operations o WHERE agent_run_id=? AND operation_type=? "
-        f"AND (o.status='UNKNOWN' OR {_PENDING_OPERATION_SQL}) AND CASE WHEN json_valid(outcome_json) THEN "
-        "json_extract(outcome_json, '$.args_hash')=? AND json_extract(outcome_json, '$.idempotency_scope')='operation' "
-        "AND json_extract(outcome_json, '$.idempotency_namespace')=? END ORDER BY created_at,operation_id LIMIT 1",
+        "SELECT * FROM tool_operations WHERE agent_run_id=? AND operation_type=? "
+        f"AND {TOOL_OPERATION_EQUIVALENT_UNKNOWN} AND ({args_hash})=? "
+        f"AND ({scope})='operation' AND ({namespace})=? ORDER BY created_at,operation_id LIMIT 1",
         (agent_run_id, request.tool, request.args_hash, request.idempotency_namespace)).fetchone()
