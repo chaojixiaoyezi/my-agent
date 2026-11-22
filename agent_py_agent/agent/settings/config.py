@@ -343,7 +343,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     gateway_http_max_request_workers: int = field(default=32, metadata={"bounds": (1, 1024), "unit": "个线程", "model_read_only": True})
     gateway_http_max_outstanding_requests: int = field(default=256, metadata={"bounds": (1, None), "range": "≥gateway_http_max_request_workers", "unit": "次", "model_read_only": True})
     gateway_worker_idle_retire_seconds: float = field(
-        default=30.0, kw_only=True, metadata={"bounds": (0.0, 86400.0), "model_read_only": True},
+        default=30.0, kw_only=True, metadata={"bounds": (0.0, 86400.0)},
     )
     gateway_http_control_lane_workers: int = field(default=10, metadata={"bounds": (0, 128), "unit": "个线程"})
     gateway_native_stream_max: int = field(default=128, metadata={"bounds": (0, 4096), "unit": "条流"})
