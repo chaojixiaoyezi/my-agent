@@ -204,10 +204,12 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     import subprocess
     import sys
     import threading
+    from contextlib import ExitStack, contextmanager
+    from pathlib import Path
 
+    from agent_py_agent.agent.common.runtime_gate_registry import SubagentCreationGuardBusy
     from agent_py_agent.agent.gateway_parts import control_service, request_worker
     from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.subagents import manager as managers
     from agent_py_agent.tests.test_v13_w4_conversation_steer_stop import (
         _promote_same_request_without_backfill,
     )
@@ -222,22 +224,26 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     hot = request.getfixturevalue("hot")
     record = _promote_same_request_without_backfill(hot)
     child, _ = _blocked(hot, parent="message")
-    stop_has_cg, finish_at_cg = threading.Event(), threading.Event()
-    original_guard = managers.subagent_creation_guard
+    stop_has_cg, finish_saw_busy = threading.Event(), threading.Event()
+    manager = hot.agent.subagents
+    original_guard = manager.root_creation_guard
     original_fresh = control_service._fresh_stop_runtime_binding
     errors, stopped = [], []
-    from contextlib import contextmanager
 
     @contextmanager
-    def scheduled_guard(workspace):
-        if threading.current_thread().name == "r1-finish":
-            finish_at_cg.set()
-        with original_guard(workspace):
+    def scheduled_guard(root_id, *, blocking=True):
+        with ExitStack() as guard:
+            try:
+                guard.enter_context(original_guard(root_id, blocking=blocking))
+            except SubagentCreationGuardBusy:
+                if threading.current_thread().name == "r1-finish" and root_id == "message" and not blocking:
+                    finish_saw_busy.set()
+                raise
             yield
 
     def scheduled_fresh(*args):
         stop_has_cg.set()
-        assert finish_at_cg.wait(3)
+        assert finish_saw_busy.wait(3), "completion did not observe contention on the original root creation guard"
         return original_fresh(*args)
 
     def stop():
@@ -250,19 +256,22 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     def finish():
         try:
             if concurrent:
-                assert stop_has_cg.wait(3)
+                assert stop_has_cg.wait(3), "stop did not reach runtime binding under the owner creation guard"
             request_worker._finish_claimed_gateway_request(hot.paths, hot.path, "message",
                 {"id": "message", "status": "cancelled", "ok": False, "response": "已停止"},
                 conversation_store=hot.agent.conversation_store, execution_agent=hot.agent)
         except BaseException as error:
             errors.append(error)
 
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
     from agent_py_agent.tests.test_rework_v14_admission_io_recovery import fd_count
 
     gc.collect()
     before = fd_count()
+    before_fds = _fd_snapshot()
     if concurrent:
-        monkeypatch.setattr(managers, "subagent_creation_guard", scheduled_guard)
+        monkeypatch.setattr(manager, "root_creation_guard", scheduled_guard)
         monkeypatch.setattr(control_service, "_fresh_stop_runtime_binding", scheduled_fresh)
         jobs = [threading.Thread(target=stop, name="r1-stop", daemon=True),
                 threading.Thread(target=finish, name="r1-finish", daemon=True)]
@@ -275,6 +284,8 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
         stop()
         finish()
     assert not errors, errors
+    if concurrent:
+        assert finish_saw_busy.is_set()
     assert stopped and stopped[0].ok
     terminal = hot.paths.terminal / "message.json"
     canonical = read_json_file(terminal)
@@ -286,9 +297,14 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     prior = terminal.read_bytes()
     finish()
     assert terminal.read_bytes() == prior
-    # 增长才是泄漏；负差可来自既存描述符正常关闭（CI曾观察到-1）。
+    # 两个工作线程归还后，按本用例的 workspace 退役空闲连接，再核对未过滤的全部 FD。
+    run_index = (Path(manager.workspace) / SubagentRunIndex.filename).absolute()
+    assert sqlite_pool.held_connections_by_db().get(str(run_index), {}).get("in_use", 0) == 0
+    sqlite_pool.invalidate(run_index)
+    assert str(run_index) not in sqlite_pool.held_connections_by_db()
     gc.collect()
     assert fd_count() - before <= 0
+    assert _fd_snapshot() <= before_fds
 
 
 def _fd_snapshot():
