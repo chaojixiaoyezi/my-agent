@@ -196,40 +196,69 @@ def projection_file_stamp(path: Path) -> str:
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
 
+def _recovery_read_failure(reason, detail, *, retryable=False):
+    error = ProjectionReadUnavailableError(
+        f"RECOVERY_PROJECTION_READ_UNAVAILABLE: {reason}: {detail}; effect_outcome=not_started; "
+        "next_action=retry after recovery projection maintenance"
+    )
+    error.reason = reason
+    error.retryable = retryable
+    error.effect_scope = "projection_read"
+    error.effect_outcome = "not_started"
+    return error
+
+
 # LLM: 只保存定位、版本与待核责任；写前登记先于canonical，确认必须在原路径锁内重读权威并按版本CAS。
 # 类用途: 提供终态投影和输入回执的有界keyset队列、目录发现与逐页文件身份审计。
 class RecoveryPendingIndex:
-    # LLM: 每根独立，连接不跨调用保存；表中绝无请求正文或owner/执行能力。
-    # 函数用途: 创建私有恢复投影与仅覆盖pending的查询索引。
+    # 构造只记录位置；明确的 canonical 写前登记才会启动写连接。
     def __init__(self, root: Path, *, blocking: bool = True, deadline: float | None = None,
                  _initial_change: tuple[str, str] | None = None) -> None:
         self.root = Path(root)
         self.blocking, self.deadline = blocking, deadline
         self.path = self.root / "projection_state" / "recovery_pending.sqlite3"
-        with self.connect() as db:
+        if _initial_change is not None:
+            self.begin(*_initial_change)
+
+    @contextmanager
+    def connect(self):
+        """写入和维护沿原独占门初始化；只读入口不进入这里。"""
+        with private_projection_connection(self.path, blocking=self.blocking, deadline=self.deadline) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in {0, 1}:
                 raise ValueError(f"unsupported recovery projection schema version: {version}")
             if version == 0:
                 db.executescript("""
-                CREATE TABLE IF NOT EXISTS entries (
-                    kind TEXT NOT NULL, request_id TEXT NOT NULL, version INTEGER NOT NULL,
-                    pending INTEGER NOT NULL, stamp TEXT NOT NULL,
-                    PRIMARY KEY(kind, request_id));
-                CREATE INDEX IF NOT EXISTS recovery_pending ON entries(kind, request_id)
-                    WHERE pending=1;
-                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT OR IGNORE INTO meta VALUES ('sequence', '0');
-                PRAGMA user_version=1;
-            """)
-            # 写前责任与schema准备共用原一次FULL事务/锁，不为同一变更重新排队。
-            if _initial_change is not None:
-                self._begin(db, *_initial_change)
+                    BEGIN;
+                    CREATE TABLE IF NOT EXISTS entries (
+                        kind TEXT NOT NULL, request_id TEXT NOT NULL, version INTEGER NOT NULL,
+                        pending INTEGER NOT NULL, stamp TEXT NOT NULL,
+                        PRIMARY KEY(kind, request_id));
+                    CREATE INDEX IF NOT EXISTS recovery_pending ON entries(kind, request_id)
+                        WHERE pending=1;
+                    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT OR IGNORE INTO meta VALUES ('sequence', '0');
+                    PRAGMA user_version=1;
+                    COMMIT;
+                """)
+            yield db
 
-    # LLM: 原文件锁序为canonical→投影；此连接中的审计只stat，不取canonical锁，不倒置锁序。
-    # 函数用途: 返回短事务私有连接。
-    def connect(self):
-        return private_projection_connection(self.path, blocking=self.blocking, deadline=self.deadline)
+    @contextmanager
+    def _read_connection(self):
+        with readonly_sqlite_connection(self.path, blocking=False, deadline=self.deadline, stable_wal_snapshot=True) as db:
+            try:
+                db.execute("BEGIN")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version != 1:
+                    raise _recovery_read_failure("schema_unavailable", f"user_version={version}, expected=1")
+                yield db
+            except sqlite3.Error as exc:
+                name = getattr(exc, "sqlite_errorname", type(exc).__name__)
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                busy = code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                raise _recovery_read_failure(
+                    "sqlite_read_busy" if busy else "projection_query_unavailable", name, retryable=busy
+                ) from exc
 
     # LLM: 单个元数据值是游标提示，不是执行或结算裁决。
     # 函数用途: 在已持投影事务时读取持久位置。
@@ -278,9 +307,7 @@ class RecoveryPendingIndex:
 
     # LLM: 审计观察只唤醒变化行；相同stat不能反复制造新版本而饿死原恢复页。
     # 函数用途: 登记一条新发现或结构版本变化的文件。
-    def _observe(self, db, kind: str, request_id: str, stamp: str) -> tuple[int, int]:
-        row = db.execute("SELECT version,pending,stamp FROM entries WHERE kind=? AND request_id=?",
-                         (kind, request_id)).fetchone()
+    def _observe(self, db, kind: str, request_id: str, stamp: str, row) -> tuple[int, int]:
         if row is not None and row[2] == stamp:
             return row[0], row[1]
         if row is not None and row[1] == 2:
@@ -291,69 +318,109 @@ class RecoveryPendingIndex:
                    (kind, request_id, version, stamp))
         return version, 1
 
-    # LLM: 新增前缀不重置cookie；每次128项及128个已知键；非法名字保留文件和有界诊断，不回滚合法发现。
-    # 函数用途: 推进旧目录发现和已知文件的有界原位变化审计，返回本页审计键。
+    def _refresh_position(self, db, kind):
+        names = ("audit", "identity", "cookie", "directory", "pass", "scan_after")
+        return tuple(self._get(db, f"{name}_{kind}") for name in names)
+
+    def _entry(self, db, kind, key):
+        return db.execute("SELECT version,pending,stamp FROM entries WHERE kind=? AND request_id=?",
+                          (kind, key)).fetchone()
+
     def refresh(self, kind: str, directory: Path, *, force: bool = False) -> tuple[tuple[str, int, int], ...]:
+        """锁外扫描一个目录页及一页已知键，用原位置和逐行版本核验后发布。"""
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         directory = Path(directory)
         with self.connect() as db:
-            audit_key = f"audit_{kind}"
-            after = self._get(db, audit_key)
-            rows = db.execute("SELECT request_id FROM entries WHERE kind=? AND request_id>? "
-                              "ORDER BY request_id LIMIT 128", (kind, after)).fetchall()
+            database_identity = _regular_identity(self.path)
+            position = self._refresh_position(db, kind)
+            sequence = self._get(db, "sequence", "0")
+            after, previous_identity, cookie, directory_stamp, pass_stamp, scan_after = position
+            rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
+                              "WHERE kind=? AND request_id>? ORDER BY request_id LIMIT 128", (kind, after)).fetchall()
             if not rows and after:
-                rows = db.execute("SELECT request_id FROM entries WHERE kind=? ORDER BY request_id LIMIT 128", (kind,)).fetchall()
-            audited = []
-            for (key,) in rows:
-                key = projection_key(key)
-                version, pending = self._observe(db, kind, key, projection_file_stamp(directory / f"{key}.json"))
-                audited.append((key, version, pending))
-            self._set(db, audit_key, rows[-1][0] if rows else "")
-            try:
-                info = directory.lstat()
-            except FileNotFoundError:
-                return tuple(audited)
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError("recovery directory must not be a link")
-            identity = f"{info.st_dev}:{info.st_ino}"
-            stamp = f"{identity}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-            cookie = self._get(db, f"cookie_{kind}")
-            if self._get(db, f"identity_{kind}") != identity:
+                rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
+                                  "WHERE kind=? ORDER BY request_id LIMIT 128", (kind,)).fetchall()
+
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("recovery directory must not be a link")
+        identity = (info.st_dev, info.st_ino) if info else None
+        names, invalid = [], []
+        scan = False
+        if info is not None:
+            directory_identity = f"{info.st_dev}:{info.st_ino}"
+            stamp = f"{directory_identity}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+            if previous_identity != directory_identity:
                 cookie = ""
-            due = time.time() >= float(self._get(db, f"scan_after_{kind}", "0"))
-            if not cookie and not force and not due and self._get(db, f"directory_{kind}") == stamp:
-                return tuple(audited)
-            if not cookie:
-                self._set(db, f"pass_{kind}", stamp)
-            names, next_cookie, complete = directory_page(directory, cookie)
-            invalid = []
-            for name in names:
-                if not name.endswith(".json"):
-                    continue
+            scan = bool(cookie or force or stamp != directory_stamp or time.time() >= float(scan_after or 0))
+            if scan:
+                names, next_cookie, complete = directory_page(directory, cookie)
+                pass_stamp = pass_stamp if cookie else stamp
+
+        known = {projection_key(row[0]): row[1:] for row in rows}
+        discovered = set()
+        for name in names:
+            if name.endswith(".json"):
                 try:
-                    key = projection_key(name[:-5])
+                    discovered.add(projection_key(name[:-5]))
                 except ValueError:
                     invalid.append(name)
+        fresh_keys = discovered.difference(known)
+        if fresh_keys:
+            with self._read_connection() as db:
+                sequence = self._get(db, "sequence", "0")
+                for key in sorted(fresh_keys):
+                    known[key] = self._entry(db, kind, key)
+        observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
+        check_io_deadline(self.deadline)
+
+        with self.connect() as db:
+            # 先复核原目录及游标，避免重建或并发读页回退维护水位。
+            if _regular_identity(self.path) != database_identity or self._refresh_position(db, kind) != position:
+                return ()
+            try:
+                current = directory.lstat()
+            except FileNotFoundError:
+                current = None
+            if current is not None and not stat.S_ISDIR(current.st_mode):
+                return ()
+            if identity != ((current.st_dev, current.st_ino) if current else None):
+                return ()
+            audited = []
+            new_row_safe = self._get(db, "sequence", "0") == sequence
+            for key, original in known.items():
+                current_row = self._entry(db, kind, key)
+                if original != current_row or (original is None and not new_row_safe):
                     continue
-                observed = projection_file_stamp(directory / name)
-                if observed not in {"missing", "invalid"}:
-                    self._observe(db, kind, key, observed)
-            if invalid:
-                self._set(db, f"invalid_{kind}", json.dumps({"count": len(invalid), "names": invalid[:8]}, ensure_ascii=False))
-                _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
-            self._set(db, f"identity_{kind}", identity)
-            self._set(db, f"cookie_{kind}", "" if complete else next_cookie)
-            if complete:
-                self._set(db, f"directory_{kind}", self._get(db, f"pass_{kind}", stamp))
-                self._set(db, f"scan_after_{kind}", time.time() + 3600)
-            return tuple(audited)
+                if key in fresh_keys and observed[key] in {"missing", "invalid"}:
+                    continue
+                version, pending = self._observe(db, kind, key, observed[key], current_row)
+                if key not in fresh_keys:
+                    audited.append((key, version, pending))
+            self._set(db, f"audit_{kind}", rows[-1][0] if rows else "")
+            if scan and new_row_safe:
+                if invalid:
+                    self._set(db, f"invalid_{kind}", json.dumps(
+                        {"count": len(invalid), "names": invalid[:8]}, ensure_ascii=False))
+                self._set(db, f"identity_{kind}", directory_identity)
+                self._set(db, f"pass_{kind}", pass_stamp)
+                self._set(db, f"cookie_{kind}", "" if complete else next_cookie)
+                if complete:
+                    self._set(db, f"directory_{kind}", pass_stamp)
+                    self._set(db, f"scan_after_{kind}", time.time() + 3600)
+        if invalid:
+            _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
+        return tuple(audited)
 
     # LLM: 候选只取pending部分索引并按持久调用方位置轮转；坏行或不断插入的新前缀不能重置旧积压。
     # 函数用途: 取得至多128个待核键及其确切版本。
     def page(self, kind: str, *, after: str = "", limit: int = 128) -> tuple[tuple[str, int], ...]:
         count = max(0, min(128, int(limit)))
-        with self.connect() as db:
+        with self._read_connection() as db:
             rows = db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
                               "AND request_id>? ORDER BY request_id LIMIT ?", (kind, after, count)).fetchall()
             if len(rows) < count and after:
@@ -420,7 +487,7 @@ class RecoveryPendingIndex:
     def quarantined_count(self, kind: str) -> int:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
-        with self.connect() as db:
+        with self._read_connection() as db:
             return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
     # LLM: 仅按严格递增keyset前向分页，不回绕；未知kind立即拒绝。
@@ -429,7 +496,7 @@ class RecoveryPendingIndex:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         count = max(0, min(128, int(limit)))
-        with self.connect() as db:
+        with self._read_connection() as db:
             rows = db.execute(
                 "SELECT request_id,version FROM entries WHERE kind=? AND pending=2 "
                 "AND request_id>? ORDER BY request_id LIMIT ?",
@@ -440,7 +507,7 @@ class RecoveryPendingIndex:
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:
-        with self.connect() as db:
+        with self._read_connection() as db:
             return (not self._get(db, f"cookie_{kind}")
                     and db.execute("SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,)).fetchone() is None)
 

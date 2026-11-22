@@ -41,6 +41,7 @@ from ..conversation.store_guidance_recovery import (
     TurnEndSettlement,
 )
 from ..conversation.task_state import conversation_task_link_is_terminal
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .input_turn_retention import turn_ref_birth
 from .io import (
@@ -51,11 +52,16 @@ from .io import (
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
+    read_json_snapshot,
     write_json_file_atomic,
 )
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
-from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
+from .recovery_pending_index import (
+    ProjectionReadUnavailableError,
+    RecoveryPendingIndex,
+    projection_file_stamp,
+)
 from .steer_closeout_replay import (
     SteerReplayQueue,
     notice_steer_closeout,
@@ -277,14 +283,15 @@ def _raise_for_input_read_report(report, corruption_message: str) -> None:
 # 已归档consumed回执仍是同id重试的权威；只在热文件明确缺失且无读错误时按索引回落。
 # LLM: 只在热文件明确缺失且无错误时按归档索引回落；显式blocking保持原读口默认及非阻塞形态。
 # 函数用途: 读取输入回执的热文件或已提交的冷归档原件。
-def _read_input_receipt_report(paths, path, *, blocking: bool = True):
-    options = {} if blocking else {"blocking": False}
-    report = read_json_file_report(path, context="gateway.input_receipt.read", **options)
+def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_only: bool = False):
+    reader = read_json_snapshot if snapshot_only else read_json_file_report
+    options = {} if blocking or snapshot_only else {"blocking": False}
+    report = reader(path, context="gateway.input_receipt.read", **options)
     if report.load_error is None and not report.lock_busy and not report.payload and not path.exists():
         from .runtime_file_retention import lookup_runtime_file
         archived = lookup_runtime_file(paths, "input_receipts", path.name)
         if archived is not None:
-            report = read_json_file_report(archived, context="gateway.input_receipt.archive", **options)
+            report = reader(archived, context="gateway.input_receipt.archive", **options)
             # 索引已经证明存在原输入；校验与实际JSON读之间消失或变空也不能转入首次prepare。
             if report.load_error is None and not report.lock_busy and not report.payload:
                 raise DataCorruptionError("gateway input archive receipt is missing or invalid")
@@ -411,9 +418,12 @@ def read_gateway_input_receipt(
     request_id: str,
     *,
     blocking: bool = True,
+    snapshot_only: bool = False,
 ) -> GatewayInputReceipt | None:
     path = gateway_input_receipt_path(paths, request_id)
     read_options = {} if blocking else {'blocking': False}
+    if snapshot_only:
+        read_options['snapshot_only'] = True
     report = _read_input_receipt_report(paths, path, **read_options)
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
@@ -433,6 +443,9 @@ def read_gateway_input_receipt(
         )
     receipt = GatewayInputReceipt.from_dict(report.payload)
     _validate_prepared_request(receipt)
+    if snapshot_only and receipt.request_id != request_id:
+        raise _receipt_corruption("gateway input receipt identity differs from path",
+                                  "INPUT_RECEIPT_PATH_IDENTITY_MISMATCH", "request_id", receipt.state)
     return receipt
 
 
@@ -936,12 +949,34 @@ def _receipt_corruption(message: str, code: str, field: str, receipt_state: str 
 # 函数用途: 把一次回执失败投影成结构化诊断；只有本文件校验抛出的（读前、未写）才标 not_started。
 def _receipt_failure_detail(exc: BaseException) -> dict[str, str]:
     state = str(getattr(exc, "receipt_state", "") or "")
+    code = getattr(exc, "reason_code", "")
     return {
-        "reason_code": str(getattr(exc, "reason_code", "") or "INPUT_RECEIPT_UNCLASSIFIED"),
+        "reason_code": str(code or ("INPUT_RECEIPT_IO_UNAVAILABLE" if isinstance(exc, OSError)
+                                    else "INPUT_RECEIPT_UNCLASSIFIED")),
         "field": str(getattr(exc, "field", "") or ""),
         "receipt_state": state,
-        "effect": "not_started" if getattr(exc, "reason_code", "") else "unknown",
+        "effect": "not_started" if code else "unknown",
         "next_step": _RECEIPT_NEXT_STEPS.get(state, "inspect_receipt_fields_read_only"),
+    }
+
+
+def _input_reconcile_stage_error(summary, stage, exc, *, effect, request_id=""):
+    report = runtime_error_report(exc, context=f"gateway.input.reconcile.{stage}")
+    if isinstance(exc, (ProjectionReadUnavailableError, RuntimeDatabaseDeferred)):
+        code = "INPUT_RECONCILE_PROJECTION_UNAVAILABLE"
+    elif stage == "cursor_commit":
+        code = "INPUT_RECONCILE_CURSOR_COMMIT_FAILED"
+    else:
+        code = "INPUT_RECONCILE_PAGE_UNAVAILABLE"
+    summary["errors"] += 1
+    summary["last_error"] = {
+        "request_id": request_id or f"<{stage}>", "stage": stage,
+        "error_type": report["error_type"], "category": report["category"], "context": report["context"],
+        "reason_code": str(getattr(exc, "reason_code", "") or code),
+        "reason": str(getattr(exc, "reason", "") or ""),
+        "retryable": getattr(exc, "retryable", False) is True,
+        "field": str(getattr(exc, "field", "") or ""),
+        "effect": effect, "next_step": "check_input_recovery_projection_and_retry_receipt_reconciliation",
     }
 
 
@@ -1121,6 +1156,13 @@ def reconcile_gateway_input_receipts(
     token = _receipt_consumer_ack.set(True)
     try:
         page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+    except BlockingIOError:
+        summary["deferred_busy"] += 1
+        return summary
+    except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
+        _raise_input_transport_uncertain(exc)
+        _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
+        return summary
     finally:
         _receipt_consumer_ack.reset(token)
     busy_token = _periodic_reconcile_busy_skip.set(True)
@@ -1153,6 +1195,8 @@ def reconcile_gateway_input_receipts(
                     summary["yielded"] = True
                     break
                 continue
+            except (ProjectionReadUnavailableError, RuntimeDatabaseDeferred) as exc:
+                _input_reconcile_stage_error(summary, "receipt", exc, effect="unknown", request_id=path.stem)
             except Exception as exc:
                 _raise_input_transport_uncertain(exc)
                 summary["errors"] += 1
@@ -1169,13 +1213,8 @@ def reconcile_gateway_input_receipts(
             if summary["terminal_unknown_errors"] > before_errors[1]:
                 failure_type = summary["last_terminal_unknown_error"].get("error_type", "")
                 if failure_detail is None:
-                    failure_detail = {
-                        "reason_code": "INPUT_RECEIPT_UNCLASSIFIED",
-                        "field": "",
-                        "receipt_state": "terminal_unknown",
-                        "effect": "unknown",
-                        "next_step": _RECEIPT_NEXT_STEPS["terminal_unknown"],
-                    }
+                    failure_detail = {key: summary["last_terminal_unknown_error"][key]
+                                      for key in ("reason_code", "field", "receipt_state", "effect", "next_step")}
             was_quarantined = _receipt_is_quarantined(path, stamp)
             if _record_receipt_failure(
                 path, stamp, failure_type, int(quarantine_after_failures), detail=failure_detail
@@ -1188,7 +1227,10 @@ def reconcile_gateway_input_receipts(
                 summary["yielded"] = True
                 break
         if (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
-            summary["quarantined"] += RecoveryPendingIndex(paths.root).quarantined_count("receipt")
+            try:
+                summary["quarantined"] += RecoveryPendingIndex(paths.root).quarantined_count("receipt")
+            except ProjectionReadUnavailableError as exc:
+                _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
         pending_error = exc
         raise
@@ -1201,10 +1243,7 @@ def reconcile_gateway_input_receipts(
                 if pending_error is not None:
                     raise pending_error from (pending_error.__cause__ if getattr(pending_error, "__cause__", None) is not None else exc)
                 _raise_input_transport_uncertain(exc)
-                summary["errors"] += 1
-                summary["last_error"] = {"request_id": "<cursor_commit>", "stage": "cursor_commit",
-                    "error_type": type(exc).__name__, "category": "io" if isinstance(exc, OSError) else "data_corruption",
-                    "context": "gateway.input.reconcile.cursor"}
+                _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
     return summary
 
 
@@ -1557,7 +1596,10 @@ def _note_terminal_unknown_error(paths: GatewayPaths, request_id: str, summary: 
     summary["terminal_unknown_errors"] += 1
     summary["last_terminal_unknown_error"] = {
         "request_id": request_id, "stage": "terminal_unknown",
-        **{key: str(error.get(key) or "") for key in ("error_type", "category", "context")},
+        **{key: str(error.get(key) or "") for key in ("error_type", "category", "context", "field")},
+        "reason_code": str(error.get("reason_code") or "INPUT_RECEIPT_UNCLASSIFIED"),
+        "receipt_state": "terminal_unknown", "effect": "unknown",
+        "next_step": _RECEIPT_NEXT_STEPS["terminal_unknown"],
     }
     summary["last_error"] = dict(summary["last_terminal_unknown_error"])
 
@@ -1899,6 +1941,9 @@ def _write_terminal_unknown(
         if error is not None
         else {}
     )
+    if error is not None:
+        report.update(_receipt_failure_detail(error), receipt_state="terminal_unknown", effect="unknown",
+                      next_step=_RECEIPT_NEXT_STEPS["terminal_unknown"])
     if receipt.state == "terminal_unknown" and _same_reconcile_error(receipt.reconcile_error, report):
         return False
     updated = replace(
@@ -1915,7 +1960,7 @@ def _write_terminal_unknown(
 # 函数用途: 判断两份对账错误报告是否是同一种错误。
 def _same_reconcile_error(previous: object, current: dict[str, Any]) -> bool:
     before = previous if isinstance(previous, dict) else {}
-    keys = ("error_type", "category", "context")
+    keys = ("error_type", "category", "context", "reason_code", "field")
     return all(str(before.get(key) or "") == str(current.get(key) or "") for key in keys)
 
 
@@ -1987,14 +2032,18 @@ def _gateway_turn_lifecycle_locked(paths: GatewayPaths, target_turn_id: str) -> 
 #   已有逐行确认的普通consumer在其原读序中确认；冻结C consumer仍由本共享入口维护，不重复提前读整个普通页。
 # 函数用途: 从pending部分索引领取有界回执页，按原持久位置避免新前缀饿死旧积压。
 def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, ...]:
+    _receipt_page_versions.set(None)
     receipt_dir = paths.root / "input_receipts"
     if not receipt_dir.is_dir() or limit <= 0:
-        _receipt_page_versions.set(None)
         return ()
-    (receipt_dir / "state").mkdir(exist_ok=True)
     cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
-    report = read_json_file_report(cursor_path, context="gateway.input_reconcile_cursor.read")
-    previous = str(report.payload.get("last_name") or "") if report.load_error is None else ""
+    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read")
+    _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
+    previous = report.payload.get("last_name", "")
+    if (not isinstance(previous, str) or previous and
+            ("/" in previous or "\\" in previous or not previous.endswith(".json"))):
+        raise _receipt_corruption("gateway input reconcile cursor has an invalid last_name",
+                                  "INPUT_RECONCILE_CURSOR_INVALID", "last_name")
     _names, candidates = _cached_receipt_candidates(receipt_dir, after=Path(previous).stem if previous else "", limit=limit)
     if not _receipt_consumer_ack.get():
         for path in candidates:

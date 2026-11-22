@@ -586,3 +586,33 @@ def test_canonical_reply_linkage_single_read_error_converges_via_directory_refre
     with index._connection() as conn:
         assert conn.execute("SELECT count(*) FROM artifact_errors").fetchone()[0] == 0
         assert index._meta(conn, "artifact_backfill_complete") == "1"
+
+
+def test_published_pages_keep_generation_and_cursor_while_writer_holds_gate(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+    root = tmp_path / "tasks"
+    index = SessionListIndex(root, kind="session_task", reader=lambda path: (json.loads(path.read_bytes()), None))
+    assert index.page(projection_only=True)["coverage"] == "initializing"
+    assert not list(tmp_path.iterdir())
+    root.mkdir()
+    for name, position in (("second", 1), ("first", 2)):
+        (root / f"{name}.json").write_text(json.dumps(_make_task_payload(name, position)), encoding="utf-8")
+    before = index.refresh_page(budget=RetentionScanBudget(128, 1048576, time.monotonic() + 5))
+    assert before["coverage"] == "complete"
+    with locked_json_path(index.path), ThreadPoolExecutor(1) as readers:
+        schema_time = index.path.stat().st_mtime_ns
+        first = readers.submit(index.page, projection_only=True, limit=1).result(timeout=1)
+        assert first["coverage"] == "complete"
+        assert first["generation"] == before["generation"]
+        assert [item["task_id"] for item in first["items"]] == ["first"]
+        second = readers.submit(index.page, projection_only=True, limit=1,
+                                cursor=first["next_cursor"]).result(timeout=1)
+        assert [item["task_id"] for item in second["items"]] == ["second"]
+        assert second["next_cursor"] is None
+        assert index.path.stat().st_mtime_ns == schema_time
+        assert not index.path.with_suffix(index.path.suffix + "-wal").exists()

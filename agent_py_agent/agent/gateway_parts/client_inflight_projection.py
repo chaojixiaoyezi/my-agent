@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import stat
@@ -12,7 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .control_service import _live_window_requests, _matching_requests, _scope_request_payload
+from ..common.nofollow_fs import read_bytes_beneath
+from .control_service import (
+    _GatewayRequestRecord,
+    _request_accepts_active_input,
+    _request_matches_scope,
+    _scope_request_payload,
+    _stop_request_owner_matches,
+    _stop_request_thread_id,
+)
 from .paths import gateway_chunk_path
 from .progress_reader import _request_progress_source
 from .request_worker import _resolve_request_owner_from_config
@@ -55,7 +64,8 @@ def client_inflight_projection(
                      else getattr(getattr(agent, "home_paths", None), "root", None))
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(scope), home_root)
         # 原控制选择器扫描单层请求文件；先限制该目录的资源，不遍历历史或归档。
-        if not _within_request_budget(paths, max_request_files, max_request_bytes):
+        processing_records, inbox_records, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
+        if coverage != "complete":
             return result
 
         def allowed(record):
@@ -69,16 +79,18 @@ def client_inflight_projection(
             bindings = [payload.get("conversation_thread_id"), (claim or {}).get("thread_id")]
             return all(not value or str(value) == thread_id for value in bindings)
 
-        processing = [record for record in _matching_requests(paths.processing, scope)
-                      if allowed(record) and str(record.payload.get("status") or "processing")
+        processing = [record for record in processing_records
+                      if _request_matches_scope(record.payload, scope)
+                      and allowed(record) and str(record.payload.get("status") or "processing")
                       not in {"done", "failed", "cancelled", "stopped", "interrupted"}]
         # 原 helper 是开放回合权威；它排除 closing/stopping，但发现接口必须继续展示停止中。
-        live_paths = {record.path for record in _live_window_requests(paths, scope)}
+        live_paths = {record.path for record in _live_window_requests(processing, scope)}
         active = [record for record in processing if record.path in live_paths
                   or record.payload.get("control_status") == "stopping"
                   or record.payload.get("cancel_requested") is True
                   or record.payload.get("turn_phase") == "closing"]
-        pending = [record for record in _matching_requests(paths.inbox, scope) if allowed(record)
+        pending = [record for record in inbox_records
+                   if _request_matches_scope(record.payload, scope) and allowed(record)
                    and str(record.payload.get("status") or "pending") == "pending"]
         pending.sort(key=_queue_order)
         queued = [_request_id(record) for record in pending]
@@ -128,28 +140,59 @@ def _check_source(server, control, runtime, paths) -> None:
         require_http_transport(runtime, control=control, paths=paths)
 
 
-def _within_request_budget(paths, max_files: int, max_bytes: int) -> bool:
-    """限定原控制读口的单层扫描规模，过载时不返回截断的排队身份清单。"""
+def _live_window_requests(records, scope):
+    """在已核对作用域的展示快照上应用原开放回合规则。"""
+    selected = scope.metadata.get("selected_stop_thread_id")
+    return [record for record in records
+            if _request_accepts_active_input(record)
+            and (not selected or _stop_request_thread_id(record.payload) == selected
+                 or (not _stop_request_thread_id(record.payload)
+                     and scope.metadata.get("unbound_stop_thread_id") == selected))
+            and ("target_thread_ids" not in scope.metadata or _stop_request_owner_matches(record.payload, scope))]
+
+
+def _read_request_window(paths, max_files: int, max_bytes: int):
+    """一次读取有界热区快照；坏行或原子移出不计作完整覆盖。"""
     if max_files <= 0 or max_bytes <= 0:
-        return False
-    count, size = 0, 0
+        return [], [], "partial"
+    count, remaining = 0, max_bytes
+    folders = []
+    complete = True
     for folder in (paths.processing, paths.inbox):
-        if not folder.exists():
+        records = []
+        folders.append(records)
+        try:
+            entries = os.scandir(folder)
+        except FileNotFoundError:
             continue
-        with os.scandir(folder) as entries:
+        with entries:
             for entry in entries:
                 count += 1
                 if count > max_files:
-                    return False
+                    return [], [], "partial"
                 if not entry.name.endswith(".json"):
                     continue
-                info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode):
-                    return False
-                size += info.st_size
-                if size > max_bytes:
-                    return False
-    return True
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        complete = False
+                        continue
+                    if info.st_size > remaining:
+                        return [], [], "partial"
+                    remaining -= info.st_size
+                    raw = read_bytes_beneath(folder, (entry.name,), max_bytes=info.st_size)
+                    if raw is None:
+                        complete = False
+                        continue
+                    payload = json.loads(raw)
+                except (OSError, ValueError, RecursionError):
+                    complete = False
+                    continue
+                if isinstance(payload, dict) and payload:
+                    records.append(_GatewayRequestRecord(folder / entry.name, payload))
+                else:
+                    complete = False
+    return *folders, "complete" if complete else "partial"
 
 
 def _request_id(record) -> str:
@@ -248,13 +291,6 @@ def client_inflight_index(
 ) -> tuple[dict[str, dict[str, object]], str]:
     """一次有界读取 processing/inbox，按每个绑定的原 scope 规则给出 running/queued；从不抛出。"""
     try:
-        from .control_service import (
-            _GatewayRequestRecord,
-            _request_accepts_active_input,
-            _request_matches_scope,
-        )
-        from .io import read_json_file_report
-
         paths = server.paths
         control, runtime = getattr(server, "control_plane", None), getattr(server, "drain_runtime", None)
         _check_source(server, control, runtime, paths)
@@ -264,20 +300,11 @@ def client_inflight_index(
         home_root = (control.home_root if control is not None
                      else getattr(getattr(agent, "home_paths", None), "root", None))
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(owner_scope), home_root)
-        if not _within_request_budget(paths, max_request_files, max_request_bytes):
-            return {}, "partial"
-        folders = []
-        for folder in (paths.processing, paths.inbox):
-            records = []
-            for path in folder.glob("*.json"):
-                report = read_json_file_report(path, context="gateway.control.request.read")
-                if report.load_error is not None or not report.payload:
-                    continue
-                payload = dict(report.payload)
-                if _resolve_request_owner_from_config(config, payload, home_root) == expected_owner:
-                    records.append(_GatewayRequestRecord(path, payload))
-            folders.append(records)
-        processing, inbox = folders
+        processing, inbox, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
+        processing = [row for row in processing
+                      if _resolve_request_owner_from_config(config, row.payload, home_root) == expected_owner]
+        inbox = [row for row in inbox
+                 if _resolve_request_owner_from_config(config, row.payload, home_root) == expected_owner]
         result = {}
         for key, (scope, thread_id) in entries.items():
             # LLM: owner 已在窗口入口过滤；绑定校验仍与单线程投影一致，排队请求允许尚未生成 claim。
@@ -312,6 +339,6 @@ def client_inflight_index(
             elif pending:
                 result[key] = {"status": "queued", "active_request_id": _request_id(pending[0]), "active_run_id": ""}
         _check_source(server, control, runtime, paths)
-        return result, "complete"
+        return result, coverage
     except Exception:  # noqa: BLE001 附加信息失败不泄露路径、异常或破坏原历史。
         return {}, "unavailable"

@@ -148,7 +148,16 @@ def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
         lock = locked_file_transition(record)
         method, path, body = "GET", f"/{route}/{request_id}", None
     with _hold_lock(lock):
-        _assert_prestart(_request(server, method, path, body))
+        response = _request(server, method, path, body)
+        if route == "input-status":
+            status, headers, raw, elapsed = response
+            diagnostic = json.loads(raw)
+            assert status == 503 and elapsed < 1.2 and "Retry-After" not in headers
+            assert diagnostic["error_code"] == "INPUT_STATUS_UNAVAILABLE"
+            assert diagnostic["reason"] == "INPUT_RECEIPT_SCHEMA_UNSUPPORTED"
+            assert diagnostic["effect_outcome"] == "not_started"
+        else:
+            _assert_prestart(response)
     if route in {"ask", "ask-legacy"}:
         assert not list(paths.inbox.glob("*.json"))
         assert not gateway_input_receipt_path(paths, request_id).exists()
