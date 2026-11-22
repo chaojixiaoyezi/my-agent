@@ -235,3 +235,24 @@ def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path
             let_publish.set()
         assert first.result(4).exists() and second.result(4).exists()
     assert path.lstat().st_nlink == 1
+
+
+def test_accepted_requeue_counts_as_stock_without_being_rejected(tmp_path):
+    from agent_py_agent.agent.gateway_parts.inbox_fairness import track_gateway_inbox_requeue
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 6, 0, 0))
+    ensure_gateway_folders(paths)
+    accepted = write_gateway_request(paths, _payload("fresh", "owner"))
+    prior = _payload("previously-accepted", "owner")
+    requeued = paths.inbox / "previously-accepted.json"
+    write_json_file_atomic(requeued, prior)
+    assert track_gateway_inbox_requeue(GatewayPaths(**vars(paths)), prior)
+    assert track_gateway_inbox_requeue(paths, prior)
+    with pytest.raises(GatewayInboxRefused) as congested:
+        write_gateway_request(paths, _payload("should-wait", "owner"))
+    assert congested.value.bound == "owner_count" and congested.value.occupied == 2
+    for pending in (accepted, requeued):
+        pending.replace(paths.processing / pending.name)
+        release_gateway_inbox(paths, pending.stem)
+    assert write_gateway_request(paths, _payload("should-wait", "owner")).exists()

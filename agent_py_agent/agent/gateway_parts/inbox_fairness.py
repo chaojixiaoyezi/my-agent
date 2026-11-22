@@ -328,6 +328,30 @@ def release_gateway_inbox(paths: GatewayPaths, request_id: str) -> None:
         logging.getLogger(__name__).warning("GATEWAY_INBOX_RETURN_DEFERRED error_type=%s", type(exc).__name__)
 
 
+def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
+    """已受理任务回到 pending：登记真实存量，始终保留原 requeue 的结果。"""
+    try:
+        request_id = _request_id(payload)
+        owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
+        path = paths.inbox / f"{request_id}.json"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        pid = os.getpid()
+        with _PROCESS_IDENTITY_LOCK:
+            started = _identity(pid)
+        with _connect(paths, wait=_LEDGER_RETURN_WAIT_SECONDS) as conn:
+            if conn is not None:
+                conn.execute("INSERT OR IGNORE INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (request_id, uuid.uuid4().hex, owner, info.st_size, "request", pid, started,
+                              time.time() + _PROBE_DELAY))
+        return True
+    except (sqlite3.Error, OSError, ValueError, DataCorruptionError) as exc:
+        logging.getLogger(__name__).warning("GATEWAY_INBOX_REQUEUE_ACCOUNTING_DEFERRED error_type=%s",
+                                            type(exc).__name__)
+        return False
+
+
 def _receipt_path(paths, request_id):
     return paths.root / "input_receipts" / f"{request_id}.json"
 
