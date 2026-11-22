@@ -8,7 +8,7 @@ discard 只做槽位卫生：移除排队项、返回 None，从不作为“工�
 from __future__ import annotations
 
 import threading
-from queue import Queue
+from queue import Empty, Queue
 
 
 # LLM: 3.14t 的 mimalloc 按线程保留峰值；FIFO 唤醒会把短请求轮转到池内每个空闲线程，最终每个线程都长到峰值。
@@ -37,9 +37,33 @@ class LifoWakeCondition(threading.Condition):
 # 类用途: 为运输池与工作项池提供可按原对象身份丢弃的工作队列，避免取消占位随历史增长。
 class CancellableWorkQueue(Queue):
     # 函数用途: 建立原 Queue 后只把 not_empty 换成最近空闲优先的唤醒条件，共用同一把 mutex。
-    def __init__(self, maxsize: int = 0) -> None:
+    def __init__(self, maxsize: int = 0, *, idle_worker_limit: int | None = None) -> None:
         super().__init__(maxsize)
+        if idle_worker_limit is not None and (type(idle_worker_limit) is not int or idle_worker_limit < 0):
+            raise ValueError("idle_worker_limit must be a non-negative integer")
         self.not_empty = LifoWakeCondition(self.mutex)
+        self._idle_worker_limit = idle_worker_limit
+        self._idle_workers = 0
+
+    def get(self, block: bool = True, timeout: float | None = None):
+        if not block or self._idle_worker_limit is None:
+            return super().get(block, timeout)
+        if timeout is not None and timeout < 0:
+            raise ValueError("'timeout' must be a non-negative number")
+        with self.not_empty:
+            if not self._qsize():
+                # 在线程池已有足够空闲工位时返回 Empty，交给执行器按原锁序重查并安全退休。
+                if self._idle_workers >= self._idle_worker_limit:
+                    raise Empty
+                self._idle_workers += 1
+                try:
+                    if not self.not_empty.wait_for(self._qsize, timeout):
+                        raise Empty
+                finally:
+                    self._idle_workers -= 1
+            item = self._get()
+            self.not_full.notify()
+            return item
 
     # LLM: 任何取项（被唤醒者或抢先的 get_nowait）都消耗一次待接手唤醒；被抢的唤醒者会重新进入等待表，计数仍一致。
     # 函数用途: 在原 mutex 内出队并扣减一个待接手唤醒。

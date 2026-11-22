@@ -303,12 +303,12 @@ class ParkedFutureGroup:
 
 # 类用途: 复用线程、从不排队的工作项池。
 class WorkItemPool:
-    def __init__(self, name: str, *, max_threads: int) -> None:
+    def __init__(self, name: str, *, max_threads: int, idle_worker_limit: int | None = None) -> None:
         if max_threads < 1:
             raise ValueError("max_threads must be at least 1")
         self.name = name
         self.max_threads = max_threads
-        self._queue = CancellableWorkQueue()
+        self._queue = CancellableWorkQueue(idle_worker_limit=idle_worker_limit)
         self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_threads, thread_name_prefix=name)
         self._executor._work_queue = self._queue
         self._lock = threading.Lock()
@@ -389,7 +389,8 @@ class WorkItemPool:
                 self._overflow_active -= 1
 
 
-MODEL_CALL_POOL = WorkItemPool("my-agent-model-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
+# 长模型回包可能同时唤醒很多续片。只留一个热线程以便下一次提交复用，释放空闲峰值。
+MODEL_CALL_POOL = WorkItemPool("my-agent-model-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT, idle_worker_limit=1)
 TOOL_WAIT_POOL = WorkItemPool("my-agent-tool-wait-pool", max_threads=WORK_ITEM_POOL_MAX_THREADS_COUNT)
 
 __all__ = [
