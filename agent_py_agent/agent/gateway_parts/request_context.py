@@ -703,6 +703,8 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
         result = _waiting_history_state(store, thread_id, required)
         if _waiting_history_namespace(root) != namespace:
             return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED")
+    except HistoryNamespaceUnsafe as exc:
+        return dict(wait, status="failed", error_code=exc.error_code)
     except (OSError, ValueError, DataCorruptionError) as exc:
         return dict(wait, status="unknown", error_code=request_history.history_repair_error_code(exc))
     result.update(wait, namespace_revision=namespace)
@@ -712,13 +714,17 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
     return result
 
 
+class HistoryNamespaceUnsafe(DataCorruptionError):
+    error_code = "GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE"
+
+
 def _waiting_history_namespace(root):
     try:
         info = root.lstat()
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(info.st_mode):
-        raise DataCorruptionError("GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE: expected owner conversation directory")
+        raise HistoryNamespaceUnsafe("expected original owner conversation directory")
     return [info.st_dev, info.st_ino]
 
 
