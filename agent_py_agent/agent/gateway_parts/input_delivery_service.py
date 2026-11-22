@@ -478,9 +478,6 @@ def bind_gateway_input_active_locked(
     )
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict())
     _write_active_turn_ref(paths, updated)
-    from .inbox_fairness import release_gateway_inbox
-
-    release_gateway_inbox(paths, receipt.request_id)
     return updated
 
 

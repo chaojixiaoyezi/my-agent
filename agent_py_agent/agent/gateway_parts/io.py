@@ -34,7 +34,6 @@ from ..common.json_io import (
     check_io_deadline,
     path_thread_lock,
     serialize_private_json_no_newline,
-    write_private_json_file_atomic_no_newline,
     write_private_json_file_atomic_no_newline_unlocked,
 )
 from ..common.json_io import (
@@ -147,6 +146,36 @@ def write_json_file(path: Path, payload: dict) -> None:
 # LLM: R1在原private JSON锁内核原header和输入，不能在检查与replace间让迁移写者插入；deadline不授予权限。
 #   canonical终态/输入回执先登记可重放变更，再沿同一writer发布；索引不决定业务状态或确认结算。
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
+@contextmanager
+def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None):
+    from .request_ready_index import pending_ready_change
+
+    armed = _armed_request_deadline()
+    effective = deadline
+    if armed is not None:
+        effective = armed.deadline if deadline is None else min(deadline, armed.deadline)
+    try:
+        with pending_ready_change(path, payload, blocking=blocking, deadline=effective):
+            yield
+    except BlockingIOError as exc:
+        if armed is None or not armed.http or isinstance(exc, GatewayLockDeadlineExpired):
+            raise
+        raise GatewayLockDeadlineExpired() from exc
+
+
+def _return_inbox_after_receipt(path: Path, payload: dict) -> None:
+    """活动或已消费的入站回执无需继续占用 pending 容量。"""
+    if (path.parent.name != "input_receipts" or path.suffix != ".json"
+            or payload.get("schema_version") not in {"gateway_input_receipt.v2", "gateway_input_receipt.v3"}
+            or payload.get("state") not in {"active_pending", "consumed"}
+            or payload.get("request_id") != path.stem):
+        return
+    from .inbox_fairness import release_gateway_inbox
+    from .paths import gateway_paths_from_root
+
+    release_gateway_inbox(gateway_paths_from_root(path.parent.parent), path.stem)
+
+
 def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
 ) -> None:
@@ -171,11 +200,13 @@ def write_json_file_atomic(
             record_canonical_change(path, blocking=False, deadline=deadline)
         else:
             record_canonical_change(path, blocking=blocking, deadline=deadline)
-        # 写前登记成功后保留已有恢复责任，并沿原调用合同完成 canonical 写入。
-        _mark_gateway_request_started()
-        check_io_deadline(deadline)
-        options = {} if deadline is None else {"deadline": deadline}
-        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+        with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline):
+            # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
+            _mark_gateway_request_started()
+            check_io_deadline(deadline)
+            options = {} if deadline is None else {"deadline": deadline}
+            write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+    _return_inbox_after_receipt(path, payload)
 
 
 # LLM: Gateway 临时文件清理只吞 OSError，不影响替换首因；调用方负责确定该路径确为自身暂存文件。
@@ -358,9 +389,11 @@ def update_json_file_atomic(
             return updated
         options = {} if deadline is None else {"deadline": deadline}
         check_io_deadline(deadline)
-        _mark_gateway_request_started()
-        write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
-        return updated
+        with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline):
+            _mark_gateway_request_started()
+            write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+    _return_inbox_after_receipt(path, updated)
+    return updated
 
 
 # LLM: 内容去重的最后一步——把 updater 结果用与写入原语完全相同的序列化转成文本，与磁盘原文
@@ -1544,7 +1577,7 @@ def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
     request_id = str(payload["id"])
     target = paths.inbox / f"{request_id}.json"
     with reserve_gateway_inbox(paths, payload, source="request"):
-        write_private_json_file_atomic_no_newline(target, payload, sort_keys=True)
+        write_json_file_atomic(target, payload, sort_keys=True)
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)
