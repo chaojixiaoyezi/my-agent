@@ -22,7 +22,7 @@ import math
 import time
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,7 +44,7 @@ from .io import (
 )
 from .logging import _report_gateway_side_effect_error, log_gateway_payload
 from .owner_retention import gateway_terminal_exists
-from .paths import GatewayPaths, gateway_chunk_path
+from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
 
 if TYPE_CHECKING:
@@ -86,6 +86,7 @@ class _RecoveryContext:
     planned_restart: bool = False
     # 仅实际dispatcher注入原P3门；None在正MP只保留责任，不能创建影子gate。
     admission_gate: object | None = None
+    process_lease_observations: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -98,12 +99,16 @@ def gateway_stale_processing(paths: GatewayPaths, timeout_seconds: int) -> list[
     items: list[dict] = []
     now = time.time()
     timeout_seconds = max(1, int(timeout_seconds or 1))
+    context = _RecoveryContext(now, 0, timeout_seconds, False, None, None, process_lease_observations={})
     for path in sorted(paths.processing.glob("*.json")):
         payload_report = read_json_file_report(path, context="gateway.stale_processing.read")
         payload = payload_report.payload
         lease_at = gateway_processing_lease_at(payload, path)
         age = now - lease_at if lease_at else 0
-        if lease_at and age < timeout_seconds:
+        if "lease_process" in payload:
+            if not _processing_request_stale(payload, path, context):
+                continue
+        elif lease_at and age < timeout_seconds:
             continue
         items.append(_stale_processing_item(path, payload, age, payload_report.load_error))
     return items
@@ -219,6 +224,7 @@ def recover_gateway_processing_requests_report(
         lease_stale_seconds,
         planned_restart=bool(startup and planned_restart),
     )
+    context = replace(context, process_lease_observations={})
     for request_path in sorted(paths.processing.glob("*.json")):
         summary["checked"] += 1
         payload_report = read_json_file_report(
@@ -1084,8 +1090,10 @@ def _processing_request_stale(
     payload: dict,
     request_path: Path,
     context: _RecoveryContext,
+    *,
+    verify_now: bool = False,
 ) -> bool:
-    from .lease_service import is_heartbeat_alive_for_request
+    from .lease_service import _gateway_root_for_processing_path, is_heartbeat_alive_for_request
 
     request_id = request_path.stem
     lease_at = gateway_processing_lease_at(payload, request_path)
@@ -1093,6 +1101,14 @@ def _processing_request_stale(
     from .daemon_metadata import process_identity_is_live
 
     process_identity = payload.get("lease_process_identity")
+    if "lease_process" in payload:
+        from .process_lease import process_lease_stale
+
+        return process_lease_stale(
+            gateway_paths_from_root(_gateway_root_for_processing_path(request_path)), payload["lease_process"],
+            process_identity, now=time.time() if verify_now else context.now, startup=context.startup,
+            observations=None if verify_now else context.process_lease_observations,
+        )
     process_live = process_identity_is_live(process_identity)
     if context.startup and process_live is True:
         return False
@@ -1144,11 +1160,16 @@ def _fresh_matching_stale_payload(
     expected_epoch = _gateway_lease_epoch(snapshot)
     if expected_epoch and _gateway_lease_epoch(fresh) != expected_epoch:
         return None
+    if "lease_process" in fresh or "lease_process" in snapshot:
+        if any(fresh.get(key) != snapshot.get(key) for key in ("lease_process", "lease_owner", "lease_process_identity")):
+            return None
+        if not expected_attempt or not expected_epoch or not snapshot.get("lease_owner"):
+            return None
     if _gateway_lease_heartbeat(snapshot) != _gateway_lease_heartbeat(fresh):
         return None
     if str(fresh.get("status") or "") != "processing":
         return None
-    return fresh if _processing_request_stale(fresh, request_path, context) else None
+    return fresh if _processing_request_stale(fresh, request_path, context, verify_now=True) else None
 
 
 # LLM: Lease epoch is the monotonic half of the execution fence and malformed persisted values
@@ -1463,6 +1484,7 @@ def _provider_transient_requeued_payload(
         "lease_started_at",
         "lease_heartbeat_at",
         "lease_process_identity",
+        "lease_process",
     ):
         requeued.pop(key, None)
     return requeued
@@ -2386,7 +2408,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
     else:
         requeued.pop("pending_admission_attempt", None)
     for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at",
-                "lease_process_identity", "runtime_authority", "turn_phase", "conversation_claim"):
+                "lease_process_identity", "lease_process", "runtime_authority", "turn_phase", "conversation_claim"):
         requeued.pop(key, None)
     write_json_file_atomic(claim.path, requeued)
     claim.path.replace(target)
@@ -2457,6 +2479,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
         "lease_started_at",
         "lease_heartbeat_at",
         "lease_process_identity",
+        "lease_process",
     ):
         requeued.pop(key, None)
     write_json_file_atomic(request_path, requeued)

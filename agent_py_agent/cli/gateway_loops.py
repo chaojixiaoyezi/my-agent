@@ -4769,10 +4769,20 @@ def _write_gateway_heartbeat(
         except Exception as exc:
             _note_loop_tick_error(_LoopSite("heartbeat", "gateway.worker_exit_log", "heartbeat"),
                                   exc, LoopErrorBackoff())
+    from ..agent.gateway_parts.daemon_metadata import build_process_identity
+    from ..agent.gateway_parts.io import gateway_lock_writers_drained
+
+    state = _read_json_payload(paths.state)
+    identity = state.get("process_identity") if state.get("pid") == pid else None
+    if not isinstance(identity, dict):
+        identity = build_process_identity(pid)
     _commit_gateway_heartbeat(
         paths, lease,
         {
             "status": status,
+            "process_identity": identity,
+            "request_lease_mode": "process" if gateway_lock_writers_drained(paths) else "bridge",
+            **({"c_run_id": lease.c_run_id} if lease is not None else {}),
             "pid": pid,
             "started_at": _heartbeat_generation_started_at(paths, pid),
             "updated_at": time.time(),

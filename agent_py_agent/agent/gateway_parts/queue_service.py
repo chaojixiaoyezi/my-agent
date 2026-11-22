@@ -404,6 +404,8 @@ def claim_request(
                 claimed_payload = _gateway_claim_payload(
                     transport_payload,
                     processing_path,
+                    paths=paths,
+                    partition=current_worker_partition(),
                 )
                 write_json_file_atomic(processing_path, claimed_payload)
             except OSError as exc:
@@ -468,11 +470,12 @@ def _gateway_claim_transport_payload(payload: dict, processing_path: Path) -> di
 
 # LLM: inbox到processing搬运与不可变执行围栏同属一把T锁事务；正式写入执行围栏时同步清除运输半态标记，联动claim_request与恢复测试。
 # 函数用途: 为刚认领的请求写入唯一执行 ID、递增租约代次并开始首个心跳时间。
-def _gateway_claim_payload(payload: dict, processing_path: Path) -> dict:
+def _gateway_claim_payload(payload: dict, processing_path: Path, *, paths=None, partition=None) -> dict:
     from .daemon_metadata import build_process_identity
 
     claimed = dict(payload)
     claimed.pop("queue_transport_source", None)
+    claimed.pop("lease_process", None)
     identity_error = _gateway_request_identity_error(payload, processing_path)
     now = time.time()
     try:
@@ -505,6 +508,12 @@ def _gateway_claim_payload(payload: dict, processing_path: Path) -> dict:
             "updated_at": now,
         }
     )
+    if paths is not None:
+        from .process_lease import claim_process_lease
+
+        process_lease = claim_process_lease(paths, claimed["lease_process_identity"], partition, claimed.get("route"))
+        if process_lease is not None:
+            claimed["lease_process"] = process_lease
     if "request_id" in claimed:
         claimed["request_id"] = processing_path.stem
     if identity_error is not None:

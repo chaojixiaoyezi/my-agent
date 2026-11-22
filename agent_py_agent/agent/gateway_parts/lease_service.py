@@ -37,6 +37,7 @@ from .io import (
 )
 from .logging import _report_gateway_side_effect_error
 from .paths import gateway_paths_from_root
+from .process_lease import COMPAT_LEASE_SECONDS, MIN_COMPAT_STALE_SECONDS
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
@@ -226,6 +227,8 @@ def _lease_payload_matches_request(
     if expected_epoch and _normalized_lease_epoch(payload.get("lease_epoch")) != expected_epoch:
         return False
     current_owner = str(payload.get("lease_owner") or "").strip()
+    if "lease_process" in payload:
+        return bool(expected_attempt and expected_epoch and worker_id and current_owner == worker_id)
     return not (worker_id and current_owner and current_owner != worker_id)
 
 
@@ -285,9 +288,13 @@ def start_lease_heartbeat(
     worker_id: str = "",
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
+    lease_process: dict | None = None,
 ) -> tuple[threading.Event, _LeaseHeartbeat]:
     stop_event = threading.Event()
+    mode = lease_process.get("mode") if isinstance(lease_process, dict) else None
     interval = _lease_interval(agent)
+    if mode == "bridge" and _config_float(agent, "gateway_processing_timeout_seconds") >= MIN_COMPAT_STALE_SECONDS:
+        interval = COMPAT_LEASE_SECONDS
     attempt_id = str(execution_attempt_id or "").strip()
     epoch = _normalized_lease_epoch(lease_epoch)
     with _active_heartbeat_lock:
@@ -296,7 +303,8 @@ def start_lease_heartbeat(
         attempts[(attempt_id, epoch)] = attempts.get((attempt_id, epoch), 0) + 1
     heartbeat = _LeaseHeartbeat(_HeartbeatLoopContext(
         agent, request_path, request_id, worker_id, attempt_id, epoch, stop_event, interval))
-    heartbeat.start()
+    if mode != "process":
+        heartbeat.start()
     return stop_event, heartbeat
 
 

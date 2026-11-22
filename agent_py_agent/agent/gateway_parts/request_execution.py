@@ -433,13 +433,15 @@ def _start_gateway_request_lease(
         lease_epoch = max(0, int(context.request.get("lease_epoch") or 0))
     except (TypeError, ValueError):
         lease_epoch = 0
-    refresh_processing_lease(
-        context.request_path,
-        request_id=context.request_id,
-        worker_id=lease_worker,
-        execution_attempt_id=execution_attempt_id,
-        lease_epoch=lease_epoch,
-    )
+    lease_process = context.request.get("lease_process")
+    if not isinstance(lease_process, dict) or lease_process.get("mode") != "process":
+        refresh_processing_lease(
+            context.request_path,
+            request_id=context.request_id,
+            worker_id=lease_worker,
+            execution_attempt_id=execution_attempt_id,
+            lease_epoch=lease_epoch,
+        )
     return start_lease_heartbeat(
         context.agent,
         context.request_path,
@@ -447,6 +449,7 @@ def _start_gateway_request_lease(
         worker_id=lease_worker,
         execution_attempt_id=execution_attempt_id,
         lease_epoch=lease_epoch,
+        lease_process=lease_process,
     )
 
 
