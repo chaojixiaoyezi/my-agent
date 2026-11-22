@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from agent_py_agent.agent.common.json_io import read_json_object_report
+from agent_py_agent.agent.common.nofollow_fs import _supports_dir_fd
 from agent_py_agent.agent.common.request_execution_ports import RequestExecutionContextUnavailable
 from agent_py_agent.agent.contracts.effect_settlement import (
     classify_effect_settlement,
@@ -245,6 +246,7 @@ def test_unknown_oauth_failure_is_independent_of_exception_text():
 
 
 
+@pytest.mark.skipif(not _supports_dir_fd(), reason="离线维护使用原 no-follow 目录 FD")
 def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_in_maintenance(ledger):
     repo, run, *_ = ledger
     request = SimpleNamespace(tool="fixture_write", args_hash="args-lookup",
