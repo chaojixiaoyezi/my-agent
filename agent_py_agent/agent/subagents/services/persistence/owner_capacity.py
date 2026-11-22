@@ -178,7 +178,8 @@ class _CapacityIndex(SubagentRunIndex):
             PRAGMA journal_size_limit=4194304;
             CREATE TABLE IF NOT EXISTS projects (
                 path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
-                after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0
+                after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
+                issue TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS projects_incomplete ON projects(complete,path);
             CREATE TABLE IF NOT EXISTS occupancy (
@@ -223,7 +224,8 @@ def _capacity_for_workspace(workspace):
 def _register_project(db, project, generation):
     db.execute(
         "INSERT INTO projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
-        "generation=excluded.generation,complete=0,after_run='' WHERE projects.generation!=excluded.generation",
+        "generation=excluded.generation,complete=0,after_run='',issue='' "
+        "WHERE projects.generation!=excluded.generation",
         (project, generation),
     )
 
@@ -289,9 +291,14 @@ def _require_owner_coverage(db, required_project=None):
         if registered != (generation,):
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
     state = db.execute("SELECT complete FROM coverage").fetchone()
-    project = db.execute("SELECT path FROM projects WHERE complete=0 ORDER BY path LIMIT 1").fetchone()
+    project = db.execute("SELECT path,issue FROM projects WHERE complete=0 ORDER BY path LIMIT 1").fetchone()
     if state != (1,) or project:
         current = Path(project[0]).parent.name if project else "项目清单"
+        if project and project[1]:
+            raise OwnerCapacityUnavailable(
+                f"项目 {current} 的旧运行库存尚无法核实（{project[1]}）；"
+                "请先核查该项目的运行索引与规范 task.json，再运行 owner 维护"
+            )
         raise OwnerCapacityUnavailable(
             f"owner 子代理容量迁移未完成（{current}）；请等待 owner 维护核实项目库存后再试"
         )
@@ -424,8 +431,9 @@ def _seed_project_capacity(projection, index):
             (project, generation),
         ).fetchone()
         complete = len(rows) < _MIGRATION_PAGE and not uncovered_prior
-        db.execute("UPDATE projects SET complete=?,after_run=? WHERE path=?",
-                   (int(complete), rows[-1][0] if rows else after_run, project))
+        issue = "previous_generation_active_unconfirmed" if uncovered_prior and len(rows) < _MIGRATION_PAGE else ""
+        db.execute("UPDATE projects SET complete=?,after_run=?,issue=? WHERE path=?",
+                   (int(complete), rows[-1][0] if rows else after_run, issue, project))
         return complete
 
 
@@ -507,13 +515,20 @@ def _maintenance_pass(projection, after_project):
             if not state["complete"] or state["pending"]:
                 report = service.backfill_run_index(batch_size=_MIGRATION_PAGE)
                 if report["errors"]:
+                    _set_project_issue(projection, path, report["errors"][0]["error_type"])
                     continue
             if not _seed_project_capacity(projection, service.run_index):
                 pending = True
         except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable,
                 SubagentRunIndexUnavailable) as error:
+            _set_project_issue(projection, path, type(error).__name__)
             logger.warning("subagent owner inventory deferred: %s", type(error).__name__)
     return (projects[-1][0] if projects else ""), pending
+
+
+def _set_project_issue(projection, path, issue):
+    with projection.connect(write=True) as db:
+        db.execute("UPDATE projects SET issue=? WHERE path=? AND complete=0", (issue, path))
 
 
 def maintain_owner_capacity(home):

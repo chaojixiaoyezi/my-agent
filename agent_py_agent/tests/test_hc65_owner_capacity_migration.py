@@ -199,3 +199,40 @@ SubagentRunIndex(Path(sys.argv[1])).mark_pending("exit-first")
     )
     assert reclaimed.admitted and reclaimed.reclaimed == 1
     assert oc.release_owner_reservation(reclaimed.reservation)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="此验证原地移走已打开的 SQLite 文件需要 POSIX rename")
+def test_rebuild_missing_project_index_keeps_legacy_active_slot(tmp_path):
+    projects = _legacy_projects(tmp_path)
+    locator = _write_flat_legacy_run(projects / "legacy-live", "old-live", "RUNNING")
+    agent = _agent(tmp_path)
+    manager = agent.subagents
+    _wait_for_maintenance(manager)
+    assert oc.owner_active_count(manager) == 1
+
+    index = locator.parent.parent / ".run-index.sqlite3"
+    original = index.stat().st_ino
+    backup = tmp_path / "retired-index"
+    backup.mkdir()
+    for file in index.parent.glob(index.name + "*"):
+        file.rename(backup / file.name)
+
+    assert oc.owner_active_count(manager) == 1, "项目索引缺失期间保留上一代的活跃占用"
+    oc.maintain_owner_capacity(manager)
+    _wait_for_maintenance(manager)
+    assert index.stat().st_ino != original
+    assert oc.owner_active_count(manager) == 1
+    assert _create(agent, "已重建旧索引且仍有名额").ok
+    assert _create(agent, "重建不能漏计原运行").error_code == "SUBAGENT_CAPACITY_EXCEEDED"
+
+
+def test_deferred_index_batch_also_updates_owner_capacity(tmp_path):
+    manager = _agent(tmp_path).subagents
+    index = manager.persistence.run_index
+    task = SubAgentTask(id="deferred", goal="deferred", thought="", plan=[], status="RUNNING")
+    with index.connect() as connection:
+        index.upsert(task, connection=connection)
+    assert oc.owner_active_count(manager) == 1
+    with index.connect() as connection:
+        index.upsert(replace(task, status="DONE"), connection=connection)
+    assert oc.owner_active_count(manager) == 0
