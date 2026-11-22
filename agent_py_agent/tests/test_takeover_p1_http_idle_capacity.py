@@ -131,3 +131,61 @@ def test_plain_listener_uses_recently_idle_worker_before_spawning():
 
 if __name__ == '__main__':
     _exercise(assert_retirement='--baseline' not in sys.argv, selector='--plain' not in sys.argv)
+
+
+def test_cancelled_item_reuses_newborn_ordinary_http_worker(monkeypatch):
+    from agent_py_agent.agent.concurrency import daemon_executor
+
+    original = daemon_executor._daemon_worker
+    started = threading.Event()
+    allow_take = threading.Event()
+
+    def held_start(*args):
+        if threading.current_thread().name.startswith("gateway-http_"):
+            started.set()
+            assert allow_take.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(daemon_executor, "_daemon_worker", held_start)
+    with _listener(selector=True) as server:
+        pool = server._request_executor
+        executed = []
+        try:
+            expired = pool.submit(executed.append, "expired")
+            assert started.wait(5)
+            assert expired.cancel()
+            pool._work_queue.discard(expired)
+            live = pool.submit(executed.append, "live")
+            assert _counts(server) == {"active": 0, "queued": 1, "idle": 1}
+            _request(server, path="/status")
+            assert not live.done()
+        finally:
+            allow_take.set()
+        live.result(timeout=5)
+        assert executed == ["live"] and expired.cancelled()
+        assert not pool._work_queue._starting_workers
+
+
+def test_ordinary_http_worker_start_failure_does_not_hide_next_demand(monkeypatch):
+    start = threading.Thread.start
+    rejected = threading.Event()
+
+    def fail_first_worker(thread):
+        if thread.name.startswith("gateway-http_") and not rejected.is_set():
+            rejected.set()
+            raise OSError("controlled worker birth failure")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_first_worker)
+    with _listener(selector=True) as server:
+        connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+        try:
+            connection.request("GET", "/ordinary")
+            response = connection.getresponse()
+            assert response.status == 503
+            assert b"HTTP_WORKER_UNAVAILABLE" in response.read()
+        finally:
+            connection.close()
+        assert rejected.is_set()
+        assert not server._request_executor._work_queue._starting_workers
+        _request(server, path="/ordinary")

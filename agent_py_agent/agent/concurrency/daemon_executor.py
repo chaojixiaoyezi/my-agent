@@ -31,13 +31,15 @@ DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
 DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
 
 
-def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout):
+def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout, startup_credit=None):
     try:
         if worker_context is not None:
             worker_context.initialize()
         elif initializer is not None:
             initializer(*initargs)
     except BaseException:
+        if startup_credit is not None:
+            queue.cancel_worker_start(startup_credit)
         _base.LOGGER.critical("Exception in initializer:", exc_info=True)
         executor = executor_ref()
         if executor is not None:
@@ -49,7 +51,11 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
     try:
         while True:
             try:
-                item = queue.get_nowait()
+                if startup_credit is None:
+                    item = queue.get_nowait()
+                else:
+                    credit, startup_credit = startup_credit, None
+                    item = queue.get_after_worker_start(credit)
             except Empty:
                 executor = executor_ref()
                 if executor is None:
@@ -121,6 +127,7 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     def __init__(
         self, max_workers=None, thread_name_prefix="", initializer=None, initargs=(), *,
         idle_timeout_seconds: float | None = None,
+        account_worker_start: bool = False,
     ):
         super().__init__(max_workers, thread_name_prefix, initializer, initargs)
         # 短执行片和长期同步运输有不同的复用窗口，由构造该池的宿主决定。
@@ -130,13 +137,21 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self._idle_timeout = timeout
         self._next_worker = itertools.count()
         self._waiting_workers = 0
+        # 用户 initializer 可能长时间持有启动阶段，不能把它计为即将可用的队列工位。
+        self._account_worker_start = account_worker_start and initializer is None
 
     def _adjust_thread_count(self) -> None:
         if len(self._threads) >= self._max_workers:
             return
         queue = self._work_queue
         needs_worker = getattr(queue, "needs_worker", None)
-        if callable(needs_worker):
+        reserve_worker_start = getattr(queue, "try_reserve_worker_start", None)
+        credit = None
+        if self._account_worker_start and callable(reserve_worker_start):
+            credit = reserve_worker_start()
+            if credit is None:
+                return
+        elif callable(needs_worker):
             if not needs_worker():
                 return
         elif queue.qsize() <= self._waiting_workers:
@@ -145,20 +160,28 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         def weakref_callback(_, work_queue=queue) -> None:
             work_queue.put(None)
 
-        # 3.14 的 WorkItem.run 使用 WorkerContext，旧版使用独立 initializer。
-        create_context = getattr(self, "_create_worker_context", None)
-        context = create_context() if create_context is not None else None
-        initializer = self._initializer if context is None else None
-        initargs = self._initargs if context is None else ()
-        kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
-        thread = threading.Thread(
-            name=f"{self._thread_name_prefix or self}_{next(self._next_worker)}",
-            target=_daemon_worker,
-            args=(weakref.ref(self, weakref_callback), queue, context, initializer, initargs, self._idle_timeout),
-            daemon=True,
-            **kwargs,
-        )
-        thread.start()
+        try:
+            # 3.14 的 WorkItem.run 使用 WorkerContext，旧版使用独立 initializer。
+            create_context = getattr(self, "_create_worker_context", None)
+            context = create_context() if create_context is not None else None
+            initializer = self._initializer if context is None else None
+            initargs = self._initargs if context is None else ()
+            kwargs = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
+            args = (weakref.ref(self, weakref_callback), queue, context, initializer, initargs, self._idle_timeout)
+            if credit is not None:
+                args += (credit,)
+            thread = threading.Thread(
+                name=f"{self._thread_name_prefix or self}_{next(self._next_worker)}",
+                target=_daemon_worker,
+                args=args,
+                daemon=True,
+                **kwargs,
+            )
+            thread.start()
+        except BaseException:
+            if credit is not None:
+                queue.cancel_worker_start(credit)
+            raise
         self._threads.add(thread)
 
 

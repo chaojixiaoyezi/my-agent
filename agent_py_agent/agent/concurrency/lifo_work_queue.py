@@ -44,6 +44,7 @@ class CancellableWorkQueue(Queue):
         self.not_empty = LifoWakeCondition(self.mutex)
         self._idle_worker_limit = idle_worker_limit
         self._idle_workers = 0
+        self._starting_workers: set[object] = set()
 
     def get(self, block: bool = True, timeout: float | None = None):
         if not block or self._idle_worker_limit is None:
@@ -75,7 +76,34 @@ class CancellableWorkQueue(Queue):
     # 函数用途: 告诉执行器当前排队工作是否超过真实空闲容量，即是否需要新 worker。
     def needs_worker(self) -> bool:
         with self.mutex:
-            return len(self.queue) > len(self.not_empty._waiters) + self.not_empty.pending_wakeups
+            return self._has_uncovered_work()
+
+    def _has_uncovered_work(self) -> bool:
+        return len(self.queue) > (
+            len(self.not_empty._waiters) + self.not_empty.pending_wakeups + len(self._starting_workers)
+        )
+
+    def try_reserve_worker_start(self) -> object | None:
+        with self.mutex:
+            if not self._has_uncovered_work():
+                return None
+            credit = object()
+            self._starting_workers.add(credit)
+            return credit
+
+    def cancel_worker_start(self, credit: object) -> None:
+        with self.mutex:
+            self._starting_workers.discard(credit)
+
+    def get_after_worker_start(self, credit: object):
+        # 首次取项与撤销出生占位必须在同一队列锁内。
+        with self.not_empty:
+            self._starting_workers.discard(credit)
+            if not self._qsize():
+                raise Empty
+            item = self._get()
+            self.not_full.notify()
+            return item
 
     # LLM: 仅删除尚未被worker取走的原WorkItem，不调用Future或用户代码；运行中的项由原CAS处理。
     # 函数用途: 在取消或提交中断后移除对应的物理排队项。
