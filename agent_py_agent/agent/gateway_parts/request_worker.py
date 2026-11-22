@@ -1912,9 +1912,10 @@ def _requeue_history_preparation(context, paths, pending):
                          pending.lease_epoch, str(payload.get('lease_owner') or context.worker_id))
     transition = GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
     store = context.agent.conversation_store
+    progress = dict(pending.progress, thread_id=pending.thread_id, owner_id=context.agent.home_paths.owner_id)
     requeued = requeue_current_processing_request(
         paths, claim, transition, preserve_priority=True, deferred_reason=pending.error_code,
-        conversation_store=store, history_preparation=dict(pending.progress, thread_id=pending.thread_id),
+        conversation_store=store, history_preparation=progress,
     )
     if requeued:
         _release_claimed_gateway_actor(paths, context.processing_path, payload, claim.execution_attempt_id)
