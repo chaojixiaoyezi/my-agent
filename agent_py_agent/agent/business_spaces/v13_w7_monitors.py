@@ -26,6 +26,9 @@ from ..scheduler.repository import (
     SchedulerConflictError,
     SchedulerJobCreateRequest,
     SchedulerNotFoundError,
+    SchedulerStateError,
+    scheduler_background_target_admission,
+    scheduler_job_thread_ids,
 )
 from ..scheduler.schedule import ScheduleValidationError, validate_schedule
 
@@ -207,7 +210,8 @@ def _mirror(call, row, agent_id=None, *, deleting=False):
     if not row.get('scheduler_job_id') and (deleting or row['schedule'] is None or not row['enabled']):
         return None
     _access(call, row)
-    repo = delivery_scheduler(call.owner_home, call.owner_id)
+    repo = delivery_scheduler(call.owner_home, call.owner_id,
+        conversation_store=getattr(call.context.host, "conversation_store", None))
     changed = False
     try:
         job = _job(repo, row)
@@ -249,6 +253,10 @@ def _mirror(call, row, agent_id=None, *, deleting=False):
         return job['job_id']
     except ScheduleValidationError as error:
         raise HostAPIError('INVALID_SCHEMA') from error
+    except SchedulerStateError as error:
+        if error.error_code in {"SCHEDULER_BACKGROUND_TARGET_RETIRED", "SCHEDULER_BACKGROUND_TARGET_UNVERIFIED"}:
+            raise HostAPIError(error.error_code, 409, message=str(error)) from error
+        raise
     except SchedulerConflictError as error:
         if changed:
             raise RuntimeError('原生调度已变更，当前提交结果未知；请同键重试') from error
@@ -325,7 +333,7 @@ def _mirror_result(call, result):
 
 # LLM: 回执包含记录 CAS；绝不把记录版本当集合 expected_revision。
 # 函数用途: 串行业务提交与提交后原生镜像同步，恢复仅消费当前权威意图。
-def _write(call, collection, mutate, extra=None, *, record_ids=(), commit=None):
+def _write(call, collection, mutate, extra=None, *, record_ids=(), commit=None, scheduler_targets=()):
     if collection != 'monitor_rules':
         return _commit(call, collection, mutate, extra, record_ids=record_ids, commit=commit)
     _access(call)
@@ -333,9 +341,23 @@ def _write(call, collection, mutate, extra=None, *, record_ids=(), commit=None):
                                   lock_name='.monitor-mirror.lock'):
         # 新版本提交前先完成此前已提交的意图，防止丢失尚未落盘的原生身份。
         _sync_rules(call, record_ids)
-        result = _commit(call, collection, mutate, extra, record_ids=record_ids, commit=commit)
-        _sync_rules(call, record_ids)
-        return _mirror_result(call, result)
+        conversation_store = getattr(call.context.host, "conversation_store", None)
+        targets = set(scheduler_targets)
+        if targets and conversation_store is not None:
+            repo = delivery_scheduler(call.owner_home, call.owner_id, conversation_store=conversation_store)
+            for rule_id in record_ids:
+                row = _store(call).get("monitor_rules", rule_id)
+                if row and (job := _job(repo, row)) and job["status"] != "deleted":
+                    targets.update(scheduler_job_thread_ids(job))
+        try:
+            with scheduler_background_target_admission(conversation_store, call.owner_id, targets):
+                result = _commit(call, collection, mutate, extra, record_ids=record_ids, commit=commit)
+                _sync_rules(call, record_ids)
+                return _mirror_result(call, result)
+        except SchedulerStateError as error:
+            if error.error_code in {"SCHEDULER_BACKGROUND_TARGET_RETIRED", "SCHEDULER_BACKGROUND_TARGET_UNVERIFIED"}:
+                raise HostAPIError(error.error_code, 409, message=str(error)) from error
+            raise
 
 
 # LLM: 组合 commit 仍仅组合纯记录 mutate；生命周期的多集合提交点保持唯一。
@@ -400,7 +422,8 @@ def create_rule(call, *, origin='manual', commit=None):
         records[rule_id] = row
         return {'rule': _view(row)}
 
-    return _write(call, 'monitor_rules', mutate, origin, record_ids=(rule_id,), commit=commit)
+    return _write(call, 'monitor_rules', mutate, origin, record_ids=(rule_id,), commit=commit,
+        scheduler_targets=(agent_id,) if agent_id else ())
 
 
 # LLM: 内部 exclusions/commit 供生命周期原子追加排除项，公开 JSON 不获得这些字段。
@@ -437,7 +460,8 @@ def update_rule(call, *, exclusions=None, commit=None):
         records[params['rule_id']] = changed
         return {'rule': _view(changed)}
 
-    return _write(call, 'monitor_rules', mutate, exclusions, record_ids=(params['rule_id'],), commit=commit)
+    return _write(call, 'monitor_rules', mutate, exclusions, record_ids=(params['rule_id'],), commit=commit,
+        scheduler_targets=(agent_id,) if agent_id else ())
 
 
 # LLM: 原生删除保留 tombstone 以支持崩溃后重试；公开记录删除和回执同笔提交。
@@ -501,7 +525,7 @@ def bulk_toggle(call):
                                  'revision': row['revision'], 'error_code': None}
         return {'results': [outcomes[rule_id] for rule_id in params['rule_ids']]}
 
-    return _write(call, 'monitor_rules', mutate, record_ids=params['rule_ids'])
+    return _write(call, 'monitor_rules', mutate, record_ids=params['rule_ids'], scheduler_targets=agents.values())
 
 
 # LLM: 只返回当前 owner 且当前授权的记录，不从空结果推断其它 owner 无数据。

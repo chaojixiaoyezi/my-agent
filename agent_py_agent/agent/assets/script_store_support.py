@@ -548,7 +548,7 @@ def commit_delivery_items(home, drafts, extras, admission, prepared):
 
 # LLM: Owner来自已验证目标描述符；先nofollow核目录，再构造原Scheduler和宿主due索引，不重复取得quota准入。
 # 函数用途: 按接收方真实身份打开canonical调度器及原唤醒投影。
-def delivery_scheduler(home, owner_id):
+def delivery_scheduler(home, owner_id, *, conversation_store=None):
     from ..scheduler import SchedulerDueIndex, SchedulerRepository
     from ..user_space.home_layout import home_paths
     from ..user_space.owner_quota import owner_quota_enforcer_from_policy
@@ -560,6 +560,7 @@ def delivery_scheduler(home, owner_id):
     return SchedulerRepository(home / 'data/scheduler', owner_provider=provider,
         owner_kind='main' if owner_id == 'local/main' else 'user', owner_id=owner_id,
         due_owner_id=parts[-1], quota_enforcer=owner_quota_enforcer_from_policy(home),
+        conversation_store=conversation_store,
         due_index=SchedulerDueIndex(home_paths(host).global_index_dir / 'scheduler_due.sqlite3'))
 
 
@@ -576,7 +577,8 @@ def _delivery_monitor_thread(home, owner_id):
     threads = ConversationStore(path).threads
     for thread in threads.list_threads(limit=100):
         if (thread.owner_id == owner_id and thread.owner_home == str(home)
-                and thread.workspace_root == str(home) and not thread.channel_bindings):
+                and thread.workspace_root == str(home) and not thread.channel_bindings
+                and 'background_agent' not in thread.metadata):
             return thread.thread_id
     return threads.create(owner_id=owner_id, owner_home=str(home), workspace_root=str(home),
         title='接收的资产监控').thread_id

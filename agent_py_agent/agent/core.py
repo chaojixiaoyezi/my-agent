@@ -661,6 +661,7 @@ class SimpleAgent(
                 default_timezone=str(getattr(config, "timezone", "") or ""),
                 quota_enforcer=self.owner_quota,
                 due_index=_build_scheduler_due_index(self.home_paths, worker_bootstrap),
+                conversation_store=self.conversation_store,
             )
         try:
             with measure_restart_startup("index_warm"):

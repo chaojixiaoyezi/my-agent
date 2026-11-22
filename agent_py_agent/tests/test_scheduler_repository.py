@@ -1184,3 +1184,93 @@ def test_non_object_job_entry_does_not_block_alias_allocation(tmp_path, invalid)
     # 坏条目读不出编号：新监控照常按健康条目续编，坏条目原样保留。
     assert (first['alias'], second['alias'], deduplicated) == ('job01', 'job02', False)
     assert json.loads(repository.store_path.read_text())['jobs']['sjob_corrupt'] == invalid
+
+
+@pytest.mark.parametrize("operation", ["create", "resume", "manual"])
+@pytest.mark.parametrize("scheduler_first", [True, False])
+def test_background_schedule_and_retirement_serialize(tmp_path, monkeypatch, operation, scheduler_first):
+    from dataclasses import replace
+    from threading import Event
+
+    from agent_py_agent.agent.conversation import background_team_lifecycle as lifecycle
+    from agent_py_agent.agent.conversation.models import ConversationThread
+    from agent_py_agent.agent.conversation.store import ConversationStore
+
+    conversations = ConversationStore(tmp_path / "conversation")
+    identity = {
+        "agent_id": "thread-1", "managed_by_thread_id": None, "space_id": None, "project_ref": None,
+        "identity_state": "available", "after_task": "reuse", "identity_revision": 1,
+    }
+    conversations.threads.write(ConversationThread(
+        thread_id="thread-1", owner_id="u-1", canonical_user_id="u-1", metadata={"background_agent": identity},
+    ))
+    repository = SchedulerRepository(tmp_path / "scheduler", owner_provider="feishu", owner_kind="user",
+                                     owner_id="u-1", conversation_store=conversations)
+
+    paused = None
+    if operation in {"resume", "manual"}:
+        job, _ = _create(repository)
+        paused = repository.pause_job(job["job_id"], expected_version=job["version"])
+
+    def activate():
+        if operation == "manual":
+            return repository.reserve_manual_run(paused["job_id"])
+        if paused:
+            return repository.resume_job(paused["job_id"], expected_version=paused["version"])
+        return _create(repository)[0]
+
+    entered, release, retirement_attempt, activation_attempt = Event(), Event(), Event(), Event()
+    write = repository._write_store_unlocked
+    transition = lifecycle.background_identity_transition
+
+    def gated_write(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return write(*args, **kwargs)
+
+    def entering_target(store, thread_id):
+        activation_attempt.set()
+        return transition(store, thread_id)
+
+    def retire_if_clear():
+        retirement_attempt.set()
+        with transition(conversations, "thread-1"):
+            if not scheduler_first:
+                entered.set()
+                assert release.wait(5)
+            jobs, errors = repository.list_jobs()
+            assert not errors
+            if any(job["status"] == "active" for job in jobs) or repository._store_snapshot(readonly=True)["runs"]:
+                return False
+            conversations.threads.update_atomic("thread-1", lambda old: replace(
+                old, metadata={"background_agent": {**identity, "identity_state": "retired"}},
+            ))
+            return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if scheduler_first:
+            monkeypatch.setattr(repository, "_write_store_unlocked", gated_write)
+            active = pool.submit(activate)
+            try:
+                assert entered.wait(5)
+                retired = pool.submit(retire_if_clear)
+                assert retirement_attempt.wait(5)
+            finally:
+                release.set()
+            assert active.result(timeout=5)["status"] == ("queued" if operation == "manual" else "active")
+            assert retired.result(timeout=5) is False
+        else:
+            monkeypatch.setattr(lifecycle, "background_identity_transition", entering_target)
+            retired = pool.submit(retire_if_clear)
+            try:
+                assert entered.wait(5)
+                active = pool.submit(activate)
+                assert activation_attempt.wait(5)
+            finally:
+                release.set()
+            assert retired.result(timeout=5) is True
+            with pytest.raises(SchedulerStateError) as error:
+                active.result(timeout=5)
+            assert error.value.error_code == "SCHEDULER_BACKGROUND_TARGET_RETIRED"
+            assert error.value.details["effect_outcome"] == "not_started"
+            assert repository.list_jobs() == ([paused] if paused else [], [])

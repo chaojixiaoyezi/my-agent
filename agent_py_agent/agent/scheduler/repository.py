@@ -27,7 +27,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -281,6 +281,62 @@ class SchedulerConflictError(SchedulerRepositoryError):
     """A version, claim, or lifecycle precondition changed concurrently."""
 
 
+def scheduler_job_thread_ids(job: Mapping) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(value for key in ("thread_id", "source_thread_id")
+                               if isinstance(value := job.get(key), str) and value))
+
+
+_scheduler_target_guards = threading.local()
+
+
+@contextmanager
+def scheduler_background_target_admission(conversation_store, owner_id, thread_ids):
+    """只串行具后台身份的调度目标，共用原接单与退役门。"""
+    if conversation_store is None:
+        yield
+        return
+    from ..conversation.background_team_lifecycle import (
+        background_identity,
+        background_identity_transition,
+    )
+
+    def read_target(thread_id):
+        try:
+            thread, error = conversation_store.threads.load_report(thread_id)
+            if error:
+                raise ValueError("线程来源不可验证")
+            identity = background_identity(thread)
+            if identity is not None and thread.owner_id != owner_id:
+                raise ValueError("后台身份 owner 不匹配")
+            return identity
+        except (OSError, ValueError) as exc:
+            raise SchedulerStateError(
+                "后台调度目标身份无法核验，未写入。请核对原 owner 下的目标身份。",
+                error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
+                details={"effect_outcome": "not_started", "thread_id": thread_id},
+            ) from exc
+
+    held = getattr(_scheduler_target_guards, "paths", None)
+    if held is None:
+        held = _scheduler_target_guards.paths = set()
+    with ExitStack() as stack:
+        for thread_id in sorted(set(thread_ids)):
+            key = conversation_store.storage.thread_path(thread_id)
+            if key in held or read_target(thread_id) is None:
+                continue
+            stack.enter_context(background_identity_transition(conversation_store, thread_id))
+            identity = read_target(thread_id)
+            if identity is None or identity.identity_state in {"retiring", "retired"}:
+                raise SchedulerStateError(
+                    "后台调度目标正在退役或已退役，未写入。请选择当前可用的目标后重试。",
+                    error_code="SCHEDULER_BACKGROUND_TARGET_RETIRED",
+                    details={"effect_outcome": "not_started", "thread_id": thread_id},
+                )
+            held.add(key)
+            stack.callback(held.remove, key)
+        yield
+
+
 # LLM: 创建值对象携带 job 级显式策略，不携带展开后的模型配置或凭据；规范化仍由原仓库执行。
 # 类用途: 将计划时间、来源会话、执行策略、通知开关及预检作为一次创建事务的输入。
 @dataclass(frozen=True)
@@ -340,6 +396,11 @@ class SchedulerRunFinish:
 class _SchedulerJobOperations:
     """Public job CRUD operations mixed into the owner repository."""
 
+    def _target_admission(self, job):
+        return scheduler_background_target_admission(
+            self.conversation_store, self.owner["id"], scheduler_job_thread_ids(job),
+        )
+
     # LLM: 别名由原 due_index 分配，复合规则和旧单任务仍写同一个 store。
     # 函数用途: 在原owner仓库登记计划；新多通道目标写前复核原认证账，不允许直调仓库绕过工具权限。
     def create_job(
@@ -358,7 +419,7 @@ class _SchedulerJobOperations:
             validate_repository_delivery(self, rule.get("delivery"))
         from .event_source_lifecycle import validate_event_job
         validate_event_job(normalized)
-        with self._mutation_scope() as (store, admission):
+        with self._target_admission(normalized), self._mutation_scope() as (store, admission):
             for raw in store["jobs"].values():
                 job, _error = self._parse_job(raw)
                 if (
@@ -406,7 +467,11 @@ class _SchedulerJobOperations:
         now: float | None = None,
     ) -> dict[str, object]:
         current = _now(now)
-        with self._mutation_scope() as (store, admission):
+        guard = (self._target_admission(self.get_job(job_id))
+                 if isinstance(patch.get("rules"), list) and any(
+                     isinstance(rule, dict) and rule.get("enabled", True) for rule in patch["rules"]
+                 ) else nullcontext())
+        with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
             updated = sync_definition_generations(_updated_job(job, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
@@ -459,7 +524,7 @@ class _SchedulerJobOperations:
         now: float | None = None,
     ) -> dict[str, object]:
         current = _now(now)
-        with self._mutation_scope() as (store, admission):
+        with self._target_admission(self.get_job(job_id)), self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
             if job.get("rules"):
                 from .monitor_state import resume_monitor
@@ -625,7 +690,7 @@ class _SchedulerReservationOperations:
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
     def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None) -> dict[str, object]:
         current = _now(now)
-        with self._mutation_scope(asset_lock=False) as (store, admission):
+        with self._target_admission(self.get_job(job_id)), self._mutation_scope(asset_lock=False) as (store, admission):
             job = self._require_job(store, job_id)
             if job["status"] == "deleted":
                 raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
@@ -2217,6 +2282,7 @@ class SchedulerRepository(
         default_timezone: str = "",
         quota_enforcer: OwnerQuotaEnforcer | None = None,
         due_index: SchedulerDueIndex | None = None,
+        conversation_store=None,
     ) -> None:
         self.root = Path(root).expanduser().resolve(strict=False)
         self.store_path = self.root / "store.json"
@@ -2238,6 +2304,7 @@ class SchedulerRepository(
             max_bytes=0,
         )
         self.due_index = due_index
+        self.conversation_store = conversation_store
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_payload: Mapping | None = None

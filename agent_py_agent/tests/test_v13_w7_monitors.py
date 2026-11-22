@@ -1258,3 +1258,29 @@ def test_optional_space_uses_unique_owner_space_only(v13_native):
     assert status == 409 and ambiguous['error']['code'] == 'STATE_CONFLICT', ambiguous
     status, rows = _wire(v13_native, 'monitors.rules.list', {})
     assert status == 200 and len(rows['data']['items']) == 1, rows
+
+
+def test_retired_monitor_target_rejects_before_rule_or_job_commit(world, monkeypatch):
+    from agent_py_agent.agent.business_spaces import v13_w7_monitors
+    from agent_py_agent.agent.conversation.models import ConversationThread
+    from agent_py_agent.agent.conversation.store import ConversationStore
+
+    world.host.conversation_store = ConversationStore(world.home / "monitor-conversations")
+    identifier = "retired-monitor-target"
+    world.host.conversation_store.threads.write(ConversationThread(
+        thread_id=identifier, owner_id=world.services.owner_id,
+        canonical_user_id=world.services.owner_id,
+        metadata={"background_agent": {
+            "agent_id": identifier, "managed_by_thread_id": None, "space_id": world.sid, "project_ref": None,
+            "identity_state": "retired", "after_task": "reuse", "identity_revision": 2,
+        }},
+    ))
+    monkeypatch.setattr(v13_w7_monitors, "_assistant", lambda *_args: identifier)
+    params = {**_draft(world.sid), "enabled": True,
+              "schedule": {"kind": "every", "every_seconds": 600, "timezone": "UTC"}}
+    with pytest.raises(HostAPIError) as error:
+        _local(world, "monitors.rules.create", params)
+    assert error.value.code == "SCHEDULER_BACKGROUND_TARGET_RETIRED"
+    assert error.value.outcome == "not_started"
+    assert world.store.list("monitor_rules") == []
+    assert delivery_scheduler(world.home, world.services.owner_id).list_jobs() == ([], [])
