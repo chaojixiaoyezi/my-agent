@@ -132,3 +132,54 @@ def test_simultaneous_new_prevents_stale_select_and_control_replays(gateway, mon
     assert still_current["thread_id"] == details["thread_id"]
     status, saved = model(client, "select", **condition(current, key, provider))
     assert status == 200 and saved["thread_id"] == details["thread_id"] and saved["selected_provider_id"] == provider
+
+
+def test_w18_explicit_steer_and_cancel_wake_only_after_commit(gateway, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import control_service
+    from agent_py_agent.agent.gateway_parts.execution_target import read_gateway_execution_target
+    from agent_py_agent.agent.gateway_parts.io import read_json_file
+    from agent_py_agent.agent.gateway_parts.request_event_hub import subscribe_request_wake
+    from agent_py_agent.tests.test_opus60_p2_control_round_trip import _bound, _command, _run
+
+    _client, agent = gateway
+    paths = gateway_paths(agent)
+    request_id = "isolated-wake"
+    path, thread, _claim = _run(agent, paths, request_id, attempt="isolated-attempt")
+    target = read_gateway_execution_target(paths, agent.conversation_store, thread.thread_id)
+    assert target is not None
+    events = []
+
+    def observe_input():
+        events.append(("input", len(agent.conversation_store.guidance.pending("request", request_id))))
+
+    def observe_cancel():
+        events.append(("cancel", read_json_file(path).get("cancel_requested")))
+
+    cancel_input = subscribe_request_wake(paths, request_id, observe_input, kinds={"input"})
+    cancel_stop = subscribe_request_wake(paths, request_id, observe_cancel, kinds={"cancel"})
+    monkeypatch.setattr(control_service, "interrupt_by_name", lambda name: False)
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("synthetic commit failure")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(control_service, "_append_control_guidance", fail_write)
+            failed = control_service.steer_active_conversation_if_running(
+                agent, paths, message="persist failure", scope=_bound("wake-steer-failed", target))
+        assert failed is not None and not failed.ok and events == []
+        steered = control_service.steer_active_conversation_if_running(
+            agent, paths, message="persist first", scope=_bound("wake-steer-committed", target))
+        assert steered is not None and steered.ok and events == [("input", 1)]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(control_service, "update_json_file_atomic", fail_write)
+            failed = control_service.execute_gateway_conversation_control(
+                agent, paths, _command("/stop"), _bound("wake-stop-failed", target))
+        assert not failed.ok and events == [("input", 1)]
+        stopped = control_service.execute_gateway_conversation_control(
+            agent, paths, _command("/stop"), _bound("wake-stop-committed", target))
+        assert stopped.ok and events == [("input", 1), ("cancel", True)]
+    finally:
+        cancel_stop()
+        cancel_input()
