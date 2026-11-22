@@ -98,18 +98,57 @@ def test_cold_client_models_uses_original_catalog_selection_default_and_owner(tm
 @pytest.mark.parametrize('route,operation', [('/client/models', 'probe'), ('/client/models', 'auth_start'),
     ('/client/models', 'embedding_list'), ('/client/models', 'set_shared'), ('/control', '/model vector'), ('/control', '/status')])
 def test_cold_model_does_not_open_other_domains(tmp_path, monkeypatch, route, operation):
+    from hashlib import sha256
+    from time import monotonic, sleep
+
+    from agent_py_agent.agent.gateway_parts import http_handlers, model_metadata_transaction
+
+    dispatched = []
+
+    def observe_dispatch(module, name):
+        original = getattr(module, name)
+
+        def observed(*args, **kwargs):
+            dispatched.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, observed)
+
+    observe_dispatch(http_handlers, "_handle_coordinator_control_operation")
+    observe_dispatch(model_metadata_transaction, "execute_coordinator_model_metadata")
+
+    def persisted_state():
+        # 覆盖冷 C 队列、控制回执和 owner 文件；比较路径和原始字节摘要。
+        return {path.relative_to(tmp_path): sha256(path.read_bytes()).digest() if path.is_file() else None
+                for path in tmp_path.rglob("*")}
+
     with delivery_case(tmp_path, monkeypatch) as (case, delivered):
         _agent, _host, _path, _row, _body, server, _runtime, _sent = case
+        before = persisted_state()
         body = model_body(operation=operation) if route == '/client/models' else model_body(command=operation)
         status, result = post_model(server, body, route=route)
         if route == '/control' and operation == '/status':
-            assert status == 202 and result['control_state'] == 'prepared'
-            receipt = json.loads(next((server.paths.root/'control_operations').glob('*.json')).read_text())
-            assert receipt['command_kind'] == 'status' and receipt['dispatch'] and 'result' not in receipt
-            assert post_model(server, body, route=route) == (status, result)
+            deadline = monotonic() + 5
+            while True:
+                assert status == 200, result
+                assert (result["kind"], result["status"], result["disposition"]) == ("status", "control", "system_command")
+                assert "read_view" in result and not ({"operation_id", "receipt_id", "control_state"} & result.keys())
+                if result["ok"]:
+                    assert result["read_view"]["state"] == "ready"
+                    assert result["request_id"] == "" and result["task_status"]["state"] == "idle"
+                    assert result["task_status"]["queued_count"] == 0
+                    break
+                assert result["error_code"] == "CONVERSATION_STATUS_SNAPSHOT_PENDING", result
+                assert result["effect_outcome"] == "not_started" and monotonic() < deadline, result
+                sleep(0.02)
+                status, result = post_model(server, body, route=route)
         else:
             assert status == 503 and result['error_code'] == 'COORDINATOR_BUSINESS_NOT_READY'
-        assert not delivered
+            assert not result["ok"] and result["terminal"] is False
+            assert not hasattr(server, "conversation_status_read_view")
+        assert server.agent is None
+        assert not dispatched and not delivered
+        assert persisted_state() == before
 
 
 @pytest.mark.parametrize('route', ['/client/models', '/control'])
