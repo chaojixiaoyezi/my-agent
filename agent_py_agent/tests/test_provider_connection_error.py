@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.backends import gateway_helpers
+from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+from agent_py_agent.agent.backends import gateway_helpers, provider_backoff
 from agent_py_agent.agent.backends.errors import (
     ProviderConnectionError,
     ProviderRecoverableError,
@@ -125,12 +126,38 @@ def test_truncated_http_response_normalized_at_every_transport_entry(monkeypatch
     assert response.closed
 
 
-def test_truncated_body_uses_existing_model_retry_not_a_second_body_retry(monkeypatch):
-    from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+@pytest.fixture(params=[
+    pytest.param((0.025, [0.1, 0.2]), id="model-delay"),
+    pytest.param((2.0, [2.0, 4.0]), id="shared-breaker-delay"),
+])
+def streaming_retry_clock(monkeypatch, request):
+    """推进每次等待的同一个时钟，实际熔断状态机仍决定是否放行。"""
+    shared_floor, expected_waits = request.param
+    now = 0.0
+    waits = []
+
+    def monotonic():
+        return now
+
+    def wait(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    breaker = provider_backoff.ProviderBackoff(clock=monotonic, jitter=lambda: 0.5)
+    monkeypatch.setattr(provider_backoff, "SHARED_PROVIDER_BACKOFF", breaker)
+    monkeypatch.setattr(provider_backoff, "PROVIDER_SHARED_BACKOFF_BASE_SECONDS", shared_floor)
+    monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(retry, "apply_retry_jitter", lambda value: value)
+    monkeypatch.setattr(retry, "wait_interruptibly", wait)
+    return waits, expected_waits
+
+
+def test_truncated_body_uses_existing_model_retry_not_a_second_body_retry(monkeypatch, streaming_retry_clock):
+    waits, expected_waits = streaming_retry_clock
 
     responses = iter([_truncated_chunked_response(), BytesIO(b"data: [DONE]\n\n")])
     opened = []
-    waits = []
 
     def open_response(*_args):
         opened.append(True)
@@ -138,13 +165,11 @@ def test_truncated_body_uses_existing_model_retry_not_a_second_body_retry(monkey
 
     monkeypatch.setattr(gateway_helpers, "_gateway_urlopen", open_response)
     monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _policy: (0.1,))
-    monkeypatch.setattr(retry, "apply_retry_jitter", lambda value: value)
-    monkeypatch.setattr(retry, "wait_interruptibly", waits.append)
     result = retry.run_with_provider_transient_auto_resume(
         lambda: gateway_helpers.post_stream(_request())
     )
     assert result == ["[DONE]"]
-    assert waits == [0.1]
+    assert waits == expected_waits[:1]
     assert len(opened) == 2
 
 
@@ -219,11 +244,9 @@ def test_incomplete_non_streaming_body_after_user_abort_is_not_retried(monkeypat
     assert closed == [True]
 
 
-def test_incomplete_body_exhausts_only_existing_model_retry_budget(monkeypatch):
-    from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
-
+def test_incomplete_body_exhausts_only_existing_model_retry_budget(monkeypatch, streaming_retry_clock):
+    waits, expected_waits = streaming_retry_clock
     attempts = []
-    waits = []
 
     def open_response(*_args):
         attempts.append(True)
@@ -231,14 +254,12 @@ def test_incomplete_body_exhausts_only_existing_model_retry_budget(monkeypatch):
 
     monkeypatch.setattr(gateway_helpers, "_gateway_urlopen", open_response)
     monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _policy: (0.1, 0.2))
-    monkeypatch.setattr(retry, "apply_retry_jitter", lambda value: value)
-    monkeypatch.setattr(retry, "wait_interruptibly", waits.append)
     with pytest.raises(ProviderTransientError):
         retry.run_with_provider_transient_auto_resume(
             lambda: gateway_helpers.post_stream(_request())
         )
     assert attempts == [True, True, True]
-    assert waits == [0.1, 0.2]
+    assert waits == expected_waits
 
 
 def test_native_partial_tool_input_never_returns_a_response_on_http_disconnect(monkeypatch):
