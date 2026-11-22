@@ -7,7 +7,8 @@ import itertools
 import os
 import threading
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 from ..common.json_io import (
@@ -15,6 +16,7 @@ from ..common.json_io import (
     shared_json_file_lock,
     write_private_json_file_atomic_unlocked,
 )
+from ..common.nofollow_fs import unlink_file_beneath
 from ..common.runtime_gate_registry import (
     SubagentCreationGuardBusy,
     current_thread_holds_runtime_gate,
@@ -242,6 +244,34 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
                 # 仅在提交后发布根级代次，首次取锁不会使锁外准备失效。
                 write_private_json_file_atomic_unlocked(root_path, {})
                 _bump_creation_generation(workspace_path)
+
+
+def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verified_inactive: Callable[[], AbstractContextManager[bool]]) -> bool:
+    """在项目排他屏障内复核关闭证明，退役一个没有运行引用或等待者的业务根锁。"""
+    if not root_id or active_creation_root(workspace):
+        return False
+    project = _guard_path(workspace)
+    stamp = _root_guard_path(workspace, root_id)
+    lock = stamp.with_suffix(".lock")
+    # 没有待收侧车便不取锁，不创建目录。进屏障后仍需重新读文件与领域证明。
+    if _guard_stamp(stamp) is None and _guard_stamp(lock) is None:
+        return False
+    try:
+        with subagent_creation_guard(workspace, blocking=False):
+            if _guard_stamp(stamp) is None and _guard_stamp(lock) is None:
+                return False
+            with verified_inactive() as inactive:
+                if inactive is not True:
+                    return False
+                # 旧进程也在根 CAS 中比较该代次。先推进再删除，避免锁外准备把
+                # "未建立 → 其他进程发表 → 退役" 误认为从未发表。等待根锁的线程
+                # 也持项目共享屏障，取到排他后没有任何等待者能继续使用旧 inode。
+                write_private_json_file_atomic_unlocked(project.with_name(".creation-exclusive-generation.lock"), {})
+                unlink_file_beneath(project.parent, stamp.relative_to(project.parent).parts)
+                unlink_file_beneath(project.parent, lock.relative_to(project.parent).parts)
+                return True
+    except SubagentCreationGuardBusy:
+        return False
 
 
 # LLM: owner 预留回收专用：锁序 owner 预留→根创建锁，只尝试一次、绝不等待；拿到才可在锁内核实“从未发表”。

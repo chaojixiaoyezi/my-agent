@@ -43,6 +43,7 @@ class ConversationStore:
         initialize: bool = True,
         model_default: Callable[[], str] | None = None,
         compact_root: str | Path | None = None,
+        subagent_workspace: str | Path | None = None,
     ) -> None:
         self.storage = ConversationStorage(root, initialize=initialize, compact_root=compact_root)
         self.threads = ThreadStore(self.storage, model_default=model_default)
@@ -57,6 +58,7 @@ class ConversationStore:
             load_thread_report=self.threads.load_report,
             recent_messages_report=self.messages.recent_report,
             disable_task_progress_policies=self.progress.disable_task,
+            subagent_workspace=subagent_workspace if initialize else None,
         )
         self.audits = AuditStore(self.storage, tasks=self.tasks)
         # 会话间派活（第一期）：只存派活记录与状态；正文引用 guidance，目标执行链接结构化。

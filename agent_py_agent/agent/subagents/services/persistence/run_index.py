@@ -727,6 +727,17 @@ class SubagentRunIndex:
             self._require_coverage(db)
             return self._known_ids(db, candidate_ids)
 
+    def creation_root_has_live_references(self, root_id: str) -> bool:
+        """点查根活跃身份；待提交或不完整的覆盖保持 unknown，由调用方保留。"""
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_scope_complete(db, {root_id}, "")
+            return db.execute(
+                "SELECT 1 FROM runs r INDEXED BY runs_active WHERE r.active=1 AND EXISTS "
+                "(SELECT 1 FROM membership m WHERE m.kind='lineage' AND m.scope_id=? AND m.run_id=r.run_id) LIMIT 1",
+                (root_id,),
+            ).fetchone() is not None
+
     def owner_capacity_snapshot(self, candidate_ids) -> tuple[int, set[str]]:
         """只在同一个项目的单一已提交事务中读取容量、已见身份和覆盖证据。"""
         with self.committed() as db:
