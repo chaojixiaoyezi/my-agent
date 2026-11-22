@@ -111,7 +111,8 @@ def gateway(evidence):
     config = evidence / "agent.yaml"
     config.write_text(
         f'gateway_port: {port}\ngateway_bind_host: 127.0.0.1\ngateway_worker_process_count: 0\n'
-        f'enable_self_learning: false\nenable_plugins: false\nbusiness_spaces_enabled: false\n'
+        'enable_self_learning: false\nenable_plugins: false\nbusiness_spaces_enabled: false\n'
+        'enable_tools: false\n'
         f'my_agent_home: {agent_home}\n'
     )
     import agent_py_agent
@@ -121,6 +122,7 @@ def gateway(evidence):
     assert (effective.gateway_bind_host, effective.gateway_port) == ("127.0.0.1", port)
     assert not effective.model_backend and not effective.api_base
     assert effective.gateway_worker_process_count == 0
+    assert not effective.enable_tools
     assert effective.gateway_port != 8420
     env = {key: os.environ[key] for key in ("PATH", "LANG", "PYTHONPATH", "PYTHON_GIL") if key in os.environ}
     env["PYTHONPATH"] = os.pathsep.join((str(Path(agent_py_agent.__file__).resolve().parents[1]), env.get("PYTHONPATH", "")))
@@ -148,6 +150,9 @@ def gateway(evidence):
         path, health = _wait_until(ready)
         assert json.loads(path.read_text()).get("worker_count", 0) == 0
         assert health["status"] == "running"
+        expected_sha = os.environ.get("HC65_ACCEPTANCE_EXPECTED_SHA")
+        if expected_sha:
+            assert health["build_identity"]["git_sha"] == expected_sha
         _event(evidence, event="ready", health=health, port=port, state=path)
         yield process, env, workspace, path, effective
         if process.poll() is None:
@@ -432,28 +437,52 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
     from threading import Event, Thread
     from uuid import uuid4
 
+    from agent_py_agent.agent.gateway_parts.durable_commit import (
+        TERMINAL_COMMIT_TOKEN,
+        terminal_confirmation_path,
+    )
+
     entered = Event()
     delivered = Event()
+    user_text = "HC65 test: return the isolated response."
+    response_text = "isolated reply"
+    generations = []
 
     class HeldModelResponse(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            user_messages = [item.get("content") for item in request.get("messages", []) if item.get("role") == "user"]
+            if self.path != "/v1/chat/completions" or not any(user_text in str(text) for text in user_messages):
+                _event(evidence, event="unexpected_model_request", path=self.path, purpose="non_user_generation")
+                self.send_error(422)
+                return
+            generations.append(request.get("model"))
+            _event(evidence, event="local_model_generation", model=request.get("model"), stream=request.get("stream"))
             entered.set()
             if not delivered.wait(10):
                 self.send_error(504)
                 return
             chunks = [
-                {"id": "fixture", "choices": [{"delta": {"role": "assistant", "content": "isolated reply"},
+                {"id": "fixture", "choices": [{"delta": {"role": "assistant", "content": response_text},
                                               "index": 0, "finish_reason": None}]},
                 {"id": "fixture", "choices": [{"delta": {}, "index": 0, "finish_reason": "stop"}]},
             ]
-            data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            if request.get("stream"):
+                mime = "text/event-stream"
+                data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            else:
+                mime = "application/json"
+                data = json.dumps({
+                    "id": "fixture", "choices": [{"message": {"role": "assistant", "content": response_text},
+                                                  "index": 0, "finish_reason": "stop"}],
+                })
+            body = data.encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(data.encode())))
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(data.encode())
+                self.wfile.write(body)
 
         def log_message(self, format, *args):
             _event(evidence, event="local_model_http", message=format % args)
@@ -476,7 +505,7 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             selected = agent.request_models(session_id=session, operation="select", payload={"profile_id": profile})
             assert added["ok"] and selected["ok"], (added, selected)
             status, reply = agent.post_gateway_json("/ask", {
-                "goal": "Return a short test response.", "conversation_id": session,
+                "goal": user_text, "conversation_id": session,
                 "workspace": {"cwd": str(root), "roots": [str(root)]},
             }, timeout=5)
             _event(evidence, event="ask", http_status=status, reply=reply)
@@ -494,9 +523,19 @@ def test_gateway_term_with_real_inflight_request(gateway, evidence):
             assert request_id and Path(request_id).name == request_id
             terminal = state_path.parent / "requests" / "terminal" / f"{request_id}.json"
             response = state_path.parent / "responses" / f"{request_id}.json"
-            assert terminal.is_file() and response.is_file()
+            confirmation_path = terminal_confirmation_path(terminal)
+            assert terminal.is_file() and response.is_file() and confirmation_path.is_file()
+            canonical = json.loads(terminal.read_text())
+            confirmation = json.loads(confirmation_path.read_text())
+            receipt = json.loads(response.read_text())
             _event(evidence, event="inflight_terminal", request_id=request_id, terminal=terminal,
-                   response=response, receipt=json.loads(response.read_text()))
+                   response=response, receipt=receipt, terminal_commit=confirmation)
+            assert generations == ["hc65-transport-fixture"]
+            assert canonical["request_id"] == receipt["id"] == confirmation["request_id"] == request_id
+            assert canonical[TERMINAL_COMMIT_TOKEN] == confirmation[TERMINAL_COMMIT_TOKEN]
+            assert canonical[TERMINAL_COMMIT_TOKEN]
+            assert canonical["terminal_response"]["response"].strip() == receipt["response"].strip() == response_text
+            assert canonical["terminal_response"]["ok"] and receipt["ok"], receipt
         finally:
             delivered.set()
             server.shutdown()
