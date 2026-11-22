@@ -13,7 +13,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 from .sqlite_connection import TrackedSQLiteConnection
 
@@ -32,8 +32,9 @@ FD_SAMPLE_INTERVAL_SECONDS = 0.25
 # 4.1：当前执行段的容量类别；renewal/control 可动用保留的 FD 余量，ordinary 不能。
 _CAPACITY_CLASS: ContextVar[str] = ContextVar("sqlite_capacity_class", default="ordinary")
 _CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
-# 外部连接池（如 PG 引擎）登记的只读计数回调：名字 -> 返回计数字典的函数。
-_CONNECTION_POOL_PROBES: dict[str, Callable[[], dict]] = {}
+_EXTERNAL_POOL_LOCK = threading.Lock()
+_EXTERNAL_POOLS = WeakSet()
+_ACTIVE_EXTERNAL_POOLS = set()
 
 
 @dataclass(eq=False)
@@ -140,11 +141,14 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 
 
 def _after_fork() -> None:
-    global _REGISTRY, _CAPACITY
+    global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
     _CAPACITY = _CapacityLedger()
+    _EXTERNAL_POOL_LOCK = threading.Lock()
+    _EXTERNAL_POOLS = WeakSet()
+    _ACTIVE_EXTERNAL_POOLS = set()
 
 
 if hasattr(os, "register_at_fork"):
@@ -170,7 +174,8 @@ def invalidate(path: Path) -> None:
 
 def retire_idle_connections(*, now: float | None = None) -> int:
     """回收达到空闲期限的物理连接，返回实际关闭数。"""
-    return _REGISTRY.retire_idle(_now() if now is None else now)
+    cutoff = _now() if now is None else now
+    return _REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
 
 
 # LLM: 只在本执行段内生效、退出即还原；类别不授予任何数据库权限，只决定能否动用保留的 FD 余量。
@@ -335,15 +340,22 @@ def sqlite_cache_has_room(path, *, per_db, total):
                 and _CAPACITY.by_db["sqlite", _absolute(path), "ordinary"] < per_db)
 
 
-# LLM: 外部池（如 storage_backend 的 PG 引擎）只登记只读计数回调；回调须快且不开连接，异常只记类型名。
-# 函数用途: 登记或替换一个外部连接池的计数回调，供进程连接预算清点按库汇报。
-def register_connection_pool_probe(name: str, probe: Callable[[], dict]) -> None:
-    _CONNECTION_POOL_PROBES[str(name)] = probe
+def register_connection_pool(pool) -> None:
+    with _EXTERNAL_POOL_LOCK:
+        _EXTERNAL_POOLS.add(pool)
 
 
-# 函数用途: 撤销外部连接池的计数回调（池关闭时调用）。
-def unregister_connection_pool_probe(name: str) -> None:
-    _CONNECTION_POOL_PROBES.pop(str(name), None)
+def retain_connection_pool(pool, *, active: bool) -> None:
+    with _EXTERNAL_POOL_LOCK:
+        if active:
+            _ACTIVE_EXTERNAL_POOLS.add(pool)
+        else:
+            _ACTIVE_EXTERNAL_POOLS.discard(pool)
+
+
+def _external_pools():
+    with _EXTERNAL_POOL_LOCK:
+        return tuple(_EXTERNAL_POOLS)
 
 
 # 函数用途: 返回进程 FD 软上限；无上限或平台不支持时返回 None。
@@ -457,11 +469,16 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
 def connection_budget_snapshot() -> dict[str, object]:
     by_db = held_connections_by_db()
     pools: dict[str, dict] = {}
-    for name, probe in tuple(_CONNECTION_POOL_PROBES.items()):
-        try:
-            pools[name] = dict(probe())
-        except Exception as exc:  # noqa: BLE001 清点只读，外部回调失败只记类型
-            pools[name] = {"error": type(exc).__name__}
+    for pool in _external_pools():
+        row = pool.budget_snapshot()
+        group = pools.setdefault(row["database"], {"backend": row["backend"], "in_use": 0, "idle": 0, "engines": []})
+        group["in_use"] += row["in_use"]
+        group["idle"] += row["idle"]
+        group["engines"].append(row)
+        if row["backend"] == "sqlite" and row["in_use"] + row["idle"]:
+            sqlite_group = by_db.setdefault(str(pool.database), {"in_use": 0, "idle": 0})
+            sqlite_group["in_use"] += row["in_use"]
+            sqlite_group["idle"] += row["idle"]
     totals = {"in_use": sum(group["in_use"] for group in by_db.values()),
               "idle": sum(group["idle"] for group in by_db.values()), "databases": len(by_db)}
     return {"pid": os.getpid(), "sqlite": {"total": totals, "by_db": by_db}, "pools": pools,
