@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .recovery_pending_index import (
+    ProjectionReadUnavailableError,
     directory_page,
     private_projection_connection,
     projection_file_stamp,
@@ -466,7 +467,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
 
 
 def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tuple[tuple[tuple[Path, dict], ...], str]:
-    """从已发表的等待区按文件名续扫描，跳过读中变代，下一轮再复核。"""
+    """只读已发表的等待区。缺库等待原写者建立投影，下轮仍重查。"""
     if type(limit) is not int or not 1 <= limit <= _PAGE:
         raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
     try:
@@ -476,8 +477,12 @@ def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tup
             rows = db.execute("""SELECT name, stamp FROM requests
                 WHERE dirty=0 AND history_wait=1 AND name>? ORDER BY name LIMIT ?""",
                               (after, limit + 1)).fetchall()
-    except FileNotFoundError:
-        return (), ""
+    except (FileNotFoundError, ProjectionReadUnavailableError) as error:
+        if (isinstance(error, FileNotFoundError)
+                or getattr(error, "reason", "") == "projection_file_missing"
+                or isinstance(error.__cause__, FileNotFoundError)):
+            return (), ""
+        raise
     candidates = []
     for name, stamp in rows[:limit]:
         path = inbox / projection_key(name)
