@@ -78,7 +78,7 @@ class OwnerCapacityReservation:
 class OwnerCapacityDecision:
     admitted: bool
     reservation: OwnerCapacityReservation | None
-    # 本批之前的 owner 级占用：各项目已提交活跃数 + 尚未在索引出现的预留名额。
+    # 本批之前的 owner 级占用：已提交活跃数、待核实库存的上界和未发表的预留名额。
     owner_active: int
     # owner_active 中尚未发表的预留名额。
     reserved: int
@@ -197,7 +197,7 @@ class _CapacityIndex(SubagentRunIndex):
 
     @staticmethod
     def schema_current(db):
-        return db.execute("PRAGMA user_version").fetchone() == (1,)
+        return db.execute("PRAGMA user_version").fetchone() == (2,)
 
     def _ensure_schema(self, db):
         if self.schema_current(db):
@@ -206,7 +206,6 @@ class _CapacityIndex(SubagentRunIndex):
             raise OwnerCapacityUnavailable("owner 容量库存尚未初始化")
         db.executescript("""
             PRAGMA auto_vacuum=INCREMENTAL;
-            PRAGMA journal_size_limit=4194304;
             CREATE TABLE IF NOT EXISTS projects (
                 path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
                 after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
@@ -233,7 +232,38 @@ class _CapacityIndex(SubagentRunIndex):
                 discovery_generation TEXT NOT NULL DEFAULT '', discovery_cursor TEXT NOT NULL DEFAULT ''
             );
             INSERT INTO coverage(complete) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM coverage);
-            PRAGMA user_version=1;
+        """)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
+        for name, declaration in (
+            ("capacity_slots", "INTEGER"),
+            ("capacity_seeded", "INTEGER NOT NULL DEFAULT 0"),
+            ("inventory_after", "INTEGER NOT NULL DEFAULT 0"),
+            ("inventory_slots", "INTEGER NOT NULL DEFAULT 0"),
+            ("inventory_complete_basis", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
+        db.executescript("""
+            CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path)
+                WHERE complete=0 AND capacity_slots IS NULL;
+            CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL);
+            INSERT INTO residual_total SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM residual_total);
+            CREATE TRIGGER IF NOT EXISTS capacity_residual_insert AFTER INSERT ON projects
+                WHEN NEW.capacity_slots>0
+                BEGIN UPDATE residual_total SET value=value+NEW.capacity_slots; END;
+            CREATE TRIGGER IF NOT EXISTS capacity_residual_update AFTER UPDATE OF capacity_slots ON projects
+                WHEN coalesce(NEW.capacity_slots,0)!=coalesce(OLD.capacity_slots,0)
+                BEGIN UPDATE residual_total SET value=value+coalesce(NEW.capacity_slots,0)
+                    -coalesce(OLD.capacity_slots,0); END;
+            CREATE TRIGGER IF NOT EXISTS capacity_residual_delete AFTER DELETE ON projects
+                WHEN OLD.capacity_slots>0
+                BEGIN UPDATE residual_total SET value=value-OLD.capacity_slots; END;
+            CREATE TABLE IF NOT EXISTS capacity_maintenance_progress (
+                only_row INTEGER PRIMARY KEY CHECK(only_row=1), after_project TEXT NOT NULL DEFAULT '',
+                retry_pass INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1);
+            PRAGMA user_version=2;
         """)
         return True
 
@@ -300,7 +330,8 @@ def _capacity_for_workspace(workspace):
 def _register_project(db, project, generation):
     db.execute(
         "INSERT INTO projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
-        "generation=excluded.generation,complete=0,after_run='',issue='' "
+        "generation=excluded.generation,complete=0,after_run='',issue='',capacity_slots=NULL,"
+        "capacity_seeded=0,inventory_after=0,inventory_slots=0,inventory_complete_basis=0 "
         "WHERE projects.generation!=excluded.generation",
         (project, generation),
     )
@@ -336,9 +367,14 @@ def stage_capacity_changes(index, local, changes):
     generation = _index_generation(index)
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
+        # 新代的本地写入不得消去旧代活跃占用，旧 intent 也只能由其代次结清。
         db.executemany(
             "INSERT INTO occupancy VALUES (?,?,?,?,?) ON CONFLICT(project,run_id) DO UPDATE SET "
-            "active=max(occupancy.active,excluded.active),generation=excluded.generation,intent=excluded.intent",
+            "active=max(occupancy.active,excluded.active),"
+            "generation=CASE WHEN occupancy.generation=excluded.generation OR "
+            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
+            "intent=CASE WHEN occupancy.generation=excluded.generation OR "
+            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END",
             ((project, run_id, row[0] if row is not None else 0, generation, token) for run_id, row in changes.items()),
         )
     return projection, project, generation, token, changes
@@ -377,48 +413,66 @@ def _read_capacity_snapshot(directory, reader):
 
 
 def _publication_evidence(db, workspace, generation, run_ids):
-    _require_owner_coverage(db, (workspace, generation))
-    settled = _known_ids(db, workspace, run_ids, settled=True)
-    return settled, _known_ids(db, workspace, run_ids) - settled
+    _require_owner_coverage(db, (workspace, generation), publication=True)
+    settled = _known_ids(db, workspace, run_ids, settled=True, generation=generation)
+    in_flight = {
+        run_id for run_id in run_ids if db.execute(
+            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND generation=? AND intent IS NOT NULL",
+            (workspace, run_id, generation),
+        ).fetchone()
+    }
+    return settled, in_flight
 
 
-def _require_owner_coverage(db, required_project=None):
+def _require_owner_coverage(db, required_project=None, *, publication=False):
     if required_project is not None:
         project, generation = required_project
-        registered = db.execute("SELECT generation FROM projects WHERE path=?", (project,)).fetchone()
-        if registered != (generation,):
+        registered = db.execute("SELECT generation,complete FROM projects WHERE path=?", (project,)).fetchone()
+        try:
+            actual = _index_generation(SimpleNamespace(path=Path(project) / SubagentRunIndex.filename))
+        except (OSError, OwnerCapacityUnavailable):
+            actual = None
+        if not registered or registered[0] != generation or actual != generation:
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
-    state = db.execute("SELECT complete FROM coverage").fetchone()
-    project = db.execute("SELECT path,issue FROM projects WHERE complete=0 ORDER BY path LIMIT 1").fetchone()
-    if state != (1,) or project:
-        current = Path(project[0]).parent.name if project else "项目清单"
-        if project and project[1]:
-            raise OwnerCapacityUnavailable(
-                f"项目 {current} 的旧运行库存尚无法核实（{project[1]}）；"
-                "请先核查该项目的运行索引与规范 task.json，再运行 owner 维护"
-            )
+        if publication and registered[1] != 1:
+            raise OwnerCapacityUnavailable("本项目的发表库存未核实，请保留预留并等待维护")
+    if db.execute("SELECT complete FROM coverage").fetchone() != (1,):
         raise OwnerCapacityUnavailable(
-            f"owner 子代理容量迁移未完成（{current}）；请等待 owner 维护核实项目库存后再试"
+            "owner 子代理项目清单迁移未完成，请等待维护核实项目库存后再试"
         )
+    if publication:
+        return 0
+    # 非请求项目由原有分页代次巡检核对。正常写者在本地提交前先通过 owner 库登记代次。
+    fault = db.execute(
+        "SELECT path,issue FROM projects WHERE complete=0 AND capacity_slots IS NULL ORDER BY path LIMIT 1",
+    ).fetchone()
+    if fault:
+        path, issue = fault
+        raise OwnerCapacityUnavailable(
+            f"项目 {Path(path).parent.name} 未取得容量上界（{issue or 'inventory_unverified'}），请核查运行索引并等待维护"
+        )
+    return db.execute("SELECT value FROM residual_total").fetchone()[0]
 
 
-def _known_ids(db, workspace, run_ids, *, settled=False):
+def _known_ids(db, workspace, run_ids, *, settled=False, generation=None):
     return {
         run_id for run_id in run_ids
         if db.execute(
-            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR (?=0 AND active=1))",
-            (workspace, run_id, int(settled)),
+            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR (?=0 AND active=1)) "
+            "AND (? IS NULL OR generation=?)",
+            (workspace, run_id, int(settled), generation, generation),
         ).fetchone()
     }
 
 
 def _owner_occupancy(db, ledger, *, exclude="", required_project=None):
-    _require_owner_coverage(db, required_project)
-    active = db.execute("SELECT value FROM active_total").fetchone()[0]
+    residual = _require_owner_coverage(db, required_project)
+    active = db.execute("SELECT value FROM active_total").fetchone()[0] + residual
     reserved = 0
     for reservation_id, row in ledger["reservations"].items():
         if reservation_id != exclude:
-            known = _known_ids(db, row["workspace"], row["run_ids"])
+            project = db.execute("SELECT generation FROM projects WHERE path=?", (row["workspace"],)).fetchone()
+            known = _known_ids(db, row["workspace"], row["run_ids"], generation=project[0]) if project else ()
             reserved += max(0, row["count"] - len(known))
     return active, reserved
 
@@ -550,6 +604,48 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
     return True
 
 
+def _capacity_inventory_page(local, after):
+    # 两个稀疏索引按同一个 seq 上界推进。封闭名单中未知项结项后的占用只会减少。
+    rows = local.execute(
+        "SELECT seq,done,error_type FROM ("
+        "SELECT seq,done,error_type FROM inventory WHERE done=0 AND seq>? ORDER BY seq LIMIT ?) "
+        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory "
+        "WHERE done=1 AND error_type!='' AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
+        (after, _MIGRATION_PAGE, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
+    ).fetchall()
+    slots = 0
+    for seq, done, error_type in rows:
+        if not done or error_type == "InventoryCanonicalMismatch":
+            slots += 1
+        elif error_type not in {"FileNotFoundError", "NotADirectoryError", "NoFollowPathError"}:
+            return None, 0
+    if len(rows) < _MIGRATION_PAGE:
+        return -1, slots
+    return rows[-1][0], slots
+
+
+def _seed_capacity_runs(local, db, project, generation, after_run):
+    # 正常恢复责任也在 runs；孤立的 pending_commits 只能证明仍需保留一槽。
+    rows = local.execute(
+        "WITH page_ids AS (SELECT run_id FROM (SELECT run_id FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?) "
+        "UNION SELECT run_id FROM (SELECT run_id FROM pending_commits WHERE run_id>? ORDER BY run_id LIMIT ?)) "
+        "SELECT page_ids.run_id,coalesce(r.active,1),r.run_id IS NOT NULL FROM page_ids "
+        "LEFT JOIN runs r USING(run_id) "
+        "ORDER BY page_ids.run_id LIMIT ?",
+        (after_run, _MIGRATION_PAGE, after_run, _MIGRATION_PAGE, _MIGRATION_PAGE),
+    ).fetchall()
+    for run_id, active, indexed in rows:
+        current = db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                             (project, run_id)).fetchone()
+        if current is None or current[1] is None and (current[0] == generation or active and indexed):
+            # 同一个已提交的活动 ID 可以移交代次。旧代 intent 或未证终态保留原占用。
+            _set_run_occupancy(db, project, generation, run_id, (active,))
+        elif current[0] != generation and active:
+            db.execute("UPDATE occupancy SET active=1 WHERE project=? AND run_id=? AND active=0",
+                       (project, run_id))
+    return rows[-1][0] if rows else after_run, len(rows) < _MIGRATION_PAGE
+
+
 def _seed_project_capacity(projection, index):
     project = _workspace_key(index.workspace)
     generation = _index_generation(index)
@@ -562,28 +658,59 @@ def _seed_project_capacity(projection, index):
         for run_id, token in intents:
             row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
             _settle_run_intent(db, project, generation, run_id, token, row)
-        complete, after_run = db.execute(
-            "SELECT complete,after_run FROM projects WHERE path=?", (project,),
+        previous = db.execute(
+            "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
+            "inventory_complete_basis FROM projects WHERE path=?", (project,),
         ).fetchone()
+        complete, after_run, issue, bound, seeded, cursor, slots, complete_basis = previous
         more_intents = len(intents) == _MIGRATION_PAGE
-        if complete or local.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+        meta = dict(local.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready')"))
+        if meta.get("inventory_ready") != 1:
+            if complete or seeded or cursor or bound is not None:
+                db.execute("UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+                           "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=?", (project,))
             return more_intents
-        if local.execute("SELECT 1 FROM inventory WHERE done=1 AND error_type!='' LIMIT 1").fetchone():
-            # 旧的列表投影可隔离坏行，容量覆盖仍保留真实未知。
-            raise OwnerCapacityUnavailable(f"项目 {index.workspace.parent.name} 有未核实的旧运行记录")
-        rows = local.execute("SELECT run_id,active FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
-                             (after_run, _MIGRATION_PAGE)).fetchall()
-        for run_id, active in rows:
-            _set_run_occupancy(db, project, generation, run_id, (active,))
-        uncovered_prior = db.execute(
-            "SELECT 1 FROM occupancy WHERE active=1 AND project=? AND generation!=? LIMIT 1",
-            (project, generation),
-        ).fetchone()
-        complete = len(rows) < _MIGRATION_PAGE and not uncovered_prior
-        issue = "previous_generation_active_unconfirmed" if uncovered_prior and len(rows) < _MIGRATION_PAGE else ""
-        db.execute("UPDATE projects SET complete=?,after_run=?,issue=? WHERE path=?",
-                   (int(complete), rows[-1][0] if rows else after_run, issue, project))
-        return more_intents or len(rows) == _MIGRATION_PAGE
+        local_complete = meta.get("complete") == 1 and local.execute(
+            "SELECT 1 FROM inventory WHERE done=0 LIMIT 1",
+        ).fetchone() is None
+        if complete and local_complete:
+            return more_intents
+        if not local_complete and (complete or complete_basis):
+            complete, after_run, bound, seeded, cursor, slots, complete_basis = 0, "", None, 0, 0, 0, 0
+        if local_complete and not complete_basis:
+            # 部分扫描可能保留已释放责任。完整后从新一轮稀疏索引快照取准确值。
+            cursor, slots, complete_basis = 0, 0, 1
+        if not seeded:
+            after_run, seeded = _seed_capacity_runs(local, db, project, generation, after_run)
+        inventory_more = False
+        if cursor != -1:
+            next_cursor, page_slots = _capacity_inventory_page(local, cursor)
+            if next_cursor is None:
+                bound = None
+                issue = "project_capacity_bound_unavailable"
+            else:
+                cursor = next_cursor
+                slots += page_slots
+                inventory_more = cursor != -1
+        if _index_generation(index) != generation:
+            raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
+        if seeded and cursor == -1:
+            # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
+            uncovered_prior = db.execute(
+                "SELECT 1 FROM occupancy WHERE project=? AND generation!=? AND active=1 "
+                "UNION ALL SELECT 1 FROM occupancy WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
+                (project, generation, project, generation),
+            ).fetchone()
+            bound = slots
+            complete = local_complete and not uncovered_prior
+            if local_complete:
+                issue = "previous_generation_active_unconfirmed" if uncovered_prior else ""
+        current = (int(complete), after_run, issue, bound, int(seeded), cursor, slots, complete_basis)
+        if current != previous:
+            db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
+                       "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?", (*current, project))
+        return more_intents or not seeded or inventory_more
+
 
 
 def initialize_owner_capacity(service):
@@ -643,10 +770,14 @@ def _verify_project_generations(projection):
             mismatches.append((path, recorded))
     with projection.connect(write=True) as db:
         db.executemany(
-            "UPDATE projects SET complete=0,after_run='' WHERE path=? AND generation=?",
-            mismatches,
+            "UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+            "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=? AND generation=? "
+            "AND (complete!=0 OR after_run!='' OR capacity_slots IS NOT NULL OR capacity_seeded!=0 "
+            "OR inventory_after!=0 OR inventory_slots!=0 OR inventory_complete_basis!=0)", mismatches,
         )
-        db.execute("UPDATE coverage SET verified_after=?", (page[-1][0] if len(page) == _MIGRATION_PAGE else "",))
+        next_position = page[-1][0] if len(page) == _MIGRATION_PAGE else ""
+        db.execute("UPDATE coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
+                   (next_position, position, next_position))
 
 
 def _project_source_stamp(path):

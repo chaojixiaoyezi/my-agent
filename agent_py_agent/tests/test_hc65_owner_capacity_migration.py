@@ -96,12 +96,24 @@ def test_invalid_legacy_inventory_stays_unknown(tmp_path):
     invalid = _write_flat_legacy_run(projects / "legacy-invalid", "legacy-run", "RUNNING")
     invalid.write_text("{", encoding="utf-8")
 
-    agent = _agent(tmp_path)
+    agent = _agent(tmp_path, cap=1)
     _wait_for_maintenance(agent.subagents)
-    refused = _create(agent, "旧数据还没有核实")
-    assert refused.error_code == "SUBAGENT_CAPACITY_UNAVAILABLE"
+    projection = oc._CapacityIndex(oc.owner_capacity_dir(agent.subagents))
+    legacy = oc.SubagentRunIndex(invalid.parent.parent)
+    oc._seed_project_capacity(projection, legacy)
+    with legacy.committed() as db:
+        assert db.execute("SELECT done,error_type FROM inventory WHERE run_id='legacy-run'").fetchone() == (0, "JSONDecodeError")
+    with projection.committed() as db:
+        assert db.execute("SELECT complete FROM projects WHERE path=?", (str(legacy.workspace),)).fetchone() == (0,)
+
+    refused = _create(agent, "未知旧数据按一槽计算")
+    assert refused.error_code == "SUBAGENT_CAPACITY_EXCEEDED"
     assert refused.effect_outcome == "not_started"
     assert agent.subagents.list_runs() == []
+    agent.owner_policy = replace(agent.owner_policy, max_subagents=2)
+    admitted = _create(agent, "保守上界内仍可创建")
+    assert admitted.ok, admitted.output
+    assert oc.owner_active_count(agent.subagents) == 2
 
 
 def test_hard_exit_after_local_commit_before_owner_settlement(tmp_path):
