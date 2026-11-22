@@ -346,6 +346,11 @@ def _recover_terminal_closeout(paths, path, payload, context):
         if isinstance(outcome, dict) and outcome.get("status") == "unknown":
             return ""
         intent_path, response, owner_epoch = intent
+        if any(isinstance(response.get(field), dict) for field in ("provider_transient_resume", "restart_resume")):
+            raise DataCorruptionError(
+                "GATEWAY_TERMINAL_INTENT_NOT_FINAL: retained result includes an execution transport marker; "
+                "canonical write and requeue not_started; verify the original closeout before resuming"
+            )
         binding = _terminal_closeout_owner_epoch(current, context.agent, owner_epoch)
 
     from ..common.request_execution_ports import current_request_execution_source
@@ -1200,6 +1205,8 @@ def repair_gateway_terminal_projections(
                             )
                 except BlockingIOError:
                     failure["quarantined"] = False
+                if failure.get("quarantined"):
+                    _report_gateway_side_effect_error("quarantine_gateway_terminal_authority", canonical.stem, exc)
             errors.append(failure)
             continue
         projected += 1
