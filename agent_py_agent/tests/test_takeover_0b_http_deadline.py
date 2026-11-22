@@ -25,6 +25,9 @@ from agent_py_agent.agent.gateway_parts.business_stream_pool import BusinessStre
 from agent_py_agent.agent.gateway_parts.control_operation_service import (
     gateway_control_operation_path,
 )
+from agent_py_agent.agent.gateway_parts.http_lanes import (
+    HTTP_REQUEST_DEADLINE_SECONDS as PRODUCTION_REQUEST_DEADLINE_SECONDS,
+)
 from agent_py_agent.agent.gateway_parts.input_delivery_service import (
     gateway_input_receipt_path,
     reconcile_gateway_input_request,
@@ -381,7 +384,7 @@ def test_contended_owner_does_not_block_unrelated_owner_or_status(server, monkey
 
 
 
-def test_first_input_shares_deadline_with_projection_lock(server):
+def test_first_input_shares_deadline_with_projection_lock(server, monkeypatch):
     _, paths = server
     # 无模型宿主的普通本地队列仍走同一 input receipt / canonical projection writer。
     http_service._server_instance.agent = None
@@ -398,6 +401,10 @@ def test_first_input_shares_deadline_with_projection_lock(server):
     with pytest.raises(ProjectionReadUnavailableError):
         projection.page("receipt")
     assert not projection.path.exists()
+    # 写锁阶段保留夹具的紧时限。正常随后用生产时限首次建库并核实同一请求受理。
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", PRODUCTION_REQUEST_DEADLINE_SECONDS)
     status, _, body, _ = _request(server, "POST", "/ask", payload)
-    assert status == 202 and json.loads(body)["request_id"] == request_id
+    reply = json.loads(body)
+    assert status == 202, reply
+    assert reply["request_id"] == request_id
     assert [key for key, _ in projection.page("receipt")] == [request_id]
