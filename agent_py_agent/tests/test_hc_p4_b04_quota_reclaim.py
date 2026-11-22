@@ -38,6 +38,9 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
     quota = owner_quota_enforcer_from_policy(home.owner_home_dir)
     assert quota.max_bytes == 1024 * 1024
     data = memory.read_bytes()
+    cache_path = memory.parent / "memory_text_vectors.json"
+    before = cache_path.stat()
+    cache_bytes = cache_path.read_bytes()
     entered, release = Event(), Event()
     commits = []
 
@@ -63,6 +66,10 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
             count, error = blocked.result(10)
             assert count == 0 and error.startswith("BlockingIOError:"), (count, error)
             assert set(cache.keys()) == {live, orphan} and memory.read_bytes() == data
+            after = cache_path.stat()
+            assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+            assert cache_path.read_bytes() == cache_bytes
+            assert len(commits) == (1 if coordinator else 0)
             assert executor.submit(reclaim, other_home).result(10) == (1, "")
             assert set(other_cache.keys()) == {other_live}
         finally:
