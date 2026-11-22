@@ -8,8 +8,9 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import count
 from operator import attrgetter
 from typing import Any
 
@@ -89,10 +90,13 @@ class ModelCallLedgerOptions:
     record_sink: Callable[[ModelCallRecord], None] | None = None
 
 
+_DEFAULT_MODEL_CALL_CLOCK = time.monotonic
+
+
 @fast_frozen
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class ModelCallLedgerContext:
-    now: Callable[[], float] = time.monotonic
+    now: Callable[[], float] = _DEFAULT_MODEL_CALL_CLOCK
 
 
 @fast_frozen
@@ -613,6 +617,39 @@ class ModelCallAdmissionClosedError(RuntimeError):
         self.closure = closure
 
 
+class _InflightStartIndex:
+    """在原账本锁或准入表锁内维护有界的开始时间堆。"""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[float, int, str]] = {}
+        self.heap: list[tuple[float, int, str]] = []
+        self.sequence = count()
+
+    def put(self, key: str, started_at: float) -> None:
+        previous = self.entries.get(key)
+        if previous is not None and previous[0] == started_at:
+            return
+        entry = (started_at, next(self.sequence), key)
+        self.entries[key] = entry
+        heapq.heappush(self.heap, entry)
+        self._prune()
+
+    def remove(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            self.entries.pop(key, None)
+        self._prune()
+
+    def _prune(self) -> None:
+        if len(self.heap) > 2 * len(self.entries) + 32:
+            self.heap[:] = self.entries.values()
+            heapq.heapify(self.heap)
+        while self.heap and self.entries.get(self.heap[0][2]) is not self.heap[0]:
+            heapq.heappop(self.heap)
+
+    def oldest(self) -> float | None:
+        return self.heap[0][0] if self.heap else None
+
+
 # LLM: 本进程唯一的模型调用准入表。每本账本构造时在 lock 内弱登记，所以关门快照一定包含关门前建的全部账本；
 #   ModelCallLedger.started 在账本锁内读 closure，所以每次登记要么早于这本账被结清（会被结清成 failed），要么被拒绝，
 #   没有“快照之后迟到”的窗口，也不靠再扫一次。只由停机结清关门，进程内不重开；弱引用不延长账本寿命。
@@ -622,9 +659,37 @@ class _ModelCallAdmissionRegistry:
     # 函数用途: 建立空的进程准入表：登记锁、账本弱引用集合和关门原因（未关门为 None）。
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.inflight: dict[str, tuple[weakref.ReferenceType[ModelCallLedger], int, float]] = {}
+        self.custom_clock_inflight: dict[str, tuple[weakref.ReferenceType[ModelCallLedger], int, float]] = {}
+        self.default_clock_inflight: dict[str, tuple[weakref.ReferenceType[ModelCallLedger], int]] = {}
+        self.default_clock_starts = _InflightStartIndex()
+        self.default_clock_count = 0
         self.ledgers: weakref.WeakSet[ModelCallLedger] = weakref.WeakSet()
         self.closure: ModelCallAdmissionClosure | None = None
+
+
+    def remove_inflight(self, ledger_id: str) -> None:
+        self.custom_clock_inflight.pop(ledger_id, None)
+        previous = self.default_clock_inflight.pop(ledger_id, None)
+        if previous is not None:
+            self.default_clock_count -= previous[1]
+            self.default_clock_starts.remove((ledger_id,))
+
+    def publish_inflight(
+        self,
+        ledger: ModelCallLedger,
+        active_count: int,
+        oldest: float | None,
+    ) -> None:
+        ledger_id = ledger.ledger_id
+        if oldest is None:
+            self.remove_inflight(ledger_id)
+        elif ledger.context.now is _DEFAULT_MODEL_CALL_CLOCK:
+            previous = self.default_clock_inflight.get(ledger_id)
+            self.default_clock_count += active_count - (previous[1] if previous is not None else 0)
+            self.default_clock_inflight[ledger_id] = (ledger._admission_ref, active_count)
+            self.default_clock_starts.put(ledger_id, oldest)
+        else:
+            self.custom_clock_inflight[ledger_id] = (ledger._admission_ref, active_count, oldest)
 
 
 _ADMISSION_REGISTRY = _ModelCallAdmissionRegistry()
@@ -647,8 +712,7 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
         self._index: dict[str, int] = {}
         self._scope_aggregates: dict[tuple[str, str], _ModelCallAggregate] = {}
         self._retained_calls: dict[str, set[ModelCallRetention]] = {}
-        self._inflight_starts: dict[str, float] = {}
-        self._inflight_by_time: list[tuple[float, str]] = []
+        self._inflight = _InflightStartIndex()
         self._stale_open_calls_trimmed = 0
         self._lock = threading.RLock()
         self.ledger_id = uuid.uuid4().hex
@@ -1004,8 +1068,7 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
         self._index[record.call_id] = len(self._records)
         self._records.append(record)
         if record.status not in _TERMINAL_STATUSES:
-            self._inflight_starts[record.call_id] = record.started_at
-            heapq.heappush(self._inflight_by_time, (record.started_at, record.call_id))
+            self._inflight.put(record.call_id, record.started_at)
             self._publish_inflight()
         for aggregate in self._aggregates_for(record):
             aggregate.observe_new(record)
@@ -1023,29 +1086,15 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
         if record.status in _TERMINAL_STATUSES and previous.status not in _TERMINAL_STATUSES:
             self._drop_inflight((record.call_id,))
 
-    def _drop_inflight(self, call_ids) -> None:
-        for call_id in call_ids:
-            del self._inflight_starts[call_id]
-        heap = self._inflight_by_time
-        active = self._inflight_starts
-        # 终态顺序与开始顺序无关。惰性删除按活跃集大小压实，避免长期悬挂首项积累历史。
-        if len(heap) > 2 * len(active) + 32:
-            heap[:] = [(started, call_id) for call_id, started in active.items()]
-            heapq.heapify(heap)
-        while heap and active.get(heap[0][1]) != heap[0][0]:
-            heapq.heappop(heap)
+    def _drop_inflight(self, call_ids: Iterable[str]) -> None:
+        self._inflight.remove(call_ids)
         self._publish_inflight()
 
     def _publish_inflight(self) -> None:
         # 账本锁始终先于准入表锁，仅发布在途集合的计数和最早开始时间。
         registry = _ADMISSION_REGISTRY
         with registry.lock:
-            if not self._inflight_by_time:
-                registry.inflight.pop(self.ledger_id, None)
-            else:
-                registry.inflight[self.ledger_id] = (
-                    self._admission_ref, len(self._inflight_starts), self._inflight_by_time[0][0],
-                )
+            registry.publish_inflight(self, len(self._inflight.entries), self._inflight.oldest())
 
     # LLM: 原 scope 容器身份不随 pin 改变；保留调用的 request/run 在物理观察结束前不得被 LRU 淘汰。
     # 函数用途: 取得调用所属累计容器，并按普通窗口与准确保留权清理历史统计。
@@ -1104,7 +1153,7 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
             # 大量 live/pinned 超过窗口时仍保留原数组与索引；只有实际淘汰才需要重排。
             return
         self._stale_open_calls_trimmed += _count_stale_open_trimmed(self._records, keep, stale_seconds)
-        stale = self._inflight_starts.keys() - keep
+        stale = self._inflight.entries.keys() - keep
         self._records = [record for record in self._records if record.call_id in keep]
         if stale:
             self._drop_inflight(stale)
@@ -1128,7 +1177,7 @@ def _register_ledger_admission(ledger: ModelCallLedger) -> weakref.ReferenceType
 
     def discard(_reference):
         with registry.lock:
-            registry.inflight.pop(ledger_id, None)
+            registry.remove_inflight(ledger_id)
 
     with registry.lock:
         registry.ledgers.add(ledger)
@@ -1167,12 +1216,13 @@ def close_model_call_admission(closure: ModelCallAdmissionClosure) -> tuple[Mode
 
 
 def model_call_inflight_snapshot() -> tuple[int, float]:
-    """状态面只复制活动账本的数值投影，时钟读取在共享锁之外。"""
+    """默认单调时钟只读一次进程累计；显式注入时钟保留原时间基准。"""
     registry = _ADMISSION_REGISTRY
     with registry.lock:
-        active = registry.inflight.copy()
-    count = 0
-    oldest_age = 0.0
+        count = registry.default_clock_count
+        default_oldest = registry.default_clock_starts.oldest()
+        active = registry.custom_clock_inflight.copy()
+    oldest_age = max(0.0, _DEFAULT_MODEL_CALL_CLOCK() - default_oldest) if default_oldest is not None else 0.0
     for reference, ledger_count, started_at in active.values():
         ledger = reference()
         if ledger is not None:

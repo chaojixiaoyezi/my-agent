@@ -137,7 +137,8 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
                 raise OSError('tool telemetry source changed during tail sealing; no truncation performed')
             if completed:
                 os.lseek(writer, 0, os.SEEK_END)
-                os.write(writer, b'\n')
+                if os.write(writer, b'\n') != 1:
+                    raise OSError('tool telemetry tail newline write was short; append not started')
             else:
                 sidecar = (*PARTS, '.tool_calls.jsonl.torn-' + hashlib.sha256(tail).hexdigest())
                 write_bytes_atomic_beneath(home, sidecar, tail)

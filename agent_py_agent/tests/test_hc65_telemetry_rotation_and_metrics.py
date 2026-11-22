@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import gc
+import http.client
 import json
 import os
+import select
 import subprocess
 import sys
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from threading import Event
 
 import pytest
 
+from agent_py_agent.agent.contracts import model_call_ledger
 from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallFailureParams,
     ModelCallFirstTokenParams,
@@ -36,6 +39,8 @@ from agent_py_agent.agent.observability import telemetry_ledger
 home, action, prefix = sys.argv[1:]
 ledger = telemetry_ledger.ToolTelemetryLedger(home)
 telemetry_ledger.TELEMETRY_VOLUME_MAX_BYTES = 1800
+if action == "witness":
+    print("ready", flush=True)
 assert sys.stdin.readline() == "start" + chr(10)
 
 if action == "torn":
@@ -56,7 +61,7 @@ elif action == "rename":
     os.rename = interrupted
     os.supports_dir_fd.add(interrupted)
     telemetry_ledger.TELEMETRY_VOLUME_MAX_BYTES = 1
-elif action == "short":
+elif action in {"short", "witness"}:
     original = os.write
     def short(fd, data):
         return original(fd, memoryview(data)[:11])
@@ -134,6 +139,28 @@ def test_concurrent_durable_append_rotation_and_crash_recovery(tmp_path):
         assert original_rows[0] == "seed" and set(original_rows) <= acknowledged
 
 
+@pytest.mark.skipif(not hasattr(os, "pread"), reason="需要原 POSIX 尾部校验")
+def test_zero_write_while_repairing_complete_tail_blocks_next_append(tmp_path, monkeypatch):
+    ledger = telemetry.ToolTelemetryLedger(tmp_path)
+    ledger.record_tool_call(telemetry.ToolCallRecord("seed", "tool"))
+    active = tmp_path.joinpath(*telemetry.PARTS, "tool_calls.jsonl")
+    raw = active.read_bytes()
+    active.write_bytes(raw[:-1])
+    original = os.write
+
+    def zero_newline(fd, data):
+        return 0 if bytes(data) == b"\n" else original(fd, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", zero_newline)
+        with pytest.raises(OSError, match="tail newline write was short; append not started"):
+            ledger.record_tool_call(telemetry.ToolCallRecord("next", "tool"))
+    assert active.read_bytes() == raw[:-1]
+    ledger.record_tool_call(telemetry.ToolCallRecord("next", "tool"))
+    assert _read_ids(active.parent) == ["seed", "next"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="需要对进程管道使用 POSIX select")
 def test_projection_witness_io_does_not_hold_writer_lock(tmp_path, monkeypatch):
     original = telemetry.note_owner_append
     entered, release = Event(), Event()
@@ -141,18 +168,20 @@ def test_projection_witness_io_does_not_hold_writer_lock(tmp_path, monkeypatch):
     def wait_in_first_witness(home, parts, before, after, *, raw_after):
         if not entered.is_set():
             entered.set()
-            assert release.wait(10)
+            assert release.wait(45)
         return original(home, parts, before, after, raw_after=raw_after)
 
     ledger = telemetry.ToolTelemetryLedger(tmp_path)
     ledger.record_tool_call(telemetry.ToolCallRecord("seed", "tool"))
     monkeypatch.setattr(telemetry, "note_owner_append", wait_in_first_witness)
     with ThreadPoolExecutor(max_workers=1) as executor, ExitStack() as stack:
+        writer = _child(stack, tmp_path, "witness", "other-process")
+        assert select.select([writer.stdout], [], [], 40)[0]
+        assert writer.stdout.readline() == "ready\n"
         slow = executor.submit(ledger.record_tool_call, telemetry.ToolCallRecord("slow-index", "tool"))
         try:
             assert entered.wait(10)
-            writer = _child(stack, tmp_path, "short", "other-process")
-            stdout, stderr = writer.communicate("start\n", timeout=10)
+            stdout, stderr = writer.communicate("start\n", timeout=20)
             assert writer.returncode == 0, stderr
             assert stdout.splitlines() == ["other-process"]
         finally:
@@ -200,6 +229,63 @@ def test_process_model_stats_track_only_active_ledgers_and_stale_trim():
     assert model_call_inflight_snapshot() == (0, 0.0)
 
 
+def test_public_status_sends_only_numeric_model_inflight_facts(tmp_path):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.tests.test_takeover_p1_sealed_progress import _running_http
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    paths.state.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started_at": time.time()}))
+    now = [100.0]
+    ledger = ModelCallLedger(context=ModelCallLedgerContext(lambda: now[0]))
+    fields = ("in_flight_model_call_count", "oldest_in_flight_model_call_age_seconds")
+
+    def read_status(port):
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as client:
+            client.request("GET", "/status")
+            with client.getresponse() as response:
+                assert response.status == 200
+                payload = response.read()
+        assert b"private-call-id" not in payload and b"private-model" not in payload
+        status = json.loads(payload)
+        return tuple(status[field] for field in fields)
+
+    with _running_http(paths) as port:
+        assert read_status(port) == (0, 0.0)
+        _start(ledger, "private-call-id")
+        now[0] = 103.125
+        assert read_status(port) == (1, 3.125)
+        ledger.failed(ModelCallFailureParams("private-call-id", "test"))
+        assert read_status(port) == (0, 0.0)
+
+
+def test_shared_model_clock_is_sampled_once_for_all_active_ledgers(monkeypatch):
+    now = [100.0]
+    reads = []
+
+    def shared_clock():
+        reads.append(now[0])
+        return now[0]
+
+    monkeypatch.setattr(model_call_ledger, "_DEFAULT_MODEL_CALL_CLOCK", shared_clock)
+    first = ModelCallLedger(context=ModelCallLedgerContext(shared_clock))
+    second = ModelCallLedger(context=ModelCallLedgerContext(shared_clock))
+    _start(first, "first")
+    now[0] = 102.0
+    _start(second, "second")
+    now[0] = 105.0
+    reads.clear()
+    assert model_call_inflight_snapshot() == (2, 5.0)
+    assert reads == [105.0]
+    first.failed(ModelCallFailureParams("first", "test"))
+    assert model_call_inflight_snapshot() == (1, 3.0)
+    reference = weakref.ref(second)
+    del second
+    gc.collect()
+    assert reference() is None
+    assert model_call_inflight_snapshot() == (0, 0.0)
+
+
 def test_process_model_stats_keep_bounded_candidates_behind_longest_call():
     now = [100.0]
     ledger = ModelCallLedger(ModelCallLedgerOptions(max_records=8, open_call_stale_seconds=1000),
@@ -211,10 +297,10 @@ def test_process_model_stats_keep_bounded_candidates_behind_longest_call():
         _start(ledger, call_id)
         ledger.failed(ModelCallFailureParams(call_id, "test"))
     assert model_call_inflight_snapshot() == (1, 160.0)
-    assert len(ledger._inflight_by_time) <= 34
+    assert len(ledger._inflight.heap) <= 34
     ledger.failed(ModelCallFailureParams("longest", "test"))
     assert model_call_inflight_snapshot() == (0, 0.0)
-    assert not ledger._inflight_by_time
+    assert not ledger._inflight.heap
 
 
 def test_private_timeline_matches_call_id_without_synthesizing_first_token(tmp_path):
