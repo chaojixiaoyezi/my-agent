@@ -162,3 +162,37 @@ def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path)
     with pytest.raises(archive.GatewayArchiveCoveragePending):
         archive.prune_gateway_receipt_staging_slice(paths, policy, **options)
     assert replaced.exists()
+
+
+def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_path):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_audit_records import request_outcome_records
+    from agent_py_agent.tests.test_admin_audit_cursor import query, seed
+
+    paths = seed(tmp_path, 3)
+    for index, clock in enumerate((None, _time(2026, 1), _time(2026, 2))):
+        key = f'r{index:05}'
+        canonical, _, _ = _settled(paths, key=key)
+        canonical['owner_id'] = 'local/main'
+        write_json_file_atomic(paths.terminal / (key + '.json'), canonical)
+        result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000,
+                                                     partition_time=clock)
+        assert result['sealed_requests'] == 1, result
+
+    def disk_state():
+        return {file.relative_to(paths.root): (file.stat().st_mtime_ns, file.stat().st_size)
+                for file in paths.root.rglob('*')}
+
+    before = disk_state()
+    first = request_outcome_records(paths, query())
+    second = request_outcome_records(paths, query(cursor=first['next_cursor']))
+    ids = {row['request_id'] for page in (first, second) for row in page['entries']}
+    assert ids == {'r00000', 'r00001', 'r00002'}
+    for key in ids:
+        direct = request_outcome_records(paths, query(request_id=key))
+        assert direct['entries'][0]['source'] == 'terminal'
+        denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
+        assert denied['entries'] == []
+    assert disk_state() == before
