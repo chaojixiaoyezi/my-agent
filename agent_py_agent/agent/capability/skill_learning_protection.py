@@ -482,8 +482,8 @@ def learning_protection_for_agent(agent, *, scan_limit=1000):
             kept = dict(state)
             try:
                 complete = source.advance(state, budget) and complete
-            except failures:
-                # 单个来源不可读只让本片不完整，不丢它已提交的进度，也不影响其它来源。
+            except (*failures, RuntimeError):
+                # 宿主来源可以用 RuntimeError 报告不可用；保留已提交进度并继续读取其他来源。
                 state.clear()
                 state.update(kept)
                 complete = False

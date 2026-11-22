@@ -916,7 +916,15 @@ def test_r2_protection_source_failure_preserves_other_references(learned, monkey
         learning_protection_for_agent,
     )
 
-    home, _ = learned
+    from agent_py_agent.agent.capability.skill_learning_publish import (
+        CODE_EVIDENCE_INCOMPLETE,
+        SkillLearningGateError,
+    )
+
+    home, store = learned
+    proposals.propose_learning(store, PublishRequest(decision('proposal'), expected_sha256='a' * 64))
+    original = store.load_registry().skills['csv-cleaner']
+    accepted_body = store.skill_path('csv-cleaner').read_bytes()
     # LLM: 同一异常替身只替换参数指定的一个来源，其他来源保持返回有效引用，便于检验故障隔离。
     # 函数用途: 模拟一个保护信息来源不可用。
     def fail(*args, **kwargs):
@@ -928,12 +936,21 @@ def test_r2_protection_source_failure_preserves_other_references(learned, monkey
         scheduler_repository=SimpleNamespace(list_jobs=fail if broken == 'scheduler' else lambda **kw: ([{'allowed_skills':['owner:job']}], [])),
         subagents=SimpleNamespace(list_runs_report=fail if broken == 'subagents' else lambda: SimpleNamespace(
             load_errors=[], runs=[SimpleNamespace(status='running', attributes={'allowed_skills':['owner:child']})])))
-    monkeypatch.setattr(proposals, 'list_learning_proposals', fail if broken == 'proposals' else lambda *a, **kw: [
-        {'status':'pending', 'expected_sha256':'a'*64, 'decision':{'name':'proposal'}}])
+    if broken == 'proposals':
+        monkeypatch.setattr(proposals, 'learning_proposal_page', fail)
     result = learning_protection_for_agent(agent)
     assert not result['protection_complete']
+    assert not result.recheck()
     expected = {'conversations':'owner:task', 'scheduler':'owner:job', 'proposals':'owner:proposal', 'subagents':'owner:child'}
-    assert set(expected.values()) - {expected[broken]} <= set(result['protected_ids'])
+    assert set(result['protected_ids']) == set(expected.values()) - {expected[broken]}
+
+    with pytest.raises(SkillLearningGateError) as error:
+        publish_learned_skill(store, PublishRequest(
+            decision('new'), max_skills=1, protection_provider=lambda: result,
+        ))
+    assert error.value.code == CODE_EVIDENCE_INCOMPLETE
+    assert store.load_registry().skills == {'csv-cleaner': original}
+    assert store.skill_path('csv-cleaner').read_bytes() == accepted_body
 
 
 # LLM: 三个独立任务的真实送达与宿主有效反馈使试用转为 active，晋升历史应追加一次而非重写或重复追加。
