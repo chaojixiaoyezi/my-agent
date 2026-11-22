@@ -194,6 +194,8 @@ def test_history_preparation_exhaustion_waits_and_requires_same_thread_coverage(
                                          proof=dict(proof, covered_revision=[None, None]))
     assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
                                          proof=dict(proof, wait_generation=2))
+    assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"],
+                                         proof=dict(proof, owner_id="local/wrong-owner"))
     assert rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
     assert not rearm_history_preparation(paths, pending, episode_id=episode["episode_id"], proof=proof)
     second = claim_request(paths, pending)
@@ -277,13 +279,14 @@ def test_history_waiting_remains_cancellable_without_rearm_after_restart(tmp_pat
     from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
-    _, paths, claim = _claim(tmp_path)
+    agent, paths, claim = _claim(tmp_path)
     rid = claim.request_id
     source = read_json_file(claim.path)
     write_json_file_atomic(claim.path, dict(source, history_preparation_first_deferred_at=time.time() - 45))
     transition = GatewayActiveTurnTransition(claim.path, rid, claim.execution_attempt_id)
     required = [None, [1, 2, 3, 4, 5, 6]]
-    progress = {"status": "running", "thread_id": "thread-a", "required_revision": required}
+    progress = {"status": "running", "thread_id": "thread-a", "required_revision": required,
+                "owner_id": agent.home_paths.owner_id}
     assert requeue_current_processing_request(paths, claim, transition, preserve_priority=True,
                                                history_preparation=progress)
     reopened = gateway_paths_from_root(paths.root)

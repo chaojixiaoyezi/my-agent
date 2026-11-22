@@ -2733,6 +2733,9 @@ def _freeze_history_preparation_owner(payload, progress) -> dict:
 
 def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool:
     """只有同一等待代次的已核历史覆盖或确定失败可重新排入原请求。"""
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .request_owner_binding import frozen_request_owner
+
     request_id = pending_path.stem
     if (pending_path != paths.inbox / f"{request_id}.json" or not isinstance(episode_id, str)
             or not episode_id or not isinstance(proof, dict) or proof.get("episode_id") != episode_id):
@@ -2745,6 +2748,11 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
         if not _history_revision_valid(required) or not _history_revision_valid(covered) or covered != required:
             return False
     elif status != "failed" or not isinstance(code, str) or not code or len(code) > 128:
+        return False
+    owner_id = proof.get("owner_id")
+    try:
+        proven_owner = owner_identity_from_owner_id(owner_id)
+    except (TypeError, ValueError):
         return False
     generation = proof.get("wait_generation")
     waiting_revision = proof.get("waiting_required_revision")
@@ -2766,7 +2774,8 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
             if (episode.get("schema_version") != _HISTORY_PREPARATION_EPISODE_SCHEMA
                     or episode.get("request_id") != request_id or episode.get("episode_id") != episode_id
                     or episode.get("thread_id") != proof["thread_id"] or episode.get("wait_generation") != generation
-                    or episode.get("required_revision") != waiting_revision):
+                    or episode.get("required_revision") != waiting_revision
+                    or current.get("owner_id") != owner_id or frozen_request_owner(current) != proven_owner):
                 return False
             validated_gateway_request_fingerprint(current, request_id)
             observation = {"status": status, "wait_generation": generation}
