@@ -10,7 +10,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
@@ -30,49 +30,73 @@ class HistoryIndexPending(DataCorruptionError):
     """本轮已推进有界重建，但还不能裁决请求是否存在。"""
 
 
+class HistoryLedgerChanged(BlockingIOError):
+    """同一安全账本的并发发表使原仅读快照须重取。"""
+
+    error_code = "GATEWAY_HISTORY_LEDGER_VERSION_BUSY"
+
+
 class GatewayHistoryLedger:
     def __init__(self, store):
         self.store = store
         self.path = Path(store.storage.root) / '.gateway-history.sqlite3'
 
     @contextmanager
-    def connection(self, *, blocking=True, sqlite_timeout=5.0):
+    def connection(self, *, blocking=True, sqlite_timeout=5.0, repair_thread=None):
         ensure_private_dir(self.path.parent)
-        with locked_json_path(self.path, blocking=blocking):
-            if not self.path.exists():
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-                os.close(fd)
+        # 旧包迁移和旧包发表继续共用 owner 锁。已迁移线程的索引读取可并行，
+        # SQLite 自身负责短事务的写者仲裁，旧 API 仍在写前取得保留锁。
+        scope = locked_json_path(self.path, blocking=blocking) if repair_thread is None else nullcontext()
+        with scope:
+            if repair_thread is None:
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                                 getattr(os, 'O_NOFOLLOW', 0), 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
             info = self.path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
-            os.chmod(self.path, 0o600, follow_symlinks=False)
+
             def connect():
-                conn = sqlite3.connect(self.path, timeout=sqlite_timeout, factory=sqlite_connection_factory())
+                uri = self.path.absolute().as_uri() + "?mode=rw"
+                conn = sqlite3.connect(uri, uri=True, timeout=sqlite_timeout, factory=sqlite_connection_factory())
                 try:
-                    conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
-                    conn.execute('PRAGMA journal_mode=WAL')
-                    conn.execute('PRAGMA journal_size_limit=1048576')
                     conn.execute('PRAGMA synchronous=FULL')
-                    conn.executescript('''
-                        CREATE TABLE IF NOT EXISTS coverage(thread TEXT PRIMARY KEY, identity TEXT, cursor INTEGER, stamp TEXT);
-                        CREATE TABLE IF NOT EXISTS facts(thread TEXT, request TEXT, role TEXT, part TEXT,
-                            attempt TEXT, reason TEXT, channel_message TEXT,
-                            PRIMARY KEY(thread,request,role,part,attempt,reason,channel_message));
-                        CREATE INDEX IF NOT EXISTS completed_lookup ON facts(thread,request,role,part,reason,attempt);
-                        CREATE INDEX IF NOT EXISTS channel_lookup ON facts(thread,role,channel_message);
-                        CREATE TABLE IF NOT EXISTS repairs(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
-                            thread TEXT NOT NULL, request TEXT NOT NULL, final INTEGER NOT NULL,
-                            queued INTEGER NOT NULL, payload TEXT NOT NULL);
-                        CREATE INDEX IF NOT EXISTS repair_order ON repairs(thread,queued,id);
-                    ''')
+                    conn.execute('PRAGMA journal_size_limit=1048576')
+                    if repair_thread is None:
+                        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                        conn.execute('PRAGMA journal_mode=WAL')
+                        conn.executescript('''
+                            CREATE TABLE IF NOT EXISTS coverage(thread TEXT PRIMARY KEY, identity TEXT, cursor INTEGER, stamp TEXT);
+                            CREATE TABLE IF NOT EXISTS coverage_revision(thread TEXT PRIMARY KEY, revision TEXT NOT NULL);
+                            CREATE TABLE IF NOT EXISTS facts(thread TEXT, request TEXT, role TEXT, part TEXT,
+                                attempt TEXT, reason TEXT, channel_message TEXT,
+                                PRIMARY KEY(thread,request,role,part,attempt,reason,channel_message));
+                            CREATE INDEX IF NOT EXISTS completed_lookup ON facts(thread,request,role,part,reason,attempt);
+                            CREATE INDEX IF NOT EXISTS channel_lookup ON facts(thread,role,channel_message);
+                            CREATE TABLE IF NOT EXISTS repairs(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
+                                thread TEXT NOT NULL, request TEXT NOT NULL, final INTEGER NOT NULL,
+                                queued INTEGER NOT NULL, payload TEXT NOT NULL);
+                            CREATE INDEX IF NOT EXISTS repair_order ON repairs(thread,queued,id);
+                        ''')
                     return conn
                 except BaseException:
                     conn.close()
                     raise
+
             with scoped_connection(self.path, False, connect) as conn:
                 try:
-                    conn.execute('BEGIN IMMEDIATE')
+                    current = self.path.lstat()
+                    if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+                        raise DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: index transaction not_started")
+                    conn.execute('BEGIN' if repair_thread is not None else 'BEGIN IMMEDIATE')
                     yield conn
+                    current = self.path.lstat()
+                    if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+                        raise DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: inspect original effects before retry")
                     conn.commit()
                 except BaseException:
                     conn.rollback()
@@ -88,34 +112,47 @@ class GatewayHistoryLedger:
                                    (reader.manifest or {}).get('chain_sha256', '')])
             return identity, reader.end, json.dumps([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
 
+    @staticmethod
+    def covered_revision(conn, thread):
+        row = conn.execute('SELECT revision FROM coverage_revision WHERE thread=?', (thread,)).fetchone()
+        return row[0] if row is not None else None
+
     def append_index_ready(self, conn, thread, *, progress=None):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
         identity, end, stamp = self._snapshot(thread)
         row = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
         if row is not None and tuple(row) == (identity, end, stamp):
-            return True
+            revision = self.store.messages.history_revision(thread)
+            if self.covered_revision(conn, thread) == json.dumps(revision):
+                return True
+            return self.catch_up(conn, thread, progress=progress)
         if end == 0 or (row is not None and row[0] == identity and 0 <= row[1] < end
                         and end - row[1] <= 256 * 1024):
             return self.catch_up(conn, thread, progress=progress)
         return False
 
     def catch_up(self, conn, thread, *, progress=None):
+        revision = self.store.messages.history_revision(thread)
         identity, end, stamp = self._snapshot(thread)
         removed = 0
         previous = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
         valid = bool(previous and previous[0] == identity and previous[1] <= end
                      and (previous[1] != end or previous[2] == stamp))
         cursor = previous[1] if valid else 0
-        if not valid:
-            removed = conn.execute('DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE thread=? LIMIT 500)', (thread,)).rowcount
-            if conn.execute('SELECT 1 FROM facts WHERE thread=? LIMIT 1', (thread,)).fetchone():
-                conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, 'reset', 0, ''))
-                if progress is not None:
-                    progress.update(cursor_before=0, cursor_after=0, source_end=end, reset_removed=removed)
-                return False
+        reset_batch = ('DELETE FROM facts WHERE rowid IN '
+                       '(SELECT rowid FROM facts WHERE thread=? LIMIT 500)')
+        if not valid and conn.execute(
+            'SELECT 1 FROM facts WHERE thread=? LIMIT 1 OFFSET 500', (thread,)
+        ).fetchone():
+            removed = conn.execute(reset_batch, (thread,)).rowcount
+            conn.execute('DELETE FROM coverage_revision WHERE thread=?', (thread,))
+            conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, 'reset', 0, ''))
+            if progress is not None:
+                progress.update(cursor_before=0, cursor_after=0, source_end=end, reset_removed=removed)
+            return False
         cursor_before = cursor
+        rows = []
         if cursor < end:
-            rows = []
             start = cursor
             with TranscriptReader(self.store.storage.message_path(thread)) as reader:
                 reader.seek(cursor)
@@ -148,20 +185,31 @@ class GatewayHistoryLedger:
                         logging.getLogger(__name__).warning("JSONL_ROW_SKIPPED context=gateway.dedupe offset=%s", cursor - len(raw))
                         continue
                     rows.append(MessageLogEntry.from_dict(value))
-            for row in rows:
-                metadata = row.metadata if isinstance(row.metadata, dict) else {}
-                conn.execute('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?)', (
-                    thread, str(metadata.get('gateway_request_id') or ''), row.role,
-                    str(metadata.get('assistant_part_id') or 'final').strip() or 'final',
-                    str(metadata.get('gateway_execution_attempt_id') or ''),
-                    normalize_turn_end_reason(metadata.get('turn_end_reason')), row.channel_message_id))
+        # BEGIN 保留原覆盖快照，解析原文时不占 SQLite 写锁；如果另一线程
+        # 已先提交，由 SQLITE_BUSY_SNAPSHOT 退回维护队列。
+        if not valid:
+            removed = conn.execute(reset_batch, (thread,)).rowcount
+        for row in rows:
+            metadata = row.metadata if isinstance(row.metadata, dict) else {}
+            conn.execute('INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?)', (
+                thread, str(metadata.get('gateway_request_id') or ''), row.role,
+                str(metadata.get('assistant_part_id') or 'final').strip() or 'final',
+                str(metadata.get('gateway_execution_attempt_id') or ''),
+                normalize_turn_end_reason(metadata.get('turn_end_reason')), row.channel_message_id))
         current_identity, current_end, current_stamp = self._snapshot(thread)
         if identity != current_identity or current_end < end or (current_end == end and current_stamp != stamp):
             raise DataCorruptionError('GATEWAY_HISTORY_SOURCE_CHANGED: canonical changed during indexing')
         conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, identity, cursor, current_stamp))
+        current_revision = self.store.messages.history_revision(thread)
+        covered = cursor == current_end and current_revision == revision
+        if covered:
+            conn.execute('INSERT OR REPLACE INTO coverage_revision VALUES(?,?)', (thread, json.dumps(revision)))
+        else:
+            conn.execute('DELETE FROM coverage_revision WHERE thread=?', (thread,))
         if progress is not None:
-            progress.update(cursor_before=cursor_before, cursor_after=cursor, source_end=current_end, reset_removed=removed)
-        return cursor == current_end
+            progress.update(cursor_before=cursor_before, cursor_after=cursor, source_end=current_end,
+                            reset_removed=removed, source_advanced=current_end > end or current_revision != revision)
+        return covered
 
     def matches(self, conn, thread, *, role, request_id, channel_message_id,
                 assistant_part_id, execution_attempt_id='', turn_end_reason=''):

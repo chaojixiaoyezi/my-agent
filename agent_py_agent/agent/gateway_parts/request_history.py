@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import sqlite3
 import stat
 import time
 from contextlib import nullcontext
@@ -50,6 +51,7 @@ from . import request_binding
 from .history_ledger import (
     GatewayHistoryLedger,
     HistoryIndexPending,
+    HistoryLedgerChanged,
     acknowledge_legacy_repair_page,
     legacy_repair_page,
 )
@@ -561,6 +563,33 @@ def _metadata_artifact_refs(value: object) -> list[dict[str, object]]:
     return refs
 
 
+def verify_gateway_history_preparation(agent, request, conversation):
+    """在会话执行车道中复核原文修订与已提交的实际索引覆盖。"""
+    from . import request_context
+    from .request_errors import GatewayHistoryPreparationPending
+
+    store = agent.conversation_store
+    thread_id = conversation.thread_id
+    revision = conversation.history_revision
+    report, cause = request_context._verified_history_progress(
+        store, thread_id, revision=revision, defer_projection_read=True)
+    if report is not None and report["index_ready"]:
+        return dict(report, thread_id=thread_id, status="ready")
+    status = request_context.history_repair_status(store, thread_id, required_revision=revision)
+    if status["status"] == "failed":
+        raise DataCorruptionError(
+            f'GATEWAY_HISTORY_REPAIR_FAILED: {status["error_code"]}; '
+            'preparation not_started; inspect the original conversation ledger before retry')
+    enqueued = request_context._schedule_history_repair(store, thread_id)
+    if not enqueued:
+        raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: preparation not_started; retry original request")
+    reason = cause if cause == "canonical_history_changed" else "background_repair_pending"
+    raise GatewayHistoryPreparationPending(request, thread_id, dict(
+        status, preflight_reason=reason, history_repair_cause=cause,
+        history_repair_enqueued=True,
+    ))
+
+
 def prepare_gateway_history_index(agent, request, conversation):
     """罕见命名任务写入前的隔离预检；普通ask不调用此额外事务。"""
     from . import request_context
@@ -621,22 +650,22 @@ def append_gateway_conversation_message(
         needs_revision = is_first and revision is not None
         with ledger.connection() as ledger_conn:
             if is_first:
+                source_progress = getattr(conversation, "history_repair_progress", {})
                 if needs_revision and store.messages.history_revision(conversation.thread_id) != revision:
                     raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                        "preflight_reason": "canonical_history_changed",
+                        **source_progress, "preflight_reason": "canonical_history_changed",
                     })
-                source = getattr(conversation, "history_repair_progress", {})
                 remaining = ledger_conn.execute(
                     "SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,),
                 ).fetchone()
                 repair_dir = Path(store.storage.root) / "message_repairs"
                 stamp = _legacy_source_stamp(repair_dir)
-                legacy_changed = (source.get("legacy_source_stamp") != stamp if needs_revision else
+                legacy_changed = (source_progress.get("legacy_source_stamp") != stamp if needs_revision else
                                   stamp is not None and request_context._legacy_repairs_present(repair_dir) is not False)
                 if remaining or legacy_changed:
                     if request_context._schedule_history_repair(store, conversation.thread_id):
                         raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                            "preflight_reason": "background_repair_pending",
+                            **source_progress, "preflight_reason": "background_repair_pending",
                         })
                     raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
                 if needs_revision:
@@ -646,7 +675,7 @@ def append_gateway_conversation_message(
                 if not ready and needs_revision:
                     if request_context._schedule_history_repair(store, conversation.thread_id):
                         raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                            "preflight_reason": "background_repair_pending",
+                            **source_progress, "preflight_reason": "background_repair_pending",
                         })
                     raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
             else:
@@ -723,6 +752,7 @@ def append_gateway_conversation_message(
     except ConversationHistoryChanged as exc:
         if defer_index_pending:
             raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                **getattr(conversation, "history_repair_progress", {}),
                 "preflight_reason": "canonical_history_changed",
             }) from exc
         raise
@@ -840,6 +870,7 @@ def repair_gateway_conversation_messages(
 def _repair_gateway_conversation_messages(
     store, thread_id, load_errors, *, progress=None, limit=None,
     max_bytes=None, deadline=None, migrate_only=False, connection=None, blocking=True,
+    legacy_verified=False, expected_legacy_stamp=None,
 ):
     report = dict(repair_thread_id=thread_id, legacy_complete=False,
                   legacy_source_stamp=None, legacy_entries_advanced=0, repairs_imported=0,
@@ -866,69 +897,76 @@ def _repair_gateway_conversation_messages(
             try:
                 store.messages.seal_torn_tail(thread_id, **({} if blocking else {"blocking": False}))
             except Exception as exc:
-                report.update(repair_error=True, repair_error_code=type(exc).__name__)
+                report.update(repair_error=True, repair_error_code=history_repair_error_code(exc),
+                              repair_retryable=history_repair_error_retryable(exc))
                 _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.tail_seal'))
                 return
         with (ledger.connection() if connection is None else nullcontext(connection)) as conn:
-            discovery = {}
-            expected_stamp = _legacy_source_stamp(repair_dir)
-            candidates, exhausted = (legacy_repair_page(repair_dir, budget, progress=discovery)
-                                     if expected_stamp is not None else ([], True))
-            report['visited_entries'] = len(candidates)
-            imported = visited = used = 0
-            quarantine_failed = False
-            succeeded = False
-            try:
-                for entry in candidates:
+            if legacy_verified:
+                if _legacy_source_stamp(repair_dir) != expected_legacy_stamp:
+                    raise HistoryLedgerChanged("legacy repairs appeared before thread indexing")
+                visited = used = 0
+                report.update(legacy_complete=True, legacy_source_stamp=expected_legacy_stamp)
+            else:
+                discovery = {}
+                expected_stamp = _legacy_source_stamp(repair_dir)
+                candidates, exhausted = (legacy_repair_page(repair_dir, budget, progress=discovery)
+                                         if expected_stamp is not None else ([], True))
+                report['visited_entries'] = len(candidates)
+                imported = visited = used = 0
+                quarantine_failed = False
+                succeeded = False
+                try:
+                    for entry in candidates:
+                        if _legacy_source_stamp(repair_dir) != expected_stamp:
+                            raise DataCorruptionError('GATEWAY_REPAIR_SOURCE_CHANGED: discard discovery cursor and reconcile fresh source')
+                        if deadline is not None and time.monotonic() >= deadline:
+                            exhausted = False
+                            break
+                        visited += 1
+                        if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                            continue
+                        path = Path(entry.path)
+                        size = path.stat().st_size
+                        if used + size > byte_budget:
+                            visited -= 1
+                            exhausted = False
+                            break
+                        used += size
+                        current = read_json_file_report(path, context="gateway.conversation.repair.read")
+                        if current.load_error is not None:
+                            try:
+                                archived = archive_ledger_file(path, repair_dir / LEDGER_ARCHIVE_DIR)
+                            except Exception as exc:
+                                archived = False
+                                _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.repair.quarantine'))
+                            expected_stamp = _legacy_source_stamp(repair_dir)
+                            quarantine_failed |= not archived
+                            _degrade(load_errors, current.load_error)
+                            logger.warning('GATEWAY_REPAIR_FILE_QUARANTINED path=%s archived=%s', path, archived)
+                            continue
+                        ledger.import_repair(conn, entry.name, current.payload, path.stat().st_mtime_ns)
+                        conn.commit()
+                        imported += 1
+                        path.unlink(missing_ok=True)
+                        expected_stamp = _legacy_source_stamp(repair_dir)
                     if _legacy_source_stamp(repair_dir) != expected_stamp:
                         raise DataCorruptionError('GATEWAY_REPAIR_SOURCE_CHANGED: discard discovery cursor and reconcile fresh source')
-                    if deadline is not None and time.monotonic() >= deadline:
-                        exhausted = False
-                        break
-                    visited += 1
-                    if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                        continue
-                    path = Path(entry.path)
-                    size = path.stat().st_size
-                    if used + size > byte_budget:
-                        visited -= 1
-                        exhausted = False
-                        break
-                    used += size
-                    current = read_json_file_report(path, context="gateway.conversation.repair.read")
-                    if current.load_error is not None:
-                        try:
-                            archived = archive_ledger_file(path, repair_dir / LEDGER_ARCHIVE_DIR)
-                        except Exception as exc:
-                            archived = False
-                            _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.repair.quarantine'))
-                        expected_stamp = _legacy_source_stamp(repair_dir)
-                        quarantine_failed |= not archived
-                        _degrade(load_errors, current.load_error)
-                        logger.warning('GATEWAY_REPAIR_FILE_QUARANTINED path=%s archived=%s', path, archived)
-                        continue
-                    ledger.import_repair(conn, entry.name, current.payload, path.stat().st_mtime_ns)
                     conn.commit()
-                    imported += 1
-                    path.unlink(missing_ok=True)
-                    expected_stamp = _legacy_source_stamp(repair_dir)
-                if _legacy_source_stamp(repair_dir) != expected_stamp:
-                    raise DataCorruptionError('GATEWAY_REPAIR_SOURCE_CHANGED: discard discovery cursor and reconcile fresh source')
-                conn.commit()
-                succeeded = visited == len(candidates) and not quarantine_failed
-            finally:
-                acknowledge_legacy_repair_page(repair_dir, succeeded=succeeded)
-            report.update(legacy_complete=exhausted and succeeded,
-                          legacy_entries_advanced=visited if not exhausted or imported else 0, repairs_imported=imported,
-                          legacy_source_stamp=_legacy_source_stamp(repair_dir),
-                          visited_entries=len(candidates), visited_bytes=used)
-            if quarantine_failed:
-                report.update(repair_error=True, repair_error_code='GATEWAY_REPAIR_QUARANTINE_FAILED')
-            if not report["legacy_complete"] and not (exhausted and quarantine_failed):
-                _degrade(load_errors, runtime_error_report(
-                    HistoryIndexPending('GATEWAY_REPAIR_MIGRATION_PENDING: bounded import incomplete; no transcript append, retry'),
-                    context='gateway.conversation.repair.migration'))
-                return
+                    succeeded = visited == len(candidates) and not quarantine_failed
+                finally:
+                    acknowledge_legacy_repair_page(repair_dir, succeeded=succeeded)
+                report.update(legacy_complete=exhausted and succeeded,
+                              legacy_entries_advanced=visited if not exhausted or imported else 0, repairs_imported=imported,
+                              legacy_source_stamp=_legacy_source_stamp(repair_dir),
+                              visited_entries=len(candidates), visited_bytes=used)
+                if quarantine_failed:
+                    report.update(repair_error=True, repair_error_code='GATEWAY_REPAIR_QUARANTINE_FAILED')
+                if not report["legacy_complete"] and not (exhausted and quarantine_failed):
+                    _degrade(load_errors, runtime_error_report(
+                        HistoryIndexPending('GATEWAY_REPAIR_MIGRATION_PENDING: bounded import incomplete; no transcript append, retry'),
+                        context='gateway.conversation.repair.migration'))
+                    return
             if migrate_only:
                 return
             report["index_ready"] = ledger.catch_up(conn, thread_id, progress=report)
@@ -969,7 +1007,10 @@ def _repair_gateway_conversation_messages(
             report["repairs_consumed"] = consumed
             report["repairs_remaining"] = conn.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone() is not None
     except Exception as exc:
-        report.update(repair_error=True, repair_error_code=type(exc).__name__,
+        if connection is not None:
+            connection.rollback()
+        report.update(repair_error=True, repair_error_code=history_repair_error_code(exc),
+                      repair_retryable=history_repair_error_retryable(exc),
                       legacy_entries_advanced=0, repairs_imported=0, repairs_consumed=0)
         error = runtime_error_report(exc, context="gateway.conversation.repair")
         error.update(transcript_side_effects='unknown' if append_attempted else 'not_started',
@@ -988,6 +1029,28 @@ def _legacy_source_stamp(directory):
     if not stat.S_ISDIR(info.st_mode):
         raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_DIR_UNSAFE: expected original directory")
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def history_repair_error_retryable(exc):
+    if isinstance(exc, (BlockingIOError, TimeoutError)):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        from ..runtime_db.recovery_guard import RuntimeDatabaseRecoveryRequired
+
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        return (code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                and not isinstance(exc, RuntimeDatabaseRecoveryRequired)
+                and getattr(exc, "retryable", True))
+    return getattr(exc, "retryable", False) is True and getattr(exc, "effect_outcome", None) == "not_started"
+
+
+def history_repair_error_code(exc):
+    code = getattr(exc, "error_code", None) or getattr(exc, "sqlite_errorname", None)
+    if isinstance(exc, DataCorruptionError):
+        head, _, _ = str(exc).partition(":")
+        if head.startswith("GATEWAY_") and head.isidentifier():
+            return head
+    return code or type(exc).__name__
 
 
 def history_repair_ready(progress):
