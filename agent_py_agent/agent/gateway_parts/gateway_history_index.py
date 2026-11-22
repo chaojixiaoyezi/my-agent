@@ -524,7 +524,59 @@ class GatewayHistoryIndex:
     def migrate_batch(self) -> dict:
         with self.connection() as conn:
             self._flush_pending(conn)
-            return self._migrate_batch(conn)
+            report = self._migrate_batch(conn)
+            if not report["complete"]:
+                return report
+            restored = self._restore_history_slice(conn)
+            return {**report, "complete": restored["complete"], "restored": restored}
+
+    def _restore_history_slice(self, conn, *, cutoff=None):
+        from .gateway_history_restore import restore_history_slice
+
+        return restore_history_slice(self, conn, cutoff=cutoff)
+
+    def _restore_export_row(self, conn, name, offset, payload, *, cutoff):
+        request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
+        if not request_id or self._restoration_expired(payload, cutoff):
+            return
+        row = self._history_row(conn, request_id)
+        export_path = f"history_segments/{name}"
+        if row is not None and row["origin"] != "legacy":
+            if row["origin"] != "export" or (row["export_path"], row["export_offset"]) >= (export_path, offset):
+                return
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        self._publish(conn, request_id, existing_rowid=row["rowid"] if row is not None else None,
+                      upgrade_upper=self._upgrade_upper(conn))
+        conn.execute(
+            "INSERT INTO history(request_id,body,digest,origin,export_path,export_offset) VALUES (?,?,?,'export',?,?) "
+            "ON CONFLICT(request_id) DO UPDATE SET body=excluded.body,digest=excluded.digest,origin='export',"
+            "conflict=0,export_path=excluded.export_path,export_offset=excluded.export_offset",
+            (request_id, body, digest, export_path, offset),
+        )
+        self._audit_key(conn, request_id, payload)
+
+    def _restore_terminal_row(self, conn, payload, offsets, *, cutoff):
+        request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
+        if not request_id or self._restoration_expired(payload, cutoff):
+            return
+        row = self._history_row(conn, request_id)
+        if row is not None and row["origin"] == "live":
+            return
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        encoded = body.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        if row is not None and row["digest"] == digest and not row["conflict"]:
+            return
+        entry = _Append(request_id, payload, body, len(encoded) + 1, digest)
+        export_path, offset, mode = self._export_location(conn, row, entry.size, offsets)
+        self._stage_export(conn, entry, row, export_path, offset, mode)
+        offsets[export_path] = offset + entry.size
+
+    @staticmethod
+    def _restoration_expired(payload, cutoff) -> bool:
+        stamp = payload.get("ended_at") or payload.get("created_at")
+        return cutoff is not None and type(stamp) in (int, float) and 0 < stamp < cutoff
 
     # LLM: 每次来源读取最多128行/256KiB；跨拍大行片段与游标同事务保存，到完整行才解析，不凭预算判坏。
     # 函数用途: 推进旧文件字节游标并处理源换代，不覆盖新写者正文。
@@ -604,7 +656,7 @@ class GatewayHistoryIndex:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         row = conn.execute("SELECT rowid,origin FROM history WHERE request_id=?", (request_id,)).fetchone()
-        if row is not None and row["origin"] == "live":
+        if row is not None and row["origin"] != "legacy":
             return
         self._publish(conn, request_id, existing_rowid=row["rowid"] if row is not None else None,
                       upgrade_upper=self._upgrade_upper(conn))
@@ -667,6 +719,13 @@ class GatewayHistoryIndex:
         """原lane的一次写门：先补缺失键，再沿原retention游标执行。"""
         with self._writer_connection() as conn:
             with self._transaction(conn):
+                self._flush_pending(conn)
+                migrated = self._migrate_batch(conn)
+                if not migrated["complete"]:
+                    return {"items": migrated["lines_read"], "bytes": migrated["bytes_read"], "complete": False}
+                restored = self._restore_history_slice(conn, cutoff=cutoff)
+                if not restored["complete"]:
+                    return restored
                 if self._meta(conn, "audit_complete") != "1" or self._meta(conn, "publish_backfill_complete") != "1":
                     report = self._backfill_audit_step(conn, limit=1)
                     return {**report, "complete": False}
