@@ -92,3 +92,18 @@ assert sorted(data) == [99, 112], data
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_large_finite_deadline_does_not_stop_other_runtime_waiters():
+    unexpected = threading.Event()
+    ordinary = threading.Event()
+    far = DeferredCall(unexpected.set)
+    near = DeferredCall(ordinary.set)
+    RUNTIME_DEADLINES.start(far, threading.TIMEOUT_MAX * 10)
+    try:
+        RUNTIME_DEADLINES.start(near, .02)
+        assert ordinary.wait(3)
+        assert not unexpected.is_set()
+    finally:
+        near.cancel()
+        far.cancel()
