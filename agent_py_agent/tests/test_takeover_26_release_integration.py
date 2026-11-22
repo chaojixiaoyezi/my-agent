@@ -17,7 +17,7 @@ from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.backends import gateway_helpers
 from agent_py_agent.agent.backends import provider_backoff as pb
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import recovery, request_execution
+from agent_py_agent.agent.gateway_parts import recovery, request_context, request_execution
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -140,12 +140,13 @@ class _World:
             limits = replace(limits, global_inflight=1)
         return rw.dispatch_pending_requests(self.paths, limits, self.dispatcher._submit)
 
-    def collect(self):
+    def collect(self, *, deadline=None):
         with self.dispatcher._future_gate:
             futures = tuple(self.dispatcher._request_futures.items())
         for future, _claim in futures:
             try:
-                future.result(timeout=10)
+                timeout = 10 if deadline is None else max(0, min(10, deadline - time.monotonic()))
+                future.result(timeout=timeout)
             except TimeoutError:
                 pytest.fail(f"worker outlived slot release bound; model requests: {self.endpoint.attempts!r}")
         self.dispatcher._collect_request_futures()
@@ -157,6 +158,45 @@ class _World:
         return count
 
 
+
+    def retry_history_preparation(self, request_id, deadline, *, first_probe_only=False, predecessor=None):
+        queued = self.pending(request_id)
+        if queued.get("deferred_reason") != "GATEWAY_HISTORY_INDEX_PENDING":
+            return False
+        assert queued["history_preparation_retry_count"] >= 1
+        if predecessor is not None:
+            for key in ("id", "user_id", "conversation", "conversation_claim",
+                        "runtime_authority", "active_turn_recovery"):
+                assert queued[key] == predecessor[key], key
+            previous_pin = predecessor["active_turn_recovery"]["provider_pin_execution"]
+            next_pin = queued["pending_admission_attempt"]
+            assert next_pin["request_id"] == request_id
+            assert next_pin["execution_attempt_id"] != previous_pin["execution_attempt_id"]
+            assert next_pin["lease_epoch"] == queued["lease_epoch"] > previous_pin["lease_epoch"]
+        # 此 wire 手动派送，没有生产后台循环。Tick 真实维修入口，不改待办/规范原文。
+        self.collect(deadline=deadline)
+        while not request_context.history_repair_worker_idle(0):
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "history preparation outlived the original wire deadline"
+            request_context.maintain_gateway_history_repairs(limit=4)
+            request_context.history_repair_worker_idle(min(0.05, remaining))
+        assert time.monotonic() < deadline, "history preparation outlived the original wire deadline"
+        self.clock.advance_to(max(self.clock.now, float(queued["not_before_at"])))
+        assert self.submit(first_probe_only=first_probe_only) == 1
+        return True
+
+    def finish_history_preparation(self, request_id):
+        deadline = time.monotonic() + 10
+        while self.retry_history_preparation(request_id, deadline):
+            self.collect(deadline=deadline)
+
+    def wait_for_provider_probe(self, request_id, predecessor, *, seconds):
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.endpoint.probe_entered.wait(min(0.025, remaining)):
+                return True
+            self.retry_history_preparation(request_id, deadline, first_probe_only=True, predecessor=predecessor)
+        return self.endpoint.probe_entered.is_set()
 
     def restart(self, monkeypatch):
         self.dispatcher.shutdown()
@@ -359,6 +399,7 @@ def test_restarted_provider_budget_expires_before_next_physical_attempt(wire, mo
     assert not rw.admission.conversation_pins()
     b = wire.ask("beta-wire")
     assert wire.dispatch() == 1
+    wire.finish_history_preparation(b)
     assert wire.terminal(b)["terminal_response"]["ok"] is True
     assert wire.endpoint.effects == {"beta-wire": 1}
 
@@ -378,6 +419,7 @@ def test_late_stop_fences_requeued_a_and_hands_conversation_to_b(wire):
     assert not rw.admission.conversation_pins()
     wire.clock.advance_to(float(requeued["not_before_at"]) + 0.1)
     assert wire.dispatch() == 1
+    wire.finish_history_preparation(b)
     assert wire.terminal(b)["terminal_response"]["ok"] is True
     assert wire.endpoint.attempts == ["alpha-wire", "beta-wire"]
 
@@ -425,7 +467,7 @@ def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, 
     wire.clock.advance_to(float(requeued["not_before_at"]) + 0.1)
     assert wire.submit(first_probe_only=True) == 1
     try:
-        assert wire.endpoint.probe_entered.wait(20)
+        assert wire.wait_for_provider_probe(a, requeued, seconds=20)
         assert not (wire.paths.processing / f"{c}.json").exists()
         observation["peer_submitted_at"] = time.monotonic()
         assert wire.submit() == 1
