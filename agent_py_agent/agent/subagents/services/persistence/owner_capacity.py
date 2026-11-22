@@ -52,7 +52,9 @@ _OWNER_RESERVATION_LEASE_SECONDS = 300
 _OWNER_CAPACITY_LOCK_WAIT_SECONDS = 5
 # 库存维护每次提交固定页，过期核验也有独立的单轮上限。
 _MIGRATION_PAGE = 64
-_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024
+# 容量投影库的日志回收目标，WAL 超过该字节数时由维护尝试检查点。
+_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024
+# 项目容量来源无变化时按秒推迟重验，避免重复读写同一未决记录。
 _PROJECT_DEFERRAL_RECHECK_SECONDS = 60
 _DISCOVERY_TICK_SECONDS = 0.05
 _DISCOVERY_TICK_PAGES = 4
@@ -242,7 +244,7 @@ class _CapacityIndex(SubagentRunIndex):
         db = super()._open_verified()
         if not self.read_only:
             try:
-                db.execute(f"PRAGMA journal_size_limit={_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT}").close()
+                db.execute(f"PRAGMA journal_size_limit={_OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES}").close()
             except BaseException:
                 db.close()
                 raise
@@ -254,7 +256,7 @@ class _CapacityIndex(SubagentRunIndex):
             size = wal.lstat().st_size
         except FileNotFoundError:
             return
-        if size > _OWNER_CAPACITY_JOURNAL_SIZE_LIMIT:
+        if size > _OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES:
             # 复用受配额管理的写连接，无写事务；PASSIVE 不等待读写者。
             with self.connect() as db:
                 db.execute("PRAGMA wal_checkpoint(PASSIVE)").close()

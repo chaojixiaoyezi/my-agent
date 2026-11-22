@@ -11,9 +11,10 @@ from types import SimpleNamespace
 
 from ..runtime_errors import RecoverableRuntimeError
 
-_PAGE_SIZE = 8
+# 限制一次候选定位的页长，维护按原游标继续处理后页。
+_IDLE_RETIREMENT_CANDIDATE_PAGE_MAX_ENTRIES = 8
 # 每份只保存当前 owner 的有限策略来源。已在分页的证明不被新 owner 挤出。
-_POLICY_CACHE_OWNERS = 16
+_IDLE_POLICY_CACHE_MAX_OWNER_COUNT = 16
 _POLICY_CACHE_LOCK = Lock()
 _POLICY_CACHES = {}
 
@@ -30,7 +31,7 @@ def _policy_cache_for(host):
             if now >= expires:
                 del _POLICY_CACHES[owner]
         prior = _POLICY_CACHES.get(key)
-        if prior is None and len(_POLICY_CACHES) >= _POLICY_CACHE_OWNERS:
+        if prior is None and len(_POLICY_CACHES) >= _IDLE_POLICY_CACHE_MAX_OWNER_COUNT:
             return None
         cache = prior[0] if prior is not None else IdlePolicyEvidenceCache()
         _POLICY_CACHES[key] = cache, now + lifetime
@@ -82,7 +83,7 @@ def _candidate_page(host, prior, *, commit):
     quota = BackgroundAgentQuota(service)
     after = prior.get("after_thread")
     after = after if isinstance(after, str) else ""
-    tracked, next_after, complete = quota.maintenance_active_page(after, limit=_PAGE_SIZE)
+    tracked, next_after, complete = quota.maintenance_active_page(after, limit=_IDLE_RETIREMENT_CANDIDATE_PAGE_MAX_ENTRIES)
     legacy_next = None
     legacy_pending = False
     candidate_ids = list(tracked)
@@ -92,7 +93,7 @@ def _candidate_page(host, prior, *, commit):
         index = service._index()
         budget = RetentionScanBudget.default(host.config)
         publication = commit(lambda: index.refresh_page(budget=budget))
-        page = index.page(limit=_PAGE_SIZE, cursor=cursor, filter_key=quota.owner_id, projection_only=True)
+        page = index.page(limit=_IDLE_RETIREMENT_CANDIDATE_PAGE_MAX_ENTRIES, cursor=cursor, filter_key=quota.owner_id, projection_only=True)
         legacy_next = page["next_cursor"]
         legacy_pending = (legacy_next is not None or publication["coverage"] != "complete"
                           or page["coverage"] != "complete")

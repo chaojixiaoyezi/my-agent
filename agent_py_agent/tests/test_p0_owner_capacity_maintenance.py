@@ -153,7 +153,7 @@ def test_passive_checkpoint_only_above_existing_journal_limit(tmp_path):
     directory.mkdir(mode=0o700)
     projection = oc._capacity_index(directory)
     with projection.connect() as db:
-        assert db.execute("PRAGMA journal_size_limit").fetchone() == (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT,)
+        assert db.execute("PRAGMA journal_size_limit").fetchone() == (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES,)
         db.execute("PRAGMA wal_autocheckpoint=0")
         db.execute("CREATE TABLE checkpoint_test(value BLOB)")
     calls = []
@@ -167,7 +167,7 @@ def test_passive_checkpoint_only_above_existing_journal_limit(tmp_path):
             assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
             with projection.connect(write=True) as db:
                 db.execute("INSERT INTO checkpoint_test VALUES (zeroblob(?))",
-                           (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT + 4096,))
+                           (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES + 4096,))
             projection.checkpoint_oversized_wal()
             assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
         assert calls.count("PRAGMA wal_checkpoint(PASSIVE)") == 1

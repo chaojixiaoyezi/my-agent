@@ -24,9 +24,12 @@ from .business_receipt_rows import ReceiptRows
 from .business_spaces import BusinessSpaceService
 from .managed_subscriptions import ManagedSubscriptionService, has_open_obligation
 
-_PAGE_BYTES = 256 * 1024
-_PAGE_RECORDS = 32
-_HOST_SOURCE_LIMIT = 3
+# 限制单次策略原文读取及发表日志核验的字节数，超额时保留原身份。
+_IDLE_POLICY_PAGE_MAX_BYTES = 256 * 1024
+# 限制单次 JSON 扫描或关系校验消耗的记录数，剩余工作在下一拍接续。
+_IDLE_POLICY_PAGE_MAX_RECORDS = 32
+# 同一 owner 只保留调度、业务名册和监控策略三份来源的续点。
+_IDLE_POLICY_SOURCE_CACHE_MAX_SOURCES = 3
 _SCANS_LOCK = Lock()
 
 
@@ -50,7 +53,7 @@ class _Scan:
     cursor: int = 0
     phase: str = "root"
     section: str = ""
-    budget: int = _PAGE_BYTES
+    budget: int = _IDLE_POLICY_PAGE_MAX_BYTES
     header: dict = field(default_factory=dict)
     sections: set = field(default_factory=set)
     joins: dict = field(default_factory=dict)
@@ -75,7 +78,7 @@ class IdlePolicyEvidenceCache:
             if scan is None or scan.stamp != stamp:
                 scan = self.scans[key] = _Scan(stamp)
             self.scans.move_to_end(key)
-            while len(self.scans) > _HOST_SOURCE_LIMIT:
+            while len(self.scans) > _IDLE_POLICY_SOURCE_CACHE_MAX_SOURCES:
                 self.scans.popitem(last=False)
             return scan
 
@@ -98,7 +101,7 @@ def _consume_page(fd, scan, sections, fields, record):
     reader = _Reader(fd, scan.cursor, scan.budget)
     initial_cursor = scan.cursor
     try:
-        for _ in range(_PAGE_RECORDS):
+        for _ in range(_IDLE_POLICY_PAGE_MAX_RECORDS):
             reader.whitespace()
             scan.cursor = reader.offset
             phase = scan.phase
@@ -156,7 +159,7 @@ def _consume_page(fd, scan, sections, fields, record):
                 raise ValueError("idle_policy_record_exceeds_read_bound") from None
             scan.budget = min(scan.budget * 2, _MigrationLimits.MAX_MIGRATION_BYTES)
         else:
-            scan.budget = _PAGE_BYTES
+            scan.budget = _IDLE_POLICY_PAGE_MAX_BYTES
 
 
 def _source_page(root, path, scan, sections, fields, record):
@@ -359,7 +362,7 @@ def _proof(cache, root, path, stamp, owner_id, target, sections, fields, record,
                 if scan.phase == "validate":
                     if scan.check is None:
                         scan.check = finish(scan)
-                    for _ in range(_PAGE_RECORDS):
+                    for _ in range(_IDLE_POLICY_PAGE_MAX_RECORDS):
                         if next(scan.check, False) is False:
                             scan.complete = True
                             scan.check = None
@@ -386,9 +389,9 @@ def _proof(cache, root, path, stamp, owner_id, target, sections, fields, record,
 
 def _quiet_journal(root, journal, stamp, reason):
     if stamp is not None:
-        if stamp[-1] > _PAGE_BYTES:
+        if stamp[-1] > _IDLE_POLICY_PAGE_MAX_BYTES:
             raise ValueError(reason)
-        raw = nofollow_fs.read_bytes_beneath(root, journal.relative_to(root).parts, max_bytes=_PAGE_BYTES)
+        raw = nofollow_fs.read_bytes_beneath(root, journal.relative_to(root).parts, max_bytes=_IDLE_POLICY_PAGE_MAX_BYTES)
         if raw is None or json.loads(raw) != {}:
             raise ValueError(reason)
 

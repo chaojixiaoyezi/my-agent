@@ -271,7 +271,7 @@ def test_owner_policy_scan_cache_is_retained_but_does_not_evict_other_scope(tmp_
     _tracked(first, ["first"])
     _tracked(second, ["second"])
     attempted = []
-    monkeypatch.setattr(idle, "_POLICY_CACHE_OWNERS", 1)
+    monkeypatch.setattr(idle, "_IDLE_POLICY_CACHE_MAX_OWNER_COUNT", 1)
     monkeypatch.setattr(idle, "_POLICY_CACHES", {})
 
     def observe(host, thread_id, *, now, report, commit_transition=None):

@@ -25,7 +25,8 @@ from .message_scan import transcript_manifest
 from .models import ProgressPolicy, WakeSignal
 from .session_tasks import has_open_obligation
 
-_PAGE_LIMIT = 16
+# 限制一页任务、运行或旧目录的核验条目数，未追平前保留原身份。
+_IDLE_ACTIVITY_PAGE_MAX_ENTRIES = 16
 # 空前缀仅保存原分页游标与已比较的时标；有界且进程重启后可重新取证。
 _SCANS: OrderedDict = OrderedDict()
 _SCAN_LOCK = Lock()
@@ -74,14 +75,14 @@ def _task_evidence(task_store, thread, cutoff):
             return version, latest
     else:
         cursor, latest = None, 0.0
-    page = task_store.list_page(limit=_PAGE_LIMIT, cursor=cursor, target_thread_id=thread.thread_id,
+    page = task_store.list_page(limit=_IDLE_ACTIVITY_PAGE_MAX_ENTRIES, cursor=cursor, target_thread_id=thread.thread_id,
                                 projection_only=True)
     if page["coverage"] != "complete" or page["load_errors"]:
         if cursor is not None:
             # 过期/换代的原游标不能继续使用。
             _remember_scan(key, (version, None, 0.0, False))
         elif page["coverage"] == "initializing" and not page["load_errors"]:
-            names, _position, complete = directory_page(root, ("session_tasks",), {}, _PAGE_LIMIT,
+            names, _position, complete = directory_page(root, ("session_tasks",), {}, _IDLE_ACTIVITY_PAGE_MAX_ENTRIES,
                                                         require_dir_fd=False)
             if complete and not any(name.endswith(".json") for name in names):
                 if task_store.obligation_source_version() == version:
@@ -275,14 +276,14 @@ def _runtime_child_proof(runtime, thread, stamps):
                 "LEFT JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
                 "LEFT JOIN tasks t ON t.task_id=tr.task_id "
                 f"WHERE {active} AND (ar.run_id,ar.task_run_id,ar.rowid)>(?,?,?) "
-                "ORDER BY ar.run_id,ar.task_run_id,ar.rowid LIMIT ?", (*after, _PAGE_LIMIT),
+                "ORDER BY ar.run_id,ar.task_run_id,ar.rowid LIMIT ?", (*after, _IDLE_ACTIVITY_PAGE_MAX_ENTRIES),
             ).fetchall()
         finally:
             conn.set_progress_handler(None, 0)
     for row in rows:
         if row[5] != thread.owner_id or row[3] and row[4] in {"", thread.thread_id}:
             raise ValueError("idle_runtime_child_obligation_or_unknown")
-    complete = len(rows) < _PAGE_LIMIT
+    complete = len(rows) < _IDLE_ACTIVITY_PAGE_MAX_ENTRIES
     _remember_scan(key, (stamps, tuple(rows[-1][:3]) if rows else after, complete))
     if not complete:
         raise ValueError("idle_runtime_child_scan_pending")
@@ -310,13 +311,13 @@ def _indexed_child_proof(index, thread, stamps):
                 "SELECT run_id FROM runs INDEXED BY runs_active WHERE active=1 AND run_id>? "
                 "UNION SELECT run_id FROM membership WHERE scope_id='' AND kind='capability' AND run_id>? "
                 "ORDER BY run_id LIMIT ?) candidate",
-                (after, after, _PAGE_LIMIT),
+                (after, after, _IDLE_ACTIVITY_PAGE_MAX_ENTRIES),
             ).fetchall()
         finally:
             conn.set_progress_handler(None, 0)
     if any(target in {None, "", thread.thread_id} for _, target in rows):
         raise ValueError("idle_child_obligation_or_unknown")
-    complete = len(rows) < _PAGE_LIMIT
+    complete = len(rows) < _IDLE_ACTIVITY_PAGE_MAX_ENTRIES
     _remember_scan(key, (stamps, rows[-1][0] if rows else after, complete))
     if not complete:
         raise ValueError("idle_child_index_scan_pending")
