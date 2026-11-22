@@ -245,7 +245,8 @@ def test_unknown_oauth_failure_is_independent_of_exception_text():
 
 def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(ledger):
     repo, run, *_ = ledger
-    request = _request(ledger, "lookup", None)
+    request = SimpleNamespace(tool="fixture_write", args_hash="args-lookup",
+                              idempotency_scope="operation", idempotency_namespace="test")
     index = "idx_tool_operations_equiv_unknown"
     payload = {"idempotency_scope": "operation", "idempotency_namespace": "test", "args_hash": request.args_hash}
     failed_unknown = json.dumps({**payload, "result": {"effect_outcome": "unknown"}})
@@ -298,7 +299,7 @@ def test_equivalent_unknown_lookup_bounds_work_and_upgrades_only_on_write_open(l
             row = equivalent_managed_unknown(conn, run["agent_run_id"], request)
             assert row["operation_id"] == "earlier-lexical-id"
             assert equivalent_managed_unknown(
-                conn, run["agent_run_id"], replace(request, args_hash="absent")
+                conn, run["agent_run_id"], SimpleNamespace(**(vars(request) | {"args_hash": "absent"}))
             ) is None
         finally:
             conn.set_progress_handler(None, 0)
