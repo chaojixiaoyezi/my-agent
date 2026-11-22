@@ -31,6 +31,7 @@ from typing import Any
 from ..common import hot_json
 from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
+from ..concurrency.daemon_executor import gateway_worker_idle_timeout
 from ..concurrency.lifo_work_queue import CancellableWorkQueue
 from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
@@ -47,10 +48,6 @@ from .multiprocess_http_transport import (
     original_http_birth,
     require_http_worker_source,
 )
-
-# 独立宿主的普通池只为连续请求保温，已结束的突发工位及时归还。
-_ORDINARY_HTTP_WORKER_IDLE_SECONDS = 0.2
-
 
 
 @dataclass(repr=False)
@@ -176,14 +173,14 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         self._reject_drain_capacity = min(workers, 32)
         self._reject_lock = threading.Lock()
         self._reject_drains: dict[socket.socket, tuple[float, int]] = {}
+        worker_idle_timeout = gateway_worker_idle_timeout(config)
         with original_http_birth(drain_runtime):
             self._request_executor = DurableDaemonThreadPoolExecutor(
                 max_workers=workers,
                 thread_name_prefix="gateway-http",
                 initializer=request_worker_initializer,
                 account_worker_start=drain_runtime is None,
-                # 正 count 的原 DrainResource 仍保留每次出生身份，沿原退役期限。
-                idle_timeout_seconds=_ORDINARY_HTTP_WORKER_IDLE_SECONDS if drain_runtime is None else None,
+                idle_timeout_seconds=worker_idle_timeout,
             )
             if drain_runtime is not None:
                 self._request_executor_origin = self._request_executor
@@ -207,6 +204,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                         header_timeout_seconds=self.request_socket_timeout,
                         queue_timeout_seconds=self.request_queue_timeout,
                         control_capacity=capacity, max_workers=workers, drain_runtime=drain_runtime,
+                        worker_idle_timeout=worker_idle_timeout,
                     )
             except BaseException:
                 self.server_close()
