@@ -1932,6 +1932,7 @@ def _requeue_projection_read(context, paths, pending):
     payload = context.request_payload
     identity = (context.request_id, payload.get("execution_attempt_id"), payload.get("lease_epoch"))
     if ((pending.request_id, pending.execution_attempt_id, pending.lease_epoch) != identity
+            or payload.get("kind") not in {"ask", "steer_closeout_replay"}
             or pending.retryable is not True or pending.effect_scope != "projection_read"
             or pending.effect_outcome != "not_started"):
         raise DataCorruptionError("GATEWAY_PROJECTION_DEFERRAL_IDENTITY_MISMATCH: original unstarted read required")
@@ -2607,14 +2608,21 @@ def _finish_claimed_gateway_request_impl(
         conversation_store, execution_agent, epoch_binding, expected_execution_attempt_id, expected_lease_epoch,
     )
     if retain_intent and expected_execution_attempt_id and expected_lease_epoch:
+        if not _terminal_owner_epoch_current(
+            paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
+        ):
+            return
         _retain_and_publish_claimed_terminal(
             paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
+            owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
         )
     else:
         publish()
 
 
-def _retain_and_publish_claimed_terminal(paths, processing_path, request_id, response, attempt_id, lease_epoch, publish):
+def _retain_and_publish_claimed_terminal(
+    paths, processing_path, request_id, response, attempt_id, lease_epoch, publish, *, owner_epoch,
+):
     from .io import gateway_terminal_cleanup_scope
     from .logging import _report_gateway_side_effect_error
     from .terminal_closeout_intent import (
@@ -2638,7 +2646,7 @@ def _retain_and_publish_claimed_terminal(paths, processing_path, request_id, res
                 outcome = payload.get("execution_outcome")
                 if isinstance(outcome, dict) and outcome.get("status") == "unknown":
                     return
-                intent = retain_terminal_closeout(paths, payload, response)
+                intent = retain_terminal_closeout(paths, payload, response, owner_epoch=owner_epoch)
         except (OSError, ValueError, DataCorruptionError) as error:
             raise _TerminalCloseoutIntentUnavailable(
                 f"GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE: {type(error).__name__}, "
@@ -2655,12 +2663,15 @@ def _retain_and_publish_claimed_terminal(paths, processing_path, request_id, res
             _report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
 
 
-def _terminal_owner_epoch_current(paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding):
+def _terminal_owner_epoch_current(
+    paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, *, lock_turn=True,
+):
     from ..user_space.owner_epoch import StaleOwnerEpoch, require_current
 
     if epoch_binding is not None and getattr(epoch_binding[2], "owner_epoch_fence_enabled", False):
         try:
-            with gateway_turn_transition(paths, request_id):
+            # 发布责任前只读预检，实际归档仍在原 T 下核对 owner 代次。
+            with (gateway_turn_transition(paths, request_id) if lock_turn else nullcontext()):
                 require_current(epoch_binding[0], epoch_binding[1])
         except StaleOwnerEpoch as error:
             _observe_stale_owner_epoch(epoch_binding, processing_path, request_id, expected_execution_attempt_id, error)
