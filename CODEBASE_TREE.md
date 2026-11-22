@@ -1,3 +1,14 @@
+## 2026-11-21 Gateway 空闲线程配置入口
+
+```text
+agent_py_agent/
+|-- agent/settings/
+|   |-- config.py                  # Gateway 空闲线程超时的类型、边界和默认值
+|   `-- parameter_registry.py      # 公开部署配置的说明、范围、生效时机和只读边界
+|-- config/agent_config.yaml        # 宿主配置示例及重启生效说明
+`-- tests/test_parameter_registry.py # 配置归一、写前拒绝及启动快照回归
+```
+
 ## 2026-11-21 X 高并发新增模块
 
 本节记录原高并发基线 `c45e1eb4c` 以来的新增维护模块，并收录功能试测后补充的回归入口。

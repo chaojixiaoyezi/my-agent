@@ -477,12 +477,12 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    # 宿主费用持久化加入部署项；全部层级、部署名单与运行守卫仍独立核验。
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 231, "deployment": 164}
+    # 新增宿主线程空闲时限；全部层级、部署名单与运行守卫仍独立核验。
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 231, "deployment": 165}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 141
+    assert len(DEPLOYMENT_ONLY_KEYS) == 142
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 409
+    assert len(registry) == 410
     for key in ("gateway_restart_mode", "gateway_restart_fast_timeout_seconds"):
         assert registry[key].tier == "deployment" and not registry[key].user_editable
     for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled", "workflow_auto_dispatch_reviewers"):
@@ -592,3 +592,67 @@ def test_compact_threshold_never_reads_the_deleted_alias():
     legacy = SimpleNamespace(memory_compact_auto_trigger_percent=93)
     result = resolve_thread_compact_policy(SimpleNamespace(config=legacy), use_frozen=False)
     assert result["effective_trigger_percent"] == 80
+
+
+@pytest.mark.parametrize(("raw", "expected", "warns"), [
+    ("0", 0.0, False),
+    ("0.125", 0.125, False),
+    ("86400", 86400.0, False),
+    ("-1", 30.0, True),
+    ("86401", 30.0, True),
+    ("true", 30.0, True),
+    (".inf", 30.0, True),
+    ("nonsense", 30.0, True),
+])
+def test_gateway_worker_idle_retire_normalizes_yaml(tmp_path, raw, expected, warns):
+    key = "gateway_worker_idle_retire_seconds"
+    path = tmp_path / "agent_config.yaml"
+    path.write_text(f"{key}: {raw}\n", encoding="utf-8")
+    config = load_config(path)
+    assert running_value(parameter_registry()[key], config) == expected
+    assert type(config.gateway_worker_idle_retire_seconds) is float
+    assert any(key in warning for warning in config.config_warnings) is warns
+    assert config.config_source_snapshot()["sources"][key]["source"] == str(path)
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 86401, float("nan"), float("inf")])
+def test_gateway_worker_idle_retire_constructor_rejects_invalid_values(invalid):
+    with pytest.raises(ValueError, match="gateway_worker_idle_retire_seconds"):
+        AgentConfig(gateway_worker_idle_retire_seconds=invalid)
+
+
+def test_gateway_worker_idle_retire_deployment_authority_and_restart(tmp_path):
+    key = "gateway_worker_idle_retire_seconds"
+    path = tmp_path / "agent_config.yaml"
+    bundled = Path(__file__).parents[1] / "config" / "agent_config.yaml"
+    assert load_config(bundled).gateway_worker_idle_retire_seconds == AgentConfig().gateway_worker_idle_retire_seconds == 30.0
+    assert load_config(bundled).gateway_event_hub_ring_events == AgentConfig().gateway_event_hub_ring_events == 0
+    assert load_config(bundled).gateway_event_fallback_poll_seconds == AgentConfig().gateway_event_fallback_poll_seconds == 0.0
+    path.write_text(f"{key}: 15\n", encoding="utf-8")
+    started = load_config(path)
+    path.write_text(f"{key}: 0\n", encoding="utf-8")
+    spec = parameter_registry()[key]
+    assert (spec.source, spec.tier, spec.effect, spec.unit) == ("agent", "deployment", "restart_gateway", "秒")
+    assert "86400" in spec.range and "0" in spec.description
+    assert not spec.writable and not spec.user_editable
+    assert "当前运行值：15" in _show(started, key)
+    assert "用户配置里：0" in _show(started, key)
+    agent = _agent(tmp_path)
+    agent.config = started
+    result = UserConfigTool(agent).execute({"action": "view", "key": key})
+    assert result.ok
+    payload = json.loads(result.output)
+    view = payload["parameter"]
+    assert (view["running_value"], view["writable"], view["effect_when"]) == ("15.0", False, "restart_gateway")
+    assert payload["fact"]["user_value"] == "0"
+    denied = UserConfigTool(agent).execute({"action": "set", "key": key, "value": "20"})
+    assert not denied.ok
+    assert (denied.reported_error_code, denied.effect_outcome) == ("PARAMETER_SOURCE_READ_ONLY", "not_started")
+    assert changes.parameter_history(user_path=path) == []
+    assert running_value(spec, load_config(path)) == 0.0
+    for scope in (changes.user_settings_write_scope, changes.cli_deployment_write_scope):
+        with scope():
+            result = changes.set_parameter(key, "20", paths=changes.WritePaths(user_path=path),
+                                           origin=changes.ChangeOrigin("test"))
+        assert (result["ok"], result["code"]) == (False, "PARAMETER_SOURCE_READ_ONLY")
+        assert path.read_text(encoding="utf-8") == f"{key}: 0\n"
