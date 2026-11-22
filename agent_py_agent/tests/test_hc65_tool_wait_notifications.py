@@ -163,6 +163,40 @@ def test_shared_watermark_sweep_wakes_on_lost_hint_only_after_durable_change(tmp
         steps.close()
 
 
+def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_gateway_active_input_transport import (
+        foreground,
+        params_for,
+        send,
+    )
+
+    monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 60)
+    monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
+    with foreground(tmp_path, monkeypatch) as (agent, _, _, _, _, server, claim, thread, _):
+        request = SimpleNamespace(agent=agent, params=params_for(agent, claim, thread))
+        future = Future()
+        probes = []
+        steps = tool_wait.await_tool_futures_steps(
+            request, [future],
+            input_reply=lambda req: probes.append(tool_wait.has_pending_turn_input(req.agent, req.params, user_input_only=True)),
+        )
+        try:
+            _, parked = _initial_probe(steps)
+            assert probes == [False]
+            ready = Event()
+            parked.notify_when_ready(ready.set)
+            code, reply = send(server)
+            assert code == 202 and reply["input_state"] == "pending", reply
+            assert ready.wait(_WAIT) and not parked.exited()
+            parked = next(steps)
+            assert probes == [False, True]
+            _complete(future, steps, parked)
+        finally:
+            if not future.done():
+                future.set_result(None)
+            steps.close()
+
+
 def test_cancellation_wakes_without_reply_or_early_physical_release(tmp_path):
     token = CancellationToken()
     request = _request(tmp_path, token=token)
