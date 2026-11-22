@@ -49,15 +49,19 @@ def test_safe_inode_immutable_to_wal_race_requeues_before_retry(tmp_path, monkey
     assert not ledger.path.with_name(ledger.path.name + "-wal").exists()
     original = sqlite_pool.open_budgeted_sqlite
     writer = None
+    injection_lock = threading.Lock()
 
     def publish(*args, **kwargs):
         nonlocal writer
         conn = original(*args, **kwargs)
-        if writer is None:
-            writer = sqlite3.connect(ledger.path)
-            writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
-                           ("foreign", "foreign", "request", 1, 0, "{}"))
-            writer.commit()
+        if args[0] == ledger.path:
+            with injection_lock:
+                if writer is None:
+                    # maintain 可能在独立维护线程进入；返回后才由测试主线程释放连接。
+                    writer = sqlite3.connect(ledger.path, check_same_thread=False)
+                    writer.execute("INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
+                                   ("foreign", "foreign", "request", 1, 0, "{}"))
+                    writer.commit()
         return conn
 
     assert request_context._schedule_history_repair(store, thread_id)
