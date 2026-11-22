@@ -800,6 +800,7 @@ def _recover_committed_terminal_processing(
             raise _TerminalAuthorityCorruption(
                 f"gateway terminal archive is incomplete: {request_id}"
             )
+        _validated_terminal_chunk_target(paths, request_id, terminal_response)
         try:
             validated_gateway_request_fingerprint(terminal_payload, request_id)
         except DataCorruptionError as error:
@@ -2568,15 +2569,20 @@ def gateway_terminal_response_projection(paths, request_id, response):
     return projection
 
 
+def _validated_terminal_chunk_target(paths: GatewayPaths, request_id: str, response: dict) -> Path:
+    target = _terminal_chunk_target(paths, request_id, response)
+    if "chunk_stream_path" in response and response["chunk_stream_path"] != str(target):
+        raise _TerminalAuthorityCorruption("gateway terminal_response.chunk_stream_path has an incorrect target")
+    return target
+
+
 def repair_gateway_chunk_projection(
     paths: GatewayPaths,
     request_id: str,
     terminal_response: dict,
 ) -> Path | None:
     source = gateway_chunk_path(paths, request_id)
-    target = _terminal_chunk_target(paths, request_id, terminal_response)
-    if "chunk_stream_path" in terminal_response and terminal_response["chunk_stream_path"] != str(target):
-        raise _TerminalAuthorityCorruption("gateway terminal_response.chunk_stream_path has an incorrect target")
+    target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
     if (target.parent.is_symlink() or projection_file_stamp(target) == "invalid"
             or projection_file_stamp(source) == "invalid"):
         raise DataCorruptionError("gateway chunk projection source or destination is not a single-link regular file")

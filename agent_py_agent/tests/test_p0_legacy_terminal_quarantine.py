@@ -23,14 +23,14 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 from agent_py_agent.tests.test_hc65_terminal_replay_and_request_episodes import _claim
 
 
-def _archived(tmp_path, *, failed=False):
+def _archived(tmp_path, *, error_code=None):
     agent, paths, claim = _claim(tmp_path)
     request_id = claim.request_id
     response = {"id": request_id, "ok": True, "status": "done", "response": "已冻结"}
-    if failed:
-        response = {"id": request_id, "ok": False, "status": "failed", "error": "已冻结"}
+    if error_code is not None:
+        response = {"id": request_id, "ok": False, "status": "failed", "error": "已冻结", "error_code": error_code}
     archived = archive_request(
-        paths, claim.path, paths.failed if failed else paths.done, request_id, terminal_response=response,
+        paths, claim.path, paths.failed if error_code is not None else paths.done, request_id, terminal_response=response,
         expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
     )
     assert archived.terminal_committed
@@ -51,10 +51,17 @@ def _cursor(paths):
     return read_json_file(paths.root / "projection_state" / "terminal_cursor.json")
 
 
-@pytest.mark.parametrize("originally_tokenless", [False, True])
-def test_old_isolated_version_retries_matcher_once_and_preserves_original_authority(tmp_path, monkeypatch,
-                                                                                   originally_tokenless):
-    agent, paths, canonical, old, response = _archived(tmp_path, failed=True)
+@pytest.mark.parametrize(("originally_tokenless", "error_code"), [
+    (True, "TRANSIENT_ERROR"),
+    (True, "ACTIVE_TURN_OUTCOME_UNCERTAIN"),
+    (False, "TRANSIENT_ERROR"),
+])
+def test_old_isolated_version_retries_matcher_once_and_preserves_original_authority(
+    tmp_path, monkeypatch, originally_tokenless, error_code,
+):
+    from agent_py_agent.agent.gateway_parts import recovery
+
+    agent, paths, canonical, old, response = _archived(tmp_path, error_code=error_code)
     if originally_tokenless:
         old.pop(TERMINAL_COMMIT_TOKEN)
     request_id = canonical.stem
@@ -78,7 +85,15 @@ def test_old_isolated_version_retries_matcher_once_and_preserves_original_author
     def unexpected(*args, **kwargs):
         pytest.fail("补投影期间调用了模型")
 
+    settled = []
+    native_settle = recovery._settle_recovered_guidance
+
+    def observe_settlement(turn_id, payload, terminal_response, *args, **kwargs):
+        settled.append((turn_id, terminal_response))
+        return native_settle(turn_id, payload, terminal_response, *args, **kwargs)
+
     monkeypatch.setattr(agent, "run", unexpected)
+    monkeypatch.setattr(recovery, "_settle_recovered_guidance", observe_settlement)
     for _ in range(5):
         _, errors = _cycle(paths, agent)
         assert not errors
@@ -100,6 +115,7 @@ def test_old_isolated_version_retries_matcher_once_and_preserves_original_author
     _, errors = _cycle(paths, agent)
     assert not errors
     assert read_json_file(canonical) == final
+    assert settled == [(request_id, response)]
 
 
 @pytest.mark.parametrize("diagnostic", [-1, True, False, 1.0, "1", None, [], {}])
@@ -170,3 +186,45 @@ def test_same_bad_version_is_not_reported_twice_and_unsettled_authority_stays_vi
     [(same, new_version)] = index.quarantined_page("terminal")
     assert same == key and new_version > version
     assert _cycle(paths, agent)[1] == []
+
+
+@pytest.mark.parametrize("exact_capability_proof", [False, True])
+def test_invalid_frozen_chunk_target_is_rejected_before_any_business_settlement(tmp_path, monkeypatch,
+                                                                            exact_capability_proof):
+    from agent_py_agent.agent.gateway_parts import input_delivery_service, recovery
+
+    agent, paths, canonical, payload, response = _archived(tmp_path)
+    request_id = canonical.stem
+    source = gateway_chunk_path(paths, request_id)
+    source.write_text('{"seq":1}\n', encoding="utf-8")
+    invalid = dict(response, chunk_stream_path=str(paths.failed / source.name))
+    payload["terminal_response"] = invalid
+    if exact_capability_proof:
+        payload["capability_closeout"]["terminal_response"] = invalid
+    else:
+        payload.pop("capability_closeout")
+    write_json_file_atomic(canonical, payload)
+    archived_projection = paths.done / canonical.name
+    response_path = paths.responses / canonical.name
+    marker = _terminal_projection_marker_path(paths, request_id)
+    originals = {path: path.read_bytes() if path.exists() else None
+                 for path in (canonical, source, archived_projection, response_path, marker)}
+    reached = []
+
+    def unexpected(*args, **kwargs):
+        reached.append(True)
+        raise AssertionError("终态目标无效时触发了结算或发布")
+
+    monkeypatch.setattr(recovery, "_settle_recovered_guidance", unexpected)
+    monkeypatch.setattr(recovery, "_recover_parent_capability_closeout", unexpected)
+    monkeypatch.setattr(recovery, "_finish_gateway_conversation_claim", unexpected)
+    monkeypatch.setattr(recovery, "_commit_gateway_terminal_request", unexpected)
+    monkeypatch.setattr(input_delivery_service, "settle_gateway_inputs_for_turn", unexpected)
+    _, errors = _cycle(paths, agent)
+    [error] = errors
+    assert error["quarantined"] is True
+    assert error["effect_outcome"] == "not_started"
+    assert "chunk_stream_path" in error["reason"]
+    assert reached == []
+    assert {path: path.read_bytes() if path.exists() else None for path in originals} == originals
+    assert not (paths.failed / source.name).exists()
