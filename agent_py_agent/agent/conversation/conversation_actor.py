@@ -322,7 +322,8 @@ class ActorScheduler:
 
     def __init__(self, *, workers: int, sequencer=None):
         self.sequencer = sequencer if sequencer is not None else ConversationSequencer()
-        self._executor = DurableDaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix="conversation-mailbox")
+        self._executor = DurableDaemonThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="conversation-mailbox", idle_timeout_seconds=0.1)
         self._control_executor = DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="conversation-control")
         self._lock = threading.Lock()
         self._scheduled: set[tuple[str, bool]] = set()
