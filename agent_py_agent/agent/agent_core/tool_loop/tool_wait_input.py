@@ -169,6 +169,11 @@ class _InputWatermarks:
 _input_watermarks = _InputWatermarks()
 
 
+def watch_request_watermark(path, wake):
+    """请求文件发生变化时唤醒原领取代次的只读复核。"""
+    return _input_watermarks.subscribe((path,), wake, _WATERMARK_INTERVAL)
+
+
 def _reset_input_watermarks():
     global _input_watermarks
     _input_watermarks = _InputWatermarks()

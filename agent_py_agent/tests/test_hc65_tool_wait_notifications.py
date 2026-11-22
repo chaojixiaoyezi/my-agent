@@ -66,6 +66,9 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
     hub = hub_from_config(request.agent.config)
     if hub is not None:
         bind_hub(paths, hub)
+        input_topic = hub.subscribe(("input",))
+    else:
+        input_topic = None
     probes = []
     future = Future()
     _append(request, "before registration")
@@ -95,6 +98,8 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
             _append(request, "after registration")
             publish_request_wake(paths, "request", "input")
             assert ready.wait(_WAIT)
+            if input_topic is not None:
+                assert any(event.kind == "input" and event.request_id == "request" for event in input_topic.read())
             parked = next(steps)
             assert probes == [
                 ["before registration", "during registration"],
@@ -108,6 +113,7 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
             future.set_result(None)
         steps.close()
         if hub is not None:
+            input_topic.close()
             unbind_hub(paths, hub)
             hub.close()
 
@@ -190,6 +196,23 @@ def test_cancellation_wakes_without_reply_or_early_physical_release(tmp_path):
     finally:
         release.set()
         steps.close()
+
+
+def test_durable_claim_change_recovers_lost_cancellation_hint(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 0.05)
+    monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
+    claim = tmp_path / "claim.json"
+    claim.write_text('{"cancel_requested": false}')
+    ready = Event()
+    unsubscribe = tool_wait.watch_request_watermark(claim, ready.set)
+    try:
+        replacement = tmp_path / "claim.next"
+        replacement.write_text('{"cancel_requested": true}')
+        replacement.replace(claim)
+        assert ready.wait(_WAIT)
+    finally:
+        unsubscribe()
+    assert not tool_wait._input_watermarks._pending
 
 
 def test_notification_fanout_survives_failed_subscriber_and_unsubscribes(tmp_path):
