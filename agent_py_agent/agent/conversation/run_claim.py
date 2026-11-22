@@ -12,13 +12,24 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import partial
 
+from ..backends.bounded_call import BoundedCallExitUnconfirmedError, BoundedCallStillRunningError
+from ..common.request_execution_ports import (
+    RequestExecutionContextUnavailable,
+    RequestExecutionOutcomeUncertainError,
+)
+from ..common.runner_thread_origin import runner_thread_exit_unconfirmed
+from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..concurrency import daemon_executor, lease_scheduler
-from ..concurrency.interrupt import interrupt_by_name, register_interruptible
+from ..concurrency.interrupt import (
+    interrupt_by_name,
+    register_interrupt_wakeup,
+    register_interruptible,
+)
 from ..runtime_errors import runtime_error_report
+from .store_claims import claim_release_generation, watch_claim_release
 
 _LOGGER = logging.getLogger("agent.conversation.background_claim_heartbeat")
 _default_monotonic = time.monotonic
@@ -61,7 +72,7 @@ class ConversationRunLaneRequest:
     lease_seconds: int
     heartbeat_interval_seconds: float
     interrupt_check: Callable[[], bool]
-    retry_seconds: float = 0.05
+    retry_seconds: float = 0.25
     runtime_facts: dict[str, object] = field(default_factory=dict)
     recover_same_task_only: bool = False
     acquire_transition: Callable[[str, Callable], dict | None] | None = None
@@ -277,35 +288,51 @@ class ConversationRunClaimHeartbeat:
 def _acquire_conversation_run_claim(request: ConversationRunLaneRequest) -> dict:
     deadline = _monotonic_now() + request.wait_seconds if request.wait_seconds > 0 else None
     refusals: list[dict] = []
-    while True:
-        if request.interrupt_check():
-            raise InterruptedError("conversation turn interrupted while waiting for execution lane")
-        refusals.clear()
-        options = {
-            "thread_id": request.thread_id,
-            "task_id": request.claim_task_id,
-            "reason": request.reason,
-            "lease_seconds": request.lease_seconds,
-            "recover_same_task_only": request.recover_same_task_only,
-        }
-        if request.gateway_execution_identity is not None:
-            options["gateway_execution_identity"] = request.gateway_execution_identity
-        if request.on_refused is not None:
-            options["refusal_observer"] = refusals.append
-        acquire = partial(request.store.claims.acquire, options)
-        claim = (
-            request.acquire_transition("claim_conversation", acquire)
-            if request.acquire_transition is not None else acquire()
+    options = {
+        "thread_id": request.thread_id,
+        "task_id": request.claim_task_id,
+        "reason": request.reason,
+        "lease_seconds": request.lease_seconds,
+        "recover_same_task_only": request.recover_same_task_only,
+    }
+    if request.gateway_execution_identity is not None:
+        options["gateway_execution_identity"] = request.gateway_execution_identity
+    if request.on_refused is not None:
+        options["refusal_observer"] = refusals.append
+
+    def acquire(*, claim_transfer=None):
+        return request.store.claims.acquire(
+            options if claim_transfer is None else {**options, "claim_transfer": claim_transfer}
         )
-        if claim is not None:
-            return claim
-        if request.on_refused is not None and refusals and request.on_refused(refusals[-1]) is True:
-            # 观察者已按权威事实结束挡路的孤儿钉住（每次都是一份真实 claim 的终态变化）：立即重试领取。
-            continue
-        if deadline is not None and _monotonic_now() >= deadline:
-            holder = str(refusals[-1].get("task_id") or "") if refusals else ""
-            raise ConversationLaneDeferred("claim_wait_expired", holder_task_id=holder)
-        time.sleep(max(0.05, request.retry_seconds))
+
+    wake = threading.Event()
+    storage = getattr(request.store.claims, "storage", None)
+    release_watch = (watch_claim_release(storage.background_claim_path(request.thread_id), wake)
+                     if storage is not None else nullcontext())
+    with release_watch as release, register_interrupt_wakeup(wake):
+        while True:
+            wake.clear()
+            generation = claim_release_generation(release) if release is not None else None
+            if request.interrupt_check():
+                raise InterruptedError("conversation turn interrupted while waiting for execution lane")
+            refusals.clear()
+            claim = (
+                request.acquire_transition("claim_conversation", acquire)
+                if request.acquire_transition is not None else acquire()
+            )
+            if claim is not None:
+                return claim
+            if request.on_refused is not None and refusals and request.on_refused(refusals[-1]) is True:
+                continue
+            now = _monotonic_now()
+            if deadline is not None and now >= deadline:
+                holder = str(refusals[-1].get("task_id") or "") if refusals else ""
+                raise ConversationLaneDeferred("claim_wait_expired", holder_task_id=holder)
+            if release is not None and claim_release_generation(release) != generation:
+                continue
+            # 其它进程不会发本地通知。固定上界亦覆盖自定义中断谓词。
+            timeout = min(0.5, max(0.05, request.retry_seconds))
+            wake.wait(timeout if deadline is None else min(timeout, deadline - now))
 
 
 # LLM: 车道入口：携带用户消息的回合先登记“用户回合在场”，再排队领取执行权，直到退出车道才撤销（覆盖后台片释放车道
@@ -435,6 +462,8 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
     error: BaseException | None = None
     try:
         with register_interruptible(conversation_claim_interrupt_name(claim_id)):
+            if request.interrupt_check():
+                raise InterruptedError("conversation turn interrupted before entering execution lane")
             yield claim
     except BaseException as exc:
         status = "cancelled" if isinstance(exc, InterruptedError) else "failed"
@@ -442,7 +471,13 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         raise
     finally:
         heartbeat.stop()
-        if not request.recover_same_task_only:
+        if request.recover_same_task_only:
+            # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
+            if not isinstance(error, (BoundedCallExitUnconfirmedError, BoundedCallStillRunningError,
+                                      RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
+                                      ToolWriteContextUnavailable)) and not runner_thread_exit_unconfirmed(error):
+                request.store.claims.mark_lane_exited(request.thread_id, claim_id)
+        else:
             request.store.claims.finish(
                 {
                     "thread_id": request.thread_id,
