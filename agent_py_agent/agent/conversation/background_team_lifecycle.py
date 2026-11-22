@@ -337,7 +337,7 @@ def reconcile_background_identity(host, thread_id: str):
         return _reconcile_background_identity_locked(host, thread_id)
 
 
-def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool:
+def retire_idle_background_identity(host, thread_id: str, *, now: float, report=None) -> bool:
     """宿主维护入口：仅退休已证实闲置的原身份，不创建操作员身份，也不撤销工作。"""
     from .background_agent_quota import BackgroundAgentQuota
     from .background_agents import BackgroundAgentService
@@ -349,6 +349,7 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool
         return False
     store = host.conversation_store
     quota = BackgroundAgentQuota(BackgroundAgentService(host))
+    pending_reason = None
     try:
         with quota.guard(blocking=False), background_identity_transition(store, thread_id, blocking=False):
             thread = store.threads.load(thread_id)
@@ -359,15 +360,20 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool
                 return False
             evidence = idle_activity_evidence(host, thread, now=now, idle_seconds=hours * 3600)
             if not evidence.eligible:
+                pending_reason = evidence.reason
                 return False
 
             def apply(latest):
+                nonlocal pending_reason
                 if (getattr(config, "background_agent_idle_retire_hours", 0) != hours
                         or latest.owner_id != quota.owner_id or latest.updated_at != thread.updated_at
                         or background_identity(latest) != identity):
                     return latest
                 current = idle_activity_evidence(host, latest, now=now, idle_seconds=hours * 3600)
-                if not current.eligible or current != evidence:
+                if not current.eligible:
+                    pending_reason = current.reason
+                    return latest
+                if current != evidence:
                     return latest
                 metadata = {**latest.metadata,
                             "background_retirement": {"disposition": "drain", "reason": "idle"}}
@@ -383,6 +389,11 @@ def retire_idle_background_identity(host, thread_id: str, *, now: float) -> bool
 
     except (OSError, ValueError, TypeError, KeyError, DataCorruptionError, SessionTaskCoverageUnknown):
         return False
+    finally:
+        if report is not None and pending_reason in {
+            "idle_session_task_scan_pending", "idle_current_obligation_scan_pending",
+        }:
+            report({"scan_pending": True, "reason": pending_reason})
 
 
 def _commit_background_identity_state(thread, identity, state):
