@@ -208,7 +208,8 @@ def test_vision_probe_interrupt_is_not_capability_unavailable(monkeypatch):
         probe_tool_capability=lambda: SimpleNamespace(native_supported=True),
     )
     key = vision.vision_capability_cache_key(backend)
-    monkeypatch.setitem(vision._KEY_LOCKS, key, threading.Lock())
+    lock = threading.Lock()
+    monkeypatch.setitem(vision._KEY_LOCKS, key, lock)
     try:
         vision.resolve_vision_capability(backend)
     except InterruptedError as error:
@@ -216,7 +217,7 @@ def test_vision_probe_interrupt_is_not_capability_unavailable(monkeypatch):
     else:
         raise AssertionError("vision interrupt became a capability fact")
     assert key not in vision._CACHE
-    assert not vision._KEY_LOCKS[key].locked()
+    assert not lock.locked() and key not in vision._KEY_LOCKS
 
 
 def test_vision_single_flight_keeps_positive_cache(monkeypatch):
@@ -228,7 +229,6 @@ def test_vision_single_flight_keeps_positive_cache(monkeypatch):
     key = vision.vision_capability_cache_key(backend)
     lock = ObservedLock()
     monkeypatch.setitem(vision._KEY_LOCKS, key, lock)
-    monkeypatch.setitem(vision._CACHE, key, None)
     entered, release = threading.Event(), threading.Event()
     sentinel = vision.VisionCapability(vision.VISION_SUPPORTED, "probe_supported")
     results, errors, calls = [], [], []
@@ -261,3 +261,81 @@ def test_vision_single_flight_keeps_positive_cache(monkeypatch):
     assert not first.is_alive() and not second.is_alive()
     assert results == [sentinel, sentinel] and calls == ["probe"] and errors == []
     assert vision.resolve_vision_capability(backend) is sentinel
+
+
+def test_vision_oauth_revocation_during_probe_cannot_publish_old_fact(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.backends import vision_capability as vision
+
+    backend = SimpleNamespace(api_base="https://vision-rotate.invalid", model_name="fake",
+                              auth_ref={"generation": "oauth-rotation-case", "provider_id": "fake"})
+    key = vision.vision_capability_cache_key(backend)
+    entered, release = threading.Event(), threading.Event()
+    sentinel = vision.VisionCapability(vision.VISION_SUPPORTED, "probe_supported")
+    outcomes = []
+
+    def probe(*args):
+        entered.set()
+        assert release.wait(2)
+        return sentinel
+
+    monkeypatch.setattr(vision, "probe_vision_capability", probe)
+    thread = threading.Thread(target=lambda: outcomes.append(vision.resolve_vision_capability(backend)))
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert key in vision._KEY_LOCKS
+        http.invalidate_oauth_probe_generation(backend.auth_ref)
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive()
+    assert len(outcomes) == 1 and outcomes[0].status == vision.VISION_UNAVAILABLE
+    assert key not in vision._CACHE and key not in vision._KEY_LOCKS
+    assert vision.resolve_vision_capability(backend) is sentinel
+
+
+def test_vision_cache_reset_keeps_active_key_serial_and_discards_old_publication(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.backends import vision_capability as vision
+
+    backend = SimpleNamespace(api_base="https://vision-reset.invalid", model_name="fake")
+    key = vision.vision_capability_cache_key(backend)
+    lock = ObservedLock()
+    monkeypatch.setitem(vision._KEY_LOCKS, key, lock)
+    entered, release = threading.Event(), threading.Event()
+    old = vision.VisionCapability(vision.VISION_SUPPORTED, "probe_supported")
+    new = vision.VisionCapability(vision.VISION_UNSUPPORTED, "probe_unsupported")
+    calls, results = [], []
+
+    def probe(*args):
+        calls.append("probe")
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(2)
+            return old
+        return new
+
+    monkeypatch.setattr(vision, "probe_vision_capability", probe)
+    first = threading.Thread(target=lambda: results.append(vision.resolve_vision_capability(backend)))
+    second = threading.Thread(target=lambda: results.append(vision.resolve_vision_capability(backend)))
+    first.start()
+    try:
+        assert entered.wait(2)
+        vision.reset_vision_capability_cache()
+        assert vision._KEY_LOCKS[key] is lock
+        second.start()
+        assert lock.waiting.wait(2)
+        assert calls == ["probe"]
+    finally:
+        release.set()
+        first.join(2)
+        if second.ident is not None:
+            second.join(2)
+    assert not first.is_alive() and not second.is_alive()
+    assert set(results) == {old, new}
+    assert calls == ["probe", "probe"]
+    assert vision.resolve_vision_capability(backend) is new

@@ -2,16 +2,19 @@
 #   （ProviderRequestRejectedError）→ unsupported；答错/不调用工具 → inconclusive（有界重试、不缓存）；工具能力探针未证明原生
 #   工具 → unavailable（不缓存）；网络/额度/认证错误（ProviderRecoverableError/ProviderConfigurationError）原样上抛、不缓存；
 #   出站协议合同在本地拦下的请求（ProviderRequestShapeInvalidError）没有发到服务端，按 unavailable、不缓存，不能记成拒收图片。
-#   缓存是进程级、按 provider endpoint + 模型 + api_base 键控、同键单飞，放在 owner Agent 之外（owner Agent 空闲 60s 会被释放）。
-#   不落盘、不读模型自述、不按模型名猜；每个键最多一次真实请求（约几十 token 加一张 8×8 图）。
+#   缓存按脱敏线路与凭据代次进程内共享，确定事实有 TTL 和字节预算，在途锁只随参与线程存活。
+#   不落盘、不读模型自述、不按模型名猜。
 # 模块用途: 判断当前模型到底能不能看图，供含图历史压缩决定走归档引用还是随图摘要。
 from __future__ import annotations
 
 import base64
+import hashlib
 import secrets
 import struct
 import threading
+import time
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..common.fast_dataclass import fast_frozen
@@ -24,6 +27,7 @@ from .errors import (
     ProviderRequestRejectedError,
     ProviderRequestShapeInvalidError,
 )
+from .http import _capability_probe_key, _CapabilityValidity, _probe_revocation_generation
 
 VISION_SUPPORTED = "supported"
 VISION_UNSUPPORTED = "unsupported"
@@ -65,9 +69,17 @@ class VisionCapability:
         return self.status == VISION_SUPPORTED
 
 
-_CACHE: dict[tuple[str, str, str], VisionCapability] = {}
+_CACHE_TTL_SECONDS = 300
+_CACHE_MAX_BYTES = 64 * 1024
+# 容器、摘要、代次和对象的固定摊销保证短值也受数目上界约束。
+_CACHE_ENTRY_OVERHEAD = 1024
 _CACHE_LOCK = threading.Lock()
-_KEY_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_CACHE_BYTES = 0
+_CACHE_EPOCH = 0
+_CacheKey = tuple[bytes, int, _CapabilityValidity]
+_CACHE: OrderedDict[_CacheKey, tuple[float, int, VisionCapability]] = OrderedDict()
+_KEY_LOCKS: dict[_CacheKey, threading.Lock] = {}
+_KEY_USERS: dict[_CacheKey, int] = {}
 
 
 # 函数用途: 生成一张 8×8 纯色 PNG 的字节（进程内构造，不落盘），供探针请求携带。
@@ -82,53 +94,96 @@ def probe_png_bytes(color: str) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
-# LLM: 键只用后端实例上的结构化连接事实；换模型、换端点或换 api_base 自然换键，编辑档案后不需要手动清缓存。
-# 函数用途: 计算进程级缓存键。
-def vision_capability_cache_key(backend: object) -> tuple[str, str, str]:
-    endpoint = getattr(backend, "_tool_endpoint", None)
-    try:
-        endpoint_value = str(endpoint()) if callable(endpoint) else ""
-    except Exception:  # noqa: BLE001 端点计算失败退回类型名，不影响事实判定
-        endpoint_value = ""
-    return (
-        endpoint_value or type(backend).__name__,
-        str(getattr(backend, "model", "") or getattr(backend, "model_name", "") or ""),
-        str(getattr(backend, "api_base", "") or ""),
-    )
+def vision_capability_cache_key(backend: object) -> _CacheKey:
+    # 复用工具探针的完整身份与撤销代次；目录只保留摘要，端点也可能带查询凭据。
+    route = _capability_probe_key(backend)
+    generation, credential = _probe_revocation_generation(route[-1])
+    model = getattr(backend, "model", "") or ""
+    api_base = getattr(backend, "api_base", "") or ""
+    digest = hashlib.sha256(repr((route, model, api_base)).encode("utf-8", "surrogatepass")).digest()
+    return digest, generation, credential
 
 
-# LLM: 只缓存 supported/unsupported 两种确定事实；同键并发只发一次探针（单飞）；调用方负责在同一模型绑定内调用。
-# 函数用途: 取当前模型的视觉能力事实，必要时发一次结构化探针。
+def _cached_capability_locked(key: _CacheKey) -> VisionCapability | None:
+    global _CACHE_BYTES
+    entry = _CACHE.get(key)
+    if entry is None:
+        return None
+    if entry[0] <= time.monotonic():
+        del _CACHE[key]
+        _CACHE_BYTES -= entry[1]
+        return None
+    _CACHE.move_to_end(key)
+    return entry[2]
+
+
+def _cache_capability_locked(key: _CacheKey, result: VisionCapability) -> None:
+    global _CACHE_BYTES
+    size = _CACHE_ENTRY_OVERHEAD + 4 * (len(result.status) + len(result.fact_source) + len(result.evidence))
+    if size > _CACHE_MAX_BYTES:
+        return
+    previous = _CACHE.pop(key, None)
+    if previous is not None:
+        _CACHE_BYTES -= previous[1]
+    while _CACHE_BYTES + size > _CACHE_MAX_BYTES:
+        _, (_, old_size, _) = _CACHE.popitem(last=False)
+        _CACHE_BYTES -= old_size
+    _CACHE[key] = (time.monotonic() + _CACHE_TTL_SECONDS, size, result)
+    _CACHE_BYTES += size
+
+
 def resolve_vision_capability(backend: object) -> VisionCapability:
+    """返回当前配置代的视觉证据，等待同键探针时保持可取消。"""
     key = vision_capability_cache_key(backend)
     with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        lock = _KEY_LOCKS.setdefault(key, threading.Lock())
-    if cached is not None:
-        return cached
-    # 单飞锁可跨供应商请求；等待者的取消不能依赖另一请求先完成。
-    while not lock.acquire(blocking=False):
-        wait_interruptibly(0.05)
-    try:
-        wait_interruptibly(0)
-        with _CACHE_LOCK:
-            cached = _CACHE.get(key)
+        cached = _cached_capability_locked(key)
         if cached is not None:
             return cached
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[key] = lock
+        _KEY_USERS[key] = _KEY_USERS.get(key, 0) + 1
+    acquired = False
+    try:
+        while not (acquired := lock.acquire(blocking=False)):
+            wait_interruptibly(0.05)
+        wait_interruptibly(0)
+        if vision_capability_cache_key(backend) != key:
+            return VisionCapability(VISION_UNAVAILABLE, "probe_unavailable", "probe_configuration_changed")
+        with _CACHE_LOCK:
+            epoch = _CACHE_EPOCH
+            cached = _cached_capability_locked(key)
+            if cached is not None:
+                return cached
         result = probe_vision_capability(backend)
+        if vision_capability_cache_key(backend) != key:
+            return VisionCapability(VISION_UNAVAILABLE, "probe_unavailable", "probe_configuration_changed")
         if result.status in (VISION_SUPPORTED, VISION_UNSUPPORTED):
             with _CACHE_LOCK:
-                _CACHE[key] = result
+                if epoch == _CACHE_EPOCH:
+                    _cache_capability_locked(key, result)
         return result
     finally:
-        lock.release()
+        if acquired:
+            lock.release()
+        with _CACHE_LOCK:
+            # 等待中的调用也持引用；先释放实际锁，再撤销登记。
+            remaining = _KEY_USERS[key] - 1
+            if remaining:
+                _KEY_USERS[key] = remaining
+            else:
+                del _KEY_USERS[key]
+                del _KEY_LOCKS[key]
 
 
-# 函数用途: 清空进程级缓存；只供测试和显式管理入口使用。
 def reset_vision_capability_cache() -> None:
+    global _CACHE_BYTES, _CACHE_EPOCH
     with _CACHE_LOCK:
         _CACHE.clear()
-        _KEY_LOCKS.clear()
+        _CACHE_BYTES = 0
+        _CACHE_EPOCH += 1
+        # 同键当前持锁者和等待者继续串行；旧探针不得把事实写回已清空的缓存。
 
 
 # LLM: 探针依赖原生工具调用，先要求 probe_tool_capability().native_supported；发一次请求（图 + 固定说明 + 单工具），
@@ -157,7 +212,7 @@ def probe_vision_capability(backend: object) -> VisionCapability:
         except ProviderRequestShapeInvalidError as exc:
             return VisionCapability(VISION_UNAVAILABLE, "probe_unavailable", f"request_shape_invalid:{exc.details.get('rule', '')}")
         except ProviderRequestRejectedError as exc:
-            code = str(getattr(exc, "error_code", "") or "").strip().upper()
+            code = str(getattr(exc, "error_code", "") or "").strip().upper()[:96]
             return VisionCapability(VISION_UNSUPPORTED, "probe_unsupported", f"provider_rejected_media{':' + code if code else ''}")
         except (InterruptedError, ProviderRecoverableError, ProviderConfigurationError):
             raise

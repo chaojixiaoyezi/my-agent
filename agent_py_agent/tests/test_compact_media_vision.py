@@ -381,3 +381,49 @@ def test_budget_or_bytes_gate_falls_back_to_archived_refs_with_reason(vision_cas
     checkpoint = committed_compact_checkpoint_chain(case.agent, result.thread)[-1]
     assert checkpoint["media_policy"] == "archived_refs" and checkpoint["media_policy_reason"] == "summary_budget_exceeded"
     assert checkpoint["media_fact_source"] == "declared" and checkpoint["media_blocks_archived"] == 1
+
+
+def test_vision_cache_separates_credentials_routes_and_oauth_generations():
+    from agent_py_agent.agent.backends import vision_capability as vision
+
+    backend = _Backend()
+    backend.api_key = "fake-credential-a"
+    backend.custom_headers = {"X-Route": "private-route-a"}
+    assert resolve_vision_capability(backend).supported
+    first = vision.vision_capability_cache_key(backend)
+    assert "private-route-a" not in repr(first) and "fake-credential-a" not in repr(first)
+
+    backend.api_key = "fake-credential-b"
+    assert resolve_vision_capability(backend).supported and backend.calls == 2
+    backend.custom_headers = {"X-Route": "private-route-b"}
+    assert resolve_vision_capability(backend).supported and backend.calls == 3
+
+    backend.auth_ref = {"provider_id": "subscription", "generation": "initial"}
+    assert resolve_vision_capability(backend).supported and backend.calls == 4
+    backend.api_key = "rotated-access-token"
+    assert resolve_vision_capability(backend).supported and backend.calls == 4
+    backend.auth_ref = {**backend.auth_ref, "generation": "renewed"}
+    assert resolve_vision_capability(backend).supported and backend.calls == 5
+    assert not vision._KEY_LOCKS, "空闲缓存记录不保留按键锁"
+
+
+def test_vision_cache_ttl_and_lru_are_bounded_by_bytes(monkeypatch):
+    from agent_py_agent.agent.backends import vision_capability as vision
+
+    now = [0.0]
+    monkeypatch.setattr(vision, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(vision, "_CACHE_TTL_SECONDS", 5)
+    backends = [_Backend(model=f"bounded-model-{index}") for index in range(3)]
+    first, second, third = backends
+
+    assert all(resolve_vision_capability(backend).supported for backend in (first, second))
+    monkeypatch.setattr(vision, "_CACHE_MAX_BYTES", vision._CACHE_BYTES)
+    assert resolve_vision_capability(first).supported and first.calls == 1
+    assert resolve_vision_capability(third).supported
+    assert len(vision._CACHE) == 2
+    assert 0 < vision._CACHE_BYTES <= vision._CACHE_MAX_BYTES
+    assert vision.vision_capability_cache_key(second) not in vision._CACHE
+
+    now[0] = 5.0
+    assert resolve_vision_capability(first).supported and first.calls == 2
+    assert not vision._KEY_LOCKS
