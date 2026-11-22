@@ -241,3 +241,26 @@ def test_segmented_rotation_reserves_exact_physical_peak_and_settles_all_paths(t
     assert max(usage) == expected
     assert owner_logical_usage_bytes(tmp_path, exact=True) < expected
     assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}, {"n": 3}]
+
+
+def test_shell_registry_rotates_from_legacy_and_reads_exact_recent_rows(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import shell
+
+    monkeypatch.setattr(shell, "_MAX_BACKGROUND_JOB_RECORD_COUNT", 3)
+    jobs = tmp_path / ".background_jobs"
+    jobs.mkdir()
+    registry = jobs / "registry.jsonl"
+    registry.write_text('{"pid":1,"command":"legacy"}\n', encoding="utf-8")
+
+    for pid in range(2, 8):
+        shell._record_background_job(jobs, pid, f"command {pid}", tmp_path / f"{pid}.log",
+                                     session_id=f"session-{pid}", process_pid=pid + 100)
+        expected = list(range(max(1, pid - 2), pid + 1))
+        rows = read_jsonl_objects(registry)
+        assert [row["pid"] for row in rows] == expected
+        assert rows[-1]["session_id"] == f"session-{pid}"
+        assert rows[-1]["process_pid"] == pid + 100
+
+    assert (jobs / ".registry.jsonl.capped-state").is_file()
+    assert (jobs / ".registry.jsonl.capped-previous").is_file()
+    assert len(registry.read_text(encoding="utf-8").splitlines()) < len(rows)

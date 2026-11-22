@@ -1062,7 +1062,7 @@ def _record_background_job(
     }
     try:
         append_private_jsonl_capped(
-            jobs_dir / "registry.jsonl", record, max_records=_MAX_BACKGROUND_JOB_RECORD_COUNT
+            jobs_dir / "registry.jsonl", record, max_records=_MAX_BACKGROUND_JOB_RECORD_COUNT, segmented=True
         )
     except OSError:
         pass
