@@ -533,7 +533,8 @@ def test_managed_lease_survives_unavailable_idle_policy_without_releasing_quota(
             assert leased is agent and leased._managed_owner_generation.key == generation
             assert leased.config.background_agent_idle_retire_hours == 0
             result = maintain_background_idle_page(leased.home_paths, leased.config, {}, now=900_000)
-            assert result["unavailable"] == "BackgroundAgentIdlePolicyUnavailable"
+            assert result["unavailable"] == 1
+            assert result["unavailable_reason"] == "BackgroundAgentIdlePolicyUnavailable"
             assert background_identity(leased.conversation_store.threads.require(thread.thread_id)).identity_state == "available"
             assert quota.path.read_bytes() == quota_bytes
         assert pool.gauges()["pinned"] == 0
