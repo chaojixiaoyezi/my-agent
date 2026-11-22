@@ -119,8 +119,7 @@ def _add_gateway_run_subcommand(gateway_sub):
     gateway_run.add_argument("--after-pid", type=int, default=0, help=argparse.SUPPRESS)
     gateway_run.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_run"))
 
-    gateway_status = gateway_sub.add_parser("status", help="查看 gateway 状态")
-    gateway_status.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_status"))
+    _add_gateway_status_subcommand(gateway_sub)
     timeline = gateway_sub.add_parser("timeline", help="只读查看一条请求从平台创建到回复送达的阶段耗时")
     timeline.add_argument("request_id", nargs="?", default="", help="Gateway 请求编号；省略时取最近结束的一条")
     timeline.add_argument("--json", action="store_true", help="输出完整 JSON")
@@ -239,12 +238,25 @@ def _add_gateway_service_subcommands(gateway_sub):
     gateway_uninstall.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_uninstall"))
 
 
+def _add_gateway_status_subcommand(gateway_sub):
+    gateway_status = gateway_sub.add_parser("status", help="查看 gateway 状态")
+    gateway_status.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_status"))
+
+
+def _gateway_subparsers(sub):
+    gateway = sub.add_parser("gateway", help="管理后台 gateway 进程")
+    gateway.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway"))
+    return gateway.add_subparsers(dest="gateway_command")
+
+
+def add_gateway_status_route(sub: argparse._SubParsersAction) -> None:
+    _add_gateway_status_subcommand(_gateway_subparsers(sub))
+
+
 # LLM: 组合参数注册，不在命令解析时创建Agent或操作文件。
 # 函数用途: 注册完整Gateway命令树。
 def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
-    gateway = sub.add_parser("gateway", help="管理后台 gateway 进程")
-    gateway_sub = gateway.add_subparsers(dest="gateway_command")
-    gateway.set_defaults(func=deferred_cli_handler(".gateway_client", "cmd_gateway"))
+    gateway_sub = _gateway_subparsers(sub)
 
     _add_gateway_start_stop_subcommands(gateway_sub)
     _add_gateway_run_subcommand(gateway_sub)

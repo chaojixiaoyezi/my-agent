@@ -178,7 +178,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# 预解析只识别快速启动的内置命令。无命令仍为 chat，status 单独走只读诊断。
+# 预解析只识别快速启动的内置命令。无命令仍为 chat，两个 status 入口单独走只读诊断。
 # 目录参数和非内置命令由原解析器处理。
 def _interactive_command(argv: Sequence[str]) -> str:
     bootstrap = argparse.ArgumentParser(add_help=False)
@@ -188,6 +188,8 @@ def _interactive_command(argv: Sequence[str]) -> str:
     _, remaining = bootstrap.parse_known_args(list(argv))
     if not remaining:
         return "chat"
+    if remaining[:2] == ["gateway", "status"]:
+        return "gateway status"
     return remaining[0] if remaining[0] in {"chat", "resume", "status"} else ""
 
 
@@ -242,14 +244,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # H3：在模型命令的沙箱里宿主状态只读，CLI 起不来时给结构化错误码（只看宿主设的标记和错误码，见 host_state_guard）。
     with host_state_read_only_guard():
-        if interactive_command == "status":
-            from .subcommands_basic import add_status_subcommand
-
-            # 内置诊断无需初始化任何配置扩展。参数仍由同一注册函数提供。
+        if interactive_command in {"status", "gateway status"}:
+            # 内置诊断无需初始化任何配置扩展。参数仍由原注册函数提供。
             parser = _build_root_parser()
-            add_status_subcommand(parser.add_subparsers(dest="command"))
+            subparsers = parser.add_subparsers(dest="command")
+            if interactive_command == "status":
+                from .subcommands_basic import add_status_subcommand
+
+                add_status_subcommand(subparsers)
+            else:
+                from .subcommands_gateway import add_gateway_status_route
+
+                add_gateway_status_route(subparsers)
             try:
                 args = parser.parse_args(effective_argv)
+                args.app_scrollback = not bool(getattr(args, "plain", False))
                 return args.func(args)
             except SystemExit as exc:
                 return int(exc.code or 0)

@@ -422,3 +422,51 @@ class TestParserDefaults:
         parser = build_parser()
         with pytest.raises(SystemExit):
             parser.parse_args(["unknown-command"])
+
+
+def test_builtin_gateway_status_skips_configured_plugin_factory(tmp_path, monkeypatch, capsys):
+    from agent_py_agent.cli import gateway_process
+    from agent_py_agent.cli.parser import main
+
+    receipt = tmp_path / "plugin-called"
+    plugin = tmp_path / "status_route_test_plugin.py"
+    plugin.write_text(
+        "from pathlib import Path\n"
+        "class Plugin:\n"
+        "    name = 'status-route-test'\n"
+        "    version = '1'\n"
+        "    def register_tools(self, registry): pass\n"
+        "    def register_commands(self, registry): pass\n"
+        "    def register_memory_sources(self, registry): pass\n"
+        "def factory():\n"
+        f"    Path({str(receipt)!r}).write_text('called', encoding='utf-8')\n"
+        "    return Plugin()\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        'model_backend: echo\nextension_plugins: ["status_route_test_plugin:factory"]\n', encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    status = MagicMock(return_value=0)
+    start = MagicMock(return_value=0)
+    monkeypatch.setattr(gateway_process, "cmd_gateway_status", status)
+    monkeypatch.setattr(gateway_process, "cmd_gateway_start", start)
+
+    root_args = ["--config", str(config), "--plain"]
+    assert main([*root_args, "gateway", "status"]) == 0
+    args = status.call_args.args[0]
+    assert args.config == str(config) and args.gateway_command == "status"
+    assert args.plain and not args.app_scrollback
+    assert not receipt.exists()
+
+    assert main([*root_args, "gateway", "status", "--help"]) == 0
+    assert "gateway status" in capsys.readouterr().out
+    assert main([*root_args, "gateway", "status", "--invalid-option"]) == 2
+    assert "unrecognized arguments: --invalid-option" in capsys.readouterr().err
+    status.assert_called_once()
+    assert not receipt.exists()
+
+    assert main([*root_args, "gateway", "start"]) == 0
+    start.assert_called_once()
+    assert receipt.read_text(encoding="utf-8") == "called"
