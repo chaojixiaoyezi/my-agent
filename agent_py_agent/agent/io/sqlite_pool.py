@@ -47,6 +47,7 @@ class _PathState:
     path: Path
     writer: threading.RLock = field(default_factory=threading.RLock)
     generation: int = 0
+    file_binding: tuple | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def current_generation(self) -> int:

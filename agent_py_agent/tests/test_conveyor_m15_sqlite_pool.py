@@ -119,8 +119,18 @@ def test_inode_swap_and_scoped_retirement_reopen_connections(tmp_path):
         old_revision = original._membership_revision(old)
     replacement_revision = replacement.current_membership_revision()
     assert replacement_revision != old_revision
+    snapshot = tmp_path / "replacement-snapshot.sqlite3"
+    with replacement.connect() as live:
+        live.execute("VACUUM INTO ?", (str(snapshot),)).close()
     sqlite_pool.invalidate(replacement.path)
-    replacement.path.replace(original.path)
+    if os.name != "nt":
+        snapshot.chmod(0o600)
+    # 发布自包含的主文件，不把目标路径上一代的边车留给该代。
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{original.path}{suffix}")
+        if sidecar.exists():
+            sidecar.replace(tmp_path / ("displaced" + suffix))
+    snapshot.replace(original.path)
 
     with original.connect() as swapped:
         assert swapped is not old
@@ -138,6 +148,27 @@ def test_inode_swap_and_scoped_retirement_reopen_connections(tmp_path):
         assert reopened.execute("SELECT 1").fetchone() == (1,)
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         reopened.execute("SELECT 1")
+
+
+def test_run_index_refuses_observed_main_swap_with_retained_old_wal(tmp_path):
+    original = SubagentRunIndex(tmp_path / "original")
+    replacement = SubagentRunIndex(tmp_path / "replacement")
+    with original.connect() as conn:
+        original._membership_revision(conn)
+    assert Path(f"{original.path}-wal").exists()
+    with replacement.connect() as conn:
+        replacement._membership_revision(conn)
+    sqlite_pool.invalidate(replacement.path)
+    replacement.path.replace(original.path)
+    files = [p for p in original.path.parent.glob(original.path.name + "*") if p.is_file()]
+    before = {path: (path.stat().st_ino, path.read_bytes()) for path in files}
+
+    for mode in (original.connect, original.committed):
+        with pytest.raises(SubagentRunIndexUnavailable, match="main inode changed with retained sidecars"):
+            with mode():
+                pytest.fail("mixed SQLite generation was opened")
+
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in files} == before
 
 
 def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkeypatch):

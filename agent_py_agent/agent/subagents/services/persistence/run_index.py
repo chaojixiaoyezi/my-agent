@@ -90,6 +90,7 @@ class _RunIndexPool(PooledSqlite):
             return None
         identity = super()._fingerprint(root, db)
         files = _sqlite_file_infos(self.path, main=db)
+        self._check_file_binding(files)
         if self.read_only:
             journal = Path(f"{self.path}-journal")
             wal, shm = Path(f"{self.path}-wal"), Path(f"{self.path}-shm")
@@ -101,6 +102,28 @@ class _RunIndexPool(PooledSqlite):
             return (*identity, tuple((path, _read_signature(path, info)) for path, info in files.items()))
         return identity
 
+    def _check_file_binding(self, files, *, checked_main=None):
+        main = files[self.path]
+        current = (main.st_dev, main.st_ino)
+        if checked_main is not None and current != checked_main:
+            raise SubagentRunIndexUnavailable("subagent run index main file changed before binding")
+        sidecars = {path: (info.st_dev, info.st_ino) for path, info in files.items() if path != self.path}
+        _, state = self._state()
+        with state.lock:
+            previous = state.file_binding
+            if previous is not None:
+                last_main, last_sidecars = previous
+                if last_main == current:
+                    last_sidecars.update(sidecars)
+                    return
+                if any(last_sidecars.get(path) == stamp for path, stamp in sidecars.items()):
+                    raise SubagentRunIndexUnavailable(
+                        "subagent run index main inode changed with retained sidecars; "
+                        "effect_outcome=not_started; next_action=restore a coherent SQLite generation"
+                    )
+            if checked_main is not None:
+                state.file_binding = current, sidecars
+
     def _cached_schema_current(self, db):
         return _schema_current(db)
 
@@ -111,6 +134,13 @@ class _RunIndexPool(PooledSqlite):
     def _validate_before_return(self, db, identity):
         if self._identity() != identity:
             raise SubagentRunIndexUnavailable("subagent run index changed during read or write")
+        _, state = self._state()
+        with state.lock:
+            bound = state.file_binding
+            if bound is not None and bound[0] == identity[1]:
+                return
+        # 仅在实际健康连接确认这一代时换绑定。热路复用 _identity 已取过的文件信息。
+        self._check_file_binding(_sqlite_file_infos(self.path), checked_main=identity[1])
 
 
 # LLM: 新索引只登记规范写者提交的标量；pending 先于文件发表耐久提交，未知覆盖不得当作零占用。
@@ -312,6 +342,7 @@ class SubagentRunIndex:
                 ensure_private_sqlite_birth(self.path, parent_fd=parent_fd)
             files = _sqlite_file_infos(self.path, tighten=not self.read_only)
             _verify_sqlite_files(self.workspace, self.path, root, files)
+            self._pool._check_file_binding(files)
 
             uri = self.path.absolute().as_uri() + ("?mode=ro" if self.read_only else "?mode=rw")
             if self.read_only:
