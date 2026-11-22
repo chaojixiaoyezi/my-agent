@@ -12,14 +12,15 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import selectors
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
+from ..tooling.process_pipe_pump import ProcessPipePump
 from ..tooling.process_registry import (
     capture_owned_process_birth,
     observe_owned_posix_root,
@@ -135,65 +136,130 @@ def capture_process_until(
 ) -> _ExecutionCapture:
     """接管独立进程组的直接子进程和两条原始输出流，共用单一墙钟截止。"""
     capture = _ExecutionCapture(exit_code=None)
-    buffers = {"stdout": bytearray(), "stderr": bytearray()}
-    totals = {"stdout": 0, "stderr": 0}
-    limits = {"stdout": stdout_limit, "stderr": stderr_limit}
-    eof = set()
+    output = _CaptureOutput(stdout_limit, stderr_limit)
+    streams = {name: getattr(process, name) for name in ("stdout", "stderr")}
+    pump = None
     birth = ""
     try:
         birth = capture_owned_process_birth(process.pid)
-        with contextlib.ExitStack() as resources:
-            streams = {
-                name: resources.enter_context(stream)
-                for name in buffers if (stream := getattr(process, name)) is not None
-            }
-            eof.update(buffers.keys() - streams.keys())
-            selector = resources.enter_context(selectors.DefaultSelector()) if os.name == "posix" else None
+        if os.name == "posix":
+            # 读权一次交给共享观察器，原 Popen 继续握住退出与进程组身份。
+            pump = ProcessPipePump(output, streams)
+            try:
+                pump.start()
+            except RuntimeError as exc:
+                output.record_error("stdout", exc)
+        else:
             for name, stream in streams.items():
-                if selector is not None:
-                    os.set_blocking(stream.fileno(), False)
-                    selector.register(stream, selectors.EVENT_READ, name)
-            # 给确认退出及最后一次排空留出同一预算的一部分。
-            cutoff = deadline - min(.25, max(0, deadline - time.monotonic()) / 4)
-            while True:
-                capture.cancelled = cancellation_requested()
-                if capture.cancelled:
+                if stream is None:
+                    output.record_eof(name)
+        # 给确认退出及最后一次排空留出同一预算的一部分。
+        cutoff = deadline - min(.25, max(0, deadline - time.monotonic()) / 4)
+        while True:
+            capture.cancelled = cancellation_requested()
+            if capture.cancelled:
+                break
+            remaining = cutoff - time.monotonic()
+            if remaining <= 0:
+                capture.timed_out = True
+                break
+            if output.error_type:
+                capture.error_type = output.error_type
+                break
+            if output.complete():
+                exited = observe_owned_posix_root(process) if os.name == "posix" else process.poll() is not None
+                if exited:
                     break
-                remaining = cutoff - time.monotonic()
-                if remaining <= 0:
-                    capture.timed_out = True
-                    break
-                if len(eof) == 2:
-                    exited = observe_owned_posix_root(process) if os.name == "posix" else process.poll() is not None
-                    if exited:
-                        break
-                _drain_once(selector, streams, buffers, totals, limits, eof,
-                            min(.025, remaining), process if os.name == "nt" else None)
-            _settle_capture(process, birth, capture, deadline)
-            while len(eof) < 2 and (remaining := deadline - time.monotonic()) > 0:
-                _drain_once(selector, streams, buffers, totals, limits, eof,
-                            min(.025, remaining), process if os.name == "nt" else None)
-            if len(eof) < 2:
-                _drain_once(selector, streams, buffers, totals, limits, eof, 0,
-                            process if os.name == "nt" else None)
+            interval = min(.025, remaining)
+            if pump is not None:
+                output.wait(interval)
+            else:
+                _drain_windows_once(process, streams, output, interval)
+        _settle_capture(process, birth, capture, deadline)
+        if pump is not None:
+            # 终止后仍让唯一 reader 收真实 EOF 和最后一批字节。
+            pump.wait(max(0, deadline - time.monotonic()))
+        else:
+            while not output.complete() and (remaining := deadline - time.monotonic()) > 0:
+                _drain_windows_once(process, streams, output, min(.025, remaining))
+            if not output.complete():
+                _drain_windows_once(process, streams, output, 0)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         capture.error_type = type(exc).__name__
         if capture.termination is None:
             _settle_capture(process, birth, capture, deadline)
     finally:
-        for stream in (process.stdout, process.stderr):
+        if pump is not None:
+            # 停止观察不代表真实 EOF。由观察器注销并关闭其 dup，调用方不抢关。
+            pump.close()
+            pump.wait(max(0, deadline - time.monotonic()))
+        for stream in streams.values():
             if stream is not None and not stream.closed:
                 stream.close()
-    capture.streams_eof = tuple(sorted(eof))
-    if len(eof) != 2:
+    output.apply(capture)
+    if len(capture.streams_eof) != 2:
         capture.cleanup_required = True
         if capture.termination is not None:
             capture.termination["observed_exit_confirmed"] = capture.termination["confirmed"]
             capture.termination["confirmed"] = False
             capture.termination["coverage"] = "partial_pipe_eof"
-    capture.stdout, capture.stderr = bytes(buffers["stdout"]), bytes(buffers["stderr"])
-    capture.stdout_total, capture.stderr_total = totals["stdout"], totals["stderr"]
     return capture
+
+
+class _CaptureOutput:
+    """只保留每条原始管道的有界预览、总字节量和真实 EOF。"""
+
+    def __init__(self, stdout_limit: int, stderr_limit: int) -> None:
+        self._condition = threading.Condition()
+        self._limits = {"stdout": stdout_limit, "stderr": stderr_limit}
+        self._buffers = {name: bytearray() for name in self._limits}
+        self._totals = dict.fromkeys(self._limits, 0)
+        self._eof = set()
+        self._error_type = ""
+
+    def record_data(self, name: str, data: bytes) -> None:
+        with self._condition:
+            self._totals[name] += len(data)
+            buffer = self._buffers[name]
+            buffer.extend(data[:max(0, self._limits[name] - len(buffer))])
+
+    def record_eof(self, name: str) -> None:
+        with self._condition:
+            self._eof.add(name)
+            self._condition.notify_all()
+
+    def record_error(self, _name: str, error: Exception) -> None:
+        with self._condition:
+            self._error_type = self._error_type or type(error).__name__
+            self._condition.notify_all()
+
+    def record_ended(self, _name: str) -> None:
+        # 只有 record_eof 能标记实际 read(2) 返回零字节。
+        pass
+
+    @property
+    def error_type(self) -> str:
+        with self._condition:
+            return self._error_type
+
+    def complete(self) -> bool:
+        with self._condition:
+            return len(self._eof) == len(self._limits)
+
+    def at_eof(self, name: str) -> bool:
+        with self._condition:
+            return name in self._eof
+
+    def wait(self, timeout: float) -> None:
+        with self._condition:
+            self._condition.wait(timeout)
+
+    def apply(self, capture: _ExecutionCapture) -> None:
+        with self._condition:
+            capture.streams_eof = tuple(sorted(self._eof))
+            capture.error_type = capture.error_type or self._error_type
+            capture.stdout, capture.stderr = (bytes(self._buffers[name]) for name in ("stdout", "stderr"))
+            capture.stdout_total, capture.stderr_total = (self._totals[name] for name in ("stdout", "stderr"))
 
 
 def _settle_capture(process, birth: str, capture: _ExecutionCapture, deadline: float) -> None:
@@ -226,34 +292,26 @@ def _settle_capture(process, birth: str, capture: _ExecutionCapture, deadline: f
             capture.error_type = "ForegroundReapCapacityExhausted"
 
 
-def _drain_once(selector, streams, buffers, totals, limits, eof, wait_seconds, windows_process) -> None:
-    if selector is not None and selector.get_map():
-        ready = [(key.data, key.fileobj, 65536) for key, _ in selector.select(wait_seconds)]
-    elif windows_process is not None:
-        ready = [(name, stream, available) for name, stream in streams.items() if name not in eof
-                 if (available := _windows_pipe_available(stream)) is not None]
-        if not ready:
-            # Popen.wait uses the actual process handle on Windows, even when the PID is reused.
-            if windows_process.returncode is None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    windows_process.wait(timeout=wait_seconds)
-            else:
-                time.sleep(wait_seconds)
-    else:
-        time.sleep(wait_seconds)
-        ready = []
+def _drain_windows_once(process, streams, output, wait_seconds) -> None:
+    ready = [(name, stream, available) for name, stream in streams.items()
+             if stream is not None and not output.at_eof(name)
+             and (available := _windows_pipe_available(stream)) is not None]
+    if not ready:
+        # 仍使用原 Popen 进程句柄等待，不为 Windows 创建 POSIX 观察器。
+        if process.returncode is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=wait_seconds)
+        else:
+            time.sleep(wait_seconds)
     for name, stream, available in ready:
         try:
             data = os.read(stream.fileno(), min(65536, available)) if available else b""
         except BlockingIOError:
             continue
-        if not data:
-            eof.add(name)
-            if selector is not None:
-                selector.unregister(stream)
-            continue
-        totals[name] += len(data)
-        buffers[name].extend(data[:max(0, limits[name] - len(buffers[name]))])
+        if data:
+            output.record_data(name, data)
+        else:
+            output.record_eof(name)
 
 
 def _windows_pipe_available(stream) -> int | None:
