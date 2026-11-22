@@ -9,6 +9,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
+from agent_py_agent.agent.conversation.background_team_lifecycle import background_identity
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
 from agent_py_agent.agent.conversation.route_mode import _route_capacity
@@ -98,7 +99,7 @@ def test_zero_live_changes_and_downgrade_use_existing_identities(tmp_path, ident
     field = "max_background_agents" if identity == OwnerIdentity.local_main() else "max_background_agents_per_user"
     setattr(config, field, 1)
     assert service.quota_summary(actor=actor)["over_limit"] is True
-    assert service.get(second["agent_id"], actor=actor)["agent"]["identity_state"] == "available"
+    assert background_identity(service.store.threads.require(second["agent_id"])).identity_state == "available"
     with pytest.raises(BusinessError, match="BACKGROUND_AGENT_LIMIT_REACHED"):
         service.transition(first["agent_id"], "restore", actor=actor, expected_revision=retired["revision"],
                            idempotency_key="restore")

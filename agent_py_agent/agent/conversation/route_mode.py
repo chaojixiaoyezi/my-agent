@@ -151,7 +151,7 @@ def _route_capacity(agent, thread, *, actor_id: str = '', channel: str = ''):
             channel or 'local', '', actor_id or thread.canonical_user_id)
         summary = BackgroundAgentService(agent).quota_summary(actor=actor)
         return {**summary, 'known': summary['coverage'] == 'complete'}
-    except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RuntimeError):
         return {**unknown_background_agent_quota(agent), 'known': False}
 
 
