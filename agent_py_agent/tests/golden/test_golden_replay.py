@@ -367,3 +367,105 @@ def test_history_preparation_rejects_wrong_crash_predecessor(tmp_path, wrong):
         )
     assert claim.path.read_bytes() == before
     assert not pending.exists() and not (paths.terminal / claim.path.name).exists()
+
+
+@pytest.mark.parametrize("legacy_claim", ["verified", "verified-lane", "wrong-attempt", "live"])
+def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim):
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        _active_turn_recovery_marker,
+        _RecoveryContext,
+        _requeue_current_processing_locked,
+    )
+    from agent_py_agent.agent.gateway_parts.request_binding import (
+        GatewayTaskBindingWriter,
+        _legacy_crash_predecessor_epoch,
+        gateway_runtime_authority,
+    )
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+    )
+    from agent_py_agent.agent.gateway_parts.request_errors import (
+        GatewayHistoryRecoveryProofUnavailable,
+    )
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.processing.mkdir(parents=True)
+    request_id, pending, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="recovery fixture"))
+    claim = claim_request(paths, pending)
+    assert claim is not None
+    store = ConversationStore(tmp_path / "conversation")
+    thread = store.threads.create()
+    thread_id = thread.thread_id
+    task_id = f"gateway:{request_id}"
+    old_attempt = "original-attempt"
+    old = store.claims.acquire({
+        "thread_id": thread_id, "task_id": task_id, "recover_same_task_only": True,
+        "gateway_execution_identity": {
+            "execution_attempt_id": "wrong-attempt" if legacy_claim == "wrong-attempt" else old_attempt,
+            "lease_epoch": 1,
+        },
+    })
+    assert old
+    if legacy_claim != "live":
+        _, old["owner_process"] = _old_birth(True)
+        write_json_file_atomic(store.storage.background_claim_path(thread_id), old)
+    row = read_json_file(claim.path)
+    # The intervening transport attempts never took over the original conversation lease.
+    from dataclasses import replace
+
+    claim = replace(claim, lease_epoch=4)
+    row.update(
+        lease_epoch=claim.lease_epoch,
+        active_turn_recovery={
+            "schema_version": "gateway_active_turn_recovery.v1", "request_id": request_id,
+            "dead_execution_attempt_id": old_attempt, "cause": "gateway_restart",
+        },
+        runtime_authority={
+            "schema_version": "gateway_runtime_authority.v1", "request_id": request_id,
+            "gateway_execution_attempt_id": old_attempt, "task_id": "task",
+            "run_id": "run", "agent_run_id": "agent-run", "attempt_id": "runtime-attempt",
+        },
+        conversation_claim={
+            "schema_version": "gateway_conversation_claim.v1", "request_id": request_id,
+            "task_id": task_id, "thread_id": thread_id,
+        },
+    )
+    write_json_file_atomic(claim.path, row)
+    if legacy_claim in ("wrong-attempt", "live"):
+        before = claim.path.read_bytes()
+        with pytest.raises(GatewayHistoryRecoveryProofUnavailable):
+            _legacy_crash_predecessor_epoch(row, request_id, thread_id, store)
+        assert claim.path.read_bytes() == before and not pending.exists()
+        return
+
+    assert _legacy_crash_predecessor_epoch(row, request_id, thread_id, store) == 1
+    assert GatewayTaskBindingWriter(claim.path, request_id, row, claim.execution_attempt_id).bind_conversation_claim(
+        thread_id, legacy_dead_epoch=1,
+    )
+    assert read_json_file(claim.path)["active_turn_recovery"]["dead_lease_epoch"] == 1
+    context = _RecoveryContext(time.time(), 8, 90, True, None, None)
+    marker = _active_turn_recovery_marker(request_id, claim.execution_attempt_id, row, context)
+    assert marker["dead_lease_epoch"] == 4
+    assert marker["runtime_predecessor"] == {"execution_attempt_id": old_attempt, "lease_epoch": 1}
+    successor = replace(claim, execution_attempt_id="successor", lease_epoch=5)
+    row.update(lease_epoch=5, execution_attempt_id="successor", active_turn_recovery=marker)
+    write_json_file_atomic(claim.path, row)
+    assert gateway_runtime_authority(row, request_id) == row["runtime_authority"]
+    if legacy_claim == "verified-lane":
+        assert _requeue_current_processing_locked(
+            paths, successor, time.time() + 1, preserve_priority=True, lane_deferred=True,
+        )
+    else:
+        assert _requeue_current_processing_locked(
+            paths, successor, time.time() + 1, conversation_store=store, history_retry_limit=16,
+        )
+    requeued = read_json_file(pending)
+    assert requeued["runtime_authority"] == row["runtime_authority"]
+    assert requeued["active_turn_recovery"]["runtime_predecessor"] == marker["runtime_predecessor"]
+    assert requeued["conversation_claim"] == row["conversation_claim"]
