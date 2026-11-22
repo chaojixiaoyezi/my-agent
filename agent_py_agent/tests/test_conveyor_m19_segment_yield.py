@@ -156,7 +156,7 @@ def test_retention_segment_uses_loaded_budgets_and_isolates_failures(monkeypatch
         if failure == "retire":
             raise OSError("simulated retire I/O error")
 
-    monkeypatch.setattr(loops, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: 10.0, time=lambda: 1000.0))
     monkeypatch.setattr(control_operation_service, "prune_terminal_control_operations", prune)
     monkeypatch.setattr(sqlite_pool, "retire_idle_connections", retire)
 
