@@ -16,7 +16,7 @@ from agent_py_agent.agent.gateway_parts.inbox_fairness import (
     reserve_gateway_inbox,
 )
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 
 
@@ -56,8 +56,10 @@ def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
 
     moved = accepted[0]
     moved.replace(paths.processing / moved.name)
-    release_gateway_inbox(paths, moved.stem)
-    release_gateway_inbox(paths, moved.stem)
+    worker_paths = GatewayPaths(**vars(paths))
+    assert worker_paths.inbox_policy is None
+    release_gateway_inbox(worker_paths, moved.stem)
+    release_gateway_inbox(worker_paths, moved.stem)
     assert write_gateway_request(paths, _payload("third", "owner-c")).exists()
 
 
@@ -140,7 +142,117 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
 
         with offer("original", "user-one") as response:
             assert response.status == 202 and json.load(response)["request_id"] == first
-        with offer("other-owner", "user-two") as response:
+        # 本地授权 token 始终是同一宿主 owner，正文 user_id 不能逃避子配额。
+        with pytest.raises(HTTPError) as spoofed:
+            offer("other-owner", "user-two")
+        with spoofed.value as response:
+            assert response.code == 503 and json.load(response)["bound"] == "owner_count"
+
+        original = paths.inbox / f"{first}.json"
+        original.replace(paths.processing / original.name)
+        release_gateway_inbox(GatewayPaths(**vars(paths)), first)
+        with offer("new", "user-one") as response:
             assert response.status == 202
     finally:
         server.stop()
+
+
+def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+
+    def lock_busy(*args):
+        raise BlockingIOError("synthetic transient ledger lock")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox_fairness, "_remove", lock_busy)
+        with pytest.raises(RuntimeError, match="no durable offer"):
+            with reserve_gateway_inbox(paths, _payload("cancelled", "owner"), source="request"):
+                raise RuntimeError("no durable offer")
+    with inbox_fairness._connect(paths) as conn:
+        ticket, = conn.execute(
+            "SELECT ticket FROM inbox_reservations WHERE request_id='cancelled'"
+        ).fetchone()
+        conn.execute("UPDATE inbox_reservations SET probe_at=0 WHERE request_id='cancelled'")
+    assert write_gateway_request(paths, _payload("accepted", "owner")).exists()
+    assert ticket not in inbox_fairness._ABORTED_TICKETS
+
+
+def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    same = _payload("same", "owner")
+
+    with reserve_gateway_inbox(paths, same, source="request"):
+        with inbox_fairness._connect(paths) as conn:
+            stale, = conn.execute("SELECT ticket FROM inbox_reservations WHERE request_id='same'").fetchone()
+        assert write_gateway_request(paths, same).exists()
+        inbox_fairness._remove(paths, "same", stale)
+
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("different", "owner"))
+    assert refused.value.bound == "owner_count"
+
+
+def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path, monkeypatch):
+    import os
+
+    from agent_py_agent.agent.gateway_parts import inbox_fairness, recovery_pending_index
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(2, 2, 0, 0))
+    ensure_gateway_folders(paths)
+    born, second_at_gate, let_publish = threading.Event(), threading.Event(), threading.Event()
+    path = inbox_fairness._ledger(paths)
+    original_link = os.link
+    original_gate = recovery_pending_index.private_projection_connection
+
+    def hold_published_link(source, target, **options):
+        result = original_link(source, target, **options)
+        if os.path.basename(target) == path.name:
+            born.set()
+            assert let_publish.wait(2)
+        return result
+
+    def observe_gate(target, **options):
+        if target == path and born.is_set():
+            second_at_gate.set()
+        return original_gate(target, **options)
+
+    monkeypatch.setattr(os, "link", hold_published_link)
+    monkeypatch.setattr(recovery_pending_index, "private_projection_connection", observe_gate)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(write_gateway_request, paths, _payload("first", "owner"))
+        try:
+            assert born.wait(2)
+            assert path.lstat().st_nlink == 2
+            second = pool.submit(write_gateway_request, paths, _payload("second", "owner"))
+            assert second_at_gate.wait(2)
+        finally:
+            let_publish.set()
+        assert first.result(4).exists() and second.result(4).exists()
+    assert path.lstat().st_nlink == 1
+
+
+def test_accepted_requeue_counts_as_stock_without_being_rejected(tmp_path):
+    from agent_py_agent.agent.gateway_parts.inbox_fairness import track_gateway_inbox_requeue
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 6, 0, 0))
+    ensure_gateway_folders(paths)
+    accepted = write_gateway_request(paths, _payload("fresh", "owner"))
+    prior = _payload("previously-accepted", "owner")
+    requeued = paths.inbox / "previously-accepted.json"
+    write_json_file_atomic(requeued, prior)
+    assert track_gateway_inbox_requeue(GatewayPaths(**vars(paths)), prior)
+    assert track_gateway_inbox_requeue(paths, prior)
+    with pytest.raises(GatewayInboxRefused) as congested:
+        write_gateway_request(paths, _payload("should-wait", "owner"))
+    assert congested.value.bound == "owner_count" and congested.value.occupied == 2
+    for pending in (accepted, requeued):
+        pending.replace(paths.processing / pending.name)
+        release_gateway_inbox(paths, pending.stem)
+    assert write_gateway_request(paths, _payload("should-wait", "owner")).exists()
