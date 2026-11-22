@@ -113,10 +113,17 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             return
     db_path = _database(path.parent)
     revision = uuid.uuid4().hex
-    with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
-        _initialize(db)
-        db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
-            ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
+    try:
+        with private_projection_connection(db_path, blocking=blocking and not terminal, deadline=deadline) as db:
+            _initialize(db)
+            db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
+                ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
+    except _RETRYABLE:
+        if not terminal:
+            raise
+        # 原终态的可靠写前登记由 P0 处理；派发提示失败不能阻止原终态提交。
+        yield
+        return
     yield
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:

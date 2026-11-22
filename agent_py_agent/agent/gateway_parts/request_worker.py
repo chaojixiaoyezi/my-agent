@@ -52,6 +52,7 @@ from ..observability.concurrency_metrics import (
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError
+from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
     GatewayJsonReadReport,
     GatewayLockDeadlineExpired,
@@ -284,6 +285,7 @@ class GatewayInboxScanGate:
         self._scan_started_mtime_ns: int | None = None
         self._scan_required = True
         self._ready_cursor = None
+        self._fairness = GatewayLaneFairness()
         self._next_due: float | None = None
 
     # LLM: 每次调用都先取样并保存（哪怕这轮不扫），record_scan 只认这份样本；返回 True 的三种情况按顺序：上轮要求重扫、
@@ -666,7 +668,18 @@ def dispatch_pending_requests(
     blocked = 0
     requests, deferred_present = _ready_dispatch_page(paths, scan_gate, include_pins=admission_gate is None, admission_gate=admission_gate)
     pins = _reconcile_conversation_pins(paths, requests) if admission_gate is None else {}
-    for request in _fair_dispatch_order(requests, pins, time.time()):
+    fairness = scan_gate._fairness if scan_gate is not None else GatewayLaneFairness()
+    now = time.time()
+    promoted = _promoted_recovery_names(requests, pins, now)
+    ordered = _fair_dispatch_order(requests, pins, now, promoted=promoted)
+    lanes = {}
+    for request in ordered:
+        rank = 1 if request.path.stem in promoted else _pending_request_entry_sort_key(request)[0]
+        owner = gateway_inbox_owner(request.payload)
+        lanes.setdefault(rank, {}).setdefault(owner, []).append((owner, request))
+    scheduled = ((rank, owner, request) for rank, by_owner in sorted(lanes.items())
+                 for owner, request in fairness.ordered(rank, by_owner))
+    for rank, owner, request in scheduled:
         if request.busy:
             # L02：记录锁忙只延后本条，不阻塞其余 owner；下一轮必扫。
             deferred_present = True
@@ -676,6 +689,8 @@ def dispatch_pending_requests(
                 outcome = _dispatch_pending_request(paths, request, (limits, submit, admission_gate))
         except GatewayLockDeadlineExpired:
             outcome = "busy"  # 本候选首锁在截止内未取得且未开工：只延后本条，继续扫描其余 owner
+        if outcome in {"claimed", "dispatched"}:
+            fairness.served(rank, owner)
         claimed += 1 if outcome == "claimed" else 0
         blocked += 1 if outcome == "blocked" else 0
         deferred_present = deferred_present or outcome in {"deferred", "busy", "raced"}
@@ -757,19 +772,28 @@ def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
 #   每个 owner 每轮至多提升 GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT 条，按原 created_at 与新请求同级竞争；
 #   年龄取持久的 requeued_at/not_before_at，跨回队和重启保留。其余顺序与 _pending_request_entry_sort_key 一致。
 # 函数用途: 给本轮派发生成带老化与 owner 公平份额的顺序。
-def _fair_dispatch_order(
+def _promoted_recovery_names(
     requests: list[_PendingGatewayRequest], pins: dict[str, ConversationPin], now: float,
-) -> list[_PendingGatewayRequest]:
-    shares: dict[str, int] = {}
+) -> set[str]:
+    shares: dict[tuple[str, str, str], int] = {}
     promoted: set[str] = set()
     for request in requests:
         if not _recovery_promotable(request, pins, now):
             continue
-        owner = request_user_key(request.payload)
+        owner = gateway_inbox_owner(request.payload)
         if shares.get(owner, 0) >= GATEWAY_RECOVERY_SHARE_PER_OWNER_COUNT:
             continue
         shares[owner] = shares.get(owner, 0) + 1
         promoted.add(request.path.stem)
+    return promoted
+
+
+def _fair_dispatch_order(
+    requests: list[_PendingGatewayRequest], pins: dict[str, ConversationPin], now: float, *,
+    promoted: set[str] | None = None,
+) -> list[_PendingGatewayRequest]:
+    if promoted is None:
+        promoted = _promoted_recovery_names(requests, pins, now)
     if not promoted:
         return requests
 

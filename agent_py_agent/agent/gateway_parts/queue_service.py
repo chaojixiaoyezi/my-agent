@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
+from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     GatewayLockDeadlineExpired,
@@ -435,6 +436,8 @@ def claim_request(
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
                 coordinator_snapshot=coordinator_snapshot,
             )
+        if claim is not None:
+            release_gateway_inbox(paths, claim.request_id)
     from ..observability.concurrency_metrics import gateway_request_claimed
 
     gateway_request_claimed()  # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)

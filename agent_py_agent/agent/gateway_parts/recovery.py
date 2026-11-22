@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from ..common.json_io import locked_json_path
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     append_gateway_history_once,
@@ -1728,6 +1729,8 @@ def _commit_gateway_terminal_request(
                     f"gateway hot request conflicts with canonical terminal: {request_id}"
                 )
             path.unlink()
+            if path.parent == paths.inbox:
+                release_gateway_inbox(paths, request_id)
             release_moved_lock_sidecar(path)
     else:
         # Commit the complete terminal authority before retiring the mutable
@@ -1736,6 +1739,8 @@ def _commit_gateway_terminal_request(
         write_json_file_atomic(canonical, project_gateway_terminal_display(terminal_payload))
         if path.exists() and path != canonical:
             path.unlink()
+            if path.parent == paths.inbox:
+                release_gateway_inbox(paths, request_id)
             release_moved_lock_sidecar(path)
 
     from .terminal_closeout_intent import reap_terminal_closeout
