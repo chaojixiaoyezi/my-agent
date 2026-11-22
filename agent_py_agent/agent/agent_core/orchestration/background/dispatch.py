@@ -56,9 +56,12 @@ class _ProcessStartupFailureRequest:
 #   卡住扫描、控制入口和建子代理的自动启动都经这里，run 保持原状态，重启后由新进程照常续派。
 # LLM: 原受限C/W只保canonical工作待独立child来源运输，不在该请求内另生后台进程；Count0仍原派工/预留语义。
 # 函数用途: 自动启动可执行孩子，受限请求将其留给原canonical来源发现，不借当前请求派生新执行权。
+#   retry_failed=True 仅供 RF-W2 供应类失败重派：调用方已用同一候选门核过重试资格，FAILED/TIMEOUT/BLOCKED 的
+#   同一 run 也走本入口的停机/受管/生命周期门与 durable 启动；后台批次内的候选收集仍会复核一次。
 def auto_start_tasks(
     agent, tasks: list, request_params: dict[str, object], *,
     expected_attempt_ids: dict[str, str] | None = None,
+    retry_failed: bool = False,
 ) -> dict[str, object]:
     skipped_run_ids = [_safe_task_id(task) for task in tasks if _safe_task_id(task)]
     if (refusal := _host_shutdown_refusal(skipped_run_ids)) is not None:
@@ -69,6 +72,12 @@ def auto_start_tasks(
         return {"status": "deferred", "run_ids": skipped_run_ids,
                 "reason_code": "gateway_child_request_required"}
     dispatchable = dispatchable_tasks(tasks)
+    if retry_failed:
+        from ....subagents.models import SUBAGENT_RETRYABLE_FAILURE_STATUSES, task_status_in
+
+        kept = {id(task) for task in dispatchable}
+        dispatchable = [task for task in tasks if id(task) in kept or task_status_in(
+            getattr(task, "status", ""), SUBAGENT_RETRYABLE_FAILURE_STATUSES)]
     if _bool_param(request_params.get("defer_start"), default=False):
         run_ids = [_safe_task_id(task) for task in dispatchable if _safe_task_id(task)]
         return {"status": "deferred", "run_ids": run_ids, "reason": "defer_start=true"}

@@ -396,17 +396,160 @@ def _gate_orphan_revivals(agent: Any, manager: Any,
     return [task for task in stalled if str(task.id) in keep], counts, generation, bindings
 
 
-# 函数用途: 给真派出去的孤儿记一次复活（推进退避与预算）；账写失败不影响已派出的工作。
+# 函数用途: 给真派出去的孤儿记一次复活（推进退避与预算）；账写失败不影响已派出的工作。reason 只作审计标签。
 def _record_orphan_revivals(manager: Any, run_ids: list[str], generation: str,
-                            bindings: dict[str, str] | None = None) -> None:
+                            bindings: dict[str, str] | None = None, *, reason: str = "") -> None:
     if not generation or not run_ids:
         return
     from .orphan_revive_ledger import record_revivals
 
     try:
-        record_revivals(manager.workspace, run_ids, generation=generation, bindings=bindings)
+        record_revivals(manager.workspace, run_ids, generation=generation, bindings=bindings, reason=reason)
     except Exception:
         _LOGGER.debug("orphan revive ledger record failed", exc_info=True)
+
+
+# LLM: RF-W2：供应类失败（429/断供/请求超时）是环境故障。同一 run 只有在原候选门（_is_dispatch_runner_candidate：
+#   用户停止、无进展熔断、父级等待、OPEN 申请/缺口及 provider_transient_redispatch_limit）、会话生命周期门、
+#   孤儿复活账（退避/预算/隔离）、RuntimeDB 恢复阻断和进程共享供应商退避窗口全部放行后，才经同一 durable 后台
+#   启动（reserve_runner_start CAS）重派；provider_retry_count 仍只由真实启动推进。额度用尽只写一次
+#   retry_budget_exhausted 回执并保持原终态。非供应类失败不进入本步。
+# 函数用途: 周期监督里把供应恢复后的供应类失败 run 重新派出去，返回动作摘要。
+def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
+    from ....backends.provider_backoff import provider_shared_backoff_open_seconds
+    from ....subagents.models import (
+        PROVIDER_SUPPLY_FAILURE_TYPES,
+        SUBAGENT_RETRYABLE_FAILURE_STATUSES,
+        known_failure_type,
+    )
+    from ....subagents.runner_session_liveness import has_fresh_runner_session
+    from ...runner.dispatch import (
+        RunnerCandidatePolicy,
+        _is_dispatch_runner_candidate,
+        runner_failure_retry_limit,
+    )
+
+    summary: dict[str, object] = {"provider_supply_redispatched": 0}
+    manager = getattr(agent, "subagents", None)
+    if manager is None:
+        return summary
+    tasks = _select_supervision_current_runs(
+        manager,
+        lambda task: known_failure_type(getattr(task, "failure_type", "")) in PROVIDER_SUPPLY_FAILURE_TYPES,
+        statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)),
+    )
+    if not tasks:
+        return summary
+    policy = RunnerCandidatePolicy(
+        runner_retry_limit=runner_failure_retry_limit(getattr(agent, "config", None)),
+        runtime_guard_policy=getattr(agent, "runtime_guard_policy", None)
+        or getattr(getattr(agent, "config", None), "runtime_guard_policy", None),
+    )
+    decisions = conversation_lifecycle_decisions(agent, tasks)
+    eligible: list[Any] = []
+    exhausted: list[Any] = []
+    for task in tasks:
+        decision = decisions.get(str(getattr(task, "id", "") or ""))
+        if decision is None or not decision.allowed:
+            continue
+        if has_fresh_runner_session(task) or _has_live_abandoned_runner_attempt(task):
+            continue
+        if _is_dispatch_runner_candidate(task, policy=policy):
+            eligible.append(task)
+        elif _provider_retry_budget_exhausted(task, policy):
+            exhausted.append(task)
+    if exhausted:
+        summary["provider_supply_budget_exhausted"] = _record_provider_budget_exhausted(manager, exhausted, policy)
+    if not eligible:
+        return summary
+    wait = provider_shared_backoff_open_seconds()
+    if wait > 0:
+        summary.update(provider_supply_window_deferred=len(eligible), provider_window_wait_seconds=round(wait, 3))
+        return summary
+    eligible, skipped, generation, bindings = _gate_orphan_revivals(agent, manager, eligible)
+    if skipped:
+        summary["provider_supply_revive_skipped"] = skipped
+    ready: list[Any] = []
+    blocks: list[dict[str, str]] = []
+    for task in eligible:
+        block = _runtime_authority_recovery_block(manager, task)
+        if block is None:
+            ready.append(task)
+        else:
+            blocks.append(block)
+    if blocks:
+        summary["provider_supply_recovery_blocks"] = blocks
+    if not ready:
+        return summary
+    from ..background.dispatch import auto_start_tasks
+
+    result = auto_start_tasks(agent, ready, {}, retry_failed=True)
+    started, reused = _split_auto_start_result(result)
+    _record_orphan_revivals(manager, started, generation, bindings, reason="provider_supply_failure")
+    summary.update(provider_supply_redispatched=len(started), provider_supply_launch_reused=len(reused),
+                   provider_supply_run_ids=started, provider_supply_start_status=str(result.get("status") or ""))
+    if started:
+        _LOGGER.info("PROVIDER_SUPPLY_REDISPATCHED reason=provider_supply_recovered runs=%s", ",".join(started[:16]))
+    return summary
+
+
+# LLM: 只按与候选门同一口径的计数判断：坏账（计数未知）不算用尽，交原人工复核路径。
+# 函数用途: 判断供应类失败 run 的同 run 重派额度是否已经用尽。
+def _provider_retry_budget_exhausted(task: Any, policy: Any) -> bool:
+    from ....subagents.models import known_failure_type
+    from ....subagents.services.recovery.strategy import recovery_count
+    from ...runner.dispatch import _provider_supply_retry_limit
+
+    failure_type = known_failure_type(getattr(task, "failure_type", ""))
+    limit = max(int(policy.runner_retry_limit or 0),
+                _provider_supply_retry_limit(failure_type, runtime_policy=policy.runtime_guard_policy))
+    retries = recovery_count(task, "provider_retry_count")
+    if retries is None or (recovery_count(task, "recovery_history_unknown_count") or 0) > 0:
+        return False
+    return retries >= limit
+
+
+# LLM: 回执只经 canonical mutate 窄写本字段，不改状态/计数/权限；同一计数只写一次，避免每个监督周期重写。
+# 函数用途: 给额度用尽的供应类失败 run 写 retry_budget_exhausted 回执，返回本次新写条数。
+def _record_provider_budget_exhausted(manager: Any, tasks: list[Any], policy: Any) -> int:
+    from ....subagents.models import known_failure_type
+    from ....subagents.services.recovery.strategy import recovery_count
+    from ...runner.dispatch import _provider_supply_retry_limit
+
+    written = 0
+    for task in tasks:
+        retries = recovery_count(task, "provider_retry_count")
+        failure_type = known_failure_type(getattr(task, "failure_type", ""))
+        previous = dict(getattr(task, "attributes", {}) or {}).get("provider_supply_redispatch")
+        if (isinstance(previous, dict) and previous.get("status") == "retry_budget_exhausted"
+                and previous.get("provider_retry_count") == retries):
+            continue
+        receipt = {
+            "schema_version": "provider_supply_redispatch.v1",
+            "status": "retry_budget_exhausted",
+            "reason_code": "PROVIDER_SUPPLY_RETRY_BUDGET_EXHAUSTED",
+            "failure_type": failure_type,
+            "provider_retry_count": retries,
+            "limit": max(int(policy.runner_retry_limit or 0),
+                         _provider_supply_retry_limit(failure_type, runtime_policy=policy.runtime_guard_policy)),
+            "recorded_at": time.time(),
+            "side_effect": "not_started",
+            "next_action": "供应恢复后由直属父级显式重派或改派；自动重派已停止，任务保持原终态。",
+        }
+
+        def record(current: Any, receipt: dict[str, object] = receipt) -> None:
+            current.attributes = {**dict(getattr(current, "attributes", {}) or {}),
+                                  "provider_supply_redispatch": receipt}
+
+        try:
+            manager.mutate(str(task.id), record)
+        except Exception:
+            _LOGGER.warning("provider supply budget receipt write failed (run_id=%s)", task.id, exc_info=True)
+            continue
+        written += 1
+        _LOGGER.warning("PROVIDER_SUPPLY_RETRY_BUDGET_EXHAUSTED run_id=%s retries=%s limit=%s",
+                        task.id, retries, receipt["limit"])
+    return written
 
 
 # 函数用途：在一个 runner session 已经持久化终态后，只续派指定的孤儿 run；
@@ -655,6 +798,14 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
         except Exception as transport_error:
             raise_if_transport_uncertain(transport_error)
             _LOGGER.debug("supervision immediate orphan revive failed", exc_info=True)
+        try:
+            # RF-W2: 供应恢复后的供应类失败 run 经同一候选门与复活账重派；孤儿复活之后执行，不抢占其 CAS。
+            summary.update(redispatch_provider_supply_failures(agent))
+        except SubagentRunIndexUnavailable:
+            raise
+        except Exception as transport_error:
+            raise_if_transport_uncertain(transport_error)
+            _LOGGER.warning("supervision provider supply redispatch failed", exc_info=True)
         try:
             # Reuse this canonical periodic reconciler: one persisted Audit watch
             # gets one idempotent source worker. No second scheduler or Agent loop.

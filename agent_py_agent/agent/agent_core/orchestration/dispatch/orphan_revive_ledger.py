@@ -100,9 +100,10 @@ def gate_revivals(workspace, run_ids, *, generation: str, now: float | None = No
 
 
 # LLM: 只给真派出去的 run 记账；次数达到预算即隔离并打一条结构化告警，退避带 ±20% 抖动避免同拍齐发。
+#   reason 仅记最后一次复活的机器码（例如 provider_supply_failure），不参与准入判定。
 # 函数用途: 记录一次复活尝试并推进该 run 的退避与预算。
 def record_revivals(workspace, run_ids, *, generation: str, now: float | None = None,
-                    bindings: dict[str, str] | None = None) -> list[str]:
+                    bindings: dict[str, str] | None = None, reason: str = "") -> list[str]:
     run_ids = [str(run_id) for run_id in run_ids if str(run_id or "").strip()]
     if not run_ids:
         return []
@@ -118,6 +119,8 @@ def record_revivals(workspace, run_ids, *, generation: str, now: float | None = 
             delay = min(ORPHAN_REVIVE_BACKOFF_MAX_SECONDS, ORPHAN_REVIVE_BACKOFF_INITIAL_SECONDS * 2 ** (attempts - 1))
             entry.update(generation=run_generation, attempts=attempts, updated_at=current_time,
                          next_at=current_time + delay * random.uniform(0.8, 1.2))
+            if reason:
+                entry["last_reason"] = str(reason)[:64]
             if attempts >= ORPHAN_REVIVE_BUDGET_COUNT and not entry.get("quarantined"):
                 entry["quarantined"] = True
                 quarantined.append(run_id)

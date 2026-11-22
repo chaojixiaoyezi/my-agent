@@ -81,6 +81,8 @@ _DEFAULT_RUNNER_CONCURRENCY_COUNT = 8
 
 # LLM: 派工候选的“正在启动”判定：本批自己的 launch 不算；launching/running 记录是否已成宿主残留只问
 #   subagents.process_control.background_start_record_stale（与 existing_runner_launch 同一权威）。只读。
+#   RF-W2：批次启动记录整批共享、宿主 pid 在其它成员跑完前一直存活；本成员已结算（不在 PLANNING/PENDING/RUNNING）
+#   且没有新鲜 runner 会话时，这次启动对它已经结束，不能再挡住它自己的重派（20-TUI：429 失败成员永不重派）。
 # 函数用途: 判断这个任务是不是还有一个活着的后台启动在路上，有就不再重复派工。
 def _background_start_active(task: object, *, background_launch_id: str = "") -> bool:
     attrs = getattr(task, "attributes", {}) or {}
@@ -93,6 +95,11 @@ def _background_start_active(task: object, *, background_launch_id: str = "") ->
     if background_launch_id and str(background.get("launch_id") or "").strip() == str(background_launch_id).strip():
         return False
     if status not in {"launching", "running"}:
+        return False
+    if not task_status_in(
+        getattr(task, "status", ""),
+        {TaskStatus.PLANNING.value, TaskStatus.PENDING.value, TaskStatus.RUNNING.value},
+    ) and not has_fresh_runner_session(task):
         return False
     # 过期判定的唯一权威在 subagents.process_control（重复投递复用也调它）；运行时取模块属性，便于 harness 替换。
     from ...subagents import process_control

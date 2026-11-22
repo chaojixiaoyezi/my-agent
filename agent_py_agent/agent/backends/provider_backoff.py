@@ -128,6 +128,15 @@ class ProviderBackoff:
             circuit.active += 1
             return _Attempt(key, circuit, circuit.generation, probe), 0.0, None
 
+    # LLM: 只读窥视：不预留许可、不推进探针或代次；key 为空时取全部线路中最长的剩余关闭窗口（保守，最长受
+    #   PROVIDER_SHARED_BACKOFF_MAX_SECONDS 约束）。供后台重派判断共享退避期是否已过，不替代真实请求前的 reserve。
+    # 函数用途: 返回共享供应商退避窗口还要多少秒才放行。
+    def open_seconds(self, key: str = "") -> float:
+        with self._lock:
+            now = self._clock()
+            rows = [self._circuits.get(key)] if key else list(self._circuits.values())
+            return max([0.0, *(row.open_until - now for row in rows if row is not None)])
+
     def finish(self, permit: _Attempt | None, *, outcome: str, minimum_delay: float = 0.0) -> float:
         if permit is None:
             return 0.0
@@ -513,6 +522,11 @@ def register_provider_logical_success(callback: Callable[[], None]) -> None:
 
 def provider_attempt_controls_transport_retries() -> bool:
     return _ATTEMPT.get() is not None
+
+
+# 函数用途: 只读查询进程共享供应商退避窗口的剩余秒数（key 为空 = 全部线路取最长），不占用任何许可。
+def provider_shared_backoff_open_seconds(key: str = "") -> float:
+    return SHARED_PROVIDER_BACKOFF.open_seconds(key)
 
 
 def check_current_provider_retry_start() -> None:
