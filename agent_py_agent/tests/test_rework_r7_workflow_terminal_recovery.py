@@ -327,20 +327,34 @@ def test_revoked_execution_authorization_still_blocks_terminal_recovery(terminal
 @pytest.mark.parametrize('cancel_state', ['cancelling', 'cancelled'])
 def test_cancelled_terminal_record_stays_non_resumable(terminal, monkeypatch, cancel_state):
     f = terminal
-    case = terminal_eio(f, monkeypatch)
-    if cancel_state == 'cancelled':
-        f.agents.cancel_handler = lambda task, *, actor, idempotency_key: {
-            'state': 'completed', 'outstanding_refs': []}
-    receipt = f.api.execute('workflow_runs.cancel', {'workflow_run_id': case.run_id}, actor=f.actor,
-        expected_revision=f.runs.load_run(case.run_id).revision, idempotency_key='cancel')
+    if cancel_state == 'cancelling':
+        # 真实已派发、尚无完成证明的原任务才需要取消中；终态 EIO 夹具的子任务已经结清。
+        run_id = start(f)['workflow_run_id']
+        waiting = f.runs.load_run(run_id)
+        assert waiting.status == 'waiting_for_agent'
+        task_id = waiting.steps[0].escalation_result['task_id']
+        assert f.store.session_tasks.require(task_id).status not in ('cancelled', 'done', 'failed')
+    else:
+        run_id = terminal_eio(f, monkeypatch).run_id
+    revision = f.runs.load_run(run_id).revision
+    receipt = f.api.execute('workflow_runs.cancel', {'workflow_run_id': run_id}, actor=f.actor,
+        expected_revision=revision, idempotency_key='cancel')
     assert receipt['state'] == ('completed' if cancel_state == 'cancelled' else 'pending')
-    cancelled = f.runs.load_run(case.run_id)
+    cancelled = f.runs.load_run(run_id)
     assert cancelled.status == cancel_state
     marks = counters(f)
     with pytest.raises(ValueError, match='WORKFLOW_CANCELLED'):
-        resume(f, case.run_id, 'after-cancel')
-    current = f.runs.load_run(case.run_id)
+        resume(f, run_id, 'after-cancel')
+    current = f.runs.load_run(run_id)
     assert current.status == cancel_state and current.steps == cancelled.steps and counters(f) == marks
+
+    if cancel_state == 'cancelling':
+        f.agents.cancel_handler = lambda task, *, actor, idempotency_key: f.background.cancel_task(task, actor=actor)
+        settled = f.api.execute('workflow_runs.cancel', {'workflow_run_id': run_id}, actor=f.actor,
+            expected_revision=revision, idempotency_key='cancel')
+        assert settled['state'] == 'completed', settled
+        assert f.store.session_tasks.require(task_id).status == 'cancelled'
+        assert f.runs.load_run(run_id).status == 'cancelled'
 
 
 def test_repair_options_cannot_reopen_confirmed_prefix(terminal, monkeypatch):
