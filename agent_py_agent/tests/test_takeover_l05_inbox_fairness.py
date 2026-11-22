@@ -155,3 +155,44 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
             assert response.status == 202
     finally:
         server.stop()
+
+
+def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+
+    def lock_busy(*args):
+        raise BlockingIOError("synthetic transient ledger lock")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox_fairness, "_remove", lock_busy)
+        with pytest.raises(RuntimeError, match="no durable offer"):
+            with reserve_gateway_inbox(paths, _payload("cancelled", "owner"), source="request"):
+                raise RuntimeError("no durable offer")
+    with inbox_fairness._connect(paths) as conn:
+        ticket, = conn.execute(
+            "SELECT ticket FROM inbox_reservations WHERE request_id='cancelled'"
+        ).fetchone()
+        conn.execute("UPDATE inbox_reservations SET probe_at=0 WHERE request_id='cancelled'")
+    assert write_gateway_request(paths, _payload("accepted", "owner")).exists()
+    assert ticket not in inbox_fairness._ABORTED_TICKETS
+
+
+def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    same = _payload("same", "owner")
+
+    with reserve_gateway_inbox(paths, same, source="request"):
+        with inbox_fairness._connect(paths) as conn:
+            stale, = conn.execute("SELECT ticket FROM inbox_reservations WHERE request_id='same'").fetchone()
+        assert write_gateway_request(paths, same).exists()
+        inbox_fairness._remove(paths, "same", stale)
+
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("different", "owner"))
+    assert refused.value.bound == "owner_count"
