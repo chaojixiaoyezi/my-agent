@@ -529,8 +529,9 @@ def subscribe_request_wake(paths, request_id, wake, *, kinds):
     """登记纯提示回调并返回幂等撤销。调用方负责重读原持久事务。"""
     key, subscribers, lock = _request_wake_key(paths, request_id)
     registration = object()
+    subscription = (frozenset(kinds), wake)
     with lock:
-        subscribers.setdefault(key, {})[registration] = (frozenset(kinds), wake)
+        subscribers.setdefault(key, {})[registration] = subscription
 
     def unsubscribe():
         with lock:

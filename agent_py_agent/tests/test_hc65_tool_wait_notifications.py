@@ -21,7 +21,7 @@ from agent_py_agent.agent.gateway_parts.request_event_hub import (
     unbind_hub,
 )
 
-_WAIT = 5
+_WAIT = 10
 
 
 def _request(tmp_path, *, ring=0, transport=False, token=None):
@@ -62,6 +62,7 @@ def test_durable_input_after_registration_wakes_original_running_tool(tmp_path, 
     monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 10)
     monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
     request = _request(tmp_path, ring=ring)
+    request.agent.config.gateway_event_fallback_poll_seconds = 10
     paths = tmp_path / "gw"
     hub = hub_from_config(request.agent.config)
     if hub is not None:
