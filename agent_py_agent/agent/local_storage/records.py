@@ -27,10 +27,14 @@ from typing import Any
 
 from ..common.json_io import (
     locked_json_path,
-    write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import open_readonly_file_beneath, unlink_file_beneath
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    open_readonly_file_beneath,
+    unlink_file_beneath,
+    write_text_atomic_beneath,
+)
 from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .search import fts_rowid_aligned
@@ -157,6 +161,7 @@ class _PreparedRecord:
     visibility: str
     content_hash: str
     stored_path: str
+    created_at: float
     now: float
 
 
@@ -192,11 +197,25 @@ class _LocalStoreRecordHelpers:
     # LLM: 原_read_content的文件存在/preview及errors=replace语义不变；逐块比实际字符，不能仅相信hash而漏掉坏正文文件。
     # 函数用途: 验证派生正文与canonical投影完全一致，内存只多一块，不生成完整返回正文。
     def _content_matches(self, row, content: str) -> bool:
-        path = self._resolve_content_path(row['content_path'])
-        if not path.exists():
+        try:
+            with self._open_content(row['content_path']) as handle:
+                return _content_stream_matches(handle, content)
+        except FileNotFoundError:
             return row['content_preview'] == content
-        with path.open('r', encoding='utf-8', errors='replace') as handle:
-            return _content_stream_matches(handle, content)
+
+    def _open_content(self, stored_path: str):
+        path = self._resolve_content_path(stored_path)
+        try:
+            parts = path.relative_to(self.files_dir).parts
+        except ValueError:
+            # 保留旧库明确记录的外部正文路径。
+            return path.open("r", encoding="utf-8", errors="replace")
+        descriptor = open_readonly_file_beneath(self.files_dir, parts)
+        try:
+            return os.fdopen(descriptor, "r", encoding="utf-8", errors="replace")
+        except BaseException:
+            os.close(descriptor)
+            raise
 
     def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult:
         metadata = json.loads(row["metadata_json"] or "{}")
@@ -215,13 +234,22 @@ class _LocalStoreRecordHelpers:
         )
 
     def _read_content(self, row: sqlite3.Row) -> str:
-        path = self._resolve_content_path(row["content_path"])
-        if path.exists():
-            return path.read_text(encoding="utf-8", errors="replace")
-        return row["content_preview"]
+        try:
+            with self._open_content(row["content_path"]) as handle:
+                return handle.read()
+        except FileNotFoundError:
+            return row["content_preview"]
 
     def _content_file(self, record_id: str) -> Path:
+        ident = str(record_id)
+        if not ident or ident in {".", ".."} or any(char in ident for char in ("/", "\\", "\x00")):
+            raise ValueError("local store record ID must be a single path component")
+        bucket = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:2]
+        return self.files_dir / bucket / f"{ident}.txt"
+
+    def _legacy_content_file(self, record_id: str) -> Path:
         return self.files_dir / f"{record_id}.txt"
+
 
     def _stored_path(self, path: Path) -> str:
         try:
@@ -267,17 +295,52 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         )
         return _upsert_record_serialized(self, params)
 
+    def _write_body_unlocked(self, path: Path, body: str) -> None:
+        try:
+            parts = path.relative_to(self.files_dir).parts
+        except ValueError:
+            write_private_text_file_atomic_unlocked(path, body, replace_once=self.coordinator_io)
+            return
+        # 正文和目录都经受信根逐段打开，分桶替换不能写到外部目录。
+        ensure_private_dir(self.files_dir)
+        write_text_atomic_beneath(self.files_dir, parts, body.replace("\n", os.linesep))
+
+    def _write_body_locked(self, path: Path, body: str) -> None:
+        if path.is_relative_to(self.files_dir):
+            ensure_private_dir(self.files_dir)
+            ensure_private_dir(path.parent, canonical_root=self.files_dir)
+        with locked_json_path(path):
+            self._write_body_unlocked(path, body)
+
+    def _unlink_body(self, path: Path) -> None:
+        try:
+            parts = path.relative_to(self.files_dir).parts
+        except ValueError:
+            path.unlink(missing_ok=True)
+        else:
+            unlink_file_beneath(self.files_dir, parts)
+
     # LLM: 默认write_content=True保原先写body时点；C仅将原字段计算提前，在固定叶写同body，不改hash/ID。
     # 函数用途: 准备原记录参数，默认同时原子写正文，C明确分开准备与落盘。
-    def _prepare_record(self, params: LocalRecordInput, *, write_content: bool = True) -> _PreparedRecord:
+    def _prepare_record(
+        self, params: LocalRecordInput, conn: sqlite3.Connection, *, write_content: bool = True,
+    ) -> _PreparedRecord:
         clean_source_type = params.source_type.strip() or "unknown"
         clean_source_id = params.source_id.strip() or str(uuid.uuid4())
         clean_title = params.title.strip() or clean_source_id
         clean_record_id = params.record_id or self.make_record_id(clean_source_type, clean_source_id)
         content_path = self._content_file(clean_record_id)
+        legacy_path = self._legacy_content_file(clean_record_id)
+        old = conn.execute(
+            "SELECT created_at, content_path FROM records WHERE id=?", (clean_record_id,),
+        ).fetchone()
+        if old and self._resolve_content_path(old["content_path"]) == legacy_path:
+            # SQLite 保存的旧路径仍有效，正文缺失重建时也保持原引用。
+            content_path = legacy_path
         # 原子写:blob 内容半写即损坏(体检实锤),统一走私有原子文本写：目录缺失按 0700 建、文件 0600。
         if write_content:
-            write_private_text_file_atomic(content_path, params.content)
+            self._write_body_locked(content_path, params.content)
+        now = time.time()
         metadata = params.metadata or {}
         return _PreparedRecord(
             record_id=clean_record_id,
@@ -290,14 +353,11 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             visibility=str(params.visibility),
             content_hash=hashlib.sha256(params.content.encode("utf-8")).hexdigest(),
             stored_path=self._stored_path(content_path),
-            now=time.time(),
+            created_at=float(old["created_at"]) if old else now,
+            now=now,
         )
 
-    def _existing_created_at(self, conn: sqlite3.Connection, record_id: str, now: float) -> float:
-        old = conn.execute("SELECT created_at FROM records WHERE id = ?", (record_id,)).fetchone()
-        return float(old["created_at"]) if old else now
-
-    def _upsert_record_row(self, conn: sqlite3.Connection, record: _PreparedRecord, created_at: float) -> None:
+    def _upsert_record_row(self, conn: sqlite3.Connection, record: _PreparedRecord) -> None:
         conn.execute(
             """
             INSERT INTO records (
@@ -326,7 +386,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 record.content[:PREVIEW_CHARS],
                 record.metadata_json,
                 record.visibility,
-                created_at,
+                record.created_at,
                 record.now,
             ),
         )
@@ -369,7 +429,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
         content_path = self._resolve_content_path(str(row["content_path"] or ""))
         # Wipe first. If unlink later fails, no plaintext remains in the file.
-        write_private_text_file_atomic(content_path, "")
+        self._write_body_locked(content_path, "")
         with self._connection() as conn:
             conn.execute("PRAGMA secure_delete=ON")
             if self.fts_available:
@@ -388,7 +448,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             )
             conn.commit()
         try:
-            content_path.unlink(missing_ok=True)
+            self._unlink_body(content_path)
         except OSError:
             pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
@@ -405,16 +465,18 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             return False
         path = self._content_file(record_id)
         if not path.exists() and not path.is_symlink():
-            return False
+            path = self._legacy_content_file(record_id)
+            if not path.exists() and not path.is_symlink():
+                return False
         if self.coordinator_io:
             self._write_coordinator_content(path, "")
         else:
-            write_private_text_file_atomic(path, "")
+            self._write_body_locked(path, "")
         try:
             if self.coordinator_io:
-                self._local_write(lambda: path.unlink(missing_ok=True))
+                self._local_write(lambda: self._unlink_body(path))
             else:
-                path.unlink(missing_ok=True)
+                self._unlink_body(path)
         except OSError:
             pass
         return True
@@ -422,7 +484,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
     # LLM: 原返回查询/fallback只抽为共用叶，字段与get_record调用时点不变，不新建权威或写盘。
     # 函数用途: 在原SQL提交后返回同一记录，保持原查询失败后的数据形状。
-    def _prepared_record_result(self, prepared, created_at):
+    def _prepared_record_result(self, prepared):
         return self.get_record(prepared.record_id) or LocalSearchResult(
             id=prepared.record_id,
             source_type=prepared.source_type,
@@ -431,7 +493,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             content=prepared.content,
             metadata=prepared.metadata,
             visibility=prepared.visibility,
-            created_at=created_at,
+            created_at=prepared.created_at,
             updated_at=prepared.now,
             content_path=prepared.stored_path,
         )
@@ -441,21 +503,21 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
     # 函数用途: 在C的固定本地末门写一条原正文或擦除空串，不缓存活来源。
     def _write_coordinator_content(self, path, content):
         with locked_json_path(path, birth_commit=self._local_write):
-            self._local_write(lambda: write_private_text_file_atomic_unlocked(
-                path, content, replace_once=True))
+            self._local_write(lambda: self._write_body_unlocked(path, content))
 
     # LLM: 调用方已持派生命名空间锁，替代upsert原单正文锁；同样一次FD出生、正文、event锁、SQL、读回的原scope相序不变。
     # 函数用途: 按C零等待IO策略执行同一upsert算法，失败保原body先写partial。
     def _upsert_record_coordinator(self, params):
-        prepared = self._prepare_record(params, write_content=False)
-        self._local_write(lambda: write_private_text_file_atomic_unlocked(
-            self._content_file(prepared.record_id), prepared.content, replace_once=True))
+        with self._connection() as conn:
+            prepared = self._prepare_record(params, conn, write_content=False)
+        path = self._resolve_content_path(prepared.stored_path)
+
+        self._local_write(lambda: self._write_body_unlocked(path, prepared.content))
 
         # LLM: 仅在已持事件锁的原短window内调用原SQL叶，不含正文读、网络或等待。
         # 函数用途: 完成原记录/FTS/事件的单库事务内容。
         def operation(conn):
-            created_at = self._existing_created_at(conn, prepared.record_id, prepared.now)
-            self._upsert_record_row(conn, prepared, created_at)
+            self._upsert_record_row(conn, prepared)
             if self.fts_available:
                 rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
                 if fts_rowid_aligned(conn):
@@ -463,10 +525,9 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 else:
                     self._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
             self._record_upsert_event(conn, prepared, append_records=self._append_coordinator_event_records)
-            return created_at
         with self._coordinator_events_lock():
-            created_at = self._coordinator_transaction(operation)
-        return self._prepared_record_result(prepared, created_at)
+            self._coordinator_transaction(operation)
+        return self._prepared_record_result(prepared)
 
     # LLM: 原行读/先擦body/SQL删除/commit/unlink/checkpoint相序保持；每个本地末叶重用当次scope，不能新源补偿。
     # 函数用途: 为C删除同一派生记录并保原隐私擦除与失败事实。
@@ -496,7 +557,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         with self._coordinator_events_lock():
             self._coordinator_transaction(operation, secure_delete=True)
         try:
-            self._local_write(lambda: content_path.unlink(missing_ok=True))
+            self._local_write(lambda: self._unlink_body(content_path))
         except OSError:
             pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
@@ -720,12 +781,11 @@ def _upsert_record_serialized(store, params):
             locks.enter_context(_derived_mutation_lock(store))
         if store.coordinator_io:
             return store._upsert_record_coordinator(params)
-        with local_store_stage("local_store_body_write_ms"):
-            prepared = store._prepare_record(params)
         with store._connection() as conn:
+            with local_store_stage("local_store_body_write_ms"):
+                prepared = store._prepare_record(params, conn)
             with local_store_stage("local_store_record_sql_ms"):
-                created_at = store._existing_created_at(conn, prepared.record_id, prepared.now)
-                store._upsert_record_row(conn, prepared, created_at)
+                store._upsert_record_row(conn, prepared)
             with local_store_stage("local_store_fts_ms"):
                 if store.fts_available:
                     rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
@@ -736,7 +796,7 @@ def _upsert_record_serialized(store, params):
             store._record_upsert_event(conn, prepared)
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
-        return store._prepared_record_result(prepared, created_at)
+        return store._prepared_record_result(prepared)
 
 
 # LLM: 坏JSON、非对象和超递归数据均不具备清理资格，不把解析失败洗成空终态。

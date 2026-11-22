@@ -472,9 +472,15 @@ def test_delete_revocation_keeps_exact_body_sql_unlink_checkpoint_partial(tmp_pa
         assert path.read_text() == ""
 
 
-def test_upsert_post_commit_read_source_failure_does_not_undo_sql(tmp_path):
+def test_upsert_post_commit_read_source_failure_does_not_undo_sql(tmp_path, monkeypatch):
     store, door = make_store(tmp_path)
-    door.reject_at = door.calls + 5
+    get_record = store.get_record
+
+    def reject_readback(record_id):
+        door.reject_at = door.calls + 1
+        return get_record(record_id)
+
+    monkeypatch.setattr(store, "get_record", reject_readback)
     with global_write_commit_scope(door), pytest.raises(LocalControlCoordinatorUnavailable) as caught:
         run_operation(store, "upsert")
     assert caught.value is door.error

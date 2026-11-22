@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import threading
+import time
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable
@@ -177,19 +178,27 @@ def append_links(open_witness, before, after):
         return ()
     if open_witness is None or before[:2] != after[:2] or before[2] >= after[2]:
         return None
-    try:
-        with open_witness() as witness:
-            links = read_append_witness(witness)
-    except OSError:
-        return None
-    selected = []
-    cursor = before
-    for link in links:
-        if link[0] == cursor:
-            selected.append(link)
-            cursor = link[1]
-            if cursor == after:
-                return tuple(selected)
+    # JSONL 先追加，见证再原子替换。若认证 FD 先观察到追加，只等有限的本地发表窗口。
+    for delay in (0.0, 0.0005, 0.001, 0.002, 0.004, 0.008):
+        if delay:
+            time.sleep(delay)
+        try:
+            with open_witness() as witness:
+                links = read_append_witness(witness)
+        except FileNotFoundError:
+            links = []
+        except OSError:
+            return None
+        selected = []
+        cursor = before
+        for link in links:
+            if link[0] == cursor:
+                selected.append(link)
+                cursor = link[1]
+                if cursor == after:
+                    return tuple(selected)
+        if links and (links[-1][1][:2] != after[:2] or links[-1][1][2] >= after[2]):
+            return None
     return None
 
 
@@ -349,7 +358,7 @@ class ArtifactOffsetIndexes:
                     row = self.decode(line.decode("utf-8").removesuffix("\r"))
                     if isinstance(row, dict) and literal_ref in self._references(row):
                         selected.append(row)
-            if index_generation(os.fstat(handle.fileno())) != version:
+            if append_links(open_witness, version, index_generation(os.fstat(handle.fileno()))) is None:
                 return ()
             return tuple(selected)
         except (OSError, ValueError, RecursionError):

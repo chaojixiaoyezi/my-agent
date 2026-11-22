@@ -132,3 +132,50 @@ def test_cold_read_completes_with_append_at_every_publication_attempt(tmp_path, 
     assert result.get("content") == "正文-first", result
     assert len(scans) == 1
     assert indexes.ready((str(tmp_path), str(path)))
+
+
+def test_public_lookup_waits_for_inflight_append_witness(tmp_path, monkeypatch, running_index):
+    indexes, path = running_index
+    artifact = _externalize(tmp_path, "registered")
+    done = threading.Event()
+    original_build = indexes._build
+
+    def tracked(*args):
+        try:
+            return original_build(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(indexes, "_build", tracked)
+    tool = ReadArtifactTool(tmp_path)
+    _execute(tool, artifact["scoped_call_id"])
+    assert done.wait(10)
+    assert indexes.ready((str(tmp_path), str(path)))
+
+    bytes_written, release = threading.Event(), threading.Event()
+    original_publish = writer._publish_append_witness
+    original_open = reader._ArtifactIndexSource.open_append_witness
+
+    def hold_witness(*args):
+        bytes_written.set()
+        assert release.wait(10)
+        original_publish(*args)
+
+    def observe_witness(source):
+        try:
+            return original_open(source)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(writer, "_publish_append_witness", hold_witness)
+    monkeypatch.setattr(reader._ArtifactIndexSource, "open_append_witness", observe_witness)
+    worker = threading.Thread(target=_externalize, args=(tmp_path, "inflight"))
+    worker.start()
+    try:
+        assert bytes_written.wait(10)
+        outcome = _execute(tool, artifact["scoped_call_id"])
+        assert outcome.get("content") == "正文-registered", outcome
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
