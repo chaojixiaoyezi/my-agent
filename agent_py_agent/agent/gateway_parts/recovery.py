@@ -2434,6 +2434,22 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             raise DataCorruptionError("invalid history_preparation_first_deferred_at")
         if history_count >= history_retry_limit or not_before_at >= history_first + 30.0:
             return False
+    retain_provider_authority = False
+    recovery = fresh.get("active_turn_recovery")
+    if (history_retry_limit and isinstance(recovery, dict)
+            and recovery.get("cause") == "provider_transient_resume"
+            and fresh.get("runtime_authority") is not None):
+        from .request_binding import gateway_runtime_authority
+
+        predecessor = _provider_recovery_pin_execution(fresh)
+        authority = gateway_runtime_authority(fresh, claim.request_id)
+        if (predecessor is None or predecessor["lease_epoch"] >= claim.lease_epoch
+                or recovery.get("dead_execution_attempt_id") != predecessor["execution_attempt_id"]
+                or authority["gateway_execution_attempt_id"] != predecessor["execution_attempt_id"]
+                or conversation_store is None or fresh.get("conversation_claim") is None):
+            raise DataCorruptionError("provider resume lost its original execution or conversation binding")
+        # 历史准备尚未创建新的 RuntimeDB 执行，只更换运输租约。保留原运行和原线程见证。
+        retain_provider_authority = preserve_pin_identity = True
     if conversation_store is not None:
         # ask 的 pinned lane 原由终态收尾；准备回队先按原thread/task绑定释放，不能只删引用让下一片等待TTL。
         _finish_gateway_conversation_claim(fresh, claim.request_id, conversation_store, release_pin=False)
@@ -2456,8 +2472,11 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
     else:
         requeued.pop("pending_admission_attempt", None)
     for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at",
-                "lease_process_identity", "lease_process", "runtime_authority", "turn_phase", "conversation_claim"):
+                "lease_process_identity", "lease_process", "turn_phase"):
         requeued.pop(key, None)
+    if not retain_provider_authority:
+        requeued.pop("runtime_authority", None)
+        requeued.pop("conversation_claim", None)
     from .request_worker import mark_pending_retry_wait
 
     mark_pending_retry_wait(requeued, claim.path)
@@ -2467,7 +2486,8 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
 
     # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
     if preserve_pin_identity:
-        pin_gateway_conversation(requeued, claim.request_id)
+        thread_id = fresh["conversation_claim"]["thread_id"] if retain_provider_authority else ""
+        pin_gateway_conversation(requeued, claim.request_id, thread_id=thread_id)
     elif conversation_store is not None:
         release_gateway_conversation_pin(fresh, claim.request_id)
     return True
