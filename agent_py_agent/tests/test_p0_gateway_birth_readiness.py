@@ -1,0 +1,267 @@
+"""用同一套真实文件验证 Gateway 就绪代次与父子发表顺序。"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.common.build_identity import get_build_identity
+from agent_py_agent.agent.gateway_parts import daemon_control, daemon_metadata, status_rendering
+from agent_py_agent.agent.gateway_parts.status_rendering import gateway_readiness
+from agent_py_agent.agent.gateway_parts.supervisor import GatewaySupervisor
+from agent_py_agent.cli import gateway_process, gateway_restart_handover
+from agent_py_agent.cli.chat_parts import tui_preflight
+from agent_py_agent.cli.models import GatewayThreadsRequest
+from agent_py_agent.tests.test_gateway_readiness_generation import _readiness_paths, _stub_agent
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+@pytest.fixture
+def birth(tmp_path, monkeypatch):
+    paths = _readiness_paths(tmp_path)
+    paths.root.mkdir()
+    # 沙箱不提供 macOS 的 ps 出生信息，固定同源系统观测，其余验证走真实读取器。
+    def observe(pid, _recorded=None):
+        return 11001 if pid == os.getpid() else None
+
+    for module in (daemon_metadata, daemon_control, status_rendering):
+        monkeypatch.setattr(module, "_process_start_observation", observe)
+    identity = daemon_metadata.build_process_identity()
+    assert daemon_metadata.complete_process_identity(identity) == identity
+    started_at = time.time() - 4
+    monkeypatch.setattr(daemon_metadata, "_utc_now_iso", lambda: _iso(started_at + 3))
+    return paths, identity, started_at
+
+
+def _publish(paths, identity, started_at, *, status="running", request_id=None):
+    payload = {"pid": identity["pid"], "status": status, "process_identity": identity,
+               "started_at": started_at}
+    if request_id is not None:
+        payload["restart_request_id"] = request_id
+    daemon_metadata._write_json_file(paths.state, payload)
+    return payload
+
+
+@pytest.mark.parametrize("canonical_started_at", [False, True])
+def test_default_tui_attaches_despite_three_second_pid_publication_delay(birth, canonical_started_at):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity,
+                                   started_at=started_at if canonical_started_at else None)
+    _publish(paths, identity, started_at)
+    assert json.loads(paths.pid.read_bytes())["updated_at"] == _iso(started_at + 3)
+
+    observed = tui_preflight.wait_for_gateway_readiness(paths, timeout=0)
+    assert observed.ready
+    assert gateway_readiness(paths).ready_observation["generation"] == identity
+
+
+def test_predecessor_failure_and_reused_pid_are_excluded_before_status_selection(birth):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    predecessor = {**identity, "start_time": 99001}
+    _publish(paths, predecessor, started_at + 3, status="failed")
+    daemon_metadata._write_json_file(paths.heartbeat, {
+        "pid": identity["pid"], "process_identity": predecessor, "started_at": started_at + 3,
+        "status": "running",
+    })
+    assert not gateway_readiness(paths).ready
+    _publish(paths, identity, started_at)
+    assert gateway_readiness(paths).ready
+
+    # 让上代 PID 记录指向同一号码，默认读端不得把编号相同当作进程存活。
+    daemon_metadata._write_json_file(paths.pid, {**predecessor, "kind": "my-agent-gateway"})
+    assert not gateway_readiness(paths).ready
+    assert json.loads(paths.pid.read_bytes())["start_time"] == 99001
+
+
+def test_identity_less_legacy_record_retains_timestamp_fallback(birth):
+    paths, identity, started_at = birth
+    daemon_metadata._write_json_file(paths.pid, {
+        "pid": identity["pid"], "start_time": identity["start_time"], "updated_at": _iso(started_at + 3),
+    })
+    legacy = {"pid": identity["pid"], "status": "running"}
+    daemon_metadata._write_json_file(paths.state, {**legacy, "started_at": started_at})
+    assert not gateway_readiness(paths).ready
+    daemon_metadata._write_json_file(paths.state, {**legacy, "started_at": started_at + 3})
+    assert gateway_readiness(paths).ready
+    daemon_metadata._write_json_file(paths.state, legacy)
+    assert gateway_readiness(paths).ready
+
+
+def test_real_setup_stamps_birth_before_slow_recovery_and_publishes_same_build(birth, tmp_path, monkeypatch):
+    paths, identity, started_at = birth
+    clock = [started_at]
+    monkeypatch.setattr(daemon_metadata, "_utc_now_iso", lambda: _iso(clock[0]))
+    agent = _stub_agent(tmp_path)
+    agent.config.gateway_request_max_attempts = 2
+    agent.config.gateway_processing_timeout_seconds = 30
+    context = SimpleNamespace(paths=paths, agent=agent, process_identity=identity,
+                              process_started_at=started_at, coordinator_worker_count=0,
+                              config_path=tmp_path / "config.yaml", log_start_offset_bytes=0)
+
+    def recover(paths_arg, **kwargs):
+        assert paths_arg is paths
+        assert kwargs["startup"] and not paths.pid.exists()
+        clock[0] += 3
+        return {"requeued": 1, "failed": 0}
+
+    monkeypatch.setattr(gateway_process, "recover_gateway_processing_requests", recover)
+    monkeypatch.setattr(gateway_process, "_recover_gateway_stale_attempts",
+                        lambda _: {"count": 0, "error": "", "unidentified": []})
+    assert gateway_process._cmd_gateway_run_setup(agent, paths, context=context, restart_marker=None) == (1, os.getpid())
+    assert not gateway_readiness(paths).ready
+    record = json.loads(paths.pid.read_bytes())
+    assert record["updated_at"] == _iso(started_at + 3)
+    assert record["started_at"] == started_at
+    assert daemon_metadata.complete_process_identity(record) == identity
+    state = gateway_process._build_run_state(GatewayThreadsRequest(context, 1, 0, 0), os.getpid())
+    assert state["build_identity"] == get_build_identity()
+    assert gateway_process._commit_gateway_state(paths, state, context=context)
+    assert tui_preflight.wait_for_gateway_readiness(paths, timeout=0).ready
+
+
+def test_planned_handover_commits_only_expected_request_and_birth(birth, tmp_path, monkeypatch):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    _publish(paths, identity, started_at, request_id="restart-1")
+    notifications = []
+
+    def append(marker, **_kwargs):
+        notifications.append(marker["request_id"])
+        return {"notification_results": []}
+
+    monkeypatch.setattr(gateway_restart_handover, "append_restart_continuations", append)
+    monkeypatch.setattr(gateway_restart_handover, "live_restart_capacity", lambda *_: {})
+    agent = _stub_agent(tmp_path)
+    for wrong_request, wrong_birth in [
+        ("restart-2", identity),
+        ("restart-1", {**identity, "start_time": 99001}),
+    ]:
+        gateway_restart_handover.announce_restart_completed(
+            agent, {"request_id": wrong_request}, requeued=0, paths=paths, expected_generation=wrong_birth,
+        )
+        assert notifications == []
+    receipt = gateway_restart_handover.announce_restart_completed(
+        agent, {"request_id": "restart-1"}, requeued=0, paths=paths, expected_generation=identity,
+    )
+    assert receipt["ready_observation"]["generation"] == identity
+    assert notifications == ["restart-1"]
+
+
+def test_supervisor_health_respects_authoritative_failure_at_delayed_publication(birth, tmp_path):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    state = _publish(paths, identity, started_at)
+    heartbeat = {
+        **state, "updated_at": time.time(), "dispatcher_alive": True, "dispatcher_state": "running",
+    }
+    daemon_metadata._write_json_file(paths.heartbeat, heartbeat)
+    config_path = str(tmp_path / "config.yaml")
+    supervisor = GatewaySupervisor(config_path, agent=SimpleNamespace(
+        config=SimpleNamespace(config_path=config_path, gateway_worker_process_count=0),
+    ))
+    supervisor._paths = paths
+    assert supervisor._is_gateway_healthy(quiet_unconfirmed=True)
+    daemon_metadata._write_json_file(paths.heartbeat, {
+        **heartbeat, "process_identity": {**identity, "start_time": 99001},
+    })
+    assert not supervisor._is_gateway_healthy(quiet_unconfirmed=True)
+    daemon_metadata._write_json_file(paths.heartbeat, heartbeat)
+
+    _publish(paths, identity, started_at, status="failed")
+    assert gateway_readiness(paths).status == "failed"
+    assert not supervisor._is_gateway_healthy(quiet_unconfirmed=True)
+
+
+@pytest.mark.parametrize("parent_first", [False, True])
+def test_parent_seed_never_overwrites_canonical_child(birth, parent_first):
+    paths, identity, started_at = birth
+
+    def parent_seed():
+        gateway_process._write_gateway_start_files(
+            paths, pid=identity["pid"], command=["python", "-m", "agent_py_agent"], spawned_at=started_at,
+        )
+
+    if parent_first:
+        parent_seed()
+        provisional = json.loads(paths.pid.read_bytes())
+        assert provisional["spawned_at"] == started_at
+        assert "started_at" not in provisional
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    canonical = paths.pid.read_bytes()
+    parent_seed()
+    assert paths.pid.read_bytes() == canonical
+    assert json.loads(canonical)["started_at"] == started_at
+
+
+def test_parent_waits_at_pid_writer_gate_while_child_publishes(birth, monkeypatch):
+    paths, identity, started_at = birth
+    parent_entered = threading.Event()
+    child_published = threading.Event()
+    flock = daemon_metadata._flocked_sidecar
+
+    @contextmanager
+    def gate(path):
+        if threading.current_thread() is not threading.main_thread() and path == paths.pid:
+            parent_entered.set()
+            assert child_published.wait(5)
+        with flock(path):
+            yield
+
+    monkeypatch.setattr(daemon_metadata, "_flocked_sidecar", gate)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        parent = pool.submit(gateway_process._write_gateway_start_files, paths,
+                             pid=identity["pid"], command=["parent"], spawned_at=started_at)
+        try:
+            assert parent_entered.wait(5)
+            daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+            child_bytes = paths.pid.read_bytes()
+        finally:
+            child_published.set()
+        parent.result(timeout=5)
+    assert paths.pid.read_bytes() == child_bytes
+
+
+def test_snapshot_reader_rejects_malformed_pid_or_unproven_birth(birth):
+    paths, identity, started_at = birth
+    daemon_control.write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+    pid_record = json.loads(paths.pid.read_bytes())
+    observation = daemon_control.check_running_pid_record(pid_record)
+    current = _publish(paths, identity, started_at)
+    for bad in (
+        {**current, "pid": float(identity["pid"])},
+        {**current, "pid": str(identity["pid"])},
+        {**current, "process_identity": {**identity, "pid": float(identity["pid"])}},
+        {**current, "process_identity": {**identity, "start_time": None}},
+    ):
+        snapshot = status_rendering.gateway_snapshot_readiness(
+            pid_record, bad, {}, pid_observation=observation,
+        )
+        assert snapshot.process_alive and not snapshot.ready
+        assert snapshot.source == ""
+    assert status_rendering.gateway_snapshot_readiness(
+        pid_record, current, {}, pid_observation=observation,
+    ).ready
+
+
+def test_heartbeat_never_inherits_same_pid_older_birth(birth, tmp_path):
+    from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
+
+    paths, identity, started_at = birth
+    old = {**identity, "start_time": 99001}
+    payload = _publish(paths, old, started_at + 3)
+    daemon_metadata._write_json_file(paths.heartbeat, payload)
+    _write_gateway_heartbeat(paths, _stub_agent(tmp_path), status="starting", pid=identity["pid"])
+    heartbeat = json.loads(paths.heartbeat.read_bytes())
+    assert heartbeat["process_identity"] == identity
+    assert heartbeat["started_at"] == 0.0

@@ -166,7 +166,7 @@ def test_orphan_reconcile_loop_backs_off_and_releases_executors(printed) -> None
 
 def test_heartbeat_loop_keeps_cadence_but_throttles_prints(printed, monkeypatch) -> None:
     calls = {"n": 0}
-    monkeypatch.setattr(gateway_loops, "_write_gateway_heartbeat", lambda paths, agent, *, status, pid: _always_failing(calls)())
+    monkeypatch.setattr(gateway_loops, "_write_gateway_heartbeat", lambda paths, agent, *, status, pid, context: _always_failing(calls)())
     monkeypatch.setattr(gateway_loops, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", 5.0)
     context = SimpleNamespace(paths=SimpleNamespace(), agent=SimpleNamespace(config=SimpleNamespace()))
     stop = _RecordingStop(limit=11)

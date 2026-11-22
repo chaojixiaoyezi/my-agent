@@ -88,7 +88,7 @@ def cleanup_coordinator_resources(request):
         pass
     remove_gateway_stop_request_if_owned(paths.stop_request, api._gateway_context_process_identity(context),
                                         process_started_at=context.process_started_at)
-    api._write_gateway_heartbeat(paths, agent, status=request.termination_status, pid=request.pid)
+    api._write_gateway_heartbeat(paths, agent, status=request.termination_status, pid=request.pid, context=context)
     payload = {"status": "cleanup", "pid": request.pid, "termination_status": request.termination_status,
                "termination_reason": request.termination_reason, "drain_complete": complete,
                "alive_threads": alive, "worker_exit_error": worker_error, "drain_blockers": blockers,

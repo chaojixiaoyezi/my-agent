@@ -27,6 +27,7 @@ from .daemon_metadata import (
     _utc_now_iso,
     _write_json_file,
     build_process_identity,
+    complete_process_identity,
     process_host_id,
     process_identity_is_live,
 )
@@ -58,6 +59,7 @@ class PidRecordReadReport:
 class RunningPidReport:
     pid: int | None
     load_error: dict | None = None
+    process_identity: dict | None = None
 
 
 # 鈹€鈹€ PID file management 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -113,9 +115,21 @@ def check_already_running(pid_path: Path) -> tuple[bool, int | None]:
 # 鈹€鈹€ PID record with start time (长期助手 pattern) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
-def write_pid_record(pid_path: Path) -> None:
+def write_pid_record(pid_path: Path, *, process_identity=None, started_at=None) -> None:
     pid_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_file(pid_path, _build_pid_record())
+    record = (_build_pid_record() if process_identity is None and started_at is None
+              else _build_pid_record(process_identity=process_identity, started_at=started_at))
+    _write_json_file(pid_path, record)
+
+
+def seed_gateway_pid_record(pid_path: Path, identity: dict, command: list[str], spawned_at: float) -> None:
+    """父进程只填空槽。子进程或其它代次已发表时，保留其规范记录。"""
+    def slot_empty():
+        return not os.path.lexists(pid_path)
+
+    _write_json_file(pid_path, {**identity, "kind": "my-agent-gateway", "argv": command,
+                               "spawned_at": spawned_at, "updated_at": _utc_now_iso()},
+                     can_replace=slot_empty)
 
 
 def read_pid_record(pid_path: Path) -> dict | None:
@@ -167,27 +181,30 @@ def get_running_pid_report(pid_path: Path, *, cleanup_stale: bool = True) -> Run
     record_report = read_pid_record_report(pid_path)
     if record_report.load_error is not None:
         return RunningPidReport(None, record_report.load_error)
-    record = record_report.payload
+    report = check_running_pid_record(record_report.payload)
+    if report.pid is None and report.load_error is None:
+        _cleanup_stale_pid_file(pid_path, cleanup_stale, expected=record_report)
+    return report
+
+
+def check_running_pid_record(record: dict | None) -> RunningPidReport:
+    """对调用方已读的 PID 记录执行原身份核验，绝不改动路径。"""
     if not record:
-        _cleanup_stale_pid_file(pid_path, cleanup_stale)
         return RunningPidReport(None)
 
     pid = _pid_from_record(record)
     if pid is None or pid <= 0:
-        _cleanup_stale_pid_file(pid_path, cleanup_stale)
         return RunningPidReport(None)
 
     unknown = "foreign_host" if record.get("host_id") not in (None, process_host_id()) else ""
     if not unknown and not _is_pid_alive(pid):
         if os.name == "nt":
             # Windows仍沿原OpenProcess/GetExitCodeProcess；不能用os.kill(pid,0)模拟只读探测。
-            _cleanup_stale_pid_file(pid_path, cleanup_stale)
             return RunningPidReport(None)
         try:
             os.kill(pid, 0)
         except OSError as error:
             if error.errno == errno.ESRCH:
-                _cleanup_stale_pid_file(pid_path, cleanup_stale)
                 return RunningPidReport(None)
             unknown = "liveness_unverifiable"
     if unknown:
@@ -211,16 +228,18 @@ def get_running_pid_report(pid_path: Path, *, cleanup_stale: bool = True) -> Run
             except (ValueError, OverflowError):
                 relation = "unverifiable"
     if relation == "different":
-        _cleanup_stale_pid_file(pid_path, cleanup_stale)
         return RunningPidReport(None)
-    return RunningPidReport(pid)
+    observed = complete_process_identity({"host_id": process_host_id(), "pid": pid, "start_time": current_start})
+    return RunningPidReport(pid, process_identity=observed)
 
 
-def _cleanup_stale_pid_file(pid_path: Path, cleanup_stale: bool) -> None:
-    if not cleanup_stale:
+def _cleanup_stale_pid_file(pid_path: Path, cleanup_stale: bool, *, expected: PidRecordReadReport) -> None:
+    if not cleanup_stale or not pid_path.exists():
         return
     try:
-        pid_path.unlink()
+        with _flocked_sidecar(pid_path):
+            if read_pid_record_report(pid_path) == expected:
+                pid_path.unlink(missing_ok=True)
     except OSError:
         pass
 

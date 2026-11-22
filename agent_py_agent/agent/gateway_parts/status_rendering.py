@@ -36,8 +36,15 @@ from ..common.log_redaction import redact_sensitive_text
 from ..conversation.channels import redact_host_absolute_paths
 from ..runtime_errors import runtime_error_report
 from .daemon_control import (
+    RunningPidReport,
+    check_running_pid_record,
     get_running_pid_report,
     read_pid_record_report,
+)
+from .daemon_metadata import (
+    _process_start_observation,
+    complete_process_identity,
+    process_host_id,
 )
 from .io import gateway_request_counts, read_json_file_report, read_json_snapshot
 from .paths import GatewayPaths, gateway_chunk_path
@@ -155,7 +162,6 @@ class _GatewayRecordFacts:
     source: str = ""
     started_at: float = 0.0
     ready: bool = False
-    load_errors: dict[str, dict] = field(default_factory=dict)
     generation: object = None
     restart_request_id: str = ""
     cleanup_result: dict[str, object] = field(default_factory=dict)
@@ -745,17 +751,29 @@ def gateway_log_diagnostics(
     }
 
 
-# LLM: PID 记录里的结构化时间字段是"本次启动的那一代"的锚点：TUI/CLI 等待方没有 spawn 时刻时，
-#   靠它能证明 state/heartbeat 是否上一代遗留。只认数值时间字段或 ISO updated_at，绝不用文件
-#   mtime 猜；两者都缺就返回 0.0（无法证明陈旧，保持向后兼容）。
-# 函数用途: 读取 PID 记录的代际锚点时间（epoch 秒），供就绪判据排除陈旧记录。
 def gateway_generation_anchor(paths: GatewayPaths) -> float:
-    record = read_pid_record_report(paths.pid).payload or {}
+    return _pid_generation_anchor(read_pid_record_report(paths.pid).payload or {})
+
+
+def _pid_generation_anchor(record: dict) -> float:
+    """只有无出生身份及数值锚点的旧 PID 写入时间才参与兼容判断。"""
     for key in ("started_at", "spawned_at"):
-        value = _float_value(record.get(key))
+        value = _numeric_generation_time(record.get(key))
         if value > 0:
             return value
+    if "process_identity" in record or record.get("host_id"):
+        return 0.0
     return _iso_timestamp(record.get("updated_at"))
+
+
+def _numeric_generation_time(value: object) -> float:
+    if type(value) not in (int, float):
+        return 0.0
+    try:
+        epoch = float(value)
+    except OverflowError:
+        return 0.0
+    return epoch if math.isfinite(epoch) and epoch > 0 else 0.0
 
 
 # LLM: ISO 字段可能来自旧版本或本机时钟；解析失败返回 0.0 而不是抛异常，无时区信息按 UTC 解释，
@@ -781,7 +799,7 @@ def _record_is_current_generation(payload: dict, not_before: float, *, tolerance
     started_at = payload.get("started_at")
     try:
         started = float(started_at or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
     if started <= 0.0:
         return True
@@ -795,21 +813,30 @@ def _record_is_current_generation(payload: dict, not_before: float, *, tolerance
 #   本函数不写文件、不改发布顺序。
 # 函数用途: 汇总某个 PID 在当前代次下的 Gateway 状态记录事实，供就绪判据与启动诊断复用。
 def _gateway_record_facts(
-    paths: GatewayPaths, pid: int, not_before: float, *,
+    records: tuple[tuple[str, dict], ...], pid: int, not_before: float, *,
+    observed_identity: dict | None = None, recorded_started_at: float = 0.0,
+    recorded_unobserved_identity: dict | None = None,
     expected_generation: object = None, restart_request_id: str | None = None,
 ) -> _GatewayRecordFacts:
     facts = _GatewayRecordFacts()
-    for source, path, context in (
-        (_GATEWAY_SOURCE_STATE, paths.state, "gateway.readiness.state.read"),
-        (_GATEWAY_SOURCE_HEARTBEAT, paths.heartbeat, "gateway.readiness.heartbeat.read"),
-    ):
-        report = read_json_snapshot(path, context=context)
-        if report.load_error:
-            facts.load_errors[source] = report.load_error
-        payload = report.payload
-        if pid <= 0 or _int_value(payload.get("pid")) != pid:
+    for source, payload in records:
+        if pid <= 0 or type(payload.get("pid")) is not int or payload["pid"] != pid:
             continue
-        if not_before > 0 and not _record_is_current_generation(payload, not_before):
+        identity = complete_process_identity(payload.get("process_identity"))
+        if identity is not None:
+            if identity != observed_identity:
+                continue
+        elif "process_identity" in payload and (
+            recorded_unobserved_identity is None
+            or payload["process_identity"] != recorded_unobserved_identity
+            or type(payload["process_identity"]["pid"]) is not int
+            or _numeric_generation_time(payload.get("started_at")) != recorded_started_at
+        ):
+            continue
+        elif recorded_started_at > 0:
+            if _numeric_generation_time(payload.get("started_at")) != recorded_started_at:
+                continue
+        elif not_before > 0 and not _record_is_current_generation(payload, not_before):
             continue
         # 严格接班不兼容猜代次：沿原 process_identity / c_run_id / started_at 比对，缺引用也拒绝。
         generation = payload.get("process_identity", payload.get("c_run_id", payload.get("started_at")))
@@ -823,9 +850,8 @@ def _gateway_record_facts(
         facts = _GatewayRecordFacts(
             status=status,
             source=source,
-            started_at=_float_value(payload.get("started_at")),
+            started_at=_numeric_generation_time(payload.get("started_at")),
             ready=status == _GATEWAY_RUNNING_STATUS,
-            load_errors=facts.load_errors,
             generation=generation,
             restart_request_id=str(payload.get("restart_request_id") or ""),
             cleanup_result=dict(payload["cleanup_result"]) if isinstance(payload.get("cleanup_result"), dict) else {},
@@ -870,31 +896,34 @@ def _record_replaces(
 #   因此这里不做存活探测。gateway_process 从本模块导入同名函数，禁止再写第二套代际判定。
 # 函数用途: 判断某个 PID 的记录层是否已就绪（cmd_gateway_start 的历史入口）。
 def _gateway_ready_for_pid(paths: GatewayPaths, pid: int, *, not_before: float = 0.0) -> bool:
-    return _gateway_record_facts(paths, int(pid), float(not_before or 0.0)).ready
+    record = read_pid_record_report(paths.pid).payload or {}
+    _, _, identity = _resolve_readiness_process(record, int(pid), True)
+    records = (
+        (_GATEWAY_SOURCE_STATE, read_json_snapshot(paths.state, context="gateway.readiness.state.read").payload),
+        (_GATEWAY_SOURCE_HEARTBEAT, read_json_snapshot(
+            paths.heartbeat, context="gateway.readiness.heartbeat.read",
+        ).payload),
+    )
+    return _gateway_record_facts(records, int(pid), float(not_before or 0.0), observed_identity=identity).ready
 
 
 # LLM: process_alive 是调用方提供的存活事实（spawn 方用 Popen.poll()，比 is_pid_alive 更早看到僵尸
 #   子进程）；不传时才回落到 PID 记录 + start_time 校验，绝不把"看不见"当成"已死"。
 # 函数用途: 解析本次判据要观察的 PID 与进程存活事实。
 def _resolve_readiness_process(
-    paths: GatewayPaths,
-    pid: int | None,
-    process_alive: bool | None,
-) -> tuple[int | None, bool]:
-    if process_alive is not None:
-        return (int(pid) if pid else None), bool(process_alive)
-    if pid is not None:
-        target = int(pid)
-        return target, is_pid_alive(target)
-    report = get_running_pid_report(paths.pid)
-    return report.pid, bool(report.pid)
-
-
-# LLM: 代际锚点取"调用方 spawn 时刻"和"PID 记录锚点"的较大值：前者用于 gateway start，后者用于
-#   只做附着观察的 TUI/CLI；任一存在即可证明记录是否本代。
-# 函数用途: 计算本次判据使用的代际下界时间。
-def _generation_anchor(paths: GatewayPaths, not_before: float) -> float:
-    return max(float(not_before or 0.0), gateway_generation_anchor(paths))
+    record: dict, pid: int | None, process_alive: bool | None,
+) -> tuple[int | None, bool, dict | None]:
+    if pid is None and process_alive is None:
+        report = check_running_pid_record(record)
+        return report.pid, report.pid is not None, report.process_identity
+    target = int(pid) if pid else None
+    alive = bool(target and (process_alive if process_alive is not None else is_pid_alive(target)))
+    recorded_start = record.get("start_time") if record.get("pid") == target else None
+    identity = complete_process_identity({
+        "host_id": process_host_id(), "pid": target,
+        "start_time": _process_start_observation(target, recorded_start),
+    }) if alive else None
+    return target, alive, identity
 
 
 # LLM: 只做状态归类，不改写记录事实；failed/interrupted/http_server_error 记录在进程还活着时也按
@@ -923,8 +952,55 @@ def gateway_readiness(
     expected_generation: object = None,
     restart_request_id: str | None = None,
 ) -> GatewayReadiness:
-    resolved_pid, alive = _resolve_readiness_process(paths, pid, process_alive)
-    facts = _gateway_record_facts(paths, resolved_pid or 0, _generation_anchor(paths, not_before),
+    record = read_pid_record_report(paths.pid).payload or {}
+    resolved_pid, alive, identity = _resolve_readiness_process(record, pid, process_alive)
+    state_report = read_json_snapshot(paths.state, context="gateway.readiness.state.read")
+    heartbeat_report = read_json_snapshot(paths.heartbeat, context="gateway.readiness.heartbeat.read")
+    load_errors = {source: report.load_error for source, report in (
+        (_GATEWAY_SOURCE_STATE, state_report), (_GATEWAY_SOURCE_HEARTBEAT, heartbeat_report),
+    ) if report.load_error is not None}
+    return _evaluate_gateway_snapshots(
+        record, state_report.payload, heartbeat_report.payload, resolved_pid, alive, identity,
+        not_before=not_before, expected_generation=expected_generation, restart_request_id=restart_request_id,
+        load_errors=load_errors,
+    )
+
+
+def gateway_snapshot_readiness(
+    pid_record: dict, state: dict, heartbeat: dict, *, pid_observation: RunningPidReport,
+) -> GatewayReadiness:
+    """用已经读取的文件与已核验的 PID 观察得出相同的就绪判断。"""
+    return _evaluate_gateway_snapshots(
+        pid_record, state, heartbeat, pid_observation.pid, pid_observation.pid is not None,
+        pid_observation.process_identity,
+    )
+
+
+def _evaluate_gateway_snapshots(
+    record: dict, state_payload: dict, heartbeat_payload: dict,
+    resolved_pid: int | None, alive: bool, identity: dict | None, *,
+    not_before: float = 0.0, expected_generation: object = None, restart_request_id: str | None = None,
+    load_errors: dict | None = None,
+) -> GatewayReadiness:
+    anchor = float(not_before or 0.0)
+    recorded_started_at = 0.0
+    recorded_unobserved_identity = None
+    if resolved_pid and _int_value(record.get("pid")) == resolved_pid:
+        recorded_identity = complete_process_identity(record)
+        if not alive and identity is None:
+            identity = recorded_identity
+        if recorded_identity is None or recorded_identity == identity:
+            anchor = max(anchor, _pid_generation_anchor(record))
+            recorded_started_at = _numeric_generation_time(record.get("started_at"))
+            if (identity is None and recorded_started_at > 0 and isinstance(record.get("host_id"), str) and record["host_id"]
+                    and type(record.get("pid")) is int and record.get("start_time") is None):
+                # 保留系统不提供出生标识时的旧支路。现代记录必须精确复用 PID 文件的数值锚点。
+                recorded_unobserved_identity = {
+                    "host_id": record["host_id"], "pid": resolved_pid, "start_time": None,
+                }
+    records = ((_GATEWAY_SOURCE_STATE, state_payload), (_GATEWAY_SOURCE_HEARTBEAT, heartbeat_payload))
+    facts = _gateway_record_facts(records, resolved_pid or 0, anchor, observed_identity=identity,
+        recorded_started_at=recorded_started_at, recorded_unobserved_identity=recorded_unobserved_identity,
         expected_generation=expected_generation, restart_request_id=restart_request_id)
     state, reason = _readiness_state(alive, facts)
     return GatewayReadiness(
@@ -937,7 +1013,7 @@ def gateway_readiness(
         source=facts.source,
         started_at=facts.started_at,
         observed_at=time.time(),
-        load_errors=dict(facts.load_errors),
+        load_errors=load_errors or {},
         ready_observation={"state": state, "reason": reason, "pid": resolved_pid,
             "generation": facts.generation, "restart_request_id": facts.restart_request_id,
             "source": facts.source, "started_at": facts.started_at},

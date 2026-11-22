@@ -4924,7 +4924,7 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
         # 心跳写失败(磁盘满/瞬时 IO 错)不能杀心跳线程:线程一死,外部把"心跳停更"当网关死。
         # 心跳不退避：它的节奏本身就是限流（5 秒一次），退避只会把"磁盘腾出后重新被看见"推迟到 30 秒；打印照常限流、计数照常记。
         try:
-            _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+            _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid(), context=context)
         except Exception as exc:
             _note_loop_tick_error(site, exc, backoff)
         else:
@@ -4936,20 +4936,14 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
 _WORKER_PARTITION_EXIT_LOGGED: set[tuple[str, str, int]] = set()
 
 
-# LLM: 心跳是本代"HTTP 已 bind 并可服务"的发布信号，所以它必须带代际锚点 started_at（语义与 state 的
-#   started_at 相同），否则同 PID 的上一代残留 running 无法被 status_rendering._record_is_current_generation
-#   拒绝，判据只能靠 pid+running 误判就绪。锚点在写入函数内部解析（见 _heartbeat_generation_started_at），
-#   调用方签名与发布顺序都不变：心跳循环照旧只传 status/pid，终止清理心跳也不新增参数。
-#   本函数只写心跳文件，不改state；C允许无业务Agent但必须原lease末门，撤权或替换不能回落裸写。
-#   队列计数复用一次，首次卡死在发布stalled前保全现场；诊断失败不得阻止原lease门写心跳。
-# LLM: worker退出仅消费进程内原observer，按代次单次记录；观察或日志异常走原错误记账，不能阻止心跳发表。
-# 函数用途: 写入一份 Gateway 心跳载荷（含本代 started_at），供外部判活、判就绪与诊断读取。
+# 心跳优先运输本次运行上下文的出生身份和启动锚点。兼容调用只能继承同出生身份的已发布锚点。
 def _write_gateway_heartbeat(
     paths: GatewayPaths,
     agent: SimpleAgent | None,
     *,
     status: str,
     pid: int,
+    context: GatewayRunContext | None = None,
 ) -> None:
     from ..agent.common.global_write_guard import require_global_writer
     from ..agent.gateway_parts.multiprocess_coordinator import (
@@ -4996,10 +4990,12 @@ def _write_gateway_heartbeat(
     from ..agent.gateway_parts.daemon_metadata import build_process_identity
     from ..agent.gateway_parts.io import gateway_lock_writers_drained
 
-    state = _read_json_payload(paths.state)
-    identity = state.get("process_identity") if state.get("pid") == pid else None
-    if not isinstance(identity, dict):
+    if context is not None:
+        identity = context.process_identity
+        started_at = context.process_started_at
+    else:
         identity = build_process_identity(pid)
+        started_at = _heartbeat_generation_started_at(paths, pid, identity)
     _commit_gateway_heartbeat(
         paths, lease,
         {
@@ -5008,7 +5004,7 @@ def _write_gateway_heartbeat(
             "request_lease_mode": "process" if gateway_lock_writers_drained(paths) else "bridge",
             **({"c_run_id": lease.c_run_id} if lease is not None else {}),
             "pid": pid,
-            "started_at": _heartbeat_generation_started_at(paths, pid),
+            "started_at": started_at,
             "updated_at": time.time(),
             "gateway_workspace": str(paths.root),
             "subagent_workspace": str(agent.subagents.workspace) if agent is not None else "",
@@ -5091,15 +5087,15 @@ def _commit_gateway_heartbeat(paths, lease, payload):
         write_json_file(paths.heartbeat, payload)
 
 
-# LLM: 心跳的 started_at 必须与 state 的 started_at 同源，所以先读"同 pid 的 state 记录"的 started_at
-#   （生命周期所有者发布 running 时写的正是 context.process_started_at），再退到"同 pid 的既有心跳"
-#   里已经写下的同一个值——终止清理时 state 已被改写成不含 started_at 的终止记录，只能靠它继承。
-#   两条都取不到就写 0.0：判据把 0.0 当"无法证明是旧代"，与补字段之前完全一致，旧格式心跳不会突然被判死。
-#   只认同 pid 的记录，绝不把别的进程代的锚点抄过来；不读文件 mtime、不猜时钟、不新增调用方参数。
-# 函数用途: 解析本次心跳写入应当携带的代际锚点时间（epoch 秒）。
-def _heartbeat_generation_started_at(paths: GatewayPaths, pid: int) -> float:
+def _heartbeat_generation_started_at(paths: GatewayPaths, pid: int, identity: dict) -> float:
+    from ..agent.gateway_parts.daemon_metadata import complete_process_identity
+
+    birth = complete_process_identity(identity)
+    if birth is None:
+        return 0.0
     for payload in (_read_json_payload(paths.state), _read_json_payload(paths.heartbeat)):
-        if _positive_int(payload.get("pid")) != _positive_int(pid):
+        if (type(payload.get("pid")) is not int or payload["pid"] != pid
+                or complete_process_identity(payload.get("process_identity")) != birth):
             continue
         started_at = _positive_float(payload.get("started_at"))
         if started_at > 0:
@@ -5123,9 +5119,9 @@ def _read_json_payload(path: Path) -> dict:
 def _positive_float(value: object) -> float:
     try:
         parsed = float(value or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return parsed if parsed > 0 else 0.0
+    return parsed if math.isfinite(parsed) and parsed > 0 else 0.0
 
 
 # LLM: pid 字段同样可能缺失或非法，非正数一律按"不匹配"处理，避免把别的进程代当成本代。

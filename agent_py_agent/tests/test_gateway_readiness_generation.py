@@ -29,7 +29,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from agent_py_agent.agent.gateway_parts.daemon_metadata import _get_process_start_time
+from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+    _get_process_start_time,
+    build_process_identity,
+)
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.agent.gateway_parts.status_rendering import (
     _record_replaces,
@@ -155,7 +158,9 @@ def test_heartbeat_loop_writes_state_generation_started_at(tmp_path: Path) -> No
     # 生命周期所有者先发布本代记录（gateway_process 的 setup/发布顺序）
     _write_record(paths, pid=os.getpid(), status="running", started_at=started_at)
     stop_event = threading.Event()
-    context = SimpleNamespace(paths=paths, agent=_stub_agent(tmp_path))
+    identity = build_process_identity()
+    context = SimpleNamespace(paths=paths, agent=_stub_agent(tmp_path),
+                              process_identity=identity, process_started_at=started_at)
 
     thread = threading.Thread(
         target=_gateway_heartbeat_loop,
@@ -175,20 +180,35 @@ def test_heartbeat_loop_writes_state_generation_started_at(tmp_path: Path) -> No
     assert heartbeat["status"] == "running"
     assert heartbeat["pid"] == os.getpid()
     assert heartbeat["started_at"] == started_at
+    assert heartbeat["process_identity"] == identity
+
+
+def _set_birth_observation(monkeypatch):
+    from agent_py_agent.agent.gateway_parts import daemon_control, daemon_metadata, status_rendering
+
+    def observe(pid, _recorded=None):
+        return 71017 if pid == os.getpid() else None
+
+    for module in (daemon_control, daemon_metadata, status_rendering):
+        monkeypatch.setattr(module, "_process_start_observation", observe)
+    return build_process_identity()
 
 
 # LLM: 终止清理心跳（gateway_process 的调用点）不传锚点，且此时 state 已被改写成不含 started_at 的
 #   终止记录，写入函数必须从"同 pid 的既有心跳"继承本代锚点；pid 不同时绝不继承。
 # 函数用途: 验证同 pid 继承、异 pid 不继承。
-def test_cleanup_heartbeat_inherits_same_pid_generation_anchor(tmp_path: Path) -> None:
+def test_cleanup_heartbeat_inherits_same_pid_generation_anchor(tmp_path: Path, monkeypatch) -> None:
     from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
 
     paths = _readiness_paths(tmp_path)
     agent = _stub_agent(tmp_path)
     started_at = time.time() - 30.0
 
-    # 运行期：锚点来自 state 的本代记录
-    _write_record(paths, pid=os.getpid(), status="running", started_at=started_at)
+    identity = _set_birth_observation(monkeypatch)
+    # 运行期：锚点来自 state 的本代记录。
+    paths.root.mkdir()
+    paths.state.write_text(json.dumps({"pid": os.getpid(), "status": "running",
+                                       "started_at": started_at, "process_identity": identity}), encoding="utf-8")
     _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
     assert _read_record(paths.heartbeat)["started_at"] == started_at
 
@@ -276,7 +296,7 @@ def test_http_server_error_is_not_masked_by_running_heartbeat(tmp_path: Path) ->
 # LLM: 对照组：发布顺序是 HTTP bind → heartbeat running → state running，所以 state 还停在 starting
 #   而本代 heartbeat 已 running 时仍必须就绪，不能把发布窗口里的网关判成未启动。
 # 函数用途: 验证 starting + 本代 running heartbeat 保持 ready。
-def test_state_starting_with_current_generation_heartbeat_is_ready(tmp_path: Path) -> None:
+def test_state_starting_with_current_generation_heartbeat_is_ready(tmp_path: Path, monkeypatch) -> None:
     from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
 
     paths = _readiness_paths(tmp_path)
@@ -284,8 +304,10 @@ def test_state_starting_with_current_generation_heartbeat_is_ready(tmp_path: Pat
     pid = os.getpid()
     anchor = time.time()
     _write_pid_record(paths, pid, anchor_at=anchor)
+    identity = _set_birth_observation(monkeypatch)
     _write_record(paths, pid=pid, status="starting", started_at=anchor)
-    _write_gateway_heartbeat(paths, agent, status="running", pid=pid)
+    _write_gateway_heartbeat(paths, agent, status="running", pid=pid,
+                             context=SimpleNamespace(process_identity=identity, process_started_at=anchor))
 
     readiness = gateway_readiness(paths, pid=pid, not_before=anchor, process_alive=True)
 

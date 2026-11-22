@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    RunningPidReport,
     get_running_pid,
     get_running_pid_report,
     read_pid_file,
@@ -31,7 +32,7 @@ from .io import read_json_file_report, write_json_file_atomic
 from .paths import GatewayPaths, gateway_paths
 from .process_control import is_pid_alive, terminate_pid, wait_for_pid_exit
 from .restart_service import restart_completed_path, restart_request_path, restart_state_path
-from .status_rendering import _iso_timestamp, gateway_readiness
+from .status_rendering import _iso_timestamp, gateway_snapshot_readiness
 
 # 计划重启等待旧实例交接的宽限秒数。
 PLANNED_RESTART_HANDOVER_GRACE_SECONDS = 180.0
@@ -1015,7 +1016,9 @@ class GatewaySupervisor:
             return self._health_unconfirmed("gateway_heartbeat_not_running", quiet=quiet_unconfirmed)
         if heartbeat.get("dispatcher_alive") is not True or heartbeat.get("dispatcher_state") != "running":
             return self._health_unconfirmed("gateway_dispatcher_unconfirmed", quiet=quiet_unconfirmed)
-        if not gateway_readiness(self._paths, pid=pid, process_alive=True).ready:
+        observation = RunningPidReport(pid, process_identity=identity)
+        if not (gateway_snapshot_readiness(record, state, heartbeat, pid_observation=observation).ready
+                and gateway_snapshot_readiness(record, {}, heartbeat, pid_observation=observation).ready):
             return self._health_unconfirmed("gateway_not_ready", quiet=quiet_unconfirmed)
         try:
             from .supervisor_generation import require_healthy_workers

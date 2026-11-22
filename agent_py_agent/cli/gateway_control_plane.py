@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import os
-import time
 
 from ..agent.auth.configuration import validate_gateway_auth_configuration
 from ..agent.gateway_parts.control_plane import GatewayControlPlane
@@ -73,14 +72,16 @@ def setup_control_run(context):
         # 首次CAS先于PID/运行目录写入，不能让本代准备污染准确旧来源。仍沿同一原publisher。
         publish_coordinated_state(context, {"status": "starting", "pid": pid,
             "gateway_workspace": str(paths.root), "subagent_workspace": "",
-            "owner_recovery_deferred": True, "owner_business_ready": False, "started_at": time.time()})
+            "owner_recovery_deferred": True, "owner_business_ready": False,
+            "process_identity": dict(context.process_identity), "started_at": context.process_started_at})
     for path in (paths.inbox, paths.processing, paths.done, paths.failed, paths.responses):
         path.mkdir(parents=True, exist_ok=True)
-    write_pid_record(paths.pid)
+    write_pid_record(paths.pid, process_identity=context.process_identity, started_at=context.process_started_at)
     publish_coordinated_state(context, {"status": "starting", "pid": pid,
                                 "gateway_workspace": str(paths.root), "subagent_workspace": "",
                                 "owner_recovery_deferred": True, "owner_business_ready": False,
                                 "requeued_requests": 0, "failed_processing_requests": 0,
-                                "started_at": time.time()})
+                                "process_identity": dict(context.process_identity),
+                                "started_at": context.process_started_at})
     print(f"[gateway-run] status=starting pid={pid}", flush=True)
     return 0, pid

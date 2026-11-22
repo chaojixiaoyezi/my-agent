@@ -66,13 +66,12 @@ from ..agent.gateway_parts.background_resource_report import (
 )
 from ..agent.gateway_parts.client_credentials import gateway_client_credentials
 from ..agent.gateway_parts.daemon_control import (
-    _get_process_start_time,
-    _utc_now_iso,
     build_process_identity,
     get_running_pid,
     read_pid_record,
     remove_gateway_stop_request_if_owned,
     remove_pid_file_if_owned,
+    seed_gateway_pid_record,
     stop_request_targets_process,
     write_pid_record,
     write_targeted_gateway_stop_request,
@@ -224,6 +223,7 @@ def _http_capacity(request: GatewayThreadsRequest) -> dict:
 
 
 def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "running") -> dict:
+    from ..agent.common.build_identity import get_build_identity
     context = request.context
     paths = context.paths
     agent = context.agent
@@ -256,6 +256,7 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         "started_at": float(context.process_started_at or time.time()),
         # 客户端用它判断自己是否与 Gateway 同一安装；只写 sys.prefix 这一结构化事实，不写版本文案。
         "runtime_prefix": sys.prefix,
+        "build_identity": get_build_identity(),
         **coordinated,
     }
 
@@ -365,30 +366,20 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
         )
 
 
-def _write_gateway_start_files(paths, *, pid: int, command: list[str]) -> None:
-    paths.pid.parent.mkdir(parents=True, exist_ok=True)
-    write_json_file(
-        paths.pid,
-        {
-            "pid": pid,
-            "kind": "my-agent-gateway",
-            "argv": command,
-            "start_time": _get_process_start_time(pid),
-            "updated_at": _utc_now_iso(),
-        },
-    )
+def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_at: float) -> None:
+    seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
 
 
 # LLM: cmd_gateway_start 的就绪等待复用唯一权威：子进程存活事实来自 spawn 方 poll()，代际下界是本函数
 #   记录的时刻。预算、发布顺序与返回语义不变——就绪 True，子进程先死或超时 False（cmd_gateway_start
 #   统一映射成退出码 2）；具体失败分型由 status_rendering 的 state/reason 提供。
 # 函数用途: 在给定秒数内等待本次 spawn 的子进程真正发布 running 记录。
-def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float) -> bool:
+def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0) -> bool:
     outcome = wait_for_gateway_readiness(
         paths,
         timeout,
         process=process,
-        not_before=time.time(),
+        not_before=spawned_at,
     )
     return outcome.ready
 
@@ -478,7 +469,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         "process_identity": dict(context.process_identity) if context is not None else build_process_identity(),
         **_restart_state_fields(restart_marker),
     })
-    write_pid_record(paths.pid)
+    write_pid_record(paths.pid, process_identity=starting["process_identity"], started_at=starting["started_at"])
     write_json_file_atomic(paths.state, starting)
     if attempt_recovery["count"] or attempt_recovery["error"] or attempt_recovery["unidentified"]:
         log_gateway_event(
@@ -901,7 +892,8 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     current = read_json_file(state_path) if state_path is not None else {}
     if (current.get("pid") in (None, request.pid) and
             (not current.get("process_identity") or current.get("process_identity") == request.context.process_identity)):
-        _write_gateway_heartbeat(paths, request.context.agent, status=request.termination_status, pid=request.pid)
+        _write_gateway_heartbeat(paths, request.context.agent, status=request.termination_status,
+                                 pid=request.pid, context=request.context)
     cleanup_payload = {
         "status": "cleanup",
         "pid": request.pid,
@@ -1509,12 +1501,14 @@ def cmd_gateway_start(args) -> int:
             wait_for_pid_exit(pid, 5)
     _clear_gateway_stop_request(paths)
     command = _gateway_start_command(_gateway_start_options_from_args(args, workspace_root=agent.root))
+    spawned_at = time.time()
     process = _spawn_gateway_process(paths, command, cwd=ROOT.parent)
-    _write_gateway_start_files(paths, pid=process.pid, command=command)
+    _write_gateway_start_files(paths, pid=process.pid, command=command, spawned_at=spawned_at)
     ready = _wait_for_gateway_start_ready(
         paths,
         process,
         timeout=_gateway_ready_budget_seconds(agent, getattr(args, "ready_timeout", None)),
+        spawned_at=spawned_at,
     )
     print(f"gateway starting pid={process.pid}")
     print(f"state: {paths.state}")
@@ -1522,7 +1516,7 @@ def cmd_gateway_start(args) -> int:
     if not ready:
         # 失败必须分型：超时（可能仍在启动）、子进程已退出、服务自身发布 failed 对用户呈现不同 reason，
         # 但退出码语义保持不变，仍是 2。
-        outcome = wait_for_gateway_readiness(paths, 0.0, process=process)
+        outcome = wait_for_gateway_readiness(paths, 0.0, process=process, not_before=spawned_at)
         print("gateway started but did not become ready before timeout", file=sys.stderr)
         print(
             f"  readiness={outcome.state} reason={outcome.reason} pid={process.pid}",
@@ -1812,12 +1806,20 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             logging.getLogger(__name__).warning("gateway stop observation failed: %s", stop_obs_exc)
     if termination_kind == "planned_restart" and exit_code == 0 and handover_result and handover_result.get("handover_allowed"):
         command = _gateway_start_command(_gateway_start_options_from_args(args, workspace_root=agent.root))
+        spawned_at = 0.0
+
+        def spawn_successor(successor):
+            nonlocal spawned_at
+            spawned_at = time.time()
+            return _spawn_gateway_process(paths, successor, cwd=ROOT.parent)
+
         exit_code = hand_over_to_successor(
             run_context,
             pid=pid,
             command=command,
-            spawn=lambda successor: _spawn_gateway_process(paths, successor, cwd=ROOT.parent),
-            write_start_files=lambda new_pid, successor: _write_gateway_start_files(paths, pid=new_pid, command=successor),
+            spawn=spawn_successor,
+            write_start_files=lambda new_pid, successor: _write_gateway_start_files(
+                paths, pid=new_pid, command=successor, spawned_at=spawned_at),
         )
     return exit_code
 

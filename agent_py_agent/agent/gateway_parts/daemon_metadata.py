@@ -280,6 +280,16 @@ def build_process_identity(pid: int | None = None) -> dict[str, object]:
     }
 
 
+def complete_process_identity(value: object) -> dict[str, object] | None:
+    if not isinstance(value, dict):
+        return None
+    host_id, pid, start = (value.get(key) for key in ("host_id", "pid", "start_time"))
+    if (not isinstance(host_id, str) or not host_id or type(pid) is not int or pid <= 0
+            or not (type(start) is int and start > 0 or isinstance(start, str) and start.strip())):
+        return None
+    return {"host_id": host_id, "pid": pid, "start_time": start}
+
+
 # LLM: 仅同源精确观察判死；身份验证禁止 TTL 命中，EPERM/异来源/不可见保持未知，Count0 注入入口保留。
 # 函数用途: 只读核验原进程身份，不发停止信号、启动进程或补执行许可。
 def process_identity_is_live(identity: object) -> bool | None:
@@ -321,12 +331,13 @@ def _scope_hash(identity: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
 
 
-def _build_pid_record() -> dict:
-    identity = build_process_identity()
+def _build_pid_record(*, process_identity=None, started_at=None) -> dict:
+    identity = build_process_identity() if process_identity is None else process_identity
     return {
         **identity,
         "kind": "my-agent-gateway",
         "argv": list(sys.argv),
+        **({"started_at": started_at} if started_at is not None else {}),
         "updated_at": _utc_now_iso(),
     }
 
@@ -352,7 +363,7 @@ def _read_json_file(path: Path) -> dict | None:
 #   已存在的不动（与 pbfix 的 ensure_private_dir 同口径）。已在 _flocked_sidecar 锁内，不再套 json_io 的锁。
 #   改动要同步 test_scoped_lock_private_permissions.py 的刷新用例。
 # 函数用途: 原子地写一份宿主私有 JSON 记录，读取方只会看到完整的旧记录或新记录，文件权限保持 0600。
-def _write_json_file(path: Path, payload: dict) -> None:
+def _write_json_file(path: Path, payload: dict, *, can_replace=None) -> None:
     # H8:原 path.write_text 非原子,写一半崩溃/磁盘满会留半截 JSON。daemon_metadata
     # 写的是 PID 记录 / status / scoped-lock 心跳——半截锁文件会被
     # scoped_locks._read_lock_record_report 判 lock_load_error,acquire_scoped_lock
@@ -363,6 +374,8 @@ def _write_json_file(path: Path, payload: dict) -> None:
     content = json.dumps(payload)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     with _flocked_sidecar(path):
+        if can_replace is not None and not can_replace():
+            return
         try:
             _write_private_tmp(tmp, content)
             _replace_with_retry(tmp, path)

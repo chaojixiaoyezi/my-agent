@@ -125,7 +125,7 @@ def test_heartbeat_loop_survives_write_failure(monkeypatch) -> None:
     stop_event = threading.Event()
     writes = {"count": 0}
 
-    def _failing_write(paths, agent, *, status, pid) -> None:
+    def _failing_write(paths, agent, *, status, pid, context) -> None:
         writes["count"] += 1
         if writes["count"] >= 2:
             stop_event.set()
