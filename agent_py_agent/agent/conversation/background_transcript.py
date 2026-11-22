@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -1325,6 +1325,7 @@ def read_background_transcript_events(
     thread_id: str,
     after: int,
     stream_id: str = "",
+    observe_stamp: Callable[[tuple[str, int, int]], None] | None = None,
 ) -> dict[str, object]:
     thread_key = str(thread_id or "").strip()
     cursor = max(0, _safe_int(after))
@@ -1341,13 +1342,16 @@ def read_background_transcript_events(
         rows = _background_transcript_rows(agent)
         state = rows.get(thread_key)
         if state is None:
-            return {"events": [], "cursor": cursor, "stream_id": current_stream, "truncated": False}
-        rows.move_to_end(thread_key)
-        # 已发表事件不再改写。锁内固定游标与事件代次，锁外复制给客户端；
-        # 一个慢读者不应阻塞其它线程的新事件、驱逐和任务切换。
-        retained = tuple(row for row in state.events if int(row["seq"]) > cursor)
-        truncated = cursor < state.truncated_through_seq
-        cursor = max(cursor, state.next_seq)
+            retained, next_seq, truncation = (), 0, 0
+        else:
+            rows.move_to_end(thread_key)
+            # 已发表事件不再改写；锁内固定事件和线程水位，锁外复制或交接观察。
+            retained = tuple(row for row in state.events if int(row["seq"]) > cursor)
+            next_seq, truncation = state.next_seq, state.truncated_through_seq
+        truncated = cursor < truncation
+        cursor = max(cursor, next_seq)
+    if observe_stamp is not None:
+        observe_stamp((current_stream, next_seq, truncation))
     return {"events": [copy.deepcopy(row) for row in retained], "cursor": cursor,
             "stream_id": current_stream, "truncated": truncated}
 

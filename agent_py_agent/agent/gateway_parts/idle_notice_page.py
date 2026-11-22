@@ -138,6 +138,11 @@ class _NoticeWatch:
         transcript = peek_background_transcript_stamp(agent, self._thread_id) if agent is not None else ()
         return source, transcript
 
+    def anchor_transcript(self, stamp):
+        """从首个正式读口接收同一次锁内水位，不用竞争期间的未知值作为变化基线。"""
+        if self._before[1] is None:
+            self._before = (self._before[0], stamp)
+
     def changed(self, stamp):
         previous_source, previous_transcript = self._before
         source, transcript = stamp

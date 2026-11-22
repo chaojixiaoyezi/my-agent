@@ -2016,6 +2016,7 @@ def handle_client_notices(handler, server) -> None:
     def capture(store, thread_id, owner_agent):
         nonlocal watch
         watch = capture_notice_watch(store, thread_id, owner_agent)
+        return watch
 
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
     result = read_gateway_client_notices(
@@ -2510,8 +2511,7 @@ def read_gateway_client_notices(
     thread_id = str(getattr(thread, "thread_id", "") or "")
     if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
         return reset
-    if notice_watch is not None:
-        notice_watch(store, thread_id, owner_agent)
+    watch = notice_watch(store, thread_id, owner_agent) if notice_watch is not None else None
     permission_requests = _gateway_agent_permission_requests(
         owner_agent,
         thread,
@@ -2522,6 +2522,7 @@ def read_gateway_client_notices(
         thread_id=thread_id,
         after=event_after,
         stream_id=event_stream_id,
+        observe_stamp=watch.anchor_transcript if watch is not None else None,
     )
     activity = conversation_agent_activity(owner_agent, store, thread_id, display_thread=thread)
     activity_payload = activity.to_dict()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import select
 import shutil
 import socket
 import ssl
@@ -132,6 +133,69 @@ def test_60_parked_connections_release_four_original_workers(gateway):
         eventually(lambda: transport._deferred.counts() == (0, 0))
     print(f'parked=60 workers={len(transport._request_executor._threads)} resume_slots_full={transport.max_outstanding_requests}')
 
+
+
+@pytest.mark.parametrize("publish_during_arming", [False, True], ids=["quiet", "event-before-park"])
+def test_transcript_read_anchors_contended_notice_watch(gateway, monkeypatch, publish_during_arming):
+    from agent_py_agent.agent.conversation import background_transcript
+    from agent_py_agent.agent.gateway_parts import http_handlers, idle_notice_page
+
+    server, agent, client = gateway
+    thread = bind(agent, "session-a")
+    page = client.request_background_notices("session-a", after=0, cursor_thread_id=thread)
+    lock = background_transcript._background_transcript_lock(agent)
+    observed_contention = threading.Event()
+    observed_probe = threading.Event()
+    changes = []
+    peek = background_transcript.peek_background_transcript_stamp
+    changed = idle_notice_page._NoticeWatch.changed
+    activity = http_handlers.conversation_agent_activity
+
+    def observe_peek(owner, thread_id):
+        stamp = peek(owner, thread_id)
+        if owner is agent and thread_id == thread and stamp is None:
+            observed_contention.set()
+        return stamp
+
+    def observe_probe(watch, stamp):
+        result = changed(watch, stamp)
+        if watch._thread_id == thread:
+            changes.append(result)
+            observed_probe.set()
+        return result
+
+    published = []
+
+    def publish_after_transcript_read(*args, **kwargs):
+        if not published:
+            published.append(background_transcript.append_background_transcript_event(
+                agent, source=TranscriptSource(thread, "task-id", "request-id"),
+                kind="thinking_completed", phase="completed", block_id="arming", payload={"text": "armed"},
+            ))
+        return activity(*args, **kwargs)
+
+    monkeypatch.setattr(background_transcript, "peek_background_transcript_stamp", observe_peek)
+    monkeypatch.setattr(idle_notice_page._NoticeWatch, "changed", observe_probe)
+    if publish_during_arming:
+        monkeypatch.setattr(http_handlers, "conversation_agent_activity", publish_after_transcript_read)
+
+    with ExitStack() as stack:
+        # Force the actual nonblocking initial observation to return unknown, then let the real page read proceed.
+        with lock:
+            conn = begin(server, stack, "session-a", thread, stream=page["event_stream_id"])
+            assert observed_contention.wait(2)
+        assert observed_probe.wait(2)
+        if publish_during_arming:
+            assert changes[0] is True and len(published) == 1
+            status, result = finish(conn)
+            assert status == 200 and [row["seq"] for row in result["transcript_events"]] == published
+        else:
+            assert changes[0] is False
+            assert not select.select([conn], [], [], 0.15)[0]
+            message = append(agent, thread, "real wake")
+            status, result = finish(conn)
+            assert status == 200 and [row["message_id"] for row in result["notices"]] == [message.message_id]
+        eventually(lambda: server.server._deferred.counts() == (0, 0))
 
 
 def test_empty_thread_does_not_wake_when_other_thread_creates_shared_message_directory(gateway):
