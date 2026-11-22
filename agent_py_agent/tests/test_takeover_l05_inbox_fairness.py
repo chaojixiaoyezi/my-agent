@@ -16,7 +16,7 @@ from agent_py_agent.agent.gateway_parts.inbox_fairness import (
     reserve_gateway_inbox,
 )
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 
 
@@ -56,8 +56,10 @@ def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
 
     moved = accepted[0]
     moved.replace(paths.processing / moved.name)
-    release_gateway_inbox(paths, moved.stem)
-    release_gateway_inbox(paths, moved.stem)
+    worker_paths = GatewayPaths(**vars(paths))
+    assert worker_paths.inbox_policy is None
+    release_gateway_inbox(worker_paths, moved.stem)
+    release_gateway_inbox(worker_paths, moved.stem)
     assert write_gateway_request(paths, _payload("third", "owner-c")).exists()
 
 
@@ -140,7 +142,16 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
 
         with offer("original", "user-one") as response:
             assert response.status == 202 and json.load(response)["request_id"] == first
-        with offer("other-owner", "user-two") as response:
+        # 本地授权 token 始终是同一宿主 owner，正文 user_id 不能逃避子配额。
+        with pytest.raises(HTTPError) as spoofed:
+            offer("other-owner", "user-two")
+        with spoofed.value as response:
+            assert response.code == 503 and json.load(response)["bound"] == "owner_count"
+
+        original = paths.inbox / f"{first}.json"
+        original.replace(paths.processing / original.name)
+        release_gateway_inbox(GatewayPaths(**vars(paths)), first)
+        with offer("new", "user-one") as response:
             assert response.status == 202
     finally:
         server.stop()
