@@ -87,8 +87,9 @@ def test_gateway_background_deleted_thread_retires_sources_without_loop_error(tm
 
 
 def test_gateway_background_observation_sync_still_submits_queued_wake(tmp_path, monkeypatch, capsys):
-    from agent_py_agent.agent.conversation.observation_index import ObservationIndexIncomplete
+    from agent_py_agent.agent.conversation import observation_index
 
+    monkeypatch.setattr(observation_index, "_DISCOVER_ENTRIES_COUNT", 4)
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.get_or_create({"channel": "internal", "channel_conversation_id": "wake"})
     signal = store.wakes.raise_signal({"thread_id": thread.thread_id, "reason": "test"})
@@ -96,17 +97,17 @@ def test_gateway_background_observation_sync_still_submits_queued_wake(tmp_path,
         (store.storage.observations_dir / f"history-{index:02d}.jsonl").touch()
     supervisor, scheduler = _fix3_background_supervisor(store)
     monkeypatch.setattr(scheduler, "prepare_tick", lambda **_kwargs: None)
-    pending = store.observations._index.pending
+    page = store.observations.planning_pending_page
     partial = []
 
     def indexed(*args, **kwargs):
         try:
-            return pending(*args, **kwargs)
-        except ObservationIndexIncomplete:
+            return page(*args, **kwargs)
+        except observation_index.ObservationIndexIncomplete:
             partial.append(True)
             raise
 
-    monkeypatch.setattr(store.observations._index, "pending", indexed)
+    monkeypatch.setattr(store.observations, "planning_pending_page", indexed)
     submitted = []
     supervisor._submit_thread_candidates = lambda candidates, **_kwargs: submitted.extend(candidates)
     supervisor._submit_ready_thread_ticks()
@@ -114,9 +115,9 @@ def test_gateway_background_observation_sync_still_submits_queued_wake(tmp_path,
     assert store.wakes.pending_one(signal.wake_signal_id) is not None
     for _ in range(10):
         try:
-            assert indexed(20) == []
+            assert store.observations.unhandled_requiring_main(limit=20) == []
             break
-        except ObservationIndexIncomplete:
+        except observation_index.ObservationIndexIncomplete:
             continue
     else:
         pytest.fail("索引分片游标未能推进完成")
@@ -762,8 +763,11 @@ def test_background_continuation_separates_owner_cwd_from_run_archive(tmp_path, 
         str(expected_cwd.resolve())
     ]
     assert params.task_attributes["run_workspace"]["task_root"] == str(task_root.resolve())
+    assert params.task_attributes[CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR] is explicit_cwd
     boundary = write_boundary_with_runtime_ledger(agent, params)
-    assert boundary["execution_cwd"] == str(expected_cwd.resolve())
+    # 恢复后的工具边界只在未显式选定 cwd 时使用已存在的任务目录。
+    tool_cwd = project_root if explicit_cwd else task_root
+    assert boundary["execution_cwd"] == str(tool_cwd.resolve())
     agent._current_run_params = params
     try:
         assert _primary_workspace_root(agent) == expected_cwd.resolve()
