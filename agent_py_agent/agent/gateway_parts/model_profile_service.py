@@ -199,7 +199,7 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             details={key: failure[key] for key in ('effect_outcome', 'provider_code') if key in failure})
     except BlockingIOError:
         return ConversationControlResult("model", False, "模型元数据繁忙，请先读回本窗口的模型列表并核对选择版本。",
-            error_code="MODEL_METADATA_BUSY", delivery_status="unknown", details={"effect_outcome": "unknown"})
+            error_code="MODEL_METADATA_BUSY", details={"effect_outcome": "unknown"})
     except (ModelProfileError, GroupAuthorizationError) as exc:
         return ConversationControlResult("model", False, str(exc))
     except Exception:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
