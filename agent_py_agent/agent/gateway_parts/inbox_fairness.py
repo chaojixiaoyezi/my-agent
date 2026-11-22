@@ -169,7 +169,10 @@ def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
 
 
 @contextmanager
-def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS):
+def _connect(
+    paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS,
+    respect_request_deadline: bool = True,
+):
     from ..common.json_io import check_io_deadline
     from ..io.readonly_sqlite import _projection_directory, _regular_identity
     from .io import _armed_request_deadline
@@ -186,7 +189,7 @@ def _connect(paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER
 
         ensure_private_dir(path.parent)
     deadline = time.monotonic() + wait
-    armed = _armed_request_deadline()
+    armed = _armed_request_deadline() if respect_request_deadline else None
     if armed is not None:
         deadline = min(deadline, armed.deadline)
     for _ in range(2):
@@ -291,28 +294,43 @@ def _admit(paths, policy, request_id, owner, size, source):
     with _PROCESS_IDENTITY_LOCK:
         started = _identity(pid)
     ticket = uuid.uuid4().hex
+    stale = None
     with _connect(paths, create=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        prior = conn.execute("SELECT owner, size, source FROM inbox_reservations WHERE request_id=?",
+        prior = conn.execute("SELECT owner, size, source, ticket FROM inbox_reservations WHERE request_id=?",
                              (request_id,)).fetchone()
         if prior is not None:
-            if prior != (owner, size, source):
-                raise DataCorruptionError("gateway inbox reservation identity or payload size mismatch")
-            # 幂等重试接过同一额度；旧调用的迟到撤销通过 ticket CAS 失效。
-            conn.execute("""
-                UPDATE inbox_reservations SET ticket=?, pid=?, process_start=?, probe_at=? WHERE request_id=?
-            """, (ticket, pid, started, time.time() + _PROBE_DELAY, request_id))
-            return ticket
+            old_owner, old_size, old_source, previous_ticket = prior
+            if (old_owner, old_source) != (owner, source):
+                raise DataCorruptionError("gateway inbox reservation owner or source mismatch")
+            if old_size == size:
+                # 幂等重试接过同一额度；旧调用的迟到撤销通过 ticket CAS 失效。
+                conn.execute("""
+                    UPDATE inbox_reservations SET ticket=?, pid=?, process_start=?, probe_at=? WHERE request_id=?
+                """, (ticket, pid, started, time.time() + _PROBE_DELAY, request_id))
+                return ticket
+            with _ABORTED_TICKETS_LOCK:
+                aborted = previous_ticket in _ABORTED_TICKETS
+            if not aborted or _reservation_has_authority(paths, request_id, source):
+                raise DataCorruptionError("gateway inbox reservation payload size mismatch")
+            # 原 T 内，旧调用明确未形成承诺。新准备时间会改变编码字节，按实际新请求重新准入。
+            conn.execute("DELETE FROM inbox_reservations WHERE request_id=? AND ticket=?",
+                         (request_id, previous_ticket))
+            stale = previous_ticket
         refusal = _forbidden(policy, conn, owner, size)
         if refusal is not None:
             raise refusal
         conn.execute("INSERT INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                      (request_id, ticket, owner, size, source, pid, started, time.time() + _PROBE_DELAY))
+    if stale is not None:
+        with _ABORTED_TICKETS_LOCK:
+            _ABORTED_TICKETS.pop(stale, None)
     return ticket
 
 
 def _remove(paths, request_id: str, ticket: str | None = None) -> None:
-    with _connect(paths, wait=_LEDGER_RETURN_WAIT_SECONDS) as conn:
+    # 只有已经证明首次承诺未发生的撤销使用独立短预算，避免请求截止已过而永远不还额。
+    with _connect(paths, wait=_LEDGER_RETURN_WAIT_SECONDS, respect_request_deadline=ticket is None) as conn:
         if conn is None:
             return
         if ticket is None:
@@ -360,6 +378,16 @@ def _receipt_path(paths, request_id):
 def _has_source(paths, request_id, source):
     path = _receipt_path(paths, request_id) if source == "receipt" else paths.inbox / f"{request_id}.json"
     return _is_regular(path)
+
+
+def _reservation_has_authority(paths, request_id, source):
+    name = f"{request_id}.json"
+    return (
+        _has_source(paths, request_id, source)
+        or _is_regular(paths.inbox / name)
+        or _is_regular(paths.processing / name)
+        or _is_regular(paths.terminal / name)
+    )
 
 
 def _remember_aborted(ticket: str) -> None:
@@ -458,7 +486,7 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
         yield
     except BaseException:
         try:
-            absent = not _has_source(paths, request_id, source)
+            absent = not _reservation_has_authority(paths, request_id, source)
         except OSError:
             absent = False  # 读不明不等于已确认未提交。
         if absent:

@@ -266,3 +266,43 @@ def test_accepted_requeue_counts_as_stock_without_being_rejected(tmp_path):
         pending.replace(paths.processing / pending.name)
         release_gateway_inbox(paths, pending.stem)
     assert write_gateway_request(paths, _payload("should-wait", "owner")).exists()
+
+
+def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+
+    def lock_busy(*args):
+        raise BlockingIOError("synthetic resource busy during refund")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox_fairness, "_remove", lock_busy)
+        with pytest.raises(RuntimeError, match="receipt not published"):
+            with reserve_gateway_inbox(paths, _payload("stable", "owner", "old"), source="receipt"):
+                raise RuntimeError("receipt not published")
+    fresh = _payload("stable", "owner", "new payload with a different size")
+    with reserve_gateway_inbox(paths, fresh, source="receipt"):
+        scope = paths.root / "input_receipts" / "stable.json"
+        scope.write_text("present", encoding="utf-8")
+    with inbox_fairness._connect(paths) as conn:
+        state = conn.execute("SELECT units, bytes FROM inbox_usage WHERE scope=''").fetchone()
+    assert state == (1, inbox_fairness._request_bytes(fresh))
+    with pytest.raises(GatewayInboxRefused):
+        write_gateway_request(paths, _payload("another", "owner"))
+
+
+def test_precommit_refund_still_runs_after_the_outer_http_budget_expires(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts import io
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError, match="deadline during first write"):
+            with reserve_gateway_inbox(paths, _payload("expired", "owner"), source="request"):
+                patch.setattr(io, "_armed_request_deadline", lambda: SimpleNamespace(deadline=0.0))
+                raise RuntimeError("deadline during first write")
+    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
