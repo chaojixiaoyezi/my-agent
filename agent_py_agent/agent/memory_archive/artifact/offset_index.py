@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import io
 import json
 import logging
 import os
@@ -38,6 +39,8 @@ ARTIFACT_OFFSET_MAX_CANDIDATES = 512
 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES = 8 * 1024 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT = 32
 ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES = 256 * 1024
+_ARTIFACT_OFFSET_MAX_COLD_APPEND_LINKS = 4096
+_ARTIFACT_OFFSET_UINT32_MAX = (1 << 32) - 1
 ARTIFACT_OFFSET_APPEND_WITNESS_BYTES = 16 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_FILE = ".index-append-generation.json"
 _BUCKET_COUNT = 256
@@ -109,15 +112,7 @@ class _ReferenceBucket:
     chunks: list[_ReferenceChunk] = field(default_factory=list)
     pending: array | None = None
 
-    def add(self, digest: int, number: int, *, ordered: bool) -> None:
-        if ordered:
-            if not self.chunks or len(self.chunks[-1].hashes) >= _REFERENCE_CHUNK_ITEMS:
-                self.chunks.append(_ReferenceChunk(array("H"), array("I")))
-            tail = self.chunks[-1]
-            position = bisect.bisect_right(tail.hashes, digest)
-            tail.hashes.insert(position, digest)
-            tail.numbers.insert(position, number)
-            return
+    def add(self, digest: int, number: int) -> None:
         if self.pending is None:
             self.pending = array("Q")
         self.pending.append((digest << 32) | number)
@@ -176,6 +171,60 @@ class _OffsetTable:
                 + sum(bucket.allocated_bytes() for bucket in self.buckets))
 
 
+def append_links(open_witness, before, after):
+    """只接受从精确起始代次到目标代次的连续宿主见证。"""
+    if before == after:
+        return ()
+    if open_witness is None or before[:2] != after[:2] or before[2] >= after[2]:
+        return None
+    try:
+        with open_witness() as witness:
+            links = read_append_witness(witness)
+    except OSError:
+        return None
+    selected = []
+    cursor = before
+    for link in links:
+        if link[0] == cursor:
+            selected.append(link)
+            cursor = link[1]
+            if cursor == after:
+                return tuple(selected)
+    return None
+
+
+class _ColdRead:
+    """冷扫每隔固定字节获取见证，避免增长期间滚动见证覆盖起始代次。"""
+
+    def __init__(self, handle, version, open_witness):
+        self.handle = handle
+        self.version = version
+        self.open_witness = open_witness
+        self.links = []
+        self.remaining = ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
+        self.start_size = version[2]
+
+    def read(self, size):
+        raw = self.handle.read(size)
+        self.remaining -= len(raw)
+        if self.remaining <= 0:
+            self.checkpoint()
+            self.remaining = ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
+        return raw
+
+    def checkpoint(self):
+        current = index_generation(os.fstat(self.handle.fileno()))
+        links = append_links(self.open_witness, self.version, current)
+        if links is not None:
+            if (len(self.links) + len(links) > _ARTIFACT_OFFSET_MAX_COLD_APPEND_LINKS
+                    or current[2] - self.start_size > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES):
+                raise _Unindexable("cold projection append catch-up budget exceeded")
+            self.links.extend(links)
+            self.version = current
+        return current == self.version
+
+
+
 class ArtifactOffsetIndexes:
     def __init__(self, fields: tuple[str, ...], decode: Callable[[str], Any], *,
                  scope_fields: tuple[str, ...] = ()) -> None:
@@ -200,12 +249,33 @@ class ArtifactOffsetIndexes:
         # 调用方提供的观察须来自本 FD；结束时仍独立核验完整代次。
         version = index_generation(source_stat if source_stat is not None else os.fstat(handle.fileno()))
         table = self._tables.get(key)
-        if table is None or table.generation != version:
+        if table is None:
             self._schedule(key, version, open_again, open_witness)
             return None
+        links = ()
+        if table.generation != version:
+            links = (append_links(open_witness, table.generation, version)
+                     if table.aligned_end and version[2] - table.generation[2]
+                     <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES else None)
+            if links is None or len(links) >= ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT // 2:
+                self._schedule(key, version, open_again, open_witness)
+            if links is None:
+                return None
         try:
             rows = self._read_hits(table, handle, literal_ref, offset)
-            if index_generation(os.fstat(handle.fileno())) != version:
+            if links:
+                for start, raw in self._verified_suffix(handle, links):
+                    if start >= offset:
+                        row = self.decode(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"))
+                        if isinstance(row, dict) and literal_ref in self._references(row):
+                            rows.append(row)
+                            if len(rows) > ARTIFACT_OFFSET_MAX_CANDIDATES:
+                                raise _LookupBudgetExceeded
+            current = index_generation(os.fstat(handle.fileno()))
+            # 读取可在线性化点 version 返回，后续增长必须为已见证追加。
+            if current != version and (
+                not table.aligned_end or append_links(open_witness, version, current) is None
+            ):
                 return None
         except _LookupBudgetExceeded:
             if incomplete is not None:
@@ -325,20 +395,24 @@ class ArtifactOffsetIndexes:
                 reserved = True
                 previous = self._tables.get(key)
             with open_again() as handle:
-                if index_generation(os.fstat(handle.fileno())) != version:
-                    return
+                version = index_generation(os.fstat(handle.fileno()))
                 table = self._append_projection(handle, version, previous, open_witness)
+                certified = version
                 if table is None:
-                    handle.seek(0)
-                    table = self._scan(handle, version)
-                if index_generation(os.fstat(handle.fileno())) != version:
-                    return
+                    source = _ColdRead(handle, version, open_witness)
+                    table = self._scan(source, version)
+                    if not source.checkpoint() or (source.links and not table.aligned_end):
+                        return
+                    self._extend_table(table, handle, source.links)
+                    certified = source.version
             table.cost = table.allocated_bytes()
             if table.cost > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
                 raise _Unindexable("allocated projection exceeds per-table byte budget")
             previous = None
             with open_again() as current:
-                if index_generation(os.fstat(current.fileno())) != version:
+                actual = index_generation(os.fstat(current.fileno()))
+                if (not table.aligned_end and actual != certified
+                        or append_links(open_witness, certified, actual) is None):
                     return
             with self._lock:
                 self._discard_table_locked(key)
@@ -374,35 +448,45 @@ class ArtifactOffsetIndexes:
                 or version[2] > ARTIFACT_OFFSET_MAX_SOURCE_BYTES
                 or table.generation[:2] != version[:2] or table.generation[2] >= version[2]):
             return None
-        try:
-            with open_witness() as witness:
-                links = read_append_witness(witness)
-        except OSError:
-            return None
-        suffix = []
-        cursor = table.generation
-        for before, after, digest in links:
-            if before == cursor:
-                suffix.append((after, digest))
-                cursor = after
-        if not suffix or cursor != version:
+        links = append_links(open_witness, table.generation, version)
+        if not links or version[2] - table.generation[2] > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
             return None
         projected = _OffsetTable(
-            version, array("I", table.rows), array("I", table.lengths), bytearray(table.digests),
+            table.generation, array("I", table.rows), array("I", table.lengths), bytearray(table.digests),
             [bucket.copy() for bucket in table.buckets], table.cost,
         )
-        offset = table.generation[2]
-        handle.seek(offset)
-        for after, digest in suffix:
-            size = after[2] - offset
-            if not 0 < size <= ARTIFACT_OFFSET_MAX_LINE_BYTES:
-                return None
-            raw = handle.read(size)
-            if hashlib.sha256(raw).hexdigest() != digest or not raw.endswith(b"\n"):
-                return None
-            self._index_line(projected, raw, offset, sorted_buckets=True)
-            offset = after[2]
+        self._extend_table(projected, handle, links)
         return projected
+
+    @staticmethod
+    def _verified_suffix(handle, links):
+        if not links:
+            return
+        handle.seek(links[0][0][2])
+        for before, after, digest in links:
+            size = after[2] - before[2]
+            if not 0 < size <= ARTIFACT_OFFSET_MAX_LINE_BYTES:
+                raise _Unindexable("append row exceeds projection byte budget")
+            raw = handle.read(size)
+            if not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != digest:
+                raise _Unindexable("append row digest or boundary mismatch")
+            for offset, line in _raw_index_rows(io.BytesIO(raw), size):
+                yield before[2] + offset, line
+
+    def _extend_table(self, table, handle, links) -> None:
+        if not links:
+            return
+        # 尾增量成桶后再排序，避免每条 append 在旧排序块内搬移历史数据。
+        next_measurement = links[0][0][2] + 512 * 1024
+        for offset, raw in self._verified_suffix(handle, links):
+            self._index_line(table, raw, offset)
+            if offset >= next_measurement:
+                if table.allocated_bytes() > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES:
+                    raise _Unindexable("append construction array budget exceeded")
+                next_measurement = offset + 512 * 1024
+        for bucket in table.buckets:
+            bucket.seal()
+        table.generation = links[-1][1]
 
     def _scan(self, handle, version: tuple) -> _OffsetTable:
         end = version[2]
@@ -424,7 +508,7 @@ class ArtifactOffsetIndexes:
             bucket.seal()
         return table
 
-    def _index_line(self, table: _OffsetTable, raw: bytes, offset: int, *, sorted_buckets: bool = False) -> None:
+    def _index_line(self, table: _OffsetTable, raw: bytes, offset: int) -> None:
         body = raw.removesuffix(b"\n").removesuffix(b"\r")
         row = self.decode(body.decode("utf-8"))
         if not isinstance(row, dict):
@@ -436,12 +520,14 @@ class ArtifactOffsetIndexes:
         if table.cost > ARTIFACT_OFFSET_MAX_TABLE_BYTES:
             raise _Unindexable("projection byte budget exceeded")
         number = len(table.rows)
+        if not 0 <= offset < offset + len(raw) <= min(ARTIFACT_OFFSET_MAX_SOURCE_BYTES, _ARTIFACT_OFFSET_UINT32_MAX):
+            raise _Unindexable("index row exceeds projection offset range")
         table.rows.append(offset)
         table.lengths.append(len(raw))
         table.digests.extend(hashlib.sha256(raw).digest())
         for ref in refs:
             digest = _ref_hash(ref)
-            table.buckets[digest >> 24].add(digest & _BUCKET_HASH_MASK, number, ordered=sorted_buckets)
+            table.buckets[digest >> 24].add(digest & _BUCKET_HASH_MASK, number)
 
     def _references(self, row: dict) -> set[str]:
         return ({str(row.get(name) or "") for name in self.fields}
