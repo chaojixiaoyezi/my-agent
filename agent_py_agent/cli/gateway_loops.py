@@ -33,6 +33,7 @@ from ..agent.common import hot_json
 from ..agent.common.fast_dataclass import fast_frozen, fast_replace
 from ..agent.common.fast_time import utc_now_iso
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
+from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout
 from ..agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -255,7 +256,7 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
         # 清扫线程寿命跟派发循环绑定：派发循环无论正常停止还是异常退出，都只停清扫线程，不替别的循环置全局停止。
         sweeper_stop = threading.Event()
         sweeper_thread = _start_lock_sidecar_sweeper(context, paths, sweeper_stop)
-        # 维护车道同样随派发循环起停：启动后终态投影、输入对账等五个维护段不再占派发线程。
+        # 维护车道随派发循环起停：启动后终态投影、输入对账和历史修复等维护段不再占派发线程。
         lanes = _start_dispatcher_maintenance_lanes(dispatcher)
         stage = "gateway_request_loop.run"
         try:
@@ -377,11 +378,12 @@ def _note_loop_tick_error(site: _LoopSite, exc: BaseException, backoff: LoopErro
         _print_gateway_loop_error(site.context, site.worker_id, exc)
 
 
-# 派发 tick 里五个段的落点：计数都在 loop "dispatcher" 下，打印各以自己的 worker_id 出现。
+# 派发维护段的落点：计数都在 loop "dispatcher" 下，打印各以自己的 worker_id 出现。
 _DISPATCH_SEGMENT_SITE = _LoopSite("dispatcher", "gateway_request_dispatch.iteration", "dispatcher")
 _RECOVERY_SITE = _LoopSite("dispatcher", "gateway_request_recovery.iteration", "recovery")
 _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "closing-deadline")
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
+_HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
 _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS = 3600.0
@@ -398,9 +400,7 @@ _LOCK_SIDECAR_CLEANUP_SITE = _LoopSite(
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
-# Count0 短工位在没有可运行片时尽快归还线程；其它执行池沿各自原空闲策略。
-_GATEWAY_RUNNABLE_IDLE_SECONDS = 0.25
-# 派发循环停止后等待五个维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
+# 派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
 _MAINTENANCE_LANE_JOIN_SECONDS = 2.0
 # 未到宽限的孤儿锁候选到龄时提前开下一轮清扫，但两轮之间至少隔这么多秒，避免候选接连到龄时整目录反复重扫。
 _LOCK_SIDECAR_REVISIT_MIN_GAP_SECONDS = 60.0
@@ -665,19 +665,18 @@ class _GatewayViewMaintenance:
             _print_gateway_loop_error("gateway_read_views.refresh", "gateway", exc)
         if stop_event.is_set():
             return
-        try:
-            from ..agent.gateway_parts.request_context import maintain_gateway_history_repairs
-
-            _commit_gateway_background(
-                self.control,
-                lambda: maintain_gateway_history_repairs(limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT),
-                owner="local/main", watermark="gateway_history_repairs",
-            )
-        except BackgroundCommitRefused:
+        if self.coordinated:
+            try:
+                _commit_gateway_background(
+                    self.control, _maintain_gateway_history_repairs,
+                    owner="local/main", watermark=_HISTORY_REPAIR_SITE.context,
+                )
+            except BackgroundCommitRefused:
+                pass
+            except Exception as exc:
+                _print_gateway_loop_error(_HISTORY_REPAIR_SITE.context, "gateway", exc)
             return
-        except Exception as exc:
-            _print_gateway_loop_error("gateway_history_repairs.tick", "gateway", exc)
-        if self.home is None or self.coordinated:
+        if self.home is None:
             return
         try:
             self._tick_owner(stop_event)
@@ -781,17 +780,28 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
     return thread
 
 
+def _maintain_gateway_history_repairs() -> None:
+    from ..agent.gateway_parts.request_context import (
+        gateway_history_repairs_due,
+        maintain_gateway_history_repairs,
+    )
+
+    if gateway_history_repairs_due():
+        maintain_gateway_history_repairs(limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT)
+
+
 # LLM: 60-TUI 0.1：closing 催收、控制回执退役、恢复、终态投影与输入对账原先串行跑在派发线程上，任何一段被锁、慢盘或积压
 #   拖住，派发就停在那一段里。生产派发循环给每段起一个车道线程：仍走 _run_segment 的记账、退避、慢日志与后台提交门，下次到期
 #   从本段实际结束时刻起算，一段卡住只拖它自己；车道运行期间派发 tick 不再执行任何维护段。跳过构造器的测试替身没有车道，
 #   直接调 tick 的用例不启动车道，维护段仍在 tick 内按原顺序内联。
-# 类用途: 派发者维护段的独立车道：启动后接管五个维护段，随派发循环停止有界回收。
+# 类用途: 派发者维护段的独立车道：启动后接管维护段，随派发循环停止有界回收。
 class _DispatcherMaintenanceLanes:
     # 函数用途: 绑定派发者；车道线程在 start 时才创建。
     def __init__(self, dispatcher: _RequestDispatcher) -> None:
         self._dispatcher = dispatcher
         self._stop = threading.Event()
         self._threads: tuple[threading.Thread, ...] = ()
+        self._history_wake = threading.Event()
         self.running = False
 
     # 函数用途: 为每个维护段启动一个车道线程；任一线程起不来就撤回已起的车道并上抛，维护段留在 tick 内联执行。
@@ -803,6 +813,7 @@ class _DispatcherMaintenanceLanes:
             (_RECOVERY_SITE, dispatcher._recovery_lane_step),
             (_PROJECTION_SITE, dispatcher._projection_lane_step),
             (_RECONCILE_SITE, dispatcher._reconcile_lane_step),
+            (_HISTORY_REPAIR_SITE, dispatcher._history_repair_lane_step),
         )
         started: list[threading.Thread] = []
         self.running = True
@@ -823,23 +834,52 @@ class _DispatcherMaintenanceLanes:
     #   两步之间至少隔一个派发轮询间隔，绝不空转。
     # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
     def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
+        from ..agent.gateway_parts.request_event_hub import hub_for_paths
+
+        history = site is _HISTORY_REPAIR_SITE
+        unregister = None
+        if history:
+            from ..agent.gateway_parts.request_context import register_history_repair_waker
+
+            unregister = register_history_repair_waker(self._history_wake.set)
+        topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
+        hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
+        signal = hub.signal((topic,)) if hub is not None else None
         backoff = LoopErrorBackoff()
-        while not self._stop.is_set():
-            poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
-            try:
-                wait = step()
-            except BackgroundCommitRefused:
-                wait = poll
-            except Exception as exc:
-                _note_loop_tick_error(site, exc, backoff)
-                wait = _wait_after_loop_error(backoff, poll)
-            else:
-                backoff.record_success()
-            self._stop.wait(max(poll, float(wait)))
+        poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+        try:
+            while not self._stop.is_set():
+                if history:
+                    self._history_wake.clear()
+                earliest = time.monotonic() + poll
+                try:
+                    wait = step()
+                except BackgroundCommitRefused:
+                    wait = poll
+                except Exception as exc:
+                    _note_loop_tick_error(site, exc, backoff)
+                    wait = _wait_after_loop_error(backoff, poll)
+                else:
+                    backoff.record_success()
+                wait = max(poll, float(wait))
+                if unregister is not None:
+                    self._history_wake.wait(wait)
+                elif signal is not None:
+                    signal.wait(wait, self._stop)
+                else:
+                    self._stop.wait(wait)
+                # 通知可提前于周期对账。持续通知仍须给前台留出最小片间隙。
+                self._stop.wait(max(0.0, earliest - time.monotonic()))
+        finally:
+            if signal is not None:
+                signal.close()
+            if unregister is not None:
+                unregister()
 
     # 函数用途: 通知全部车道停止并在总预算内等待退出；仍卡在段内的守护线程，其后续提交仍受后台关停门约束。
     def stop(self, timeout: float) -> None:
         self._stop.set()
+        self._history_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -862,7 +902,7 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
 # LLM: 复用原执行池/分页恢复/公平扫描；C的实际gate、claim、线程和P6观察只来自本代组合根，Count0不创建MP来源。
 # 类用途: 把原队列交给同一基础Agent执行，并独立修复历史投影；不持文件门等待线程。
 def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
-    """按进程可用 CPU 和原逻辑额度派生物理额度，留出不同 owner 的运行机会。"""
+    """按可用 CPU 和原准入额度派生短业务片容量，空席由多个 owner 轮转借用。"""
     process_cpu_count = getattr(os, "process_cpu_count", None)
     available = process_cpu_count() if process_cpu_count is not None else None
     if available is None and hasattr(os, "sched_getaffinity"):
@@ -871,7 +911,7 @@ def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
         except OSError:
             available = None
     running = min(limits.global_inflight, max(2, available or os.cpu_count() or 1))
-    return running, min(limits.user_inflight, max(1, running - 1))
+    return running, min(limits.user_inflight, running)
 
 
 class _RequestDispatcher:
@@ -900,28 +940,48 @@ class _RequestDispatcher:
                              if self._drain_runtime is not None else None)
         self._continuations = None
         self._ready_executor = None
+        idle_timeout = gateway_worker_idle_timeout(self.bootstrap_agent.config)
         if (self._drain_runtime is None and getattr(context, "control_plane", None) is None
                 and not int(getattr(context, "coordinator_worker_count", 0) or 0)):
+            from ..agent.agent_core.tool_loop.tool_wait_input import ToolWaitGroup
             from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
+            from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
+
+            def subscribe_parked(claim, parked, wake):
+                close_cancel = subscribe_request_wake(paths, claim.request_id, wake, kinds=("cancel",))
+                if not isinstance(parked, ToolWaitGroup):
+                    return close_cancel
+                close_input = subscribe_request_wake(paths, claim.request_id, parked.hint_input, kinds=("input",))
+
+                def close():
+                    try:
+                        close_input()
+                    finally:
+                        close_cancel()
+
+                return close
 
             running, owner_running = _runnable_gateway_worker_limits(self.limits)
+            ready_running = min(running, 4)
             self._executor = DurableDaemonThreadPoolExecutor(
                 max_workers=running, thread_name_prefix="gw-exec",
-                idle_timeout_seconds=_GATEWAY_RUNNABLE_IDLE_SECONDS,
+                idle_timeout_seconds=idle_timeout,
             )
-            # 只承载已暂停模型的就绪、停止与超时探测；工具与 PTY 继续占原执行工位。
+            # 探针检查原领取、启动模型并确认物理退出，不占业务执行位。
             self._ready_executor = DurableDaemonThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="gw-ready",
-                idle_timeout_seconds=_GATEWAY_RUNNABLE_IDLE_SECONDS,
+                max_workers=ready_running, thread_name_prefix="gw-ready",
+                idle_timeout_seconds=idle_timeout,
             )
             self._continuations = GatewayRequestContinuations(
                 self._executor, max_running=running, max_owner_running=owner_running,
-                ready_executor=self._ready_executor,
+                ready_executor=self._ready_executor, max_ready_running=ready_running,
+                subscribe_parked=subscribe_parked,
             )
         else:
             self._executor = DurableDaemonThreadPoolExecutor(
                 max_workers=self.limits.global_inflight, thread_name_prefix="gw-exec",
                 initializer=self._drain_group.remember_current_thread if self._drain_group is not None else None,
+                idle_timeout_seconds=idle_timeout,
             )
             if self._drain_group is not None:
                 self._drain_group.bind_executor(self._executor)
@@ -1038,7 +1098,7 @@ class _RequestDispatcher:
         return _commit_gateway_background(control, operation, owner="local/main", watermark=watermark)
 
     def _run_maintenance_segments(self):
-        # 维护车道运行中：五个维护段已由各自车道执行，派发 tick 不再内联任何维护段。
+        # 维护车道运行中：维护段由各自车道执行，派发 tick 不再内联任何维护段。
         lanes = self.__dict__.get("maintenance_lanes")
         if lanes is not None and lanes.running:
             return
@@ -1104,6 +1164,11 @@ class _RequestDispatcher:
         delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff,
                                   lambda: self._reconcile_inputs_once(yield_to_dispatch=False), lane=True)
         return max(0.75, delay)
+
+    def _history_repair_lane_step(self) -> float:
+        backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())
+        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, _maintain_gateway_history_repairs, lane=True)
+        return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
 
     # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
     # 函数用途: 在进入下一维护段前重置单段卡死超时预算。
