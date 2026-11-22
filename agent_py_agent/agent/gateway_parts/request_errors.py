@@ -33,6 +33,10 @@ class ConversationPersistenceError(RuntimeError):
     error_code = "CONVERSATION_PERSISTENCE_UNAVAILABLE"
 
 
+class GatewayHistoryRecoveryProofUnavailable(ConversationPersistenceError):
+    error_code = "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE"
+
+
 # LLM: 只在已运行模型/工具的同轮重载里使用：历史修复每片都有推进但到时限仍未追平。错误码不变；
 #   user_message 是固定公开文案（不含路径/异常正文），告诉用户已做的工作保留、下一条消息会先完成整理。
 # 类用途: 区分“仍在推进的历史整理”与真正读写失败，让界面给出可行动的继续提示而不是空回复。

@@ -1542,6 +1542,13 @@ def _active_turn_recovery_marker(
     epoch = fresh.get("lease_epoch")
     if dead_attempt_id and type(epoch) is int and epoch > 0:
         marker["dead_lease_epoch"] = epoch
+    authority = fresh.get("runtime_authority")
+    if isinstance(authority, dict) and authority.get("gateway_execution_attempt_id") != dead_attempt_id:
+        from .request_binding import gateway_runtime_recovery_predecessor
+
+        predecessor = gateway_runtime_recovery_predecessor(fresh, request_id)
+        if predecessor and predecessor["execution_attempt_id"] == authority.get("gateway_execution_attempt_id"):
+            marker["runtime_predecessor"] = predecessor
     first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
     if first_failed_at:
         marker["provider_first_failed_at"] = first_failed_at
@@ -2443,22 +2450,25 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             and recovery.get("cause") in ("provider_transient_resume", "gateway_restart",
                                          GATEWAY_SAFE_RESTART_CAUSE, "processing_lease_expired")
             and fresh.get("runtime_authority") is not None):
-        from .request_binding import gateway_runtime_authority
+        from .request_binding import gateway_runtime_authority, gateway_runtime_recovery_predecessor
+        from .request_errors import (
+            ConversationPersistenceError,
+            GatewayHistoryRecoveryProofUnavailable,
+        )
 
-        authority = gateway_runtime_authority(fresh, claim.request_id)
-        predecessor_attempt = recovery.get("dead_execution_attempt_id")
-        predecessor_epoch = recovery.get("dead_lease_epoch")
-        if recovery.get("cause") == "provider_transient_resume":
-            predecessor = _provider_recovery_pin_execution(fresh)
-            if predecessor is None or predecessor["execution_attempt_id"] != predecessor_attempt:
-                raise DataCorruptionError("provider resume lost its original execution binding")
-            predecessor_epoch = predecessor["lease_epoch"]
-        if (recovery.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
-                or recovery.get("request_id") != claim.request_id
-                or type(predecessor_epoch) is not int or not 0 < predecessor_epoch < claim.lease_epoch
-                or authority["gateway_execution_attempt_id"] != predecessor_attempt
-                or conversation_store is None or fresh.get("conversation_claim") is None):
-            raise DataCorruptionError("active turn recovery lost its original execution or conversation binding")
+        try:
+            authority = gateway_runtime_authority(fresh, claim.request_id)
+        except ConversationPersistenceError as error:
+            raise GatewayHistoryRecoveryProofUnavailable(str(error)) from error
+        predecessor = gateway_runtime_recovery_predecessor(fresh, claim.request_id)
+        binding = fresh.get("conversation_claim")
+        if (not predecessor or predecessor["lease_epoch"] >= claim.lease_epoch
+                or authority["gateway_execution_attempt_id"] != predecessor["execution_attempt_id"]
+                or conversation_store is None or not isinstance(binding, dict)
+                or binding.get("schema_version") != "gateway_conversation_claim.v1"
+                or binding.get("request_id") != claim.request_id or binding.get("task_id") != f"gateway:{claim.request_id}"
+                or not isinstance(binding.get("thread_id"), str) or not binding["thread_id"].strip()):
+            raise GatewayHistoryRecoveryProofUnavailable("原回合的执行代次、运行身份或会话绑定无法核对。")
         # 历史准备尚未创建新的 RuntimeDB 执行，只更换运输租约。保留原运行和原线程见证。
         retain_recovery_authority = preserve_pin_identity = True
     if conversation_store is not None:

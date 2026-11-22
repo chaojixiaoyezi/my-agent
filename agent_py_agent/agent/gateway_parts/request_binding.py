@@ -46,6 +46,7 @@ from .paths import (
 from .recovery import _ACTIVE_TURN_RECOVERY_SCHEMA
 from .request_errors import (
     ConversationPersistenceError,
+    GatewayHistoryRecoveryProofUnavailable,
 )
 
 if TYPE_CHECKING:
@@ -169,7 +170,7 @@ class GatewayTaskBindingWriter:
     # LLM: Publish the exact request/thread lane before acquiring its recoverable claim. This
     # write-ahead binding lets the sole terminalizer release it even after a crash before execution.
     # 函数用途: 先保存请求的执行车道归属，避免进程中断后留下无法释放的租约。
-    def bind_conversation_claim(self, thread_id: str) -> bool:
+    def bind_conversation_claim(self, thread_id: str, *, legacy_dead_epoch: int | None = None) -> bool:
         if not self.request_id or not thread_id:
             raise ValueError("执行车道必须绑定 request_id 与 thread_id")
         binding = {
@@ -188,13 +189,22 @@ class GatewayTaskBindingWriter:
                 previous = current.get("conversation_claim")
                 if previous is not None and previous != binding:
                     raise ConversationPersistenceError("恢复执行车道与原请求绑定不一致")
-                return {**current, "conversation_claim": binding}
+                updates = {"conversation_claim": binding}
+                if legacy_dead_epoch is not None:
+                    if any(current.get(key) != self.request.get(key) for key in (
+                            "active_turn_recovery", "runtime_authority", "lease_epoch")):
+                        raise ConversationPersistenceError("恢复证明的原始请求已变化，请核对原请求后恢复。")
+                    updates["active_turn_recovery"] = {**current["active_turn_recovery"],
+                                                       "dead_lease_epoch": legacy_dead_epoch}
+                return {**current, **updates}
 
-            update_json_file_atomic(
+            saved = update_json_file_atomic(
                 self.request_path, update, require_existing=True,
             )
             if isinstance(self.request, dict):
                 self.request["conversation_claim"] = dict(binding)
+                if legacy_dead_epoch is not None:
+                    self.request["active_turn_recovery"] = saved["active_turn_recovery"]
             return True
 
         return GatewayActiveTurnTransition(
@@ -582,6 +592,31 @@ def record_capability_presentation_observation(context: object, observation: dic
 # LLM: Transport owns this persisted projection, RuntimeDB owns the identity. Validate request
 # and transport-attempt provenance before passing any field to recovery or a resumed RunParams.
 # 函数用途: 读取已绑定的执行身份，拒绝错请求、错代次或残缺凭据，不解析模型正文。
+def gateway_runtime_recovery_predecessor(request: dict, request_id: str) -> dict:
+    marker = request.get("active_turn_recovery")
+    if (not isinstance(marker, dict) or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or marker.get("request_id") != request_id):
+        return {}
+    predecessor = marker.get("runtime_predecessor")
+    inherited = predecessor is not None
+    if not inherited:
+        predecessor = (marker.get("provider_pin_execution") if marker.get("cause") == "provider_transient_resume"
+                       else {"execution_attempt_id": marker.get("dead_execution_attempt_id"),
+                             "lease_epoch": marker.get("dead_lease_epoch")})
+        if not isinstance(predecessor, dict) or predecessor.get("execution_attempt_id") != marker.get("dead_execution_attempt_id"):
+            return {}
+    current_epoch = request.get("lease_epoch")
+    if (not isinstance(predecessor, dict) or not isinstance(predecessor.get("execution_attempt_id"), str)
+            or not predecessor["execution_attempt_id"] or type(predecessor.get("lease_epoch")) is not int
+            or type(current_epoch) is not int or not 0 < predecessor["lease_epoch"] <= current_epoch):
+        return {}
+    if inherited and (type(marker.get("dead_lease_epoch")) is not int
+                      or not predecessor["lease_epoch"] < marker["dead_lease_epoch"] <= current_epoch
+                      or predecessor["execution_attempt_id"] == marker.get("dead_execution_attempt_id")):
+        return {}
+    return {key: predecessor[key] for key in ("execution_attempt_id", "lease_epoch")}
+
+
 def gateway_runtime_authority(request: dict, request_id: str) -> dict:
     binding = request.get("runtime_authority")
     if binding is None:
@@ -592,6 +627,9 @@ def gateway_runtime_authority(request: dict, request_id: str) -> dict:
     if (marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA
             and marker.get("request_id") == request_id):
         attempts.add(str(marker.get("dead_execution_attempt_id") or ""))
+    predecessor = gateway_runtime_recovery_predecessor(request, request_id)
+    if predecessor:
+        attempts.add(predecessor["execution_attempt_id"])
     valid = (
         isinstance(binding, dict)
         and binding.get("schema_version") == "gateway_runtime_authority.v1"
@@ -630,6 +668,39 @@ def gateway_request_is_active_turn_recovery(request: object, request_id: str) ->
 #   网关前台请求都是用户提交（TUI/IM/HTTP 与 scale 转发，见 D4 台账），所以车道标 carries_user_input：排队和执行期间
 #   后台 Goal 空片不计入熔断（C5/O4 用户消息先处理）；计数清零仍等用户消息写入会话后由 D4 的重置完成。
 # 函数用途: 将原请求绑定到共用车道，重启后由原请求接续，不让后台先重复执行同一任务。
+def _legacy_crash_predecessor_epoch(request, request_id, thread_id, store) -> int | None:
+    from .daemon_metadata import process_identity_is_live
+    from .recovery import GATEWAY_SAFE_RESTART_CAUSE
+
+    recovery = request.get("active_turn_recovery")
+    if (not isinstance(recovery, dict) or recovery.get("cause") not in (
+            "gateway_restart", GATEWAY_SAFE_RESTART_CAUSE, "processing_lease_expired")
+            or "dead_lease_epoch" in recovery or not request.get("runtime_authority")):
+        return None
+    try:
+        authority = gateway_runtime_authority(request, request_id)
+        old, read_error = store.claims.load_report(thread_id)
+    except (ConversationPersistenceError, KeyError) as error:
+        raise GatewayHistoryRecoveryProofUnavailable(
+            "无法读取旧回合的原会话或运行身份；本次未再次调用模型。"
+        ) from error
+    binding = request.get("conversation_claim")
+    identity = old.get("gateway_execution_identity")
+    expected = {"schema_version": "gateway_conversation_claim.v1", "thread_id": thread_id,
+                "task_id": f"gateway:{request_id}", "request_id": request_id}
+    if (recovery.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA or recovery.get("request_id") != request_id
+            or binding != expected or read_error or old.get("schema_version") != "background_run_claim.v1"
+            or old.get("status") != "running" or old.get("claim_scope_id") != thread_id or old.get("thread_id") != thread_id
+            or old.get("task_id") != expected["task_id"] or old.get("recover_same_task_only") is not True
+            or not isinstance(identity, dict) or identity.get("execution_attempt_id") != recovery.get("dead_execution_attempt_id")
+            or identity.get("execution_attempt_id") != authority["gateway_execution_attempt_id"]
+            or type(identity.get("lease_epoch")) is not int or type(request.get("lease_epoch")) is not int
+            or not 0 < identity["lease_epoch"] < request["lease_epoch"]
+            or process_identity_is_live(old.get("owner_process")) is not False):
+        raise GatewayHistoryRecoveryProofUnavailable("旧回合缺少原会话执行代次或退出证明；未再次调用模型，请核对原请求后恢复。")
+    return identity["lease_epoch"]
+
+
 def gateway_conversation_execution_lane(context: request_context.GatewayAskRunContext, thread_id: str):
     """Serialize one thread's foreground and background model turns.
 
@@ -644,14 +715,15 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
         return nullcontext()
     agent = context.agent
     request_id = context.request_id
+    store = agent.conversation_store
+    legacy_dead_epoch = _legacy_crash_predecessor_epoch(context.request, request_id, thread_id, store)
     GatewayTaskBindingWriter(
         context.request_path, request_id, context.request,
         str(context.request.get("execution_attempt_id") or "").strip() or request_id,
-    ).bind_conversation_claim(thread_id)
+    ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch)
     from .request_worker import gateway_conversation_execution_identity
 
     execution_identity = gateway_conversation_execution_identity(context.request)
-    store = agent.conversation_store
     config = getattr(agent, "config", None)
     ttl_seconds = max(1, int(getattr(config, "background_claim_ttl_seconds", 90) or 90))
     # 续约间隔只按 TTL 推导（约 1/3），不再读单独的心跳配置。

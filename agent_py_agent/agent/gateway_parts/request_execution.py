@@ -1929,8 +1929,14 @@ def _apply_gateway_request_failure(agent, context, response, error):
         error.__cause__, (OSError, sqlite3.Error, DataCorruptionError)
     ):
         response["user_error"] = sanitize_credentials(str(error))
-    from .request_errors import GatewayHistoryRepairUnsettledError
+    from .request_errors import (
+        GatewayHistoryRecoveryProofUnavailable,
+        GatewayHistoryRepairUnsettledError,
+    )
 
+    if isinstance(error, GatewayHistoryRecoveryProofUnavailable):
+        response["user_error"] = "旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。"
+        response["effect_outcome"] = "unknown"
     if isinstance(error, GatewayHistoryRepairUnsettledError):
         response["user_error"] = error.user_message
     from .request_space import GatewayMemoryScopeError
