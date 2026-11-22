@@ -212,7 +212,7 @@ def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path
 
     def hold_published_link(source, target, **options):
         result = original_link(source, target, **options)
-        if str(target) == path.name:
+        if os.path.basename(target) == path.name:
             born.set()
             assert let_publish.wait(2)
         return result

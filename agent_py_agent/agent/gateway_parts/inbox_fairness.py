@@ -153,18 +153,19 @@ def _is_regular(path: Path) -> bool:
 
 
 def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
-    from ..io.readonly_sqlite import _regular_identity
+    from ..io.readonly_sqlite import _reject_reparse
 
     try:
-        return _regular_identity(path)
-    except ValueError:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            return None
-        if accept_birth_wait and stat.S_ISREG(info.st_mode) and info.st_nlink == 2:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    _reject_reparse(info)
+    if stat.S_ISREG(info.st_mode):
+        if info.st_nlink == 1:
+            return info.st_dev, info.st_ino
+        if accept_birth_wait and info.st_nlink == 2:
             return None  # 仍须通过原出生锁并核回单链接后才打开。
-        raise
+    raise ValueError("gateway inbox ledger requires a single-link regular file")
 
 
 @contextmanager
