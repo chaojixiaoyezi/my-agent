@@ -297,20 +297,42 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
 #   （0.2 秒翻倍封顶 30 秒，成功清零），避免持续出错时每 0.2 秒打一条日志把磁盘再写满。关闭执行池由调用方做。
 # 函数用途: 跑派发主循环直到 stop_event 置位。
 def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.Event) -> None:
-    from ..agent.gateway_parts.request_event_hub import hub_for_paths
-    hub = hub_for_paths(getattr(dispatcher, "paths", None))
-    signal = hub.signal(("dispatch",)) if hub is not None else None
-    try:
-        while not stop_event.is_set():
-            wait_seconds = _guarded_dispatch_tick(dispatcher)
-            if wait_seconds > 0:
-                if signal is None:
-                    stop_event.wait(wait_seconds)
-                else:
-                    signal.wait(hub.fallback_poll_seconds or wait_seconds, stop_event)
-    finally:
+    from ..agent.gateway_parts.request_event_hub import hub_for_paths, subscribe_dispatch_ready
+
+    paths = getattr(dispatcher, "paths", None)
+    hub = hub_for_paths(paths)
+    scan_gate = getattr(dispatcher, "_scan_gate", None)
+    ready = None
+    with ExitStack() as subscriptions:
+        signal = hub.signal(("dispatch",)) if hub is not None else None
         if signal is not None:
-            signal.close()
+            subscriptions.callback(signal.close)
+        elif paths is not None and scan_gate is not None:
+            ready = threading.Event()
+
+            def published() -> None:
+                scan_gate.mark_ready_index_changed()
+                ready.set()
+
+            subscriptions.callback(subscribe_dispatch_ready(paths, published))
+            subscribe_stop = getattr(stop_event, "subscribe_dispatch_stop", None)
+            if callable(subscribe_stop):
+                subscriptions.callback(subscribe_stop(ready.set))
+        while not stop_event.is_set():
+            if ready is not None:
+                # 扫描前消耗旧通知；扫中或扫后发布会留给下一拍。
+                ready.clear()
+                if stop_event.is_set():
+                    break
+            wait_seconds = _guarded_dispatch_tick(dispatcher)
+            if wait_seconds <= 0:
+                continue
+            if signal is not None:
+                signal.wait(hub.fallback_poll_seconds or wait_seconds, stop_event)
+            elif ready is not None and not dispatcher.backoff.consecutive_failures:
+                ready.wait(wait_seconds)
+            else:
+                stop_event.wait(wait_seconds)
 
 
 # LLM: tick 外层守卫：接住从 tick 逃逸的任何 Exception（段外代码抛），次数记入 loop_health，打印按 dispatcher.backoff 限流
@@ -1238,7 +1260,7 @@ class _RequestDispatcher:
         return max(0.75, delay)
 
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
-        from ..agent.gateway_parts.request_event_hub import hub_for_paths
+        from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
         from ..agent.gateway_parts.request_ready_index import reconcile_ready_slice
         from ..agent.gateway_parts.request_worker import record_discovered_ready_retry
 
@@ -1256,6 +1278,7 @@ class _RequestDispatcher:
             if self.paths.inbox.is_dir():
                 incomplete = reconcile_ready_slice(
                     self.paths.inbox, stale_names=stale_names, on_change=mark_published,
+                    on_ready=lambda: notify_dispatch_ready(self.paths),
                     discovered_future=lambda path, payload: record_discovered_ready_retry(
                         self.paths, path, payload, admission_gate=self._admission_gate,
                     ),

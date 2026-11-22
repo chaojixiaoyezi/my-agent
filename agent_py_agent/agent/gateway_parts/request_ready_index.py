@@ -190,7 +190,8 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
 
 
 @contextmanager
-def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True, deadline: float | None = None):
+def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
+                         deadline: float | None = None, after_ready=None):
     """先登记变更，再执行原写入。异常或进程退出留下可恢复的登记。"""
     if path.suffix != ".json" or path.parent.parent.name != "requests" or path.parent.name not in {"pending", "terminal"}:
         yield
@@ -202,12 +203,22 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         if not path.exists():
             yield
             return
+    # 原写入者在释放规范 JSON 锁后通知。仅从不可见或退避状态转为就绪才需要唤醒。
+    observe_readiness = after_ready is not None and payload is not None
+    previous_readiness = None
     db_path = _database(path.parent)
     revision = uuid.uuid4().hex
     try:
         with private_projection_connection(db_path, blocking=blocking and not terminal, deadline=deadline) as db:
             _initialize(db)
-            previous = _owner_lane(db, path.name)
+            if observe_readiness:
+                previous = db.execute(
+                    "SELECT owner, rank, due, dirty FROM requests WHERE name=?", (path.name,),
+                ).fetchone()
+                if previous is not None:
+                    previous_readiness, previous = previous[2:], previous[:2]
+            else:
+                previous = _owner_lane(db, path.name)
             db.execute("""INSERT INTO requests(name, revision) VALUES(?, ?)
                 ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""", (path.name, revision))
             _refresh_owner_heads(db, previous)
@@ -220,15 +231,24 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     yield
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:
+        published = False
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
             stamp = projection_file_stamp(path)
             if stamp == "missing":
                 _forget(db, path.name, revision)
             elif payload is not None:
                 db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
-                _publish(db, path, payload, revision, stamp)
+                published = _publish(db, path, payload, revision, stamp)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
+    else:
+        now = time.time()
+        previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
+        if (observe_readiness and not previously_ready and published and stamp != "invalid"
+                and _number(payload.get("not_before_at")) <= now and not _history_dependency_waiting(payload)):
+            from .request_event_hub import notify_dispatch_ready
+
+            after_ready(notify_dispatch_ready, path.parents[2])
 
 
 def move_pending_request(source: Path, target: Path, payload: dict | None = None) -> None:
@@ -270,7 +290,7 @@ def _valid_leaf(name: str) -> bool:
 
 
 def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
-                          discovered_future=None, on_change=None) -> bool:
+                          discovered_future=None, on_change=None, on_ready=None) -> bool:
     """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
     db_path = _database(inbox)
     current = _inbox_stamp(inbox)
@@ -315,6 +335,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         rows, observations = {}, {}
     deferred = []
     changed = False
+    ready_published = False
     with private_projection_connection(db_path, blocking=False) as db:
         for name, (observed_stamp, payload) in observations.items():
             path = inbox / name
@@ -334,6 +355,9 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             else:
                 published = _publish(db, path, payload, revision, observed_stamp)
                 changed |= published
+                if (on_ready is not None and published and observed_stamp != "invalid"
+                        and _number(payload.get("not_before_at")) <= now and not _history_dependency_waiting(payload)):
+                    ready_published = True
                 if published and discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
                     deferred.append((path, payload))
         latest = _inbox_stamp(inbox)
@@ -354,6 +378,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                    (stamp, next_cookie, covered, *sweep))
     if changed and on_change is not None:
         on_change()
+    if ready_published:
+        on_ready()
     for path, payload in deferred:
         discovered_future(path, payload)
     return not covered or dirty_remain or bool(audit_names)
