@@ -27,7 +27,7 @@ from ..common import cache_capacity
 from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
 from ..common.global_write_guard import GlobalWriteInWorkerError
-from ..common.json_io import locked_json_path, read_json_object_report
+from ..common.json_io import JsonObjectReadReport, locked_json_path, read_json_object_report
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -708,12 +708,13 @@ class OwnerQuotaEnforcer:
     # LLM: 可选调参只在构造时验证并冻结到实例；原quota公式/锁序/扫描及C出生scope不变，不写配置。
     # 函数用途: 绑定原owner配额、已校验增长预算和锁锚点，按实例选择准确FD出生门。
     def __init__(self, owner_root: str | Path, *, max_bytes: int, policy_available: bool = True,
-                 coordinator_io: bool = False, config: object | None = None):
+                 coordinator_io: bool = False, config: object | None = None, policy_error_reason: str = ""):
         (self.pressure_high_percent, self.pressure_critical_percent,
          self.permanent_headroom_percent, self.permanent_pending_growth_bytes) = _owner_quota_tuning(config)
         self.owner_root = Path(owner_root).expanduser().resolve(strict=False)
         self.max_bytes = max(0, int(max_bytes))
         self.policy_available = bool(policy_available)
+        self._policy_error_reason = policy_error_reason
         self.coordinator_io = coordinator_io
         self._lock_anchor = self.owner_root / _QUOTA_LOCK_BASENAME
         if self.max_bytes > 0:
@@ -727,6 +728,11 @@ class OwnerQuotaEnforcer:
         """Hold the owner gate while a repository computes and applies a mutation."""
 
         if not self.policy_available:
+            if self._policy_error_reason == "invalid_max_disk_mb":
+                raise OwnerQuotaUnavailable(
+                    _INVALID_QUOTA_DISK_LIMIT_DETAIL,
+                    reason_code=self._policy_error_reason,
+                )
             raise OwnerQuotaUnavailable("owner quota policy is unavailable")
         if self.max_bytes <= 0:
             yield OwnerQuotaAdmission(self, enabled=False)
@@ -748,14 +754,31 @@ class OwnerQuotaEnforcer:
             yield projection
 
 
-# 函数用途: 按与准入一致的整数口径解析quota.json的max_disk_mb（拒绝布尔值与溢出）。
-def _parse_quota_disk_mb(raw) -> int:
-    if isinstance(raw, bool):
-        return 0
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError, OverflowError):
-        return 0
+_INVALID_QUOTA_DISK_LIMIT_DETAIL = "quota.json 的 max_disk_mb 必须为非负整数。未写入，请修正该字段后重试。"
+
+
+def parse_owner_quota_disk_mb(raw: object) -> int | None:
+    """已声明的配额只接受非负整数。调用者保留缺字段与错类型的区别。"""
+    return raw if type(raw) is int and raw >= 0 else None
+
+
+def read_owner_quota_policy_report(path: Path) -> JsonObjectReadReport:
+    """在同一策略读取口报告语法错误和磁盘上限类型错误。"""
+    report = read_json_object_report(path, context="owner_policy.quota")
+    raw = report.payload.get("max_disk_mb", 0)
+    if report.load_error is not None or parse_owner_quota_disk_mb(raw) is not None:
+        return report
+    return JsonObjectReadReport(report.payload, {
+        "context": "owner_policy.quota",
+        "path": str(path),
+        "error_code": "OWNER_QUOTA_POLICY_INVALID",
+        "reason_code": "invalid_max_disk_mb",
+        "field": "max_disk_mb",
+        "actual_type": type(raw).__name__,
+        "effect": "not_started",
+        "recoverable": False,
+        "detail": _INVALID_QUOTA_DISK_LIMIT_DETAIL,
+    })
 
 
 # LLM: 无Agent入口仍读同一quota.json，坏策略关闭式拒绝；仅透传可选调参，不从quota文件另造调参权威。
@@ -777,13 +800,14 @@ def owner_quota_enforcer_from_policy(
 
     root = Path(owner_root).expanduser().resolve(strict=False)
     path = Path(quota_path) if quota_path is not None else root / "quota.json"
-    report = read_json_object_report(path, context="owner_policy.quota")
-    max_disk_mb = _parse_quota_disk_mb(report.payload.get("max_disk_mb"))
+    report = read_owner_quota_policy_report(path)
+    max_disk_mb = parse_owner_quota_disk_mb(report.payload.get("max_disk_mb", 0))
     return OwnerQuotaEnforcer(
         root,
-        max_bytes=max_disk_mb * 1024 * 1024,
+        max_bytes=(max_disk_mb or 0) * 1024 * 1024,
         policy_available=report.load_error is None,
         config=config,
+        policy_error_reason=(report.load_error or {}).get("reason_code", ""),
     )
 
 
@@ -2302,7 +2326,7 @@ def _remember_quota_finite_root(root: Path) -> None:
 def owner_quota_enabled(owner_root) -> bool:
     root = Path(owner_root).expanduser().resolve(strict=False)
     raw = read_json_object_report(root / "quota.json", context="owner_policy.quota").payload.get("max_disk_mb")
-    if _parse_quota_disk_mb(raw) > 0:
+    if (parse_owner_quota_disk_mb(raw) or 0) > 0:
         return True
     try:
         info = root.stat(follow_symlinks=False)
@@ -2332,9 +2356,9 @@ def owner_quota_reconcile_pending(owner_root, *, require_ledger=False):
 def owner_quota_pressure(owner_root, *, config: object | None = None) -> dict | None:
     high, critical, _, _ = _owner_quota_tuning(config)
     root = Path(owner_root).expanduser().resolve(strict=False)
-    mb = _parse_quota_disk_mb(read_json_object_report(
+    mb = parse_owner_quota_disk_mb(read_json_object_report(
         root / "quota.json", context="owner_policy.quota").payload.get("max_disk_mb"))
-    if mb <= 0 or not owner_quota_enabled(root):
+    if mb is None or mb <= 0 or not owner_quota_enabled(root):
         return None
     if not os.path.lexists(root / _QUOTA_LEDGER):
         return None
