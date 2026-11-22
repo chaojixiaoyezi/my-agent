@@ -18,6 +18,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -76,7 +77,7 @@ _LEDGER_READ_TIMEOUT_SECONDS = 0.02
 _HISTORY_REPAIR_LOCK = threading.Lock()
 _HISTORY_REPAIR_QUEUE: OrderedDict[tuple[str, str], object] = OrderedDict()
 _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
-_HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], str] = OrderedDict()
+_HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
 _HISTORY_REPAIR_PARALLELISM = 4
 _HISTORY_LEGACY_VERIFIED: OrderedDict[str, tuple] = OrderedDict()
@@ -430,7 +431,7 @@ def _repair_gateway_history(store, thread_id, load_errors, *, revision, purpose:
             "verified_read_only": False, "history_repair_cause": projected_cause,
             "required_revision": json.loads(json.dumps(revision)) if revision is not None else None,
             "covered_revision": None, "history_repair_enqueued": enqueued,
-            "error_code": failed or cause}
+            "error_code": failed[0] if failed else cause}
 
 
 def _verified_history_progress(store, thread_id, *, revision=None,
@@ -604,10 +605,15 @@ def history_repair_status(store, thread_id, *, required_revision=None):
         if job is not None:
             return dict(result, status="backoff" if job[2] > time.monotonic() else "queued", error_code=job[3])
         failed = _HISTORY_REPAIR_FAILURES.get(key)
+    if failed is not None and _history_repair_generation(store) != failed[1]:
+        with _HISTORY_REPAIR_LOCK:
+            if _HISTORY_REPAIR_FAILURES.get(key) == failed:
+                _HISTORY_REPAIR_FAILURES.pop(key, None)
+            failed = _HISTORY_REPAIR_FAILURES.get(key)
     report, cause = _verified_history_progress(store, thread_id)
     if report is None or not report["index_ready"]:
         if failed is not None:
-            return dict(result, status="failed", error_code=failed)
+            return dict(result, status="failed", error_code=failed[0])
         return dict(result, error_code=cause or "GATEWAY_HISTORY_INDEX_PENDING")
     if failed is not None:
         with _HISTORY_REPAIR_LOCK:
@@ -617,6 +623,103 @@ def history_repair_status(store, thread_id, *, required_revision=None):
         return dict(result, covered_revision=report["covered_revision"], error_code="canonical_history_changed")
     return dict(result, status="ready", required_revision=report["covered_revision"],
                 covered_revision=report["covered_revision"], index_ready=True)
+
+
+def _history_repair_generation(store):
+    """文件替换后旧发布失败不再占用本线程；同库其它线程写入不会重置。"""
+    ledger = GatewayHistoryLedger(store)
+    identities = []
+    for path in (ledger.path.parent, ledger.path):
+        try:
+            info = path.lstat()
+        except OSError:
+            identities.append(None)
+        else:
+            identities.append((info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)))
+    return tuple(identities)
+
+
+def _waiting_history_state(store, thread_id, required_revision):
+    state = history_repair_status(store, thread_id, required_revision=required_revision)
+    if state["error_code"] == "canonical_history_changed" and state["covered_revision"] is not None:
+        # 修复自己可能追加原延迟正文。等待证据保留旧修订 CAS，资格使用已证明覆盖的新修订。
+        return dict(state, status="ready", error_code="", index_ready=True,
+                    required_revision=state["covered_revision"])
+    if state["status"] == "unknown" and _schedule_history_repair(store, thread_id):
+        return dict(state, status="queued")
+    return state
+
+
+def register_waiting_history_repair(store, thread_id, *, required_revision=None):
+    """已耐久 park 后登记原线程修复；处理完成先于 waiter 发表的窗口。"""
+    result = _waiting_history_state(store, thread_id, required_revision)
+    if result["status"] in {"ready", "failed"}:
+        _notify_history_repairs()
+    return result
+
+
+def waiting_history_preparation_proof(paths, pending_payload, *, agent):
+    """沿冻结 owner 只读定位原库并核实耐久覆盖，缺投影时重登记维护。"""
+    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
+    from .control_plane import GatewayControlPlane
+    from .multiprocess_control_target import authenticated_control_store
+    from .owner_conversation_store import owner_conversation_store
+    from .paths import gateway_paths
+    from .request_owner_binding import frozen_request_owner
+
+    episode = pending_payload.get("history_preparation_episode")
+    claim = pending_payload.get("conversation_claim")
+    request_id = pending_payload.get("id")
+    if (pending_payload.get("status") != "pending"
+            or not isinstance(episode, dict) or episode.get("status") != "waiting"
+            or episode.get("schema_version") != "gateway_history_preparation_episode.v1"
+            or not isinstance(request_id, str) or not request_id or episode.get("request_id") != request_id
+            or not isinstance(episode.get("episode_id"), str) or not episode["episode_id"]
+            or type(episode.get("wait_generation")) is not int or episode["wait_generation"] <= 0):
+        return {"status": "unknown", "error_code": "GATEWAY_HISTORY_WAIT_BINDING_INVALID"}
+    thread_id = episode.get("thread_id")
+    if (not isinstance(thread_id, str) or not thread_id or (claim is not None and (
+            not isinstance(claim, dict) or claim.get("schema_version") != "gateway_conversation_claim.v1"
+            or claim.get("request_id") != request_id or claim.get("thread_id") != thread_id))):
+        return {"status": "unknown", "error_code": "GATEWAY_HISTORY_WAIT_THREAD_INVALID"}
+    required = episode.get("required_revision")
+    wait = {"thread_id": thread_id, "waiting_required_revision": required,
+            "wait_generation": episode["wait_generation"], "episode_id": episode["episode_id"]}
+    try:
+        owner = frozen_request_owner(pending_payload)
+        if agent is None or owner is None:
+            return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_OWNER_UNAVAILABLE")
+        if type(agent) is GatewayControlPlane:
+            if agent.paths.root != paths.root:
+                return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
+            store = authenticated_control_store(agent.config, agent.home_root, owner)
+        else:
+            if gateway_paths(agent).root != paths.root:
+                return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
+            home = resolve_owner_home(agent.home_paths.root, owner)
+            store = owner_conversation_store(agent, home_paths_with_owner(agent.home_paths, home), initialize=False)
+        root = Path(store.storage.root)
+        namespace = _waiting_history_namespace(root)
+        result = _waiting_history_state(store, thread_id, required)
+        if _waiting_history_namespace(root) != namespace:
+            return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED")
+    except (OSError, ValueError, DataCorruptionError) as exc:
+        return dict(wait, status="unknown", error_code=request_history.history_repair_error_code(exc))
+    result.update(wait, namespace_revision=namespace)
+    if result["status"] == "ready":
+        result["coverage_watermark"] = sha256(json.dumps(
+            [namespace, result["covered_revision"]], separators=(",", ":")).encode()).hexdigest()
+    return result
+
+
+def _waiting_history_namespace(root):
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise DataCorruptionError("GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE: expected owner conversation directory")
+    return [info.st_dev, info.st_ino]
 
 
 def gateway_history_repairs_due() -> bool:
@@ -673,6 +776,7 @@ def _maintain_history_repair(job):
         if not retry:
             logger.warning("GATEWAY_HISTORY_BACKGROUND_REPAIR_FAILED thread=%s code=%s", key[1], error)
     finally:
+        generation = _history_repair_generation(store) if error and not retry else ()
         with _HISTORY_REPAIR_LOCK:
             _HISTORY_REPAIR_RUNNING.discard(key)
             if retry:
@@ -681,7 +785,7 @@ def _maintain_history_repair(job):
                 _HISTORY_REPAIR_QUEUE[key] = (store, failures, not_before, error)
             elif error:
                 _HISTORY_REPAIR_QUEUE.pop(key, None)
-                _HISTORY_REPAIR_FAILURES[key] = error
+                _HISTORY_REPAIR_FAILURES[key] = (error, generation)
                 if len(_HISTORY_REPAIR_FAILURES) > _HISTORY_REPAIR_LIMIT:
                     _HISTORY_REPAIR_FAILURES.popitem(last=False)
             _HISTORY_REPAIR_IDLE.notify_all()

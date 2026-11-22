@@ -238,3 +238,87 @@ def test_bad_ledger_exposes_specific_hard_failure(tmp_path):
             pass
     with closing(sqlite3.connect(ledger.path)) as reader:
         assert reader.execute("SELECT name FROM sqlite_schema WHERE name='repairs'").fetchone() is None
+
+
+def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp_path):
+    from dataclasses import asdict
+
+    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
+    from agent_py_agent.agent.gateway_parts.multiprocess_control_target import (
+        authenticated_control_store,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    home = tmp_path / "home"
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    control = GatewayControlPlane(AgentConfig(), home, paths, 1, "cold")
+    owner = OwnerIdentity.provider_user("feishu", "original")
+    cold = authenticated_control_store(control.config, home, owner)
+    store = ConversationStore(cold.storage.root)
+    thread = store.threads.create().thread_id
+    _append(store, thread, "线程原文")
+    required = [None, list(store.messages.history_revision(thread)[1])]
+    payload = {
+        "id": "original-request",
+        "status": "pending",
+        REQUEST_OWNER_KEY: asdict(owner),
+        "history_preparation_episode": {
+            "schema_version": "gateway_history_preparation_episode.v1",
+            "request_id": "original-request",
+            "status": "waiting",
+            "thread_id": thread,
+            "wait_generation": 2,
+            "episode_id": "wait-episode",
+            "required_revision": required,
+        },
+    }
+
+    def probe():
+        return request_context.waiting_history_preparation_proof(paths, payload, agent=control)
+
+    before = sorted(p.relative_to(home) for p in home.rglob("*"))
+    assert probe()["status"] == "queued"
+    assert probe()["status"] == "queued"
+    assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
+
+    assert request_context.maintain_gateway_history_repairs() >= 1
+    proof = probe()
+    assert proof["status"] == "ready"
+    assert proof["required_revision"] == proof["covered_revision"] == proof["waiting_required_revision"] == required
+    assert proof["thread_id"] == thread and proof["wait_generation"] == 2
+    assert proof["episode_id"] == "wait-episode" and len(proof["coverage_watermark"]) == 64
+
+    _append(store, thread, "后来加入的原文")
+    assert probe()["status"] == "queued"
+    request_context.maintain_gateway_history_repairs()
+    changed = probe()
+    assert changed["status"] == "ready"
+    assert changed["waiting_required_revision"] == required
+    assert changed["required_revision"] == changed["covered_revision"] != required
+    assert changed["coverage_watermark"] != proof["coverage_watermark"]
+
+    payload["conversation_claim"] = {
+        "schema_version": "gateway_conversation_claim.v1",
+        "request_id": "original-request",
+        "thread_id": "foreign-thread",
+    }
+    assert probe()["error_code"] == "GATEWAY_HISTORY_WAIT_THREAD_INVALID"
+
+
+def test_wait_registration_notifies_when_repair_already_finished(tmp_path):
+    store = ConversationStore(tmp_path)
+    thread_id = store.threads.create().thread_id
+    _append(store, thread_id, "等待发表前已有原文")
+    assert request_context._schedule_history_repair(store, thread_id)
+    assert request_context.maintain_gateway_history_repairs() >= 1
+    notified = threading.Event()
+    unregister = request_context.register_history_repair_waker(notified.set)
+    try:
+        ready = request_context.register_waiting_history_repair(store, thread_id, required_revision=[None, None])
+        assert ready["status"] == "ready"
+        assert notified.is_set()
+    finally:
+        unregister()
