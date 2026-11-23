@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,6 +177,7 @@ def _business_scope_preflight(runtime_request):
 def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
     from ..conversation.input_media import model_accepts_images
     from ..conversation.process_events import process_completion_target
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from .tool_loop.recovery import runtime_run_scope
 
     runtime_request, prepared_promotion_outcome = _prepare_traced_tool_runtime_request(
@@ -214,14 +216,24 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
     one_shot_keys = _one_shot_tool_call_keys(runtime_request.payload)
     run_scope = runtime_run_scope(runtime_request.agent, runtime_request.request.params)
 
-    execution = runtime_request.agent.tools.execute_tool(
-        runtime_request.call,
-        write_boundary=write_boundary_with_runtime_ledger(
+    boundary_started_at = time.monotonic()
+    try:
+        write_boundary = write_boundary_with_runtime_ledger(
             runtime_request.agent, runtime_request.request.params,
             for_artifact_reconciliation=runtime_request.call.tool_name == "run_command",
             for_attachment_lookup=(runtime_request.call.tool_name == "send_message"
                                    and bool(runtime_request.call.arguments.get("attachments"))),
-        ),
+        )
+    except RuntimeDatabaseDeferred as error:
+        if error.effect_outcome != "not_started":
+            raise
+        return _finish_traced_tool_call(
+            runtime_request, _runtime_ledger_deferred_execution(runtime_request.call, error, boundary_started_at),
+            one_shot_keys)
+
+    execution = runtime_request.agent.tools.execute_tool(
+        runtime_request.call,
+        write_boundary=write_boundary,
         runtime_snapshot=runtime_request.request.params.tool_runtime_snapshot,
         **business_scope,
         trusted_run_context={
@@ -246,6 +258,41 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
         output_archiver=lambda call, outcome: _archive_runtime_tool_output(runtime_request, call, outcome),
         **_pending_input_wait_context(runtime_request),
     )
+    return _finish_traced_tool_call(runtime_request, execution, one_shot_keys)
+
+
+# LLM: 工具前账本求值（write_boundary_with_runtime_ledger）被运行库拒绝且异常自证 not_started 时，授权与 handler
+#   都没有开始；按异常自带的码分型为 not_started / handler_executed=False（S1-5，容量拒绝可退避后用同一身份重试）。
+#   不进执行器：边界不全时不做授权、不弹审批；也不写输出归档——被拒的往往就是同一个库，归档只会把拒绝变成新的
+#   内部错误。与同轮编排延后一样作为运行时门的合成结果进历史。只认这一个执行前求值点；handler 之后的归档或记账
+#   失败不经过这里，不得标 not_started。
+# 函数用途: 把工具前账本求值的运行库拒绝转成已分型、未执行的工具结果。
+def _runtime_ledger_deferred_execution(call: ToolCall, error, started_at: float):
+    from ..tooling.action_policy import ActionDecision
+    from ..tooling.executor import ToolExecution
+    from ..tooling.runtime_contracts import ToolFailureFacts
+
+    code, reason, retryable = error.error_code, str(error.reason or ""), bool(error.retryable)
+    next_action = ("工具尚未开始执行；保留现有状态，短暂退避后可用相同参数重试。" if retryable
+                   else "工具尚未开始执行；运行库需要恢复，先按恢复指引处理，不要原样重试。")
+    content = hot_json.dumps({
+        "ok": False, "error_code": code, "effect_outcome": "not_started", "handler_executed": False,
+        "retryable": retryable, "reason": reason, "next_action": next_action,
+    }, ensure_ascii=False)
+    result = ToolResult.failed(
+        call, content, error_code=code, failure_stage=ToolFailureStage.RUNTIME_GATE.value,
+        facts=ToolFailureFacts(
+            effect_outcome="not_started", handler_executed=False,
+            duration_ms=max(0, int((time.monotonic() - started_at) * 1000)),
+            metadata={"reported_error_code": code, "retryable": retryable, "deferred_reason": reason},
+        ),
+    )
+    decision = ActionDecision("deny", (code,), {"failure_stage": ToolFailureStage.RUNTIME_GATE.value})
+    return ToolExecution(call, decision, result, ("received", "normalized", "failed", "persisted", "projected"))
+
+
+# 函数用途: 对已产生的工具执行做被动校验、写后校验、特权审计、技能编辑记录、一次性键消费与收尾追踪。
+def _finish_traced_tool_call(runtime_request: ToolCallRuntimeRequest, execution, one_shot_keys):
     result = execution.result
     executable_payload = {
         "tool": execution.call.tool_name,

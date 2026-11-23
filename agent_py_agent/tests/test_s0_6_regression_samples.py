@@ -318,8 +318,6 @@ def _tool_message(g, call_id):
     return None
 
 
-@pytest.mark.xfail(strict=True, raises=SampleNotYetFixed,
-                   reason="S1-5：工具前账本求值的容量拒绝分型为 RUNTIME_DB_RECOVERY_DEFERRED / not_started")
 def test_sample3_local_db_capacity_refusal_is_typed_not_started(sample_gateway):
     g = sample_gateway
     headers = g.gateway.headers()
