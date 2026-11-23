@@ -834,9 +834,12 @@ class SimpleAgent(
         return list(dict.fromkeys(run_ids))
 
     # LLM: 控制调用方已关闭主链；同一 C 内解析原 request/task 谱系并准备固定子树，返回后不再选择后代。
+    #   可重试准入拒绝留作批次的 deferred，由锁外异步清理决定是否重做；created_before 只在重做选择时给出，
+    #   之后才创建的 run（例如任务恢复后的新孩子）不会被旧 stop 选中。
     # 函数用途: 为 Gateway 和本地停止交回已关闭权限的固定子代理批次，耗时清理由控制层锁外执行。
     def prepare_request_subagent_stop(
         self, request_id: str, *, reason: str, related_request_ids: tuple[str, ...] = (),
+        created_before: float | None = None,
     ):
         from .subagents.authorization_gate import OperationRequest, authorize_operation
         from .subagents.cancellation import CancelSubagentTaskRequest, prepare_subagent_stops
@@ -846,16 +849,20 @@ class SimpleAgent(
             for identity in dict.fromkeys((request_id, *related_request_ids)):
                 if identity:
                     targets.extend(self.subagent_run_ids_for_request(identity))
-            requests = [
-                CancelSubagentTaskRequest(
+            requests = []
+            for run_id in dict.fromkeys(targets):
+                target = None
+                if created_before is not None:
+                    target = self.subagents.load(run_id)
+                    if float(target.created_at or 0.0) > created_before:
+                        continue
+                requests.append(CancelSubagentTaskRequest(
                     authorize_operation(self.subagents, OperationRequest(
                         operation="cancel", run_id=run_id,
                         requester_owner=str(getattr(self.home_paths, "owner_id", "") or ""),
-                    )), reason, source="conversation_control",
-                )
-                for run_id in dict.fromkeys(targets)
-            ]
-            return prepare_subagent_stops(self, requests)
+                    ), target=target), reason, source="conversation_control",
+                ))
+            return prepare_subagent_stops(self, requests, defer_retryable=True)
 
 
 # LLM: 仅当task_id对应当前活动命名Audit时返回其run_epoch整数，非Audit返回None，链接损坏返回-1。

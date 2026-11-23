@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1829,
+  "count": 1832,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7372,6 +7372,14 @@
       "description": "就绪状态轮询间隔 0.2 秒：重启后尽快显示新状态。"
     },
     {
+      "name": "STOP_CHILD_REDO_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 90.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "停止的子代理准备遇到可重试准入拒绝时，锁外清理线程重做原冻结步骤的时间窗（秒）；比 120 s 收敛期限短 30 s，让最后一次清理赶在期限前结束。"
+    },
+    {
       "name": "STOP_CONVERGENCE_DEADLINE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
       "value": 120.0,
@@ -11210,6 +11218,22 @@
       "unit": "个",
       "category": "其它",
       "description": ": parent 链查询上限：防数据损坏成环时死循环；环 = 越权拒绝（fail-closed）。"
+    },
+    {
+      "name": "SUBAGENT_STOP_REDO_BASE_SECONDS",
+      "file": "agent_py_agent/agent/subagents/cancellation.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "S1：锁外重做停止准备步骤的首次退避（之后翻倍）；重做总窗口由调用方给出（同步调用方为 0，即不重做）。"
+    },
+    {
+      "name": "SUBAGENT_STOP_REDO_MAX_SECONDS",
+      "file": "agent_py_agent/agent/subagents/cancellation.py",
+      "value": 4.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "S1：重做退避的上限；容量拒绝通常在数秒内随其它控制请求结束而解除。"
     },
     {
       "name": "_AUDIT_SOURCE_PROFILE_INLINE_MAX_CHARS",

@@ -1,4 +1,5 @@
 # LLM: 子代理取消在原 creation guard 内固定整树、关闭原权限和冻结资源；清理只消费固定清单，禁止重查恢复后的树。
+#   唯一例外是可重试准入拒绝的重做：只重做原冻结 run 的失败步骤（或选择失败时只纳入首次冻结前已创建的 run）。
 # 模块用途: 为模型、会话和宿主提供同一套子代理停止准备与清理，保留终态结果及部分失败。
 from __future__ import annotations
 
@@ -6,7 +7,9 @@ import logging
 import sqlite3
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from ..conversation.goal_delegation import transition_delegated_goal
@@ -67,27 +70,62 @@ class FrozenSubagentStop:
 
 
 # LLM: fixed stops 与 failures 来自同一创建事务；失败不能丢掉其它已经关闭和冻结的成员。
+#   deferred/redo 只在调用方要求（defer_retryable）时出现：可重试准入拒绝的原冻结步骤及其重做入口，
+#   重做只针对原冻结 run（选择失败时只纳入首次冻结前已创建的 run），不扩大范围。
 # 类用途: 保存一次子树停止的固定批次及准备错误，异步 worker 不再发现新孩子。
 @dataclass(frozen=True)
 class FrozenSubagentStops:
     stops: tuple[FrozenSubagentStop, ...] = ()
     failed: tuple[dict[str, object], ...] = ()
+    deferred: tuple[dict[str, object], ...] = ()
+    redo: Callable[[], FrozenSubagentStops] | None = None
 
     # LLM: 此属性仅判断准备是否完整，不表示进程已经退出；保持 cleanup 前的冻结真值语义。
     #   runner 退出由 cleanup_subagent_stops 复核，通过 failed 使 ok=False，不回写冻结事实。
     # 函数用途: 让控制入口把部分冻结失败报告为未确认。
     @property
     def unconfirmed(self) -> bool:
-        return bool(self.failed) or any(
+        return bool(self.failed) or bool(self.deferred) or any(
             stop.resources is not None and (stop.resources.background_freeze_error or stop.resources.pty_request_error)
             for stop in self.stops
         )
 
 
+# 类用途: 一个因可重试准入拒绝而未完成的原冻结步骤（authority 或 projection），带重做所需的原请求与回执。
+@dataclass(frozen=True)
+class _DeferredStopStep:
+    stage: str
+    request: CancelSubagentTaskRequest
+    failure: dict[str, object]
+    authority: dict | None = None
+    report: dict | None = None
+
+
+# S1：锁外重做停止准备步骤的首次退避（之后翻倍）；重做总窗口由调用方给出（同步调用方为 0，即不重做）。
+SUBAGENT_STOP_REDO_BASE_SECONDS = 0.25
+# S1：重做退避的上限；容量拒绝通常在数秒内随其它控制请求结束而解除。
+SUBAGENT_STOP_REDO_MAX_SECONDS = 4.0
+
+
+# LLM: 只有“本次未执行”的准入拒绝（effect_outcome=not_started 且可重试）与运行索引暂不可用才算可重做；
+#   恢复需求、执行身份变化、授权拒绝等一律照原样计入失败。
+# 函数用途: 判断一次停止准备错误能否留给锁外清理线程重做。
+def deferrable_stop_error(exc: BaseException) -> bool:
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+    from .services.persistence.run_index import SubagentRunIndexUnavailable
+
+    if isinstance(exc, SubagentRunIndexUnavailable):
+        return True
+    return (isinstance(exc, RuntimeDatabaseDeferred) and exc.retryable is True
+            and exc.effect_outcome == "not_started")
+
+
 # LLM: 调用方已完成 owner/父子授权；本入口再核原版本并在共同 C 内选择后代，任何耗时进程退出都在返回后。
+#   defer_retryable 只由锁外异步清理的调用方开启；默认与原合同一致，可重试拒绝也如实计入 failed。
 # 函数用途: 一次固定整个停止范围，先向所有原执行轮发中断，再逐项关闭权限并冻结资源。
 def prepare_subagent_stops(
     agent: object, requests: list[CancelSubagentTaskRequest], *, include_descendants: bool = True,
+    defer_retryable: bool = False,
 ) -> FrozenSubagentStops:
     manager = agent.subagents
     with manager.creation_guard():
@@ -109,38 +147,127 @@ def prepare_subagent_stops(
             run_id: signal_runner_attempt(run_id, request.task.runner_active_attempt_id)
             for run_id, request in selected.items()
         }
-        closed, failed = {}, []
+        closed, failed, deferred = {}, [], []
         for run_id, request in selected.items():
             try:
                 closed[run_id] = _close_authority(manager, request)
             except Exception as exc:
-                failed.append(_failure(run_id, exc, "subagent_stop.authority"))
-        stops = []
-        for run_id, authority in closed.items():
-            request = selected[run_id]
-            runner = freeze_runner_stop(request.task, tasks, set(closed), kill_process=request.kill_process,
-                tools_exit_confirmed=_runner_never_started_handler(manager, authority))
-            report = {"run_id": run_id, "runtime_authority": authority, "thread_interrupt": signals[run_id],
-                      "stop_receipt": {"schema": "runner-stop.v1", "run_id": run_id,
-                          "attempt_id": str(authority.get("attempt_id") or request.task.runner_active_attempt_id or ""),
-                          "pid": runner.pid, "birth_token": runner.birth_token,
-                          "launch_id": str(((request.task.attributes or {}).get("background_start") or {}).get("launch_id") or ""),
-                          "runner_status": str(runner.report.get("status") or "")}}
-            try:
-                report.update(_close_projection(agent, request, authority, stop_receipt=report["stop_receipt"]))
-            except Exception as exc:
-                failed.append(_failure(run_id, exc, "subagent_stop.projection"))
-            resources = None
-            if request.kill_process:
-                try:
-                    resources = process_resources.freeze_process_stop(ProcessExecutionScope(
-                        owner_home=str(getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""),
-                        run_id=run_id,
-                    ))
-                except Exception as exc:
-                    failed.append(_failure(run_id, exc, "subagent_stop.resources"))
-            stops.append(FrozenSubagentStop(report, runner, resources))
+                _note_stop_failure(failed, deferred, defer_retryable, exc, _DeferredStopStep(
+                    "authority", request, _failure(run_id, exc, "subagent_stop.authority")))
+        stops = [_freeze_closed_run(agent, selected[run_id], authority, tasks, set(closed), signals[run_id],
+                                    failed, deferred, defer_retryable)
+                 for run_id, authority in closed.items()]
+        return _stop_batch(agent, stops, failed, deferred, tasks, set(closed), signals)
+
+
+# LLM: 与原逐项顺序一致：先按已关闭集合冻结 runner，再写投影，最后冻结进程资源；投影失败不丢 runner 与资源。
+# 函数用途: 为一个已关闭执行权的 run 构造冻结停止项，失败按可否重做分别记账。
+def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, failed, deferred, defer_retryable):
+    manager = agent.subagents
+    run_id = request.task.id
+    runner = freeze_runner_stop(request.task, tasks, closed_ids, kill_process=request.kill_process,
+        tools_exit_confirmed=_runner_never_started_handler(manager, authority))
+    report = {"run_id": run_id, "runtime_authority": authority, "thread_interrupt": signal,
+              "stop_receipt": {"schema": "runner-stop.v1", "run_id": run_id,
+                  "attempt_id": str(authority.get("attempt_id") or request.task.runner_active_attempt_id or ""),
+                  "pid": runner.pid, "birth_token": runner.birth_token,
+                  "launch_id": str(((request.task.attributes or {}).get("background_start") or {}).get("launch_id") or ""),
+                  "runner_status": str(runner.report.get("status") or "")}}
+    try:
+        report.update(_close_projection(agent, request, authority, stop_receipt=report["stop_receipt"]))
+    except Exception as exc:
+        _note_stop_failure(failed, deferred, defer_retryable, exc, _DeferredStopStep(
+            "projection", request, _failure(run_id, exc, "subagent_stop.projection"), authority, report))
+    resources = None
+    if request.kill_process:
+        try:
+            resources = process_resources.freeze_process_stop(ProcessExecutionScope(
+                owner_home=str(getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""),
+                run_id=run_id,
+            ))
+        except Exception as exc:
+            failed.append(_failure(run_id, exc, "subagent_stop.resources"))
+    return FrozenSubagentStop(report, runner, resources)
+
+
+def _note_stop_failure(failed, deferred, defer_retryable, exc, step):
+    if defer_retryable and deferrable_stop_error(exc):
+        deferred.append(step)
+    else:
+        failed.append(step.failure)
+
+
+def _stop_batch(agent, stops, failed, deferred, tasks, closed_ids, signals) -> FrozenSubagentStops:
+    if not deferred:
         return FrozenSubagentStops(tuple(stops), tuple(failed))
+    steps = tuple(deferred)
+    return FrozenSubagentStops(tuple(stops), tuple(failed), tuple(step.failure for step in steps),
+                               partial(_redo_stop_steps, agent, steps, tuple(tasks), frozenset(closed_ids), dict(signals)))
+
+
+# LLM: 重做在原 creation guard 内只处理这些原冻结步骤：authority 重做前复核执行身份，换代后的新执行轮不由旧 stop
+#   关闭；projection 重做沿用原请求与原执行权回执，取消投影已写入时保持原样（见 _close_projection）。
+# 函数用途: 重做一批可重试的停止步骤，返回新冻结的停止项及仍待重做的步骤。
+def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagentStops:
+    manager = agent.subagents
+    with manager.creation_guard():
+        failed, deferred, closed, signals = [], [], {}, dict(signals)
+        for step in steps:
+            if step.stage != "authority":
+                continue
+            run_id = step.request.task.id
+            try:
+                if _control_identity(manager.load(run_id)) != _control_identity(step.request.task):
+                    raise RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求重做")
+                # 与首次准备同序：先向原执行轮补发中断，再关闭执行权。
+                signals[run_id] = signal_runner_attempt(run_id, step.request.task.runner_active_attempt_id)
+                closed[run_id] = _close_authority(manager, step.request)
+            except Exception as exc:
+                _note_stop_failure(failed, deferred, True, exc,
+                                   replace(step, failure=_failure(run_id, exc, "subagent_stop.authority")))
+        closed_ids = set(closed_ids) | set(closed)
+        stops = [_freeze_closed_run(agent, step.request, closed[step.request.task.id], list(tasks), closed_ids,
+                                    signals.get(step.request.task.id, "not_found"), failed, deferred, True)
+                 for step in steps if step.stage == "authority" and step.request.task.id in closed]
+        for step in steps:
+            if step.stage != "projection":
+                continue
+            run_id = step.request.task.id
+            try:
+                step.report.update(_close_projection(agent, step.request, step.authority,
+                                                     stop_receipt=step.report["stop_receipt"]))
+            except Exception as exc:
+                _note_stop_failure(failed, deferred, True, exc,
+                                   replace(step, failure=_failure(run_id, exc, "subagent_stop.projection")))
+        return _stop_batch(agent, stops, failed, deferred, tasks, closed_ids, signals)
+
+
+# LLM: 只在锁外清理线程里按退避调用批次自带的重做入口，窗口为 0 时不重做；窗口耗尽或遇到不可重做错误时，
+#   仍待重做的步骤如实计入失败，清理结果 ok=False。
+# 函数用途: 在清理 runner 与资源之前重做可重试的停止准备步骤，返回只含 stops/failed 的批次与重做次数。
+def _redo_deferred_stops(batch: FrozenSubagentStops, window_seconds: float) -> tuple[FrozenSubagentStops, int]:
+    if not batch.deferred:
+        return batch, 0
+    stops, failed = list(batch.stops), list(batch.failed)
+    deferred, redo = batch.deferred, batch.redo
+    deadline = time.monotonic() + max(0.0, window_seconds)
+    delay, attempts = SUBAGENT_STOP_REDO_BASE_SECONDS, 0
+    while deferred and redo is not None and time.monotonic() + delay <= deadline:
+        time.sleep(delay)
+        delay = min(delay * 2, SUBAGENT_STOP_REDO_MAX_SECONDS)
+        attempts += 1
+        try:
+            extra = redo()
+        except Exception as exc:
+            if deferrable_stop_error(exc):
+                continue
+            failed.append(_failure("", exc, "subagent_stop.redo"))
+            break
+        stops.extend(extra.stops)
+        failed.extend(extra.failed)
+        deferred, redo = extra.deferred, extra.redo
+    failed.extend(deferred)
+    return FrozenSubagentStops(tuple(stops), tuple(failed)), attempts
 
 
 def _stop_scope_tasks(manager, requests, include_descendants):
@@ -181,8 +308,10 @@ def _control_identity(task: SubAgentTask) -> tuple:
 
 
 # LLM: 无 agent 参数，无法重新发现后代；逐项异常保留其它资源清理，原业务状态不由进程退出回写。
+#   redo_window_seconds>0 只由锁外异步清理线程传入：先按批次自带入口重做可重试的准备步骤，再清理全部冻结项。
 # 函数用途: 锁外清理固定批次，独占 runner 升级后仍活/身份不明必须失败，共享宿主不发信号。
-def cleanup_subagent_stops(batch: FrozenSubagentStops) -> dict[str, object]:
+def cleanup_subagent_stops(batch: FrozenSubagentStops, *, redo_window_seconds: float = 0.0) -> dict[str, object]:
+    batch, redo_attempts = _redo_deferred_stops(batch, redo_window_seconds)
     reports, failed = [], list(batch.failed)
     for stop in batch.stops:
         report = dict(stop.report)
@@ -229,7 +358,10 @@ def cleanup_subagent_stops(batch: FrozenSubagentStops) -> dict[str, object]:
         reports.append(report)
     if failed:
         logging.getLogger(__name__).warning("子代理停止存在未确认项: %s", failed)
-    return {"ok": not failed and not batch.unconfirmed, "cancelled": reports, "failed": failed, "skipped": []}
+    result = {"ok": not failed and not batch.unconfirmed, "cancelled": reports, "failed": failed, "skipped": []}
+    if redo_attempts:
+        result["redo_attempts"] = redo_attempts
+    return result
 
 
 def _runner_never_started_handler(manager, authority) -> bool:
@@ -315,10 +447,16 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
     attempt_id = str(task.runner_active_attempt_id or authority.get("attempt_id") or "")
     findings_ledger, findings_recorded = _findings_ledger_snapshot(task)
     preserved = _projection_preserved(request, authority)
+    applied = [True]
 
     # LLM: reducer 只操作最新 canonical 行，不能从旧 task 覆盖并发字段；UNKNOWN 不经过此写路径。
+    #   S1 重做：上一次尝试已写入同一取消投影（失败发生在其后的步骤）时原样保留，不重写取消记录、不重复记工作日志。
     # 函数用途: 撤销原文件启动，把可停止任务收为请求的投影；保留业务终态和废弃轮记录。
     def close(current: SubAgentTask) -> None:
+        applied[0] = not (not preserved and projection == TaskStatus.CANCELLED.value
+                          and _cancel_projection_applied(current, attempt_id))
+        if not applied[0]:
+            return
         if current.runner_active_attempt_id != task.runner_active_attempt_id:
             raise RuntimeConflictError("取消投影的执行轮发生变化")
         if agent.subagents.runtime_db is None:
@@ -368,7 +506,7 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
 
     if not preserved or agent.subagents.runtime_db is None:
         task = agent.subagents.mutate(task.id, close)
-    if not preserved:
+    if not preserved and applied[0]:
         label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"
         agent.subagents.actions._append_task_work_log(task, f"{label}: status={projection} reason={request.reason}")
         if projection == TaskStatus.CANCELLED.value:
@@ -383,6 +521,13 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         "abandoned_attempt_id": attempt_id if not preserved else "", "conversation_link": link,
         "findings_ledger": findings_ledger, "findings_recorded": findings_recorded,
     }
+
+
+# 函数用途: 判断最新 canonical 行是否已带同一执行轮的取消投影（重做时据此保持原样）。
+def _cancel_projection_applied(current: SubAgentTask, attempt_id: str) -> bool:
+    cancel = (current.attributes or {}).get("cancel_subagents")
+    return (current.status == TaskStatus.CANCELLED.value and not current.runner_active_attempt_id
+            and isinstance(cancel, dict) and cancel.get("abandoned_attempt_id") == attempt_id)
 
 
 # 父会话链接的投影状态；interrupted 只允许显式恢复，任何 runner 不得据此隐式重启。

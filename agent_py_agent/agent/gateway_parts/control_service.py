@@ -20,7 +20,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,6 +86,7 @@ from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .restart_control import execute_restart_control
 from .stop_convergence import (
+    STOP_CHILD_REDO_WINDOW_SECONDS,
     allowed_stop_process_ids,
     note_cleanup_started,
     note_stop_target,
@@ -3557,16 +3558,21 @@ def _interrupt_task_registry_record(owner_agent: object, task_id: str) -> None:
 
 
 # LLM: 异步 worker 不再接收 agent 或任何查询选择器；只能消费在原控制锁内准备好的整树资源。
+#   唯一例外：批次自带的重做入口只重做可重试准入拒绝的原冻结步骤（窗口 STOP_CHILD_REDO_WINDOW_SECONDS）。
+#   worker 在空 Context 里启动：3.14t 的线程默认继承调用方 Context，会把控制面容量车道与停止目标作用域
+#   带进长时间运行的清理；3.12 本来就从空 Context 开始，两种解释器由此一致。
 # 函数用途: 锁外清理原主任务及其原孩子，恢复后新建的任务不会被旧停止请求纳入。
 def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     from ..conversation.task_resources import cleanup_task_resources
 
     # S1-4：本进程发起的整树清理登记结束与否，停止回执的“进程已物理退出”证明据此等待。
     note_cleanup_started(request_id)
-    threading.Thread(
-        target=run_tracked_cleanup, args=(request_id, lambda: cleanup_task_resources(resources)),
+    worker = threading.Thread(
+        target=run_tracked_cleanup,
+        args=(request_id, lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS)),
         name=f"cancel-{request_id}", daemon=True,
-    ).start()
+    )
+    Context().run(worker.start)
 
 
 # 每个会话视图每个目录最多核读这么多份候选记录（常规 .json 文件）；超出后必须标部分覆盖，不能把未知当成空闲。

@@ -1,0 +1,191 @@
+"""S1 门：停止的子代理准备遇到可重试准入拒绝时，由锁外清理线程重做原冻结步骤，不扩大范围。"""
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from agent_py_agent.agent.conversation import task_resources
+from agent_py_agent.agent.conversation.task_resources import (
+    cleanup_task_resources,
+    freeze_task_resources,
+)
+from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    RuntimeDatabaseRecoveryRequired,
+)
+from agent_py_agent.agent.subagents import cancellation
+from agent_py_agent.agent.subagents.cancellation import (
+    cleanup_subagent_stops,
+    deferrable_stop_error,
+    prepare_subagent_stops,
+)
+from agent_py_agent.agent.subagents.services.persistence.run_index import (
+    SubagentRunIndexUnavailable,
+)
+from agent_py_agent.tests.test_subagent_resource_stop import (
+    _child,
+    _record_cleanups,
+    _request,
+    _resource_scope,
+)
+from agent_py_agent.tests.test_task_resource_stop import _write
+from agent_py_agent.tests.test_task_resource_stop import main_task as main_task
+
+
+def _admission_refusal():
+    return RuntimeDatabaseDeferred("control_fd_capacity", effect_scope="database_connection_admission",
+                                   effect_outcome="not_started")
+
+
+def _refuse_once(monkeypatch, name, run_id, calls):
+    original = getattr(cancellation, name)
+
+    def wrapped(*args, **kwargs):
+        request = args[1]
+        calls.append(request.task.id)
+        if request.task.id == run_id and calls.count(run_id) == 1:
+            raise _admission_refusal()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cancellation, name, wrapped)
+
+
+@pytest.fixture(autouse=True)
+def _fast_redo(monkeypatch):
+    monkeypatch.setattr(cancellation, "SUBAGENT_STOP_REDO_BASE_SECONDS", 0.01)
+
+
+def test_only_not_started_admission_refusals_and_index_gaps_are_deferrable():
+    assert deferrable_stop_error(_admission_refusal())
+    assert deferrable_stop_error(SubagentRunIndexUnavailable("pending canonical commits"))
+    assert not deferrable_stop_error(RuntimeDatabaseDeferred("control_fd_capacity", effect_outcome="unknown"))
+    assert not deferrable_stop_error(RuntimeDatabaseRecoveryRequired("corrupt", effect_outcome="not_started"))
+    assert not deferrable_stop_error(OSError("controlled failure"))
+
+
+def test_deferred_authority_refusal_is_redone_and_the_whole_tree_converges(main_task, monkeypatch):
+    agent, _link, _record, scope, store = main_task
+    child = _child(agent, scope)
+    grandchild = _child(agent, scope, parent_id=child.id)
+    _write(store, _resource_scope(scope, child), "bg-child")
+    _write(store, _resource_scope(scope, grandchild), "bg-grandchild")
+    calls = []
+    _refuse_once(monkeypatch, "_close_authority", grandchild.id, calls)
+    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    assert batch.unconfirmed and not batch.failed and batch.redo is not None
+    assert [row["run_id"] for row in batch.deferred] == [grandchild.id]
+    assert agent.subagents.load(grandchild.id).status == "RUNNING"
+    selected = _record_cleanups(monkeypatch)
+    result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
+    assert result["ok"] and result["redo_attempts"] == 1 and not result["failed"], result
+    assert {row["run_id"] for row in result["cancelled"]} == {child.id, grandchild.id}
+    assert set(selected) == {"bg-child", "bg-grandchild"}
+    assert all(agent.subagents.load(run_id).status == "CANCELLED" for run_id in (child.id, grandchild.id))
+
+
+def test_default_callers_keep_retryable_refusals_as_failures(main_task, monkeypatch):
+    agent, _link, _record, scope, _store = main_task
+    child = _child(agent, scope)
+    calls = []
+    _refuse_once(monkeypatch, "_close_authority", child.id, calls)
+    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))])
+    assert batch.unconfirmed and batch.failed[0]["run_id"] == child.id and not batch.deferred
+    assert not cleanup_subagent_stops(batch, redo_window_seconds=5.0)["ok"]
+    # 开启了 defer 的批次在窗口为 0 时也不重做：仍待重做的步骤如实计入失败。
+    calls.clear()
+    deferred = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    result = cleanup_subagent_stops(deferred)
+    assert not result["ok"] and "redo_attempts" not in result
+    assert [row["run_id"] for row in result["failed"]] == [child.id]
+    assert agent.subagents.load(child.id).status == "RUNNING"
+
+
+def test_projection_redo_after_a_committed_cancel_keeps_the_original_record(main_task, monkeypatch):
+    agent, _link, _record, scope, _store = main_task
+    child = _child(agent, scope)
+    original_sync = cancellation._sync_cancelled_conversation_link
+    syncs, logs = [], []
+
+    def sync(agent_, task_id, status="cancelled"):
+        syncs.append(task_id)
+        if len(syncs) == 1:
+            raise _admission_refusal()
+        return original_sync(agent_, task_id, status)
+
+    original_log = agent.subagents.actions._append_task_work_log
+    monkeypatch.setattr(cancellation, "_sync_cancelled_conversation_link", sync)
+    monkeypatch.setattr(agent.subagents.actions, "_append_task_work_log",
+                        lambda task, message: (logs.append(message), original_log(task, message)))
+    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    assert [row["context"] for row in batch.deferred] == ["subagent_stop.projection"]
+    first = agent.subagents.load(child.id)
+    assert first.status == "CANCELLED"
+    record = dict(first.attributes["cancel_subagents"])
+    _record_cleanups(monkeypatch)
+    result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
+    assert result["ok"] and result["redo_attempts"] == 1, result
+    assert syncs == [child.id, child.id] and len(logs) == 1
+    assert agent.subagents.load(child.id).attributes["cancel_subagents"] == record
+    assert agent.conversation_store.tasks.load(child.id).status == "cancelled"
+
+
+def test_redo_never_closes_an_attempt_resumed_after_the_first_freeze(main_task, monkeypatch):
+    agent, _link, _record, scope, store = main_task
+    child = _child(agent, scope)
+    calls = []
+    _refuse_once(monkeypatch, "_close_authority", child.id, calls)
+    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    assert [row["run_id"] for row in batch.deferred] == [child.id]
+    # 另一条路径先停下这一轮，任务随后恢复成新执行轮；旧 stop 的重做不得关闭新执行轮。
+    assert cleanup_subagent_stops(prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))]))["ok"]
+    resumed = agent.subagents.lifecycle.prepare_runner_attempt(child.id)
+    _write(store, _resource_scope(scope, resumed), "bg-resumed")
+    result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
+    assert not result["ok"] and result["redo_attempts"] == 1
+    assert [row["context"] for row in result["failed"]] == ["subagent_stop.authority"]
+    assert agent.subagents.load(child.id).runner_active_attempt_id == resumed.runner_active_attempt_id
+    assert not store.load("bg-resumed").record["stop_requested"]
+
+
+def test_selection_redo_only_includes_runs_created_before_the_first_freeze(main_task, monkeypatch):
+    agent, _link, _record, scope, _store = main_task
+    child = _child(agent, scope)
+    original = agent.subagent_run_ids_for_request
+    selections = []
+
+    def select(request_id):
+        selections.append(request_id)
+        if len(selections) == 1:
+            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits in requested scope")
+        return original(request_id)
+
+    monkeypatch.setattr(agent, "subagent_run_ids_for_request", select)
+    with agent.subagents.creation_guard():
+        frozen = freeze_task_resources(agent, None, "request")
+    assert frozen.unconfirmed and [row["context"] for row in frozen.children.deferred] == ["task_stop.children"]
+    later = _child(agent, scope)
+    _record_cleanups(monkeypatch)
+    result = cleanup_task_resources(frozen, redo_window_seconds=5.0)
+    assert result["children"]["ok"] and result["children"]["redo_attempts"] == 1, result
+    assert [row["run_id"] for row in result["children"]["cancelled"]] == [child.id]
+    assert agent.subagents.load(child.id).status == "CANCELLED"
+    assert agent.subagents.load(later.id).status == "RUNNING"
+
+
+def test_gateway_cleanup_worker_redoes_in_a_fresh_context(monkeypatch):
+    observed, done = [], threading.Event()
+
+    def cleanup(resources, *, redo_window_seconds=0.0):
+        observed.append((resources, redo_window_seconds, sqlite_pool.capacity_class()))
+        done.set()
+        return {"main": {"status": "not_selected"}, "children": {"ok": True}}
+
+    monkeypatch.setattr(task_resources, "cleanup_task_resources", cleanup)
+    with sqlite_pool.sqlite_capacity_class("control"):
+        control_service._cancel_request_execution("s1-redo-request", resources="frozen")
+    assert done.wait(5)
+    # 3.14t 的线程默认继承调用方 Context；清理线程必须回到普通车道，不占控制面保留额度。
+    assert observed == [("frozen", stop_convergence.STOP_CHILD_REDO_WINDOW_SECONDS, "ordinary")]
