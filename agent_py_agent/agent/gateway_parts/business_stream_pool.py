@@ -2,12 +2,12 @@
 # 模块用途: 为原生长流提供独立有界线程、owner预留额度及可立即唤醒的停止令牌。
 from __future__ import annotations
 
-import select
 import socket
 import threading
 from collections import Counter
 from collections.abc import Mapping
 
+from ..common.fd_wait import fd_ready
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..conversation.business_access import BusinessError
 from ..plugin_host.errors import HostAPIError
@@ -53,8 +53,7 @@ class StreamTicket:
             sock = self._sock
         if sock is not None:
             try:
-                readable, _, _ = select.select([sock], [], [], 0)
-                closed = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b''
+                closed = fd_ready(sock, timeout=0) and sock.recv(1, socket.MSG_PEEK) == b''
             except (OSError, ValueError):
                 closed = True
             if closed:

@@ -6,13 +6,14 @@ import errno
 import math
 import numbers
 import os
-import select
 import socket
 import struct
 import sys
 import threading
 import time
 from contextlib import contextmanager
+
+from ..common.fd_wait import wait_ready
 
 # 参数用途: 原生消息业务载荷上限4096字节；系统头和凭据不计入业务载荷。
 MAX_PAYLOAD_BYTES = 4096
@@ -457,10 +458,9 @@ class _LinuxMessage:
         while True:
             remaining = max(0.0, deadline - time.monotonic())
             try:
-                read, write, _ = select.select(
+                read, write = wait_ready(
                     [] if writing else [self.sock],
                     [self.sock] if writing else [],
-                    [],
                     remaining,
                 )
             except InterruptedError:

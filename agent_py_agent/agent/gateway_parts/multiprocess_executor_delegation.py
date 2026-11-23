@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import select
 import stat
 import sys
 import time
@@ -13,6 +12,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from ..common.executor_registration import ExecutorRegistrationError, bind_worker_requirement
+from ..common.fd_wait import fd_ready
 from .multiprocess_executor_ledger import ExecutorLedger
 from .multiprocess_executor_process import WaitingExecutor, _write_context, abort_waiting
 from .multiprocess_executor_start import _registration, start_executor
@@ -97,7 +97,7 @@ def _read_exact(descriptor: int, length: int, deadline: float) -> bytes:
     result = b""
     while len(result) < length:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+        if remaining <= 0 or not fd_ready(descriptor, timeout=remaining):
             raise TimeoutError("executor_handoff_timeout")
         fragment = os.read(descriptor, length - len(result))
         if not fragment:
@@ -127,7 +127,7 @@ def receive_context(descriptor: int) -> dict:
             raise ValueError("invalid_executor_handoff_length")
         content = _read_exact(source.fileno(), length, deadline)
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([source.fileno()], [], [], remaining)[0] or os.read(source.fileno(), 1):
+        if remaining <= 0 or not fd_ready(source.fileno(), timeout=remaining) or os.read(source.fileno(), 1):
             raise ValueError("invalid_executor_handoff_end")
     payload = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_pairs)
     if (type(payload) is not dict or set(payload) != {"version", "gateway_root", "partition", "registration", "argv"}

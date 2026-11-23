@@ -5,6 +5,7 @@ import select
 import socket
 import threading
 
+from ..common.fd_wait import fd_ready
 from .multiprocess_kernel_peer import PeerCredentialsUnavailable, kernel_peer_pid
 from .multiprocess_worker_commit import WorkerCommitIssuer, WorkerCommitRejected
 
@@ -68,8 +69,7 @@ class PeerCommitChannel:
         try:
             if _kernel_stream_hangup(self._connection):
                 raise WorkerCommitRejected('original_channel_eof')
-            readable, _, _ = select.select([self._connection], [], [], 0)
-            if readable and self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b'':
+            if fd_ready(self._connection, timeout=0) and self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b'':
                 raise WorkerCommitRejected('original_channel_eof')
         except BlockingIOError:
             return

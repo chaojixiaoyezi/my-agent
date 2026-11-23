@@ -8,7 +8,6 @@ import hashlib
 import os
 import re
 import secrets
-import select
 import stat
 import subprocess
 import sys
@@ -18,6 +17,7 @@ from os import stat as _stat
 from pathlib import Path
 
 from ..common.directory_lock import locked_private_directory
+from ..common.fd_wait import fd_ready
 from ..common.nofollow_fs import (
     NoFollowPathError,
     open_directory_beneath,
@@ -203,7 +203,7 @@ def _git(descriptor, arguments):
     command = [sys.executable, "-c", "import os,sys; os.fchdir(int(sys.argv[1])); os.execvpe(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor), *git]
     with subprocess.Popen(command, cwd="/", pass_fds=(descriptor,), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         try:
-            while select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            while fd_ready(process.stdout, timeout=max(0, deadline - time.monotonic())):
                 chunk = os.read(process.stdout.fileno(), min(65536, _GIT_MAX + 1 - len(output)))
                 if not chunk:
                     break

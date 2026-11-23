@@ -69,8 +69,8 @@ def signals(case, monkeypatch, *, timeout=False, on_open=None):
         return os.open(case.exe, os.O_RDONLY)
     monkeypatch.setattr(module.os, 'pidfd_open', open_pid, raising=False)
     monkeypatch.setattr(module.signal, 'pidfd_send_signal', lambda fd, sig, *a: sent.append(sig), raising=False)
-    waits = [([], [], []), ([1], [], [])] if timeout else [([1], [], [])]
-    monkeypatch.setattr(module.select, 'select', lambda *a: waits.pop(0))
+    waits = [False, True] if timeout else [True]
+    monkeypatch.setattr(module, 'fd_ready', lambda *a, **k: waits.pop(0))
     monkeypatch.setattr(module.os, 'kill', lambda *a: pytest.fail('unsafe numeric PID signal'))
     return sent
 

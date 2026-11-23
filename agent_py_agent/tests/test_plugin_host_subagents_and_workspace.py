@@ -332,7 +332,7 @@ def test_git_timeout_stops_child_and_returns_typed_error(monkeypatch):
     process.poll.return_value = None
     calls = []
     monkeypatch.setattr(files.subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)) or process)
-    monkeypatch.setattr(files.select, "select", lambda *args: ([], [], []))
+    monkeypatch.setattr(files, "fd_ready", lambda *args, **kwargs: False)
     with pytest.raises(HostAPIError) as error:
         files._git(1, ["status"])
     assert error.value.status == 504

@@ -20,14 +20,14 @@ from agent_py_agent.tests.test_agents_source_repository import choose
 def test_pty_fd_close_waits_for_already_admitted_write(running, monkeypatch):
     _, session, _, _ = running
     entered, release, closing, closed = (threading.Event() for _ in range(4))
-    original_select = pty.select.select
+    original_ready = pty.fd_ready
     writes, errors = [], []
 
-    def paused_select(read, write, extra, timeout):
-        if session.master_fd in write:
+    def paused_ready(fd, *, write=False, timeout=None):
+        if write and fd == session.master_fd:
             entered.set()
             assert release.wait(3), "主线程必须释放写屏障"
-        return original_select(read, write, extra, timeout)
+        return original_ready(fd, write=write, timeout=timeout)
 
     def writer():
         try:
@@ -40,7 +40,7 @@ def test_pty_fd_close_waits_for_already_admitted_write(running, monkeypatch):
         pty._close_session_fd(session)
         closed.set()
 
-    monkeypatch.setattr(pty.select, "select", paused_select)
+    monkeypatch.setattr(pty, "fd_ready", paused_ready)
     write_thread = threading.Thread(target=writer)
     close_thread = threading.Thread(target=closer)
     write_thread.start()

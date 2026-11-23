@@ -8,7 +8,6 @@ import ctypes
 import json
 import math
 import os
-import select
 import stat
 import subprocess
 import sys
@@ -19,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from ..common.fd_wait import fd_ready
 from ..common.json_io import read_json_object_report
 from .background_process_launch import LAUNCH_SPEC_SCHEMA
 from .listen_scope import (
@@ -516,7 +516,7 @@ class _SanitizedBackgroundLog:
     def _drain(self, stream, path, sanitizer):
         with stream, path.open("ab") as output:
             while not self._stop.is_set():
-                if not select.select([stream], [], [], 0.1)[0]:
+                if not fd_ready(stream, timeout=0.1):
                     continue
                 chunk = os.read(stream.fileno(), 4096)
                 if not chunk:

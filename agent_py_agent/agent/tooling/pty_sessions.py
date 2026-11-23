@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import select
 import subprocess
 import sys
 import threading
@@ -32,6 +31,7 @@ from ..capability.agents_source_processes import (
     source_process_boundary,
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested, raise_if_cancelled
+from ..common.fd_wait import fd_ready
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from .models import (
@@ -1650,7 +1650,7 @@ def _resize_response(tool, session_id, session):
 # 函数用途: 单次等待可写并提交剩余输入，精确保留部分写状态。
 def _write_session_chunk(session, data, written):
     try:
-        return os.write(session.master_fd, data) if select.select([], [session.master_fd], [], .02)[1] else 0
+        return os.write(session.master_fd, data) if fd_ready(session.master_fd, write=True, timeout=.02) else 0
     except BlockingIOError:
         return 0
     except OSError as exc:

@@ -7,13 +7,13 @@ import math
 import os
 import platform
 import re
-import select
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from ..common.fd_wait import fd_ready
 from ..common.nofollow_fs import (
     ensure_private_dir,
     read_text_beneath,
@@ -251,11 +251,11 @@ def _terminate(tool, pid):
         if (not after or after['_identity'] != before['_identity'] or after['interactive'] or pid in tool._protected()):
             raise ValueError('目标进程身份或服务归属已变化，未发送信号')
         signal.pidfd_send_signal(fd, signal.SIGTERM)
-        if not select.select([fd], [], [], 0.3)[0]:
+        if not fd_ready(fd, timeout=0.3):
             if pid in tool._protected():
                 raise RuntimeError('TERM后目标被登记为服务，未升级KILL，请核对当前状态')
             signal.pidfd_send_signal(fd, signal.SIGKILL)
-            if not select.select([fd], [], [], 0.3)[0]:
+            if not fd_ready(fd, timeout=0.3):
                 raise RuntimeError('已发信号但目标退出未确认')
         return {'target_pid': pid, 'terminated': True}
     finally:

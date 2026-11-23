@@ -204,15 +204,16 @@ def release_tui_mouse_input(app: object) -> None:
 # 函数用途: 在终端鼠标关闭的网络往返期间丢弃在途输入，避免尾部残片落进 shell；不存储输入字节。
 def _drain_exit_input(input_stream: object, fd: int) -> None:
     import os
-    import select
     import termios
+
+    from ...agent.common.fd_wait import fd_ready
 
     try:
         with input_stream.raw_mode():
             termios.tcflush(fd, termios.TCIFLUSH)
             deadline = time.monotonic() + 0.25
             while time.monotonic() < deadline:
-                ready, _, _ = select.select([fd], [], [], min(0.05, max(0.0, deadline - time.monotonic())))
+                ready = fd_ready(fd, timeout=min(0.05, max(0.0, deadline - time.monotonic())))
                 if ready and not os.read(fd, 4096):
                     break
             termios.tcflush(fd, termios.TCIFLUSH)

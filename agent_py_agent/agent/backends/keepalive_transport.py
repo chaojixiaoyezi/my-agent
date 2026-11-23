@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import http.client
-import select
 import ssl
 import threading
 import time
@@ -22,6 +21,7 @@ from functools import cache
 from typing import Any
 
 from ..common.fast_dataclass import fast_frozen
+from ..common.fd_wait import fd_ready
 from .gateway_request_limits import remaining_deadline_seconds, stdlib_response_socket
 from .transport_timing import instrument_connection
 
@@ -370,17 +370,16 @@ def _selector(url: str) -> str:
     return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
 
-# LLM: 零超时 select：空闲长连接上出现可读事件只可能是对端关闭或协议外数据，两种都不能复用。
+# LLM: 零超时就绪探测（poll，无 FD 编号上限）：空闲长连接上出现可读事件只可能是对端关闭或协议外数据，两种都不能复用。
 # 函数用途: 判断一条空闲连接是否仍然安静可用。
 def _connection_quiet(connection: Any) -> bool:
     sock = getattr(connection, "sock", None)
     if sock is None:
         return False
     try:
-        readable, _, _ = select.select([sock], [], [], 0)
+        return not fd_ready(sock, timeout=0)
     except (OSError, ValueError):
         return False
-    return not readable
 
 
 # 函数用途: 关闭一条连接并吞掉清理噪声。

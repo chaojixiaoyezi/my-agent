@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import select
 import stat
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
+from ..common.fd_wait import wait_ready
 from ..common.nofollow_fs import open_directory_beneath
 from ..gateway_parts.business_api_v13_contracts import V13Call
 from ..path_access_policy import PathAccessPolicy
@@ -371,7 +371,7 @@ def _git(descriptor, arguments, hooks):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, _limits().SCM_GIT_TIMEOUT_SECONDS)
-                ready, _, _ = select.select(pipes, [], [], remaining)
+                ready, _ = wait_ready(pipes, (), remaining)
                 if not ready:
                     raise subprocess.TimeoutExpired(argv, _limits().SCM_GIT_TIMEOUT_SECONDS)
                 for stream in ready:
