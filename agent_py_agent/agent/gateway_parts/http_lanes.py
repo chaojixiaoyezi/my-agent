@@ -13,6 +13,7 @@ from itertools import count
 
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.lifo_work_queue import CancellableWorkQueue as _CancellableWorkQueue
+from ..observability import health_metrics
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket, complete_request_length
 from .http_routes import match_gateway_http_route
 from .io import gateway_request_deadline_scope
@@ -649,7 +650,9 @@ class _DeferredHTTPResponses:
 
     def _probe(self, waiting, now, ready):
         # 每个活动源每拍只核一次。连接各自比较初读前的证据，避免把旧订阅的变化抹掉。
+        # S0-5：按来源计数每次唤醒（变化 / 超时 / 断开）；一拍里没有任何连接就绪记为 idle（虚假唤醒）。
         stamps = {}
+        woke = False
         for response in waiting:
             if response.ready:
                 continue
@@ -658,6 +661,8 @@ class _DeferredHTTPResponses:
             except OSError:
                 disconnected = True
             if disconnected:
+                woke = True
+                health_metrics.PARKED_WAKES.add("disconnect")
                 if self._take(response, running=False):
                     response.prefix.clear()
                     self.server.shutdown_request(response.connection)
@@ -669,8 +674,19 @@ class _DeferredHTTPResponses:
                     stamps[key] = watch.read_stamp()
                 if not watch.changed(stamps[key]):
                     continue
+                health_metrics.PARKED_WAKES.add("change")
+            else:
+                health_metrics.PARKED_WAKES.add("timeout")
+            woke = True
             response.ready = True
             ready.setdefault(response.owner_id, deque()).append(response)
+        if waiting and not woke:
+            health_metrics.PARKED_WAKES.add("idle")
+
+    # 函数用途: 返回当前停泊的连接数（S0-5 健康观测；只取一次锁）。
+    def parked_count(self) -> int:
+        with self._lock:
+            return len(self._waiting)
 
     def _run(self):
         try:

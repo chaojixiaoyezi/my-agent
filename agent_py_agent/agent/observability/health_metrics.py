@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+# LLM: 常开的轻量健康观测（S0-5）：写方只改本线程自己的计数格，不取共享锁；读方合并各线程格子（读时合并）。
+#   free-threaded 下共享计数器会让多核争同一缓存行，所以每线程一格。线程退出后它的格子不再变化，
+#   读方（或新格子登记时）把死线程的格子并入“已退役”累计后丢弃，线程反复新建时格子数不会无限增长。
+#   直方图按 2 的幂分桶（微秒），p50/p99 取所在桶的上界，宁高勿低。
+#   只计量，不改变任何业务判定；ID 不进入标签。标签是固定的小集合（车道、来源、库文件名），
+#   直方图另设标签数上限，超出部分并入 other。
+#   与 observability.metrics（每指标一把锁的 Prometheus 文本暴露）不同，这里专供热路径，写方无锁。
+#   实测（3.14.10t，GIL 关闭）：单线程 add 约 70–90 ns；但多线程同时打同一指标时，指标对象与 threading.local
+#   的引用计数仍在核间来回（8 线程约 1.2 µs/次），所以只在每次借连接、每次唤醒这类低频点计量，不按行、不按字节。
+#   时钟在导入时绑定原函数：被测代码常把 time.monotonic / time.time 换成有限序列替身，计量不能消费它。
+# 模块用途: 进程内的分片计数器、延迟直方图与维护域进展账，供 /status 的 health 段读取。
+import os
+import threading
+import weakref
+from time import monotonic as _monotonic
+from time import time as _wall_time
+
+# 直方图桶数：2 的幂微秒桶覆盖 1 µs 到约 1.1 小时，再往上计入最后一桶。
+_HISTOGRAM_BUCKET_COUNT = 32
+# 单个直方图允许的不同标签数上限，超出的标签并入 other。
+_HISTOGRAM_LABEL_MAX_COUNT = 32
+# 登记新线程格子时，已登记格子数超过这个值就先清退死线程的格子。
+_SHARD_FOLD_THRESHOLD_COUNT = 64
+# 每个维护域保留的不同推迟原因数上限，超出的原因并入 other。
+_MAINTENANCE_REASON_MAX_COUNT = 16
+# 维护域 oldest_due 取这段时间内报告过的最大值（秒），过期后由新报告覆盖。
+MAINTENANCE_DUE_WINDOW_SECONDS = 900.0
+# 超出标签上限的标签统一并入的名字。
+OVERFLOW_LABEL = "other"
+
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _thread_dead(reference) -> bool:
+    thread = reference()
+    return thread is None or not thread.is_alive()
+
+
+# 类用途: 分片指标的公共部分：每线程格子登记、死线程格子并入已退役累计、读时合并。
+class _ShardedMetric:
+    def __init__(self, name: str):
+        self.name = name
+        self._local = threading.local()
+        self._shards: list[tuple[weakref.ref, dict]] = []
+        self._retired: dict = {}
+
+    def _cells(self) -> dict:
+        cells = getattr(self._local, "cells", None)
+        if cells is None:
+            cells = self._local.cells = {}
+            with _REGISTRY_LOCK:
+                if len(self._shards) >= _SHARD_FOLD_THRESHOLD_COUNT:
+                    self._fold_dead_locked()
+                self._shards.append((weakref.ref(threading.current_thread()), cells))
+        return cells
+
+    # LLM: 调用方持 _REGISTRY_LOCK；线程已退出时它的格子不会再写，复制一次即是终值。
+    def _fold_dead_locked(self) -> None:
+        live = []
+        for reference, cells in self._shards:
+            if _thread_dead(reference):
+                self._merge(self._retired, cells.copy())
+            else:
+                live.append((reference, cells))
+        self._shards = live
+
+    def _merge(self, totals: dict, cells: dict) -> None:
+        raise NotImplementedError
+
+    def _merged(self) -> dict:
+        with _REGISTRY_LOCK:
+            self._fold_dead_locked()
+            shards = [cells for _reference, cells in self._shards]
+            totals: dict = {}
+            self._merge(totals, self._retired)
+        for cells in shards:
+            # dict.copy 在 free-threaded 下持对象临界区，得到一致的副本；直接迭代可能撞上本线程新增标签。
+            self._merge(totals, cells.copy())
+        return totals
+
+
+# 类用途: 按标签分组的单调计数器；add 只写本线程的格子。
+class ShardedCounter(_ShardedMetric):
+    def add(self, label: str = "", amount: int = 1) -> None:
+        cells = self._cells()
+        cells[label] = cells.get(label, 0) + amount
+
+    def _merge(self, totals: dict, cells: dict) -> None:
+        for label, value in cells.items():
+            totals[label] = totals.get(label, 0) + value
+
+    # 函数用途: 合并各线程格子，返回 {标签: 总数}。
+    def snapshot(self) -> dict[str, int]:
+        return dict(sorted(self._merged().items()))
+
+
+def _bucket(seconds: float) -> int:
+    micros = int(seconds * 1_000_000)
+    return min(_HISTOGRAM_BUCKET_COUNT - 1, max(0, micros.bit_length()))
+
+
+# 类用途: 按标签分组的延迟直方图（2 的幂微秒桶），observe 只写本线程的格子；标签数有上限。
+class ShardedHistogram(_ShardedMetric):
+    def __init__(self, name: str, *, max_labels: int = _HISTOGRAM_LABEL_MAX_COUNT):
+        super().__init__(name)
+        self._max_labels = max_labels
+        self._labels: set[str] = set()
+
+    def observe(self, seconds: float, label: str = "") -> None:
+        cells = self._cells()
+        row = cells.get(label)
+        if row is None:
+            row = self._new_row(cells, label)
+        seconds = max(0.0, seconds)
+        row[_bucket(seconds)] += 1
+        micros = int(seconds * 1_000_000)
+        if micros > row[_HISTOGRAM_BUCKET_COUNT]:
+            row[_HISTOGRAM_BUCKET_COUNT] = micros
+
+    # LLM: 只在本线程第一次见到某标签时取锁；超出上限的标签每次都走这里并入 other（只发生在慢路径）。
+    def _new_row(self, cells: dict, label: str) -> list[int]:
+        with _REGISTRY_LOCK:
+            if label not in self._labels:
+                if len(self._labels) < self._max_labels:
+                    self._labels.add(label)
+                else:
+                    label = OVERFLOW_LABEL
+        row = cells.get(label)
+        if row is None:
+            row = cells[label] = [0] * (_HISTOGRAM_BUCKET_COUNT + 1)
+        return row
+
+    def _merge(self, totals: dict, cells: dict) -> None:
+        for label, row in cells.items():
+            row = list(row)
+            total = totals.get(label)
+            if total is None:
+                totals[label] = row
+                continue
+            for index in range(_HISTOGRAM_BUCKET_COUNT):
+                total[index] += row[index]
+            total[_HISTOGRAM_BUCKET_COUNT] = max(total[_HISTOGRAM_BUCKET_COUNT], row[_HISTOGRAM_BUCKET_COUNT])
+
+    # 函数用途: 合并各线程格子，返回 {标签: {count, p50_ms, p99_ms, max_ms}}。
+    def snapshot(self) -> dict[str, dict]:
+        return {label: _summary(row) for label, row in sorted(self._merged().items())}
+
+
+def _quantile_ms(row: list[int], count: int, fraction: float) -> float:
+    target, running = max(1, int(count * fraction + 0.999999)), 0
+    for index in range(_HISTOGRAM_BUCKET_COUNT):
+        running += row[index]
+        if running >= target:
+            return round((1 << index) / 1000.0, 3)
+    return round((1 << (_HISTOGRAM_BUCKET_COUNT - 1)) / 1000.0, 3)
+
+
+def _summary(row: list[int]) -> dict:
+    count = sum(row[:_HISTOGRAM_BUCKET_COUNT])
+    if not count:
+        return {"count": 0, "p50_ms": None, "p99_ms": None, "max_ms": None}
+    return {"count": count, "p50_ms": _quantile_ms(row, count, 0.50), "p99_ms": _quantile_ms(row, count, 0.99),
+            "max_ms": round(row[_HISTOGRAM_BUCKET_COUNT] / 1000.0, 3)}
+
+
+# 函数用途: 返回库的种类标签（文件名，不含目录），供直方图按库分组；同名库（各 owner 的 local.db）合为一类。
+def db_kind(path: object) -> str:
+    return os.path.basename(str(path)) or "unknown"
+
+
+# SQLite 连接准入排队等待（fifo_turn 从入队到离队，含被拒），标签为“车道:库文件名”。
+SQLITE_WAIT = ShardedHistogram("sqlite_wait")
+# SQLite 写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），标签为库文件名。
+SQLITE_WRITE_WAIT = ShardedHistogram("sqlite_write_wait")
+# 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / idle（一拍里没有任何连接就绪）。
+PARKED_WAKES = ShardedCounter("http_parked_wakes")
+# 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。
+THREAD_STARTS = ShardedCounter("thread_starts")
+# owner 级存储维护整体推迟的原因（例如保留策略不安全、协调者协议未就绪），按原因计数。
+MAINTENANCE_OWNER_DEFERRED = ShardedCounter("maintenance_owner_deferred")
+
+_THREAD_COUNTER_STATE = {"installed": False}
+
+
+# 函数用途: 计量用的单调时钟（导入时绑定的原函数）。
+def monotonic() -> float:
+    return _monotonic()
+
+
+# LLM: 只包一层计数后调用原 start，不改线程语义；幂等，只在 Gateway 进程启动时安装。
+# 函数用途: 统计进程内经 threading.Thread.start 出生的线程数，供线程出生率观察。
+def install_thread_start_counter() -> None:
+    with _REGISTRY_LOCK:
+        if _THREAD_COUNTER_STATE["installed"]:
+            return
+        _THREAD_COUNTER_STATE["installed"] = True
+        original = threading.Thread.start
+
+        def start(self, *args, **kwargs):
+            THREAD_STARTS.add()
+            return original(self, *args, **kwargs)
+
+        start.__wrapped__ = original
+        threading.Thread.start = start
+
+
+class _RateWindow:
+    """两次读之间的出生速率：读方按单调时钟差计算，不在写路径计时。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._last = None
+
+    def rate_per_minute(self, total: int) -> float | None:
+        now = _monotonic()
+        with self._lock:
+            last, self._last = self._last, (now, total)
+        if last is None or now <= last[0]:
+            return None
+        return round((total - last[1]) * 60.0 / (now - last[0]), 2)
+
+
+THREAD_BIRTH_RATE = _RateWindow()
+
+
+# 函数用途: 返回线程存活数、累计出生数与距上次读取的出生速率。
+def thread_snapshot() -> dict:
+    started = sum(THREAD_STARTS.snapshot().values())
+    return {"live": threading.active_count(), "started_total": started,
+            "counter_installed": _THREAD_COUNTER_STATE["installed"],
+            "births_per_minute": THREAD_BIRTH_RATE.rate_per_minute(started)}
+
+
+# LLM: 维护按 owner、按拍运行，频率低，用一把锁即可；键是固定的存储域名（storage_kind_registry），不含 owner。
+#   进程级聚合：advances / completes 说明游标在动，runs_since_progress 持续增长说明本进程里该域只跑不进；
+#   单个 owner 的游标仍以各自的维护状态文件为准。
+# 类用途: 记录每个存储维护域的运行、游标推进、完成、失败与推迟原因。
+class _MaintenanceHealth:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._kinds: dict[str, dict] = {}
+
+    def _row(self, kind: str) -> dict:
+        row = self._kinds.get(kind)
+        if row is None:
+            row = self._kinds[kind] = {
+                "runs": 0, "advances": 0, "completes": 0, "errors": 0, "item_errors": 0, "runs_since_progress": 0,
+                "last_run_at": None, "last_advance_at": None, "last_complete_at": None,
+                "last_error_code": None, "last_error_at": None, "deferred_reasons": {}, "due": None}
+        return row
+
+    # 函数用途: 记录一次域调用的结果（游标是否前进、是否完成一轮）。
+    def record_run(self, kind: str, *, advanced: bool, complete: bool) -> None:
+        now = _wall_time()
+        with self._lock:
+            row = self._row(kind)
+            row["runs"] += 1
+            row["last_run_at"] = now
+            if advanced:
+                row["advances"] += 1
+                row["last_advance_at"] = now
+            if complete:
+                row["completes"] += 1
+                row["last_complete_at"] = now
+            row["runs_since_progress"] = 0 if advanced or complete else row["runs_since_progress"] + 1
+
+    # 函数用途: 记录一次域调用抛出的失败（错误码，不含消息文本）。
+    def record_error(self, kind: str, code: str) -> None:
+        now = _wall_time()
+        with self._lock:
+            row = self._row(kind)
+            row["runs"] += 1
+            row["errors"] += 1
+            row["runs_since_progress"] += 1
+            row["last_run_at"] = row["last_error_at"] = now
+            row["last_error_code"] = code or "unknown"
+
+    # 函数用途: 记录域回执里的积压年龄、推迟原因与逐项错误数。
+    def record_receipt(self, kind: str, *, oldest_due_age_seconds=None, deferred_reason=None,
+                       item_errors: int = 0) -> None:
+        now = _monotonic()
+        with self._lock:
+            row = self._row(kind)
+            row["item_errors"] += item_errors
+            if oldest_due_age_seconds is not None:
+                due = row["due"]
+                if due is None or oldest_due_age_seconds >= due[0] or now - due[1] > MAINTENANCE_DUE_WINDOW_SECONDS:
+                    row["due"] = (float(oldest_due_age_seconds), now)
+            if deferred_reason:
+                reasons = row["deferred_reasons"]
+                if deferred_reason not in reasons and len(reasons) >= _MAINTENANCE_REASON_MAX_COUNT:
+                    deferred_reason = OVERFLOW_LABEL
+                reasons[deferred_reason] = reasons.get(deferred_reason, 0) + 1
+
+    # 函数用途: 返回各域进展的副本；oldest_due 给出窗口内最大值及其观测距今秒数。
+    def snapshot(self) -> dict[str, dict]:
+        now = _monotonic()
+        with self._lock:
+            rows = {kind: dict(row, deferred_reasons=dict(row["deferred_reasons"]))
+                    for kind, row in self._kinds.items()}
+        for row in rows.values():
+            due = row.pop("due")
+            row["oldest_due_age_seconds"] = None if due is None else round(due[0], 3)
+            row["oldest_due_observed_seconds_ago"] = None if due is None else round(now - due[1], 3)
+        return dict(sorted(rows.items()))
+
+
+MAINTENANCE = _MaintenanceHealth()

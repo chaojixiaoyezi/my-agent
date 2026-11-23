@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary
 
+from ..observability import health_metrics
 from .sqlite_connection import TrackedSQLiteConnection
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
@@ -64,6 +65,8 @@ class _Entry:
     leased: bool = True
     closed: bool = False
     idle_since: float = 0.0
+    # S0-5：本次借出的单调时刻，供 /status 报告每库最久未归还的借出时长；不参与任何回收判定。
+    leased_since: float = field(default_factory=health_metrics.monotonic)
     capacity: _ConnectionTicket | None = None
     cache_kind: object = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -331,6 +334,7 @@ class _CapacityLedger:
         from ..concurrency.interrupt import register_interrupt_wakeup
 
         ready = threading.Event()
+        waited_from = health_metrics.monotonic()
         with self.lock:
             queue = self.waiters.setdefault(database, deque())
             if not queue:
@@ -348,6 +352,7 @@ class _CapacityLedger:
                 raise refusal
             yield
         finally:
+            health_metrics.SQLITE_WAIT.observe(health_metrics.monotonic() - waited_from, _wait_label(database))
             with self.lock:
                 first = queue[0][0] is ready
                 queue.remove((ready, refusal.reason))
@@ -386,6 +391,7 @@ class _CapacityLedger:
     def snapshot(self):
         with self.lock:
             return {"pending_open_fds": self.pending_fd, "tracked_fds": self.live_fd,
+                    "sqlite_queued": sum(len(queue) for queue in self.waiters.values()),
                     "fds_by_lane": {lane: self.fd_by_lane[lane] for lane in sorted(_CAPACITY_CLASSES)},
                     "sqlite_by_lane": {lane: self.by_type["sqlite", lane] for lane in sorted(_CAPACITY_CLASSES)},
                     "sqlite_cached": self.cache_total,
@@ -748,6 +754,66 @@ def connection_budget_snapshot() -> dict[str, object]:
             "fds": {**_fd_breakdown({os.path.realpath(path) for path in by_db}), **_CAPACITY.snapshot()}}
 
 
+# 函数用途: 由准入等待键（库路径, 车道[, 目录投影]）生成直方图标签“车道:库文件名”。
+def _wait_label(wait_key) -> str:
+    if isinstance(wait_key, tuple) and len(wait_key) >= 2:
+        return f"{wait_key[1]}:{health_metrics.db_kind(wait_key[0])}"
+    return health_metrics.db_kind(wait_key)
+
+
+# LLM: 只读登记表与容量账本，不扫 FD、不开连接；各锁内只复制最小元组，成本与连接数成正比。
+#   reserved 取容量账本（准入实际看到的占用，含池外受管连接与尚未打开的预约），按车道细分；
+#   in_use / idle 合并池内条目与 runtime 受管连接（同一连接只计一次），idle 只算“已缓存且未借出”；
+#   池内已标记关闭、物理关闭尚未完成的单列为 closing，不冒充空闲；queued 按准入等待键（库路径, 车道）汇总。
+#   最久借出时长是池内连接上读事务年龄的上界（借出期间可能持有读快照），池外连接不在此列。
+# 函数用途: 返回 /status 每次可读的 SQLite 轻快照：账本计数与每库预约、在用、空闲、关闭中、排队和最久借出秒数。
+def sqlite_health_snapshot() -> dict[str, object]:
+    from ..runtime_db import recovery_guard
+
+    now = health_metrics.monotonic()
+    pid = os.getpid()
+    with recovery_guard._HELD_LOCK:
+        guarded = [(id(record["conn"]), str(record["path"]), bool(record["idle"]))
+                   for (owner, _), record in recovery_guard._HELD_CONNECTIONS.items() if owner == pid]
+    registry = _REGISTRY
+    with registry.lock:
+        pooled = [(id(entry.conn), str(path), entry.leased, entry.closed, entry.leased_since)
+                  for path, group in registry.entries.items() for entry in group]
+    with _CAPACITY.lock:
+        reserved = [(str(database), lane, count) for (backend, database, lane), count in _CAPACITY.by_db.items()
+                    if backend == "sqlite" and count]
+        queued = [(str(key[0] if isinstance(key, tuple) else key), len(queue))
+                  for key, queue in _CAPACITY.waiters.items()]
+    by_db: dict[str, dict] = {}
+
+    def row_for(path):
+        return by_db.setdefault(path, {"reserved": 0, "reserved_by_lane": {}, "in_use": 0, "idle": 0, "closing": 0,
+                                       "queued": 0, "oldest_lease_seconds": 0.0})
+
+    seen = set()
+    for conn_id, path, leased, closed, since in pooled:
+        seen.add(conn_id)
+        row = row_for(path)
+        if closed:
+            row["closing"] += 1
+        elif leased:
+            row["in_use"] += 1
+            row["oldest_lease_seconds"] = max(row["oldest_lease_seconds"], round(max(0.0, now - since), 3))
+        else:
+            row["idle"] += 1
+    for conn_id, path, idle in guarded:
+        if conn_id not in seen:
+            seen.add(conn_id)
+            row_for(path)["idle" if idle else "in_use"] += 1
+    for path, lane, count in reserved:
+        row = row_for(path)
+        row["reserved"] += count
+        row["reserved_by_lane"][lane] = count
+    for path, count in queued:
+        row_for(path)["queued"] += count
+    return {"ledger": _CAPACITY.snapshot(), "by_db": by_db}
+
+
 class PooledSqlite:
     """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程及时回收。"""
 
@@ -835,6 +901,8 @@ class PooledSqlite:
             reusable = entry.identity == self._identity() and entry.generation == state.current_generation()
             entry.leased = reusable
             entry.closed = not reusable
+            if reusable:
+                entry.leased_since = health_metrics.monotonic()
         if not reusable:
             registry.close(entry)
             return False
@@ -927,6 +995,7 @@ class PooledSqlite:
         now = _now()
         if now >= registry.next_retirement:
             registry.retire_idle(now, from_checkout=True)
+        write_from = health_metrics.monotonic() if write else 0.0
         with state.writer if write else nullcontext():
             entry, cacheable = self._acquire(registry, state)
             db = entry.conn
@@ -934,9 +1003,14 @@ class PooledSqlite:
             try:
                 with db:
                     if write:
-                        self._validate_before_return(db, entry.identity)
-                        db.execute("PRAGMA busy_timeout=5000").close()
-                        db.execute("BEGIN IMMEDIATE").close()
+                        try:
+                            self._validate_before_return(db, entry.identity)
+                            db.execute("PRAGMA busy_timeout=5000").close()
+                            db.execute("BEGIN IMMEDIATE").close()
+                        finally:
+                            # S0-5：写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），按库文件名分组。
+                            health_metrics.SQLITE_WRITE_WAIT.observe(health_metrics.monotonic() - write_from,
+                                                                     health_metrics.db_kind(self.path))
                     yield db
                     self._validate_before_return(db, entry.identity)
                 if isinstance(db, TrackedSQLiteConnection):

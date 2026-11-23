@@ -1490,9 +1490,16 @@ class _RequestDispatcher:
             return
         self._next_connection_budget_log_at = now + _CONNECTION_BUDGET_LOG_INTERVAL_SECONDS
         try:
+            from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, usable_fd_limit
             from ..agent.io.sqlite_pool import connection_budget_snapshot
 
             snapshot = connection_budget_snapshot()
+            # S0-5：FD 相对水位（占可用上限的百分比）随定期清点一起记录，达到告警线时 fd_alarm=true。
+            fds = snapshot["fds"]
+            usable = usable_fd_limit(fds.get("soft_limit"))
+            if fds.get("total") is not None and usable:
+                fds["usage_percent"] = round(fds["total"] * 100.0 / usable, 2)
+                fds["alarm"] = fds["usage_percent"] >= FD_ALARM_PERCENT
             by_db = snapshot["sqlite"]["by_db"]
             top = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
             snapshot["sqlite"]["by_db"] = {

@@ -181,6 +181,15 @@ def _initialize_capacity_profile() -> None:
     )
 
 
+# LLM: S0-5 常开计量只在 Gateway 进程安装：GC 停顿回调与线程出生计数；两者都幂等，只计量不改行为。
+# 函数用途: 安装 /status health 段依赖的进程级计量。
+def _install_health_meters() -> None:
+    from ..agent.observability import gc_pause_meter, health_metrics
+
+    gc_pause_meter.install()
+    health_metrics.install_thread_start_counter()
+
+
 # LLM: 启动时只记录一次运行时清单；有告警码（如 SQLite 处在 WAL-reset 缺陷范围内）时升级为 warning，不阻断启动。
 # 函数用途: 把解释器与 SQLite 清单写进启动日志，供升级前后对照与告警检索。
 def _record_runtime_manifest() -> None:
@@ -1630,6 +1639,7 @@ def _cmd_gateway_run_timed(args) -> int:
     args = frozen_gateway_arguments(args)
     mark_hosting_gateway_process()
     _initialize_capacity_profile()
+    _install_health_meters()
 
     install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
     install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))

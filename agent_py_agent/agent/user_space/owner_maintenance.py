@@ -941,6 +941,7 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
                                   should_yield=None, read_fence=None, order: tuple[str, ...] | None = None) -> dict:
     import math
 
+    from ..observability import health_metrics
     from .home_retention import maintenance_fence, require_maintenance_fence, storage_kind_registry
 
     require_schema_generation(previous)
@@ -1003,6 +1004,9 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
             # 领域已确认提交后才发布来源位置；若返回前失败，旧游标仍承担恢复责任。
             if read_fence is not None:
                 require_maintenance_fence(read_fence(), expected_fence)
+            # S0-5：游标是否前进、是否完成一轮进入进程内维护健康账（只计量）。
+            health_metrics.MAINTENANCE.record_run(key, advanced=receipt['cursor'] != cursors.get(key, {}),
+                                                  complete=receipt['complete'])
             cursors[key] = deepcopy(receipt['cursor'])
             items += receipt['items']
             size += receipt['bytes']
@@ -1018,6 +1022,7 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
             code = getattr(exc, 'code', '')
             if isinstance(exc, ValueError) and exc.args == ('MAINTENANCE_FENCE_CONFLICT',):
                 code = 'MAINTENANCE_FENCE_CONFLICT'
+            health_metrics.MAINTENANCE.record_error(key, code or type(exc).__name__)
             from ..contracts.diagnostics import redact_diagnostic_text
 
             errors.append({'kind': key, 'error_type': type(exc).__name__, 'error_code': code,
@@ -1458,6 +1463,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                     receipt['complete'] = False
                     receipt['deferred_reason'] = 'projection_source_changed'
             lane_reports[kind.kind] = {key: value for key, value in receipt.items() if key != 'cursor'}
+            # S0-5：积压年龄与推迟原因进入进程内维护健康账（只计量）。
+            from ..observability import health_metrics
+
+            health_metrics.MAINTENANCE.record_receipt(
+                kind.kind, oldest_due_age_seconds=receipt.get('oldest_due_age_seconds'),
+                deferred_reason=receipt.get('deferred_reason'), item_errors=len(receipt.get('errors') or ()))
             return {key: receipt[key] for key in ('cursor', 'complete', 'items', 'bytes')}
         return step
 
@@ -1476,6 +1487,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                          'deferred_reason') not in ('coordinator_adapter_protocol_required', 'retention_not_safe'),
                      deletion_enabled=False, quota_reconciliation=reconciliation,
                      deferred_reason='coordinator_adapter_protocol_required' if coordinator else 'retention_not_safe')
+        from ..observability import health_metrics
+
+        health_metrics.MAINTENANCE_OWNER_DEFERRED.add(state['deferred_reason'])
         if (coordinator and commit_transition is not None) or (not coordinator and state_locked):
             lane_adapters = {kind.kind: lane_adapter(kind, coordinator=coordinator, commit=commit_transition)
                              for kind in registry if kind.kind in LANE_BINDINGS

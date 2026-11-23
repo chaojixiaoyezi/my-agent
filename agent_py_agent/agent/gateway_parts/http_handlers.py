@@ -413,6 +413,13 @@ def handle_status(handler, server) -> None:
         response.update(adapter_process_facts(server.paths))
     except Exception as exc:  # noqa: BLE001 - 状态页不能因为适配器事实读取失败而 500
         response["adapter_facts_error"] = runtime_error_report(exc, context="gateway.status.adapter_facts")
+    # S0-5：常开的轻量健康观测；读取失败只记错误码，状态页本身不能因此 500。
+    try:
+        from .status_health import status_health
+
+        response["health"] = status_health(server)
+    except Exception as exc:  # noqa: BLE001 - 健康观测失败不影响状态页
+        response["health_error"] = runtime_error_report(exc, context="gateway.status.health")
     if state_load_error:
         response["state_load_error"] = state_load_error
     if isinstance(state.get("server_error"), dict):

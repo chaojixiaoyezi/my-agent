@@ -1065,6 +1065,7 @@ agent_py_agent/
 |   `-- script_runner.py # 受控子进程脚本执行器与凭据环境清洗
 |-- agent_py_agent/agent/observability/
 |   |-- __init__.py # 工具耗时遥测账本与任务调用检查器导出
+|   |-- health_metrics.py # S0-5 热路径无锁的分片计数器/延迟直方图（读时合并）与线程出生计数
 |   |-- task_call_inspector.py # 每次布置任务的完整代理/模型/资产/工具调用数据聚合
 |   `-- telemetry_ledger.py # 每个工具调用耗时账本与 P50/P95/Max 统计聚合
 |-- agent_py_agent/agent/tooling/scripts_tool.py # Agent 固化脚本管理、候选源评估与单次运行工具
@@ -3508,6 +3509,7 @@ agent_py_agent/
 |   |   |-- owner_retention.py          # 有精确在途保护的空闲 owner 缓存回收
 |   |   |-- bounded_http_server.py     # 单 Gateway 固定 daemon worker、128 在途上限与过载 503 背压
 |   |   |-- loop_health.py             # 派发线程起止/每次 tick/逃逸异常/错误打印失败的进程内账本，心跳与 /status 共用一份快照
+|   |   |-- status_health.py           # S0-5 /status health 段：池账本/借出时长/停泊/SSE/GC/线程；FD 与 WAL 清点走 10 s 后台 ReadView
 |   |   |-- control_service.py         # owner/thread 持久根任务的即时状态、纠偏和中断
 |   |   |-- control_operation_service.py # slash 控制副作用前置回执、幂等重放与 unknown 对账
 |   |   |-- workspace_scope.py         # 普通请求和控制入口共用的宿主目录与 owner 权限校验
