@@ -166,6 +166,21 @@ def _record_gil_state(stage: str) -> None:
     )
 
 
+# LLM: select.select 已清零（S0-2）之后才能抬高 NOFILE；setrlimit 失败只记原因并逐级回退，绝不阻断启动。
+# 函数用途: 启动时测一次宿主容量（CPU/内存/NOFILE）并提升 NOFILE 软限，结果写日志，/status 读同一份画像。
+def _initialize_capacity_profile() -> None:
+    from ..agent.common.capacity_profile import initialize_capacity_profile
+
+    profile = initialize_capacity_profile()
+    nofile = profile["inputs"]["nofile"]
+    logging.getLogger(__name__).info(
+        "gateway capacity profile cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s",
+        profile["inputs"]["cpu"]["value"], profile["inputs"]["memory"]["bytes"],
+        nofile.get("before"), nofile.get("effective"), nofile.get("usable"), nofile.get("reason"),
+        extra={"capacity_profile": profile},
+    )
+
+
 # LLM: 启动时只记录一次运行时清单；有告警码（如 SQLite 处在 WAL-reset 缺陷范围内）时升级为 warning，不阻断启动。
 # 函数用途: 把解释器与 SQLite 清单写进启动日志，供升级前后对照与告警检索。
 def _record_runtime_manifest() -> None:
@@ -370,8 +385,11 @@ def _gateway_popen_options() -> tuple[int, bool]:
 # LLM: 只影响新Gateway子进程；复制环境不污染父进程，cwd锁到原状态根，不从调用者源码目录抢先导入。
 # 函数用途: 用安全Python搜索路径拉起后台Gateway，日志和原进程组配置保持。
 def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
+    from ..agent.common.runtime_manifest import strip_free_threaded_tracemalloc
+
     creationflags, start_new_session = _gateway_popen_options()
-    environment = {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)}
+    environment = strip_free_threaded_tracemalloc(
+        {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
     with paths.log.open("ab") as log_file:
         return subprocess.Popen(
             command,
@@ -1594,6 +1612,10 @@ def _isolate_gateway_package_path() -> None:
 # 函数用途: 持原锁启动单进程；正数旧配置先完成可恢复迁移，绝不再选择worker拓扑。
 # LLM: Count0在来源门和业务副作用之前退役已证明死亡的MP设施，未知来源仍按原结构码拒绝。
 def cmd_gateway_run(args) -> int:
+    from ..agent.common.runtime_manifest import refuse_free_threaded_tracemalloc
+
+    # S0-4：PYTHONTRACEMALLOC / -X tracemalloc 在 GIL 关闭时会让多线程分配死锁；入口第一步、单线程阶段就停掉。
+    refuse_free_threaded_tracemalloc()
     with restart_startup_timing():
         return _cmd_gateway_run_timed(args)
 
@@ -1607,6 +1629,7 @@ def _cmd_gateway_run_timed(args) -> int:
 
     args = frozen_gateway_arguments(args)
     mark_hosting_gateway_process()
+    _initialize_capacity_profile()
 
     install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
     install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))

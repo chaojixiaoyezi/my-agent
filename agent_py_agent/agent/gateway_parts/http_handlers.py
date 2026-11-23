@@ -41,6 +41,7 @@ from ..auth.middleware import (
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..backends.http import unaccounted_probe_attempt_count
 from ..common.build_identity import get_build_identity
+from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
 from ..common.log_redaction import redact_sensitive_value
 from ..common.request_execution_ports import (
@@ -379,6 +380,8 @@ def handle_status(handler, server) -> None:
         "build_identity": get_build_identity(),
         # S0-1：解释器构建、实际 GIL 与 SQLite 版本/源码标识；SQLite 处在 WAL-reset 缺陷范围内时 warnings 非空。
         "runtime_manifest": runtime_manifest_status(),
+        # S0-3：宿主容量画像（C/M/F 及来源）、NOFILE 的 requested/effective/reason 与 §2.2 派生值；非 Gateway 进程为 null。
+        "capacity_profile": capacity_profile_status(),
     }
     in_flight_count, oldest_in_flight_age = model_call_inflight_snapshot()
     response["in_flight_model_call_count"] = in_flight_count

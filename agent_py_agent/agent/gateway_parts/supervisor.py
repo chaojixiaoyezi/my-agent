@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 
+from ..common.runtime_manifest import strip_free_threaded_tracemalloc
 from .daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     RunningPidReport,
@@ -373,6 +374,8 @@ def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start
     environment["MY_AGENT_HOME"] = str(supervisor._agent.home_paths.root.resolve())
     environment["MY_AGENT_CONFIG"] = str(Path(supervisor.config_path).expanduser().resolve())
     environment["MY_AGENT_DAEMON_LOG_PATH"] = str(supervisor._paths.log)
+    # S0-4：free-threaded 子进程不继承分配追踪（GIL 关闭时多线程分配会死锁）。
+    environment = strip_free_threaded_tracemalloc(environment)
     with supervisor._paths.log.open("ab") as log_file:
         return subprocess.Popen(
             cmd, cwd=str(Path(supervisor.config_path).resolve().parent.parent),

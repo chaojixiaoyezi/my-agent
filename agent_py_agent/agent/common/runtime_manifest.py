@@ -11,12 +11,48 @@ import platform
 import sqlite3
 import sys
 import sysconfig
+import threading
 
 # SQLite WAL-reset 缺陷（sqlite.org/wal.html 第 11 节）影响 3.7.0–3.51.2；3.51.3 起修复，3.44.6 与 3.50.7 是同线回移植修复版。
 _SQLITE_WAL_RESET_BACKPORT_FIXES = ((3, 44, 6), (3, 50, 7))
 _SQLITE_WAL_RESET_MAINLINE_FIX = (3, 51, 3)
 # 本仓直接依赖的编译特性：records 全文索引使用 fts5。
 _SQLITE_REQUIRED_OPTIONS = ("ENABLE_FTS5",)
+# S0-4：free-threaded 且 GIL 关闭时，启动入口已停掉的分配追踪（None 表示未发生）。
+_TRACEMALLOC_GUARD_LOCK = threading.Lock()
+_TRACEMALLOC_GUARD: str | None = None
+
+
+# LLM: 判据只看实际 GIL：free-threaded 构建在导入 C 扩展后可能重新启用 GIL，此时追踪不再有死锁风险。
+# 函数用途: 判断当前进程是否禁止分配追踪（free-threaded 且 GIL 关闭）。
+def allocation_tracing_forbidden() -> bool:
+    enabled = getattr(sys, "_is_gil_enabled", None)
+    return enabled is not None and enabled() is False
+
+
+# LLM: PYTHONTRACEMALLOC / -X tracemalloc 在任何线程启动前就打开追踪，进程内护栏来不及拦；入口第一步就停掉，
+#   只在单线程阶段调用，不在运行期反复开关；结果进入运行时清单，由启动日志与 /status 报告。
+# 函数用途: free-threaded 且 GIL 关闭时停止启动参数开启的分配追踪，返回处置结果或 None。
+def refuse_free_threaded_tracemalloc() -> str | None:
+    global _TRACEMALLOC_GUARD
+    if not allocation_tracing_forbidden():
+        return None
+    import tracemalloc
+
+    if not tracemalloc.is_tracing():
+        return None
+    tracemalloc.stop()
+    with _TRACEMALLOC_GUARD_LOCK:
+        _TRACEMALLOC_GUARD = "stopped_free_threaded"
+    return _TRACEMALLOC_GUARD
+
+
+# LLM: 子进程与本进程是同一解释器构建；显式 PYTHON_GIL=1 时子进程 GIL 开启，保留调用方的追踪设置。
+# 函数用途: 为将要拉起的 Gateway 子进程剥离 PYTHONTRACEMALLOC（free-threaded 构建且未强制开 GIL 时）。
+def strip_free_threaded_tracemalloc(environment: dict) -> dict:
+    if not sysconfig.get_config_var("Py_GIL_DISABLED") or environment.get("PYTHON_GIL") == "1":
+        return environment
+    return {key: value for key, value in environment.items() if key != "PYTHONTRACEMALLOC"}
 
 
 # LLM: 回移植只修同一 minor 线（3.44.x 自 3.44.6、3.50.x 自 3.50.7）；其余版本必须不低于 3.51.3。
@@ -72,6 +108,11 @@ def _static_manifest() -> dict:
 def runtime_manifest() -> dict:
     manifest = json.loads(json.dumps(_static_manifest()))
     manifest["python"]["gil_enabled"] = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+    with _TRACEMALLOC_GUARD_LOCK:
+        guard = _TRACEMALLOC_GUARD
+    manifest["python"]["tracemalloc_guard"] = guard
+    if guard is not None:
+        manifest["warnings"].append("tracemalloc_refused_free_threaded")
     manifest["status"] = "warning" if manifest["warnings"] else "ok"
     return manifest
 

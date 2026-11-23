@@ -23,6 +23,10 @@ from pathlib import Path
 
 from ..agent.common.json_io import write_private_text_file_atomic
 from ..agent.common.nofollow_fs import ensure_private_dir
+from ..agent.common.runtime_manifest import (
+    refuse_free_threaded_tracemalloc,
+    strip_free_threaded_tracemalloc,
+)
 from ..agent.gateway_parts import gateway_paths, gateway_running
 from ..agent.gateway_parts.daemon_control import get_running_pid, get_running_pid_report
 from ..agent.gateway_parts.io import write_json_file_atomic
@@ -202,7 +206,7 @@ def _spawn_daemon(cmd: list[str], log_path: Path) -> subprocess.Popen:
     with log_path.open("ab") as log_file:
         return subprocess.Popen(
             cmd, cwd=ROOT.parent, stdin=subprocess.DEVNULL,
-            env={**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(log_path)},
+            env=strip_free_threaded_tracemalloc({**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(log_path)}),
             stdout=log_file, stderr=subprocess.STDOUT,
             creationflags=creationflags, start_new_session=start_new_session,
         )
@@ -277,6 +281,8 @@ def cmd_supervisor_start(args) -> int:
 # LLM: 唯一CLI组合根沿make_agent解析YAML/环境/owner与工作区一次，延迟本监护进程不用的MCP；runtime只消费这个真实Agent，不能注入任意factory或Count0默认。
 # 函数用途: 装配实际Agent后进入原监护循环，配置失败仍沿原CLI错误出口。
 def cmd_supervisor_run(args) -> int:
+    # S0-4：监护进程同样是长驻多线程进程；GIL 关闭时停掉启动参数开启的分配追踪。
+    refuse_free_threaded_tracemalloc()
     from ..agent.observability.log_volume_rotation import (
         install_daemon_log_rotation,
         supervisor_log_sink,

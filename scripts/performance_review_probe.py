@@ -22,24 +22,28 @@ ROOT = Path(__file__).resolve().parents[1]
 def measure_call(operation, *, iterations=3, warmup=1):
     if type(iterations) is not int or type(warmup) is not int or not 1 <= iterations <= 500 or not 0 <= warmup <= 25:
         raise ValueError("iterations须为1到500，warmup须为0到25")
-    if tracemalloc.is_tracing():
+    # S0-4：free-threaded 且 GIL 关闭时不启用分配追踪（多线程分配会死锁），峰值记 None 而不是 0。
+    tracing = not (getattr(sys, "_is_gil_enabled", None) is not None and sys._is_gil_enabled() is False)
+    if tracing and tracemalloc.is_tracing():
         raise RuntimeError("已有内存跟踪，拒绝重置其他观察者")
     samples = []
     for _ in range(warmup):
         operation()
     for _ in range(iterations):
-        tracemalloc.start()
+        if tracing:
+            tracemalloc.start()
         try:
             wall, cpu = time.perf_counter(), time.process_time()
             operation()
             elapsed, used = time.perf_counter() - wall, time.process_time() - cpu
-            _, peak = tracemalloc.get_traced_memory()
+            peak = tracemalloc.get_traced_memory()[1] if tracing else None
             samples.append({"wall_seconds": elapsed, "cpu_seconds": used, "python_peak_bytes": peak})
         finally:
-            tracemalloc.stop()
+            if tracing:
+                tracemalloc.stop()
     return {"samples": samples, "iterations": iterations, "warmup": warmup,
             "median_wall_seconds": statistics.median(s["wall_seconds"] for s in samples),
-            "max_python_peak_bytes": max(s["python_peak_bytes"] for s in samples)}
+            "max_python_peak_bytes": max(s["python_peak_bytes"] for s in samples) if tracing else None}
 
 
 # LLM: 来源摘要取当前源码字节，不能用HEAD号掩盖未提交版本；不包含配置值或秘密。

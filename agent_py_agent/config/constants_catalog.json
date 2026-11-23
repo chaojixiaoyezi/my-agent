@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1796,
+  "count": 1798,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3642,6 +3642,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "可能发生原子替换（inode 复用、时间戳同片）。窗口内读到的结果只返回、不放进缓存。"
+    },
+    {
+      "name": "NOFILE_TARGET_MAX_COUNT",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 262144,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "NOFILE 软限的目标上界：单进程 26 万个 FD 已远超 64C 的设计负载。"
+    },
+    {
+      "name": "OWNER_RSS_P95_INITIAL_BYTES",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "其它",
+      "description": "owner 常驻内存 p95 的初值（字节），需在 Linux 扫参后校准。"
     },
     {
       "name": "_DARWIN_KINFO_BUFFER_BYTES",

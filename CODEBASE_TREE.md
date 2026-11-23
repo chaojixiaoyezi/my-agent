@@ -484,7 +484,9 @@ agent_py_agent/
 |   |   `-- handoff_board.py                       # 跨 Agent 交接看板与状态维护
 |   |-- common/
 |   |   |-- build_identity.py                      # 构建身份指纹与环境元数据生成
-|   |   `-- runtime_manifest.py                    # S0-1 运行时清单：解释器构建、实际 GIL、SQLite 版本与 WAL-reset 告警
+|   |   |-- capacity_profile.py                    # S0-3 宿主容量画像（CPU/内存/NOFILE）、NOFILE 提升与 §2.2 派生值
+|   |   |-- fd_wait.py                             # S0-2 无 FD 编号上限的就绪等待（poll），替换 select.select
+|   |   `-- runtime_manifest.py                    # S0-1/S0-4 运行时清单、SQLite WAL-reset 告警、free-threaded 追踪护栏
 |   |-- conversation/
 |   |   `-- background_scheduling_view.py          # 后台调度视图与活跃任务投影
 |   |-- gateway_parts/
