@@ -84,6 +84,8 @@ _CONTROL_OPERATION_STATES = {
 }
 # 不再推进的回执状态：保留期到后可退役，客户端据此停止轮询。
 _CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "physical_exit_unconfirmed"})
+# 带冻结清单的 stop 回执仍在收敛中的状态；只有这两种状态需要停止义务驱动。
+_STOP_IN_PROGRESS_STATES = frozenset({"executing", "stop_convergence_pending"})
 # stop 回执里同 ID 重试与后台车道可以继续推进的状态。
 _STOP_CONTINUABLE_STATES = frozenset({"executing", "stop_convergence_pending", "physical_exit_unconfirmed"})
 _CONTROL_OPERATION_ID = re.compile(r"^gwctl-msg-[0-9a-f]{32}$")
@@ -539,6 +541,12 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             return
         if receipt.state not in _CONTROL_SETTLED_STATES:
             result["kept_nonterminal"] += 1
+            if (receipt.command_kind == "stop" and receipt.stop_manifest is not None and receipt.dispatch is None
+                    and receipt.state in _STOP_IN_PROGRESS_STATES):
+                from .stop_convergence import restore_stop_obligation
+
+                # 保留扫描本来就逐条走过回执：进行中 stop 的义务缺失时补上，没有客户端轮询也能自愈。
+                restore_stop_obligation(paths, operation_id)
             return
         if receipt.updated_at >= cutoff:
             return
@@ -1027,15 +1035,13 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
         STOP_CONVERGENCE_POLL_SECONDS,
         count_stop_outcome,
         evaluate_stop_proofs,
-        settle_marked_queued_stops,
         settle_stop_obligation,
     )
 
     manifest = receipt.stop_manifest
     scope = _receipt_scope(receipt)
     until = time.monotonic() + max(0.0, wait_seconds)
-    settle_marked_queued_stops(agent, paths, scope, manifest)
-    convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
+    convergence = _settle_and_evaluate_stop(agent, paths, scope, manifest)
     yielded = False
     while not convergence["converged"] and time.monotonic() + STOP_CONVERGENCE_POLL_SECONDS <= until:
         if http_lane_queued_requests():
@@ -1058,6 +1064,30 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     if first:
         command_completed(agent, updated)
     return updated
+
+
+# LLM: 收敛期限内的异常照常上抛，由首次 POST、同 ID 重试或车道按原路径再推进；期限过后核证本身失败时按全部未证明
+#   处理，回执仍能收为 physical_exit_unconfirmed 并结清义务，确定性错误不会让回执永远停在进行中。锁忙始终上抛。
+# 函数用途: 结清已标记的排队 stop 并核对四项证明；期限过后核证失败时返回全部未证明的结果。
+def _settle_and_evaluate_stop(agent, paths, scope, manifest) -> dict:
+    from .stop_convergence import (
+        STOP_CONVERGENCE_DEADLINE_SECONDS,
+        count_stop_outcome,
+        evaluate_stop_proofs,
+        settle_marked_queued_stops,
+        unproven_stop_convergence,
+    )
+
+    try:
+        settle_marked_queued_stops(agent, paths, scope, manifest)
+        return evaluate_stop_proofs(agent, paths, scope, manifest)
+    except GatewayLockDeadlineExpired:
+        raise
+    except Exception:
+        if time.time() < float(manifest["frozen_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS:
+            raise
+        count_stop_outcome("proofs_unavailable")
+        return unproven_stop_convergence(manifest)
 
 
 def _stop_convergence_state(manifest, convergence) -> str:
@@ -1102,6 +1132,32 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     return projected
 
 
+# LLM: GET 只读：收敛期限未到原样返回；期限已过仍进行中（驱动缺失或一直失败）时按一次只读核证投影结论，不写回，
+#   客户端的轮询在期限后必然结束。acted 未知（首次执行中途结束）时不核证，如实投影为未确认；核证失败按全部未证明。
+# 函数用途: 为期限已过仍进行中的 stop 回执构造只读结论投影。
+def _past_deadline_stop_projection(agent, paths, receipt):
+    from .stop_convergence import (
+        STOP_CONVERGENCE_DEADLINE_SECONDS,
+        evaluate_stop_proofs,
+        unproven_stop_convergence,
+    )
+
+    manifest = receipt.stop_manifest
+    if time.time() < float(manifest["frozen_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS:
+        return receipt
+    if manifest["acted"] is None:
+        manifest = {**manifest, "acted_partial": True}
+        convergence = unproven_stop_convergence(manifest)
+    else:
+        try:
+            convergence = evaluate_stop_proofs(agent, paths, _receipt_scope(receipt), manifest)
+        except Exception:  # noqa: BLE001 - 只读投影的核证失败按全部未证明
+            convergence = unproven_stop_convergence(manifest)
+    state = _stop_convergence_state(manifest, convergence)
+    return replace(receipt, state=state, stop_manifest=manifest, error={},
+                   result=_stop_convergence_result(manifest, receipt.result, convergence, state))
+
+
 # LLM: 旧回执没有冻结清单，不能补签目标；只核验它记下的精确回合，其余部分如实保持未确认。GET 只投影它，不写回。
 # 函数用途: 为没有冻结清单的旧 executing stop 回执构造 physical_exit_unconfirmed 回执。
 def _legacy_stop_unconfirmed(paths, receipt):
@@ -1121,13 +1177,16 @@ def _legacy_stop_unconfirmed(paths, receipt):
     return replace(receipt, state="physical_exit_unconfirmed", result=result, error={}, updated_at=time.time())
 
 
-# LLM: 后台收敛车道：只取已到期的有界一页停止义务；回执锁正忙或推进失败就按退避推迟，回执已不再进行中（或不归本账
+# LLM: 后台收敛车道：只取已到期的有界一页停止义务；回执锁正忙或未收敛就按退避推迟，回执已不再进行中（或不归本账
 #   负责：没有清单、已分派、非 stop）就结清义务。锁等待共用一个步内期限，车道线程不会无界阻塞。
+#   推进抛错（含读不出的回执：EMFILE 等瞬时错误同样表现为读失败，不能一次就判坏）按连续失败计数，每段连续失败只报
+#   首次；收敛期限过后连续失败到上限即放弃该义务并报一次。回执仍进行中时 GET 与回执保留扫描会补登记。
 # 函数用途: 推进一页到期的停止义务，返回距下一条到期义务的秒数（账空时 None）。
 def drain_stop_obligations(agent, paths) -> float | None:
     from .io import gateway_request_deadline_scope
     from .logging import _report_gateway_side_effect_error
     from .stop_convergence import (
+        count_stop_outcome,
         defer_stop_obligation,
         due_stop_obligations,
         next_stop_obligation_seconds,
@@ -1136,25 +1195,31 @@ def drain_stop_obligations(agent, paths) -> float | None:
 
     page, _wait = due_stop_obligations(paths)
     for operation_id in page:
+        error = None
         try:
             with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS):
                 settled = _advance_stop_obligation(agent, paths, operation_id)
         except GatewayLockDeadlineExpired:
             settled = False
         except Exception as exc:  # noqa: BLE001 - 单条失败只推迟，不影响其他义务
-            _report_gateway_side_effect_error("drain_stop_obligation", operation_id, exc)
-            settled = False
+            error, settled = exc, False
         if settled:
             settle_stop_obligation(paths, operation_id)
-        else:
-            defer_stop_obligation(paths, operation_id)
+            continue
+        failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None)
+        if failures == 1:
+            _report_gateway_side_effect_error("drain_stop_obligation", operation_id, error)
+        if abandon:
+            settle_stop_obligation(paths, operation_id)
+            count_stop_outcome("obligation_abandoned")
+            _report_gateway_side_effect_error("abandon_stop_obligation", operation_id, error)
     return next_stop_obligation_seconds(paths)
 
 
 def _advance_stop_obligation(agent, paths, operation_id) -> bool:
     from .multiprocess_local_control import local_control_operation_scope
 
-    in_progress = {"executing", "stop_convergence_pending"}
+    in_progress = _STOP_IN_PROGRESS_STATES
     try:
         observed = read_gateway_control_operation(paths, operation_id)
     except ValueError:
@@ -1275,6 +1340,13 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id, *, own
         #   带清单的进行中回执由后台收敛车道或同 ID 重试推进。
         if receipt.state == "executing" and receipt.stop_manifest is None:
             return _legacy_stop_unconfirmed(paths, receipt)
+        if (receipt.stop_manifest is not None and receipt.dispatch is None
+                and receipt.state in _STOP_IN_PROGRESS_STATES):
+            from .stop_convergence import restore_stop_obligation
+
+            # 停止义务只是车道的发现入口，不是回执：缺失时补上（一次 stat），回执本身仍只读。
+            restore_stop_obligation(paths, operation_id)
+            return _past_deadline_stop_projection(agent, paths, receipt)
         return receipt
     if receipt.state == "executing":
         receipt = replace(

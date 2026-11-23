@@ -242,15 +242,14 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
         return _stop_batch(agent, stops, failed, deferred, tasks, closed_ids, signals)
 
 
-# LLM: 只在锁外清理线程里按退避调用批次自带的重做入口，窗口为 0 时不重做；窗口耗尽或遇到不可重做错误时，
+# LLM: 只在锁外清理线程里按退避调用批次自带的重做入口；截止时刻由调用方在清理开始时定下，窗口为 0 时不重做。
+#   每次重做新冻结的停止项立即交给 clean，不等其它仍被拒绝的步骤；窗口耗尽或遇到不可重做错误时，
 #   仍待重做的步骤如实计入失败，清理结果 ok=False。
-# 函数用途: 在清理 runner 与资源之前重做可重试的停止准备步骤，返回只含 stops/failed 的批次与重做次数。
-def _redo_deferred_stops(batch: FrozenSubagentStops, window_seconds: float) -> tuple[FrozenSubagentStops, int]:
-    if not batch.deferred:
-        return batch, 0
-    stops, failed = list(batch.stops), list(batch.failed)
+# 函数用途: 重做可重试的停止准备步骤，返回 (重做新冻结的停止项, 失败项, 重做次数)。
+def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Callable[[tuple], None],
+                         ) -> tuple[list[FrozenSubagentStop], list[dict[str, object]], int]:
+    stops, failed = [], []
     deferred, redo = batch.deferred, batch.redo
-    deadline = time.monotonic() + max(0.0, window_seconds)
     delay, attempts = SUBAGENT_STOP_REDO_BASE_SECONDS, 0
     while deferred and redo is not None and time.monotonic() + delay <= deadline:
         time.sleep(delay)
@@ -263,11 +262,12 @@ def _redo_deferred_stops(batch: FrozenSubagentStops, window_seconds: float) -> t
                 continue
             failed.append(_failure("", exc, "subagent_stop.redo"))
             break
+        clean(extra.stops)
         stops.extend(extra.stops)
         failed.extend(extra.failed)
         deferred, redo = extra.deferred, extra.redo
     failed.extend(deferred)
-    return FrozenSubagentStops(tuple(stops), tuple(failed)), attempts
+    return stops, failed, attempts
 
 
 def _stop_scope_tasks(manager, requests, include_descendants):
@@ -308,12 +308,30 @@ def _control_identity(task: SubAgentTask) -> tuple:
 
 
 # LLM: 无 agent 参数，无法重新发现后代；逐项异常保留其它资源清理，原业务状态不由进程退出回写。
-#   redo_window_seconds>0 只由锁外异步清理线程传入：先按批次自带入口重做可重试的准备步骤，再清理全部冻结项。
+#   已冻结项立即清理，不等重做；redo_window_seconds>0 只由锁外异步清理线程传入，窗口从清理开始计，
+#   重做新冻结的项随到随清。
 # 函数用途: 锁外清理固定批次，独占 runner 升级后仍活/身份不明必须失败，共享宿主不发信号。
 def cleanup_subagent_stops(batch: FrozenSubagentStops, *, redo_window_seconds: float = 0.0) -> dict[str, object]:
-    batch, redo_attempts = _redo_deferred_stops(batch, redo_window_seconds)
+    deadline = time.monotonic() + max(0.0, redo_window_seconds)
     reports, failed = [], list(batch.failed)
-    for stop in batch.stops:
+    clean = partial(_cleanup_frozen_stops, reports=reports, failed=failed)
+    clean(batch.stops)
+    redone, redo_failed, redo_attempts = _redo_deferred_stops(batch, deadline, clean)
+    failed.extend(redo_failed)
+    if failed:
+        logging.getLogger(__name__).warning("子代理停止存在未确认项: %s", failed)
+    # 重做之后不再有待重做步骤；未确认只看失败项与各冻结项的资源冻结错误。
+    final = FrozenSubagentStops((*batch.stops, *redone), tuple(failed))
+    result = {"ok": not final.unconfirmed, "cancelled": reports, "failed": failed, "skipped": []}
+    if redo_attempts:
+        result["redo_attempts"] = redo_attempts
+    return result
+
+
+# LLM: 逐项异常只记入失败，不中断其它停止项；共享宿主不发信号，独占 runner 升级后仍活或身份不明必须失败。
+# 函数用途: 清理一组已冻结的子代理停止项（资源与 runner），把报告与失败项追加到调用方的列表。
+def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
+    for stop in stops:
         report = dict(stop.report)
         try:
             report["resources"] = process_resources.cleanup_process_stop(stop.resources) if stop.resources is not None else {"status": "not_requested"}
@@ -356,12 +374,6 @@ def cleanup_subagent_stops(batch: FrozenSubagentStops, *, redo_window_seconds: f
                 report["pid_report"] = {**stop.runner.report, "host_exited": False, "identity_confirmed": False}
             failed.append(failure)
         reports.append(report)
-    if failed:
-        logging.getLogger(__name__).warning("子代理停止存在未确认项: %s", failed)
-    result = {"ok": not failed and not batch.unconfirmed, "cancelled": reports, "failed": failed, "skipped": []}
-    if redo_attempts:
-        result["redo_attempts"] = redo_attempts
-    return result
 
 
 def _runner_never_started_handler(manager, authority) -> bool:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1832,
+  "count": 1833,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7436,12 +7436,20 @@
       "description": "冻结清单每类候选目标的上限（条）；超出的部分属于未知，回执最终如实报 physical_exit_unconfirmed。"
     },
     {
+      "name": "_STOP_OBLIGATION_FAILURE_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 6,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "收敛期限过后，推进同一条停止义务连续失败到这么多次就放弃该义务；回执仍是权威，GET 按期限投影它的结论。"
+    },
+    {
       "name": "_STOP_OBLIGATION_LIMIT_RECORDS",
       "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
       "value": 4096,
       "unit": "条",
       "category": "上限预算",
-      "description": "同时登记的停止义务上限（条）；达到上限时新义务只降级为同 ID 重试推进，回执本身不受影响。"
+      "description": "同时登记的停止义务上限（条）；达到上限时新义务暂不登记，回执仍进行中时由 GET 与回执保留扫描补登记。"
     },
     {
       "name": "_STOP_OBLIGATION_PAGE_RECORDS",

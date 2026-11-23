@@ -25,6 +25,8 @@ from agent_py_agent.agent.subagents.cancellation import (
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
 )
+from agent_py_agent.agent.tooling import process_resource_stop
+from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
 from agent_py_agent.tests.test_subagent_resource_stop import (
     _child,
     _record_cleanups,
@@ -58,6 +60,11 @@ def _fast_redo(monkeypatch):
     monkeypatch.setattr(cancellation, "SUBAGENT_STOP_REDO_BASE_SECONDS", 0.01)
 
 
+def test_redo_window_stays_inside_the_stop_convergence_deadline():
+    # 重做窗口必须给最后一次清理留出时间；改动收敛期限时这条约束不能悄悄反转。
+    assert 0 < stop_convergence.STOP_CHILD_REDO_WINDOW_SECONDS < stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS
+
+
 def test_only_not_started_admission_refusals_and_index_gaps_are_deferrable():
     assert deferrable_stop_error(_admission_refusal())
     assert deferrable_stop_error(SubagentRunIndexUnavailable("pending canonical commits"))
@@ -84,6 +91,37 @@ def test_deferred_authority_refusal_is_redone_and_the_whole_tree_converges(main_
     assert {row["run_id"] for row in result["cancelled"]} == {child.id, grandchild.id}
     assert set(selected) == {"bg-child", "bg-grandchild"}
     assert all(agent.subagents.load(run_id).status == "CANCELLED" for run_id in (child.id, grandchild.id))
+
+
+def test_frozen_children_are_cleaned_before_the_redo_backoff(main_task, monkeypatch):
+    agent, _link, _record, scope, store = main_task
+    healthy, stuck = _child(agent, scope), _child(agent, scope)
+    _write(store, _resource_scope(scope, healthy), "bg-healthy")
+    events, original = [], cancellation._close_authority
+
+    def close(*args, **kwargs):
+        events.append(("authority", args[1].task.id))
+        if args[1].task.id == stuck.id:
+            raise _admission_refusal()
+        return original(*args, **kwargs)
+
+    def clean(_store, record):
+        events.append(("clean", record["session_id"]))
+        return ProcessSessionCleanup(record, True)
+
+    monkeypatch.setattr(cancellation, "_close_authority", close)
+    monkeypatch.setattr(process_resource_stop, "stop_process_session", clean)
+    requests = [_request(agent.subagents.load(run_id)) for run_id in (healthy.id, stuck.id)]
+    batch = prepare_subagent_stops(agent, requests, defer_retryable=True)
+    assert [row["run_id"] for row in batch.deferred] == [stuck.id]
+    events.clear()
+    result = cleanup_subagent_stops(batch, redo_window_seconds=0.2)
+    # 已冻结的健康孩子立即清理，之后才按退避重做仍被拒绝的那一个；窗口耗尽时它如实计入失败。
+    assert events[0] == ("clean", "bg-healthy") and ("authority", stuck.id) in events[1:], events
+    assert not result["ok"] and result["redo_attempts"] >= 1
+    assert [row["run_id"] for row in result["failed"]] == [stuck.id]
+    assert agent.subagents.load(healthy.id).status == "CANCELLED"
+    assert agent.subagents.load(stuck.id).status == "RUNNING"
 
 
 def test_default_callers_keep_retryable_refusals_as_failures(main_task, monkeypatch):

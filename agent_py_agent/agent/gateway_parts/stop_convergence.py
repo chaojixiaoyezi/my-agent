@@ -49,8 +49,10 @@ _STOP_CHECK_BASE_SECONDS = 0.25
 _STOP_CHECK_MAX_SECONDS = 2.0
 # 后台车道每一步最多推进的停止义务条数。
 _STOP_OBLIGATION_PAGE_RECORDS = 16
-# 同时登记的停止义务上限（条）；达到上限时新义务只降级为同 ID 重试推进，回执本身不受影响。
+# 同时登记的停止义务上限（条）；达到上限时新义务暂不登记，回执仍进行中时由 GET 与回执保留扫描补登记。
 _STOP_OBLIGATION_LIMIT_RECORDS = 4096
+# 收敛期限过后，推进同一条停止义务连续失败到这么多次就放弃该义务；回执仍是权威，GET 按期限投影它的结论。
+_STOP_OBLIGATION_FAILURE_LIMIT_COUNT = 6
 # 回执详情里最多列出的未证明目标条数。
 _STOP_PENDING_DETAIL_RECORDS = 16
 # 进程内保留的任务资源清理结果条数上限。
@@ -336,6 +338,17 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
     }
 
 
+# LLM: 核证本身失败（期限后的车道、GET 的只读投影）时用：已停目标一律按四项都未证明列出，不推测任何一项已成立。
+# 函数用途: 构造与 evaluate_stop_proofs 同形的"全部未证明"结果。
+def unproven_stop_convergence(manifest: dict) -> dict:
+    labels = {"requests": "request", "roots": "root", "turns": "turn", "processes": "process"}
+    acted = manifest.get("acted") or {kind: [] for kind in STOP_TARGET_KINDS}
+    pending = [{"kind": labels[kind], "id": target_id, "missing": list(STOP_PROOF_NAMES)}
+               for kind in STOP_TARGET_KINDS for target_id in acted[kind]]
+    return {"converged": False, "proofs": dict.fromkeys(STOP_PROOF_NAMES, False), "pending_count": len(pending),
+            "pending": pending[:_STOP_PENDING_DETAIL_RECORDS]}
+
+
 # 函数用途: 返回一个停止请求尚未成立的退出证明名（空表示四项都已成立）。
 def request_missing_proofs(paths, request_id: str) -> list[str]:
     from ..concurrency.interrupt import is_interruptible_registered
@@ -479,7 +492,7 @@ def count_stop_outcome(outcome: str) -> None:
     _counted(outcome)
 
 
-# LLM: 登记失败（容量、磁盘、权限）只降级为“靠同 ID 重试推进”，绝不抛给停止调用方；回执本身仍是权威。
+# LLM: 登记失败（容量、磁盘、权限）绝不抛给停止调用方；回执本身仍是权威，进行中的回执由 GET 与回执保留扫描补登记。
 # 函数用途: 首次受理时登记一条停止义务并唤醒收敛车道。
 def note_stop_obligation(paths, operation_id: str) -> bool:
     try:
@@ -505,6 +518,21 @@ def note_stop_obligation(paths, operation_id: str) -> bool:
         logger.warning("GATEWAY_STOP_OBLIGATION_NOTE_FAILED", exc_info=True)
         _counted("obligation_unavailable")
         return False
+
+
+# LLM: 义务文件只是车道的发现入口：已存在时只做一次 stat，不重置退避；缺失（登记失败、两次写之间崩溃、曾达上限或
+#   已放弃）时按首次登记补上。调用方只在回执仍是带清单的进行中 stop 时调用。
+# 函数用途: 为仍进行中的 stop 回执补登记缺失的停止义务，返回是否补登记成功。
+def restore_stop_obligation(paths, operation_id: str) -> bool:
+    try:
+        if (_obligation_directory(paths) / f"{operation_id}.json").exists():
+            return False
+    except OSError:
+        return False
+    restored = note_stop_obligation(paths, operation_id)
+    if restored:
+        _counted("obligation_restored")
+    return restored
 
 
 def _wake(paths) -> None:
@@ -614,18 +642,24 @@ def settle_stop_obligation(paths, operation_id: str) -> None:
             index.records.pop(operation_id, None)
 
 
-# 函数用途: 推迟一条尚未收敛（或回执锁正忙）的停止义务，间隔按连续次数翻倍并封顶。
-def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None) -> None:
+# LLM: 未收敛与锁忙只是推迟；推进抛错另计连续失败次数（一次成功推进即清零）。收敛期限过后连续失败到上限时让调用方
+#   放弃该义务：期限内的失败照常重试，坏回执或确定性错误不会以 2 s 节拍永久重试。
+# 函数用途: 推迟一条停止义务（间隔按连续次数翻倍并封顶），返回 (连续失败次数, 是否应放弃)。
+def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
+                          failed: bool = False) -> tuple[int, bool]:
     current = time.time() if now is None else now
     with _LOCK:
         index = _INDEXES.get(_root_key(paths))
         record = None if index is None else index.records.get(operation_id)
         if record is None:
-            return
+            return 0, False
         checks = int(record["checks"]) + 1
+        failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
-            record, checks=checks,
+            record, checks=checks, failures=failures,
             next_check_at=current + min(_STOP_CHECK_MAX_SECONDS, _STOP_CHECK_BASE_SECONDS * (2 ** (checks - 1))))
+    expired = current >= float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
+    return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired
 
 
 # LLM: /status 的停止水位（S0-5 表中的“收尾与停止”一行）：只读本进程索引与计数，不做 IO、不持业务锁。索引还没建
