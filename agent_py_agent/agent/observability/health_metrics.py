@@ -180,6 +180,8 @@ PARKED_WAKES = ShardedCounter("http_parked_wakes")
 THREAD_STARTS = ShardedCounter("thread_starts")
 # owner 级存储维护整体推迟的原因（例如保留策略不安全、协调者协议未就绪），按原因计数。
 MAINTENANCE_OWNER_DEFERRED = ShardedCounter("maintenance_owner_deferred")
+# 终态收尾的结果（S1-3）：期限内结清、登记 due 的各种结果、定向收尾的结清/重试/转毒，按结果计数。
+TERMINAL_CLOSEOUT = ShardedCounter("terminal_closeout")
 
 _THREAD_COUNTER_STATE = {"installed": False}
 

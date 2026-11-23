@@ -1,0 +1,269 @@
+"""S1-3：延期终态收尾的耐久 due 账与恢复车道的定向结清。
+
+2 s 收尾期限仍有效：期限内没结清就登记 due 并唤醒车道；全量恢复扫描节流未到期时，一个车道步内结清。原 worker 仍持有
+收尾时不重复发布；失败项持久化下次重试时间，毒记录独立长退避且不占工作页；故障域上限只限制该域新增的 due 承诺。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import (
+    GatewayAskParams,
+    gateway_paths,
+    recovery,
+    submit_gateway_ask,
+)
+from agent_py_agent.agent.gateway_parts import terminal_closeout_due as due
+from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
+from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.recovery import (
+    _RecoveryContext,
+    recover_deferred_terminal_closeouts,
+)
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
+from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
+    read_terminal_closeout,
+    retain_terminal_closeout,
+    terminal_closeout_attempt,
+)
+from agent_py_agent.cli import gateway_loops
+from agent_py_agent.cli.gateway_loops import LoopErrorBackoff
+from agent_py_agent.tests.test_local_store_gateway_recovery import (
+    _ensure_gateway_dirs,
+    _make_recovery_agent,
+)
+
+
+def _claimed(tmp_path, count=1):
+    agent = _make_recovery_agent(tmp_path)
+    paths = gateway_paths(agent)
+    _ensure_gateway_dirs(paths)
+    claims = []
+    for index in range(count):
+        _request_id, inbox, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt=f"s13-due-{index}", save=False))
+        claim = claim_request(paths, inbox)
+        assert claim is not None
+        claims.append(claim)
+    return agent, paths, claims
+
+
+def _response(request_id):
+    return {"id": request_id, "ok": True, "status": "done", "response": "原终答"}
+
+
+def _due_files(paths):
+    return sorted((paths.root / "terminal_closeout_due").glob("*.json"))
+
+
+def _context(agent):
+    return _RecoveryContext(time.time(), 2, 900, False, agent, None)
+
+
+def _retained(paths, claim):
+    """留存原终答并登记 due，等同于 worker 收尾期限内未结清。"""
+    request = read_json_file(claim.path)
+    retain_terminal_closeout(paths, request, _response(claim.request_id))
+    assert due.note_deferred_terminal_closeout(paths, request) == "noted"
+    return request
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """due 账用墙钟持久化下次重试时间；这里只把它的时钟往前拨。"""
+    state = {"offset": 0.0}
+    real = time.time
+    monkeypatch.setattr(due, "time", SimpleNamespace(time=lambda: real() + state["offset"],
+                                                     monotonic=time.monotonic))
+    return state
+
+
+@pytest.fixture(autouse=True)
+def _fresh_indexes():
+    due._INDEXES.clear()
+    yield
+    due._INDEXES.clear()
+
+
+def _stub_dispatcher(agent, paths):
+    dispatcher = object.__new__(gateway_loops._RequestDispatcher)
+    dispatcher.paths = paths
+    dispatcher.bootstrap_agent = agent
+    dispatcher._admission_gate = None
+    dispatcher._recovery_backoff = LoopErrorBackoff()
+    full_scans = []
+    # 全量恢复扫描节流尚未到期：本步只能靠 due 账结清。
+    dispatcher._recover_throttle = SimpleNamespace(due=lambda: False, remaining=lambda: 300.0,
+                                                   defer=lambda seconds: None)
+    dispatcher._recover_once = lambda: full_scans.append(1)
+    return dispatcher, full_scans
+
+
+def test_deadline_still_bounds_the_closeout_and_one_lane_step_settles_it(tmp_path):
+    agent, paths, (claim,) = _claimed(tmp_path)
+    request = read_json_file(claim.path)
+    woken = threading.Event()
+    unregister = due.register_deferred_closeout_waker(paths, woken.set)
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal)
+    try:
+        with closing(sqlite3.connect(index.path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            _finish_claimed_gateway_request(
+                paths, claim.path, claim.request_id, _response(claim.request_id),
+                expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+            )
+            elapsed = time.monotonic() - started
+            lock.rollback()
+    finally:
+        unregister()
+    # 2 s 收尾期限仍是上界：期限到就返回，结果留给 due 账。
+    assert elapsed < 4.0
+    assert claim.path.exists() and read_terminal_closeout(paths, request) is not None
+    assert len(_due_files(paths)) == 1 and woken.is_set()
+
+    dispatcher, full_scans = _stub_dispatcher(agent, paths)
+    assert dispatcher._recovery_lane_step() == 300.0
+    assert full_scans == []
+    canonical = read_json_file(paths.terminal / claim.path.name)
+    assert canonical["terminal_response"] == _response(claim.request_id) and canonical[TERMINAL_COMMIT_TOKEN]
+    assert not claim.path.exists() and read_terminal_closeout(paths, request) is None
+    assert _due_files(paths) == []
+
+
+def test_drain_while_the_original_worker_holds_the_closeout_settles_on_a_later_step(tmp_path, clock):
+    agent, paths, (claim,) = _claimed(tmp_path)
+    _retained(paths, claim)
+    with terminal_closeout_attempt(paths, claim.request_id, claim.execution_attempt_id) as acquired:
+        assert acquired
+        wait = recover_deferred_terminal_closeouts(paths, _context(agent))
+    assert claim.path.exists() and not (paths.terminal / claim.path.name).exists()
+    (record_path,) = _due_files(paths)
+    record = json.loads(record_path.read_text())
+    assert (record["failures"], record["last_outcome"], record["poison"]) == (1, "busy", False)
+    assert wait is not None and 0 < wait <= due._DUE_RETRY_BASE_SECONDS
+    # 未到下次重试时间不重试。
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is not None and claim.path.exists()
+    clock["offset"] = due._DUE_RETRY_BASE_SECONDS + 0.1
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    canonical = read_json_file(paths.terminal / claim.path.name)
+    token = canonical[TERMINAL_COMMIT_TOKEN]
+    assert not claim.path.exists() and _due_files(paths) == []
+    # 终态只写一次：之后的恢复不再改写。
+    assert recovery.recover_gateway_processing_requests(paths, agent=agent)["archived"] == 0
+    assert read_json_file(paths.terminal / claim.path.name)[TERMINAL_COMMIT_TOKEN] == token
+
+
+def test_failures_persist_the_next_retry_and_a_poison_record_does_not_block_others(tmp_path, clock, monkeypatch):
+    agent, paths, (bad, good) = _claimed(tmp_path, 2)
+    _retained(paths, bad)
+    real = recovery._recover_one_processing_request
+
+    def failing(paths_, request_path, context, report):
+        if request_path.stem == bad.request_id:
+            raise OSError("fixture: closeout storage failure")
+        return real(paths_, request_path, context, report)
+
+    monkeypatch.setattr(recovery, "_recover_one_processing_request", failing)
+    delays = []
+    for attempt in range(1, due._DUE_POISON_ATTEMPT_COUNT + 1):
+        before = due.time.time()
+        recover_deferred_terminal_closeouts(paths, _context(agent))
+        (record_path,) = _due_files(paths)
+        record = json.loads(record_path.read_text())
+        assert (record["failures"], record["last_outcome"]) == (attempt, "OSError")
+        delays.append(round(record["next_retry_at"] - before))
+        clock["offset"] = record["next_retry_at"] - time.time() + 0.01
+    assert delays == [1, 2, 4, 8, 16, round(due._DUE_POISON_RETRY_SECONDS)]
+    assert record["poison"] is True and bad.path.exists()
+    watermark = due.closeout_watermark()
+    assert (watermark["due_records"], watermark["poison_records"]) == (1, 1)
+    assert watermark["oldest_deferred_seconds"] > 0 and watermark["counts"]["drain_poisoned"] >= 1
+    # 毒记录退避期间，另一个 owner 新登记的延期照常在下一步结清。
+    _retained(paths, good)
+    recover_deferred_terminal_closeouts(paths, _context(agent))
+    assert not good.path.exists() and (paths.terminal / good.path.name).is_file()
+    assert len(_due_files(paths)) == 1 and bad.path.exists()
+
+
+def test_a_full_domain_refuses_only_its_own_new_due_commitments(tmp_path, monkeypatch):
+    _agent, paths, claims = _claimed(tmp_path, 3)
+    monkeypatch.setattr(due, "_DUE_DOMAIN_LIMIT_RECORDS", 2)
+    payloads = [read_json_file(claim.path) for claim in claims]
+    for payload in payloads:
+        payload["owner_id"] = "providers/feishu/users/ou_failing"
+    assert [due.note_deferred_terminal_closeout(paths, payload) for payload in payloads] == [
+        "noted", "noted", "domain_capped"]
+    assert due.note_deferred_terminal_closeout(paths, payloads[0]) == "present"
+    healthy = dict(payloads[2], owner_id="providers/feishu/users/ou_healthy")
+    assert due.note_deferred_terminal_closeout(paths, healthy) == "noted"
+    monkeypatch.setattr(due, "_DUE_TOTAL_LIMIT_RECORDS", 3)
+    other = dict(payloads[2], owner_id="providers/feishu/users/ou_third")
+    assert due.note_deferred_terminal_closeout(paths, other) == "total_capped"
+    assert len(_due_files(paths)) == 3
+
+
+def test_the_work_page_is_bounded_and_ordered_by_due_time(tmp_path, monkeypatch):
+    _agent, paths, claims = _claimed(tmp_path, 5)
+    for claim in claims:
+        assert due.note_deferred_terminal_closeout(paths, read_json_file(claim.path)) == "noted"
+    monkeypatch.setattr(due, "_DUE_PAGE_RECORDS", 2)
+    page, wait = due.due_terminal_closeouts(paths, now=time.time() + 1)
+    assert len(page) == 2 and wait == 0.0
+    records = {path.name: json.loads(path.read_text()) for path in _due_files(paths)}
+    expected = sorted(records, key=lambda name: (records[name]["next_retry_at"], name))[:2]
+    assert [entry.name for entry in page] == expected
+
+
+def test_moot_and_unreadable_due_records_are_settled(tmp_path):
+    agent, paths, (gone, rearmed, unretained) = _claimed(tmp_path, 3)
+    for claim in (gone, rearmed, unretained):
+        assert due.note_deferred_terminal_closeout(paths, read_json_file(claim.path)) == "noted"
+    gone.path.unlink()
+    payload = read_json_file(rearmed.path)
+    payload["execution_attempt_id"] = "a-newer-attempt"
+    rearmed.path.write_text(json.dumps(payload))
+    broken = paths.root / "terminal_closeout_due" / ("0" * 16 + "-" + "f" * 64 + ".json")
+    broken.write_text("{not json")
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert _due_files(paths) == []
+    # 旧提示只删 due，不动请求本身。
+    assert rearmed.path.exists() and unretained.path.exists()
+
+
+def test_a_deferral_wakes_the_recovery_lane_before_the_full_scan_is_due(tmp_path, monkeypatch):
+    agent, paths, (claim,) = _claimed(tmp_path)
+    dispatcher, full_scans = _stub_dispatcher(agent, paths)
+    dispatcher._scan_gate = gateway_loops.GatewayInboxScanGate()
+    for step in ("_closing_lane_step", "_retention_lane_step", "_projection_lane_step", "_reconcile_lane_step",
+                 "_history_repair_lane_step"):
+        monkeypatch.setattr(dispatcher, step, lambda: 600.0)
+    monkeypatch.setattr(dispatcher, "_ready_index_lane_step", lambda names: 600.0)
+    lanes = gateway_loops._DispatcherMaintenanceLanes(dispatcher)
+    lanes.start()
+    try:
+        # 车道已按全量节流睡下（300 s）；登记一条延期必须立即把它叫醒。
+        deadline = time.monotonic() + 5
+        while due._root_key(paths) not in due._WAKERS:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        time.sleep(0.3)
+        _retained(paths, claim)
+        deadline = time.monotonic() + 5
+        while claim.path.exists():
+            assert time.monotonic() < deadline, "登记延期后恢复车道没有被唤醒"
+            time.sleep(0.02)
+    finally:
+        lanes.stop(5)
+    assert (paths.terminal / claim.path.name).is_file() and _due_files(paths) == []
+    assert full_scans == []
+    assert due._root_key(paths) not in due._WAKERS

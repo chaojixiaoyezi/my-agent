@@ -569,9 +569,15 @@ def gateway_request_remaining_seconds() -> float | None:
     return max(0.0, record.deadline - time.monotonic())
 
 
+@contextmanager
 def gateway_terminal_cleanup_scope():
-    """原终答落盘后，给写前登记和终态提交同一个独立期限。"""
-    return gateway_request_deadline_scope(2.0, cleanup=True)
+    """原终答落盘后，给写前登记和终态提交同一个独立期限，并在独立的收尾取消域里运行。
+
+    S1-3：业务停止不再打断已留存终答的结算；2 s 期限仍是唯一上界，attempt 围栏由调用方原样持有。"""
+    from ..concurrency.interrupt import interrupt_shield
+
+    with gateway_request_deadline_scope(2.0, cleanup=True) as record, interrupt_shield():
+        yield record
 
 
 def gateway_cleanup_deadline() -> float | None:

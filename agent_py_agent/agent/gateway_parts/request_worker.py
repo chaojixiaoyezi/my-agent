@@ -2758,6 +2758,7 @@ def _finish_claimed_gateway_request_impl(
 def _retain_and_publish_claimed_terminal(
     paths, processing_path, request_id, response, attempt_id, lease_epoch, publish, *, owner_epoch,
 ):
+    from ..observability import health_metrics
     from .io import gateway_terminal_cleanup_scope
     from .logging import _report_gateway_side_effect_error
     from .recovery import _same_terminal_response, _validated_capability_closeout
@@ -2805,9 +2806,16 @@ def _retain_and_publish_claimed_terminal(
         try:
             with gateway_terminal_cleanup_scope():
                 publish(payload)
-                clear_committed_terminal_closeout(paths, payload, intent)
+                if clear_committed_terminal_closeout(paths, payload, intent):
+                    health_metrics.TERMINAL_CLOSEOUT.add("settled_in_scope")
+                    return
         except Exception as error:  # noqa: BLE001 已落盘的原结果由周期恢复补交，不能改成新的业务终答。
             _report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
+        # S1-3：意图已留存但期限内没结清（抛错，或发布返回时终态尚未提交）。登记 due 账并即时唤醒恢复车道；
+        #   登记本身不抛，失败时仍由全量恢复扫描兜底。
+        from .terminal_closeout_due import note_deferred_terminal_closeout
+
+        note_deferred_terminal_closeout(paths, payload)
 
 
 def _terminal_owner_epoch_current(

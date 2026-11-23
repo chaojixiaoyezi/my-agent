@@ -251,6 +251,67 @@ def recover_gateway_processing_requests_report(
     return GatewayProcessingRecoveryReport(summary, load_errors)
 
 
+# LLM: S1-3 定向收尾：只取 due 账已到期的有界一页，逐条复用 _recover_one_processing_request（意图分支持有
+#   terminal_closeout_attempt，同代不会重复发布）。已归档/回队/收口、processing 已不存在、已换代或已无可结清的意图，
+#   都视为结清并删 due；返回空串（另一方正在收尾）与抛错都只推迟本条（持久化下次重试时间，连续未结清转毒记录长退避），
+#   异常不抛给车道，免得一条坏记录拖住全量扫描与其他 owner。全量恢复扫描（900/3 s）不变，仍兜底跨进程与重启。
+# 函数用途: 结清已到期的延期终态收尾，返回距下一条到期记录的秒数（账空时 None）。
+def recover_deferred_terminal_closeouts(paths: GatewayPaths, params: _RecoveryContext) -> float | None:
+    from .terminal_closeout_due import (
+        due_terminal_closeouts,
+        next_due_closeout_seconds,
+        retry_due_closeout,
+        settle_due_closeout,
+    )
+
+    page, wait = due_terminal_closeouts(paths)
+    if not page:
+        return wait
+    context = replace(params, process_lease_observations={})
+    for entry in page:
+        try:
+            settled = _recover_deferred_terminal_closeout(paths, entry, context)
+        except Exception as error:
+            retry_due_closeout(paths, entry, error=error)
+            _report_gateway_side_effect_error("drain_deferred_terminal_closeout", entry.request_id, error)
+            continue
+        if settled:
+            settle_due_closeout(paths, entry)
+        else:
+            retry_due_closeout(paths, entry, error=None)
+    return next_due_closeout_seconds(paths)
+
+
+# 函数用途: 对一条到期的延期收尾做一次定向结清，返回本条是否已不再需要 due 记录。
+def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _RecoveryContext) -> bool:
+    request_path = paths.processing / f"{entry.request_id}.json"
+    if not request_path.exists():
+        return True
+    report = read_json_file_report(request_path, context="gateway.recovery.deferred_closeout.read")
+    payload = report.payload or {}
+    if report.load_error is None:
+        if payload.get("execution_attempt_id") != entry.attempt_id:
+            return True
+        if _deferred_closeout_moot(paths, request_path, payload):
+            return True
+    action = _recover_one_processing_request(paths, request_path, context, report)
+    return bool(action) or not request_path.exists()
+
+
+# LLM: 与 _recover_one_processing_request 的分支条件同口径：没有已提交终态、也没有可结清的留存意图时，本条 due 只是旧提示。
+# 函数用途: 判断 processing 记录是否已没有可由定向收尾结清的内容。
+def _deferred_closeout_moot(paths: GatewayPaths, request_path: Path, payload: dict) -> bool:
+    if (gateway_terminal_exists(paths, request_path.name)
+            or payload.get("schema_version") == "gateway_terminal_request.v1"
+            or payload.get("capability_closeout") is not None):
+        return False
+    if payload.get("status") != "processing":
+        return True
+    from .terminal_closeout_intent import read_terminal_closeout
+
+    return read_terminal_closeout(paths, payload) is None
+
+
 def _ensure_recovery_dirs(paths: GatewayPaths) -> None:
     for folder in (
         paths.inbox,

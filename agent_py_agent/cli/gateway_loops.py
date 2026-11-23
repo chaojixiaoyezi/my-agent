@@ -420,6 +420,8 @@ def _note_loop_tick_error(site: _LoopSite, exc: BaseException, backoff: LoopErro
 # 派发维护段的落点：计数都在 loop "dispatcher" 下，打印各以自己的 worker_id 出现。
 _DISPATCH_SEGMENT_SITE = _LoopSite("dispatcher", "gateway_request_dispatch.iteration", "dispatcher")
 _RECOVERY_SITE = _LoopSite("dispatcher", "gateway_request_recovery.iteration", "recovery")
+# S1-3 延期终态收尾的定向结清：跑在恢复车道上，退避独立于全量恢复扫描。
+_DEFERRED_CLOSEOUT_SITE = _LoopSite("dispatcher", "gateway_deferred_closeout.iteration", "recovery")
 _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "closing-deadline")
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
@@ -879,6 +881,7 @@ class _DispatcherMaintenanceLanes:
         self._threads: tuple[threading.Thread, ...] = ()
         self._history_wake = threading.Event()
         self._ready_wake = threading.Event()
+        self._recovery_wake = threading.Event()
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
@@ -936,15 +939,21 @@ class _DispatcherMaintenanceLanes:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths
 
         history = site is _HISTORY_REPAIR_SITE
+        recovery = site is _RECOVERY_SITE
         unregister = None
         if history:
             from ..agent.gateway_parts.request_context import register_history_repair_waker
 
             unregister = register_history_repair_waker(self._history_wake.set)
+        elif recovery:
+            from ..agent.gateway_parts.terminal_closeout_due import register_deferred_closeout_waker
+
+            unregister = register_deferred_closeout_waker(self._dispatcher.paths, self._recovery_wake.set)
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
-        wake = self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE else None
+        wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
+                else self._recovery_wake if recovery else None)
         backoff = LoopErrorBackoff()
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
@@ -981,6 +990,7 @@ class _DispatcherMaintenanceLanes:
         self._stop.set()
         self._history_wake.set()
         self._ready_wake.set()
+        self._recovery_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -1252,12 +1262,40 @@ class _RequestDispatcher:
         return self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, self._retain_control_operations_once,
                                  lane=True)
 
-    # 函数用途: 恢复扫描车道的一步，按恢复节流的到期时刻等待。
+    # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），再按原节流跑全量恢复扫描；账里还有记录时按下一条
+    #   到期时刻醒来，取与全量扫描剩余时间的较小者。全量扫描节流与退避不变。
+    # 函数用途: 恢复扫描车道的一步，按 due 账与恢复节流中较早的到期时刻等待。
     def _recovery_lane_step(self) -> float:
+        due_wait = self._drain_deferred_closeouts()
         if self._recover_throttle.due():
             self._recover_throttle.defer(
                 self._run_segment(_RECOVERY_SITE, self._recovery_backoff, self._recover_once, lane=True))
-        return self._recover_throttle.remaining()
+        remaining = self._recover_throttle.remaining()
+        return remaining if due_wait is None else min(remaining, due_wait)
+
+    # 函数用途: 跑一页延期终态收尾，返回距 due 账下一条到期的秒数（账空时 None；段失败时为本段退避秒数）。
+    def _drain_deferred_closeouts(self) -> float | None:
+        from ..agent.gateway_parts.recovery import recover_deferred_terminal_closeouts
+
+        backoff = self.__dict__.setdefault("_deferred_closeout_backoff", LoopErrorBackoff())
+        result: list[float | None] = [None]
+
+        def drain() -> None:
+            result[0] = recover_deferred_terminal_closeouts(self.paths, self._recovery_context())
+
+        delay = self._run_segment(_DEFERRED_CLOSEOUT_SITE, backoff, drain, lane=True)
+        return delay if delay else result[0]
+
+    # 函数用途: 构造与周期恢复扫描同口径的恢复上下文（本 dispatcher 的准入门，非启动）。
+    def _recovery_context(self):
+        from ..agent.gateway_parts.recovery import _non_negative_int, _RecoveryContext
+
+        config = self.bootstrap_agent.config
+        return _RecoveryContext(
+            time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
+            max(1, int(config.gateway_processing_timeout_seconds or 1)), False, self.bootstrap_agent, None,
+            admission_gate=getattr(self, "_admission_gate", None),
+        )
 
     # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
     def _projection_lane_step(self) -> float:

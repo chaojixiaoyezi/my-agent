@@ -312,7 +312,9 @@ def test_status_health_samples_fds_off_the_request_thread(monkeypatch, pool):
     labels = [*sqlite_part["top"], *health["sampled"]["sqlite_connections"]["top"]]
     assert labels and all("/" not in label and "#" in label for label in labels)
     assert str(pool.path) not in json.dumps(health)
-    assert health["closeout"]["instrumented"] is False and health["stop"]["instrumented"] is False
+    # S1-3 起收尾水位已接入；stop 水位随 S1-4 接入前如实标为未接入。
+    assert health["closeout"]["instrumented"] is True and "counts" in health["closeout"]
+    assert health["stop"]["instrumented"] is False
 
 
 def test_fd_trend_reports_slope_and_monotonic_rise(monkeypatch):

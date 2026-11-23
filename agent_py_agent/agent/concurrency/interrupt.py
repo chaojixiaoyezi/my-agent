@@ -31,6 +31,8 @@ _interrupted_threads: dict[int, weakref.ReferenceType[threading.Thread]] = {}
 _named_threads: dict[str, set[int]] = {}
 _named_continuations: dict[str, dict[InterruptHandle, int]] = {}
 _CONTINUATION_INTERRUPT: ContextVar[InterruptHandle | None] = ContextVar("continuation_interrupt", default=None)
+# 收尾取消域：值是进入屏蔽的线程 ident，只在该线程生效。3.14t 的新线程默认继承上下文，不能把屏蔽带进别的线程。
+_INTERRUPT_SHIELD: ContextVar[int | None] = ContextVar("interrupt_shield", default=None)
 _interrupt_callbacks: dict[int, list[_InterruptCallback]] = {}
 _thread_handles: dict[int, InterruptHandle] = {}
 _thread_wakeups: dict[int, set[threading.Event]] = {}
@@ -434,6 +436,29 @@ def close_continuation_interrupt(handle: InterruptHandle) -> None:
         handle._cleanup_wake.set()
 
 
+# LLM: S1-3 收尾取消域。只隔离业务取消，不改任何真实中断状态：立旗、句柄取消与命名登记照常记账，退出后 is_interrupted()
+#   恢复真实值。域内四个观察点一致：is_interrupted 为 False；回调与唤醒不登记（既不立即触发，也收不到之后的中断）；
+#   延续句柄与取消令牌解绑为 None，域内 copy_context 出去的 worker 也看不到业务取消。只用于有硬期限的结算片段
+#   （gateway_terminal_cleanup_scope 的 2 s），期限仍是唯一上界；显式传入的句柄属于调用方自己的取消身份，不受影响。
+# 函数用途: 让当前线程的一段收尾在独立取消上下文里运行，可嵌套，退出时按令牌复位。
+@contextmanager
+def interrupt_shield() -> Iterator[None]:
+    from ..common.cancellation import bind_cancellation_token
+
+    token = _INTERRUPT_SHIELD.set(threading.get_ident())
+    try:
+        with continuation_interrupt_scope(None), bind_cancellation_token(None):
+            yield
+    finally:
+        _INTERRUPT_SHIELD.reset(token)
+
+
+# 函数用途: 判断当前线程是否处在自己进入的收尾取消域里。
+def _shielded() -> bool:
+    owner = _INTERRUPT_SHIELD.get()
+    return owner is not None and owner == threading.get_ident()
+
+
 # LLM: 原线程控制保持，绑定精确句柄时取消沿句柄转交；所有关闭动作都在 registry 锁外执行。
 #   目标线程已退出时立旗直接落空，不留下会被 ident 复用继承的脏标志。
 # 函数用途: 给某线程立/撤中断旗，立旗时关闭当前阻塞连接。
@@ -463,6 +488,8 @@ def set_interrupt(active: bool, thread_id: int | None = None) -> None:
 #   有任何记录（含 ident 复用留下的旧旗）时回到锁内，按原规则核对立旗线程身份并清除过期旗。
 # 函数用途: 在工具或传输安全点查询当前执行的停止事实。
 def is_interrupted() -> bool:
+    if _INTERRUPT_SHIELD.get() is not None and _shielded():
+        return False
     continuation = _CONTINUATION_INTERRUPT.get()
     if continuation is not None and continuation.cancelled:
         return True
@@ -561,6 +588,9 @@ def register_interruptible(name: str, *, handle: InterruptHandle | None = None) 
 # 函数用途: 给有界等待登记即时取消唤醒，避免用户取消被慢 close 回调拖住。
 @contextmanager
 def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle | None = None) -> Iterator[None]:
+    if handle is None and _shielded():
+        yield
+        return
     tid = threading.get_ident()
     if handle is None and tid not in _thread_handles:
         handle = _CONTINUATION_INTERRUPT.get()
@@ -584,6 +614,9 @@ def register_interrupt_wakeup(wake: threading.Event, *, handle: InterruptHandle 
 # 函数用途: 让模型 HTTP 流等阻塞操作在收到同一任务的停止信号时主动关闭，而不是等完整超时。
 @contextmanager
 def register_interrupt_callback(callback: Callable[[], object]) -> Iterator[None]:
+    if _shielded():
+        yield
+        return
     tid = threading.current_thread().ident
     continuation = _CONTINUATION_INTERRUPT.get() if tid not in _thread_handles else None
     if continuation is not None:
@@ -738,6 +771,7 @@ __all__ = [
     "is_interrupted",
     "close_continuation_interrupt",
     "continuation_interrupt_scope",
+    "interrupt_shield",
     "register_interrupt_callback",
     "register_interruptible",
     "register_interrupt_wakeup",
