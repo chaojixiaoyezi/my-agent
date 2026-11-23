@@ -1019,8 +1019,10 @@ def _redriven_stop_result(receipt, outcome, acted):
 
 # LLM: 首次 POST 在 HTTP 期限内按固定间隔复查四项证明；车道与重试只查一次。收敛、期限到或清单不完整决定状态，
 #   回执没有实质变化时不重写；离开 executing 的那一次写入才发命令完成事件，非进行中状态即结清停止义务。
+#   这段等待只为省调用方一次 GET：本 HTTP 车道有其它请求排队时立即让出 worker，回执按进行中交后台车道收敛。
 # 函数用途: 按退出证明把 stop 回执收为 completed、stop_convergence_pending 或 physical_exit_unconfirmed。
 def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, owner_management_source=None):
+    from .http_lanes import http_lane_queued_requests
     from .stop_convergence import (
         STOP_CONVERGENCE_POLL_SECONDS,
         count_stop_outcome,
@@ -1034,9 +1036,15 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     until = time.monotonic() + max(0.0, wait_seconds)
     settle_marked_queued_stops(agent, paths, scope, manifest)
     convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
+    yielded = False
     while not convergence["converged"] and time.monotonic() + STOP_CONVERGENCE_POLL_SECONDS <= until:
+        if http_lane_queued_requests():
+            yielded = True
+            break
         time.sleep(STOP_CONVERGENCE_POLL_SECONDS)
         convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
+    if yielded:
+        count_stop_outcome("first_wait_yielded")
     state = _stop_convergence_state(manifest, convergence)
     updated = replace(receipt, state=state, result=_stop_convergence_result(manifest, result, convergence, state),
                       error={}, updated_at=time.time())

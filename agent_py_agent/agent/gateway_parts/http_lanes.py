@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextvars import ContextVar
 from functools import partial
 from heapq import heapify, heappop, heappush
@@ -21,6 +22,8 @@ from .multiprocess_http_transport import HTTPBirthGateBusy
 
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
 http_enqueued_at: ContextVar[float | None] = ContextVar('gateway_http_enqueued_at', default=None)
+# 当前请求所在车道的排队计数探针；只在车道 worker 执行原处理器期间有值。
+_lane_backlog: ContextVar[Callable[[], int] | None] = ContextVar('gateway_http_lane_backlog', default=None)
 
 # 就绪分类时最多窥视的请求首行字节数：只用于选择车道，首行更长时按普通车道处理，不影响请求本身。
 HTTP_CONTROL_PEEK_BYTES = 8192
@@ -42,6 +45,13 @@ HTTP_FAST_LANE_WORKERS_COUNT = 2
 HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
 # 其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。
 HTTP_REQUEST_DEADLINE_SECONDS = 10.0
+
+
+# LLM: 计数取自本车道执行器的原队列，可能含已过期待清的票；多算只会让等待方更早让出 worker，不授予任何身份。
+# 函数用途: 返回当前请求所在车道仍在排队、尚未开工的请求数；不在车道 worker 内时返回 0。
+def http_lane_queued_requests() -> int:
+    probe = _lane_backlog.get()
+    return probe() if probe is not None else 0
 
 
 # LLM: 只解析已窥视的首行；不认识或不在控制类的路由返回 None，不授予任何身份。
@@ -544,6 +554,9 @@ class HTTPLaneRouter:
         if not ticket.claim_running():
             return
         token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
+        # 本票已出队；探针只数同一执行器里仍在排队的其它票，供处理器内的可选等待让出 worker。
+        queue = getattr(ticket.executor, '_work_queue', None)
+        backlog = _lane_backlog.set(queue.qsize if queue is not None else None)
         # 从实际入队点算一次单调截止，交给共用 HTTP 分发器沿用。
         budget = HTTP_STATUS_LANE_DEADLINE_SECONDS if ticket.lane == 'status' else HTTP_REQUEST_DEADLINE_SECONDS
         handed_off = False
@@ -551,6 +564,7 @@ class HTTPLaneRouter:
             with gateway_request_deadline_scope(budget, http=True, enqueued_at=ticket.enqueued_at):
                 handed_off = self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
+            _lane_backlog.reset(backlog)
             lane_queue_ms.reset(token)
             if not handed_off:
                 ticket.close_once(self.server)

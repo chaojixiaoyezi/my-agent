@@ -7401,7 +7401,7 @@
       "value": 2.0,
       "unit": "秒",
       "category": "其它",
-      "description": "首次 POST 在 HTTP 期限内等待收敛的上限（秒）；到点仍未收敛就返回 stop_convergence_pending，交后台车道继续。"
+      "description": "首次 POST 在 HTTP 期限内等待收敛的上限（秒）；到点或本 HTTP 车道有其它请求排队时仍未收敛，就返回 stop_convergence_pending 交后台车道继续。"
     },
     {
       "name": "_STOP_CHECK_BASE_SECONDS",

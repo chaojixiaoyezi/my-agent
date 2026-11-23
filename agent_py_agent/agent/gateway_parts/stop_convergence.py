@@ -39,7 +39,7 @@ _STOP_MANIFEST_TARGET_LIMIT_RECORDS = 512
 STOP_CONVERGENCE_DEADLINE_SECONDS = 120.0
 # 停止的子代理准备遇到可重试准入拒绝时，锁外清理线程重做原冻结步骤的时间窗（秒）；比 120 s 收敛期限短 30 s，让最后一次清理赶在期限前结束。
 STOP_CHILD_REDO_WINDOW_SECONDS = 90.0
-# 首次 POST 在 HTTP 期限内等待收敛的上限（秒）；到点仍未收敛就返回 stop_convergence_pending，交后台车道继续。
+# 首次 POST 在 HTTP 期限内等待收敛的上限（秒）；到点或本 HTTP 车道有其它请求排队时仍未收敛，就返回 stop_convergence_pending 交后台车道继续。
 STOP_FIRST_CONVERGENCE_WAIT_SECONDS = 2.0
 # 首次 POST 等待收敛期间两次复查之间的间隔（秒）。
 STOP_CONVERGENCE_POLL_SECONDS = 0.1
