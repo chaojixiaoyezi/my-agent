@@ -204,7 +204,6 @@ def _status_state(body):
     return (body.get("task_status") or {}).get("state") if body.get("ok") else body.get("error_code")
 
 
-@pytest.mark.xfail(strict=True, raises=SampleNotYetFixed, reason="S1-1：状态页只对常规 .json 文件计数")
 def test_sample1_status_survives_non_json_entries(sample_gateway):
     g = sample_gateway
     headers = g.web("s06-status")

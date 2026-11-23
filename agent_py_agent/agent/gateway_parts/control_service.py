@@ -20,6 +20,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -3541,9 +3542,18 @@ def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     ).start()
 
 
-# 每个会话视图只采样热目录的有界前缀；截断后必须标部分覆盖，不能把未知当成空闲。
+# 每个会话视图每个目录最多核读这么多份候选记录（常规 .json 文件）；超出后必须标部分覆盖，不能把未知当成空闲。
 _STATUS_VIEW_MAX_QUEUE_ENTRIES = 128
 _STATUS_VIEW_MAX_TASK_LINKS = 32
+# 本次会话状态快照的覆盖缺口诊断码；只在 build_gateway_status_snapshot 调用期间有值。
+_STATUS_COVERAGE_GAPS: ContextVar[list[str] | None] = ContextVar("gateway_status_coverage_gaps", default=None)
+
+
+# 函数用途: 记下一个覆盖缺口诊断码（同码只记一次）；不在快照构建期间时什么也不做。
+def _note_status_gap(code: str) -> None:
+    gaps = _STATUS_COVERAGE_GAPS.get()
+    if gaps is not None and code not in gaps:
+        gaps.append(code)
 
 
 def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
@@ -3573,24 +3583,33 @@ def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
     return record, True
 
 
+# LLM: 目录项全部遍历，但只有常规 .json 文件是候选记录；锁、分块、审批目录等杂项既不核读也不占名额（S1-1）。
+#   昂贵的是逐份读 JSON，仍受 _STATUS_VIEW_MAX_QUEUE_ENTRIES 约束；名字遍历在 macOS 上靠 d_type，不额外 stat。
+# 函数用途: 核读一个请求目录里属于本会话的候选记录，返回 (选中记录, 计数, 是否完整覆盖)。
 def _snapshot_status_queue(paths, folder, scope, *, processing, thread_id=""):
     import os
 
     selected = None
     count = 0
+    candidates = 0
     complete = True
+    source = "PROCESSING" if processing else "QUEUE"
     try:
         with os.scandir(folder) as entries:
-            for index, entry in enumerate(entries):
-                if index >= _STATUS_VIEW_MAX_QUEUE_ENTRIES:
-                    complete = False
-                    break
+            for entry in entries:
                 if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
                     continue
+                if candidates >= _STATUS_VIEW_MAX_QUEUE_ENTRIES:
+                    complete = False
+                    _note_status_gap(f"STATUS_{source}_CANDIDATES_TRUNCATED")
+                    break
+                candidates += 1
                 record, readable = _snapshot_status_record(
                     paths, Path(entry.path), scope, processing=processing, thread_id=thread_id,
                 )
-                complete = complete and readable
+                if not readable:
+                    complete = False
+                    _note_status_gap(f"STATUS_{source}_RECORD_UNREADABLE")
                 if record is None:
                     continue
                 count += 1
@@ -3600,6 +3619,9 @@ def _snapshot_status_queue(paths, folder, scope, *, processing, thread_id=""):
         pass
     except (OSError, ValueError, DataCorruptionError):
         complete = False
+        _note_status_gap(f"STATUS_{source}_DIRECTORY_UNREADABLE")
+    if processing and count > 1:
+        _note_status_gap("STATUS_PROCESSING_MULTIPLE_ACTIVE")
     return (selected if not processing or count == 1 else None), count, complete
 
 
@@ -3643,7 +3665,23 @@ def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: st
 
 
 def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids: tuple[str, ...] = ()):
-    """在视图刷新线程内读取准确会话的既有事实，不初始化 Agent、目录或索引。"""
+    """在视图刷新线程内读取准确会话的既有事实，不初始化 Agent、目录或索引。
+
+    证据不完整时返回 CONVERSATION_STATUS_COVERAGE_UNKNOWN，并在 coverage_gaps 里逐项给出缺口诊断码。
+    """
+    gaps: list[str] = []
+    token = _STATUS_COVERAGE_GAPS.set(gaps)
+    try:
+        result, coverage = _build_gateway_status_snapshot(
+            paths, scope, config, home_root, owner, confirmed_request_ids)
+    finally:
+        _STATUS_COVERAGE_GAPS.reset(token)
+    if coverage == "unknown":
+        result = {**result, "coverage_gaps": gaps or ["STATUS_COVERAGE_UNCLASSIFIED"]}
+    return result, coverage
+
+
+def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids):
     import math
 
     from ..conversation.channels import redact_host_absolute_paths
@@ -3669,6 +3707,8 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
             channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
         )
         store_complete = error is None
+        if error is not None:
+            _note_status_gap("STATUS_THREAD_UNRESOLVED")
         if thread is not None and store_complete:
             usage = context_usage_from_thread(thread)
             metrics = getattr(thread, "model_metrics", None)
@@ -3681,10 +3721,12 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
             claim, claim_error = store.claims.load_report(thread.thread_id)
             if claim_error is not None:
                 store_complete = False
+                _note_status_gap("STATUS_CLAIM_UNREADABLE")
             elif confirmed_request_ids:
                 active = _status_view_exact_active(paths, scoped, thread, claim, confirmed_request_ids)
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         store_complete = False
+        _note_status_gap("STATUS_STORE_UNAVAILABLE")
 
     if active is None:
         thread_id = thread.thread_id if thread is not None else ""
@@ -3712,8 +3754,11 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
                 store_complete = _status_view_has_no_live_indexed_tasks(
                     store, thread, claimed_task_id=claim.get("task_id", "") if live_claim else "",
                 )
+                if not store_complete:
+                    _note_status_gap("STATUS_TASK_LINKS_UNSETTLED")
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             store_complete = False
+            _note_status_gap("STATUS_STORE_UNAVAILABLE")
 
     record = active or queued
     if active is not None:
