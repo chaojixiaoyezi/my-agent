@@ -45,8 +45,10 @@ _LOOP_ERROR_LOG_INTERVAL_SECONDS = 60.0
 _PENDING_WATCH_KINDS = frozenset(
     {"input_receipt", "request_result", "control_receipt", "host_delivery"}
 )
+# S1-4（D-4）：stop 新增收敛中（stop_convergence_pending，继续轮询）与退出未确认（physical_exit_unconfirmed，回送结论）。
 _CONTROL_RECEIPT_STATES = frozenset(
-    {"prepared", "claimed", "executing", "completed", "terminal_unknown"}
+    {"prepared", "claimed", "executing", "completed", "terminal_unknown",
+     "stop_convergence_pending", "physical_exit_unconfirmed"}
 )
 # LLM: 隔离类别是结构化字段：manager 在生成隔离时按 HTTP 状态码 + 服务端 error_code 判定，delivery 只读它，
 #   不再拿原因字符串做正则匹配（AGENTS.md：机器判断只用结构化事实）。`auth` 才给用户可见回复。
@@ -1365,12 +1367,17 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
                 epoch=record.claim_epoch,
             )
             return 0
-        if result.control_state in {"prepared", "claimed", "executing"}:
+        if result.control_state in {"prepared", "claimed", "executing", "stop_convergence_pending"}:
             self.store.release_claim(
                 record,
                 owner=self._claim_owner,
                 epoch=record.claim_epoch,
             )
+            return 0
+        if result.control_state == "physical_exit_unconfirmed" and result.delivery_status not in {"accepted", "rejected"}:
+            # 退出未确认且取消送达也无从证明（旧回执）：结论不会再变，像 terminal_unknown 一样收口，不再轮询。
+            self._terminalize_without_reply(record, disposition="unknown",
+                                            reason="control_stop_physical_exit_unconfirmed")
             return 0
         if result.delivery_status == "unknown":
             self.store.release_claim(

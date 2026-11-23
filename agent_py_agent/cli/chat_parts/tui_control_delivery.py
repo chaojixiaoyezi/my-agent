@@ -309,9 +309,12 @@ class TuiControlOperationReconciler:
                 control_state="transport_unknown",
             )
         operation_id = str(result.operation_id or entry.operation_id).strip()
-        if result.control_state in {"completed", "terminal_unknown", "rejected", "conflict"} and not _control_result_needs_poll(result):
+        if result.control_state in _SETTLED_CONTROL_STATES and not _control_result_needs_poll(result):
             self._setting_enqueuer.results.complete(entry, result)
-        if result.control_state == "completed" and not _control_result_needs_poll(result):
+        # S1-4（D-4）：physical_exit_unconfirmed 是 stop 的结论（取消已送达、退出未能确认），与完成一样展示服务端文案后
+        #   结束本行；stop_convergence_pending 仍是进行中，落到下面的退避继续 GET。
+        if (result.control_state in {"completed", "physical_exit_unconfirmed"}
+                and not _control_result_needs_poll(result)):
             if self._finish(
                 entry.message_id,
                 lambda: self.on_complete(entry, result),
@@ -446,6 +449,10 @@ def _control_entry_identity(
 # LLM: `/btw` remains pending until delivery is accepted or rejected even though execution of the
 # wrapper operation itself is completed.
 # 函数用途: 判断控制结果是否仍需按 operation_id 只读轮询。
+# 服务端不再推进的控制状态；其余状态（含 stop_convergence_pending）继续按退避对账。
+_SETTLED_CONTROL_STATES = frozenset({"completed", "terminal_unknown", "rejected", "conflict", "physical_exit_unconfirmed"})
+
+
 def _control_result_needs_poll(result: ConversationControlResult) -> bool:
     return result.kind == "steer" and result.delivery_status in {"", "unknown"}
 

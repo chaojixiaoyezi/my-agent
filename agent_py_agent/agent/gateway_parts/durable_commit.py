@@ -35,7 +35,8 @@ def control_receipt_durability(payload: dict) -> str:
     state = payload.get("state")
     if state == "executing":
         return "admission"
-    if state in {"completed", "terminal_unknown"}:
+    # S1-4：physical_exit_unconfirmed 与 completed 一样不再推进，按终态持久化。
+    if state in {"completed", "terminal_unknown", "physical_exit_unconfirmed"}:
         return "terminal"
     return "state"
 

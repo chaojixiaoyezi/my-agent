@@ -45,7 +45,8 @@ def _retire_http_management(lease, pin, primary):
 # 函数用途: 固定原控制回执的完整输入，后续不能用另一个自洽回执替代。
 def _control_write_binding(receipt):
     payload = receipt.to_dict()
-    for key in ('state', 'result', 'error', 'updated_at', 'conversation_thread_id'):
+    # S1-4：stop 冻结清单在首次受理（executing）时才写入，属于执行状态而非原输入身份。
+    for key in ('state', 'result', 'error', 'updated_at', 'conversation_thread_id', 'stop_manifest'):
         payload.pop(key, None)
     return json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
 
@@ -839,6 +840,14 @@ def _commit_original_control_receipt(source, payload, *, reconciliation=None):
     return result[0]
 
 
+# S1-4（D-4）：stop 回执在原四步之外的收敛推进；只允许离开 executing 或沿收敛方向前进，不能退回进行中。
+_STOP_RECEIPT_TRANSITIONS = frozenset({
+    ('executing', 'completed'), ('executing', 'stop_convergence_pending'), ('executing', 'physical_exit_unconfirmed'),
+    ('stop_convergence_pending', 'stop_convergence_pending'), ('stop_convergence_pending', 'completed'),
+    ('stop_convergence_pending', 'physical_exit_unconfirmed'), ('physical_exit_unconfirmed', 'completed'),
+})
+
+
 # LLM: 原JSON锁/codec/fullraw状态图与首异常顺序保持；完整controller仍原三增量门，固定ready来源只在原lease短门读回，不形成P2/v2或关闭证明。
 # 函数用途: 沿固定回执路径保存完整状态，lease-only来源不能变成泛writer或恢复许可。
 def _write_original_control_receipt(source, path, payload, *, reconciliation=None):
@@ -891,6 +900,7 @@ def _write_original_control_receipt(source, path, payload, *, reconciliation=Non
                 or reconciliation is None and (previous, receipt.state) not in {(None, 'prepared'), ('prepared', 'executing'),
                     ('executing', 'completed'), ('executing', 'terminal_unknown')}
                 and not (previous == receipt.state == 'completed' and receipt.command_kind == 'steer')
+                and not (receipt.command_kind == 'stop' and (previous, receipt.state) in _STOP_RECEIPT_TRANSITIONS)
                 or type(source) is _LocalControlWriteSource and source.http_origin is not None
                 and (source._receipt_raw != before or source._receipt_state != previous)):
             error = LocalControlCoordinatorUnavailable('control receipt original raw changed')

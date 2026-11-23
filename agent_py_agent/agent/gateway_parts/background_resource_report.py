@@ -423,11 +423,15 @@ class SessionLeftoverStop:
 def freeze_session_leftover_processes(
     owner_home: str, thread_id: str, protected_root_task_ids: frozenset[str],
     *, task_link_report: Callable[[str], tuple[object | None, dict | None]],
+    allowed_session_ids: frozenset[str] | None = None,
 ) -> SessionLeftoverStop:
     running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
     if errors:
         raise ValueError("后台进程登记表存在读不出的记录")
     mine = session_background_processes(running, thread_id)
+    if allowed_session_ids is not None:
+        # S1-4：停止操作首次受理时冻结的进程清单是唯一来源，之后才登记的进程不纳入旧停止。
+        mine = [row for row in mine if str(row.get("session_id") or "") in allowed_session_ids]
     protected = set(protected_root_task_ids)
     # 活动索引不包含已取消的任务；停止前仍须核对资源实际引用的准确链接。
     # 先核完全部来源再写任何停止意图，坏账不能变成“任务已无主”。

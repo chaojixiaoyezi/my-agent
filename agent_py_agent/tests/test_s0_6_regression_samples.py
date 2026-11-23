@@ -247,7 +247,6 @@ def _receipt_path(g, operation):
     return g.paths.root / "control_operations" / f"{operation}.json"
 
 
-@pytest.mark.xfail(strict=True, raises=SampleNotYetFixed, reason="S1-4：GET 只读；同 ID 重试推进冻结目标")
 def test_sample2_get_and_same_id_retry_do_not_freeze_an_executing_stop(sample_gateway):
     g = sample_gateway
     headers = g.web("s06-stop")

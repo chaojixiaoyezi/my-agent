@@ -501,6 +501,9 @@ def _validate_control_receipt_submission(submission: GatewayAskSubmission) -> No
         "executing",
         "completed",
         "terminal_unknown",
+        # S1-4（D-4）：stop 的收敛中与退出未确认。
+        "stop_convergence_pending",
+        "physical_exit_unconfirmed",
     }:
         raise ValueError("gateway control receipt has invalid control_state")
 
@@ -514,6 +517,7 @@ def _control_submission_needs_watcher(submission: GatewayAskSubmission) -> bool:
         "claimed",
         "executing",
         "terminal_unknown",
+        "stop_convergence_pending",
     }
 
 

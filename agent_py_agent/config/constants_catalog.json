@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1817,
+  "count": 1829,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6132,6 +6132,22 @@
       "description": "各根只保留一个续扫句柄，上限防止长期开启的维护进程累计句柄。"
     },
     {
+      "name": "_STOP_LANE_STEP_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 10.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "S1-4：后台收敛车道推进一条停止义务时，锁等待共用的期限（秒）。"
+    },
+    {
+      "name": "_STOP_RESPONSE_MARGIN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/control_operation_service.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "S1-4：首次 POST 等待收敛时给回执落盘与 HTTP 应答留出的余量（秒）。"
+    },
+    {
       "name": "_VIEW_INTERVAL_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/conversation_status_view.py",
       "value": 2.0,
@@ -7354,6 +7370,86 @@
       "unit": "秒",
       "category": "其它",
       "description": "就绪状态轮询间隔 0.2 秒：重启后尽快显示新状态。"
+    },
+    {
+      "name": "STOP_CONVERGENCE_DEADLINE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次受理后这么久仍不能证明全部退出时，回执收为 physical_exit_unconfirmed（秒）。"
+    },
+    {
+      "name": "STOP_CONVERGENCE_POLL_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次 POST 等待收敛期间两次复查之间的间隔（秒）。"
+    },
+    {
+      "name": "STOP_FIRST_CONVERGENCE_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次 POST 在 HTTP 期限内等待收敛的上限（秒）；到点仍未收敛就返回 stop_convergence_pending，交后台车道继续。"
+    },
+    {
+      "name": "_STOP_CHECK_BASE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "后台车道复查同一停止义务的首个间隔（秒），按连续未收敛次数翻倍。"
+    },
+    {
+      "name": "_STOP_CHECK_MAX_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "后台车道复查间隔的封顶（秒）。"
+    },
+    {
+      "name": "_STOP_CLEANUP_OUTCOME_LIMIT_RECORDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 1024,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "进程内保留的任务资源清理结果条数上限。"
+    },
+    {
+      "name": "_STOP_MANIFEST_TARGET_LIMIT_RECORDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "冻结清单每类候选目标的上限（条）；超出的部分属于未知，回执最终如实报 physical_exit_unconfirmed。"
+    },
+    {
+      "name": "_STOP_OBLIGATION_LIMIT_RECORDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "同时登记的停止义务上限（条）；达到上限时新义务只降级为同 ID 重试推进，回执本身不受影响。"
+    },
+    {
+      "name": "_STOP_OBLIGATION_PAGE_RECORDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 16,
+      "unit": "条",
+      "category": "其它",
+      "description": "后台车道每一步最多推进的停止义务条数。"
+    },
+    {
+      "name": "_STOP_PENDING_DETAIL_RECORDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 16,
+      "unit": "条",
+      "category": "其它",
+      "description": "回执详情里最多列出的未证明目标条数。"
     },
     {
       "name": "_THINKING_FLUSH_IDLE_MAX_TURNS",

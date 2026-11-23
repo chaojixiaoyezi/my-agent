@@ -85,6 +85,14 @@ from .io import gateway_turn_transition, read_json_file_report, update_json_file
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .restart_control import execute_restart_control
+from .stop_convergence import (
+    allowed_stop_process_ids,
+    note_cleanup_started,
+    note_stop_target,
+    run_tracked_cleanup,
+    stop_root_allowed,
+    stop_target_allowed,
+)
 from .turn_recovery_control import execute_turn_recovery_control
 from .wake_ops_control import execute_wake_ops_control
 from .workspace_scope import GatewayWorkspaceScopeError, gateway_request_workspace_scope
@@ -890,9 +898,11 @@ def _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, 
             or result.get("cancel_stage") != "queued" or result.get("status") != "cancelled"
             or not _stop_request_owner_matches(payload, scope)
             or _stop_request_thread_id(payload) not in thread_ids
-            or gateway_conversation_execution_identity(payload)["execution_attempt_id"] != expected.execution_attempt_id):
+            or gateway_conversation_execution_identity(payload)["execution_attempt_id"] != expected.execution_attempt_id
+            or not stop_target_allowed("requests", request_id)):
         return False
     finish_settled_pending_stop_locked(payload, request_id, conversation_store)
+    note_stop_target("requests", request_id)
     return True
 
 
@@ -1394,8 +1404,11 @@ def _stop_session_leftovers(
         owner_home = str(Path(str(owner_agent.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
         frozen = freeze_session_leftover_processes(
             owner_home, thread.thread_id, _session_protected_task_ids(store, thread.thread_id),
-            task_link_report=store.tasks.load_report,
+            task_link_report=store.tasks.load_report, allowed_session_ids=allowed_stop_process_ids(),
         )
+        for row in frozen.processes:
+            if row.get("run_id"):
+                note_stop_target("processes", row.get("session_id"))
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return ConversationControlResult(
             "stop", False, "本会话资源状态暂时不可读，未执行停止。", delivery_status="unknown",
@@ -1458,8 +1471,11 @@ def _stop_bound_background_turn(
 ) -> ConversationControlResult:
     # 与调用方同一个来源：本次停止请求携带的精确回合号。
     expected_turn_id = _steer_expected_turn_id(scope)
-    if _bound_background_turn_is_running(agent, scope, expected_turn_id):
+    # S1-4：只停首次受理时冻结的后台回合，之后才出现的回合与已切换的回合同样按“目标已变”拒绝。
+    if stop_target_allowed("turns", expected_turn_id) and _bound_background_turn_is_running(
+            agent, scope, expected_turn_id):
         if interrupt_by_name(session_task_interrupt_name(expected_turn_id)):
+            note_stop_target("turns", expected_turn_id)
             return ConversationControlResult(
                 "stop",
                 True,
@@ -3192,6 +3208,9 @@ def _mark_request_stopping_locked(
 ) -> tuple[bool, str, dict]:
     request_id = _record_id(active)
     updated_ref = [False]
+    # S1-4：所有请求停止都经过这里；冻结清单之外（首次受理之后才出现）的请求不写取消标记。
+    if not stop_target_allowed("requests", request_id):
+        return False, "该回合在本次停止首次受理之后才出现，不在停止范围内。", {}
 
     # LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
     # 函数用途: 在原取消事务里标记请求取消，保留目标身份与并发检查。
@@ -3242,6 +3261,7 @@ def _mark_request_stopping_locked(
         return False, "停止请求暂时无法保存，请稍后重试。", {}
     if not updated_ref[0]:
         return False, "当前任务刚刚结束，无需停止。", {}
+    note_stop_target("requests", request_id)
     request_root = active.path.parent.parent
     paths = gateway_paths_from_root(request_root.parent if request_root.name == "requests" else request_root)
     _control_command_decision(paths, scope, "stop_committed", request_id)
@@ -3265,6 +3285,10 @@ def _stop_active_task(
 ) -> ConversationControlResult:
     task_id = _record_id(active)
     linked_request_id = _record_id(active.linked_request)
+    if not stop_root_allowed(task_id):
+        # S1-4：首次受理之后才出现的根任务不在冻结清单里，旧停止的重试与重跑都不触碰它。
+        return ConversationControlResult("stop", False, "该任务在本次停止首次受理之后才出现，不在停止范围内。",
+                                         request_id=task_id)
     if linked_request_already_stopped:
         linked_marked = bool(linked_request_id)
     else:
@@ -3425,6 +3449,7 @@ def _prepare_main_task_stop(
                     })
                     if stopped is None:
                         raise ValueError("停止时任务状态发生冲突")
+                    note_stop_target("roots", task_id)
                     try:
                         from ..conversation.input_dependencies import cancel_task_inputs
                         cancel_task_inputs(owner_agent, task_id)
@@ -3536,8 +3561,10 @@ def _interrupt_task_registry_record(owner_agent: object, task_id: str) -> None:
 def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     from ..conversation.task_resources import cleanup_task_resources
 
+    # S1-4：本进程发起的整树清理登记结束与否，停止回执的“进程已物理退出”证明据此等待。
+    note_cleanup_started(request_id)
     threading.Thread(
-        target=cleanup_task_resources, args=(resources,),
+        target=run_tracked_cleanup, args=(request_id, lambda: cleanup_task_resources(resources)),
         name=f"cancel-{request_id}", daemon=True,
     ).start()
 

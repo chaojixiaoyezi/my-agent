@@ -182,6 +182,8 @@ THREAD_STARTS = ShardedCounter("thread_starts")
 MAINTENANCE_OWNER_DEFERRED = ShardedCounter("maintenance_owner_deferred")
 # 终态收尾的结果（S1-3）：期限内结清、登记 due 的各种结果、定向收尾的结清/重试/转毒，按结果计数。
 TERMINAL_CLOSEOUT = ShardedCounter("terminal_closeout")
+# 停止操作的收敛结果（S1-4）：首次执行、重试与后台车道各自收成的回执状态，以及重跑与义务登记，按结果计数。
+STOP_CONVERGENCE = ShardedCounter("stop_convergence")
 
 _THREAD_COUNTER_STATE = {"installed": False}
 

@@ -422,6 +422,8 @@ _DISPATCH_SEGMENT_SITE = _LoopSite("dispatcher", "gateway_request_dispatch.itera
 _RECOVERY_SITE = _LoopSite("dispatcher", "gateway_request_recovery.iteration", "recovery")
 # S1-3 延期终态收尾的定向结清：跑在恢复车道上，退避独立于全量恢复扫描。
 _DEFERRED_CLOSEOUT_SITE = _LoopSite("dispatcher", "gateway_deferred_closeout.iteration", "recovery")
+# S1-4 停止义务的后台收敛：同在恢复车道上，退避独立。
+_STOP_CONVERGENCE_SITE = _LoopSite("dispatcher", "gateway_stop_convergence.iteration", "recovery")
 _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "closing-deadline")
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
@@ -946,9 +948,15 @@ class _DispatcherMaintenanceLanes:
 
             unregister = register_history_repair_waker(self._history_wake.set)
         elif recovery:
+            from ..agent.gateway_parts.stop_convergence import register_stop_obligation_waker
             from ..agent.gateway_parts.terminal_closeout_due import register_deferred_closeout_waker
 
-            unregister = register_deferred_closeout_waker(self._dispatcher.paths, self._recovery_wake.set)
+            unregister_closeout = register_deferred_closeout_waker(self._dispatcher.paths, self._recovery_wake.set)
+            unregister_stop = register_stop_obligation_waker(self._dispatcher.paths, self._recovery_wake.set)
+
+            def unregister() -> None:
+                unregister_closeout()
+                unregister_stop()
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
@@ -1262,16 +1270,15 @@ class _RequestDispatcher:
         return self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, self._retain_control_operations_once,
                                  lane=True)
 
-    # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），再按原节流跑全量恢复扫描；账里还有记录时按下一条
-    #   到期时刻醒来，取与全量扫描剩余时间的较小者。全量扫描节流与退避不变。
-    # 函数用途: 恢复扫描车道的一步，按 due 账与恢复节流中较早的到期时刻等待。
+    # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），S1-4 再推进一页到期的停止义务，然后按原节流跑全量
+    #   恢复扫描；两本账里还有记录时按各自下一条到期时刻醒来，取与全量扫描剩余时间的最小者。全量扫描节流与退避不变。
+    # 函数用途: 恢复扫描车道的一步，按 due 账、停止义务与恢复节流中最早的到期时刻等待。
     def _recovery_lane_step(self) -> float:
-        due_wait = self._drain_deferred_closeouts()
+        waits = [self._drain_deferred_closeouts(), self._drain_stop_obligations()]
         if self._recover_throttle.due():
             self._recover_throttle.defer(
                 self._run_segment(_RECOVERY_SITE, self._recovery_backoff, self._recover_once, lane=True))
-        remaining = self._recover_throttle.remaining()
-        return remaining if due_wait is None else min(remaining, due_wait)
+        return min([self._recover_throttle.remaining(), *(wait for wait in waits if wait is not None)])
 
     # 函数用途: 跑一页延期终态收尾，返回距 due 账下一条到期的秒数（账空时 None；段失败时为本段退避秒数）。
     def _drain_deferred_closeouts(self) -> float | None:
@@ -1284,6 +1291,20 @@ class _RequestDispatcher:
             result[0] = recover_deferred_terminal_closeouts(self.paths, self._recovery_context())
 
         delay = self._run_segment(_DEFERRED_CLOSEOUT_SITE, backoff, drain, lane=True)
+        return delay if delay else result[0]
+
+    # LLM: S1-4：推进一页到期的停止义务（首次 POST 没在期限内收敛的 stop），返回距下一条到期义务的秒数。
+    # 函数用途: 跑一页停止收敛，账空时返回 None；段失败时返回本段退避秒数。
+    def _drain_stop_obligations(self) -> float | None:
+        from ..agent.gateway_parts.control_operation_service import drain_stop_obligations
+
+        backoff = self.__dict__.setdefault("_stop_convergence_backoff", LoopErrorBackoff())
+        result: list[float | None] = [None]
+
+        def drain() -> None:
+            result[0] = drain_stop_obligations(self.bootstrap_agent, self.paths)
+
+        delay = self._run_segment(_STOP_CONVERGENCE_SITE, backoff, drain, lane=True)
         return delay if delay else result[0]
 
     # 函数用途: 构造与周期恢复扫描同口径的恢复上下文（本 dispatcher 的准入门，非启动）。

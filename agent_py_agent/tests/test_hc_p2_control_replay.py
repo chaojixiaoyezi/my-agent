@@ -166,7 +166,13 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
             replay_id = "steer-replay-" + hashlib.sha256(
                 f"steer_closeout_replay|{thread}|{steer['guidance_dedupe_key']}".encode(),
             ).hexdigest()[:24]
-            _control(client, owner, "/stop", "p2-crash-stop", expected_turn_id=original)
+            # S1-4（D-4）：首次 stop POST 在 HTTP 期限内等待退出证明收敛；本例注入的崩溃点（重放入队）正落在这段
+            #   等待里，应答可能随进程一起丢失（code 0）。停止回执与停止义务在执行前已落盘，不影响下面的重放恢复。
+            code, stopped = client.request(owner, "POST", "/control", {
+                "command": "/stop", "conversation_id": owner,
+                "metadata": {"message_id": "p2-crash-stop", "expected_turn_id": original},
+            }, timeout=18)
+            assert code in (0, 200, 202), (code, stopped)
             backend.allow_followup.set()
             backend.release_endpoint("p2-crash-stop-accepted")
             host.join(timeout=_START_SECONDS)

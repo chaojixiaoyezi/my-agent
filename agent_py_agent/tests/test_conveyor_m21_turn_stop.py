@@ -96,6 +96,13 @@ def _control(gateway, command, message_id, **body):
     return _post(gateway, "/control", {"command": command, "metadata": {"message_id": message_id}, **body})
 
 
+def _queued_settled(gateway, path):
+    """S1-4：被停止的排队请求由停止方直接发表排队终态，不再只在 inbox 留取消标记等分发车道领取。"""
+    _, paths, _ = gateway
+    terminal = read_json_file(paths.terminal / path.name)
+    return not path.exists() and terminal["terminal_response"]["status"] == "cancelled"
+
+
 def test_plain_stop_settles_queued_request_without_claiming(gateway):
     thread = _thread(gateway)
     path = _queued(gateway, thread, "queued-current")
@@ -144,7 +151,7 @@ def test_new_thread_replays_the_original_target_and_conflicts_are_inert(gateway)
         code, conflict = _post(gateway, "/client/turn-stop", {**body, **change})
         assert code == 409 and conflict["error_code"] == "IDEMPOTENCY_CONFLICT"
     assert not read_json_file(later).get("cancel_requested")
-    assert read_json_file(original)["cancel_requested"]
+    assert _queued_settled(gateway, original)
 
 
 def test_plain_stop_and_session_stop_select_only_the_requested_lineage(gateway):
@@ -157,18 +164,18 @@ def test_plain_stop_and_session_stop_select_only_the_requested_lineage(gateway):
     other = _queued(gateway, _thread(gateway, conversation="other"), "unrelated-turn", conversation="other")
     code, result = _post(gateway, "/client/turn-stop", {"message_id": "current-stop"})
     assert code == 200 and result["target_thread_ids"] == [current.thread_id]
-    assert read_json_file(same)["cancel_requested"]
+    assert _queued_settled(gateway, same)
     assert not read_json_file(old).get("cancel_requested")
     code, result = _post(gateway, "/client/turn-stop", {"message_id": "session-stop", "scope": "session"})
     assert code == 200 and result["target_thread_ids"] == sorted([earlier.thread_id, current.thread_id])
-    assert read_json_file(old)["cancel_requested"]
+    assert _queued_settled(gateway, old)
     assert not read_json_file(other).get("cancel_requested")
     earlier_only = _queued(gateway, earlier, "previous-thread-only")
     current_only = _queued(gateway, current, "current-thread-only")
     code, targeted = _post(gateway, "/client/turn-stop",
                            {"message_id": "prior-only", "thread_id": earlier.thread_id})
     assert code == 200 and targeted["target_thread_ids"] == [earlier.thread_id] and targeted["queued_cancelled"] == 1
-    assert read_json_file(earlier_only)["cancel_requested"]
+    assert _queued_settled(gateway, earlier_only)
     assert not read_json_file(current_only).get("cancel_requested")
     assert not gateway[1].stop_request.exists()
 
@@ -224,7 +231,7 @@ def test_503_before_admission_retries_the_same_message_once(gateway, monkeypatch
 
 
 def test_claim_winning_the_race_gets_a_durable_stop_fence(gateway, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import control_service
+    from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
 
     path = _queued(gateway, _thread(gateway), "about-to-claim")
     _, paths, _ = gateway
@@ -233,7 +240,8 @@ def test_claim_winning_the_race_gets_a_durable_stop_fence(gateway, monkeypatch):
 
     def paused(folder, scope):
         rows = original(folder, scope)
-        if folder == paths.inbox:
+        # S1-4：首次受理先只读冻结目标；竞态点是停止执行（冻结过滤器内）对 inbox 的那次扫描。
+        if folder == paths.inbox and stop_convergence.allowed_stop_process_ids() is not None:
             picked.set()
             assert release.wait(5)
         return rows
@@ -252,7 +260,9 @@ def test_claim_winning_the_race_gets_a_durable_stop_fence(gateway, monkeypatch):
         release.set()
         stopping.join(8)
     assert not stopping.is_alive()
-    assert result[0][0] == 200 and result[0][1]["queued_cancelled"] == 1
+    # 领取方没有真实执行体退出，终态与容量证明留给后台车道：首次应答为进行中（202，D-4）。
+    assert result[0][0] == 202 and result[0][1]["queued_cancelled"] == 1
+    assert result[0][1]["control_state"] == "stop_convergence_pending"
     processing = read_json_file(claim.path)
     assert processing["cancel_requested"] is True
     assert processing["execution_attempt_id"] == claim.execution_attempt_id
@@ -388,7 +398,9 @@ def test_deleted_predecessor_ends_lineage_without_disabling_session_stop(gateway
 
             code, targeted = _post(gateway, "/client/turn-stop",
                                    {"message_id": "current-only", "thread_id": current.thread_id})
-            assert code == 200 and targeted["ok"], targeted
+            # 替身根退出后不释放线程认领，终态与容量证明留给后台车道：首次应答为进行中（202，D-4）。
+            assert code == 202 and targeted["ok"], targeted
+            assert targeted["control_state"] == "stop_convergence_pending", targeted
             assert targeted["target_thread_ids"] == [current.thread_id] and targeted["roots_stopped"] == 1
             assert current_root.done.wait(5) and not middle_root.done.is_set()
 

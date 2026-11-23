@@ -4,7 +4,7 @@ from __future__ import annotations
 #   停泊数与唤醒来源、SSE 数、线程出生数、GC 直方图、维护域进展。按类清点 FD 与 WAL 大小的成本与 FD 数成正比，
 #   交给后台 ReadView 每 10 秒最多刷新一次，请求线程从不扫 FD；FD 斜率也在后台按样本序列计算。
 #   状态页公开，库路径只给文件名加 8 位摘要，每库明细只列负载最高的前几个。
-#   收尾水位来自 S1-3 的 due 账索引与计数；stop 的水位随 S1-4 的耐久账接入，这里如实标为未接入，不用 0 冒充。
+#   收尾水位来自 S1-3 的 due 账索引与计数；stop 水位来自 S1-4 的停止义务索引与收敛计数。
 # 模块用途: 汇总常开的轻量健康观测，供 /status 读取。
 import hashlib
 import os
@@ -15,6 +15,7 @@ from ..io import sqlite_pool
 from ..observability import gc_pause_meter, health_metrics
 from .loop_health import loop_health
 from .read_views import ReadView
+from .stop_convergence import stop_watermark
 from .terminal_closeout_due import closeout_watermark
 
 # FD 按类清点与 WAL 大小的刷新间隔（秒）。
@@ -159,5 +160,5 @@ def status_health(server) -> dict:
                         "lane_inflight_ms": lanes.get("maintenance_lane_inflight_ms", {}),
                         "lane_last_ms": lanes.get("maintenance_lane_last_ms", {})},
         "closeout": closeout_watermark(),
-        "stop": {"instrumented": False, "arrives_with": "S1-4"},
+        "stop": stop_watermark(),
     }
