@@ -101,6 +101,9 @@ export PATH="$HOME/.local/bin:$PATH"
 `scripts/private_release/prepare_runtime.sh` 准备运行时，`prepare_bwrap.sh` 重建同源沙箱，
 `build.py` 生成参数展示快照、转换字节码、生成逐文件清单及自解压头。`installer.py` 和 `configure.py`
 也编译进包。自解压头仅需 Ubuntu 自带 bash/tar/gzip/coreutils。
+`prepare_runtime.sh` 最后一步打印运行时清单（Python 版本、SQLite 版本与 `sqlite_source_id()`）。
+内嵌 SQLite 落在 WAL-reset 损坏缺陷范围（3.7.0–3.51.2，3.44.6+/3.50.7+ 回移植除外）时，脚本以非零退出，拒绝产出运行时。
+基座解释器须换成内嵌 SQLite ≥3.51.3 的构建。Gateway 启动日志与 `/status` 的 `runtime_manifest` 报出同一组事实。
 
 纯 Python 修复且依赖未变时，可从已校验上一版载荷复用 Ubuntu 20.04 同源 runtime/native；业务必须重新从准确 Git 提交构建 wheel，清理发行副本中的旧业务目录及旧 dist-info 后安装，不沿用旧业务 pyc。重生成清单前删除旧 release.json，防止它被纳入自身文件哈希。最终包继续执行 verify-only、原位置更新/数据字节保留、版本/新模块导入及 TUI smoke；复用运行时不等于跳过新包验证，也不把上一版三系统结果当本次重新验证。
 

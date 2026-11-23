@@ -47,6 +47,7 @@ from ..common.request_execution_ports import (
     RequestExecutionContextUnavailable,
     RequestExecutionOutcomeUncertainError,
 )
+from ..common.runtime_manifest import runtime_manifest_status
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..conversation.agent_activity import (
     ConversationAgentActivity,
@@ -376,6 +377,8 @@ def handle_status(handler, server) -> None:
         "read_views": {"requests": counts_view},
         "runtime_prefix": str(state.get("runtime_prefix") or ""),
         "build_identity": get_build_identity(),
+        # S0-1：解释器构建、实际 GIL 与 SQLite 版本/源码标识；SQLite 处在 WAL-reset 缺陷范围内时 warnings 非空。
+        "runtime_manifest": runtime_manifest_status(),
     }
     in_flight_count, oldest_in_flight_age = model_call_inflight_snapshot()
     response["in_flight_model_call_count"] = in_flight_count

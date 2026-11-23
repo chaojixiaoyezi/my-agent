@@ -166,6 +166,20 @@ def _record_gil_state(stage: str) -> None:
     )
 
 
+# LLM: 启动时只记录一次运行时清单；有告警码（如 SQLite 处在 WAL-reset 缺陷范围内）时升级为 warning，不阻断启动。
+# 函数用途: 把解释器与 SQLite 清单写进启动日志，供升级前后对照与告警检索。
+def _record_runtime_manifest() -> None:
+    from ..agent.common.runtime_manifest import runtime_manifest_status
+
+    manifest = runtime_manifest_status()
+    level = logging.WARNING if manifest["warnings"] else logging.INFO
+    logging.getLogger(__name__).log(
+        level, "gateway runtime manifest python=%s sqlite=%s warnings=%s",
+        manifest["python"]["version"], manifest["sqlite"]["version"], ",".join(manifest["warnings"]) or "none",
+        extra={"runtime_manifest": manifest},
+    )
+
+
 @dataclass(frozen=True)
 class _GatewayRunBuildRequest:
     agent: object
@@ -576,6 +590,7 @@ class _GatewayHostStop(threading.Event):
 # 函数用途: 启动本代请求、后台和心跳循环，协调者的原资源由独立同生命周期入口保留。
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
     _record_gil_state("startup")
+    _record_runtime_manifest()
     _tune_gateway_gil_switch_interval()
     _configure_owner_capacity_maintenance(request.context, running=True)
     if getattr(request.context, "control_plane", None) is not None:

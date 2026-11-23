@@ -483,7 +483,8 @@ agent_py_agent/
 |   |   |-- external_mailbox_adapter.py            # 外部邮箱适配器与双向消息中继
 |   |   `-- handoff_board.py                       # 跨 Agent 交接看板与状态维护
 |   |-- common/
-|   |   `-- build_identity.py                      # 构建身份指纹与环境元数据生成
+|   |   |-- build_identity.py                      # 构建身份指纹与环境元数据生成
+|   |   `-- runtime_manifest.py                    # S0-1 运行时清单：解释器构建、实际 GIL、SQLite 版本与 WAL-reset 告警
 |   |-- conversation/
 |   |   `-- background_scheduling_view.py          # 后台调度视图与活跃任务投影
 |   |-- gateway_parts/
