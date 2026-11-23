@@ -551,7 +551,6 @@ def test_sample6_interrupted_waiter_leaves_without_entering(monkeypatch):
     assert not observation["overtook_head"] and observation["waiter_errors"] == ["InterruptedError"], observation
 
 
-@pytest.mark.xfail(strict=True, raises=SampleNotYetFixed, reason="S1-2：醒来后在锁下确认自己是队头")
 def test_sample6_fifo_waiter_never_overtakes_the_head(monkeypatch):
     observation = _baseline("6-masked-cancel", _fifo_race(mask_cancel_check=True, monkeypatch=monkeypatch))
     _require(not observation["overtook_head"], observation)

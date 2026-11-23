@@ -9,7 +9,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Hashable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -328,6 +328,25 @@ class _CapacityLedger:
             queue = self.waiters.get(database)
             return queue[0][1] if queue else None
 
+    # LLM: ready 有两种唤醒来源：队头移交（在 self.lock 下置位）与取消（中断/取消令牌回调）。只凭"被唤醒"进入会在
+    #   唤醒与取消判断不一致时越过队头（例如收尾屏蔽了取消判断），所以醒来后在锁下确认自己是队头（S1-2）：
+    #   是就进入；不是就清零，再查一次取消（清零前到达的取消靠持久的中断/取消标志看见，之后到达的会重新置位），
+    #   然后按原 deadline 的剩余时间重等；超时仍按原拒绝退出。
+    # 函数用途: 等到自己成为该键 FIFO 的队头；超时抛出原拒绝，可取消时取消即抛出。
+    def _wait_for_head(self, queue, ready, deadline, refusal, *, cancellable):
+        while True:
+            acquired = ready.wait(max(0.0, deadline - _now()))
+            if cancellable:
+                check_read_cancelled()
+            if not acquired:
+                raise refusal
+            with self.lock:
+                if queue[0][0] is ready:
+                    return
+                ready.clear()
+            if cancellable:
+                check_read_cancelled()
+
     @contextmanager
     def fifo_turn(self, database, deadline, refusal, *, cancellable=False):
         from ..common.cancellation import register_cancellation_callback
@@ -341,15 +360,11 @@ class _CapacityLedger:
                 ready.set()
             queue.append((ready, refusal.reason))
         try:
-            remaining = max(0.0, deadline - _now())
-            if cancellable:
-                with register_interrupt_wakeup(ready), register_cancellation_callback(ready.set):
-                    acquired = ready.wait(remaining)
-                    check_read_cancelled()
-            else:
-                acquired = ready.wait(remaining)
-            if not acquired:
-                raise refusal
+            with ExitStack() as wakeups:
+                if cancellable:
+                    wakeups.enter_context(register_interrupt_wakeup(ready))
+                    wakeups.enter_context(register_cancellation_callback(ready.set))
+                self._wait_for_head(queue, ready, deadline, refusal, cancellable=cancellable)
             yield
         finally:
             health_metrics.SQLITE_WAIT.observe(health_metrics.monotonic() - waited_from, _wait_label(database))
