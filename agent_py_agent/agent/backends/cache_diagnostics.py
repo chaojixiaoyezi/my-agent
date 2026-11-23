@@ -59,10 +59,26 @@ def change_codes() -> tuple[str, ...]:
                          *(f"system_component:{name}" for name in SYSTEM_COMPONENT_NAMES)}))
 
 
+# 函数用途: 返回累计计数允许的键：全部原因码加上逐组件可比分母（S1-6 V2-W10）。
+def change_count_codes() -> tuple[str, ...]:
+    return (*change_codes(), COMPONENT_COMPARABLE_CALLS_CODE)
+
+
 # RF-W5：稳定前缀可报告的组件名（固定白名单，最多 8 项）；名字之外不记录任何正文。
 #   方法索引由路由器与 Skill 索引合并渲染，计入 dynamic.skill_index，不单列。
 SYSTEM_COMPONENT_NAMES = ("system_prompt", "owner_scope", "dynamic.prompt_files", "dynamic.persona",
                           "dynamic.skill_index", "tool_catalog")
+# S1-6（V2-W10）：请求面 schema 到公开版本名的固定映射；未知 schema 一律记 unknown。
+_SURFACE_VERSIONS = {"request_surface.v1": "v1", "request_surface.v2": "v2", "request_surface.v3": "v3"}
+# S1-6（V2-W10）：逐组件摘要不可比的原因码（固定白名单，不带正文）。text_protocol_prompt：本次 prompt 是纯字符串
+#   （render_prepared_prompt 的非原生分支）；components_not_provided：调用方没给组件摘要；baseline_unavailable：
+#   没有同线程同用途的上一份请求面；baseline_not_v3：上一份请求面不是 v3；not_recorded：旧记录没有这项事实。
+COMPONENTS_UNAVAILABLE_REASONS = ("text_protocol_prompt", "components_not_provided", "baseline_unavailable",
+                                  "baseline_not_v3", "not_recorded")
+# 只有这两个原因由请求面自己记下（调用方给出或缺省）；其余由两份请求面比较时判定。
+_SURFACE_UNAVAILABLE_REASONS = ("text_protocol_prompt", "components_not_provided")
+# S1-6（V2-W10）：累计计数里的可比分母。单组件变化率 = system_component:<名称> ÷ 本计数（两边都是 v3 的调用次数）。
+COMPONENT_COMPARABLE_CALLS_CODE = "system_components_comparable_calls"
 
 
 # LLM: 缓存miss及不支持的结构仍走原始JSON/SHA256；仅在行缓存跟踪期核对序列化前后与JSON载荷一致，拦截内层ABA改写。
@@ -267,6 +283,7 @@ def request_surface(
     *,
     extra_checkpoint_positions: Sequence[int] = (),
     system_components: Sequence[tuple[str, str]] = (),
+    components_unavailable_reason: str = "",
 ) -> dict[str, object]:
     messages = payload.get("messages", payload.get("input", []))
     rows = messages if isinstance(messages, list) else [messages]
@@ -290,8 +307,13 @@ def request_surface(
                                       rows, tools, tool_names),
                 "schema": "request_surface.v3", "system_components": components,
                 "system_text_digest": _digest(_without_cache_control_blocks(system))}
-    return _request_surface_v2(payload, endpoint, system, options, checkpoints, content_checkpoints, rows, tools,
-                               tool_names)
+    surface = _request_surface_v2(payload, endpoint, system, options, checkpoints, content_checkpoints, rows, tools,
+                                  tool_names)
+    # S1-6（V2-W10）：没有组件摘要时只记一个白名单原因码，比较时据此说明为何逐组件不可比；不改变请求字节。
+    surface["components_unavailable_reason"] = (components_unavailable_reason
+                                                if components_unavailable_reason in _SURFACE_UNAVAILABLE_REASONS
+                                                else "components_not_provided")
+    return surface
 
 
 # 函数用途: 组装 request_surface.v2 字段（原样保留，供 v3 复用）。
@@ -395,7 +417,8 @@ def compare_request_surfaces(previous: dict, current: dict) -> dict[str, object]
         "tool_names_comparable": bool(previous) and previous.get("tool_names_schema") == current.get("tool_names_schema") == _TOOL_NAMES_SCHEMA,
     }
     if not previous:
-        return {"baseline_available": False, "changes": [], "server_cache_state": "unknown", **current_tools}
+        return {"baseline_available": False, "changes": [], "server_cache_state": "unknown", **current_tools,
+                **_system_component_facts({}, current)}
     # RF-W5：v3 只在 v2 之上加组件摘要，v2/v3 互相按 v2 字段可比；组件差异只在两边都是 v3 时给出。
     comparable = _surface_base_schema(previous) == _surface_base_schema(current)
     component_facts = _system_component_facts(previous, current)
@@ -437,15 +460,24 @@ def _surface_base_schema(surface: dict) -> object:
     return "request_surface.v2" if schema == "request_surface.v3" else schema
 
 
+# LLM: S1-6（V2-W10）：逐次诊断一律带本次请求面版本与逐组件可比位；不可比时给白名单原因码（先看本次，再看基线），
+#   只读 schema 与已记原因，不读正文。可比时才列组件差异，单组件变化率的分母就是可比调用。
 # 函数用途: 两边都是 v3 时列出摘要不同（或只在一边出现）的组件名，并标出 system 变化是否只是缓存标记移动。
 def _system_component_facts(previous: dict, current: dict) -> dict[str, object]:
-    both = previous.get("schema") == current.get("schema") == "request_surface.v3"
     old, new = previous.get("system_components"), current.get("system_components")
-    if not both or not isinstance(old, dict) or not isinstance(new, dict):
-        return {"system_components_comparable": False} if "request_surface.v3" in {
-            previous.get("schema"), current.get("schema")} else {}
+    version = {"request_surface_version": _SURFACE_VERSIONS.get(current.get("schema"), "unknown")}
+    reason = ""
+    if current.get("schema") != "request_surface.v3" or not isinstance(new, dict):
+        recorded = current.get("components_unavailable_reason")
+        reason = recorded if recorded in _SURFACE_UNAVAILABLE_REASONS else "not_recorded"
+    elif not previous:
+        reason = "baseline_unavailable"
+    elif previous.get("schema") != "request_surface.v3" or not isinstance(old, dict):
+        reason = "baseline_not_v3"
+    if reason:
+        return {**version, "system_components_comparable": False, "components_unavailable_reason": reason}
     names = sorted(name for name in set(old) | set(new) if old.get(name) != new.get(name))
-    return {"system_components_comparable": True, "system_component_changes": names,
+    return {**version, "system_components_comparable": True, "system_component_changes": names,
             "cache_control_only_system_changed": (previous.get("system") != current.get("system")
                                                   and previous.get("system_text_digest") == current.get("system_text_digest"))}
 
@@ -545,4 +577,24 @@ def public_cache_diagnostic(value: object) -> dict[str, object]:
         "partial": value.get("partial") is True,
         "server_cache_state": "unknown",
         **content_facts,
+        **_public_component_facts(value),
     }
+
+
+# LLM: S1-6（V2-W10）：公开诊断保留请求面版本、逐组件可比位与命名变化（白名单组件名），仍不含正文或摘要原值。
+#   旧记录缺这几项时版本给 None、可比位给 False、原因给 not_recorded，不猜测旧调用是否可比。
+# 函数用途: 清洗逐次诊断的组件可比事实，供事后用可比调用作分母计算单组件变化率。
+def _public_component_facts(value: dict) -> dict[str, object]:
+    version = value.get("request_surface_version")
+    facts: dict[str, object] = {
+        "request_surface_version": version if version in {*_SURFACE_VERSIONS.values(), "unknown"} else None,
+        "system_components_comparable": value.get("system_components_comparable") is True,
+    }
+    if facts["system_components_comparable"]:
+        names = value.get("system_component_changes")
+        facts["system_component_changes"] = sorted(
+            {name for name in names if name in SYSTEM_COMPONENT_NAMES}) if isinstance(names, list) else []
+    else:
+        reason = value.get("components_unavailable_reason")
+        facts["components_unavailable_reason"] = reason if reason in COMPONENTS_UNAVAILABLE_REASONS else "not_recorded"
+    return facts

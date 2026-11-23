@@ -51,6 +51,8 @@ from ..common.request_execution_ports import (
 from ..common.runtime_manifest import runtime_manifest_status
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..conversation.agent_activity import (
+    PROJECTION_REASON_PREFIX,
+    PROJECTION_TRANSIENT_WARNING,
     ConversationAgentActivity,
     conversation_agent_activity,
 )
@@ -2453,6 +2455,19 @@ def _notice_view_error(view, activity):
             "error_code": "PROJECTION_PERMISSION_REPAIR_REQUIRED",
             "effect_outcome": "not_started",
             "next_action": "本地存储目录对组或其他用户开放；重启 Gateway（写端打开时自动收紧为 0700）后再刷新，修复前子代理列表保持未知。",
+        }
+    if isinstance(warnings, list) and PROJECTION_TRANSIENT_WARNING in warnings:
+        # S1-6（V2-W5）：可重试的瞬态读失败单独分型，带结构化原因；下一步仍是用上次有效游标重读。
+        reason = next((item.removeprefix(PROJECTION_REASON_PREFIX) for item in warnings
+                       if isinstance(item, str) and item.startswith(PROJECTION_REASON_PREFIX)), "unspecified")
+        return {
+            "view": view,
+            "error_code": "PROJECTION_READ_UNAVAILABLE",
+            "effect_outcome": "not_started",
+            "retryable": True,
+            "failure_kind": "projection_transient",
+            "reason": {"reason": reason, "retryable": True},
+            "next_action": "使用同一会话和该视图上次有效的游标重读。",
         }
     return {
         "view": view,

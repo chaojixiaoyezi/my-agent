@@ -1823,6 +1823,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         cache_diagnostics=True,
         previous_message_count=previous_message_count,
         system_components=_prompt_system_components(prompt),
+        components_unavailable_reason=_prompt_components_unavailable_reason(prompt),
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
@@ -1849,6 +1850,13 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
 def _prompt_system_components(prompt: object) -> tuple[tuple[str, str], ...]:
     layout = prompt_cache_layout(prompt)
     return tuple(layout.stable_components) if layout is not None else ()
+
+
+# S1-6（V2-W10）：纯字符串 prompt（render_prepared_prompt 的非原生分支）没有缓存布局，逐组件摘要无从给出；
+#   只返回白名单原因码，不读 prompt 正文。
+# 函数用途: 说明本次请求为何没有 v3 组件摘要；有布局时返回空串，由 request_surface 自行判定。
+def _prompt_components_unavailable_reason(prompt: object) -> str:
+    return "text_protocol_prompt" if prompt_cache_layout(prompt) is None else ""
 
 
 # LLM: 与 ModelCallLedger.provider_attempt 沿用一致的 thread_id / run_id 及同用途匹配口径，

@@ -242,12 +242,15 @@ def provider_attempt_observer(
     transport_timing: bool = False,
     previous_message_count: int | None = None,
     system_components: tuple[tuple[str, str], ...] = (),
+    components_unavailable_reason: str = "",
 ):
     """Observe physical inference HTTP attempts in the current provider thread."""
 
     previous = getattr(_PROVIDER_ATTEMPT_OBSERVER, "callback", None)
     previous_components = getattr(_PROVIDER_ATTEMPT_OBSERVER, "system_components", ())
+    previous_reason = getattr(_PROVIDER_ATTEMPT_OBSERVER, "components_unavailable_reason", "")
     _PROVIDER_ATTEMPT_OBSERVER.system_components = tuple(system_components or ())
+    _PROVIDER_ATTEMPT_OBSERVER.components_unavailable_reason = str(components_unavailable_reason or "")
     previous_diagnostics = getattr(_PROVIDER_ATTEMPT_OBSERVER, "cache_diagnostics", False)
     previous_timing = getattr(_PROVIDER_ATTEMPT_OBSERVER, "transport_timing", False)
     previous_prev_count = getattr(_PROVIDER_ATTEMPT_OBSERVER, "previous_message_count", None)
@@ -259,6 +262,7 @@ def provider_attempt_observer(
         yield
     finally:
         _PROVIDER_ATTEMPT_OBSERVER.system_components = previous_components
+        _PROVIDER_ATTEMPT_OBSERVER.components_unavailable_reason = previous_reason
         _PROVIDER_ATTEMPT_OBSERVER.cache_diagnostics = previous_diagnostics
         _PROVIDER_ATTEMPT_OBSERVER.transport_timing = previous_timing
         if previous_prev_count is None:
@@ -287,6 +291,12 @@ def current_observer_previous_message_count() -> int | None:
 def current_observer_system_components() -> tuple[tuple[str, str], ...]:
     value = getattr(_PROVIDER_ATTEMPT_OBSERVER, "system_components", ())
     return value if isinstance(value, tuple) else ()
+
+
+# 函数用途: 读取当前观察者记下的组件摘要缺失原因（S1-6 V2-W10），由 request_surface 按白名单收下。
+def current_observer_components_unavailable_reason() -> str:
+    value = getattr(_PROVIDER_ATTEMPT_OBSERVER, "components_unavailable_reason", "")
+    return value if isinstance(value, str) else ""
 
 
 # LLM: timing 只在观察者开启分段计时时非空，事件附当前快照；回调异常一律吞掉，观测永远不能改变请求结果。
@@ -852,6 +862,7 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
             request.url,
             extra_checkpoint_positions=(prev_count,) if type(prev_count) is int and prev_count > 0 else (),
             system_components=current_observer_system_components(),
+            components_unavailable_reason=current_observer_components_unavailable_reason(),
         )
     _admit_provider_attempt(base_event)
     timing = _attempt_timing(base_event, req)

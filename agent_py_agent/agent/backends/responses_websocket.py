@@ -51,6 +51,7 @@ from .gateway_helpers import (
     _should_retry_network_error,
     _stream_first_event_timeout,
     _stream_timeout_error,
+    current_observer_components_unavailable_reason,
     current_observer_previous_message_count,
     current_observer_system_components,
     gateway_request_body,
@@ -274,6 +275,7 @@ def _attempt_event(request: GatewayRequest, attempt: int) -> dict:
             request.url,
             extra_checkpoint_positions=(prev_count,) if type(prev_count) is int and prev_count > 0 else (),
             system_components=current_observer_system_components(),
+            components_unavailable_reason=current_observer_components_unavailable_reason(),
         )
     return event
 

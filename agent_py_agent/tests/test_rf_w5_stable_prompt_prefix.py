@@ -366,9 +366,11 @@ def test_t54_request_surface_v3_carries_whitelisted_digests_only():
     assert list(surface["system_components"]) == list(SYSTEM_COMPONENT_NAMES)
     assert surface["system_components"] == dict(_components()) and len(surface["system_components"]) <= 8
     assert "SECRET-BODY" not in json.dumps(surface, ensure_ascii=False)
+    # S1-6（V2-W10）：v2 请求面另记组件不可比的白名单原因码，其余字段与 v3 的 v2 部分逐项一致。
     assert {key: value for key, value in surface.items()
             if key not in {"schema", "system_components", "system_text_digest"}} == {
-        key: value for key, value in plain.items() if key != "schema"}
+        key: value for key, value in plain.items() if key not in {"schema", "components_unavailable_reason"}}
+    assert plain["components_unavailable_reason"] == "components_not_provided"
     assert "system_components" not in plain and "system_text_digest" not in plain
 
 
@@ -390,10 +392,13 @@ def test_t54_compare_names_changed_component_counts_it_and_v2_v3_components_not_
         mixed = compare_request_surfaces(previous, current)
         assert mixed["comparable"] is True and mixed["changes"] == []
         assert mixed["system_components_comparable"] is False and "system_component_changes" not in mixed
-    assert "system_components_comparable" not in compare_request_surfaces(v2, v2)
+    # S1-6（V2-W10）：两边都是 v2 时也一律给出可比位与原因，不再省略。
+    both_v2 = compare_request_surfaces(v2, v2)
+    assert both_v2["system_components_comparable"] is False
+    assert both_v2["components_unavailable_reason"] == "components_not_provided"
 
     counts = _add_cache_change_counts({"system_component:owner_scope": 2}, diag)
-    assert counts == {"system_component:owner_scope": 3, "system_changed": 1}
+    assert counts == {"system_component:owner_scope": 3, "system_changed": 1, "system_components_comparable_calls": 1}
     assert public_cache_change_counts(counts) == counts
     assert {f"system_component:{name}" for name in SYSTEM_COMPONENT_NAMES} <= set(change_codes())
     assert _add_cache_change_counts({}, {"changes": [], "system_component_changes": ["bogus", 3, None]}) == {}

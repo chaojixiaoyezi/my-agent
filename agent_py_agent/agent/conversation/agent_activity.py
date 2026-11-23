@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -67,6 +68,10 @@ _ACTIVITY_TEXT_LIMIT_CHARS = 240
 _AGENT_PROMPT_TEXT_LIMIT_CHARS = 10_000
 # 活动投影：目标 objective 文本最多 4000 字符。
 _GOAL_OBJECTIVE_TEXT_LIMIT_CHARS = 4_000
+# 子代理投影瞬态读失败的告警码与原因码前缀（通知子视图据此给出可重试的 PROJECTION_READ_UNAVAILABLE）。
+PROJECTION_TRANSIENT_WARNING = "subagent_projection_transient"
+PROJECTION_REASON_PREFIX = "subagent_projection_reason:"
+_REASON_CODE = re.compile(r"[a-z0-9_]{1,64}")
 _MAIN_ACTIVITY_STATE_ATTR = "_conversation_main_activity_projection"
 _MAIN_ACTIVITY_LOCK_ATTR = "_conversation_main_activity_projection_lock"
 _MAIN_ACTIVITY_SETUP_LOCK = threading.Lock()
@@ -1332,7 +1337,8 @@ def _related_subagent_tasks(
         except Exception as exc:
             # 索引读口已装配时，读失败只把本次子代理投影标为未知；被动轮询绝不退回全历史扫描。
             # 目录权限需属主修复时另附类型化原因，界面据此给出可执行的下一步而不是无限重试。
-            return None, ["subagent_runs_unavailable", *_projection_repair_warning(exc)]
+            return None, ["subagent_runs_unavailable", *_projection_repair_warning(exc),
+                          *_projection_transient_warning(exc)]
     return _all_subagent_tasks(agent)
 
 
@@ -1342,6 +1348,20 @@ def _projection_repair_warning(exc: BaseException) -> list[str]:
     for error in (exc, exc.__cause__):
         if getattr(error, "reason", None) == "projection_permission_repair_required":
             return ["projection_permission_repair_required"]
+    return []
+
+
+# LLM: 与上面一样只认结构化字段：原异常或原因链上是可重试的只读投影不可用或运行库延期时，追加瞬态告警码，并用
+#   固定前缀附上原因码（只收小写码字，其余记 unspecified）。不可重试的保持原样，异常文案一律不解析。
+# 函数用途: 子代理树读口遇可重试的瞬态读失败时返回类型化告警码与原因码。
+def _projection_transient_warning(exc: BaseException) -> list[str]:
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    for error in (exc, exc.__cause__):
+        if isinstance(error, (ProjectionReadUnavailableError, RuntimeDatabaseDeferred)) and error.retryable is True:
+            reason = error.reason if isinstance(error.reason, str) and _REASON_CODE.fullmatch(error.reason) else ""
+            return [PROJECTION_TRANSIENT_WARNING, PROJECTION_REASON_PREFIX + (reason or "unspecified")]
     return []
 
 

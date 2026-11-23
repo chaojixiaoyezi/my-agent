@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -301,6 +302,9 @@ class CompactAttemptBudget:
     attempt_id: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False, kw_only=True)
     source_frontier: int = field(default=-1, compare=False, kw_only=True)
     source_grant_pending: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    # S1-6（V2-W9）：最近一次物理调用的终态计数（finish_reason / completion_tokens / reasoning_tokens / content_chars），
+    #   不含正文与 prompt；只供尝试结束时的事实与错误摘要使用，不参与任何判定。
+    last_response: dict[str, object] = field(default_factory=dict, repr=False, compare=False, kw_only=True)
 
     def consume(self, stage: str) -> bool:
         if stage == "segment" and self.source_grant_pending:
@@ -326,6 +330,16 @@ class CompactAttemptBudget:
         self.source_grant_pending = True
         return True
 
+    # 函数用途: 记下最近一次物理调用的终态计数；reasoning_tokens 只在供应方上报时保留，非法值记 None。
+    def note_response(self, *, finish_reason: object, completion_tokens: object, reasoning_tokens: object,
+                      content_chars: object) -> None:
+        counts = {name: value if type(value) is int and 0 <= value < 2**63 else None for name, value in (
+            ("completion_tokens", completion_tokens), ("reasoning_tokens", reasoning_tokens),
+            ("content_chars", content_chars))}
+        reasoning = counts.pop("reasoning_tokens")
+        self.last_response = {"finish_reason": finish_reason if _finish_label(finish_reason) else None, **counts,
+                              **({"reasoning_tokens": reasoning} if reasoning is not None else {})}
+
 
 def _new_compact_attempt_budget(agent: object) -> CompactAttemptBudget:
     from ..agent_core.provider_transient_auto_resume import provider_transient_retry_delays
@@ -346,6 +360,11 @@ class CompactAttemptExhausted(ConversationCompactError):
             "empty_count": budget.empty_count,
             "exhausted_cause": stage,
             "source_frontier": budget.source_frontier,
+            "finish_reason": budget.last_response.get("finish_reason"),
+            "completion_tokens": budget.last_response.get("completion_tokens"),
+            "content_chars": budget.last_response.get("content_chars"),
+            **({"reasoning_tokens": budget.last_response["reasoning_tokens"]}
+               if "reasoning_tokens" in budget.last_response else {}),
         }
         all_empty = 0 < budget.empty_count == sum(budget.consumed_by_stage.values())
         code = "COMPACT_EMPTY_BUDGET_EXHAUSTED" if all_empty else "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
@@ -387,10 +406,24 @@ def public_compact_attempt_facts(exc: BaseException) -> dict[str, object]:
             or type(empty) is not int or not 0 <= empty <= sum(counts.values())
             or type(frontier) is not int or not -1 <= frontier < 2**63):
         return {}
+    # S1-6（V2-W9）：最近一次调用的终态计数；缺省为 None，reasoning_tokens 只在供应方上报时出现。
+    finish = facts.get("finish_reason")
+    observed = {name: facts.get(name) for name in ("completion_tokens", "content_chars", "reasoning_tokens")
+                if name != "reasoning_tokens" or name in facts}
+    if ((finish is not None and not _finish_label(finish))
+            or any(value is not None and (type(value) is not int or not 0 <= value < 2**63)
+                   for value in observed.values())):
+        return {}
     return {
         "compact_attempt_id": attempt_id, "remaining": remaining, "consumed_by_stage": dict(counts),
         "empty_count": empty, "exhausted_cause": cause, "source_frontier": frontier,
+        "finish_reason": finish, **observed,
     }
+
+
+# 函数用途: 终态标签只收有界机器码（与摘要诊断同一形状），其余一律不发表。
+def _finish_label(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value) is not None
 
 
 def _compact_attempt_exhausted(budget: CompactAttemptBudget, cause: str) -> CompactAttemptExhausted:
@@ -758,6 +791,11 @@ def _record_compact_attempt(request, dispatch, stage, attempt_id, *, response=No
             "stream_end_frame": end_frame if type(end_frame) is bool else None,
             "stop_reason": stop_reason,
         }},
+    )
+    content_chars = text_chars if type(text_chars) is int and text_chars >= 0 else response_shape.get("text_chars")
+    dispatch.attempt.attempt_budget.note_response(
+        finish_reason=stop_reason, completion_tokens=reported.get("output_tokens"),
+        reasoning_tokens=reported.get("reasoning_tokens"), content_chars=content_chars,
     )
 
 

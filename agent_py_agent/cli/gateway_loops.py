@@ -1346,13 +1346,19 @@ class _RequestDispatcher:
         def maintain() -> None:
             nonlocal incomplete
             if self.paths.inbox.is_dir():
-                incomplete = reconcile_ready_slice(
-                    self.paths.inbox, stale_names=stale_names, on_change=mark_published,
-                    on_ready=lambda: notify_dispatch_ready(self.paths),
-                    discovered_future=lambda path, payload: record_discovered_ready_retry(
-                        self.paths, path, payload, admission_gate=self._admission_gate,
-                    ),
-                )
+                try:
+                    incomplete = reconcile_ready_slice(
+                        self.paths.inbox, stale_names=stale_names, on_change=mark_published,
+                        on_ready=lambda: notify_dispatch_ready(self.paths),
+                        discovered_future=lambda path, payload: record_discovered_ready_retry(
+                            self.paths, path, payload, admission_gate=self._admission_gate,
+                        ),
+                    )
+                except Exception as exc:
+                    # S1-6（V2-W8a）：与历史修复段同样挂上脱敏的存储类、阶段与连续失败次数；分类与退避不变。
+                    _annotate_segment_failure(exc, phase="ready_index_reconcile",
+                                              attempt=backoff.consecutive_failures + 1)
+                    raise
 
         delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
         cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
@@ -1465,10 +1471,17 @@ class _RequestDispatcher:
                 admission_gate=self._admission_gate,
             )
         limit, self._projection_page_full = 16, True
-        projected, errors = repair_gateway_terminal_projections(
-            self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
-            recovery_context=recovery_context,
-        )
+        try:
+            projected, errors = repair_gateway_terminal_projections(
+                self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
+                recovery_context=recovery_context,
+            )
+        except Exception as exc:
+            # S1-6（V2-W8a）：终态投影段的异常同样挂上脱敏诊断字段后原样上抛。
+            backoff = self.__dict__.get("_projection_backoff")
+            _annotate_segment_failure(exc, phase="terminal_projection",
+                                      attempt=(backoff.consecutive_failures if backoff is not None else 0) + 1)
+            raise
         # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。
         self._projection_page_full = projected + len(errors) >= limit
 
@@ -4872,12 +4885,25 @@ class _GatewayOrphanReconciler:
 
         summary = dict(supervise_stalled_orphans(agent) or {})
         report: dict[str, object] = {"owner": label, **summary}
-        if any(int(summary.get(key) or 0) for key in ("running_reclaimed", "watch_respawned", "orphans_revived")):
+        if (any(int(summary.get(key) or 0) for key in ("running_reclaimed", "watch_respawned", "orphans_revived"))
+                or _provider_supply_activity(summary)):
             print(
                 "[gateway-orphan-reconcile] " + hot_json.dumps(report, ensure_ascii=False, sort_keys=True),
                 flush=True,
             )
         return report
+
+
+# LLM: S1-6（V2-W8b）：供应重派的延后、跳过、阻塞与额度耗尽原本静默。任一 provider_supply_* 计数非零（或清单非空）、
+#   或窗口等待秒数为正时，也打印同一行摘要。字段全由 redispatch_provider_supply_failures 产出，本处不新增；熔断键本身是
+#   HMAC，行内没有密钥或 token。
+# 函数用途: 判断编排扫描摘要里是否有值得打印的供应重派决策。
+def _provider_supply_activity(summary: dict[str, object]) -> bool:
+    wait = summary.get("provider_window_wait_seconds")
+    if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+        return True
+    return any((isinstance(value, (list, dict)) and bool(value)) or (type(value) is int and value != 0)
+               for key, value in summary.items() if key.startswith("provider_supply_"))
 
 
 # LLM: 后台报告日志是事后排障的唯一入口，必须带上真实投递结果、唤醒确认和正文引用；

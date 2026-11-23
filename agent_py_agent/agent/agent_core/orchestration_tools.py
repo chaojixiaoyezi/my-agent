@@ -707,6 +707,14 @@ def _prepare_items(
         task_params = _indexed_item_run_params(agent, capped)
     except (ModelProfileError, SubagentInputMediaError, DelegationConstraintError) as exc:
         return _not_started_create_result(exc)
+    if goal_error := _persistent_goal_scope_error(task_params):
+        return ToolHandlerOutcome(
+            "create_subagents",
+            False,
+            goal_error,
+            error_code="TOOL_INVALID_ARGUMENTS",
+            effect_outcome="not_started",
+        )
     if invalid := _replacement_preflight_result(agent, task_params):
         return invalid
     if invalid := _input_read_scope_result(agent, capped, task_params):
@@ -1070,6 +1078,22 @@ def _validate_items(
         validation = _validate_single_goal(ValidateSingleGoalRequest(agent, item.params, item.goal, allowed_tools))
         if validation:
             return validation
+    return ""
+
+
+# LLM: S1-6（V2-W6）：persistent_goal 只有在孩子工具范围含 get_goal 与 update_goal 时才能成立。范围取物化所用的
+#   同一份 create_run_params 结果（继承范围也经同一解析），判定与 seed_delegated_goal 一致；缺工具时在任何 run 物化
+#   之前按原参数错误返回。seed_delegated_goal 的 ValueError 保留作纵深防御。
+# 函数用途: 预校验带 persistent_goal 的子任务工具范围，返回缺失说明（空串表示通过）。
+def _persistent_goal_scope_error(task_params: list[CreateRunParams]) -> str:
+    for index, run_params in enumerate(task_params, start=1):
+        if not str((run_params.attributes or {}).get("persistent_goal") or "").strip():
+            continue
+        granted = set(run_params.allowed_tools or [])
+        missing = [name for name in ("get_goal", "update_goal") if name not in granted]
+        if missing:
+            return (f"第 {index} 项带 persistent_goal，但子代理工具范围缺少 {'、'.join(missing)}；"
+                    "请把它们加入 allowed_tools，或去掉 persistent_goal 改为普通派工。")
     return ""
 
 

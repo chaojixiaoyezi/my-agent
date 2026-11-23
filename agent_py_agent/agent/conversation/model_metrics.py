@@ -38,9 +38,9 @@ _REQUEST_LATENCY_COUNTS = tuple(f"request_{name}" for name in MODEL_LATENCY_FIEL
 #   “修复之后有没有回退”。累计对着原因码逐个加，未出现过的不写 0（缺失即从未发生）。
 # 函数用途: 把新一次比较的原因码累加进已有的累计计数。
 def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, int]:
-    from ..backends.cache_diagnostics import change_codes
+    from ..backends.cache_diagnostics import COMPONENT_COMPARABLE_CALLS_CODE, change_count_codes
 
-    allowed = change_codes()
+    allowed = change_count_codes()
     # previous 可能是 None（首次发布、或上一份显示副本被清掉），此时从零开始累计，不能对 None 取 items。
     counts = {key: int(value) for key, value in (previous.items() if isinstance(previous, Mapping) else ())
               if key in allowed and type(value) is int and value > 0}
@@ -57,6 +57,9 @@ def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, 
         code = f"system_component:{name}" if isinstance(name, str) else ""
         if code in allowed:
             counts[code] = counts.get(code, 0) + 1
+    # S1-6（V2-W10）：两边都是 v3 的调用另计分母，单组件变化率 = system_component:<名称> ÷ 该分母。
+    if isinstance(diagnostic, Mapping) and diagnostic.get("system_components_comparable") is True:
+        counts[COMPONENT_COMPARABLE_CALLS_CODE] = counts.get(COMPONENT_COMPARABLE_CALLS_CODE, 0) + 1
     return counts
 
 
@@ -64,11 +67,11 @@ def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, 
 #   旧记录没有这个键时返回空字典，不补全 0，也不让缺字段变成读取失败。
 # 函数用途: 清洗持久化的 cache_change_counts，只保留已知原因码的正整数计数。
 def public_cache_change_counts(value: object) -> dict[str, object]:
-    from ..backends.cache_diagnostics import change_codes
+    from ..backends.cache_diagnostics import change_count_codes
 
     if not isinstance(value, Mapping):
         return {}
-    allowed = change_codes()
+    allowed = change_count_codes()
     return {key: int(count) for key, count in value.items()
             if key in allowed and type(count) is int and count > 0}
 

@@ -55,6 +55,7 @@ from .io import (
     read_json_snapshot,
     write_json_file_atomic,
 )
+from .loop_health import segment_stage
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
 from .recovery_pending_index import (
@@ -1168,7 +1169,10 @@ def reconcile_gateway_input_receipts(
     pending_error: BaseException | None = None
     token = _receipt_consumer_ack.set(True)
     try:
-        page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+        # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
+        #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
+        with segment_stage("candidates"):
+            page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
     except BlockingIOError:
         summary["deferred_busy"] += 1
         return summary
@@ -1195,10 +1199,13 @@ def reconcile_gateway_input_receipts(
             failure_type = ""
             failure_detail: dict[str, str] | None = None
             try:
-                cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed, hot_stamp=hot_stamp)
+                with segment_stage("settle"):
+                    cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed,
+                                                     hot_stamp=hot_stamp)
                 # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
                 if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
-                    _ack_reconciled_receipt(paths, agent, path)
+                    with segment_stage("ack"):
+                        _ack_reconciled_receipt(paths, agent, path)
             except RequestExecutionOutcomeUncertainError:
                 raise
             except BlockingIOError:
@@ -1241,7 +1248,8 @@ def reconcile_gateway_input_receipts(
                 break
         if (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
             try:
-                summary["quarantined"] += RecoveryPendingIndex(paths.root).quarantined_count("receipt")
+                with segment_stage("quarantine"):
+                    summary["quarantined"] += RecoveryPendingIndex(paths.root).quarantined_count("receipt")
             except ProjectionReadUnavailableError as exc:
                 _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
@@ -1251,7 +1259,8 @@ def reconcile_gateway_input_receipts(
         _periodic_reconcile_busy_skip.reset(busy_token)
         if last_path is not None:
             try:
-                _commit_reconcile_cursor(paths, last_path)
+                with segment_stage("cursor"):
+                    _commit_reconcile_cursor(paths, last_path)
             except Exception as exc:
                 if pending_error is not None:
                     raise pending_error from (pending_error.__cause__ if getattr(pending_error, "__cause__", None) is not None else exc)

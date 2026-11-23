@@ -137,6 +137,14 @@ class ProviderBackoff:
             rows = [self._circuits.get(key)] if key else list(self._circuits.values())
             return max([0.0, *(row.open_until - now for row in rows if row is not None)])
 
+    # LLM: S1-6（V2-W8）：只读计数关闭窗口尚未到期的线路；同 open_seconds，不预留许可、不推进探针或代次。
+    #   后台重派仍按全部线路取最长窗口；这个计数只让日志看出几条线路在退避，不把单一账户的窗口读成整机过载。
+    # 函数用途: 返回当前仍处于关闭窗口的线路个数。
+    def open_route_count(self) -> int:
+        with self._lock:
+            now = self._clock()
+            return sum(1 for row in self._circuits.values() if row.open_until > now)
+
     def finish(self, permit: _Attempt | None, *, outcome: str, minimum_delay: float = 0.0) -> float:
         if permit is None:
             return 0.0
@@ -527,6 +535,11 @@ def provider_attempt_controls_transport_retries() -> bool:
 # 函数用途: 只读查询进程共享供应商退避窗口的剩余秒数（key 为空 = 全部线路取最长），不占用任何许可。
 def provider_shared_backoff_open_seconds(key: str = "") -> float:
     return SHARED_PROVIDER_BACKOFF.open_seconds(key)
+
+
+# 函数用途: 只读返回进程共享退避中仍处于关闭窗口的线路个数，供后台重派日志区分单线路退避与整机过载。
+def provider_shared_backoff_open_routes() -> int:
+    return SHARED_PROVIDER_BACKOFF.open_route_count()
 
 
 def check_current_provider_retry_start() -> None:
