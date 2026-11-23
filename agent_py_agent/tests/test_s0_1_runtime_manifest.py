@@ -84,13 +84,15 @@ def test_startup_log_escalates_to_warning_for_affected_sqlite(monkeypatch, caplo
     assert "sqlite=3.50.4" in record.getMessage()
 
 
-def test_startup_log_is_info_when_manifest_is_clean(monkeypatch, caplog):
+def test_startup_log_is_info_when_manifest_is_clean(monkeypatch, caplog, capsys):
     clean = {**_affected_manifest(), "warnings": []}
     monkeypatch.setattr(manifest_module, "_static_manifest", lambda: clean)
     with caplog.at_level(logging.INFO, logger=gateway_process.__name__):
         gateway_process._record_runtime_manifest()
     record = next(record for record in caplog.records if hasattr(record, "runtime_manifest"))
     assert record.levelno == logging.INFO and record.runtime_manifest["status"] == "ok"
+    # 默认级别会滤掉 INFO，状态行保证启动日志里总有这条事实。
+    assert "[gateway-runtime-manifest] python=3.14.3 sqlite=3.50.4 warnings=none" in capsys.readouterr().out
 
 
 def test_status_page_carries_runtime_manifest(tmp_path):

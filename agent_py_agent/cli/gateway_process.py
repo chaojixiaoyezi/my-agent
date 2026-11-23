@@ -173,12 +173,14 @@ def _initialize_capacity_profile() -> None:
 
     profile = initialize_capacity_profile()
     nofile = profile["inputs"]["nofile"]
+    facts = (profile["inputs"]["cpu"]["value"], profile["inputs"]["memory"]["bytes"],
+             nofile.get("before"), nofile.get("effective"), nofile.get("usable"), nofile.get("reason"))
     logging.getLogger(__name__).info(
-        "gateway capacity profile cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s",
-        profile["inputs"]["cpu"]["value"], profile["inputs"]["memory"]["bytes"],
-        nofile.get("before"), nofile.get("effective"), nofile.get("usable"), nofile.get("reason"),
+        "gateway capacity profile cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s", *facts,
         extra={"capacity_profile": profile},
     )
+    # 默认日志级别会滤掉 INFO；与 [gateway-run] 一样直接写一行状态，保证启动日志里总能看到。
+    print("[gateway-capacity-profile] cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s" % facts, flush=True)
 
 
 # LLM: S0-5 常开计量只在 Gateway 进程安装：GC 停顿回调与线程出生计数；两者都幂等，只计量不改行为。
@@ -197,11 +199,13 @@ def _record_runtime_manifest() -> None:
 
     manifest = runtime_manifest_status()
     level = logging.WARNING if manifest["warnings"] else logging.INFO
+    facts = (manifest["python"]["version"], manifest["sqlite"]["version"], ",".join(manifest["warnings"]) or "none")
     logging.getLogger(__name__).log(
-        level, "gateway runtime manifest python=%s sqlite=%s warnings=%s",
-        manifest["python"]["version"], manifest["sqlite"]["version"], ",".join(manifest["warnings"]) or "none",
+        level, "gateway runtime manifest python=%s sqlite=%s warnings=%s", *facts,
         extra={"runtime_manifest": manifest},
     )
+    # 无告警时是 INFO，默认会被滤掉；同样写一行状态，升级前后都能在启动日志里对照。
+    print("[gateway-runtime-manifest] python=%s sqlite=%s warnings=%s" % facts, flush=True)
 
 
 @dataclass(frozen=True)

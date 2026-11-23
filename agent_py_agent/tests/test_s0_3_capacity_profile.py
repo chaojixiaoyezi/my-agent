@@ -173,7 +173,7 @@ def fresh_profile(monkeypatch):
     monkeypatch.setattr(cp, "_somaxconn", lambda: 128)
 
 
-def test_startup_initializes_once_and_logs_the_nofile_outcome(fresh_profile, caplog):
+def test_startup_initializes_once_and_logs_the_nofile_outcome(fresh_profile, caplog, capsys):
     assert cp.capacity_profile_status() is None
     with caplog.at_level(logging.INFO, logger=gateway_process.__name__):
         gateway_process._initialize_capacity_profile()
@@ -181,6 +181,8 @@ def test_startup_initializes_once_and_logs_the_nofile_outcome(fresh_profile, cap
     records = [record for record in caplog.records if hasattr(record, "capacity_profile")]
     assert len(records) == 2 and records[0].capacity_profile is records[1].capacity_profile
     assert "nofile=256->245760" in records[0].getMessage()
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[gateway-capacity-profile]")]
+    assert len(lines) == 2 and "nofile=256->245760 usable=245760 reason=raised" in lines[0]
     status = cp.capacity_profile_status()
     assert status["derived"]["sqlite_process_max"]["value"] == 288 and status["applied"] is False
     status["derived"]["sqlite_process_max"]["value"] = 0
