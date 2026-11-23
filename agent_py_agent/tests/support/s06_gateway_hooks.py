@@ -1,0 +1,113 @@
+"""S0-6 回归样例的 Gateway 子进程启动引导（只供测试）。
+
+在真实入口之前：
+- 按 MY_AGENT_S06_FILLER_FDS 抬高软限并占住低编号 FD，使之后接受的 socket 编号 ≥1024（样例④）；
+- 按 MY_AGENT_S06_CONTROL_DIR 启动一个后台线程：测试在 hold 文件里写入隔离宿主下的 glob，钩子把匹配库的
+  普通车道额度预约到满（只预约容量，不开物理连接），写 held。占满期间其它调用方照常收到真实拒绝；第一次落在
+  “工具前账本求值”上的拒绝交给调用方后立即归还全部额度（一次性），让回退结果能落库并回送模型；测试写 release
+  也会归还。归还后写 refused.json（占满期间每次拒绝的原因与调用栈尾）和 released（样例③）。
+- 按 MY_AGENT_S06_CAPACITY_PROBE 安装修正后的 B5 容量拒绝探针（capacity_refusal_probe），结果写到该路径。
+然后照原样运行 `python -m agent_py_agent`。
+"""
+from __future__ import annotations
+
+import json
+import os
+import runpy
+import threading
+import time
+import traceback
+from pathlib import Path
+
+# 控制目录轮询间隔（秒）。
+_POLL_SECONDS = 0.05
+# 工具前账本求值所在的生产函数名（tool_call_runtime 调 write_boundary_with_runtime_ledger）。
+_PRE_TOOL_LEDGER_FRAME = "write_boundary_with_runtime_ledger"
+
+
+def _fill_fds(target: int) -> list[int]:
+    import resource
+
+    if target <= 0:
+        return []
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = target + 4096
+    if soft < wanted and (hard == resource.RLIM_INFINITY or hard >= wanted):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    fillers = []
+    root = "/dev/fd" if os.path.isdir("/dev/fd") else "/proc/self/fd"
+    while len(os.listdir(root)) < target:
+        fillers.append(os.open(os.devnull, os.O_RDONLY))
+    return fillers
+
+
+def _hold_local_databases(control: Path) -> None:
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    home = Path(os.environ["MY_AGENT_HOME"])
+    ledger = sqlite_pool._CAPACITY
+    original = ledger.reserve
+    lock = threading.Lock()
+    state = {"armed": False, "held": set(), "tickets": [], "refused": []}
+
+    def release(reason):
+        with lock:
+            tickets, state["tickets"], state["armed"] = state["tickets"], [], False
+            refused = list(state["refused"])
+        for ticket in tickets:
+            ticket.release()
+        (control / "refused.json").write_text(json.dumps(refused))
+        (control / "released").write_text(reason)
+
+    def reserve(ticket, db_limit, process_limit, source_limit):
+        refusal = original(ticket, db_limit, process_limit, source_limit)
+        if refusal and state["armed"] and str(ticket.database) in state["held"]:
+            frames = [frame.name for frame in traceback.extract_stack()[:-1]]
+            pre_tool = _PRE_TOOL_LEDGER_FRAME in frames
+            with lock:
+                state["refused"].append({"reason": refusal, "pre_tool_ledger": pre_tool, "frames": frames[-12:]})
+            if pre_tool:
+                release("pre_tool_ledger")
+        return refusal
+
+    ledger.reserve = reserve
+    while True:
+        time.sleep(_POLL_SECONDS)
+        if not state["tickets"] and (control / "hold").exists() and not (control / "held").exists():
+            held = {}
+            for path in sorted(home.glob((control / "hold").read_text().strip())):
+                count = 0
+                while True:
+                    try:
+                        state["tickets"].append(sqlite_pool.reserve_sqlite_connection(path))
+                    except RuntimeDatabaseDeferred:
+                        break
+                    count += 1
+                held[str(path.relative_to(home))] = count
+                state["held"].add(str(sqlite_pool._absolute(path)))
+            state["armed"] = True
+            (control / "held").write_text(json.dumps(held))
+        if (control / "release").exists() and not (control / "released").exists():
+            release("test")
+
+
+# 函数用途: 安装样例钩子后运行真实 Gateway 入口。
+def main() -> None:
+    fillers = _fill_fds(int(os.environ.get("MY_AGENT_S06_FILLER_FDS") or 0))
+    if os.environ.get("MY_AGENT_S06_CAPACITY_PROBE"):
+        from agent_py_agent.tests.support.capacity_refusal_probe import CapacityRefusalProbe
+
+        CapacityRefusalProbe(os.environ["MY_AGENT_S06_CAPACITY_PROBE"])
+    control = os.environ.get("MY_AGENT_S06_CONTROL_DIR")
+    if control:
+        threading.Thread(target=_hold_local_databases, args=(Path(control),), name="s06-local-db-holder",
+                         daemon=True).start()
+    try:
+        runpy.run_module("agent_py_agent", run_name="__main__", alter_sys=True)
+    finally:
+        for fd in fillers:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
