@@ -1919,9 +1919,11 @@ def task_from_payload(data: dict[str, Any]) -> SubAgentTask:
 
     missing_attempts = "runner_attempts" not in data and any(name in data for name in RECOVERY_COUNTER_NAMES)
     legacy_counters = not any(name in data for name in (*RECOVERY_COUNTER_NAMES, "no_progress_unknown_count"))
-    extra = {key: value for key, value in data.items() if key not in _field_names(SubAgentTask)}
+    # S1-7：字段名集合每次调用只取一次；推导式条件里的调用会按键重复求值（151 个字段 × 2 遍）。
+    names = _field_names(SubAgentTask)
+    extra = {key: value for key, value in data.items() if key not in names}
     extra = copy.deepcopy(extra) if extra else {}
-    data = {key: value for key, value in data.items() if key in _field_names(SubAgentTask)}
+    data = {key: value for key, value in data.items() if key in names}
     data["capability_requests"] = [
         _normalize_nested_model(CapabilityRequest, item)
         for item in data.get("capability_requests", [])

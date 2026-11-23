@@ -22,7 +22,7 @@ class TestFieldNames:
         )
 
         result = _field_names(QualityContract)
-        assert isinstance(result, set)
+        assert isinstance(result, frozenset)
 
 
 class TestListValue:

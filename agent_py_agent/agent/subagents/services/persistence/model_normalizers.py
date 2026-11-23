@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from functools import cache
 
 from ....common.value_parsing import sequence_strings
 from ...models import (
@@ -13,8 +14,13 @@ from ...models import (
 )
 
 
-def _field_names(model: type) -> set[str]:
-    return {item.name for item in fields(model)}
+# LLM: S1-7：dataclass 的字段集合在进程内不变，按类型缓存成只读 frozenset；调用方只做成员判断与遍历。
+#   3.14t（GIL=0）下多线程并发 fields() 会争用同一批 Field 对象的引用计数：16 线程实测单次 task_from_payload
+#   从 2.7 ms 恶化到 184 ms，60 会话负载下十余个线程同时卡在这里。
+# 函数用途: 返回 dataclass 模型的字段名集合（只读、按类型缓存）。
+@cache
+def _field_names(model: type) -> frozenset[str]:
+    return frozenset(item.name for item in fields(model))
 
 
 def _normalize_nested_model(model: type, item: dict[str, object]):
