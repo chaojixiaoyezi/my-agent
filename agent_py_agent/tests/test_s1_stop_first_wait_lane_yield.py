@@ -6,6 +6,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 
+from agent_py_agent.agent.common import capacity_profile
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import http_lanes, stop_convergence
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
@@ -66,7 +67,9 @@ def _turn_stop(server):
     return client
 
 
-def test_lane_probe_counts_only_requests_still_queued_on_the_same_lane():
+def test_lane_probe_counts_only_requests_still_queued_on_the_same_lane(monkeypatch):
+    # 没有容量画像时停止车道用下限 2 个 worker（S1-11）；本测依赖这一点让第三个 stop 排队。
+    monkeypatch.setattr(capacity_profile, "_PROFILE", None)
     assert http_lanes.http_lane_queued_requests() == 0
     server = _LaneServer(("127.0.0.1", 0), _BlockingStopHandler, control_lane_workers=2,
                          pending_connection_limit=16)

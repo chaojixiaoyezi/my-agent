@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts.http_lanes import (
     HTTP_FAST_LANE_WORKERS_COUNT,
     classify_peeked_request,
     control_sublane,
+    http_stop_lane_workers,
 )
 
 
@@ -168,7 +169,7 @@ def test_status_metrics_and_stop_routes_are_served_while_control_lane_is_saturat
         # 慢命令仍持有全部控制线程，证明快速池没有借用或抢占它们。
         assert server.slow_started == workers and not server.release.is_set()
         assert len(server._lanes._status_executor._threads) <= HTTP_FAST_LANE_WORKERS_COUNT
-        assert len(server._lanes._stop_executor._threads) <= HTTP_FAST_LANE_WORKERS_COUNT
+        assert len(server._lanes._stop_executor._threads) <= http_stop_lane_workers()
     finally:
         server.release.set()
         for client in [*slow, *queued]:

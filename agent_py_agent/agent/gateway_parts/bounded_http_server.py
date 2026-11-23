@@ -217,6 +217,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         lanes = self._lanes
         control_pool = lanes._control_executor if lanes is not None else None
         control_workers = control_pool._max_workers if control_pool is not None else 0
+        stop_pool = lanes._stop_executor if lanes is not None else None
         parked, resuming = self._deferred.counts()
         return {
             "parked_http_responses": parked,
@@ -225,6 +226,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             "configured_max_request_workers": self.configured_max_request_workers,
             "max_outstanding_requests": self.max_outstanding_requests,
             "control_lane_workers": control_workers,
+            "stop_lane_workers": stop_pool._max_workers if stop_pool is not None else 0,
             "readiness_shards": len(lanes.shards) if lanes is not None else 0,
             "stop_lane_routes": sorted(f"{method} {route}" for method, route in HTTP_STOP_LANE_ROUTES)
             if control_workers else [],

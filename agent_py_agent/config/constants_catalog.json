@@ -6337,7 +6337,7 @@
       "value": 2,
       "unit": "个",
       "category": "其它",
-      "description": "状态与停止两个快速执行池各自的工作线程数：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
+      "description": "状态执行池的工作线程数，也是停止执行池的下限（停止池按容量画像派生）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
     },
     {
       "name": "HTTP_REQUEST_DEADLINE_SECONDS",
