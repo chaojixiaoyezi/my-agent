@@ -40,12 +40,14 @@ def sqlite_error_details(error: BaseException, *, include_cleanup: bool = True) 
 
 
 # LLM: 语句异常即使被业务捕获也要留到归还，作用域据此退役连接；事务与参数仍完全交标准库。
+#   S3-1：每条语句的热路径显式调用 sqlite3.Cursor 的方法，不经 super（3.14t 下 super 查找在多线程时争用全局锁）。
+#   只适用于单继承：MRO 中本类之后必须紧接 sqlite3.Cursor（test_s3_1_tracked_sqlite_mro 普查全部子类）。
 # 类用途: 为连接记录本次借用中的语句失败，不解析 SQL 文本。
 class _TrackedSQLiteCursor(sqlite3.Cursor):
     # 函数用途: 执行 SQL 并记录失败。
     def execute(self, sql, parameters=()):
         try:
-            return super().execute(sql, parameters)
+            return sqlite3.Cursor.execute(self, sql, parameters)
         except BaseException as exc:
             self.connection.record_lease_error(exc)
             raise
@@ -53,7 +55,7 @@ class _TrackedSQLiteCursor(sqlite3.Cursor):
     # 函数用途: 执行批量 SQL 并记录失败。
     def executemany(self, sql, parameters):
         try:
-            return super().executemany(sql, parameters)
+            return sqlite3.Cursor.executemany(self, sql, parameters)
         except BaseException as exc:
             self.connection.record_lease_error(exc)
             raise
@@ -61,13 +63,15 @@ class _TrackedSQLiteCursor(sqlite3.Cursor):
     # 函数用途: 执行脚本并记录失败。
     def executescript(self, sql):
         try:
-            return super().executescript(sql)
+            return sqlite3.Cursor.executescript(self, sql)
         except BaseException as exc:
             self.connection.record_lease_error(exc)
             raise
 
 
 # LLM: 保持 sqlite3.Connection 类型与提交语义；弱引用避免长回合累积游标，清理失败由作用域退役整条连接。
+#   S3-1：cursor/close 显式调用 sqlite3.Connection 的方法、不经 super；子类可以把混入类放在本类之前
+#   （如容量归还的 _CapacityBoundSqlite），但 MRO 中本类之后必须紧接 sqlite3.Connection。
 # 类用途: 记录连接创建的游标，确保下一次借用之前没有未结束语句。
 class TrackedSQLiteConnection(sqlite3.Connection):
     # LLM: 继承标准库原构造接口，不引入可变服务参数；首次使用才创建弱集合，不另开连接/事务。
@@ -95,14 +99,14 @@ class TrackedSQLiteConnection(sqlite3.Connection):
     def close(self) -> None:
         from ..runtime_db.recovery_guard import release_closed_runtime_connection
 
-        super().close()
+        sqlite3.Connection.close(self)
         release_closed_runtime_connection(self)
 
     # LLM: 即使调用方提供游标工厂也纳入跟踪；游标仍由 SQLite 执行，不改变 SQL 或参数。
     # 函数用途: 创建并登记一条可能占用读锁的语句。
     def cursor(self, factory=None):
         self._ensure_cursor_tracking()
-        cursor = super().cursor(factory or _TrackedSQLiteCursor)
+        cursor = sqlite3.Connection.cursor(self, factory or _TrackedSQLiteCursor)
         self._lease_cursors.add(cursor)
         return cursor
 
