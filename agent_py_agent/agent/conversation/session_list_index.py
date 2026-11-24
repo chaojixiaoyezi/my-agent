@@ -326,17 +326,30 @@ class SessionListIndex:
         return (ensure_progress and budget.entries == 0 and budget.size == 0
                 and budget.max_entries > 0 and budget.max_bytes > 0)
 
+    # 写者只发布单条记录、不推进目录戳的种类（线程）置真：一轮在途时目录变化不从头重扫，
+    # 本轮记脏照常走完，走完后清理并从头再开一轮补漏；只有干净的一轮才算 complete。
+    _continues_pass = False
+
+    def _start_pass(self, conn, directory):
+        self._put_meta(conn, "directory", directory)
+        self._put_meta(conn, "directory_cursor", "{}")
+        self._put_meta(conn, "offset", 0)
+        self._put_meta(conn, "complete", 0)
+        self._put_meta(conn, "generation", int(self._meta(conn, "generation", "0")) + 1)
+        self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+        if self._continues_pass:
+            self._put_meta(conn, "pass_dirty", 0)
+
     # LLM: 重建和游标版本在同一连接事务提交；每批成员变化都废弃前一批的游标。
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
     def _refresh(self, conn, *, budget=None, ensure_progress=False) -> bool:
         current = _stamp(self.root)
         if self._meta(conn, "directory") != current:
-            self._put_meta(conn, "directory", current)
-            self._put_meta(conn, "directory_cursor", "{}")
-            self._put_meta(conn, "offset", 0)
-            self._put_meta(conn, "complete", 0)
-            self._put_meta(conn, "generation", int(self._meta(conn, "generation", "0")) + 1)
-            self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+            if (self._continues_pass and self._meta(conn, "complete", "0") != "1"
+                    and self._meta(conn, "directory_cursor") not in ("", "{}")):
+                self._put_meta(conn, "pass_dirty", 1)
+            else:
+                self._start_pass(conn, current)
         if self._meta(conn, "complete", "0") == "1":
             if ensure_progress:
                 return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
@@ -387,37 +400,50 @@ class SessionListIndex:
                 self._refresh_entry(conn, path, generation)
         changed = conn.total_changes > before
         complete = exhausted and current == _stamp(self.root)
+        ended = complete
+        if self._continues_pass:
+            ended = exhausted
+            complete = complete and self._meta(conn, "pass_dirty", "0") != "1"
         self._put_meta(conn, "directory_cursor", json.dumps(cursor))
         self._put_meta(conn, "offset", enumerated + consumed)
         self._put_meta(conn, "complete", int(complete))
-        if complete:
+        if ended:
             stale = conn.execute("SELECT path FROM entries WHERE generation<? ORDER BY generation,path LIMIT ?",
                                  (generation, _REBUILD_BATCH)).fetchall()
             removed = 0
+            settled = True
             for row in stale:
                 path = self.root / row[0]
                 if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
-                    complete = False
+                    complete = settled = False
                     self._put_meta(conn, "complete", 0)
                     break
-                exists = self._tracks_task_changes and _stamp(path) != "missing"
-                record_bytes = path.lstat().st_size if exists else 0
+                if self._continues_pass:
+                    # 记脏的一轮可能漏掉被换到游标之后的同名文件；仍是常规文件的就重记，不当作已删除。
+                    found, record_bytes = self._refresh_candidate(row[0])
+                    exists = found is not None
+                else:
+                    exists = self._tracks_task_changes and _stamp(path) != "missing"
+                    record_bytes = path.lstat().st_size if exists else 0
                 if ensure_progress and record_bytes > budget.max_bytes - budget.size:
-                    complete = False
+                    complete = settled = False
                     self._put_meta(conn, "complete", 0)
                     break
                 if budget is not None:
                     budget.charge(entries=1, size=record_bytes)
+                if exists:
+                    self._refresh_entry(conn, path, generation)
+                    continue
                 if self._tracks_task_changes:
-                    if exists:
-                        self._refresh_entry(conn, path, generation)
-                        continue
                     self._task_publication(conn, row[0], deleted=True)
                 removed += conn.execute("DELETE FROM entries WHERE path=?", (row[0],)).rowcount
             if len(stale) == _REBUILD_BATCH:
-                complete = False
+                complete = settled = False
                 self._put_meta(conn, "complete", 0)
             changed = changed or removed > 0
+            if self._continues_pass and settled and not complete:
+                self._put_meta(conn, "passes_completed", int(self._meta(conn, "passes_completed", "0")) + 1)
+                self._start_pass(conn, _stamp(self.root))
         # entries 的写入或最终清理与版本一起提交，不能签发跨批仍有效的旧游标。
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)

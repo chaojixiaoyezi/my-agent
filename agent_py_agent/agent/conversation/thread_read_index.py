@@ -13,6 +13,9 @@ def _workspace(value):
 class ThreadReadIndex(SessionListIndex):
     """复用列表投影的私有数据库、目录续点和写后发布，不另存线程正文。"""
 
+    # 线程写者原子替换后只发布单条记录，目录戳随每次写入变化；持续改写时从头重扫永远走不完。
+    _continues_pass = True
+
     def __init__(self, threads):
         self.threads = threads
         super().__init__(threads.storage.threads_dir, kind="thread", reader=self._read)
@@ -85,8 +88,14 @@ class ThreadReadIndex(SessionListIndex):
         if budget is not None and budget.exhausted():
             return {"coverage": "partial", "side_effects": "not_started"}
         with self._connection(blocking=budget is None) as conn:
+            passes = self._meta(conn, "passes_completed", "0")
             complete = self._refresh(conn, budget=budget)
-        return {"coverage": "complete" if complete else "partial", "side_effects": "projection_only"}
+            ended = self._meta(conn, "passes_completed", "0") != passes
+        outcome = {"coverage": "complete" if complete else "partial", "side_effects": "projection_only"}
+        if ended:
+            # 目录在途中变过，覆盖仍是 partial；但这一轮已走完，通道可以换下一个根，下一轮从新游标开始。
+            outcome["pass_complete"] = True
+        return outcome
 
 
 def publish_thread(threads, path):
@@ -176,7 +185,7 @@ def maintain_thread_index_lane(request):
                         "errors": [{"code": "THREAD_INDEX_MAINTENANCE_DEFERRED", "error_type": type(exc).__name__,
                                     "message": str(exc), "side_effects": "projection_only",
                                     "next_action": "保留游标，下一维护片重试；不修改canonical线程。"}]}
-            if outcome["coverage"] == "complete":
+            if outcome["coverage"] == "complete" or outcome.get("pass_complete"):
                 state.pop("root", None)
             else:
                 state["root"] = root
