@@ -104,6 +104,7 @@ from ...contracts.tool_approval import (
     operation_grant_key,
 )
 from ...conversation.authority import conversation_transcript_is_authoritative
+from ...io.sqlite_scope import release_idle_scope_connections
 from ...memory_archive import estimate_tokens
 from ...tooling.action_policy import ActionDecision
 from ...tooling.concurrency import ToolConcurrencyDescriptor, describe_tool_concurrency
@@ -1069,6 +1070,7 @@ def _execute_parallel_segment_steps(request, calls, *, start_idx, bulkhead, park
         else:
             with ThreadPoolExecutor(max_workers=len(items), thread_name_prefix="my-agent-tool") as pool:
                 futures = [pool.submit(item.captured_context.run, item.run) for item in items]
+                release_idle_scope_connections()  # S3-3：等待工具线程期间不占本线程的空闲缓存连接。
                 return [future.result() for future in futures]
         return (yield from await_tool_futures_steps(
             request, futures, before_input_error=partial(_record_completed_before_input_error, request),
@@ -1224,6 +1226,7 @@ def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
     cancel = getattr(token, "cancel", None)
     with register_interrupt_callback(lambda: cancel("interrupted") if callable(cancel) else None):
         future = submit_wait_item(item) if scheduler is None else _submit_round_item(request, scheduler, item)
+        release_idle_scope_connections()  # S3-3：等待工具线程期间不占本线程的空闲缓存连接。
         if waiting:
             executions = yield from await_tool_futures_steps(
                 request, [future], before_input_error=record_before_input_error, park=park,

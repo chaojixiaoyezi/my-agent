@@ -94,15 +94,18 @@ def test_nested_calls_reuse_only_their_own_connections(tmp_path, cap, count):
             children.append(physical)
             return super().execute(params)
 
-    # LLM: 父连接在子调用前后都保持有效，子调用完成后不能持有父lease。
+    # LLM: 父作用域在用的连接在子调用前后都保持有效，子调用完成后不能持有父lease。
+    #   S3-3：等待子调用前只退役闲置缓存项，在用项不碰；所以这里在子调用期间持有父连接。
     # 函数用途: 从带scope的真实工作项执行嵌套程序。
     def invoke():
         borrow_twice(tmp_path / "shared.db", parent)
-        outcome, _ = run(tmp_path, [{"id": "nested", "calls": [
-            {"tool": "probe", "arguments": {"value": n}} for n in range(count)]}],
-            probe=SqlProbe(), owner_scope_root=str(tmp_path))
-        assert outcome.ok, outcome.output
-        assert parent[0].execute("select 1").fetchone() == (1,)
+        with scoped_connection(tmp_path / "shared.db", False, lambda: pytest.fail("父作用域重开了在用连接")) as held:
+            outcome, _ = run(tmp_path, [{"id": "nested", "calls": [
+                {"tool": "probe", "arguments": {"value": n}} for n in range(count)]}],
+                probe=SqlProbe(), owner_scope_root=str(tmp_path))
+            assert outcome.ok, outcome.output
+            assert held.execute("select 1").fetchone() == (1,)
+            assert parent[0].execute("select 1").fetchone() == (1,)
 
     item = ToolWorkItem("parent", invoke, sqlite_reuse=True)
     if cap:

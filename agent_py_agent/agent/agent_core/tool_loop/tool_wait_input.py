@@ -28,6 +28,7 @@ from ...conversation.auxiliary_model_call import (
 from ...conversation.guidance_reply_obligations import pending, settle
 from ...conversation.user_visible_text import sanitize_user_visible_text
 from ...gateway_parts.request_event_hub import subscribe_request_wake
+from ...io.sqlite_scope import release_idle_scope_connections
 from ..model.call_runtime import model_call_ledger
 from ..model.response_provenance import stamp_response_provenance
 from ..model.visible_response import commit_visible_response
@@ -324,6 +325,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
     try:
         if not park and not input_enabled:
             # 同步关闭输入答复时，原 finally 直接 join 每项物理句柄。
+            release_idle_scope_connections()  # S3-3：阻塞等待工具期间不占本线程的空闲缓存连接。
             return [future.result() for future in futures]
         physical = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
         physical.notify_when_ready(signals.set)
@@ -339,6 +341,8 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                 RUNTIME_DEADLINES.start(initial_recheck, _INITIAL_RECHECK_SECONDS)
             while not physical.exited():
                 wait = ToolWaitGroup(physical, signals)
+                # S3-3：每次停泊或阻塞之前都归还本线程的空闲缓存连接（输入答复可能刚读过库）。
+                release_idle_scope_connections()
                 if park:
                     yield wait
                 else:

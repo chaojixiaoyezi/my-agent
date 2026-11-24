@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.cancellation import ToolCancelled
-from ..io.sqlite_scope import sqlite_connection_scope
+from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 
 _SCHEDULERS = weakref.WeakValueDictionary()
 _SCHEDULER_LOCK = threading.Lock()
@@ -408,6 +408,8 @@ def execute_work_items(items, submit, *, await_futures=None):
         _settle_futures([future for _, future in sorted(futures.items())], ignore_errors=True)
         raise
     ordered_futures = [future for _, future in sorted(futures.items())]
+    # S3-3：工具在 worker 线程执行，提交方等待期间不占本线程作用域缓存的空闲 SQLite 连接。
+    release_idle_scope_connections()
     return (await_futures(ordered_futures) if await_futures is not None
             else _settle_futures(ordered_futures))
 

@@ -18,6 +18,7 @@ from ..concurrency.interrupt import (
     register_interrupt_wakeup,
     register_interruptible,
 )
+from ..io.sqlite_scope import release_idle_scope_connections
 
 _Result = TypeVar("_Result")
 _CALL_LOCK = threading.Lock()
@@ -154,6 +155,8 @@ def call_with_deadline(
             _check_cancelled(handle)
             if deadline <= time.monotonic():
                 raise BoundedCallTimeoutError("调用总期限已耗尽")
+            # S3-3：等待原 worker 期间不占本线程作用域缓存的空闲 SQLite 连接（worker 在别的线程，用不到它们）。
+            release_idle_scope_connections()
             _start_call(call)
             return _await_call(call, deadline)
     except BaseException:

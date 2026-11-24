@@ -212,6 +212,21 @@ def evict_idle_scope_connection(path: Path | None) -> bool:
     return False
 
 
+# LLM: S3-3：模型调用、工具等待等长等待之前调用。只退役本线程作用域里的闲置缓存项（归还时已回滚、关游标，没有
+#   未结束事务）；在用项和其它线程的作用域都不碰。代价是等待之后按需重开，作用域本身照常存活。
+# 函数用途: 长等待前把本线程作用域缓存的空闲连接还给进程额度，返回关闭条数。
+def release_idle_scope_connections() -> int:
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if scope is None or not _scope_owned(scope):
+        return 0
+    released = 0
+    for key, entry in tuple(scope.entries.items()):
+        if not entry.in_use:
+            _discard_entry(scope, key)
+            released += 1
+    return released
+
+
 def _retire_stale_entries(scope: _ConnectionScope) -> None:
     for key, entry in tuple(scope.entries.items()):
         if not entry.in_use and _file_identity(key[2]) != entry.file_identity:

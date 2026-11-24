@@ -35,6 +35,7 @@ from ..concurrency.interrupt import (
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, register_item_local_reset
 from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
+from ..io.sqlite_scope import release_idle_scope_connections
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
 from ..prompting_parts.cache_layout import prompt_cache_layout
@@ -2148,6 +2149,8 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             callback = kwargs.get(key)
             if callback is not None:
                 kwargs[key] = fenced(callback)
+    # S3-3：模型等待期间不占本线程作用域缓存的空闲 SQLite 连接；流式回调里的写入照常按需重开。
+    release_idle_scope_connections()
     try:
         result = backend.generate(prompt, **kwargs)
     except ProviderTimeoutError as exc:
