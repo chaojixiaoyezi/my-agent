@@ -266,7 +266,8 @@ def test_persisted_cursor_resumes_across_connections_and_resets_at_tail(database
     ("tool_operations", retention.slim_terminal_tool_outcomes_step),
     ("runtime_events", retention.prune_terminal_runtime_events_step),
 ])
-def test_recent_row_stops_before_it_even_when_later_rows_are_old(database, table, step):
+def test_recent_row_is_passed_over_and_later_old_rows_are_processed(database, table, step):
+    # S2-4：近期行不再结束本轮。排在它后面的旧行同一轮就被处理，近期行原样保留到它自己到期。
     _, _, conn = database
     _run(conn)
     add = _tool if table == "tool_operations" else _event
@@ -274,21 +275,61 @@ def test_recent_row_stops_before_it_even_when_later_rows_are_old(database, table
     add(conn, "boundary", created=1000)
     add(conn, "later-old")
     conn.commit()
+    column = "outcome_json" if table == "tool_operations" else "event_id"
+
+    def processed(rowid):
+        row = conn.execute(f"SELECT {column} FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+        return row is None if table == "runtime_events" else json.loads(row[0]).get("retention") == "slimmed"
+
     result = step(conn, cutoff=1000, max_rows=8)
-    assert (result["cursor"], result["complete"], result["items"]) == (0, True, 2)
+    # 老化窗口读 old 与 boundary 后停下；前沿从 boundary 之后接着读到 later-old 并处理它。
+    assert (result["cursor"], result["complete"], result["items"]) == (0, True, 3)
+    assert (processed(1), processed(2), processed(3)) == (True, False, True)
     again = step(conn, cutoff=1000, max_rows=8)
+    # 前沿已越过 later-old，不再重读；老化窗口照旧复访到 boundary 为止。
     assert (again["cursor"], again["complete"], again["items"]) == (
         0, True, 2 if table == "tool_operations" else 1)
-    column = "outcome_json" if table == "tool_operations" else "event_id"
-    assert conn.execute(f"SELECT {column} FROM {table} WHERE rowid=3").fetchone() is not None
+    assert again.get("slimmed", 0) == again.get("deleted_events", 0) == 0
     for _ in range(3):
         result = step(conn, cutoff=2000, max_rows=2)
         assert result["items"] <= 2
         if result["complete"]:
             break
     assert result["complete"] and result["cursor"] == 0
-    remaining = conn.execute(f"SELECT {column} FROM {table} WHERE rowid=3").fetchone()
-    assert remaining is None if table == "runtime_events" else json.loads(remaining[0])["retention"] == "slimmed"
+    assert processed(2)
+
+
+def _legacy_due_prefix(rows, cutoff, time_column):
+    # S2-4 之前的窗口：遇到第一条近期行就停，只返回它之前的行。
+    prefix = []
+    for row in rows:
+        if row[time_column] >= cutoff:
+            break
+        prefix.append(row)
+    return prefix
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_window_due_rows_are_the_legacy_prefix_plus_out_of_order_old_rows(database, seed):
+    # S2-4 影子比对：同一批行上，新窗口的到期行 = 旧窗口给出的前缀 + 排在第一条近期行之后的乱序旧行；
+    #   到期判定（created_at < cutoff）不变，变的只是覆盖。
+    import random
+
+    _, _, conn = database
+    _run(conn)
+    chooser = random.Random(seed)
+    for index in range(40):
+        _event(conn, f"e{index}", created=chooser.choice((100, 100, 100, 2000)))
+    conn.commit()
+    query = "SELECT seq,created_at,agent_run_id,task_run_id FROM runtime_events WHERE seq>? ORDER BY seq LIMIT ?"
+    rows = conn.execute(query, (0, 64)).fetchall()
+    due, cursor, complete, items = retention._history_scan(
+        conn, table="runtime_events", key="seq", query=query, cutoff=1000, max_rows=64, time_column=1)
+    legacy = _legacy_due_prefix(rows, 1000, 1)
+    assert (cursor, complete, items) == (0, True, 40)
+    assert due[:len(legacy)] == legacy
+    assert due[len(legacy):] == [row for row in rows[len(legacy):] if row[1] < 1000]
+    assert due == [row for row in rows if row[1] < 1000]
 
 
 def test_event_pruning_protects_active_attempts_unknown_ids_and_pending_recovery(database):
@@ -397,7 +438,8 @@ def test_select_count_is_constant_and_mutation_count_is_bounded(database, kind):
             assert result["deleted_llm_records"] <= limit
         assert result["items"] <= limit
         counts.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
-    assert counts == {"tools": [4, 4], "events": [5, 5], "llm": [2, 2]}[kind]
+    # 单调前沿（S2-4）每片固定多三条 SELECT：前沿与首轮标记两次 metadata 读取、一次越界探测；与片大小无关。
+    assert counts == {"tools": [7, 7], "events": [8, 8], "llm": [2, 2]}[kind]
     conn.set_trace_callback(None)
 
 
@@ -675,6 +717,11 @@ def test_recent_boundary_work_is_independent_of_history_size(database, table, st
         existing = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         for index in range(existing, size):
             add(conn, f"tail-{index}", created=1000)
+        # S2-4：稳态下前沿已追平到尾部（一次性回扫只发生一次），这里直接把它放到尾部再比对边界工作量。
+        key = "rowid" if table == "tool_operations" else "seq"
+        conn.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     ("history_retention_frontier:" + table,
+                      str(conn.execute(f"SELECT max({key}) FROM {table}").fetchone()[0])))
         conn.commit()
         measure()  # 首次准备语句及已知进程资源不参与规模对照。
         work.append(measure())

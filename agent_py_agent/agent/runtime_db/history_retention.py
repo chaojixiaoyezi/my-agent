@@ -52,7 +52,10 @@ def _save_history_cursor(conn, table: str, cursor: int) -> None:
 
 
 def _history_window(conn, *, table: str, query: str, cutoff: float, max_rows: int, time_column: int):
-    """读取有界窗口，近期行或物理尾部均结束本轮并归零，以复访暂受保护的旧行。"""
+    """读取有界窗口，近期行或物理尾部均结束本轮并归零，以复访暂受保护的旧行。
+
+    第五个返回值是本窗读到的最后一个键（含停下处的近期行），供 S2-4 的前沿游标抬升。
+    """
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
     cursor = _history_cursor(conn, table)
@@ -60,11 +63,73 @@ def _history_window(conn, *, table: str, query: str, cutoff: float, max_rows: in
     old = []
     for row in rows:
         if row[time_column] >= cutoff:
-            return old, 0, True, len(old) + 1
+            return old, 0, True, len(old) + 1, row[0]
         old.append(row)
         cursor = row[0]
     complete = len(rows) < max_rows
-    return old, 0 if complete else cursor, complete, len(rows)
+    return old, 0 if complete else cursor, complete, len(rows), rows[-1][0] if rows else None
+
+
+def _history_meta(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _save_history_meta(conn, key: str, value: str) -> None:
+    conn.execute("INSERT INTO metadata(key,value) VALUES(?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+# LLM: S2-4：老化游标（上面的窗口）遇到第一条近期行就停并归零，便宜地复访暂受保护的旧行，但排在近期行之后的
+#   乱序旧行要等它过期才会被看到。前沿游标沿同一单调键（rowid/seq）只前进、从不归零，时间只决定某行此刻
+#   是否到期，不决定覆盖：每行至少被判定一次，到期且合格的乱序旧行首次被看到时就处理。老化扫过的键已判定，
+#   前沿直接抬到那里；前沿只用老化剩下的预算。老化整轮用尽预算、前沿仍落后时记一笔，下一拍先推进前沿。
+#   已有库首次运行时前沿从 0 开始，即一次性回扫，按每拍预算分批续做，未追平前通道回执保持未完成。
+#   资格判定（终态、settled、行动中 attempt 等）完全不变，变的只是哪些行会被判定。
+# 函数用途: 合并老化窗口与前沿窗口，返回 (按键去重的到期行, 老化续点, 是否整轮完成, 本拍读取行数)。
+def _history_scan(conn, *, table: str, key: str, query: str, cutoff: float, max_rows: int, time_column: int):
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("历史保留批次条数必须是正整数")
+    frontier_key, first_key = "history_retention_frontier:" + table, "history_retention_frontier_first:" + table
+    stored, first = _history_meta(conn, frontier_key), _history_meta(conn, first_key)
+    frontier = max(0, int(stored)) if stored is not None else 0
+    due, items = [], 0
+
+    def advance(budget):
+        nonlocal frontier, items
+        rows = conn.execute(query, (frontier, budget)).fetchall()
+        if rows:
+            frontier = rows[-1][0]
+        items += len(rows)
+        due.extend(row for row in rows if row[time_column] < cutoff)
+        return len(rows) < budget
+
+    caught_up = None
+    if first == "1":
+        caught_up = advance(max(1, max_rows // 2))
+    aging_ran = items < max_rows
+    if aging_ran:
+        old, cursor, aging_complete, read, seen = _history_window(
+            conn, table=table, query=query, cutoff=cutoff, max_rows=max_rows - items, time_column=time_column)
+        due.extend(old)
+        items += read
+        if seen is not None and seen > frontier:
+            frontier, caught_up = seen, None
+    else:
+        cursor = _history_cursor(conn, table)
+        aging_complete = cursor == 0
+    if items < max_rows:
+        caught_up = advance(max_rows - items)
+    elif not caught_up:
+        caught_up = conn.execute(f"SELECT 1 FROM {table} WHERE {key}>? LIMIT 1", (frontier,)).fetchone() is None
+    # 只在值变化时写 metadata，不给每拍的写事务再加无效行改写。
+    if str(frontier) != stored:
+        _save_history_meta(conn, frontier_key, str(frontier))
+    starved = "1" if aging_ran and aging_complete and not caught_up else "0"
+    if starved != (first or "0"):
+        _save_history_meta(conn, first_key, starved)
+    unique = list({row[0]: row for row in due}.values())
+    return unique, cursor, aging_complete and caught_up, items
 
 
 def _run_states(conn, identities) -> dict[str, str]:
@@ -80,8 +145,8 @@ def _run_states(conn, identities) -> dict[str, str]:
 def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows) -> dict:
     """同事务瘦身到期且所属运行已终态的工具结果；CAS 保留原 status 与 updated_at。"""
     with _history_transaction(conn):
-        rows, cursor, complete, items = _history_window(
-            conn, table="tool_operations", cutoff=cutoff, max_rows=max_rows, time_column=4,
+        rows, cursor, complete, items = _history_scan(
+            conn, table="tool_operations", key="rowid", cutoff=cutoff, max_rows=max_rows, time_column=4,
             query="SELECT t.rowid,t.operation_id,t.status,t.settled_at,t.created_at,t.updated_at,"
                   "t.agent_run_id,length(t.outcome_json) FROM tool_operations t "
                   "WHERE t.rowid>? ORDER BY t.rowid LIMIT ?")
@@ -113,8 +178,8 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows) -> dict:
 def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows) -> dict:
     """同事务删除终态运行的到期事件；活动 attempt、未知身份和近期事件始终保留。"""
     with _history_transaction(conn):
-        rows, cursor, complete, items = _history_window(
-            conn, table="runtime_events", cutoff=cutoff, max_rows=max_rows, time_column=1,
+        rows, cursor, complete, items = _history_scan(
+            conn, table="runtime_events", key="seq", cutoff=cutoff, max_rows=max_rows, time_column=1,
             query="SELECT seq,created_at,agent_run_id,task_run_id FROM runtime_events "
                   "WHERE seq>? ORDER BY seq LIMIT ?")
         states = _run_states(conn, (row[2] for row in rows))
