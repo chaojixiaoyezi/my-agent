@@ -695,29 +695,10 @@ def _fd_path(fd: int) -> str:
         return ""
 
 
-# LLM: 只在 dup 副本上读对端再关副本，不改原 socket；对端是 5432 端口或 PG 的 .s.PGSQL. 套接字文件即记为 PG 连接（启发式）。
-# 函数用途: 把一个 socket FD 归为 pg_socket 或普通 socket。
-def _socket_kind(fd: int) -> str:
-    import socket
-
-    try:
-        sock = socket.socket(fileno=os.dup(fd))
-    except OSError:
-        return "socket"
-    try:
-        peer = sock.getpeername()
-    except OSError:
-        peer = None
-    finally:
-        sock.close()
-    if isinstance(peer, tuple) and len(peer) >= 2 and peer[1] == 5432:
-        return "pg_socket"
-    text = peer.decode("utf-8", "replace") if isinstance(peer, bytes) else peer
-    return "pg_socket" if isinstance(text, str) and ".s.PGSQL." in text else "socket"
-
-
 # LLM: 诊断只读：逐个 fstat 本进程 FD 归类；常规文件按路径识别 SQLite 库/-wal/-shm/代次锁，管道与 socket 单列。
-#   每 FD 约十余微秒，只供低频清点和探针，不进热路径。
+#   每 FD 约十余微秒，只供低频清点和探针，不进热路径。S3-9：socket 只按 fstat 归类、不 dup 裸 FD 读对端
+#   （fstat 与 dup 之间 FD 可被关闭复用；对普通文件 dup 后 socket() 报 ENOTSOCK 会泄漏副本）；PG 连接数由
+#   已登记的外部池回调报告（快照的 pools）。
 # 函数用途: 返回本进程 FD 总数、软上限、余量、保留数与按类型计数。
 def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
     fds = _open_fds()
@@ -732,7 +713,7 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
         if stat.S_ISFIFO(mode):
             kind = "pipe"
         elif stat.S_ISSOCK(mode):
-            kind = _socket_kind(fd)
+            kind = "socket"
         elif stat.S_ISREG(mode):
             path = _fd_path(fd)
             kind = ("sqlite_wal" if path.endswith("-wal") else "sqlite_shm" if path.endswith("-shm")
