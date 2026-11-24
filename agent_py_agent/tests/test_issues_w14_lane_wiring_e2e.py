@@ -391,8 +391,9 @@ def _observe_state(home, *, coordinator):
         assert state['coordinator_lanes']['errors'] == []
         if not coordinator:
             # 配额续片沿原协调投影保存同一资格，按本轮结构化删除证明核已接线集合。
-            allowed = (storage_lanes.LANE_BINDINGS if state['retention_deletion_safe']
-                       else storage_lanes.LANE_PROJECTION_BINDINGS)
+            # S2-2：全局闸门不放行时，本库自证删除的两条通道仍按自身闸门接线（本夹具无 legal hold）。
+            allowed = (set(storage_lanes.LANE_BINDINGS) if state['retention_deletion_safe']
+                       else set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
             assert state['deletion_enabled'] is False
             assert set(state['unbound_kinds']) == (
                 {kind.kind for kind in home_retention.storage_kind_registry()} - set(allowed))
@@ -447,15 +448,20 @@ def _fd_count(root: Path | str | None = None):
     raise AssertionError('当前平台没有真实 FD 计数入口')
 
 
+# `_lane_service_clock` 把 time.monotonic 换成只随车道推进的预算钟；收敛等待用导入时的真实单调钟，
+#   否则车道不再运行时截止永不到期，测试卡在这里直到超时。
+_WALL_MONOTONIC = time.monotonic
+
+
 # LLM: 两个 W14 真实入口共享有界收敛测量；负差值不归因于维护，持续正增长仍然失败。
 # 函数用途: 等待最多两秒回收临时 FD，再返回真实描述符差值。
 def _settled_fd_delta(before_fds, root: Path | str | None = None):
     """在同一观测范围内等待有界收敛，持续的正增长仍返回给调用方判定失败。"""
-    deadline = time.monotonic() + 2.0
+    deadline = _WALL_MONOTONIC() + 2.0
     while True:
         gc.collect()
         delta = _fd_count(root=root) - before_fds
-        if delta <= 0 or time.monotonic() >= deadline:
+        if delta <= 0 or _WALL_MONOTONIC() >= deadline:
             return delta
         time.sleep(0.05)
 
