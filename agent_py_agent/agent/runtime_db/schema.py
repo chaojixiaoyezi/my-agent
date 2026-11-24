@@ -301,6 +301,14 @@ _BASE_RUNTIME_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_attempt ON tool_operations(attempt_id)",
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_run ON tool_operations(agent_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_status ON tool_operations(status)",
+    # S2-6 前置：每个 attempt 的工具操作代数高水位，只增不减；终态行删除后代数也不复用。
+    # 单独成表而不给 agent_attempts 加列：存量库靠 CREATE IF NOT EXISTS 补表，不改写既有表结构。
+    """
+    CREATE TABLE IF NOT EXISTS attempt_tool_generations (
+        attempt_id TEXT PRIMARY KEY,
+        high_water INTEGER NOT NULL
+    )
+    """,
     # 资源锁（G.6）：holder instance + PID/start token + attempt generation +
     # workspace_epoch + lease。UNIQUE(canonical_scope) = 同一资源至多一个持有者。
     """

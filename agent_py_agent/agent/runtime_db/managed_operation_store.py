@@ -82,6 +82,7 @@ from .operations import (
     OP_UNKNOWN,
     RUN_STATUS_LEGACY_CREATED,
     RuntimeConflictError,
+    next_tool_operation_generation,
 )
 
 _OUTCOME_SCHEMA = "managed_operation.v1"
@@ -1089,12 +1090,7 @@ def _insert_executing_operation(
     - 资源锁 UNIQUE(canonical_scope) 冲突 → IntegrityError → 事务回滚 →
       RuntimeConflictError（fail-fast，调用方 handler=0）。
     """
-    generation = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM tool_operations WHERE attempt_id = ?",
-            (str(run["current_attempt_id"]),),
-        ).fetchone()[0]
-    ) + 1
+    generation = next_tool_operation_generation(conn, str(run["current_attempt_id"]))
     operation_id = request.operation_id
     payload = _claim_payload(request, workspace_epoch=int(run["workspace_epoch"]))
     conn.execute(

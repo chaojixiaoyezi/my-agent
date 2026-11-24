@@ -84,6 +84,22 @@ def exec_lock_scope(agent_run_id: str) -> str:
     return f"{EXEC_LOCK_SCOPE_PREFIX}{agent_run_id}"
 
 
+# LLM: S2-6 前置：代数改由 attempt_tool_generations 的持久单调高水位给出，不再用 COUNT(*)+1。
+#   取 max(高水位, 现存行最大代数)+1：兼容旧版本写入、尚未计入高水位的行（存量库首次分配即按现存行补齐）；
+#   行被删除后高水位不回退，代数绝不复用。写语句先取写锁，同一 attempt 的并发创建按写锁串行。
+# 函数用途: 在调用方的写事务里分配本 attempt 的下一个工具操作代数。
+def next_tool_operation_generation(conn: sqlite3.Connection, attempt_id: str) -> int:
+    # fetchall 走完语句：RETURNING 的游标停在半途会让随后的 COMMIT 报"语句仍在执行"。
+    rows = conn.execute(
+        "INSERT INTO attempt_tool_generations(attempt_id, high_water) VALUES(?, "
+        "(SELECT COALESCE(MAX(tool_operation_generation), 0) FROM tool_operations WHERE attempt_id = ?) + 1) "
+        "ON CONFLICT(attempt_id) DO UPDATE SET high_water = MAX(high_water + 1, excluded.high_water) "
+        "RETURNING high_water",
+        (attempt_id, attempt_id),
+    ).fetchall()
+    return int(rows[0][0])
+
+
 # LLM: attempt 终态判定的唯一对外出口，集合仍只在 _ATTEMPT_TERMINAL_STATUSES；unknown/recovered 也算终态（不会再有执行者推进）。
 #   调用方不得自己列举 attempt 状态；新增状态只改集合，未登记的状态按“未结束”处理（宁可拒绝也不误判空闲）。
 # 函数用途: 判断一个 attempt 是否已经结束，供 /endtask 这类控制命令确认执行树里没有还在跑的执行。
@@ -537,7 +553,7 @@ class RuntimeOperationsMixin:
     ) -> sqlite3.Row:
         """创建 CLAIMED 操作（A.6：必须先有 current attempt 才能执行工具）。
 
-        tool_operation_generation = 该 attempt 下已建操作数 + 1（F.5 独立代数）。
+        tool_operation_generation 由 attempt_tool_generations 的持久高水位单调分配（F.5 独立代数，S2-6）。
         """
         self.verify_fence(agent_run_id=agent_run_id, attempt_id=attempt_id)
         now = time.time()
@@ -547,12 +563,7 @@ class RuntimeOperationsMixin:
                 "SELECT attempt_generation FROM agent_attempts WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
-            generation = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM tool_operations WHERE attempt_id = ?",
-                    (attempt_id,),
-                ).fetchone()[0]
-            ) + 1
+            generation = next_tool_operation_generation(conn, attempt_id)
             conn.execute(
                 """
                 INSERT INTO tool_operations(operation_id, agent_run_id, attempt_id,
