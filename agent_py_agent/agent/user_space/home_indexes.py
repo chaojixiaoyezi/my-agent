@@ -176,6 +176,7 @@ def set_task_ref_meta(conn: sqlite3.Connection, key: str, value: object) -> None
 @contextmanager
 def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
     """每次精确查询使用有界 SQLite 页缓存；游标与位置投影同事务提交，可删除重建。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     scope = task_ref_lookup_scope(owner_home)
     ensure_private_dir(scope.projection.parent, canonical_root=scope.owner_root)
     try:
@@ -188,7 +189,7 @@ def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
     if not stat.S_ISREG(leaf.st_mode) or leaf.st_nlink != 1:
         raise OSError("unsafe task locator projection")
     timeout_seconds = max(0.0, float(timeout_seconds))
-    conn = sqlite3.connect(scope.projection, timeout=timeout_seconds)
+    conn = open_budgeted_sqlite(scope.projection, timeout=timeout_seconds)
     try:
         conn.execute(f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}")
         conn.execute("PRAGMA journal_mode=WAL")

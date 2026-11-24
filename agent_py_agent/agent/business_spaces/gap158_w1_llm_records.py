@@ -64,9 +64,10 @@ _indexes += tuple(
 @contextmanager
 def _database(owner_home):
     """只补本扩展表，不实例化重型 Agent 或另建业务库。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = runtime_db_path(Path(owner_home))
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=5)
+    conn = open_budgeted_sqlite(path, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(_table_ddl)

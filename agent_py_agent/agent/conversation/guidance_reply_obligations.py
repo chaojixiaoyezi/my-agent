@@ -18,10 +18,11 @@ def direct_user_input(entry) -> bool:
 
 
 def _connection(storage):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = storage.guidance_reply_obligations_path
     descriptor = open_private_lock_beneath(storage.root, (path.name,))
     os.close(descriptor)
-    connection = sqlite3.connect(path, timeout=5)
+    connection = open_budgeted_sqlite(path, timeout=5)
     try:
         connection.execute('PRAGMA auto_vacuum = INCREMENTAL')
         connection.execute('PRAGMA journal_size_limit = 1048576')
@@ -63,11 +64,12 @@ def register(storage, entries, *, task_id='', delivered=False):
 
 
 def pending(storage, thread_id, task_id, *, limit=PENDING_REPLY_PAGE_SIZE) -> tuple[str, ...]:
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = storage.guidance_reply_obligations_path
     if not path.exists():
         return ()
     page_size = max(1, min(int(limit), PENDING_REPLY_PAGE_SIZE))
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as connection:
+    with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as connection:
         rows = tuple(connection.execute(
             'SELECT input_id, dedupe_key FROM replies WHERE thread_id=? AND task_id=? AND delivery_committed=0 ORDER BY rowid LIMIT ?',
             (thread_id, task_id, page_size)))

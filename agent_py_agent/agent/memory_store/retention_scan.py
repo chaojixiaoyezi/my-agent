@@ -3668,11 +3668,12 @@ def _runtime_db_paths(home):
 # LLM: query_only+mode=ro，原schema的lease锁先核；不认投影正文、不补猜缺失表的无锁事实。
 # 函数用途: 用既有资源锁判断scratch是否可清理；任一库未知则不删。
 def _runtime_unlocked(home, now):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     try:
         for path in _runtime_db_paths(home):
             if path.is_symlink() or not path.is_file():
                 return False
-            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+            with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
                 db.execute("PRAGMA query_only=ON")
                 if db.execute("SELECT 1 FROM resource_locks WHERE lease_expires_at > ? LIMIT 1", (now.timestamp(),)).fetchone():
                     return False
@@ -3684,6 +3685,7 @@ def _runtime_unlocked(home, now):
 # LLM: 同一只读快照精确查run/task身份，所有匹配运行都须terminal；不把DB更新时钟当来源权威。
 # 函数用途: 为仍写RUNNING的恢复档案取得终态及完成时间，任何冲突/未知返回None。
 def runtime_terminal(home, task_root, state, now):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     if not _runtime_unlocked(home, now):
         return None
     run_id = str(state.get("run_id") or task_root.name)
@@ -3691,7 +3693,7 @@ def runtime_terminal(home, task_root, state, now):
     matches = []
     try:
         for path in _runtime_db_paths(home):
-            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+            with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
                 rows = db.execute("SELECT status, updated_at FROM agent_runs WHERE run_id=? OR agent_run_id=?", (run_id, run_id)).fetchall()

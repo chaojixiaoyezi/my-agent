@@ -495,6 +495,7 @@ def _verify_windows_sqlite_leaf(path, descriptor, expected):
 
 def open_sqlite(spec, *, read_only=False):
     """按只读或读写 URI 打开，复核连接前后的路径身份。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     if spec.database_path == ':memory:':
         return sqlite3.connect(':memory:')
     path = Path(spec.database_path)
@@ -515,7 +516,7 @@ def open_sqlite(spec, *, read_only=False):
             parent = os.fstat(descriptor)
             if (parent.st_dev, parent.st_ino, parent.st_ctime_ns) != parents[0]:
                 raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        conn = open_budgeted_sqlite(path, uri, uri=True, timeout=5)
         try:
             if _sqlite_directory_state(path) != parents:
                 raise ValueError('ancestor changed during connect')

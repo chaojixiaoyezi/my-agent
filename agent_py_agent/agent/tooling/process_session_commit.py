@@ -219,8 +219,9 @@ def _checked_process_list_path(root: Path) -> tuple[Path, tuple[int, int]]:
 @contextmanager
 def _read_process_list_db(root: Path):
     # rollback journal 的只读连接不能创建 WAL、SHM 或修复待安装事务。
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path, _identity = _checked_process_list_path(root)
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as connection:
+    with closing(open_budgeted_sqlite(path, f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as connection:
         connection.execute("PRAGMA query_only=ON")
         yield connection
 
@@ -279,6 +280,7 @@ def publish_process_list(
     rebuild: bool,
 ) -> None:
     """写事务锁内按变更更新摘要，旧目录仅在确认完整迁移后发布。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = _process_list_path(root)
     if rebuild:
         # 先写同目录的独立数据库。重建中断仍可读旧投影或明确报告其过期。
@@ -288,7 +290,7 @@ def publish_process_list(
     else:
         destination = path
     try:
-        with closing(sqlite3.connect(destination, timeout=.02)) as connection, connection:
+        with closing(open_budgeted_sqlite(destination, timeout=.02)) as connection, connection:
             connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             connection.execute("PRAGMA journal_size_limit=1048576")
             connection.execute("BEGIN IMMEDIATE")
@@ -361,6 +363,7 @@ def vacuum_process_list(
     root: Path, identity: tuple[int, int], *, deadline: float, max_pages: int = 16,
 ) -> tuple[str, int]:
     """在原目录锁内独立执行一个 SQLite 回收批次，保留原发表代次。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     if type(max_pages) is not int or not 1 <= max_pages <= 16:
         raise ValueError("process list upkeep page limit must be 1 to 16")
     if time.monotonic() >= deadline:
@@ -369,7 +372,7 @@ def vacuum_process_list(
         path, current = _checked_process_list_path(root)
         if current != identity:
             return "changed", 0
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=0)) as db, db:
+        with closing(open_budgeted_sqlite(path, f"{path.as_uri()}?mode=rw", uri=True, timeout=0)) as db, db:
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 16)
             try:
                 db.execute("BEGIN IMMEDIATE")

@@ -125,12 +125,13 @@ def _runtime_activity(home, owner_id):
 # 函数用途: 有界只读会话索引与原会话，返回活动和真实覆盖状态。
 def _session_activity(home):
     from ..conversation.session_list_index import _stamp
+    from ..io.sqlite_pool import open_budgeted_sqlite
     from ..session.manager import _read_session_report
     root = Path(home) / 'sessions'
     index = root.parent / f'.{root.name}-session-list.sqlite3'
     if index.resolve() != index.absolute() or root.resolve() != root.absolute():
         raise ValueError('invalid session source')
-    connection = sqlite3.connect(index.resolve().as_uri() + '?mode=ro', uri=True)
+    connection = open_budgeted_sqlite(index, index.resolve().as_uri() + '?mode=ro', uri=True)
     try:
         meta = dict(connection.execute('SELECT key,value FROM meta'))
         entries = connection.execute('SELECT path FROM entries ORDER BY sort_at DESC,path DESC LIMIT 10001').fetchall()

@@ -436,16 +436,19 @@ def _scope_connection(scope: _ConnectionScope, key: tuple[int, int, Path, bool |
         _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
 
 
-def connect_projection_sqlite(path, *, read_only=False, timeout=5):
+def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False):
     """只在原连接FD借读固定格式头；任何SQL前识别NOTADB，不让SQLite先改SHM。
 
     POSIX不能为此另开关DB FD（会释放同进程SQLite record locks）；Windows句柄锁无此限制。
+    作用域/代次门工厂里的调用已由外层预约额度；直接调用方传 budgeted=True 计入统一额度（S3-4b）。
     """
     from .sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
 
     path = Path(path).absolute()
+    address = path.as_uri() + ('?mode=ro' if read_only else '?mode=rw')
     near = lowest_free_descriptor()
-    conn = sqlite3.connect(path.as_uri() + ('?mode=ro' if read_only else '?mode=rw'), uri=True, timeout=timeout)
+    conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout) if budgeted
+            else sqlite3.connect(address, uri=True, timeout=timeout))
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

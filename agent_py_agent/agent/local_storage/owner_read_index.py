@@ -1081,6 +1081,7 @@ class OwnerReadIndex:
     # 函数用途: 提供始终关闭的、带身份检查和执行预算的短 SQLite 连接。
     @contextmanager
     def _database(self, *, create=False, write=False, deadline=None, defer_commit=False):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         cache_fd = descriptor = -1
         connection = None
         try:
@@ -1120,8 +1121,8 @@ class OwnerReadIndex:
                     raise _Issue("unsupported_or_corrupt_cache")
             address = (self._home / "cache" / _DB_NAME).as_uri()
             address += "?mode=" + ("rw" if write else "ro")
-            connection = sqlite3.connect(
-                address, uri=True, timeout=0.0, isolation_level=None,
+            connection = open_budgeted_sqlite(
+                self._home / "cache" / _DB_NAME, address, uri=True, timeout=0.0, isolation_level=None,
             )
             self._check_database(
                 descriptor, cache_fd, parents, expected, opening=True,

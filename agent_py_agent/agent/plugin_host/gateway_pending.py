@@ -50,6 +50,7 @@ def _pending_thread(row):
 
 @contextmanager
 def _pending_db(root, *, write=False):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = root / "index.sqlite3"
     identity = root.lstat()
     if not stat.S_ISDIR(identity.st_mode):
@@ -73,7 +74,7 @@ def _pending_db(root, *, write=False):
         if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
             raise OSError("私卡索引附属文件权限无效")
     uri = path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+    with closing(open_budgeted_sqlite(path, uri, uri=True, timeout=0)) as db:
         current, current_root = path.lstat(), root.lstat()
         if (before.st_dev, before.st_ino, identity.st_dev, identity.st_ino) != (
                 current.st_dev, current.st_ino, current_root.st_dev, current_root.st_ino):

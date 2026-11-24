@@ -582,13 +582,14 @@ class WorkflowRunStore:
 
     @contextmanager
     def _publication_reader(self, run_id, *, timeout=1):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         db = self._folder(run_id) / 'publication.sqlite3'
         try:
             require_plain_sqlite_files(db, beneath=self.owner_home)
         except FileNotFoundError:
             yield None
             return
-        with closing(sqlite3.connect(sqlite_readonly_probe_uri(db), uri=True, timeout=timeout)) as conn:
+        with closing(open_budgeted_sqlite(db, sqlite_readonly_probe_uri(db), uri=True, timeout=timeout)) as conn:
             conn.execute('BEGIN')
             yield conn
 

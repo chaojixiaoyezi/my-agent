@@ -99,9 +99,10 @@ def source_record_index_path(state: WatchState) -> Path:
 
 
 def _connect(state: WatchState) -> sqlite3.Connection:
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = source_record_index_path(state)
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=5.0)
+    connection = open_budgeted_sqlite(path, timeout=5.0)
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=FULL")
     return connection

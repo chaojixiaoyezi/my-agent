@@ -13,7 +13,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from weakref import WeakSet, WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..observability import health_metrics
 from .sqlite_connection import TrackedSQLiteConnection
@@ -43,6 +43,10 @@ _EXTERNAL_IDLE_CLOCK = None
 _EXTERNAL_IDLE_TICKET = None
 # S3-4：本线程正借出的池写连接层数（BEGIN IMMEDIATE 之后到归还之前），供“事务内不等待”判定。
 _POOLED_WRITE_DEPTH = threading.local()
+# S3-4b：本线程经 open_budgeted_sqlite 打开的独立连接（弱引用列表，只由本线程增删），供“事务内不等待”判定。
+_BUDGETED_OPENED = threading.local()
+# S3-4b：上面的列表长到这么多条时，先清掉已关闭或已回收的连接再追加。
+_BUDGETED_PRUNE_AT_COUNT = 64
 
 
 # LLM: S3-6：生效上限 = max(常数, 容量画像派生值)，常数即现值下限（总方案 §2.2 规则 2）。默认全 0：没有 apply 的进程
@@ -687,13 +691,34 @@ def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
                     raise
 
 
-# LLM: S3-4：本线程借出着处在事务中的受管连接（运行库/作用域连接，或池的写借出）时不得进入容量等待：
-#   持锁等待可能与容量持有者互等。只看受管连接；未纳入预算的直连由 S3-4 的直连普查收口。
+# LLM: S3-4：本线程借出着处在事务中的受管连接时不得进入容量等待：持锁等待可能与容量持有者互等。
+#   受管连接 = 运行库/作用域连接、池的写借出，以及本线程经 open_budgeted_sqlite 打开的独立连接（S3-4b 直连普查已把
+#   直连收进预算）。
 # 函数用途: 判断当前线程是否持有未结束事务的受管 SQLite 连接。
 def thread_holds_sqlite_transaction() -> bool:
     from ..runtime_db.recovery_guard import thread_holds_runtime_transaction
 
-    return getattr(_POOLED_WRITE_DEPTH, "depth", 0) > 0 or thread_holds_runtime_transaction()
+    return (getattr(_POOLED_WRITE_DEPTH, "depth", 0) > 0 or thread_holds_runtime_transaction()
+            or _budgeted_transaction_open())
+
+
+# 函数用途: 本线程打开的预算连接里是否有未结束的事务；顺手移除已关闭或已回收的。只在本线程调用。
+def _budgeted_transaction_open() -> bool:
+    opened = getattr(_BUDGETED_OPENED, "refs", None)
+    if not opened:
+        return False
+    held, alive = False, []
+    for entry in opened:
+        connection = entry()
+        if connection is None:
+            continue
+        try:
+            held = sqlite3.Connection.in_transaction.__get__(connection) or held
+        except sqlite3.ProgrammingError:
+            continue
+        alive.append(entry)
+    opened[:] = alive
+    return held
 
 
 def _may_wait_outside_transaction(refusal) -> bool:
@@ -757,6 +782,9 @@ class _CapacityBoundSqlite:
             if ticket is not None and physical_sqlite_close_confirmed(self):
                 ticket.release()
                 self._capacity_ticket = None
+                finalizer = getattr(self, "_capacity_finalizer", None)
+                if finalizer is not None:
+                    finalizer.detach()
 
 
 class _BudgetedSQLiteConnection(_CapacityBoundSqlite, sqlite3.Connection):
@@ -767,14 +795,40 @@ class _BudgetedTrackedSQLiteConnection(_CapacityBoundSqlite, TrackedSQLiteConnec
     pass
 
 
+_BUDGETED_FACTORIES = {sqlite3.Connection: _BudgetedSQLiteConnection,
+                       TrackedSQLiteConnection: _BudgetedTrackedSQLiteConnection}
+_BUDGETED_FACTORIES_LOCK = threading.Lock()
+
+
+# LLM: S3-4b：调用方自己的 sqlite3.Connection 子类（例如退出 with 即关闭的连接）按需派生一个关闭时归还额度的子类并缓存；
+#   非 sqlite3.Connection 子类仍拒绝。
+# 函数用途: 返回给定连接类的预算版本。
+def _budgeted_factory(factory):
+    concrete = _BUDGETED_FACTORIES.get(factory)
+    if concrete is not None:
+        return concrete
+    if not (isinstance(factory, type) and issubclass(factory, sqlite3.Connection)):
+        raise TypeError("unsupported SQLite factory for an independent capacity-managed connection")
+    with _BUDGETED_FACTORIES_LOCK:
+        concrete = _BUDGETED_FACTORIES.get(factory)
+        if concrete is None:
+            concrete = type(f"_Budgeted{factory.__name__}", (_CapacityBoundSqlite, factory), {"__module__": __name__})
+            _BUDGETED_FACTORIES[factory] = concrete
+    return concrete
+
+
+# LLM: S3-4b：预算连接没有 close 就被回收时（调用方异常路径漏关），由回收兜底归还额度并计数，额度不会永久泄漏；
+#   正常关闭已归还时什么也不做。
+# 函数用途: 回收时归还仍未归还的预算连接额度。
+def _release_collected(ticket) -> None:
+    if ticket.state in {"pending", "open"}:
+        health_metrics.SQLITE_ADMISSION.add("budgeted_collected_unclosed")
+    ticket.release()
+
+
 def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **options):
     """打开独立短连接，延续原 URI/事务选项，关闭时凭原物理对象归还容量。"""
-    if factory is sqlite3.Connection:
-        concrete_factory = _BudgetedSQLiteConnection
-    elif factory is TrackedSQLiteConnection:
-        concrete_factory = _BudgetedTrackedSQLiteConnection
-    else:
-        raise TypeError("unsupported SQLite factory for an independent capacity-managed connection")
+    concrete_factory = _budgeted_factory(factory)
     # S3-4：准入等待不超过调用方给 SQLite 的忙等上限（sqlite3 默认 5 秒；timeout=0 的非阻塞打开不等）。
     capacity = reserve_sqlite_connection_waiting(path, wait_seconds=options.get("timeout", 5.0))
     try:
@@ -783,8 +837,21 @@ def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **opt
         capacity.release()
         raise
     connection._capacity_ticket = capacity
+    connection._capacity_finalizer = finalize(connection, _release_collected, capacity)
+    connection._capacity_finalizer.atexit = False  # 退出时不碰账本锁：守护线程可能停在锁内
     capacity.opened()
+    _remember_budgeted(connection)
     return connection
+
+
+# 函数用途: 记下本线程打开的预算连接；列表过长时先清掉已关闭或已回收的。
+def _remember_budgeted(connection) -> None:
+    opened = getattr(_BUDGETED_OPENED, "refs", None)
+    if opened is None:
+        opened = _BUDGETED_OPENED.refs = []
+    if len(opened) >= _BUDGETED_PRUNE_AT_COUNT:
+        _budgeted_transaction_open()
+    opened.append(ref(connection))
 
 
 def sqlite_cache_has_room(path):

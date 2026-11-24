@@ -255,9 +255,10 @@ class VerificationEvidenceRepository:
     # LLM: 只投影原状态指向的同 owner/thread/task 验证；只读连接不创建库或迁移，不加载命令、输出和路径。
     # 函数用途: 为 Goal 完成来源提供验证事件编号和结果；证据 scope 不等于整个目标已通过验收。
     def task_metadata(self, context: VerificationContext) -> list[dict[str, Any]]:
+        from ..io.sqlite_pool import open_budgeted_sqlite
         if not self.db_path.exists():
             return []
-        conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        conn = open_budgeted_sqlite(self.db_path, self.db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -284,9 +285,10 @@ class VerificationEvidenceRepository:
     def progress_metadata(self, context: VerificationContext, *, requirement_id: str = "",
                           related_task_ids: frozenset[str] = frozenset()) -> dict[str, Any]:
         """精确执行范围的有界只读投影；不迁移、不创建、不加载命令或评审正文。"""
+        from ..io.sqlite_pool import open_budgeted_sqlite
         if not self.db_path.exists():
             return {"state": "not_applicable"}
-        conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        conn = open_budgeted_sqlite(self.db_path, self.db_path.as_uri() + "?mode=ro", uri=True, timeout=0.05)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
@@ -326,8 +328,9 @@ class VerificationEvidenceRepository:
     # LLM: 连接初始化时配置 WAL 模式、忙等待超时及增量自动清理与日志上限（Rule 10）。
     # 函数用途: 创建并配置 SQLite 数据库物理连接。
     def _connect(self) -> sqlite3.Connection:
+        from ..io.sqlite_pool import open_budgeted_sqlite
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = open_budgeted_sqlite(self.db_path, timeout=5.0)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")

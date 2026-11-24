@@ -323,7 +323,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         ]
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        from ..io.sqlite_pool import open_budgeted_sqlite
+        conn = open_budgeted_sqlite(self.path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000")
         return conn
@@ -516,12 +517,13 @@ class SchedulerClaimClock:
         return True
 
     def connect(self, *, write: bool = False) -> sqlite3.Connection:
+        from ..io.sqlite_pool import open_budgeted_sqlite
         exists = self.exists()
         if write and not exists:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        return sqlite3.connect(uri, uri=True, isolation_level=None)
+        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None)
 
     @contextmanager
     def write_scope(self):

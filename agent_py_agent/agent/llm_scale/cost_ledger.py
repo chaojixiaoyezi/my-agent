@@ -46,12 +46,13 @@ class CostLedger:
     @contextmanager
     def _connect(self):
         from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
+        from ..io.sqlite_pool import open_budgeted_sqlite
 
         path = self._database
         with _projection_directory(path) as (_, verify):
             identity = _regular_identity(path, require_owner=True)
             _verify_sidefiles(path)
-            connection = sqlite3.connect(path, timeout=0.025)
+            connection = open_budgeted_sqlite(path, timeout=0.025)
             try:
                 verify()
                 if identity is not None and _regular_identity(path, require_owner=True) != identity:

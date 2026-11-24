@@ -29,6 +29,7 @@ from .models import safe_path, safe_path_part
 # 函数用途: 为一个 Owner 的私有投影库提供事务和连接寿命边界。
 @contextmanager
 def index_connection(owner_home, filename, *, directory=('data',)):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     root = Path(owner_home).absolute()
     path = safe_path(safe_path(root, *directory), filename)
     ensure_private_dir(path.parent, canonical_root=root)
@@ -55,7 +56,7 @@ def index_connection(owner_home, filename, *, directory=('data',)):
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise ValueError('运行投影库必须是单链接普通文件')
             descriptors = _regular_fds()
-            connection = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=5)
+            connection = open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True, timeout=5)
             try:
                 after = stat_current()
                 if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
@@ -397,8 +398,9 @@ class RunListIndex:
 
     @contextmanager
     def _readonly(self, *, timeout=1.0):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         require_plain_sqlite_files(self.path, beneath=self.owner_home)
-        with closing(sqlite3.connect(sqlite_readonly_probe_uri(self.path), uri=True, timeout=timeout)) as conn:
+        with closing(open_budgeted_sqlite(self.path, sqlite_readonly_probe_uri(self.path), uri=True, timeout=timeout)) as conn:
             conn.execute('BEGIN')
             yield conn
 

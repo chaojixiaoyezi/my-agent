@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1842,
+  "count": 1843,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8274,6 +8274,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": ""
+    },
+    {
+      "name": "_BUDGETED_PRUNE_AT_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "S3-4b：上面的列表长到这么多条时，先清掉已关闭或已回收的连接再追加。"
     },
     {
       "name": "_SQLITE_HEADER_FD_HINT_MAX_ENTRIES",

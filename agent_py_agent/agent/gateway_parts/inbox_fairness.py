@@ -175,6 +175,7 @@ def _connect(
 ):
     from ..common.json_io import check_io_deadline
     from ..io.readonly_sqlite import _projection_directory, _regular_identity
+    from ..io.sqlite_pool import open_budgeted_sqlite
     from .io import _armed_request_deadline
     from .recovery_pending_index import private_projection_connection
 
@@ -200,7 +201,7 @@ def _connect(
                 for suffix in ("-journal", "-wal", "-shm"):
                     _regular_identity(path.with_name(path.name + suffix))
                 options = {"uri": True, "timeout": max(0.0, deadline - time.monotonic())}
-                with closing(sqlite3.connect(path.as_uri() + "?mode=rw", **options)) as conn, conn:
+                with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", **options)) as conn, conn:
                     verify()
                     if _regular_identity(path) != identity:
                         raise OSError("gateway inbox ledger changed during connect")

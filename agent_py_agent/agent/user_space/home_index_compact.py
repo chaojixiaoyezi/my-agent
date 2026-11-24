@@ -532,6 +532,7 @@ def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=
     import sqlite3
     from contextlib import closing
 
+    from ..io.sqlite_pool import open_budgeted_sqlite
     from .home_indexes import key_fields_for_index_file
 
     _require_coordinator_writer()
@@ -575,7 +576,7 @@ def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=
     # 暂存只持派生行，0600；数据库连接和源句柄每拍关闭。
     fd = os.open(staging, os.O_CREAT | os.O_RDWR, 0o600)
     os.close(fd)
-    with closing(sqlite3.connect(staging)) as conn:
+    with closing(open_budgeted_sqlite(staging)) as conn:
         conn.execute('PRAGMA journal_mode=DELETE')
         conn.execute('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, offset INTEGER NOT NULL, raw BLOB NOT NULL)')
         conn.execute('CREATE INDEX IF NOT EXISTS kept_offset ON kept(offset)')

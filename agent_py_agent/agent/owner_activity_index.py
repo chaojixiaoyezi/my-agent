@@ -74,7 +74,8 @@ class OwnerActivityIndex:
             _REVISION = max(_REVISION, int(persisted or 0))
 
     def _connect(self):
-        conn = sqlite3.connect(self.path)
+        from .io.sqlite_pool import open_budgeted_sqlite
+        conn = open_budgeted_sqlite(self.path)
         conn.row_factory = sqlite3.Row
         return conn
 

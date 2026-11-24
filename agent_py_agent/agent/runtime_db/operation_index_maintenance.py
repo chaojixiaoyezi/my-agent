@@ -26,6 +26,7 @@ INDEX_NAME = "idx_tool_operations_equiv_unknown"
 
 
 def install_operation_index(db_path: Path) -> str:
+    from ..io.sqlite_pool import open_budgeted_sqlite
     path = Path(os.path.abspath(db_path))
     if path.name != RUNTIME_DB_FILENAME:
         raise ValueError(f"数据库文件名必须为 {RUNTIME_DB_FILENAME}")
@@ -41,7 +42,7 @@ def install_operation_index(db_path: Path) -> str:
                 raise RuntimeDatabaseDeferred("recovery_pending")
             if not os.path.samestat(identity, path.lstat()):
                 raise RuntimeDatabaseDeferred("database_identity_changed")
-            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)) as conn, conn:
+            with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=0)) as conn, conn:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                 except sqlite3.OperationalError as error:

@@ -74,6 +74,7 @@ class SessionLockStore:
     # LLM: 只读不创建或探测安装；写连接缺表时在原锁内复查安装，不恢复丢失密码，退出即关闭。
     # 函数用途: 为原状态方法打开对应模式且退出即关闭的SQLite连接。
     def _connect(self) -> sqlite3.Connection:
+        from ..io.sqlite_pool import open_budgeted_sqlite
         fresh = False
         if not self._read_only:
             try:
@@ -82,8 +83,8 @@ class SessionLockStore:
                 Path(self._path).parent.mkdir(parents=True, exist_ok=True)
                 fresh = True
         address = Path(self._path).resolve().as_uri() + '?mode=ro' if self._read_only else self._path
-        conn = sqlite3.connect(
-            address,
+        conn = open_budgeted_sqlite(
+            self._path, address,
             timeout=0.0 if self._read_only else 10.0,
             uri=self._read_only,
             factory=_ClosingConnection,

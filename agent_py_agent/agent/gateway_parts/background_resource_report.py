@@ -561,12 +561,13 @@ def _empty_runtime_snapshot(error: str = "") -> _RuntimeDbSnapshot:
 
 
 def _load_runtime_db_snapshot(owner_home: Path) -> _RuntimeDbSnapshot:
+    from ..io.sqlite_pool import open_budgeted_sqlite
     db_path = runtime_db_path(owner_home)
     try:
         if _optional_lstat(db_path) is None:
             return _empty_runtime_snapshot()
         require_plain_sqlite_files(db_path, beneath=owner_home)
-        with closing(sqlite3.connect(sqlite_readonly_probe_uri(db_path), uri=True, timeout=1.0)) as conn:
+        with closing(open_budgeted_sqlite(db_path, sqlite_readonly_probe_uri(db_path), uri=True, timeout=1.0)) as conn:
             conn.row_factory = sqlite3.Row
             tables = {
                 str(row[0])

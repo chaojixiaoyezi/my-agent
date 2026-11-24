@@ -129,6 +129,8 @@ def test_windows_sqlite_rejects_unsafe_path_components(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from agent_py_agent.agent.io import sqlite_pool
+
     store = windows_datasource_store
     path = tmp_path.resolve() / "ancestor" / "parent" / "data.sqlite"
     path.parent.mkdir(parents=True)
@@ -157,7 +159,8 @@ def test_windows_sqlite_rejects_unsafe_path_components(
     open_file = Mock(side_effect=AssertionError("unsafe path must not be opened"))
     connect = Mock(side_effect=AssertionError("unsafe path must not reach SQLite"))
     monkeypatch.setattr(store.os, "open", open_file)
-    monkeypatch.setattr(store, "sqlite3", SimpleNamespace(connect=connect))
+    # S3-4b：数据源SQLite改经预算打开口连接，拦截点随之移到 sqlite_pool.open_budgeted_sqlite。
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", connect)
     spec = store.DatasourceConnectionSpec("unsafe", "sqlite", "unsafe", database_path=str(path))
     with pytest.raises(ValueError, match="DATASOURCE_UNSAFE_DATABASE_PATH"):
         store.open_sqlite(spec)
@@ -177,12 +180,15 @@ def test_windows_sqlite_rejects_path_drift_and_closes_resources(
     import sqlite3
     from types import SimpleNamespace
 
+    from agent_py_agent.agent.io import sqlite_pool
+
     store = windows_datasource_store
     path = tmp_path.resolve() / "data.sqlite"
     path.touch()
     descriptors, connections = [], []
     real_open, real_fstat, real_stat, real_lstat = os.open, os.fstat, os.stat, Path.lstat
-    real_connect = sqlite3.connect
+    # S3-4b：数据源SQLite改经预算打开口连接，真实连接在 sqlite_pool.open_budgeted_sqlite 处记录。
+    real_connect = sqlite_pool.open_budgeted_sqlite
 
     # LLM: 不替换打开实现或伪造成功，记录需要在失败出口真实关闭的文件描述符。
     # 函数用途: 记录校验FD。
@@ -206,7 +212,7 @@ def test_windows_sqlite_rejects_path_drift_and_closes_resources(
         return connection
 
     monkeypatch.setattr(store.os, "open", track_open)
-    monkeypatch.setattr(store, "sqlite3", SimpleNamespace(connect=track_connect))
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", track_connect)
     if drift.startswith("open_"):
         field = {"open_inode": "st_ino", "open_device": "st_dev", "open_hardlink": "st_nlink"}[drift]
         monkeypatch.setattr(store.os, "fstat", lambda fd: changed(real_fstat(fd), field))
@@ -284,13 +290,15 @@ def test_sqlite_posix_keeps_strict_open_without_dirfd(tmp_path, monkeypatch):
 
     from agent_py_agent.agent.assets import datasource_store
     from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.io import sqlite_pool
 
     path = tmp_path.resolve() / "data.sqlite"
     path.touch()
     monkeypatch.setattr(datasource_store, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
     monkeypatch.setattr(nofollow_fs, "_supports_dir_fd", lambda: False)
     connect = Mock(side_effect=AssertionError("POSIX must fail before SQLite"))
-    monkeypatch.setattr(datasource_store, "sqlite3", SimpleNamespace(connect=connect))
+    # S3-4b：数据源SQLite改经预算打开口连接，拦截点随之移到 sqlite_pool.open_budgeted_sqlite。
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", connect)
     spec = datasource_store.DatasourceConnectionSpec("strict", "sqlite", "strict", database_path=str(path))
     with pytest.raises(nofollow_fs.NoFollowPathError, match="strict no-follow opening is unavailable"):
         datasource_store.open_sqlite(spec)
@@ -597,6 +605,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
     from agent_py_agent.agent.collaboration import history_index
     from agent_py_agent.agent.collaboration.store import CollaborationStore
     from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.agent.subagents.services.persistence import run_index
 
@@ -625,6 +634,8 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         monkeypatch.setattr(Path, "lstat", windows_lstat)
         monkeypatch.setattr(platform_os, "fstat", lambda fd: windows_mode(os.fstat(fd)))
     original_seed, original_connect = module.open_private_lock_beneath, sqlite3.connect
+    # S3-4b：协作历史索引改经预算打开口连接；同一"种子FD已关闭"检查也挂到 sqlite_pool.open_budgeted_sqlite。
+    original_budgeted = sqlite_pool.open_budgeted_sqlite
     descriptors = []
 
     def seed(*args, **kwargs):
@@ -632,15 +643,23 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         descriptors.append(descriptor)
         return descriptor
 
-    def connect(*args, **kwargs):
+    def seeds_closed():
         for descriptor in descriptors:
             with pytest.raises(OSError):
                 os.fstat(descriptor)
         descriptors.clear()
+
+    def connect(*args, **kwargs):
+        seeds_closed()
         return original_connect(*args, **kwargs)
+
+    def budgeted_connect(*args, **kwargs):
+        seeds_closed()
+        return original_budgeted(*args, **kwargs)
 
     monkeypatch.setattr(module, "open_private_lock_beneath", seed)
     monkeypatch.setattr(module, "sqlite3", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", budgeted_connect)
     if kind == "runs":
         manager = SubAgentManager(tmp_path)
         index = manager.persistence.run_index

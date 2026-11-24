@@ -32,6 +32,7 @@ def _missing(path):
 
 def retirement_candidates(target, prefix_len, latest, *, now, after=(), limit=128):
     """只检查游标后128个最新key；同owner共用一个只读事务，不在逐key循环重开SQLite。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     selected = heapq.nsmallest(limit, (key for key in latest if key > tuple(after)))
     if not selected:
         return {}, ()
@@ -82,7 +83,7 @@ def retirement_candidates(target, prefix_len, latest, *, now, after=(), limit=12
         try:
             db = runtime_db_path(owner)
             require_plain_sqlite_files(db, beneath=owner)
-            with closing(sqlite3.connect(sqlite_readonly_probe_uri(db), uri=True, timeout=0)) as conn:
+            with closing(open_budgeted_sqlite(db, sqlite_readonly_probe_uri(db), uri=True, timeout=0)) as conn:
                 conn.execute('BEGIN')
                 task_ids = list({row.get('task_id') for _, row in entries} - {None, ''})
                 if not task_ids:

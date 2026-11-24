@@ -501,12 +501,13 @@ def _local_events_snapshot(conn, db_path, age_before=None):
 #   此辅助文件边界由恢复派发显式批准；不用immutable忽略活跃WAL，也不手工开关或删除db/sidecar FD。
 # 函数用途: 构造Store前识别真正空闲的库，保证协调器空闲片零业务提交。
 def _local_events_precheck(db_path, age_before=None):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     try:
         if os.stat(db_path).st_size == 0:
             return None
     except FileNotFoundError:
         return None
-    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.0)
+    conn = open_budgeted_sqlite(db_path, db_path.as_uri() + "?mode=ro", uri=True, timeout=0.0)
     try:
         conn.execute("BEGIN")
         tables = {row[0] for row in conn.execute(

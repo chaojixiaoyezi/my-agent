@@ -174,6 +174,7 @@ def projection_runtime_facts(owner_home: Path, run_id: str, payload: dict[str, A
 # LLM: 单库查询绝不初始化schema，拒绝链接，由SQLite管理WAL与锁；任何未知库向调用方报错保留投影。
 # 函数用途: 读取一个现存runtime库的运行状态和闹钟。
 def _runtime_file_facts(db: Path, run_id: str, payload: dict[str, Any]) -> tuple[str, bool]:
+    from ....io.sqlite_pool import open_budgeted_sqlite
     if db.is_symlink() or db.parent.is_symlink() or not db.is_file():
         raise ValueError("拒绝链接runtime库")
     wal = Path(f"{db}-wal")
@@ -186,7 +187,7 @@ def _runtime_file_facts(db: Path, run_id: str, payload: dict[str, Any]) -> tuple
         from ....conversation.runtime_reconciliation import _snapshot
         scope = _snapshot(db)
     else:
-        scope = closing(sqlite3.connect(uri, uri=True, timeout=0.05))
+        scope = closing(open_budgeted_sqlite(db, uri, uri=True, timeout=0.05))
     with scope as conn:
         conn.execute("PRAGMA query_only=ON")
         if not conn.in_transaction:
@@ -589,6 +590,7 @@ def _initialize_wake_cover(conn) -> None:
 def _wake_cover_connection(owner_home: Path):
     from ....common.nofollow_fs import ensure_private_dir
     from ....io.sqlite_connection import sqlite_error_details
+    from ....io.sqlite_pool import open_budgeted_sqlite
     from ....io.sqlite_scope import ensure_private_sqlite_birth
 
     path = owner_home.joinpath(*_WAKE_COVER_PARTS)
@@ -601,7 +603,7 @@ def _wake_cover_connection(owner_home: Path):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError("invalid wake cover store")
             try:
-                with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0,
+                with closing(open_budgeted_sqlite(path, path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0,
                                              isolation_level=None)) as conn:
                     conn.execute("PRAGMA foreign_keys=ON")
                     conn.execute("PRAGMA synchronous=NORMAL")
@@ -1132,6 +1134,7 @@ def _verify_archive_leaf(boundary, name, fd):
 def _maintenance_guard(owner_home: Path, run_dir: Path, *, expected=None):
     import fcntl
 
+    from ....io.sqlite_pool import open_budgeted_sqlite
     from ....runtime_db.repository import RuntimeRepository
 
     with _pinned_projection(owner_home, run_dir, expected) as boundary, ExitStack() as stack:
@@ -1152,7 +1155,7 @@ def _maintenance_guard(owner_home: Path, run_dir: Path, *, expected=None):
                 continue
             if db.is_symlink() or db.parent.is_symlink() or not db.is_file():
                 raise ValueError("拒绝链接runtime库")
-            conn = stack.enter_context(closing(sqlite3.connect(db.absolute().as_uri() + "?mode=rw", uri=True, timeout=0.05)))
+            conn = stack.enter_context(closing(open_budgeted_sqlite(db, db.absolute().as_uri() + "?mode=rw", uri=True, timeout=0.05)))
             conn.execute("BEGIN IMMEDIATE")
             stack.callback(conn.rollback)
         if (run_dir / "state.json.lock").exists():
@@ -1624,6 +1627,8 @@ def maintain_subagents_lane(request) -> dict:
     def retire_stream(path, observation):
         import fcntl
 
+        from ....io.sqlite_pool import open_budgeted_sqlite
+
         # 写门可能在另一执行线程调用operation，资格回调及计量必须在真正执行的上下文中绑定。
         token = agent_transcript._RETIRE_OBSERVATION.set(observation)
         try:
@@ -1637,7 +1642,7 @@ def maintain_subagents_lane(request) -> dict:
                         continue
                     if db.is_symlink() or db.parent.is_symlink() or not db.is_file():
                         raise ValueError("转录运行库边界无效")
-                    connection = stack.enter_context(closing(sqlite3.connect(db.absolute().as_uri() + "?mode=rw", uri=True, timeout=0)))
+                    connection = stack.enter_context(closing(open_budgeted_sqlite(db, db.absolute().as_uri() + "?mode=rw", uri=True, timeout=0)))
                     connection.execute("BEGIN IMMEDIATE")
                     stack.callback(connection.rollback)
                 return agent_transcript.retire_agent_transcript_file(path, now=request.now, retention_seconds=days * 86400)

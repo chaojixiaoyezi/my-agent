@@ -326,10 +326,10 @@ def test_scaling_d_schema_replacement_during_cache_publication(tmp_path, monkeyp
                 replacement.replace(path)
                 swapped = True
 
-    # LLM: 原SQLite工厂负责全部读写，只让close具有上述一次性时序钩子。
+    # LLM: 原SQLite工厂负责全部读写，只让close具有上述一次性时序钩子；产品传入的连接类（S3-4b 的预算连接类）留在 MRO 里。
     # 函数用途: 让产品初始化使用可观察关闭窗口的真实连接。
-    def connect(*args, **kwargs):
-        return original(*args, factory=ReplacingConnection, **kwargs)
+    def connect(*args, factory=sqlite3.Connection, **kwargs):
+        return original(*args, factory=type("ReplacingConnection", (ReplacingConnection, factory), {}), **kwargs)
 
     monkeypatch.setattr(due_index, "_SCHEMA_INITIALIZED_DBS", OrderedDict())
     monkeypatch.setattr(sqlite3, "connect", connect)

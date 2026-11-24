@@ -55,6 +55,7 @@ def record_dispatch_log_exit(path, *, returncode, run_ids, owner_home, attempt_i
 
 
 def _business_closed(owner, run_ids, attempt_ids):
+    from ....io.sqlite_pool import open_budgeted_sqlite
     from ....io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
     from ....runtime_db.current_obligations import closed_attempt_bindings, recorded_run_ids
     from ....runtime_db.schema import runtime_db_path
@@ -78,7 +79,7 @@ def _business_closed(owner, run_ids, attempt_ids):
             require_plain_sqlite_files(db, beneath=owner)
         except FileNotFoundError:
             continue
-        with closing(sqlite3.connect(sqlite_readonly_probe_uri(db), uri=True, timeout=0)) as conn:
+        with closing(open_budgeted_sqlite(db, sqlite_readonly_probe_uri(db), uri=True, timeout=0)) as conn:
             conn.execute('BEGIN')
             if not recorded_run_ids(conn, run_ids):
                 continue

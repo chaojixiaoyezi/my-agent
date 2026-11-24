@@ -184,13 +184,14 @@ def _populate_rebuilt_index(paths, connection):
 # LLM: 私有投影发布前重核最初冷目录，硬链接发布且只以rw重开；丢失或危险赢家不能变成空库或成功日志。
 # 函数用途: 一次性重建丢失的运行时归档定位器并返回可写连接。
 def _rebuild_index(paths, path, bindings):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     temporary = path.with_name(f'.{path.name}.rebuild-{secrets.token_hex(8)}')
     fd = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600,
     )
     os.close(fd)
     try:
-        connection = sqlite3.connect(temporary, timeout=0.01)
+        connection = open_budgeted_sqlite(temporary, timeout=0.01)
         try:
             rows = _populate_rebuilt_index(paths, connection)
         finally:
@@ -207,7 +208,7 @@ def _rebuild_index(paths, path, bindings):
         temporary.unlink(missing_ok=True)
     if path.is_symlink():
         raise DataCorruptionError('runtime_archive_index_symlink')
-    connection = sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.01)
+    connection = open_budgeted_sqlite(path, path.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.01)
     if published:
         logger.warning('GATEWAY_ARCHIVE_INDEX_REBUILT root=%s rows=%s', paths.root, rows)
     return connection
@@ -216,6 +217,7 @@ def _rebuild_index(paths, path, bindings):
 # LLM: 索引正常时保持原SQLite权威；仅维护写者可从真实冷目录重建，marker-only仍失败关闭。
 # 函数用途: 打开运行时归档索引，或为维护写者创建/重建它。
 def _index(paths, *, writable=False):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     archive = paths.root / 'archive'
     if archive.is_symlink():
         raise DataCorruptionError('runtime_archive_symlink')
@@ -247,7 +249,7 @@ def _index(paths, *, writable=False):
             return None
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(fd)
-    connection = sqlite3.connect(str(path) if writable else path.absolute().as_uri() + '?mode=ro',
+    connection = open_budgeted_sqlite(path, str(path) if writable else path.absolute().as_uri() + '?mode=ro',
                                  uri=not writable, timeout=0.01)
     if writable:
         connection.execute('CREATE TABLE IF NOT EXISTS files(directory TEXT, name TEXT, month TEXT, digest TEXT, PRIMARY KEY(directory,name))')

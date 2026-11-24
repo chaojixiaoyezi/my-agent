@@ -145,6 +145,7 @@ class CollaborationHistoryIndex:
     def _read_handoffs(self):
         # 只读连接不参与修复，不创建锁文件，忙立即报告覆盖不可用。
         # SQLite 的 POSIX 文件锁与同进程额外 FD 共存，沿用写侧线程门防止并行 close。
+        from ..io.sqlite_pool import open_budgeted_sqlite
         handle = path_thread_lock(self.root / ".history-access")
         if not handle.lock.acquire(blocking=False):
             raise HandoffCoverageError("索引正提交")
@@ -161,7 +162,7 @@ class CollaborationHistoryIndex:
                 pinned = [(self.path, opened)]
                 _verify_files(self.root, root, pinned)
                 uri = self.path.absolute().as_uri() + "?mode=ro"
-                db = sqlite3.connect(uri, uri=True, timeout=0)
+                db = open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)
                 resources.callback(db.close)
                 db.execute("BEGIN")
                 yield db
@@ -259,6 +260,7 @@ class CollaborationHistoryIndex:
     # 函数用途: 提供一次原子事务，拒绝索引、sidecar 或父目录身份被替换。
     @contextmanager
     def connect(self):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         with locked_json_path(self.root / ".history-access"):
             if not nofollow_fs._supports_dir_fd():
                 with self._connect_portable() as db:
@@ -280,7 +282,7 @@ class CollaborationHistoryIndex:
                     os.fchmod(descriptor, 0o600)
                     pinned.append((path, descriptor))
                 _verify_files(self.root, root_fd, pinned)
-                db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+                db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
                 try:
                     db.execute("PRAGMA foreign_keys=ON")
                     _verify_files(self.root, root_fd, pinned)
@@ -298,6 +300,7 @@ class CollaborationHistoryIndex:
     # 函数用途: 为无dir_fd平台保留外键、提交、回滚与连接关闭合同。
     @contextmanager
     def _connect_portable(self):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         root_info = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
         pinned = []
         for suffix in ("-journal", "-wal", "-shm", ""):
@@ -315,7 +318,7 @@ class CollaborationHistoryIndex:
             finally:
                 os.close(descriptor)
         _verify_files(self.root, root_info, pinned)
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+        db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
         try:
             db.execute("PRAGMA foreign_keys=ON")
             _verify_files(self.root, root_info, pinned)

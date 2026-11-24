@@ -205,7 +205,7 @@ def _message_execution_links(service, messages, thread, actor):
     index = storage.root / '.guidance-pending.sqlite3'
     if inputs and index.is_file():
         try:
-            with closing(connect_projection_sqlite(index, read_only=True, timeout=0.1)) as conn:
+            with closing(connect_projection_sqlite(index, read_only=True, timeout=0.1, budgeted=True)) as conn:
                 conn.row_factory = sqlite3.Row
                 marks = ','.join('?' for _ in inputs)
                 indexed = conn.execute('SELECT id,dedupe AS dedupe_key FROM entries WHERE id IN (' + marks + ')',

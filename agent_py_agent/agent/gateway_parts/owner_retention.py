@@ -370,6 +370,7 @@ def _prepare_rebuild_progress(connection, fingerprint, sequence):
 
 def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=None, rebuild_budget=None):
     """原维护锁内重建 locator。新分区从可复验的草稿游标恢复，只发表完整定位覆盖。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
     manifest = _read_receipt_manifest(paths)
     require_schema_generation(manifest)
     sequence, count = manifest.get('next_seq'), manifest.get('segment_count')
@@ -386,7 +387,7 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
     retain_draft = False
     publish_legacy_witness = False
     try:
-        connection = sqlite3.connect(temporary, timeout=0.05)
+        connection = open_budgeted_sqlite(temporary, timeout=0.05)
         try:
             with connection:
                 connection.execute(_RECEIPT_TABLE_SQL)
@@ -492,6 +493,7 @@ def _quarantine_receipt_index(paths, index, expected_identity):
 # LLM: 正常读不取维护锁；缺库/缺schema时非阻塞竞选，锁内重核，写者必须已持同一维护锁。
 # 函数用途: 打开同一Gateway归档索引，必要时从已提交段一次性恢复定位投影。
 def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=None):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     if not writable:
         raise ValueError("gateway receipt index maintenance requires write authority")
     connection = None
@@ -504,7 +506,7 @@ def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=N
         info = index.lstat()
         identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
         try:
-            connection = sqlite3.connect(index.absolute().as_uri() + '?mode=rw',
+            connection = open_budgeted_sqlite(index, index.absolute().as_uri() + '?mode=rw',
                                          uri=True, timeout=0.05)
             columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
         except sqlite3.DatabaseError as error:
@@ -518,7 +520,7 @@ def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=N
             # 先完整核验并构建规范分段投影，再隔离坏库并发表；重建失败不动原坏证据。
             _rebuild_receipt_index(paths, index, corrupt_identity=identity, staging_time=staging_time,
                                    rebuild_budget=rebuild_budget)
-            return sqlite3.connect(index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
+            return open_budgeted_sqlite(index, index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
         except BaseException:
             if connection is not None:
                 connection.close()
@@ -533,11 +535,11 @@ def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=N
         connection.close()
     if (index.parent / 'receipts-manifest.json').exists():
         _rebuild_receipt_index(paths, index, staging_time=staging_time, rebuild_budget=rebuild_budget)
-        return sqlite3.connect(index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
+        return open_budgeted_sqlite(index, index.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.05)
     if not index.exists():
         descriptor = os.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(descriptor)
-    connection = sqlite3.connect(str(index), timeout=0.05)
+    connection = open_budgeted_sqlite(index, str(index), timeout=0.05)
     connection.execute(_RECEIPT_TABLE_SQL)
     return connection
 

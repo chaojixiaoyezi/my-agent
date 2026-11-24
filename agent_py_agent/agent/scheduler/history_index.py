@@ -165,6 +165,7 @@ class SchedulerHistoryIndex:
     # LLM: 只读查询不能建缺库、迁移或修改源；写者由同一history文件锁串行。
     # 函数用途: 打开并由调用者关闭一个原生SQLite连接。
     def _connect(self, *, read_only=False):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         try:
             info = self.path.lstat()
         except FileNotFoundError:
@@ -175,7 +176,7 @@ class SchedulerHistoryIndex:
             info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("invalid history index file")
-        conn = sqlite3.connect(self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True, timeout=5)
+        conn = open_budgeted_sqlite(self.path, self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
         return conn
 

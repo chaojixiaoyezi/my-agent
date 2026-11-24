@@ -81,6 +81,7 @@ def retired_tool_output(root: Path, path: Path, record: Mapping) -> bool:
 # LLM: 只选现存真实DB，所有父级及WAL/SHM拒绝链接；只读连接不初始化schema，未知或失败不能变成终态。
 # 函数用途: 批量读取候选attempt的权威状态和结束时间。
 def _attempt_states(owner_home: Path, attempt_ids: set[str]) -> dict[str, tuple[str, float]] | None:
+    from ..io.sqlite_pool import open_budgeted_sqlite
     from ..runtime_db.schema import runtime_db_path
 
     try:
@@ -99,7 +100,7 @@ def _attempt_states(owner_home: Path, attempt_ids: set[str]) -> dict[str, tuple[
             raise ValueError('unsafe runtime sidecar')
         uri = sqlite_readonly_probe_uri(db)
         result = {}
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
+        with closing(open_budgeted_sqlite(db, uri, uri=True, timeout=0.05)) as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
             ids = sorted(attempt_ids)

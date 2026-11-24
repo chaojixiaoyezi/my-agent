@@ -130,8 +130,9 @@ def signal_responsibility_guard(storage: ConversationStorage, signal: WakeSignal
 # LLM: ro/rw均禁止SQLite自动创建；query只读，不建表、不修账、不写journal。阻塞调用（含只读报告）等在途定位写最多5秒，非阻塞立即报忙。
 # 函数用途: 打开已存在的派生定位库，调用方负责关闭连接。
 def _task_index_connection(storage: ConversationStorage, *, writable: bool = False, blocking: bool = True):
+    from ..io.sqlite_pool import open_budgeted_sqlite
     mode = "rw" if writable else "ro"
-    return sqlite3.connect(storage.wake_task_index_path.resolve().as_uri() + "?mode=" + mode,
+    return open_budgeted_sqlite(storage.wake_task_index_path, storage.wake_task_index_path.resolve().as_uri() + "?mode=" + mode,
         uri=True, timeout=5.0 if blocking else 0)
 
 
@@ -181,6 +182,8 @@ def initialize_task_responsibility_index(storage: ConversationStorage) -> None:
 def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> None:
     import tempfile
 
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
     with (_publication_guard(storage.root, blocking=blocking),
           _task_index_guard(storage, exclusive=True, blocking=blocking)):
         coverage = _task_index_coverage(storage, blocking=blocking)
@@ -193,7 +196,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
             os.close(descriptor)
             temporary = Path(name)
             try:
-                with closing(sqlite3.connect(temporary)) as connection, connection:
+                with closing(open_budgeted_sqlite(temporary)) as connection, connection:
                     _create_task_index(connection, "complete")
                 os.replace(temporary, storage.wake_task_index_path)
             except BaseException:
@@ -642,13 +645,15 @@ def rebuild_task_responsibility_index(storage: ConversationStorage) -> None:
 def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
     import tempfile
 
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
     descriptor, name = tempfile.mkstemp(prefix=".task-responsibility-", suffix=".sqlite3", dir=storage.wake_queue_dir)
     os.close(descriptor)
     temporary = Path(name)
     try:
-        with closing(sqlite3.connect(temporary)) as connection, connection:
+        with closing(open_budgeted_sqlite(temporary)) as connection, connection:
             _create_task_index(connection, "unknown")
-        with closing(sqlite3.connect(temporary)) as connection, connection:
+        with closing(open_budgeted_sqlite(temporary)) as connection, connection:
             for signal, receipt_required in _task_projection_sources(storage):
                 connection.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
                     (*session_task_identity(signal), signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(receipt_required)))

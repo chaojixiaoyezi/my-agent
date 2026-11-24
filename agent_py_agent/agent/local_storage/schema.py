@@ -648,9 +648,10 @@ class LocalStoreSchemaMixin:
     # LLM: 调用方已在原末window；无F1 factory/cache/batch，只有原WAL/foreign_keys和零等待参数。
     # 函数用途: 创建C的一条独立短连接，设置失败也关闭本次已打开FD。
     def _connect_coordinator(self):
+        from ..io.sqlite_pool import open_budgeted_sqlite
         _private_sqlite_files(self.db_path, create=True)
         fresh = os.stat(self.db_path).st_size == 0
-        conn = sqlite3.connect(self.db_path, timeout=0.0)
+        conn = open_budgeted_sqlite(self.db_path, timeout=0.0)
         primary = None
         try:
             conn.row_factory = sqlite3.Row
