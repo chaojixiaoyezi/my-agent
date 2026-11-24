@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1836,
+  "count": 1837,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10650,6 +10650,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "补收口宽限下限（秒）：只处理尝试结束超过该时长的记录，避免和刚结束、正在收口的回合抢。"
+    },
+    {
+      "name": "_TREE_ROWS_ESTIMATE",
+      "file": "agent_py_agent/agent/runtime_db/task_tree_retention.py",
+      "value": 6,
+      "unit": "",
+      "category": "其它",
+      "description": "一棵树的典型行数（tasks 1 + TaskRun 1 + run 1–2 + attempt 1–2 + 代数 1）：每片按它把条数预算折成驱动行数。"
     },
     {
       "name": "TOOL_RESULT_BLOB_GRACE_SECONDS",

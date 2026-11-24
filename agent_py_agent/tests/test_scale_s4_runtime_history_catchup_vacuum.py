@@ -231,7 +231,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     clock = SimpleNamespace(monotonic=time.monotonic)
     monkeypatch.setattr(storage_lanes, "time", clock)
     calls = []
-    logical = 4  # 瘦身、事件、S2-6 删除合同、模型记录各一个逻辑批次。
+    logical = 6  # 瘦身、事件、S2-6 删除合同、模型记录、S2-6b 任务树与墓碑过期各一个逻辑批次。
 
     def commit(operation):
         calls.append(True)
@@ -266,7 +266,8 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     result = retention.maintain_runtime_history_lane(_request(home, cursor=deferred["cursor"], commit=resume))
     assert result["slimmed"] == result["deleted_events"] == result["deleted_llm_records"] == 0
     assert result["complete"] and result["freed_bytes"] > 0
-    assert len(resumed_calls) == logical + 1
+    # 任务树与墓碑过期已在上一片走完整轮，一个维护周期内不进写门（S2-6b）；其余四个逻辑批次加一次页回收。
+    assert len(resumed_calls) == logical - 2 + 1
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] < maintenance.LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
     assert repo.db_path.stat().st_size < before
 
@@ -286,7 +287,9 @@ def test_idle_small_database_adds_no_physical_write(database):
 
             result = retention.maintain_runtime_history_lane(_request(home, commit=commit, cursor=cursor))
             assert result["items"] == 0 and result.get("freed_bytes", 0) == 0
-            assert len(commits) <= 4  # 仅有四个逻辑批次（含 S2-6 删除合同），没有额外页维护提交。
+            # 仅有四个逻辑批次（含 S2-6 删除合同），没有额外页维护提交；S2-6b 的任务树与墓碑过期已在首片
+            #   走完整轮，一个维护周期内不进写门。
+            assert len(commits) <= 4
             assert repo.db_path.stat().st_size == before
             if result["complete"]:
                 assert "deferred_reason" not in result and len(commits) == 4
@@ -309,7 +312,8 @@ def test_protected_vacuum_backlog_never_enters_write_gate(database, reason):
     elif reason == "maintenance_disabled":
         policy = replace(policy, maintenance_enabled=False)
     elif reason == "categories_disabled":
-        policy = replace(policy, tool_output_days_after_terminal=0, audit_days=0)
+        # completed_task_days 启用 S2-6b 的任务树与墓碑过期窗口，一并关闭。
+        policy = replace(policy, tool_output_days_after_terminal=0, audit_days=0, completed_task_days=0)
     home.owner_retention_json.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
     before = (repo.db_path.stat().st_size, conn.execute("PRAGMA freelist_count").fetchone()[0])
 
@@ -361,11 +365,12 @@ def test_legacy_coordinator_never_converts_or_adds_a_vacuum_commit(legacy_databa
         commits.append(True)
         return operation()
 
-    # 四个逻辑批次各分 2 条：瘦身、事件、S2-6 删除合同（只有表尾一行，保留）、模型记录。
-    result = retention.maintain_runtime_history_lane(_request(home, items=8, commit=commit))
+    # 六个逻辑批次各分至少 2 条：瘦身、事件、S2-6 删除合同（只有表尾一行，保留）、模型记录、
+    #   S2-6b 任务树与墓碑过期（本库没有任务行与墓碑）。
+    result = retention.maintain_runtime_history_lane(_request(home, items=12, commit=commit))
     assert result["complete"] and result["items"] == 4
     assert all(result[key] == 1 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
-    assert len(commits) == 4
+    assert len(commits) == 6
     with repo._runtime_connection() as observer:
         assert observer.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     assert result.get("freed_bytes", 0) == 0

@@ -77,7 +77,7 @@ def _finish_physical_retention(request, receipt):
     from agent_py_agent.agent.memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
     assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "tool_operations_retire": 0,
-                                 "llm_call_records": ""}
+                                 "task_trees_retire": 0, "tool_operation_tombstones": 0, "llm_call_records": ""}
     for _ in range(32):
         if receipt["complete"]:
             return receipt
@@ -491,12 +491,15 @@ def test_lane_uses_v2_policy_separate_cutoffs_and_owner_under_write_gate(databas
     request = _request(home, now=now, commit=commit)
     receipt = retention.maintain_runtime_history_lane(request)
     # S2-6 的删除合同是第四步：首片是影子周期，读完两行工具操作、不删。
-    assert len(commits) == 4
+    # S2-6b 的任务树与墓碑过期是第五、六步，同样各借一次写门；本库无任务行、无墓碑，不增读取条数。
+    assert len(commits) == 6
     assert receipt["slimmed"] == receipt["deleted_events"] == receipt["deleted_llm_records"] == 1
     assert receipt["retire_candidates"] == receipt["retired_tool_operations"] == 0
+    assert receipt["task_tree_candidates"] == receipt["retired_task_trees"] == 0
+    assert receipt["tombstone_candidates"] == receipt["expired_tombstones"] == 0
     assert receipt["items"] == 7 and receipt["bytes"] > 0
     assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "tool_operations_retire": 0,
-                                 "llm_call_records": ""}
+                                 "task_trees_retire": 0, "tool_operation_tombstones": 0, "llm_call_records": ""}
     finished = _finish_physical_retention(request, receipt)
     assert finished["complete"] and finished["cursor"] == receipt["cursor"]
     assert {row[0] for row in conn.execute("SELECT record_id FROM llm_call_records")} == {"recent-llm", "other-owner"}
@@ -512,7 +515,9 @@ def test_disabled_policy_days_do_not_run_steps(database, monkeypatch, days):
     _event(conn, "event")
     _llm(conn, "llm", owner=home.owner_id)
     conn.commit()
-    policy = replace(MemoryRetentionPolicy(), tool_output_days_after_terminal=days, audit_days=days)
+    # S2-6b 的任务树与墓碑过期窗口由 completed_task_days 启用，关闭它同样不进写门。
+    policy = replace(MemoryRetentionPolicy(), tool_output_days_after_terminal=days, audit_days=days,
+                     completed_task_days=days)
     if days == 0:
         home.owner_retention_json.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
     else:
@@ -818,9 +823,11 @@ def test_repeated_lane_success_and_sql_error_release_all_descriptors(database, r
 
     def exercise():
         expire_first_vacuum()
-        request = _request(home, items=8)
+        # 通道共六步（S2-6b 起），首轮每步限额为剩余条数除以剩余步数；18 条让各读两行的前三步限额都不少于 3，
+        # 首轮即读到尽头、确认完成，逻辑裁剪一片完成，不依赖 25ms 续轮时间。
+        request = _request(home, items=18)
         result = retention.maintain_runtime_history_lane(request)
-        assert result["items"] <= 8
+        assert result["items"] <= 18
         assert result["cursor"]["tool_operations"] == result["cursor"]["runtime_events"] == 0
         assert _finish_physical_retention(request, result)["complete"]
         conn.execute("CREATE TRIGGER reject_lane_cursor BEFORE INSERT ON metadata "

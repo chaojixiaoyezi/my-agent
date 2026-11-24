@@ -412,6 +412,32 @@ def _retire_digest(operation_ids) -> int:
                for identity in operation_ids) % (1 << 64)
 
 
+# LLM: 影子/删除周期的记账（S2-6 起，S2-6b 的任务树与墓碑步骤共用）：周期报告记模式、行数、与顺序无关的集合摘要和
+#   保留/未知的原因计数；一轮完整走完时写成"上一周期"报告并清空进行中的周期，影子周期走完即切到删除模式。
+# 函数用途: 把本片的判定结果累加进 metadata 里的周期报告。keys 依次是模式、进行中周期、上一周期三个 metadata 键。
+def _advance_retire_cycle(conn, *, keys, mode, retired, verdicts, complete, now) -> None:
+    mode_key, cycle_key, last_cycle_key = keys
+    try:
+        cycle = json.loads(_history_meta(conn, cycle_key) or "{}")
+    except ValueError:
+        cycle = {}
+    if not isinstance(cycle, dict) or cycle.get("mode") != mode:
+        cycle = {"mode": mode, "started_at": now, "rows": 0, "digest": 0, "keep": {}, "unknown": {}}
+    cycle["rows"] += len(retired)
+    cycle["digest"] = (int(cycle["digest"]) + _retire_digest(retired)) % (1 << 64)
+    for state, reason in verdicts:
+        if state != "deletable":
+            cycle[state][reason] = cycle[state].get(reason, 0) + 1
+    if complete:
+        cycle["completed_at"] = now
+        _save_history_meta(conn, last_cycle_key, json.dumps(cycle, sort_keys=True))
+        _save_history_meta(conn, cycle_key, "{}")
+        if mode != "enforce":
+            _save_history_meta(conn, mode_key, "enforce")
+    else:
+        _save_history_meta(conn, cycle_key, json.dumps(cycle, sort_keys=True))
+
+
 # LLM: S2-6：先跑一遍影子周期（只沿 rowid 单调前沿判定一次、只记账不删），完整跑完后才切到删除模式。
 #   影子周期与随后的第一个删除周期在静止数据上给出同一组行（数量与集合摘要都记在 metadata 的周期报告里）。
 #   删除模式沿瘦身同款的老化窗口加单调前沿扫描，近期或暂受保护的行在之后的轮次复判；删除时同一事务写墓碑
@@ -470,25 +496,8 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         else:
             retired = [row[1] for row in deletable]
             _save_history_cursor(conn, _RETIRE_SHADOW_CURSOR, cursor)
-        try:
-            cycle = json.loads(_history_meta(conn, _RETIRE_CYCLE_KEY) or "{}")
-        except ValueError:
-            cycle = {}
-        if not isinstance(cycle, dict) or cycle.get("mode") != mode:
-            cycle = {"mode": mode, "started_at": now, "rows": 0, "digest": 0, "keep": {}, "unknown": {}}
-        cycle["rows"] += len(retired)
-        cycle["digest"] = (int(cycle["digest"]) + _retire_digest(retired)) % (1 << 64)
-        for state, reason in verdicts.values():
-            if state != "deletable":
-                cycle[state][reason] = cycle[state].get(reason, 0) + 1
-        if complete:
-            cycle["completed_at"] = now
-            _save_history_meta(conn, _RETIRE_LAST_CYCLE_KEY, json.dumps(cycle, sort_keys=True))
-            _save_history_meta(conn, _RETIRE_CYCLE_KEY, "{}")
-            if mode != "enforce":
-                _save_history_meta(conn, _RETIRE_MODE_KEY, "enforce")
-        else:
-            _save_history_meta(conn, _RETIRE_CYCLE_KEY, json.dumps(cycle, sort_keys=True))
+        _advance_retire_cycle(conn, keys=(_RETIRE_MODE_KEY, _RETIRE_CYCLE_KEY, _RETIRE_LAST_CYCLE_KEY), mode=mode,
+                              retired=retired, verdicts=verdicts.values(), complete=complete, now=now)
         result = {"cursor": cursor, "complete": complete, "items": items, "bytes": 0}
         result["retired_tool_operations" if mode == "enforce" else "retire_candidates"] = len(retired)
         return result
@@ -612,6 +621,11 @@ def maintain_runtime_history_lane(request) -> dict:
     )
     from .repository import RuntimeRepository
     from .schema import runtime_db_path
+    from .task_tree_retention import (
+        expire_tool_operation_tombstones_step,
+        idle_retirement_steps,
+        retire_terminal_task_trees_step,
+    )
 
     receipt = {"cursor": {}, "complete": True, "items": 0, "bytes": 0}
     db_path = runtime_db_path(Path(request.home.owner_home_dir))
@@ -629,12 +643,20 @@ def maintain_runtime_history_lane(request) -> dict:
     if policy.legal_hold or not policy.maintenance_enabled:
         receipt["deferred_reason"] = "legal_hold" if policy.legal_hold else "maintenance_disabled"
         return receipt
-    receipt.update(slimmed=0, deleted_events=0, deleted_llm_records=0, retired_tool_operations=0, retire_candidates=0)
-    # S2-6：终态工具操作的删除合同排在事件之后（事件 → 工具操作），窗口复用 audit_days。
+    receipt.update(slimmed=0, deleted_events=0, deleted_llm_records=0, retired_tool_operations=0, retire_candidates=0,
+                   retired_task_trees=0, task_tree_candidates=0, expired_tombstones=0, tombstone_candidates=0)
+    # S2-6b：任务树窗口排在所有回读运行时事实的文件侧清理之后（任务、会话、回收站、两个维护周期）；
+    #   completed_task_days 为 0（永久保留任务）时不删树，墓碑过期沿用同一窗口。
+    tree_days = (max(policy.completed_task_days, policy.conversation_days) + policy.trash_days
+                 + 2 * policy.maintenance_interval_seconds / 86400) if policy.completed_task_days > 0 else 0
+    # S2-6：终态工具操作的删除合同排在事件之后（事件 → 工具操作），窗口复用 audit_days；S2-6b 的任务树随后
+    #   （要求树下的事件与工具操作已删完），墓碑过期最后。
     steps = [("tool_operations", policy.tool_output_days_after_terminal, slim_terminal_tool_outcomes_step),
              ("runtime_events", policy.audit_days, prune_terminal_runtime_events_step),
              ("tool_operations_retire", policy.audit_days, retire_terminal_tool_operations_step),
-             ("llm_call_records", policy.audit_days, prune_llm_call_records_step)]
+             ("llm_call_records", policy.audit_days, prune_llm_call_records_step),
+             ("task_trees_retire", tree_days, retire_terminal_task_trees_step),
+             ("tool_operation_tombstones", tree_days, expire_tool_operation_tombstones_step)]
     # S2-5：外置过结果的 owner 才有 blob 目录；清扫排在最后，跟随结果瘦身或删除的窗口启用。
     sweeping = tool_result_blob_root(request.home.owner_home_dir).is_dir()
     if sweeping:
@@ -647,12 +669,19 @@ def maintain_runtime_history_lane(request) -> dict:
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
-        for table in ("tool_operations", "runtime_events", "tool_operations_retire",
-                      *(("tool_result_blobs",) if sweeping else ())):
+        for table in ("tool_operations", "runtime_events", "tool_operations_retire", "task_trees_retire",
+                      "tool_operation_tombstones", *(("tool_result_blobs",) if sweeping else ())):
             receipt["cursor"][table] = _history_cursor(conn, table)
+        idle = idle_retirement_steps(conn, now=request.now, interval=policy.maintenance_interval_seconds)
     receipt["cursor"].setdefault("llm_call_records", "")
     # 按任务的 legal hold 由各步骤逐行排除（S2-6）；整体 hold 已在上面整片拒绝。
     held = tuple(policy.legal_hold_task_ids)
+    # S2-6b：任务树与墓碑过期整轮走完后一个维护周期内不进写门；有按任务的 hold 时墓碑过期整步不动，也不进。
+    if held:
+        idle.add("tool_operation_tombstones")
+    steps = [(table, days, step) for table, days, step in steps if table not in idle]
+    if not steps:
+        return receipt
     allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
     if allowance > RETENTION_SCAN_SLICE_ENTRIES:
         allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)
@@ -672,9 +701,9 @@ def maintain_runtime_history_lane(request) -> dict:
                 kwargs = {"held_task_ids": held}
                 if table == "llm_call_records":
                     kwargs["owner_id"] = request.home.owner_id
-                elif table == "tool_operations_retire":
+                elif table in ("tool_operations_retire", "tool_operation_tombstones"):
                     kwargs["now"] = request.now
-                elif table == "tool_result_blobs":
+                elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
@@ -689,7 +718,8 @@ def maintain_runtime_history_lane(request) -> dict:
             pending.append((table, days, step))
         remaining -= result.get("items", 0)
         for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs"):
+                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
+                    "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
             if key in receipt:
                 receipt[key] += result.get(key, 0)
     for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
@@ -713,7 +743,8 @@ def maintain_runtime_history_lane(request) -> dict:
             if not result.get("complete", True):
                 next_pending.append((table, days, step))
             for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs"):
+                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
+                    "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
                 if key in receipt:
                     receipt[key] += result.get(key, 0)
         pending = next_pending

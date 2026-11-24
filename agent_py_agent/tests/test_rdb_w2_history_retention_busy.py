@@ -197,21 +197,22 @@ def test_catchup_busy_retains_all_pending_tables_and_their_committed_cursors(dat
 
     def commit(operation):
         calls.append(operation)
-        # S2-6 起首轮四个类别（瘦身、事件、删除合同、模型记录）各 2 条；第 5 次写门是追赶轮的首个调用。
-        if len(calls) == 5:
+        # S2-6b 起首轮六个类别（瘦身、事件、删除合同、模型记录、任务树、墓碑过期），12 条让前三类各 2 条；
+        #   第 7 次写门是追赶轮的首个调用。
+        if len(calls) == 7:
             raise _error(sqlite3.SQLITE_LOCKED)
         return operation()
 
-    result = retention.maintain_runtime_history_lane(_request(home, items=8, deadline=1, commit=commit))
+    result = retention.maintain_runtime_history_lane(_request(home, items=12, deadline=1, commit=commit))
     storage_lanes.validate_lane_receipt(result)
-    assert len(calls) == 5 and not clock.sleeps
+    assert len(calls) == 7 and not clock.sleeps
     assert result["complete"] is False and result["deferred_reason"] == "busy"
     assert result["slimmed"] == result["deleted_events"] == 2
     assert result["cursor"]["tool_operations"] == result["cursor"]["runtime_events"] == 2
     persisted = dict(_cursors(conn))
     assert persisted["history_retention_cursor:tool_operations"] == "2"
     assert persisted["history_retention_cursor:runtime_events"] == "2"
-    resumed = retention.maintain_runtime_history_lane(_request(home, items=8, deadline=1))
+    resumed = retention.maintain_runtime_history_lane(_request(home, items=12, deadline=1))
     assert resumed["slimmed"] == resumed["deleted_events"] == 1
     assert conn.execute("SELECT count(*) FROM runtime_events").fetchone()[0] == 0
 
@@ -240,21 +241,22 @@ def test_catchup_retry_uses_capped_budget_and_keeps_step_closure_values(database
         calls.append(operation)
         gate.held = True
         try:
-            # 首轮四个类别各一次写门（S2-6），第 5 次是追赶轮的首个调用。
-            if len(calls) == 5:
+            # 首轮六个类别各一次写门（S2-6b），第 7 次是追赶轮的首个调用。
+            if len(calls) == 7:
                 raise _error(sqlite3.SQLITE_BUSY)
             return operation()
         finally:
             gate.held = False
 
-    result = retention.maintain_runtime_history_lane(_request(home, items=8, deadline=1, commit=commit))
+    result = retention.maintain_runtime_history_lane(_request(home, items=12, deadline=1, commit=commit))
     assert result["slimmed"] == result["deleted_events"] == 3
     assert len(clock.sleeps) == 1
     assert clock.sleeps[0] <= storage_lanes.STORAGE_LANE_SLICE_MS / 1000
+    # 首轮读 6 条（瘦身、事件、删除合同各 2）；追赶轮限额按剩余条数除以待续类别数：6//3=2，瘦身读到 1 条后 5//3=1。
     assert steps[:4] == [
         ("tool_operations", 2, (200 - 30) * 86400),
         ("runtime_events", 2, (200 - 180) * 86400),
-        ("tool_operations", 1, (200 - 30) * 86400),
+        ("tool_operations", 2, (200 - 30) * 86400),
         ("runtime_events", 1, (200 - 180) * 86400),
     ]
 
