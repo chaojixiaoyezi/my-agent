@@ -947,6 +947,7 @@ class RuntimeSchemaMixin:
         conn = guarded_runtime_connect(
             self.db_path,
             lambda: sqlite3.connect(address, timeout=timeout, uri=read_only or existing_only, factory=factory),
+            admission_wait_seconds=0.0 if existing_only else None,
         )
         conn.row_factory = sqlite3.Row
         if not read_only:

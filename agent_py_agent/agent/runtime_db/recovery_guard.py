@@ -293,14 +293,23 @@ def _records():
 
 def guarded_runtime_connect(
     path, connect, *, readonly_parent_fd=None, readonly_reservation=None, generation_present=True,
+    admission_wait_seconds=None,
 ):
-    """在打开代次门和物理库前预约，并随原连接关闭证明归还。"""
-    from ..io.sqlite_pool import reserve_sqlite_connection
+    """在打开代次门和物理库前预约，并随原连接关闭证明归还。
+
+    S3-4：普通车道容量不足时在取代次门之前有界等待（默认上限 SQLITE_POOLED_CAPACITY_WAIT_SECONDS）；
+    admission_wait_seconds=0 的调用方（如不许等锁的 existing_only 打开）保持立即判定。
+    """
+    from ..io.sqlite_pool import (
+        SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
+        reserve_sqlite_connection_waiting,
+    )
 
     readonly = readonly_reservation is not None
     if not generation_present and not readonly:
         raise ValueError("only an existing read-only projection may lack a generation sidecar")
-    capacity = readonly_reservation() if readonly else reserve_sqlite_connection(_path(path))
+    wait = SQLITE_POOLED_CAPACITY_WAIT_SECONDS if admission_wait_seconds is None else admission_wait_seconds
+    capacity = readonly_reservation() if readonly else reserve_sqlite_connection_waiting(_path(path), wait_seconds=wait)
     try:
         guard = (runtime_db_generation_guard(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
@@ -355,6 +364,21 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
     with _HELD_LOCK:
         _HELD_CONNECTIONS[(record["pid"], id(conn))] = record
     return conn
+
+
+# LLM: 只看本线程登记、正借出（非 idle）的物理连接；已关闭的连接读 in_transaction 会抛 ProgrammingError，跳过。
+# 函数用途: 判断当前线程是否借出着处在事务中的运行库/作用域连接（S3-4：事务内不进入容量等待）。
+def thread_holds_runtime_transaction() -> bool:
+    by_id, _ = _records()
+    for record in tuple(by_id.values()):
+        if record["idle"]:
+            continue
+        try:
+            if sqlite3.Connection.in_transaction.__get__(record["conn"]):
+                return True
+        except sqlite3.ProgrammingError:
+            continue
+    return False
 
 
 def offer_runtime_connection_cache(conn) -> bool:

@@ -174,6 +174,9 @@ def db_kind(path: object) -> str:
 SQLITE_WAIT = ShardedHistogram("sqlite_wait")
 # SQLite 写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），标签为库文件名。
 SQLITE_WRITE_WAIT = ShardedHistogram("sqlite_write_wait")
+# SQLite 连接准入（S3-4）：attempt_refused:<原因> 按次计；排队后 waited_admitted / waited_refused；
+#   事务内跳过等待 skipped_in_transaction；事务内仍进入等待 wait_in_transaction（断言，应恒为 0）。
+SQLITE_ADMISSION = ShardedCounter("sqlite_admission")
 # 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / idle（一拍里没有任何连接就绪）。
 PARKED_WAKES = ShardedCounter("http_parked_wakes")
 # 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。

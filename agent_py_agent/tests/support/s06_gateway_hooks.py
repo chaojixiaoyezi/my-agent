@@ -4,8 +4,9 @@
 - 按 MY_AGENT_S06_FILLER_FDS 抬高软限并占住低编号 FD，使之后接受的 socket 编号 ≥1024（样例④）；
 - 按 MY_AGENT_S06_CONTROL_DIR 启动一个后台线程：测试在 hold 文件里写入隔离宿主下的 glob，钩子把匹配库的
   普通车道额度预约到满（只预约容量，不开物理连接），写 held。占满期间其它调用方照常收到真实拒绝；第一次落在
-  “工具前账本求值”上的拒绝交给调用方后立即归还全部额度（一次性），让回退结果能落库并回送模型；测试写 release
-  也会归还。归还后写 refused.json（占满期间每次拒绝的原因与调用栈尾）和 released（样例③）。
+  “工具前账本求值”上的拒绝之后再占满一个准入等待上限（S3-4：普通车道先有界等待再拒绝）加余量，拒绝真正交到
+  调用方手里后归还全部额度（一次性），让回退结果能落库并回送模型；测试写 release 也会归还。归还后写
+  refused.json（占满期间每次拒绝的原因与调用栈尾）和 released（样例③）。
 - 按 MY_AGENT_S06_CAPACITY_PROBE 安装修正后的 B5 容量拒绝探针（capacity_refusal_probe），结果写到该路径。
 然后照原样运行 `python -m agent_py_agent`。
 """
@@ -23,6 +24,8 @@ from pathlib import Path
 _POLL_SECONDS = 0.05
 # 工具前账本求值所在的生产函数名（tool_call_runtime 调 write_boundary_with_runtime_ledger）。
 _PRE_TOOL_LEDGER_FRAME = "write_boundary_with_runtime_ledger"
+# 准入等待到期之后再多占的余量（秒），保证拒绝已交给调用方再归还。
+_RELEASE_MARGIN_SECONDS = 0.3
 
 
 def _fill_fds(target: int) -> list[int]:
@@ -49,10 +52,13 @@ def _hold_local_databases(control: Path) -> None:
     ledger = sqlite_pool._CAPACITY
     original = ledger.reserve
     lock = threading.Lock()
-    state = {"armed": False, "held": set(), "tickets": [], "refused": []}
+    state = {"armed": False, "held": set(), "tickets": [], "refused": [], "releasing": False, "released": False}
 
     def release(reason):
         with lock:
+            if state["released"]:
+                return
+            state["released"] = True
             tickets, state["tickets"], state["armed"] = state["tickets"], [], False
             refused = list(state["refused"])
         for ticket in tickets:
@@ -67,8 +73,13 @@ def _hold_local_databases(control: Path) -> None:
             pre_tool = _PRE_TOOL_LEDGER_FRAME in frames
             with lock:
                 state["refused"].append({"reason": refusal, "pre_tool_ledger": pre_tool, "frames": frames[-12:]})
-            if pre_tool:
-                release("pre_tool_ledger")
+                schedule = pre_tool and not state["releasing"]
+                state["releasing"] = state["releasing"] or pre_tool
+            if schedule:
+                timer = threading.Timer(sqlite_pool.SQLITE_POOLED_CAPACITY_WAIT_SECONDS + _RELEASE_MARGIN_SECONDS,
+                                        release, ("pre_tool_ledger",))
+                timer.daemon = True
+                timer.start()
         return refusal
 
     ledger.reserve = reserve

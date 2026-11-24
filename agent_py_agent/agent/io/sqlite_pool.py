@@ -41,6 +41,8 @@ _EXTERNAL_POOLS = WeakSet()
 _ACTIVE_EXTERNAL_POOLS = set()
 _EXTERNAL_IDLE_CLOCK = None
 _EXTERNAL_IDLE_TICKET = None
+# S3-4：本线程正借出的池写连接层数（BEGIN IMMEDIATE 之后到归还之前），供“事务内不等待”判定。
+_POOLED_WRITE_DEPTH = threading.local()
 
 
 # LLM: S3-6：生效上限 = max(常数, 容量画像派生值)，常数即现值下限（总方案 §2.2 规则 2）。默认全 0：没有 apply 的进程
@@ -380,11 +382,12 @@ class _CapacityLedger:
     #   是就进入；不是就清零，再查一次取消（清零前到达的取消靠持久的中断/取消标志看见，之后到达的会重新置位），
     #   然后按原 deadline 的剩余时间重等；超时仍按原拒绝退出。
     # 函数用途: 等到自己成为该键 FIFO 的队头；超时抛出原拒绝，可取消时取消即抛出。
-    def _wait_for_head(self, queue, ready, deadline, refusal, *, cancellable):
+    def _wait_for_head(self, queue, ready, deadline, refusal, *, cancellable, check=None):
+        check = check or check_read_cancelled
         while True:
             acquired = ready.wait(max(0.0, deadline - _now()))
             if cancellable:
-                check_read_cancelled()
+                check()
             if not acquired:
                 raise refusal
             with self.lock:
@@ -392,13 +395,16 @@ class _CapacityLedger:
                     return
                 ready.clear()
             if cancellable:
-                check_read_cancelled()
+                check()
 
     @contextmanager
-    def fifo_turn(self, database, deadline, refusal, *, cancellable=False):
+    def fifo_turn(self, database, deadline, refusal, *, cancellable=False, check=None):
         from ..common.cancellation import register_cancellation_callback
         from ..concurrency.interrupt import register_interrupt_wakeup
 
+        if thread_holds_sqlite_transaction():
+            # S3-4 断言：事务内不进入容量等待；普通路径已在入队前拒绝，计数只应来自尚未收口的路径。
+            health_metrics.SQLITE_ADMISSION.add("wait_in_transaction")
         ready = threading.Event()
         waited_from = health_metrics.monotonic()
         with self.lock:
@@ -411,7 +417,7 @@ class _CapacityLedger:
                 if cancellable:
                     wakeups.enter_context(register_interrupt_wakeup(ready))
                     wakeups.enter_context(register_cancellation_callback(ready.set))
-                self._wait_for_head(queue, ready, deadline, refusal, cancellable=cancellable)
+                self._wait_for_head(queue, ready, deadline, refusal, cancellable=cancellable, check=check)
             yield
         finally:
             health_metrics.SQLITE_WAIT.observe(health_metrics.monotonic() - waited_from, _wait_label(database))
@@ -489,6 +495,8 @@ def reserve_connection(backend, database, *, db_limit, process_limit, fds, sourc
     ticket = _ConnectionTicket(_CAPACITY, backend, database, capacity_class(), fds, source)
     refusal = _CAPACITY.reserve(ticket, db_limit, process_limit, source_limit)
     if refusal:
+        # S3-4：按次计数（等待中的重试也各算一次）；一次准入最终的结局另见 waited_admitted / waited_refused。
+        health_metrics.SQLITE_ADMISSION.add("attempt_refused:" + refusal)
         from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
         raise RuntimeDatabaseDeferred(refusal, effect_scope="database_connection_admission",
@@ -515,10 +523,6 @@ def check_read_cancelled():
 
 def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
     """沿原物理预算等真实归还；先试一次，零预算读保持非阻塞。"""
-    from ..common.cancellation import register_cancellation_callback
-    from ..concurrency.interrupt import register_interrupt_callback
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
-
     path = _absolute(path)
 
     def reserve():
@@ -527,6 +531,19 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
             return reserve_connection("projection_directory", path, fds=directory_fds,
                                       db_limit=float("inf"), process_limit=float("inf"))
         return reserve_sqlite_connection(path)
+
+    lane = capacity_class()
+    wait_key = (path, lane, "projection_directory") if directory_fds else (path, lane)
+    return _reserve_waiting(path, reserve, deadline=deadline, wait_key=wait_key,
+                            check=lambda refusal: check_read_cancelled())
+
+
+# LLM: 先试一次；按容量原因被拒时先回收本线程一条闲置连接（作用域项优先，其次本车道池内闲置），有进展立刻重试；
+#   仍不足且未到期则按 wait_key 排 FIFO，只有队头重试，每次归还/取消/中断都唤醒重查；到期以最近一次原因拒绝。
+#   may_wait 返回假时不排队、直接拒绝；check 在每次醒来后调用，决定取消/中断时抛什么。
+# 函数用途: 只读投影与普通连接共用的“回收 + 有界 FIFO 等待”容量预约。
+def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None):
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
     sequence = _CAPACITY.progress()
     try:
@@ -546,11 +563,23 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
                 refusal = refreshed
         else:
             refusal = initial
-        if deadline <= _now():
+        if deadline <= _now() or (may_wait is not None and not may_wait(refusal)):
             raise refusal from None
-    lane = capacity_class()
-    wait_key = (path, lane, "projection_directory") if directory_fds else (path, lane)
-    with (_CAPACITY.fifo_turn(wait_key, deadline, refusal, cancellable=True),
+    admitted = False
+    try:
+        ticket = _reserve_in_fifo(reserve, deadline=deadline, wait_key=wait_key, check=check, refusal=refusal)
+        admitted = True
+        return ticket
+    finally:
+        health_metrics.SQLITE_ADMISSION.add("waited_admitted" if admitted else "waited_refused")
+
+
+def _reserve_in_fifo(reserve, *, deadline, wait_key, check, refusal):
+    from ..common.cancellation import register_cancellation_callback
+    from ..concurrency.interrupt import register_interrupt_callback
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    with (_CAPACITY.fifo_turn(wait_key, deadline, refusal, cancellable=True, check=lambda: check(refusal)),
           register_interrupt_callback(_CAPACITY.note_progress),
           register_cancellation_callback(_CAPACITY.note_progress)):
         while True:
@@ -562,9 +591,50 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
                 if error.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
                     raise
                 ready = _CAPACITY.wait_for_progress(sequence, remaining)
-                check_read_cancelled()
+                check(error)
                 if not ready:
                     raise
+
+
+# LLM: S3-4：本线程借出着处在事务中的受管连接（运行库/作用域连接，或池的写借出）时不得进入容量等待：
+#   持锁等待可能与容量持有者互等。只看受管连接；未纳入预算的直连由 S3-4 的直连普查收口。
+# 函数用途: 判断当前线程是否持有未结束事务的受管 SQLite 连接。
+def thread_holds_sqlite_transaction() -> bool:
+    from ..runtime_db.recovery_guard import thread_holds_runtime_transaction
+
+    return getattr(_POOLED_WRITE_DEPTH, "depth", 0) > 0 or thread_holds_runtime_transaction()
+
+
+def _may_wait_outside_transaction(refusal) -> bool:
+    if not thread_holds_sqlite_transaction():
+        return True
+    refusal.admission_wait = "skipped_in_transaction"
+    health_metrics.SQLITE_ADMISSION.add("skipped_in_transaction")
+    return False
+
+
+def _refuse_if_stopped(refusal) -> None:
+    from ..common.cancellation import cancellation_requested
+    from ..concurrency.interrupt import is_interrupted
+
+    if cancellation_requested() or is_interrupted():
+        raise refusal
+
+
+# LLM: S3-4：普通车道不再一碰上限就拒绝，与只读路径同一流程（先试 → 回收本线程闲置连接 → 按库有界 FIFO 等待）。
+#   等待上限 = min(wait_seconds, SQLITE_POOLED_CAPACITY_WAIT_SECONDS)，wait_seconds 由调用方的忙等上限给出
+#   （busy_timeout=0 的非阻塞打开就不等）。到期、取消或中断都以最近一次原因拒绝（not_started），调用方看到的
+#   仍只有 RuntimeDatabaseDeferred；本线程持有事务时不等待，拒绝上标 admission_wait=skipped_in_transaction。
+#   续租/控制车道有自己的保留额度，保持立即判定。
+# 函数用途: 预约一条普通 SQLite 连接，容量不足时有界等待。
+def reserve_sqlite_connection_waiting(path, *, wait_seconds=SQLITE_POOLED_CAPACITY_WAIT_SECONDS):
+    path = _absolute(path)
+    wait = min(max(0.0, float(wait_seconds)), SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
+    if capacity_class() != "ordinary" or wait <= 0:
+        return reserve_sqlite_connection(path)
+    return _reserve_waiting(path, lambda: reserve_sqlite_connection(path), deadline=_now() + wait,
+                            wait_key=(path, "ordinary"), check=_refuse_if_stopped,
+                            may_wait=_may_wait_outside_transaction)
 
 
 def reserve_sqlite_connection(path, *, fds=None):
@@ -614,7 +684,8 @@ def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **opt
         concrete_factory = _BudgetedTrackedSQLiteConnection
     else:
         raise TypeError("unsupported SQLite factory for an independent capacity-managed connection")
-    capacity = reserve_sqlite_connection(path)
+    # S3-4：准入等待不超过调用方给 SQLite 的忙等上限（sqlite3 默认 5 秒；timeout=0 的非阻塞打开不等）。
+    capacity = reserve_sqlite_connection_waiting(path, wait_seconds=options.get("timeout", 5.0))
     try:
         connection = sqlite3.connect(path if target is None else target, factory=concrete_factory, **options)
     except BaseException:
@@ -1062,7 +1133,13 @@ class PooledSqlite:
                             # S0-5：写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），按库文件名分组。
                             health_metrics.SQLITE_WRITE_WAIT.observe(health_metrics.monotonic() - write_from,
                                                                      health_metrics.db_kind(self.path))
-                    yield db
+                        _POOLED_WRITE_DEPTH.depth = getattr(_POOLED_WRITE_DEPTH, "depth", 0) + 1
+                        try:
+                            yield db
+                        finally:
+                            _POOLED_WRITE_DEPTH.depth -= 1
+                    else:
+                        yield db
                     self._validate_before_return(db, entry.identity)
                 if isinstance(db, TrackedSQLiteConnection):
                     db.close_lease_cursors()
