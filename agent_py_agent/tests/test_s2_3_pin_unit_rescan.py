@@ -831,3 +831,252 @@ def test_expired_conversation_is_trashed_while_another_thread_keeps_changing(tmp
         pytest.fail("expired conversation was never trashed while another thread kept changing")
     assert [action.status for action in report.actions if action.path == expired] == ["trashed"]
     assert (_threads_dir(home) / "t005.json").exists()
+
+
+# S2-3f：执行器自产的会话回收容器与退休账追加、本身不是来源的成员（会话回收容器、任务根）的删除，都按父来源目录的
+#   精确增删差分在批内提交扫中接受；其余任何变化仍停批，由下一调用重新核验。
+def _expired_conversations(tmp_path, count, *, days=400, curator=False, threads=8):
+    home, service = _owner(tmp_path, threads=threads)
+    if curator:
+        _enable_curator(home, service)
+    # 回收目录已存在：首个容器也按新增成员接受（目录登记为缺失时按代次变化停批，是允许的保守退路）。
+    (Path(home.owner_trash_dir) / "retention" / "conversation").mkdir(parents=True, exist_ok=True)
+    return home, service, [_thread(home, f"old-{index:02d}", days=days) for index in range(count)]
+
+
+def _journal(home):
+    return Path(home.owner_data_dir) / "retention" / "retired_threads.jsonl"
+
+
+# Curator开启且审计里活线程t000仍待整理：退休账成为Curator依赖单元的来源（事先存在，追加才可按前缀摘要接受）。
+def _enable_curator(home, service):
+    service.config.memory_curator_enabled = True
+    service.config.memory_curator_model_profile = "aux-profile"
+    state = Path(home.owner_memory_curator_state_json)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"per_thread_cursors": {}}), encoding="utf-8")
+    audit = Path(home.owner_audit_dir)
+    audit.mkdir(parents=True, exist_ok=True)
+    (audit / f"{NOW.date().isoformat()}.jsonl").write_text(json.dumps(
+        {"event_id": "audit-1", "thread_id": "t000", "created_at": NOW.isoformat()}) + "\n", encoding="utf-8")
+    _journal(home).parent.mkdir(parents=True, exist_ok=True)
+    _journal(home).write_text("", encoding="utf-8")
+
+
+# 只计执行器取引用视图期间开始的全量核验；同拍规划端首建/新周期的核验不属于执行调用。
+def _count_verifies(monkeypatch):
+    original, current, verifies = scan._PinProjection._verify, apply.current_retention_pins, []
+    state = SimpleNamespace(executing=False)
+
+    def counted(projection):
+        if state.executing:
+            verifies.append(projection)
+        return original(projection)
+
+    def pins(*args, **kwargs):
+        state.executing = True
+        try:
+            return current(*args, **kwargs)
+        finally:
+            state.executing = False
+
+    monkeypatch.setattr(scan._PinProjection, "_verify", counted)
+    monkeypatch.setattr(apply, "current_retention_pins", pins)
+    return verifies
+
+
+# 逐拍推进到done()为真；返回每拍(该类别达到status的动作数, 本拍全量核验次数)。
+def _ticks_until(service, verifies, done, *, category, status, before=lambda: None):
+    calls = []
+    for _ in range(64):
+        before()
+        verifies.clear()
+        report, _ = _tick(service)
+        calls.append((sum(action.category == category and action.status == status for action in report.actions),
+                      len(verifies)))
+        if done():
+            return calls
+    pytest.fail(f"{category} actions never finished: {calls}")
+
+
+# 每拍开始后写入的文件都视为未沉降（同生产墙钟下刚写入两秒内），更早写入的照常沉降。
+def _fresh_writes_unsettled(monkeypatch):
+    original, state = scan.reference_pins._is_settled, SimpleNamespace(since=time.time_ns())
+    monkeypatch.setattr(scan.reference_pins, "_is_settled",
+                        lambda stamp: original(stamp) and max(stamp[4:6]) < state.since)
+    return lambda: setattr(state, "since", time.time_ns())
+
+
+# (z1, S2-3f) 一个执行调用回收多个过期会话：自产容器同步读墓碑判Curator依赖，回收目录按精确新增差分接受，
+#   全量核验次数不随动作数增长。hot：本调用写入的都未沉降，已接受的墓碑须在后续每次提交扫中同步复读。
+@pytest.mark.parametrize("hot", [False, True])
+def test_several_conversation_trashes_in_one_apply_call(tmp_path, monkeypatch, clock, hot):
+    _home, service, expired = _expired_conversations(tmp_path, 4)
+    verifies = _count_verifies(monkeypatch)
+    before = _fresh_writes_unsettled(monkeypatch) if hot else (lambda: None)
+    calls = _ticks_until(service, verifies, lambda: not any(path.exists() for path in expired),
+                         category="conversation", status="trashed", before=before)
+    most, verified = max(calls)
+    assert most >= 3 and verified <= 1, calls
+
+
+# 包装会话回收：每次回收后调用after(序号)，在同一执行调用的下一动作之前注入变化。
+def _on_conversation_trash(monkeypatch, after):
+    original, trashed = apply._trash_conversation, []
+
+    def trash(**kwargs):
+        result = original(**kwargs)
+        trashed.append(result.status)
+        after(len(trashed))
+        return result
+
+    monkeypatch.setattr(apply, "_trash_conversation", trash)
+    return trashed
+
+
+def _tick_until_first_trash(service, trashed):
+    for _ in range(64):
+        report, _ = _tick(service)
+        if trashed:
+            return report
+    pytest.fail("no conversation was trashed")
+
+
+def _assert_batch_stopped(report, trashed):
+    assert trashed == ["trashed"]
+    stopped = [action for action in report.actions if action.status == "not_started"]
+    assert stopped and stopped[0].category == "conversation" and report.scan_partial
+
+
+def _count_unit_reads(monkeypatch):
+    original, reads = scan._PinProjection._read_unit, Counter()
+
+    def counted(projection, unit, reader):
+        reads[unit.kind] += 1
+        return (yield from original(projection, unit, reader))
+
+    monkeypatch.setattr(scan._PinProjection, "_read_unit", counted)
+    return reads
+
+
+def _published(home, service):
+    for _ in range(64):
+        errors = []
+        pins, complete = scan.current_retention_pins(home, service.conversation_roots, errors, now=NOW,
+                                                     config=service.config)
+        assert not errors
+        if complete:
+            return pins
+    pytest.fail("projection never republished")
+
+
+# 外部写入的、已开始恢复（墓碑带restore意图）的会话回收容器：读取依赖单元时进入curator_retirements。
+def _restoring_container(home, thread_id):
+    source = _threads_dir(home) / f"{thread_id}.json"
+    moved = NOW - timedelta(days=1)
+    container = scan._trash_destination(home, category="conversation", path=source, now=moved)
+    (container / "payload").mkdir(parents=True)
+    write_private_json_file_atomic(container / "tombstone.json", {
+        "schema_version": "my-agent.memory-retention-tombstone.v2", "action_id": f"foreign-{thread_id}",
+        "category": "conversation", "status": "trashed", "source_path": str(source), "authority_path": str(source),
+        "payload_path": str(container / "payload"), "moved_at": moved.isoformat(),
+        "restore": {"action_id": "foreign-restore", "members": {}}})
+    return container
+
+
+# (z2, S2-3f) 两次批内会话回收之间外部向回收目录放入一个已开始恢复的容器：回收目录不再精确等于原集合加本次新增，
+#   停批（守护）；下一次完整发布重读依赖单元，该容器进入curator_retirements。
+def test_foreign_trash_container_mid_batch_stops_the_batch(tmp_path, monkeypatch, clock):
+    home, service, _expired = _expired_conversations(tmp_path, 3)
+    foreign = []
+    trashed = _on_conversation_trash(monkeypatch, lambda count: count == 1 and foreign.append(
+        _restoring_container(home, "foreign-1")))
+    _assert_batch_stopped(_tick_until_first_trash(service, trashed), trashed)
+    assert foreign[0] in _published(home, service).curator_retirements
+
+
+# (z3, S2-3f) Curator开启时退休账是依赖单元来源：批内会话回收后外部又追加一行，新增部分不再恰为本动作那一行，
+#   停批且依赖单元失效待重读（守护）。
+def test_foreign_journal_append_mid_batch_stops_the_batch(tmp_path, monkeypatch, clock):
+    from agent_py_agent.agent.memory_store.retired_thread_journal import append_retired_thread
+
+    home, service, _expired = _expired_conversations(tmp_path, 3, curator=True)
+    owner = Path(home.owner_home_dir)
+    trashed = _on_conversation_trash(monkeypatch, lambda count: count == 1 and append_retired_thread(
+        home, thread_id="foreign-1", conversation_root=owner / "conversations", action_id="foreign-action",
+        trash_container=Path(home.owner_trash_dir) / "retention" / "conversation" / "foreign-1",
+        retired_at=NOW.timestamp()))
+    _assert_batch_stopped(_tick_until_first_trash(service, trashed), trashed)
+    with scan._PIN_BUILDS_LOCK:
+        projection = scan._CURRENT_PIN_BUILDS[owner]
+    assert projection.units[("curator_deps",)].state == "stale"
+    assert len(_journal(home).read_text(encoding="utf-8").splitlines()) == 2
+
+
+# (z4, S2-3f) Curator开启：会话回收提交后其负载里又出现可学习消息，容器依赖为"needed"、会进入curator_retirements，
+#   提交扫不接受它而停批（守护）；下一次完整发布由依赖单元重读把它列入curator_retirements。
+def test_needed_trash_container_is_not_accepted(tmp_path, monkeypatch, clock):
+    from agent_py_agent.agent.conversation.store import ConversationStore
+
+    home, service, _expired = _expired_conversations(tmp_path, 3, curator=True)
+    trash, containers = Path(home.owner_trash_dir) / "retention" / "conversation", []
+
+    def late_message(count):
+        if count == 1:
+            [container] = trash.iterdir()
+            ConversationStore(container / "payload", initialize=False).messages.append(
+                {"thread_id": "old-00", "role": "user", "content": "late", "now": NOW.timestamp(), "metadata": {}})
+            containers.append(container)
+
+    trashed = _on_conversation_trash(monkeypatch, late_message)
+    _assert_batch_stopped(_tick_until_first_trash(service, trashed), trashed)
+    assert containers[0] in _published(home, service).curator_retirements
+
+
+# (z5, S2-3f) 一个执行调用清除多个过期会话回收容器：容器本身不是来源，按执行前lstat身份记入回收目录的精确删除差分，
+#   全量核验次数不随动作数增长；下一调用核验时依赖单元只遗忘被清除的墓碑来源、保留贡献，不重读、curator_complete不掉。
+#   不留活线程：现有线程正文都带引用ID，而会话容器的正文核对按目录读取，任一引用ID都会把它判为受保护。
+def test_several_conversation_trash_purges_in_one_apply_call(tmp_path, monkeypatch, clock):
+    home, service, expired = _expired_conversations(tmp_path, 4, days=800, threads=0)
+    for _ in range(64):
+        _tick(service, now=NOW - timedelta(days=40))
+        if not any(path.exists() for path in expired):
+            break
+    containers = sorted((Path(home.owner_trash_dir) / "retention" / "conversation").iterdir())
+    assert len(containers) == 4
+    verifies = _count_verifies(monkeypatch)
+    calls = _ticks_until(service, verifies, lambda: not any(path.exists() for path in containers),
+                         category="trash", status="deleted")
+    most, verified = max(calls)
+    assert most >= 3 and verified <= 1, calls
+    reads = _count_unit_reads(monkeypatch)
+    assert _published(home, service).curator_complete and reads["curator_deps"] == 0, reads
+
+
+# (z6, S2-3f) 一个执行调用回收多个已完成任务：任务根本身不是来源，按执行前lstat身份记入日期目录的精确删除差分，
+#   根下工作目录与状态来源须仍消失；全量核验次数不随动作数增长。
+def test_several_completed_task_trashes_in_one_apply_call(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=8)
+    roots = [_task(home, f"done-{index:02d}") for index in range(4)]
+    verifies = _count_verifies(monkeypatch)
+    calls = _ticks_until(service, verifies, lambda: not any(path.exists() for path in roots),
+                         category="completed_task", status="trashed")
+    most, verified = max(calls)
+    assert most >= 3 and verified <= 1, calls
+
+
+# (z7, S2-3f) Curator开启：每次会话回收追加的退休账恰为本动作那一行即接受，同一调用回收多个会话；调用最后一个动作
+#   登记的容器与追加在下一调用核验开头接受，依赖单元不重读，发布视图的退休账代次前移到当前代次。
+def test_journal_appends_are_accepted_and_carried_into_the_next_call(tmp_path, monkeypatch, clock):
+    home, service, expired = _expired_conversations(tmp_path, 4, curator=True)
+    verifies = _count_verifies(monkeypatch)
+    calls = _ticks_until(service, verifies, lambda: not any(path.exists() for path in expired),
+                         category="conversation", status="trashed")
+    most, verified = max(calls)
+    assert most >= 3 and verified <= 1, calls
+    reads = _count_unit_reads(monkeypatch)
+    pins = _published(home, service)
+    journal = _journal(home)
+    assert reads["curator_deps"] == 0, reads
+    assert len(journal.read_text(encoding="utf-8").splitlines()) == 4
+    assert pins.curator_journal_source == (journal, scan.reference_pins._metadata_stamp(journal.stat()))

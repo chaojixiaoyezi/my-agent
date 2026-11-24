@@ -94,6 +94,7 @@ from .retired_thread_journal import append_retired_thread
 #   报告的 errors 只含执行期错误；计划带来的 isolated_errors（apply 隔离掉的扫描期路径级错误）原样带进报告和审计。
 # LLM: 仅已通过策略/法律保留的executor追加tmp/cache空目录清扫；扫描门外，每次rmdir仍沿原transition核权。
 # LLM: now沿候选phase/actions透传，config只传原引用快照；冷归档时钟、CAS及原短门保持。
+# LLM: 每动作执行前lstat目标身份交删除登记；非来源成员的删除同样只按父来源目录的精确差分接受，不放宽批内提交扫。
 # 函数用途: 统一执行保留计划；同阶段引用视图按源代次复核后复用，保留原动作状态与错误。
 def execute_retention_plan(
     *,
@@ -126,6 +127,8 @@ def execute_retention_plan(
             results.append(replace(action, status="not_started", reason=_POLICY_CHANGED_REASON))
             scan_partial = True
             break
+        # 执行前目标的lstat身份：删除成功后据此把本身不是引用来源的成员（任务根、回收容器）记入其父来源目录的精确差分。
+        member = _member_identity(action.path)
         try:
             if action.category == "tool_manifest" and manifest_references is None:
                 manifest_references = current_tool_manifest_references(home)
@@ -169,7 +172,7 @@ def execute_retention_plan(
             )
         from .retention_scan import record_retention_removals
 
-        record_retention_removals(home, action, result)
+        record_retention_removals(home, action, result, member=member)
         results.append(result)
     from .retention_scan import retain_execution_actions
 
@@ -191,6 +194,15 @@ def execute_retention_plan(
     )
     _commit_step(lambda: _append_retention_audit(home, report=report, now=now), audit_transition)
     return report
+
+
+# LLM: 只lstat不跟随链接，任何读取失败按未知（None）处理，绝不据此扩大登记；仅供删除成功后的差分登记。
+# 函数用途: 返回动作执行前目标路径的(名字, inode)身份。
+def _member_identity(path):
+    try:
+        return path.name, path.lstat().st_ino
+    except OSError:
+        return None
 
 
 # 直接路径因规划后策略变化而未开始的动作原因；动作留待下一维护片重新规划。

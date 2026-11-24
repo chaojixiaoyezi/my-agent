@@ -936,8 +936,12 @@ def _resume_execution_actions(context):
     return list(plan.actions)
 
 
-def record_retention_removals(home, action, result):
-    """仅登记真实成功且已消失的原路径，后续目录证明仍须精确核对成员差分。"""
+def record_retention_removals(home, action, result, *, member=None):
+    """仅登记真实成功且已消失的原路径，后续目录证明仍须精确核对成员差分。
+
+    member 是执行前对 action.path 的 lstat 身份 (名字, inode)：目标本身不是来源（任务根、回收容器）时，
+    据此登记为其已登记来源父目录的删除；会话回收另登记本动作新建的回收容器与退休账追加，接受前仍须核验。
+    """
     if result.status not in {"trashed", "deleted"}:
         return
     owner = Path(home.owner_home_dir)
@@ -951,12 +955,25 @@ def record_retention_removals(home, action, result):
         paths = action.related_paths if action.category == "conversation" else (action.path,)
         for path in paths:
             old = snapshot.sources.get(path)
+            if old is None and member is not None and path == action.path:
+                parent = snapshot.sources.get(path.parent)
+                # 混合inventory目录只计相关成员、线程目录只计.json成员：不计入摘要的成员不登记，保持原代次门。
+                if (parent is None or parent[0] is None or not stat.S_ISDIR(parent[0][2])
+                        or path.parent in snapshot.inventory
+                        or path.parent in snapshot.thread_directories and not path.name.endswith(".json")
+                        or snapshot._stamp(path) is not None):
+                    continue
+                snapshot.removed_roots.add(path)
+                snapshot.directory_removals.setdefault(path.parent, set()).add(member)
+                continue
             if old is None or old[0] is None or snapshot._stamp(path) is not None:
                 continue
             snapshot.removed_roots.add(path)
             parent = path.parent
             if parent in snapshot.sources:
                 snapshot.directory_removals.setdefault(parent, set()).add((path.name, old[0][1]))
+        if action.category == "conversation" and result.status == "trashed":
+            snapshot._record_trash_container(action)
     finally:
         snapshot.lock.release()
 
@@ -1038,6 +1055,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.post_scopes = {}
         self.removed_roots = set()
         self.directory_removals = {}
+        # 本执行自产、待接受的目录新增成员（父目录 -> {(名字, inode)}）；与删除同一精确差分门。
+        self.directory_additions = {}
+        # 待同步读墓碑并判Curator依赖的自产会话回收容器，及退休账（路径 -> 本动作应追加的那一行）。
+        self.trash_additions = set()
+        self.journal_appends = {}
+        # 已接受的自产容器墓碑：未以沉降代次核过前，批内每次提交扫都须在本pass同步复读正文。
+        self.trash_tombstones = set()
         self.metadata_checks = {}
         self.verified_leaves = set()
         self.source_children = {}
@@ -1106,6 +1130,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.post_scopes.clear()
                     self.removed_roots.clear()
                     self.directory_removals.clear()
+                    self.directory_additions.clear()
+                    self.trash_additions.clear()
+                    self.journal_appends.clear()
+                    self.trash_tombstones.clear()
                     self.metadata_checks.clear()
                     self.verified_leaves.clear()
                     self.source_children.clear()
@@ -1197,6 +1225,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.metadata_checks.pop(path, None)
         self.verified_leaves.discard(path)
         self.directory_removals.pop(path, None)
+        self.directory_additions.pop(path, None)
+        self.journal_appends.pop(path, None)
+        self.trash_tombstones.discard(path)
+        if self.trash_additions:
+            self.trash_additions = {container for container in self.trash_additions if container.parent != path}
         self.removed_roots.discard(path)
         for key in self.source_units.pop(path, ()):
             unit = self.units.get(key)
@@ -1481,18 +1514,27 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if verifying and path not in self.sources:
             return  # 成员叶已让本目录所属单元失效；目录随单元重读，不能作为无主来源重新登记。
         removals = self.directory_removals.get(path)
-        if verifying and removals:
+        additions = self.directory_additions.get(path)
+        if verifying and (removals or additions):
+            # 自产回收容器须先完成墓碑读取与Curator依赖判定，未判定的新增成员不能随目录新代次被接受。
+            if any(path / name in self.trash_additions for name, _inode in additions or ()):
+                raise _PinReadChanged(11, "pin directory has unverified additions", str(path))
             previous_stamp, previous_digest = self.sources[path]
             expected_total, expected_count = previous_digest
-            for name, inode in removals:
+            for name, inode in removals or ():
                 expected_total = (expected_total - int.from_bytes(hashlib.sha256(
                     os.fsencode(name) + b"\0" + str(inode).encode()).digest(), "big")) % (1 << 256)
                 expected_count -= 1
+            for name, inode in additions or ():
+                expected_total = (expected_total + int.from_bytes(hashlib.sha256(
+                    os.fsencode(name) + b"\0" + str(inode).encode()).digest(), "big")) % (1 << 256)
+                expected_count += 1
             if previous_stamp[:3] != stamp[:3] or (total, count) != (expected_total, expected_count):
-                raise _PinReadChanged(11, "pin directory has changes beyond completed removals", str(path))
-            # 只有实际成员摘要准确等于原集合减本次已完成动作，才接受目录的新代次。
+                raise _PinReadChanged(11, "pin directory has changes beyond completed removals and additions", str(path))
+            # 只有实际成员摘要准确等于原集合减本次已完成删除、加本次已核新增，才接受目录的新代次。
             self.sources[path] = (stamp, (total, count))
-            self.directory_removals.pop(path)
+            self.directory_removals.pop(path, None)
+            self.directory_additions.pop(path, None)
         else:
             self._remember(path, stamp, (total, count))
         if verifying:
@@ -1549,7 +1591,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
 
     def _verify_source(self, path):
         stamp, _digest = self.sources[path]
-        if self._stamp(path) != stamp and path not in self.directory_removals:
+        if (self._stamp(path) != stamp and path not in self.directory_removals
+                and path not in self.directory_additions):
             raise _PinReadChanged(11, "pin source generation changed", str(path))
         if stamp is not None:
             if stat.S_ISDIR(stamp[2]):
@@ -1578,6 +1621,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         hot = []
         self.metadata_checks = {}
         self.verified_leaves = set()
+        # 上一执行批末尾登记、尚未经提交扫接受的自产回收容器与退休账追加：先同步判定，存疑即让依赖单元重读。
+        self._accept_trash_additions()
         # 单元失效会遗忘其来源：按快照迭代并跳过已遗忘路径；全局前奏来源失配仍整份重启。
         for path in tuple(chain(self.source_directories, self.source_leaves)):
             if path not in self.sources:
@@ -1595,8 +1640,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 elif stamp is not None and stat.S_ISDIR(stamp[2]):
                     # 混合inventory的stamp屏蔽mtime，必须核成员；普通冷目录仅在完整metadata漂移/本次删除时重枚举。
                     # 是否已完成冷态复读只看本投影的post记录：单元重读会清掉它，同一投影内的重复核验不再重读未变来源。
-                    if (self.post_scopes.get(path) != "settled"
-                            or path in self.inventory or path in self.directory_removals or self._stamp(path) != stamp):
+                    if (self.post_scopes.get(path) != "settled" or path in self.inventory
+                            or path in self.directory_removals or path in self.directory_additions
+                            or self._stamp(path) != stamp):
                         yield from self._verify_source(path)
                 elif path in self.verified_leaves:
                     pass  # 已在本轮目录页真实stat后立即完成。
@@ -1632,9 +1678,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         for path in hot:
             if path in self.sources and self._stamp(path) != self.sources[path][0]:
                 self._source_changed(path, _PinReadChanged(11, "pin source generation changed", str(path)))
+        trash = Path(self.home.owner_trash_dir) / "retention" / "conversation"
         for root in tuple(self.removed_roots):
             parent = self.sources.get(root.parent)
-            if parent is None or parent[0] is None or root.parent in self.directory_removals:
+            if (parent is None or parent[0] is None or root.parent in self.directory_removals
+                    or root.parent in self.directory_additions):
                 continue
             # 父目录已准确核验删除差分后，旧叶不再重复作为负向来源驻留；新建成员仍由父集合门发现。
             pending = [root]
@@ -1642,6 +1690,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 path = pending.pop()
                 pending.extend(self.source_children.get(path, ()))
                 for key in tuple(self.source_units.get(path, ())):
+                    unit = self.units.get(key)
+                    # 多来源的Curator依赖单元：被清除的会话回收容器只遗忘其来源，单元与贡献保留。清除放行的容器
+                    #   不在curator_retirements（恢复已开始者_authority_still_eligible拒清，依赖"needed"者
+                    #   trash_payload_pinned拒清）；仍在其中即按原合同退休重读。
+                    if (key == ("curator_deps",) and root.parent == trash and unit is not None
+                            and unit.pins is not None and root not in unit.pins.curator_retirements):
+                        continue
                     self._retire_unit(key)
                 self._forget_source(path)
                 yield 1
@@ -1793,7 +1848,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             stamp = self.sources[path][0]
             try:
                 if stamp is not None and stat.S_ISDIR(stamp[2]) and (
-                        path in self.inventory or path in self.directory_removals):
+                        path in self.inventory or path in self.directory_removals or path in self.directory_additions):
                     for _ in self._verify_source(path):
                         pass
                 elif self._stamp(path) != stamp:
@@ -1807,7 +1862,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return clean
 
     # LLM: 同一执行调用已全量核验并发布后，下一动作删除前只同步stat全部来源，不跨暂停：本批登记的删除须仍消失，
-    #   所在目录按精确删除差分重列；任一代次变化、单元失效，或正文未在冷态或本扫核过的来源都使本批停下。
+    #   自产会话回收容器先同步读墓碑判Curator依赖、退休账只认本动作那一行追加，所在目录按精确增删差分重列；
+    #   已接受但未沉降的自产墓碑在本扫同步复读；任一代次变化、单元失效，或正文未在冷态或本扫核过的来源都使本批停下。
     # 函数用途: 批内复用已发布引用视图前的提交扫。
     def _batch_sweep(self):
         self.contents["pass_token"] = current = object()
@@ -1820,11 +1876,194 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 else:
                     self._source_changed(path, _PinReadChanged(11, "removed pin source reappeared", str(path)))
                     clean = False
+        clean = self._recheck_trash_tombstones() and clean
+        clean = self._accept_trash_additions() and clean
         clean = self._sweep() and clean
         self._check_formal_revision()
         return (clean and valid == sum(unit.state == "valid" for unit in self.units.values())
                 and all(stamp is None or self.post_scopes.get(path) in ("settled", current)
                         for path, (stamp, _digest) in self.sources.items()))
+
+    # LLM: 只复核本投影接受过的自产容器墓碑：已按沉降代次核过即移出；否则在本pass同步整读，代次与摘要都等于登记值
+    #   才记本pass作用域，任何差异或读失败都让Curator依赖单元失效重读。其他来源的post作用域门不变。
+    # 函数用途: 刚写入、尚未沉降的自产墓碑在批内后续提交扫中仍满足post作用域门。
+    def _recheck_trash_tombstones(self):
+        current = self.contents["pass_token"]
+        clean = True
+        for tombstone in tuple(self.trash_tombstones):
+            observed, scope = self.sources.get(tombstone), self.post_scopes.get(tombstone)
+            if observed is None or observed[0] is None or scope == "settled":
+                self.trash_tombstones.discard(tombstone)
+                continue
+            if scope is current:
+                continue
+            try:
+                stamp, raw, scope = self._read_now(tombstone, reference_pins._MAX_PIN_SOURCE_DIGEST_BYTES)
+                same = stamp is not None and (stamp, hashlib.sha256(raw).digest()) == observed
+            except (OSError, ValueError):
+                same = False
+            if same:
+                self.post_scopes[tombstone] = scope
+            else:
+                self._unit_changed(tombstone)
+                clean = False
+        return clean
+
+    # LLM: 只登记本执行刚提交的会话回收容器：父目录须是Curator依赖单元已登记且存在的来源目录（登记为缺失即不接受，
+    #   由提交扫按代次变化让依赖单元重读），容器按计划路径lstat取inode；退休账是该单元来源时同时登记本动作应追加的行。
+    #   登记只是待核：接受前仍须同步读墓碑判依赖、核追加行，并按精确增删差分重列父目录。
+    # 函数用途: 为批内提交扫登记自产的回收容器新增与退休账追加。
+    def _record_trash_container(self, action):
+        from .retired_thread_journal import retired_thread_row
+
+        container = action.destination
+        if container is None:
+            return
+        observed = self.sources.get(container.parent)
+        if (observed is None or observed[0] is None or not stat.S_ISDIR(observed[0][2])
+                or ("curator_deps",) not in self.source_units.get(container.parent, ())):
+            return
+        try:
+            info = container.stat(follow_symlinks=False)
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        self.directory_additions.setdefault(container.parent, set()).add((container.name, info.st_ino))
+        self.trash_additions.add(container)
+        journal = Path(self.home.owner_data_dir) / "retention" / "retired_threads.jsonl"
+        if ("curator_deps",) in self.source_units.get(journal, ()):
+            try:
+                expected = retired_thread_row(self.home, thread_id=action.record_id,
+                                              conversation_root=action.path.parent.parent,
+                                              action_id=action.action_id, trash_container=container, retired_at=0)
+            except (TypeError, ValueError):
+                expected = None
+            self.journal_appends[journal] = expected
+
+    # LLM: 同步、不跨暂停地判定待接受的自产变化：容器墓碑登记为Curator依赖单元来源并在本次核过，按读取该单元的同一判定
+    #   若会进入curator_retirements（恢复已开始或依赖"needed"）即不接受；退休账只接受恰追加本动作那一行。
+    #   任一疑点（读不出、缺失、坏格式、代次变化）都让依赖单元失效重读并返回False；来源已随单元遗忘的待核项作废。
+    # 函数用途: 在提交扫与核验开头接受或拒绝本执行登记的回收容器新增与退休账追加。
+    def _accept_trash_additions(self):
+        if not self.trash_additions and not self.journal_appends:
+            return True
+        containers, appends = self.trash_additions, self.journal_appends
+        self.trash_additions, self.journal_appends = set(), {}
+        deps = self.units.get(("curator_deps",))
+        resolved = deps is not None and deps.state in ("read", "valid") and deps.pins is not None
+        accepted = True
+        for container in sorted(containers):
+            if ("curator_deps",) not in self.source_units.get(container.parent, ()):
+                continue
+            needed = True
+            if resolved:
+                tombstone = container / "tombstone.json"
+                reading, self.reading_unit = self.reading_unit, deps
+                try:
+                    stamp, raw, scope = self._read_now(tombstone, reference_pins._MAX_PIN_SOURCE_DIGEST_BYTES)
+                    if stamp is not None:
+                        self._remember(tombstone, stamp, hashlib.sha256(raw).digest())
+                        self.post_scopes[tombstone] = scope
+                        self.trash_tombstones.add(tombstone)
+                        meta = json.loads(raw.decode("utf-8"))
+                        needed = (not isinstance(meta, dict)
+                                  or self._curator_retirement(deps.pins, container, meta) is not None)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    needed = True
+                finally:
+                    self.reading_unit = reading
+            if needed:
+                self._unit_changed(container.parent)
+                accepted = False
+        for journal, expected in appends.items():
+            if ("curator_deps",) not in self.source_units.get(journal, ()):
+                continue
+            try:
+                appended = resolved and self._accept_journal_append(deps, journal, expected)
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                appended = False
+            if not appended:
+                self._unit_changed(journal)
+                accepted = False
+        return accepted
+
+    # LLM: 只接受本动作那一行：同inode只增长、旧长度前缀sha256等于登记摘要、新增恰为一条完整行且解析后与本动作退休行
+    #   逐字段相同（不比较无法预知的retired_at），该行不改变依赖单元贡献（容器不在curator_retirements、线程不在
+    #   curator_threads）。接受后登记新代次与整份摘要（本次核过），并把各发布视图的退休账代次同步到新代次。
+    # 函数用途: 核验并接受本执行对退休账的单行追加；代次未变即无需接受。
+    def _accept_journal_append(self, deps, journal, expected):
+        from .retired_thread_journal import _validate_row
+
+        stamp, digest = self.sources[journal]
+        if self._stamp(journal) == stamp:
+            return True
+        if expected is None or stamp is None:
+            return False
+        current, raw, scope = self._read_now(journal, self.budget.max_bytes)
+        if current is None or current[:3] != stamp[:3] or current[3] <= stamp[3]:
+            return False
+        whole = hashlib.sha256(memoryview(raw)[:stamp[3]])
+        if whole.copy().digest() != digest:
+            return False
+        tail = raw[stamp[3]:]
+        if not tail.endswith(b"\n") or tail.count(b"\n") != 1:
+            return False
+        row = json.loads(tail.decode("utf-8"))
+        if (type(row) is not dict or set(row) != set(expected)
+                or any(row[key] != value for key, value in expected.items() if key != "retired_at")):
+            return False
+        _validate_row(row)
+        if (deps.pins.home / row["trash_container"] in deps.pins.curator_retirements
+                or row["thread_id"] in deps.pins.curator_threads):
+            return False
+        whole.update(tail)
+        self.sources[journal] = (current, whole.digest())
+        self.post_scopes[journal] = scope
+        previous = (journal, stamp)
+        holders = [deps.pins]
+        for result in (self.value, self.pending[0] if self.pending else None,
+                       self.assembled[2] if self.assembled else None):
+            if result is not None:
+                holders.append(result[0])
+        for pins in holders:
+            if pins.curator_journal_source == previous:
+                pins.curator_journal_source = (journal, current)
+        return True
+
+    # LLM: 与_chunks同一nofollow、父链、单链接及读前/读后代次核对，但在一次调用内同步整读、不跨暂停；超过上界即拒绝，
+    #   实际字节计入本片预算。只供接受自产变化使用；缺失返回(None, None, None)，由调用方决定是否登记。
+    # 函数用途: 同步读取一个有界来源的完整字节，返回读前代次、正文与post作用域。
+    def _read_now(self, path, limit):
+        self._check_parents(path)
+        stamp = self._stamp(path)
+        if stamp is None:
+            return None, None, None
+        if not stat.S_ISREG(stamp[2]):
+            raise OSError(22, "pin source is not a regular file", str(path))
+        if stamp[3] > limit:
+            raise OSError(27, "pin source exceeds the synchronous read bound", str(path))
+        scope = "settled" if reference_pins._is_settled(stamp) else self.contents["pass_token"]
+        parts, received = [], 0
+        with closing(_fingerprint_source(path)) as source:
+            opened = os.fstat(source.fileno())
+            if opened.st_nlink != 1:
+                raise OSError(22, "pin source is not a private regular file", str(path))
+            if reference_pins._metadata_stamp(opened) != stamp:
+                raise _PinReadChanged(11, "pin source changed before reading", str(path))
+            while received < stamp[3]:
+                raw = source.read1(min(stamp[3] - received, self.contents["chunk_bytes"]))
+                if not raw:
+                    raise _PinReadChanged(11, "pin source ended before its verified size", str(path))
+                parts.append(raw)
+                received += len(raw)
+            after = os.fstat(source.fileno())
+            if (after.st_nlink != 1 or reference_pins._metadata_stamp(after) != stamp
+                    or self._stamp(path) != stamp):
+                raise _PinReadChanged(11, "pin source changed while reading", str(path))
+        self._check_parents(path)
+        self.budget.charge(size=received)
+        return stamp, b"".join(parts), scope
 
     # LLM: 合并全部单元最后一致贡献；任一宽来源或目录单元未决即整份不完整，Curator依赖未决只关curator_complete。
     # 函数用途: 生成本次发布的引用视图，单元未变时复用同一对象。
@@ -2136,8 +2375,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         pins.curator_journal_source = (journal, self.sources[journal][0])
 
     def _curator_retired_tombstones(self, pins):
-        from .retired_thread_journal import retired_thread_row
-
         trash = Path(self.home.owner_trash_dir) / "retention" / "conversation"
         # The existing pin iterator budgets directory pages and tombstone bytes. The
         # journal is a historical receipt; committed trash is the recovery authority.
@@ -2148,27 +2385,37 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     continue
                 for meta in self._rows(container / "tombstone.json"):
                     yield 1
-                    if meta is None or not isinstance(meta.get("source_path"), str):
-                        continue
-                    source = Path(meta["source_path"])
-                    root = source.parent.parent
-                    if root not in self.roots or not root.is_relative_to(pins.home):
-                        continue
-                    try:
-                        row = retired_thread_row(
-                            self.home, thread_id=source.stem, conversation_root=root,
-                            action_id=meta.get("action_id"), trash_container=container,
-                            retired_at=_timestamp(meta.get("moved_at")),
-                        )
-                        moved_at = datetime.fromisoformat(meta["moved_at"])
-                    except (TypeError, ValueError):
-                        continue
-                    if (container != _trash_destination(self.home, category="conversation", path=source, now=moved_at)
-                            or not _retired_conversation_matches(pins.home, row, container, meta)):
-                        continue
-                    if (_curator_restore_started(container, row, meta)
-                            or _trash_curator_dependency(pins, container, meta, self.config, self.budget) == "needed"):
+                    row = self._curator_retirement(pins, container, meta)
+                    if row is not None:
                         pins.curator_retirements[container] = row
+
+    # LLM: 读取依赖单元与批内接受自产回收容器共用的逐容器判定；只看已读墓碑与该单元当下的Curator事实。
+    # 函数用途: 返回已提交会话回收容器进入curator_retirements时的退休行（恢复已开始或依赖"needed"），否则None。
+    def _curator_retirement(self, pins, container, meta):
+        from .retired_thread_journal import retired_thread_row
+
+        if meta is None or not isinstance(meta.get("source_path"), str):
+            return None
+        source = Path(meta["source_path"])
+        root = source.parent.parent
+        if root not in self.roots or not root.is_relative_to(pins.home):
+            return None
+        try:
+            row = retired_thread_row(
+                self.home, thread_id=source.stem, conversation_root=root,
+                action_id=meta.get("action_id"), trash_container=container,
+                retired_at=_timestamp(meta.get("moved_at")),
+            )
+            moved_at = datetime.fromisoformat(meta["moved_at"])
+        except (TypeError, ValueError):
+            return None
+        if (container != _trash_destination(self.home, category="conversation", path=source, now=moved_at)
+                or not _retired_conversation_matches(pins.home, row, container, meta)):
+            return None
+        if (_curator_restore_started(container, row, meta)
+                or _trash_curator_dependency(pins, container, meta, self.config, self.budget) == "needed"):
+            return row
+        return None
 
     def _curator_audit_dependencies(self, pins, ranges):
         from .curator_audit_cursor import AuditRead, _reuse_cursor
