@@ -1059,6 +1059,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.last_change = None
         self.hot_count = 0
         self.assembled = None
+        # 本投影最近一次完整发布所属的执行批令牌；同批后续动作删除前只做stat提交扫即复用发布结果。
+        self.verified_batch = None
         # 只用于分类目录成员，不解析链接目标；真正来源及其祖先仍须严格验证。
         from .generation_manifest import MemoryGenerationStore
 
@@ -1637,6 +1639,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             listing = self.units.get(("dir", root.parent))
             if listing is not None and listing.extra:
                 listing.extra = tuple(item for item in listing.extra if item[0] != root)
+        self._check_formal_revision()
+
+    # LLM: 墓碑索引是SQLite，写入可只落在WAL不改主文件stat；修订号变化只让正式单元失效重读。
+    # 函数用途: 核对正式单元读取时绑定的墓碑索引修订号仍未变化。
+    def _check_formal_revision(self):
         formal = self.units.get(("formal",))
         if formal is not None and formal.state in ("read", "valid"):
             try:
@@ -1788,6 +1795,26 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 self._source_changed(path, exc)
                 clean = False
         return clean
+
+    # LLM: 同一执行调用已全量核验并发布后，下一动作删除前只同步stat全部来源，不跨暂停：本批登记的删除须仍消失，
+    #   所在目录按精确删除差分重列；任一代次变化、单元失效，或正文未在冷态或本扫核过的来源都使本批停下。
+    # 函数用途: 批内复用已发布引用视图前的提交扫。
+    def _batch_sweep(self):
+        self.contents["pass_token"] = current = object()
+        valid = sum(unit.state == "valid" for unit in self.units.values())
+        clean = True
+        for path in tuple(self.sources):
+            if path in self.sources and any(parent in self.removed_roots for parent in (path, *path.parents)):
+                if self._stamp(path) is None:
+                    self.sources[path] = (None, None)
+                else:
+                    self._source_changed(path, _PinReadChanged(11, "removed pin source reappeared", str(path)))
+                    clean = False
+        clean = self._sweep() and clean
+        self._check_formal_revision()
+        return (clean and valid == sum(unit.state == "valid" for unit in self.units.values())
+                and all(stamp is None or self.post_scopes.get(path) in ("settled", current)
+                        for path, (stamp, _digest) in self.sources.items()))
 
     # LLM: 合并全部单元最后一致贡献；任一宽来源或目录单元未决即整份不完整，Curator依赖未决只关curator_complete。
     # 函数用途: 生成本次发布的引用视图，单元未变时复用同一对象。
@@ -5132,7 +5159,7 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
 # 引用证明统一由有界投影构建；未知或代次变化只能续扫，不能退回同步全量重建。
 def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[MemoryRetentionError],
                            *, now: datetime, scan_budget: RetentionScanBudget | None = None,
-                           config: object = None) -> tuple[_RetentionPins, bool]:
+                           config: object = None, batch: object = None) -> tuple[_RetentionPins, bool]:
     """推进一片规范引用投影；未完成只返回保护视图，不允许按目标退回全量扫描。"""
     owner = Path(home.owner_home_dir)
     budget = scan_budget if scan_budget is not None else RetentionScanBudget.default(config)
@@ -5169,6 +5196,15 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         if snapshot.closed:
             return _RetentionPins(owner, complete=False), False
         snapshot.budget = budget
+        batched = batch is not None and snapshot.value is not None and snapshot.verified_batch is batch
+        if batched:
+            # 本执行批已在本调用内全量核验并发布：到时间/预算上界即停；否则每动作计一条目只做stat提交扫，
+            # 干净才复用发布结果，提交扫与删除之间不再暂停。失配或未冷来源都停批，下一调用从全量核验重来。
+            if budget.exhausted():
+                return _RetentionPins(owner, complete=False), False
+            budget.charge(entries=1)
+            if snapshot._batch_sweep():
+                return snapshot.value
         if snapshot.value is not None:
             # 已解析引用只复核来源，不逐候选重建；复核也受同一预算并跨调用续进。
             result = snapshot.value
@@ -5177,9 +5213,12 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
             snapshot.settled = False
             snapshot.steps = snapshot._settle(policy)
             snapshot.phase = "verify"
+            if batched:
+                return _RetentionPins(owner, complete=False), False
         result = snapshot.current(errors)
         if result is None:
             return _RetentionPins(owner, complete=False), False
+        snapshot.verified_batch = batch if result[1] else None
         return result
     except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:

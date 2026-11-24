@@ -666,3 +666,107 @@ def test_hot_owner_releases_its_slot_every_cycle(tmp_path, monkeypatch, clock):
     else:
         pytest.fail("hot owner kept the only slot")
     assert tick <= short_ticks + 2, (tick, short_ticks)
+
+
+# S2-3d：100个年轻线程让一次全量核验几乎用满一片条目预算；12个已过宽限的缓存回收容器只依赖完整引用视图。
+def _batch_owner(tmp_path):
+    home, service = _owner(tmp_path, threads=100)
+    containers = [_expired_trash(home, f"old-{index:02d}.bin") for index in range(12)]
+    return home, service, containers
+
+
+# 包装容器清除：每次清除后调用after(序号)，在同一执行调用的下一动作之前注入变化。
+def _on_purge(monkeypatch, after):
+    original, purged = apply._delete_tree, []
+
+    def purge(action, **kwargs):
+        result = original(action, **kwargs)
+        purged.append(result.status)
+        after(len(purged))
+        return result
+
+    monkeypatch.setattr(apply, "_delete_tree", purge)
+    return purged
+
+
+# 推进到第一次清除发生的那一调用，返回该调用的回执。
+def _tick_until_first_purge(service, purged):
+    for _ in range(64):
+        report, _ = _tick(service)
+        if purged:
+            return report
+    pytest.fail("no container was purged")
+
+
+# (x1, S2-3d) 每个执行调用只做一次全量核验加提交扫：发布后同批其余依赖pins的清除只做stat提交扫，
+#   一个调用清除多个容器，全量核验次数不随动作数增长。
+def test_one_full_verify_per_apply_call_covers_several_deletions(tmp_path, monkeypatch, clock):
+    _home, service, containers = _batch_owner(tmp_path)
+    original, verifies = scan._PinProjection._verify, []
+
+    def counted(projection):
+        verifies.append(projection)
+        return original(projection)
+
+    monkeypatch.setattr(scan._PinProjection, "_verify", counted)
+    calls = []
+    for _ in range(64):
+        verifies.clear()
+        report, _ = _tick(service)
+        calls.append((sum(action.category == "trash" and action.status == "deleted" for action in report.actions),
+                      len(verifies)))
+        if not any(path.exists() for path in containers):
+            break
+    assert not any(path.exists() for path in containers)
+    most, verified = max(calls)
+    assert most >= 2 and verified <= 1, calls
+
+
+# (x2, S2-3d) 两次批内删除之间来源变化：下一动作删除前的stat提交扫发现失配即停批，下一调用全量核验读到新引用（守护）。
+def test_source_change_between_batched_deletions_stops_the_batch(tmp_path, monkeypatch, clock):
+    home, service, containers = _batch_owner(tmp_path)
+    purged = _on_purge(monkeypatch, lambda count: count == 1 and _thread(home, "t050", refs=("ref-new",)))
+    report = _tick_until_first_purge(service, purged)
+    assert purged == ["deleted"]
+    stopped = [action for action in report.actions if action.status == "not_started"]
+    assert stopped and stopped[0].category == "trash" and report.scan_partial
+    for _ in range(64):
+        report, _ = _tick(service)
+        if not any(path.exists() for path in containers):
+            break
+    assert not any(path.exists() for path in containers)
+    errors = []
+    pins, complete = scan.current_retention_pins(home, service.conversation_roots, errors, now=NOW)
+    assert complete and not errors and "ref-new" in pins.ids
+
+
+# (x3, S2-3d) 发布时尚未沉降、只在发布那次核过正文的来源，批内转为沉降后stat虽不变也须先补一次正文复核，
+#   故本批停下由下一调用全量核验（守护）。
+def test_source_settling_mid_batch_stops_the_batch(tmp_path, monkeypatch, clock):
+    home, service, containers = _batch_owner(tmp_path)
+    inode = (_threads_dir(home) / "t050.json").stat().st_ino
+    state = SimpleNamespace(settled=False)
+    original = scan.reference_pins._is_settled
+    monkeypatch.setattr(scan.reference_pins, "_is_settled",
+                        lambda stamp: original(stamp) and (stamp[1] != inode or state.settled))
+    purged = _on_purge(monkeypatch, lambda count: setattr(state, "settled", True))
+    report = _tick_until_first_purge(service, purged)
+    assert purged == ["deleted"]
+    assert [action.category for action in report.actions if action.status == "not_started"][:1] == ["trash"]
+    for _ in range(64):
+        report, _ = _tick(service)
+        if not any(path.exists() for path in containers):
+            break
+    assert not any(path.exists() for path in containers)
+
+
+# (x4, S2-3d) 本调用的时间上界一到批即停，不再做提交扫或删除；剩余动作留给下一调用（守护）。
+def test_batch_stops_at_the_call_deadline(tmp_path, monkeypatch, clock):
+    _home, service, containers = _batch_owner(tmp_path)
+    clock_now = SimpleNamespace(value=0.0)
+    monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: clock_now.value))
+    purged = _on_purge(monkeypatch, lambda count: count == 1 and setattr(clock_now, "value", 3600.0))
+    report = _tick_until_first_purge(service, purged)
+    assert purged == ["deleted"]
+    assert [action.category for action in report.actions if action.status == "not_started"][:1] == ["trash"]
+    assert sum(path.exists() for path in containers) == len(containers) - 1

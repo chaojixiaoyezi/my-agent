@@ -12,6 +12,7 @@ import stat
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +116,9 @@ def execute_retention_plan(
         results, errors = _commit_step(lambda: _apply_candidate_phase(candidates, plan, now=now), commit_transition)
     manifest_references = None
     scan_partial = plan.scan_partial or stopped
-    pin_snapshot = ReferencePinSnapshot(home, allowed_external_roots, now, current_retention_pins, config=config, resumable=True)
+    # 每次执行调用一个批令牌：首个引用动作全量核验并提交扫，同批后续动作删除前只做stat提交扫。
+    pin_snapshot = ReferencePinSnapshot(home, allowed_external_roots, now, partial(current_retention_pins, batch=object()),
+                                        config=config, resumable=True)
     for action in plan.actions:
         if action.operation == "candidate_delete":
             continue
