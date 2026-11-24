@@ -147,6 +147,8 @@ class LocalRecordLogInput:
     visibility: str = "private"
     record_id: object | None = None
     event_type: str = "local_record_logged"
+    # S2-7：调用方给出的精简事件载荷；None 时沿用 source_type/source_id/title 加全部 metadata。
+    event_payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -579,6 +581,7 @@ class _LocalStoreRecordLogger:
         visibility: str = "private",
         record_id: object | None = None,
         event_type: str = "local_record_logged",
+        event_payload: dict[str, Any] | None = None,
     ) -> LocalSearchResult:
 
         params = params or LocalRecordLogInput(
@@ -590,6 +593,7 @@ class _LocalStoreRecordLogger:
             visibility=visibility,
             record_id=record_id,
             event_type=event_type,
+            event_payload=event_payload,
         )
         metadata = params.metadata or {}
         record = self.upsert_record(
@@ -603,16 +607,12 @@ class _LocalStoreRecordLogger:
                 record_id=params.record_id,
             )
         )
-        self.record_event(
-            str(params.event_type),
-            record_id=record.id,
-            payload={
-                "source_type": params.source_type,
-                "source_id": params.source_id,
-                "title": params.title,
-                **metadata,
-            },
-        )
+        # S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
+        payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
+                   if params.event_payload is not None else
+                   {"source_type": params.source_type, "source_id": params.source_id, "title": params.title,
+                    **metadata})
+        self.record_event(str(params.event_type), record_id=record.id, payload=payload)
         return record
 
     def get_record(self, record_id: str) -> LocalSearchResult | None:

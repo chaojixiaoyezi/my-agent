@@ -60,6 +60,8 @@ class SubAgentIndexingService:
             return
         if self.manager.local_store is None:
             return
+        # 只在给出精简载荷时多传一个关键字，既有的 log_record 替身与旧调用方不受影响。
+        extra = {} if params.event_payload is None else {"event_payload": params.event_payload}
         try:
             self.manager.local_store.log_record(
                 source_type=params.source_type,
@@ -68,6 +70,7 @@ class SubAgentIndexingService:
                 content=params.content,
                 metadata=params.metadata or {},
                 event_type=params.event_type,
+                **extra,
             )
         except Exception as exc:
             report = runtime_error_report(exc, context="subagent_index.local_store.log_record")
@@ -82,14 +85,17 @@ class SubAgentIndexingService:
 
     def index_task(self, task: SubAgentTask) -> None:
         """Index a task into the local store."""
+        title = f"Subagent {task.id}: {task.goal}"
+        metadata = _task_index_metadata(task)
         self.log_local_record(
             params=LocalRecordParams(
                 source_type="subagent_run",
                 source_id=task.id,
-                title=f"Subagent {task.id}: {task.goal}",
+                title=title,
                 content=_task_index_content(task),
-                metadata=_task_index_metadata(task),
+                metadata=metadata,
                 event_type="subagent_run_saved",
+                event_payload=_task_event_payload(title, metadata),
             ),
         )
 
@@ -307,6 +313,25 @@ def _task_index_header_lines(task: SubAgentTask) -> list[str]:
 
 def _task_index_list_section(name: str, values: list[str]) -> list[str]:
     return [f"{name}:", *(f"- {item}" for item in values)]
+
+
+# 事件载荷里 goal 与 title 各自保留的字符数；完整原文在同一 record 行的 metadata 与正文里。
+SUBAGENT_EVENT_TEXT_PREVIEW_CHARS = 160
+
+
+def _text_preview(value: object) -> str:
+    text = str(value or "")
+    limit = SUBAGENT_EVENT_TEXT_PREVIEW_CHARS
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+# LLM: S2-7：每次保存都会写 record_upserted 与 subagent_run_saved 两条事件（各进 SQL 与 JSONL）。完整 metadata 与正文
+#   已在同一 record 行里，可按 record_id 取回；这条事件只留身份与状态字段（都很小），goal 与 title 截成摘要并记原长度。
+#   键名不变，接替关系等可选键照旧只在有值时出现。
+# 函数用途: 生成 subagent_run_saved 的精简事件载荷。
+def _task_event_payload(title: str, metadata: dict[str, object]) -> dict[str, object]:
+    goal = str(metadata.get("goal") or "")
+    return {**metadata, "goal": _text_preview(goal), "goal_chars": len(goal), "title": _text_preview(title)}
 
 
 # LLM: subagent_run_saved 事件的 payload。接替关系（takeover_by / superseded_by）只在有值时带上，供时间线、审计等投影看到；

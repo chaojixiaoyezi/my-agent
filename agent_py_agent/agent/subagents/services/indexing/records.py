@@ -18,6 +18,8 @@ class LocalRecordParams:
     content: str
     event_type: str
     metadata: dict[str, object] | None = None
+    # S2-7：事件只写这份精简载荷；None 时 LocalStore 沿用 title 加全部 metadata。
+    event_payload: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
