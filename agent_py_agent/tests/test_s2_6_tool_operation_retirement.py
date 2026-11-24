@@ -242,6 +242,25 @@ def test_retirement_skips_databases_without_the_new_tables(conn):
     assert _ops(conn) == {"ok-1", "tail"}
 
 
+# 双轨审查 D-P1-3：表头一条旧操作很晚才结算（/recover 人工核对），settled_at 变成近期；前沿早已越过其后的行，
+#   这些行到期后只能靠老化窗口回访。老化窗口按 settled_at 停就会卡在表头一个 audit_days，按 created_at 不会。
+def test_a_late_settled_head_row_does_not_stall_retirement_behind_it(conn):
+    _chain(conn, "late")
+    _op(conn, "late-1", "late", status="UNKNOWN", settled=0)
+    _chain(conn, "due")
+    _op(conn, "due-1", "due", settled=CUTOFF - 10 * DAY)
+    _op(conn, "tail", "due", settled=CUTOFF - 10 * DAY, generation=2)
+    conn.commit()
+    _enforce(conn)
+    # 前一轮 due-1 还没到期：前沿越过全部行，due-1 之后只能由老化窗口回访。
+    retention.retire_terminal_tool_operations_step(conn, cutoff=CUTOFF - 30 * DAY, max_rows=64, now=NOW - 30 * DAY)
+    assert _ops(conn) == {"late-1", "due-1", "tail"}
+    conn.execute("UPDATE tool_operations SET status='SUCCEEDED', settled_at=? WHERE operation_id='late-1'", (NOW,))
+    conn.commit()
+    retention.retire_terminal_tool_operations_step(conn, cutoff=CUTOFF, max_rows=64, now=NOW)
+    assert _ops(conn) == {"late-1", "tail"}
+
+
 def test_task_holds_and_pending_verification_survive_every_history_step(conn):
     _chain(conn, "held", task="held-task")
     _chain(conn, "free")
@@ -377,3 +396,75 @@ def test_replayed_retired_operation_is_blocked_by_its_tombstone(tmp_path):
     with repo._runtime_connection() as conn:
         assert conn.execute("SELECT count(*) FROM tool_operations WHERE operation_id=?",
                             (request.operation_id,)).fetchone()[0] == 0
+
+
+# 双轨审查 D-P1-2：默认策略下 30 天瘦身先于 90 天删除。瘦身保留请求身份，瘦身后的活行与随后的墓碑都按原身份判重放
+#   （结果已不在，读口返回结果未知），换了输入仍判冲突；handler 都不重跑。
+def test_slimmed_then_retired_operation_still_replays_its_own_identity(tmp_path):
+    from agent_py_agent.agent.local_storage.tool_operations import (
+        ToolOperationClaimRequest,
+        ToolOperationCompletionRequest,
+        new_tool_operation_holder,
+    )
+    from agent_py_agent.agent.tooling.tool_operation_coordinator import (
+        ToolOperationExecutionRequest,
+        execute_tool_operation,
+    )
+
+    repo, store, attempts = _managed(tmp_path)
+    now = time.time()
+    request = ToolOperationClaimRequest(
+        owner_id="owner-a", run_id="business-first", task_id="shared-task",
+        operation_id="op:business-item:slimmed", tool="write_file", args_hash="original-args",
+        idempotency_key="same-item", idempotency_scope="business", idempotency_namespace="write_file",
+        holder=new_tool_operation_holder(), lease_expires_at=now + 3600, attempt_id=attempts["business-first"])
+    first = store.claim_tool_operation(request)
+    assert first.action == "execute"
+    store.finish_tool_operation(ToolOperationCompletionRequest(
+        owner_id="owner-a", run_id=request.run_id, operation_id=request.operation_id,
+        holder_id=first.record.holder_id, generation=first.record.generation, status="succeeded",
+        result={"schema_version": "tool_execution_result.v1", "ok": True}))
+    tail = store.claim_tool_operation(replace(request, run_id="business-next", operation_id="op:business-item:tail",
+                                              idempotency_key="tail", attempt_id=attempts["business-next"],
+                                              holder=new_tool_operation_holder()))
+    assert tail.action == "execute"
+    with repo.transaction() as conn:
+        conn.execute("UPDATE agent_runs SET status='done' WHERE run_id='business-first'")
+        conn.execute("UPDATE agent_attempts SET status='done', ended_at=? WHERE attempt_id=?",
+                     (now, attempts["business-first"]))
+    replayed = replace(request, run_id="business-next", attempt_id=attempts["business-next"],
+                       holder=new_tool_operation_holder())
+
+    def unexpected():
+        raise AssertionError("身份相同只重放，不应重跑 handler")
+
+    def execute():
+        return execute_tool_operation(ToolOperationExecutionRequest(
+            store=store, store_required=True, owner_id="owner-a", run_id="business-next", task_id="shared-task",
+            operation_id=request.operation_id, tool_name="write_file", args_hash="original-args",
+            idempotency_key="same-item", idempotency_scope="business", idempotency_namespace="write_file",
+            timeout_seconds=10, invoke=unexpected, attempt_id=attempts["business-next"], resource_scopes=()))
+
+    conn = sqlite3.connect(repo.db_path)
+    try:
+        assert retention.slim_terminal_tool_outcomes_step(conn, cutoff=time.time() + 1, max_rows=100)["slimmed"] == 1
+        conn.commit()
+    finally:
+        conn.close()
+    assert store.claim_tool_operation(replayed).action == "replay"
+    assert store.claim_tool_operation(replace(replayed, args_hash="changed")).action == "conflict"
+    outcome = execute()
+    assert outcome.handler_executed is False and outcome.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
+    conn = sqlite3.connect(repo.db_path)
+    try:
+        _enforce(conn)
+        assert retention.retire_terminal_tool_operations_step(
+            conn, cutoff=time.time() + 1, max_rows=100, now=time.time())["retired_tool_operations"] == 1
+    finally:
+        conn.close()
+    claim = store.claim_tool_operation(replayed)
+    assert claim.action == "replay" and claim.record.run_id == "business-first"
+    changed = store.claim_tool_operation(replace(replayed, args_hash="changed"))
+    assert changed.action == "conflict" and "retired" in changed.reason
+    outcome = execute()
+    assert outcome.handler_executed is False and outcome.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"

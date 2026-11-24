@@ -34,6 +34,14 @@ def test_runtime_and_local_write_connections_set_the_journal_size_limit(tmp_path
         assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 
 
+# 双轨审查 D-P1-8：runtime_history 维护通道用 existing_only 连接做批量删除与检查点；上限是连接级设置，这条连接也要有。
+def test_existing_only_maintenance_connection_sets_the_journal_size_limit(tmp_path):
+    with RuntimeRepository(tmp_path / "runtime.db")._runtime_connection():
+        pass
+    with RuntimeRepository(tmp_path / "runtime.db", existing_only=True)._runtime_connection() as conn:
+        assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+
+
 def test_health_snapshot_reports_the_oldest_scope_lease(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(health_metrics, "monotonic", lambda: clock[0])

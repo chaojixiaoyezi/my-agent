@@ -208,6 +208,20 @@ def _held_agent_runs(conn, agent_run_ids, held) -> set[str]:
             if identity not in owners or owners[identity] in blocked_task_runs or not owners[identity]}
 
 
+# LLM: 双轨审查 D-P1-2：领取比对（_record_from_row）与墓碑指纹（_retire_fingerprints）都读这四个身份字段。瘦身只去掉
+#   结果正文，身份字段原样留下；否则默认 30 天瘦身、90 天删除时，同一请求在瘦身后的活行与墓碑上都被误判为身份冲突。
+# 函数用途: 从原结果 JSON 取出非空的请求身份字段；读不出时为空。
+def _slim_identity(original) -> dict:
+    try:
+        payload = json.loads(original)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {key: payload[key] for key in ("args_hash", "idempotency_scope", "idempotency_namespace", "idempotency_key")
+            if isinstance(payload.get(key), str) and payload[key]}
+
+
 def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()) -> dict:
     """同事务瘦身到期且所属运行已终态的工具结果；CAS 保留原 status 与 updated_at。"""
     with _history_transaction(conn):
@@ -234,7 +248,7 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()
                 row = eligible[operation_id]
                 raw = original.encode("utf-8")
                 replacement = json.dumps({"retention": "slimmed", "original_sha256": hashlib.sha256(raw).hexdigest(),
-                                          "original_bytes": len(raw)})
+                                          "original_bytes": len(raw), **_slim_identity(original)})
                 changed = conn.execute(
                     "UPDATE tool_operations SET outcome_json=? WHERE operation_id=? AND status=? AND updated_at=?",
                     (replacement, operation_id, row[2], row[5])).rowcount
@@ -455,12 +469,15 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         if len(present) != 2:
             return {"cursor": 0, "complete": True, "items": 0, "bytes": 0}
         mode = _history_meta(conn, _RETIRE_MODE_KEY) or "shadow"
-        query = ("SELECT rowid,operation_id,status,settled_at,agent_run_id,attempt_id,tool_operation_generation "
-                 "FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?")
+        # 双轨审查 D-P1-3：老化窗口遇到第一条近期行就停，时间列必须随 rowid 单调。settled_at 会在结算（含 /recover
+        #   人工核对）时改写，一条迟结算的旧行会挡住其后全部到期行一个 audit_days；改用插入即定的 created_at（与瘦身步
+        #   相同）。是否到期仍由 _retire_verdicts 按 0 < settled_at < cutoff 逐行判定。
+        query = ("SELECT rowid,operation_id,status,settled_at,agent_run_id,attempt_id,tool_operation_generation,"
+                 "created_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?")
         if mode == "enforce":
             rows, cursor, complete, items = _history_scan(
                 conn, table="tool_operations", name="tool_operations_retire", key="rowid", query=query,
-                cutoff=cutoff, max_rows=max_rows, time_column=3)
+                cutoff=cutoff, max_rows=max_rows, time_column=7)
         else:
             start = _history_cursor(conn, _RETIRE_SHADOW_CURSOR)
             rows = conn.execute(query, (start, max_rows)).fetchall()
@@ -477,7 +494,7 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         deletable = [row for row in deletable if verdicts[row[1]][0] == "deletable"]
         retired = []
         if mode == "enforce":
-            for rowid, operation_id, status, settled_at, agent_run_id, attempt_id, generation in deletable:
+            for rowid, operation_id, status, settled_at, agent_run_id, attempt_id, generation, _created in deletable:
                 conn.execute(
                     "INSERT INTO attempt_tool_generations(attempt_id,high_water) VALUES(?,?) "
                     "ON CONFLICT(attempt_id) DO UPDATE SET high_water=MAX(high_water,excluded.high_water)",

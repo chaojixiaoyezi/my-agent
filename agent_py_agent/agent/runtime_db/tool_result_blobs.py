@@ -210,20 +210,21 @@ def _referenced(conn, refs) -> set[str]:
     return found
 
 
-def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int] | None:
-    """mtime 仍在宽限期内（刚写入或刚被复用）返回 None；已不在返回 (False, 0)；删掉返回 (True, 字节数)。"""
+def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, float | None]:
+    """返回 (是否删掉, 释放字节, 宽限期内的 mtime)：mtime 仍在宽限期内（刚写入或刚被复用）时不删并带回该 mtime，
+    已不在返回 (False, 0, None)，删掉返回 (True, 字节数, None)。"""
     path = home.joinpath(*_parts(digest))
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        return False, 0
+        return False, 0, None
     if info.st_mtime >= cutoff:
-        return None
+        return False, 0, info.st_mtime
     try:
         os.unlink(path)
     except FileNotFoundError:
-        return False, 0
-    return True, info.st_size
+        return False, 0, None
+    return True, info.st_size, None
 
 
 # LLM: 必须在 runtime.db 写事务（BEGIN IMMEDIATE）里调用：与结算事务的“确认 blob 仍在”互斥。先按成为孤儿的先后处理待回收
@@ -244,10 +245,14 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
         items += 1
         digest = ref[7:] if ref.startswith("sha256:") else ""
         if ref not in referenced and _DIGEST.fullmatch(digest):
-            outcome = _unlink_stale(home, digest, cutoff)
-            if outcome is None:
+            removed, size, refreshed = _unlink_stale(home, digest, cutoff)
+            if refreshed is not None:
+                # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
+                #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
+                conn.execute("UPDATE tool_operation_result_blob_orphans SET orphaned_at=MAX(orphaned_at, ?) "
+                             "WHERE blob_ref=?", (min(refreshed, now), ref))
                 continue
-            deleted, released = deleted + outcome[0], released + outcome[1]
+            deleted, released = deleted + removed, released + size
         conn.execute("DELETE FROM tool_operation_result_blob_orphans WHERE blob_ref=?", (ref,))
     budget = max_files - items
     if budget > 0:
@@ -266,8 +271,7 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
             items += 1
             if "sha256:" + name[:-5] in referenced:
                 continue
-            outcome = _unlink_stale(home, name[:-5], cutoff)
-            if outcome is not None:
-                deleted, released = deleted + outcome[0], released + outcome[1]
+            removed, size, _refreshed = _unlink_stale(home, name[:-5], cutoff)
+            deleted, released = deleted + removed, released + size
         cursor += 1
     return cursor, complete, items, deleted, released

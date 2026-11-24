@@ -101,7 +101,8 @@ def next_tool_operation_generation(conn: sqlite3.Connection, attempt_id: str) ->
 
 
 # LLM: S2-6 墓碑与托管领取共用这一份请求指纹：与 _claim_mismatch_reason 比较的五个身份字段一致。
-#   旧版本瘦身后的行已丢掉参数哈希与幂等字段，按空串入指纹，任何真实请求都对不上，只会被判为身份冲突。
+#   瘦身保留这些字段（双轨审查 D-P1-2）；此前版本瘦身的行已丢掉参数哈希与幂等字段，按空串入指纹，
+#   任何真实请求都对不上，只会被判为身份冲突。
 # 函数用途: 把工具名、参数哈希与幂等范围/命名空间/键编码成稳定指纹。
 def tool_operation_request_fingerprint(tool: str, args_hash: str, idempotency_scope: str,
                                        idempotency_namespace: str, idempotency_key: str) -> str:

@@ -968,7 +968,9 @@ class RuntimeSchemaMixin:
                     conn.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.OperationalError:
                     pass
-                # S2-8：归还不再 checkpoint，WAL 回绕时截到上限，防止一次突发后长期占着高水位。
+            if not read_only:
+                # S2-8：归还不再 checkpoint，WAL 回绕时截到上限，防止一次突发后长期占着高水位。上限是连接级设置，
+                #   existing_only 的维护连接（runtime_history 通道的批量删除与检查点）同样要设；它只改句柄字段、不取锁。
                 conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException as error:

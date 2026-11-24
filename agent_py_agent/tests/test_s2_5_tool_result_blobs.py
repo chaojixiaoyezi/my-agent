@@ -348,6 +348,37 @@ def test_sweep_is_bounded_and_drains_the_queue_before_rotating(tmp_path):
     assert not any(_blob_path(home, blob.ref).exists() for blob in queued)
 
 
+# 双轨审查 D-P1-4：一批孤儿在宽限期内被复用刷新了 mtime（复用方崩溃、没提交引用），入队时刻却还是旧的；
+#   不顺延就一直排在队首占满每片额度，后面真正过期的孤儿与分片清扫都轮不到。
+def test_refreshed_orphans_leave_the_head_of_the_queue(tmp_path):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    home, grace = tmp_path, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS
+    refreshed = [_written(home, f"r{index}" * 9) for index in range(4)]
+    expired = [_written(home, f"x{index}" * 9) for index in range(3)]
+    for blob in refreshed:
+        _age(home, blob, 60)
+    for blob in expired:
+        _age(home, blob, grace + 60)
+    now = time.time()
+    with repo.transaction() as conn:
+        conn.executemany("INSERT INTO tool_operation_result_blob_orphans(blob_ref, orphaned_at) VALUES(?,?)",
+                         [(blob.ref, now - 2 * grace) for blob in refreshed]
+                         + [(blob.ref, now - grace - 10) for blob in expired])
+    conn = sqlite3.connect(repo.db_path)
+    try:
+        first = _sweep(conn, home, cursor=7, max_files=4)
+        second = _sweep(conn, home, cursor=first[0], max_files=4)
+        queue = dict(conn.execute("SELECT blob_ref, orphaned_at FROM tool_operation_result_blob_orphans").fetchall())
+    finally:
+        conn.close()
+    # 刷新过的留在盘上与队列里，入队时刻顺延到 mtime；真正过期的第二片全部删掉，队列清空、分片游标前进。
+    assert all(_blob_path(home, blob.ref).is_file() for blob in refreshed)
+    assert not any(_blob_path(home, blob.ref).exists() for blob in expired)
+    assert set(queue) == {blob.ref for blob in refreshed}
+    assert all(queue[blob.ref] >= now - grace for blob in refreshed)
+    assert second[1] is True and second[0] == first[0] + 1
+
+
 def test_the_sweep_step_deletes_only_while_holding_the_write_lock(tmp_path, monkeypatch):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     stray = _written(tmp_path, "h" * 9)
