@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import platform
 import sqlite3
 import sys
@@ -37,6 +38,9 @@ def refuse_free_threaded_tracemalloc() -> str | None:
     global _TRACEMALLOC_GUARD
     if not allocation_tracing_forbidden():
         return None
+    # 本进程拒绝追踪，开关也不再沿环境传给子进程：launchd/systemd 直接拉起 gateway run 时不经过
+    #   strip_free_threaded_tracemalloc（Neon P2-5）。
+    os.environ.pop("PYTHONTRACEMALLOC", None)
     import tracemalloc
 
     if not tracemalloc.is_tracing():

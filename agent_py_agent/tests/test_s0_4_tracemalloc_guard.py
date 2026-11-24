@@ -26,14 +26,14 @@ from agent_py_agent.cli import supervisor as cli_supervisor
 TREE = Path(__file__).resolve().parents[2]
 FREE_THREADED_BUILD = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 _PROBE = """
-import json, sys, tracemalloc
+import json, os, sys, tracemalloc
 from agent_py_agent.agent.common.runtime_manifest import refuse_free_threaded_tracemalloc, runtime_manifest
 before = tracemalloc.is_tracing()
 outcome = refuse_free_threaded_tracemalloc()
 manifest = runtime_manifest()
 print(json.dumps({"before": before, "outcome": outcome, "after": tracemalloc.is_tracing(),
                   "guard": manifest["python"]["tracemalloc_guard"], "warnings": manifest["warnings"],
-                  "gil": manifest["python"]["gil_enabled"]}))
+                  "gil": manifest["python"]["gil_enabled"], "env": os.environ.get("PYTHONTRACEMALLOC")}))
 """
 
 
@@ -54,6 +54,8 @@ def test_free_threaded_entry_stops_startup_tracing_and_reports_it():
     assert row["outcome"] == "stopped_free_threaded" and row["after"] is False
     assert row["guard"] == "stopped_free_threaded"
     assert "tracemalloc_refused_free_threaded" in row["warnings"]
+    # 子进程继承的环境里也没有追踪开关（Neon P2-5）。
+    assert row["env"] is None
 
 
 def test_gil_enabled_entry_keeps_the_callers_tracing():
@@ -61,6 +63,7 @@ def test_gil_enabled_entry_keeps_the_callers_tracing():
     assert row["gil"] is True and row["before"] is True
     assert row["outcome"] is None and row["after"] is True and row["guard"] is None
     assert "tracemalloc_refused_free_threaded" not in row["warnings"]
+    assert row["env"] == "1"
 
 
 @pytest.mark.parametrize("free_threaded, gil, stripped", [
