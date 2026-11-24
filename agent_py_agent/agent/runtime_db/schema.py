@@ -322,6 +322,24 @@ _BASE_RUNTIME_SQL = (
         retired_at REAL NOT NULL
     )
     """,
+    # S2-5：外置工具结果的引用行，与 outcome_json 的回执同事务写入/删除；清扫只删没有引用行的过期 blob。
+    """
+    CREATE TABLE IF NOT EXISTS tool_operation_result_blobs (
+        operation_id TEXT PRIMARY KEY,
+        blob_ref TEXT NOT NULL,
+        bytes INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tool_operation_result_blobs_ref ON tool_operation_result_blobs(blob_ref)",
+    # S2-5：引用被撤掉（瘦身、删除、人工核对替换结果）的 blob 进待回收队列，清扫按成为孤儿的先后回收。
+    """
+    CREATE TABLE IF NOT EXISTS tool_operation_result_blob_orphans (
+        blob_ref TEXT PRIMARY KEY,
+        orphaned_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tool_operation_result_blob_orphans_time "
+    "ON tool_operation_result_blob_orphans(orphaned_at, blob_ref)",
     # 资源锁（G.6）：holder instance + PID/start token + attempt generation +
     # workspace_epoch + lease。UNIQUE(canonical_scope) = 同一资源至多一个持有者。
     """

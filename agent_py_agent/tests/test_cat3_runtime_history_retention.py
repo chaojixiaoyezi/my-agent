@@ -440,7 +440,8 @@ def test_select_count_is_constant_and_mutation_count_is_bounded(database, kind):
         assert result["items"] <= limit
         counts.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
     # 单调前沿（S2-4）每片固定多三条 SELECT：前沿与首轮标记两次 metadata 读取、一次越界探测；与片大小无关。
-    assert counts == {"tools": [7, 7], "events": [8, 8], "llm": [2, 2]}[kind]
+    # 瘦身撤外置结果引用前探一次引用表是否存在（S2-5），也是每片固定一条。
+    assert counts == {"tools": [8, 8], "events": [8, 8], "llm": [2, 2]}[kind]
     conn.set_trace_callback(None)
 
 

@@ -28,6 +28,7 @@ ManagedOperationStore 把同一套 claim/finish/reopen 契约落到 owner runtim
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -84,6 +85,13 @@ from .operations import (
     RuntimeConflictError,
     next_tool_operation_generation,
     tool_operation_request_fingerprint,
+)
+from .tool_result_blobs import (
+    commit_tool_result_blob,
+    externalize_tool_result,
+    forget_tool_result_blobs,
+    rehydrate_tool_result,
+    write_tool_result_blob,
 )
 
 _OUTCOME_SCHEMA = "managed_operation.v1"
@@ -294,7 +302,7 @@ class ManagedOperationStore:
             if existing is not None:
                 decision = _existing_operation_decision(conn, existing, request, now)
                 conn.commit()
-                return decision
+                return _rehydrated_claim(self._repo, decision)
             retired = conn.execute(
                 "SELECT * FROM tool_operation_tombstones WHERE operation_id = ?",
                 (request.operation_id,),
@@ -322,7 +330,7 @@ class ManagedOperationStore:
             if unresolved is not None:
                 decision = _existing_operation_decision(conn, unresolved, request, now)
                 conn.commit()
-                return decision
+                return _rehydrated_claim(self._repo, decision)
             _insert_executing_operation(conn, run, request, now)
             conn.commit()
         record = _operation_record(
@@ -773,9 +781,9 @@ class ManagedOperationStore:
             or (resource_scopes is not None and not _matching_resource_scopes(payload, resource_scopes))
         ):
             raise ToolOperationStateError("原工具操作的归属或输入与查询不符")
-        return _record_from_row(
+        return _rehydrated_record(self._repo, _record_from_row(
             row, owner_id=row["_owner_id"], run_id=row["_run_id"], task_id=row["_task_id"],
-        )
+        ))
 
     def list_tool_operations(
         self,
@@ -867,6 +875,9 @@ def settle_pending_verification(
         ).rowcount
         if updated != 1:
             return {"settled": False, "reason": "operation_revision_changed"}
+        if status != OP_UNKNOWN:
+            # S2-5：人工核对的结果替换了原结果，原外置正文不再被这一行引用。
+            forget_tool_result_blobs(conn, (operation_id,))
         repository._append_event_conn(
             conn, event_type="tool_operation_verified", attempt_id=row["attempt_id"], agent_run_id=row["agent_run_id"],
             payload={"operation_id": operation_id, "owner_id": owner_id, "effect_disposition": disposition,
@@ -1665,6 +1676,7 @@ def _settle_operation_via_repo(
     # 进 payload，settle 同事务与当前 agent_runs.workspace_epoch 比较。
     expected_holder = str(details.pop("_holder_id", "") or "")
     expected_generation = details.pop("_expected_generation", None)
+    result_blob = details.pop("_result_blob", None)
     # 效果后结算：断电丢失时行停在 EXECUTING，恢复按 UNKNOWN 收口，不需要逐次同步。
     with sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT), repo._runtime_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1767,6 +1779,9 @@ def _settle_operation_via_repo(
                 f"当前={current['current_attempt_id'] if current else '?'}/"
                 f"gen={current['current_attempt_generation'] if current else '?'})"
             )
+        if result_blob is not None:
+            # S2-5：清扫只在持写锁时删 blob；这里同样持写锁，确认回执引用的正文仍在（缺失则补写），引用行同事务提交。
+            commit_tool_result_blob(conn, _owner_home(repo), operation_id, result_blob)
         # 同事务收尾：终态 CAS 成功才删锁 + mutation 终态 STABLE。
         scopes = _scopes_from_payload(_outcome_payload(row))
         _delete_locks_in_tx(conn, scopes)
@@ -1886,6 +1901,20 @@ def _completion_payload(repo: Any, request: ToolOperationCompletionRequest) -> d
         env = result_data.get("result_envelope")
         if isinstance(env, dict) and isinstance(env.get("redacted_input"), dict):
             result_data["redacted_input"] = env["redacted_input"]
+    # S2-5：大结果在写事务之外外置并落盘，outcome_json 只留回执；blob 交给结算事务在写锁内复核仍在。
+    #   外置只是存储优化：blob 写不进（满盘、权限、链接被拒）时照旧内联，不把已有结果的操作降成待核对。
+    owner_home = _owner_home(repo)
+    if owner_home is not None:
+        slim, blob = externalize_tool_result(result_data)
+        if blob is not None:
+            try:
+                write_tool_result_blob(owner_home, blob)
+            except OSError as exc:
+                logging.getLogger(__name__).warning("TOOL_RESULT_BLOB_WRITE_FAILED operation=%s error=%s",
+                                                    request.operation_id, type(exc).__name__)
+            else:
+                result_data = slim
+                payload["_result_blob"] = blob
     payload.update(
         {
             "schema": _OUTCOME_SCHEMA,
@@ -2032,6 +2061,28 @@ def _operation_record(
         run_id=run_id or str(row["_run_id"] or ""),
         task_id=task_id,
     )
+
+
+# LLM: runtime.db 位于 owner home 根（schema.runtime_db_path）；没有库路径的替身仓库不外置，结果照旧内联。
+# 函数用途: 由仓库的库路径得到外置结果所在的 owner home。
+def _owner_home(repo: Any) -> Path | None:
+    db_path = getattr(repo, "db_path", None)
+    return Path(db_path).parent if db_path else None
+
+
+# LLM: S2-5：只在要回读结果的出口（查询原操作、重放判定）还原外置字段；都在写事务提交之后读 blob，不占写锁。
+#   finish 的返回值只给协调器，协调器不读其中的结果，所以不为它回读刚写的 blob。
+# 函数用途: 按回执还原记录里的外置结果；没有回执时原样返回。
+def _rehydrated_record(repo: Any, record: ToolOperationRecord | None) -> ToolOperationRecord | None:
+    owner_home = _owner_home(repo)
+    if record is None or owner_home is None or not isinstance(record.result, dict) or "externalized" not in record.result:
+        return record
+    return replace(record, result=rehydrate_tool_result(record.result, owner_home))
+
+
+# 函数用途: 重放判定带回的原记录还原外置结果，其它判定原样返回。
+def _rehydrated_claim(repo: Any, claim: ToolOperationClaim) -> ToolOperationClaim:
+    return replace(claim, record=_rehydrated_record(repo, claim.record)) if claim.action == "replay" else claim
 
 
 # LLM: 投影保留原执行身份和只读恢复限制；字段不从自然语言恢复，修改需同步操作回放测试。

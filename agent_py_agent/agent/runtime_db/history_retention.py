@@ -20,6 +20,11 @@ from .operations import (
     OP_SUCCEEDED,
     tool_operation_request_fingerprint,
 )
+from .tool_result_blobs import (
+    forget_tool_result_blobs,
+    sweep_tool_result_blobs,
+    tool_result_blob_root,
+)
 
 # S2-6：结算后仍待人工核对的失败操作（结果 effect_outcome=unknown），与
 #   operation_reconciliation_authority._PENDING_OPERATION_SQL 的 FAILED 分支同一口径。
@@ -216,7 +221,7 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()
         eligible = {row[1]: row for row in rows
                     if row[2] in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) and row[6] not in held
                     and 0 < row[3] < cutoff and states.get(row[6]) in AGENT_RUN_TERMINAL_STATUSES}
-        slimmed, released = 0, 0
+        slimmed, released, slimmed_ids = 0, 0, []
         if eligible:
             slots = ",".join("?" for _ in eligible)
             # 原文只批量读取一次，摘要与改写共享同一写事务快照。
@@ -235,6 +240,10 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()
                     (replacement, operation_id, row[2], row[5])).rowcount
                 slimmed += changed
                 released += changed * max(0, len(raw) - len(replacement.encode("utf-8")))
+                if changed:
+                    slimmed_ids.append(operation_id)
+        # S2-5：瘦身后结果不在了，外置正文的引用同事务删除，blob 留给清扫按宽限期回收。
+        forget_tool_result_blobs(conn, slimmed_ids)
         _save_history_cursor(conn, "tool_operations", cursor)
         return {"cursor": cursor, "complete": complete, "items": items, "bytes": released, "slimmed": slimmed}
 
@@ -456,6 +465,7 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
                 if conn.execute("DELETE FROM tool_operations WHERE operation_id=? AND rowid=? AND status=? "
                                 "AND settled_at=?", (operation_id, rowid, status, settled_at)).rowcount:
                     retired.append(operation_id)
+            forget_tool_result_blobs(conn, retired)
             _save_history_cursor(conn, "tool_operations_retire", cursor)
         else:
             retired = [row[1] for row in deletable]
@@ -553,6 +563,17 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         raise
 
 
+# LLM: S2-5：与结算事务的“确认 blob 仍在”互斥，必须持写锁删文件；cutoff 不用，宽限期由 tool_result_blobs 定。
+# 函数用途: 在写事务里回收一批没有引用、过了宽限期的工具结果 blob。
+def sweep_tool_result_blobs_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None) -> dict:
+    with _history_transaction(conn):
+        cursor, complete, items, deleted, released = sweep_tool_result_blobs(
+            conn, owner_home, cursor=_history_cursor(conn, "tool_result_blobs"), max_files=max_rows,
+            now=time.time() if now is None else float(now))
+        _save_history_cursor(conn, "tool_result_blobs", cursor)
+    return {"cursor": cursor, "complete": complete, "items": items, "bytes": released, "deleted_result_blobs": deleted}
+
+
 # 重试必须在 run_write 外：失败先归还原写门和事务，再等待，不能让其它通道陪同持锁退避。
 def _run_write_within_budget(request, budget, operation: Callable[[], dict]) -> dict | None:
     """锁忙时在剩余预算内重试；耗尽或同连接冲突返回 None，结构性错误原样传播。"""
@@ -614,13 +635,20 @@ def maintain_runtime_history_lane(request) -> dict:
              ("runtime_events", policy.audit_days, prune_terminal_runtime_events_step),
              ("tool_operations_retire", policy.audit_days, retire_terminal_tool_operations_step),
              ("llm_call_records", policy.audit_days, prune_llm_call_records_step)]
+    # S2-5：外置过结果的 owner 才有 blob 目录；清扫排在最后，跟随结果瘦身或删除的窗口启用。
+    sweeping = tool_result_blob_root(request.home.owner_home_dir).is_dir()
+    if sweeping:
+        receipt["deleted_result_blobs"] = 0
+        steps.append(("tool_result_blobs", max(policy.tool_output_days_after_terminal, policy.audit_days),
+                      sweep_tool_result_blobs_step))
     steps = [(table, days, step) for table, days, step in steps if days > 0]
     if not steps:
         return receipt
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
-        for table in ("tool_operations", "runtime_events", "tool_operations_retire"):
+        for table in ("tool_operations", "runtime_events", "tool_operations_retire",
+                      *(("tool_result_blobs",) if sweeping else ())):
             receipt["cursor"][table] = _history_cursor(conn, table)
     receipt["cursor"].setdefault("llm_call_records", "")
     # 按任务的 legal hold 由各步骤逐行排除（S2-6）；整体 hold 已在上面整片拒绝。
@@ -646,6 +674,8 @@ def maintain_runtime_history_lane(request) -> dict:
                     kwargs["owner_id"] = request.home.owner_id
                 elif table == "tool_operations_retire":
                     kwargs["now"] = request.now
+                elif table == "tool_result_blobs":
+                    kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
         result = _run_write_within_budget(request, request.budget, execute_step)
@@ -659,8 +689,9 @@ def maintain_runtime_history_lane(request) -> dict:
             pending.append((table, days, step))
         remaining -= result.get("items", 0)
         for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates"):
-            receipt[key] += result.get(key, 0)
+                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs"):
+            if key in receipt:
+                receipt[key] += result.get(key, 0)
     for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
         if (not pending or receipt.get("deferred_reason") in {"budget_exhausted", "busy"}
                 or allowance - receipt["items"] <= 0 or lane.remaining_ms() <= 0):
@@ -682,8 +713,9 @@ def maintain_runtime_history_lane(request) -> dict:
             if not result.get("complete", True):
                 next_pending.append((table, days, step))
             for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates"):
-                receipt[key] += result.get(key, 0)
+                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs"):
+                if key in receipt:
+                    receipt[key] += result.get(key, 0)
         pending = next_pending
     receipt["complete"] = not pending and receipt.get("deferred_reason") not in {"budget_exhausted", "busy"}
     if receipt.get("deferred_reason") == "busy":

@@ -1978,10 +1978,11 @@ def _persona_home_write_decision(path: Path, home: Path) -> PathAccessDecision |
 
 def business_aggregate_paths(owner_home: Path) -> tuple[Path, ...]:
     """仅规范owner宿主聚合布局；不屏蔽data/workspace或工程里的同名memory。"""
+    # data/tool_operation_results 是 runtime.db 外置的工具结果正文（S2-5），与 runtime.db 同属聚合，只经业务读方还原。
     parts = (("memory",), ("memory.md",), ("memory-hot.md",), ("memory_archive",),
              ("sessions",), ("conversations",), ("compact",), ("workspace", "runtime"),
              ("data", "telemetry"), ("logs",), ("audit",),
-             ("artifacts", "business"), ("data", "business"))
+             ("artifacts", "business"), ("data", "business"), ("data", "tool_operation_results"))
     return (*(owner_home.joinpath(*item) for item in parts),
             *(owner_home / ("runtime.db" + suffix) for suffix in ("", *SQLITE_SIDECAR_SUFFIXES)))
 

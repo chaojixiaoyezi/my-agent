@@ -60,6 +60,7 @@ from ..local_storage.owner_read_index import (
 )
 from ..plugin_host.errors import HostAPIError
 from ..runtime_db.repository import RuntimeRepository
+from ..runtime_db.tool_result_blobs import rehydrate_repository_result
 from ..user_space.directory_paging import directory_page
 from . import business_upload_registry
 
@@ -388,7 +389,8 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
                         except Exception:
                             outcome = {}
                     target_refs = [operation_id]
-                    result_obj = outcome.get('result')
+                    # S2-5：外置的大字段按回执还原；读不到时是结构化占位，成败字段不变。
+                    result_obj = rehydrate_repository_result(repo, outcome.get('result'))
                     workflow = (result_obj.get('result_envelope') if isinstance(result_obj, dict)
                                 and row['operation_type'] == 'workflows' else None)
                     error = (_observed_tool_error(outcome.get('error_code') or status,
@@ -839,6 +841,8 @@ class _OwnerReaders:
                 duration = result['duration_ms'] if has_receipt else None
                 ref = result['result_ref'] if has_receipt else row['operation_id']
             error_code = outcome.get('error_code')
+            # S2-5：上面的严格校验只用内联字段；载荷与输入要按回执还原后再读。
+            result = rehydrate_repository_result(self.repo, result)
             workflow = (result.get('result_envelope') if isinstance(result, dict)
                         and row['operation_type'] == 'workflows' else None)
             stored_input = result.get('redacted_input') if isinstance(result, dict) else None
@@ -1646,7 +1650,7 @@ class _OwnerReaders:
         rows = self.joined('tool_operations', operation_id=operation_id)
         if not rows:
             return ObservationPage()
-        result = json.loads(rows[0]['outcome_json']).get('result', {})
+        result = rehydrate_repository_result(self.repo, json.loads(rows[0]['outcome_json']).get('result', {}))
         if result.get('result_ref') != source:
             raise BusinessError('CURSOR_EXPIRED')
         envelope = result.get('result_envelope') or {}

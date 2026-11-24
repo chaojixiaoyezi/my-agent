@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1834,
+  "count": 1836,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10650,6 +10650,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "补收口宽限下限（秒）：只处理尝试结束超过该时长的记录，避免和刚结束、正在收口的回合抢。"
+    },
+    {
+      "name": "TOOL_RESULT_BLOB_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/runtime_db/tool_result_blobs.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "写入或复用 blob 之后这么久内，没有引用也不清扫：覆盖“blob 已写、结算尚未提交”的窗口与时钟抖动。"
+    },
+    {
+      "name": "TOOL_RESULT_PREVIEW_CHARS",
+      "file": "agent_py_agent/agent/runtime_db/tool_result_blobs.py",
+      "value": 1000,
+      "unit": "字符",
+      "category": "其它",
+      "description": "回执里保留的 output 开头字符数：只给 blob 读不到时的占位和排障用，不参与还原。"
     },
     {
       "name": "USER_INTERRUPT_RESUME_SECONDS",
