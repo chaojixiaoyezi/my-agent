@@ -270,11 +270,21 @@ def capacity_class() -> str:
     return _CAPACITY_CLASS.get()
 
 
+# LLM: S3-5：账本只有一把锁，锁内只做常数时间的计数，不列目录、不做系统调用。
+#   - FD 校准（列 /dev/fd，3k 个 FD 约 0.5–1 ms）在锁外进行，同一时刻只有一个线程测量，并发请求复用足够新的结果。
+#     两次校准之间，按 SQLite 连接 FD 的增量估算（只加不减，偏保守）。离软限过近时，以本次请求之后的一次测量为准。
+#   - 定向唤醒：等待者按被拒原因登记。每库上限只等同库的归还，进程级与 FD 原因等任意归还。
+#     归还只唤醒这两类相关的等待者，不再 notify_all 所有队头。
+#   - 不按库拆计数锁：CPython 没有原子 CAS，进程级计数每次预约都要加锁，按库再拆一把锁只会多加一次锁。
+_ANY_DATABASE = None
+
+
 class _CapacityLedger:
     def __init__(self):
         self.lock = threading.Lock()
-        self.changed = threading.Condition(self.lock)
+        self.sampling = threading.Lock()
         self.sequence = 0
+        self.wakeups = {}
         self.cached = Counter()
         self.waiters = {}
         self.cache_total = 0
@@ -286,57 +296,84 @@ class _CapacityLedger:
         self.live_fd = 0
         self.fd_sample = None
 
-    def _refusal(self, ticket, db_limit, process_limit, source_limit):
+    # 函数用途: 锁内判定（调用方持 self.lock）。返回 (拒绝原因, 是否离 FD 软限过近)；过近时由调用方在锁外重新测量后复判。
+    def _refusal(self, ticket, db_limit, process_limit, source_limit, soft):
         backend, database, lane = ticket.backend, ticket.database, ticket.lane
         if self.by_type[backend, lane] >= process_limit:
-            return backend + "_connection_capacity_process"
+            return backend + "_connection_capacity_process", False
         if self.by_db[backend, database, lane] >= db_limit:
-            return backend + "_connection_capacity_database"
+            return backend + "_connection_capacity_database", False
         if ticket.source is not None and self.by_source[ticket.source, lane] >= source_limit:
-            return backend + "_pool_capacity"
+            return backend + "_pool_capacity", False
         if not ticket.fds:
-            return ""
+            return "", False
         reserved_per_lane = max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve) // 2
         if lane != "ordinary" and self.fd_by_lane[lane] + ticket.fds > reserved_per_lane:
-            return lane + "_fd_capacity"
-        soft = _fd_soft_limit()
-        if soft is None:
-            return ""
+            return lane + "_fd_capacity", False
+        sample = self.fd_sample
+        if soft is None or sample is None:
+            return "", False
         keep = sum(max(0, reserved_per_lane - self.fd_by_lane[reserved])
                    for reserved in ("renewal", "control") if reserved != lane)
-        now = _now()
-        sample = self.fd_sample
-        if sample is None or now - sample[0] >= FD_SAMPLE_INTERVAL_SECONDS:
-            self._measure(now)
-            sample = self.fd_sample
-        if sample is None:
-            return ""
         estimate = sample[1] + max(0, self.live_fd - sample[2])
-        if soft - estimate - self.pending_fd < 2 * (keep + ticket.fds):
-            self._measure(now)
-            if self.fd_sample is not None:
-                estimate = self.fd_sample[1]
-        return "fd_reserve_exhausted" if estimate + self.pending_fd + ticket.fds + keep > soft else ""
+        near = soft - estimate - self.pending_fd < 2 * (keep + ticket.fds)
+        return ("fd_reserve_exhausted" if estimate + self.pending_fd + ticket.fds + keep > soft else ""), near
 
-    def _measure(self, now):
-        fds = _open_fds()
-        if fds is not None:
-            # 目录枚举临时 FD 计入估算，保留一个保守余量。
-            self.fd_sample = now, len(fds), self.live_fd
+    # LLM: 锁外列一次 /dev/fd。样本的时刻取列目录之前，live_fd 也在列目录之前读取，这期间打开的连接可能被重复计入，
+    #   估算只会偏保守。新样本与旧估算相差超过 FD 预留时计 fd_estimate_drift，并以实数为准。
+    # 函数用途: 确保 FD 样本不早于 stale_before：已经够新就直接返回；否则单飞测量，并发请求排在同一把采样锁后复用结果。
+    def calibrate(self, stale_before):
+        sample = self.fd_sample
+        if sample is not None and sample[0] >= stale_before:
+            return
+        with self.sampling:
+            sample = self.fd_sample
+            if sample is not None and sample[0] >= stale_before:
+                return
+            with self.lock:
+                live = self.live_fd
+            started = _now()
+            fds = _open_fds()
+            if fds is None:
+                return
+            with self.lock:
+                previous, self.fd_sample = self.fd_sample, (started, len(fds), live)
+        if previous is not None:
+            drift = abs(len(fds) - (previous[1] + max(0, live - previous[2])))
+            if drift > max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve):
+                health_metrics.SQLITE_ADMISSION.add("fd_estimate_drift")
+
+    # 函数用途: 一次锁内判定与记账，返回 (拒绝原因, 是否需要重新测量后复判)。
+    #   离软限过近时（FD 拒绝必然过近），decide 为假就不记账、不拒绝，交给调用方在锁外重新测量后复判。
+    def _admit(self, ticket, db_limit, process_limit, source_limit, soft, *, decide):
+        with self.lock:
+            held = health_metrics.monotonic()
+            refusal, near = self._refusal(ticket, db_limit, process_limit, source_limit, soft)
+            recheck = near and not decide
+            if recheck:
+                refusal = ""
+            elif not refusal:
+                self.by_type[ticket.backend, ticket.lane] += 1
+                self.by_db[ticket.backend, ticket.database, ticket.lane] += 1
+                if ticket.source is not None:
+                    self.by_source[ticket.source, ticket.lane] += 1
+                self.pending_fd += ticket.fds
+                self.fd_by_lane[ticket.lane] += ticket.fds
+                ticket.state = "pending"
+            hold = health_metrics.monotonic() - held
+        health_metrics.SQLITE_LEDGER_HOLD.observe(hold, "reserve")
+        return refusal, recheck
 
     def reserve(self, ticket, db_limit, process_limit, source_limit):
-        with self.lock:
-            refusal = self._refusal(ticket, db_limit, process_limit, source_limit)
-            if refusal:
-                return refusal
-            self.by_type[ticket.backend, ticket.lane] += 1
-            self.by_db[ticket.backend, ticket.database, ticket.lane] += 1
-            if ticket.source is not None:
-                self.by_source[ticket.source, ticket.lane] += 1
-            self.pending_fd += ticket.fds
-            self.fd_by_lane[ticket.lane] += ticket.fds
-            ticket.state = "pending"
-        return ""
+        soft = _fd_soft_limit() if ticket.fds else None
+        requested = _now()
+        if soft is not None:
+            self.calibrate(requested - FD_SAMPLE_INTERVAL_SECONDS)
+        refusal, recheck = self._admit(ticket, db_limit, process_limit, source_limit, soft, decide=False)
+        if recheck:
+            self.calibrate(requested)
+            refusal, _ = self._admit(ticket, db_limit, process_limit, source_limit, soft, decide=True)
+        return refusal
 
     def opened(self, ticket):
         with self.lock:
@@ -359,18 +396,41 @@ class _CapacityLedger:
             self.cache_total += 1
             return True
 
-    def note_progress(self):
-        with self.changed:
+    # 函数用途: 唤醒等该库与等任意归还的等待者（调用方持 self.lock）。
+    def _wake(self, database):
+        for key in {database, _ANY_DATABASE}:
+            slot = self.wakeups.get(key)
+            if slot is not None:
+                slot[0].notify_all()
+
+    # 函数用途: 记一次与 database 相关的进展（池归还空闲连接、取消或中断），只唤醒相关等待者。
+    def note_progress(self, database):
+        with self.lock:
             self.sequence += 1
-            self.changed.notify_all()
+            self._wake(database)
 
     def progress(self):
         with self.lock:
             return self.sequence
 
+    # LLM: previous 为 (库, 尝试前的序号)。库为 _ANY_DATABASE 时，任意归还都唤醒（进程级与 FD 原因）；否则只等该库的归还或进展通知。
+    #   入睡前序号已经变过（尝试与入睡之间有任意归还）就立即返回真，由调用方重试，不会漏掉唤醒。
+    # 函数用途: 等到 previous 之后的相关进展；返回是否有进展（超时为假）。
     def wait_for_progress(self, previous, timeout):
-        with self.changed:
-            return self.changed.wait_for(lambda: self.sequence != previous, timeout=timeout)
+        database, sequence = previous
+        with self.lock:
+            if self.sequence != sequence:
+                return True
+            slot = self.wakeups.get(database)
+            if slot is None:
+                slot = self.wakeups[database] = [threading.Condition(self.lock), 0]
+            slot[1] += 1
+            try:
+                return slot[0].wait_for(lambda: self.sequence != sequence, timeout=timeout)
+            finally:
+                slot[1] -= 1
+                if not slot[1]:
+                    del self.wakeups[database]
 
     def waiter_refusal(self, database):
         with self.lock:
@@ -430,9 +490,10 @@ class _CapacityLedger:
                     queue[0][0].set()
 
     def release(self, ticket):
-        with self.changed:
+        with self.lock:
             if ticket.state not in {"pending", "open"}:
                 return
+            held = health_metrics.monotonic()
             if ticket.state == "pending":
                 self.pending_fd -= ticket.fds
             else:
@@ -448,7 +509,9 @@ class _CapacityLedger:
             if ticket.fds:
                 self._decrement(self.fd_by_lane, ticket.lane, ticket.fds)
             self.sequence += 1
-            self.changed.notify_all()
+            self._wake(ticket.database)
+            hold = health_metrics.monotonic() - held
+        health_metrics.SQLITE_LEDGER_HOLD.observe(hold, "release")
 
     @staticmethod
     def _decrement(counter, key, amount=1):
@@ -567,30 +630,39 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
             raise refusal from None
     admitted = False
     try:
-        ticket = _reserve_in_fifo(reserve, deadline=deadline, wait_key=wait_key, check=check, refusal=refusal)
+        ticket = _reserve_in_fifo(path, reserve, deadline=deadline, wait_key=wait_key, check=check, refusal=refusal)
         admitted = True
         return ticket
     finally:
         health_metrics.SQLITE_ADMISSION.add("waited_admitted" if admitted else "waited_refused")
 
 
-def _reserve_in_fifo(reserve, *, deadline, wait_key, check, refusal):
+# 函数用途: 被拒原因对应的等待范围（S3-5）：每库上限只等同库的归还，进程级与 FD 原因等任意归还。
+def _progress_scope(path, reason):
+    return path if reason == "sqlite_connection_capacity_database" else _ANY_DATABASE
+
+
+def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
     from ..common.cancellation import register_cancellation_callback
     from ..concurrency.interrupt import register_interrupt_callback
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-    with (_CAPACITY.fifo_turn(wait_key, deadline, refusal, cancellable=True, check=lambda: check(refusal)),
-          register_interrupt_callback(_CAPACITY.note_progress),
-          register_cancellation_callback(_CAPACITY.note_progress)):
+    ledger = _CAPACITY
+
+    def wake():
+        ledger.note_progress(path)
+
+    with (ledger.fifo_turn(wait_key, deadline, refusal, cancellable=True, check=lambda: check(refusal)),
+          register_interrupt_callback(wake), register_cancellation_callback(wake)):
         while True:
-            sequence = _CAPACITY.progress()
+            sequence = ledger.progress()
             try:
                 return reserve()
             except RuntimeDatabaseDeferred as error:
                 remaining = deadline - _now()
                 if error.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
                     raise
-                ready = _CAPACITY.wait_for_progress(sequence, remaining)
+                ready = ledger.wait_for_progress((_progress_scope(path, error.reason), sequence), remaining)
                 check(error)
                 if not ready:
                     raise
@@ -1096,7 +1168,7 @@ class PooledSqlite:
                     remaining = deadline - _now()
                     if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS or remaining <= 0:
                         raise
-                    if not _CAPACITY.wait_for_progress(sequence, remaining):
+                    if not _CAPACITY.wait_for_progress((_progress_scope(self.path, error.reason), sequence), remaining):
                         raise
 
     @staticmethod
@@ -1109,7 +1181,7 @@ class PooledSqlite:
         if closed:
             registry.close(entry)
         else:
-            _CAPACITY.note_progress()
+            _CAPACITY.note_progress(entry.state.path)
 
     @contextmanager
     def checkout(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

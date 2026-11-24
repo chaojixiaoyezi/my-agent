@@ -131,6 +131,7 @@ def _sqlite_summary() -> dict:
         "admission_wait": health_metrics.SQLITE_WAIT.snapshot(),
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
         "admission": health_metrics.SQLITE_ADMISSION.snapshot(),
+        "ledger_hold": health_metrics.SQLITE_LEDGER_HOLD.snapshot(),
         "limits": light["limits"],
     }
 
