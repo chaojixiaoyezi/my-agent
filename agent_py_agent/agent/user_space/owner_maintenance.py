@@ -47,6 +47,8 @@ _QUOTA_CATCH_UP_MAX_MS = 100
 _OWNER_LANE_SLICE_MS = 25
 # 配额高水位时维护提前到期的最短间隔秒数。
 _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS = 300
+# 一轮存储通道（每条通道各跑到完成一次）最长持续的秒数，取默认维护周期；超过就开新一轮，游标原样保留。
+_STORAGE_LANE_PASS_MAX_SECONDS = _DEFAULT_INTERVAL_SECONDS
 # 一次整份拒绝写入摘要日志的原因条数上限；只截断日志，不影响维护状态里的完整 load_errors。
 _REFUSAL_REASONS_MAX_COUNT = 8
 
@@ -234,6 +236,22 @@ def _retention_maintenance_due(
             and (_owner_pressure_for_root(home) or {}).get('level') in ('high', 'critical')):
         return True
     return last_attempt <= 0 or current - last_attempt >= interval
+
+
+# LLM: 续片只恢复本轮还没完成的通道。一条始终完成不了的通道（例如持续写入下的大线程索引重建：目录一变就从头扫）
+#   会让这一轮永不结束，已完成的通道（包括 S2-2 的本库自证删除通道）再也排不上，runtime.db 与 local.db 只增不减。
+#   本轮开始满一个默认维护周期就开新一轮：全部通道重新排入，游标原样保留，完成不了的通道从原位继续。
+#   旧状态缺开始时刻、时刻非法或在当前之后（时钟回拨）时不打断本轮，只从当前时刻重新计时，至多晚一个周期开新一轮。
+# 函数用途: 返回 (本轮是否已到最长时长, 本轮应记下的开始时刻)。
+def _storage_lane_pass_anchor(state: dict[str, Any], now: float) -> tuple[bool, float]:
+    import math
+
+    started = state.get('pass_started_at')
+    if type(started) not in (int, float) or not math.isfinite(started) or started > now:
+        return False, now
+    if now - started >= _STORAGE_LANE_PASS_MAX_SECONDS:
+        return True, now
+    return False, float(started)
 
 
 # LLM: 上轮partial确有推进（或旧状态无该键）照旧逐拍续作；连续两轮续点全同的partial距上次尝试满压力重排间隔才再续，
@@ -1550,7 +1568,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                              and (deletion_allowed(kind.kind) or kind.kind in projection_kinds)
                              and (kind.kind != 'global_indexes' or global_allowed)}
             # 同资格续片只恢复原待续集合（空集合也有意义）；删除证明首次完成才纳入尚未合格的领域。
-            if original.get('continuation_pending') and isinstance(original.get('coordinator_lanes'), dict):
+            #   本轮到最长时长时改开新一轮（见 _storage_lane_pass_anchor）。
+            expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
+            if (original.get('continuation_pending') and isinstance(original.get('coordinator_lanes'), dict)
+                    and not expired):
                 pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
                 candidates = projection_check_candidates() & lane_adapters.keys()
                 projection_check_only.update((candidates - pending) | (set(carried_checks) & pending))
@@ -1561,6 +1582,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 state['pending_kinds'] = sorted(pending)
             else:
                 state.pop('pending_kinds', None)
+                pass_started_at = float(now)
+            state['pass_started_at'] = pass_started_at
             state['retention_deletion_safe'] = retention_safe
             lane_state = run_storage_maintenance_slice(state, lane_adapters,
                 max_items=len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
@@ -1766,14 +1789,18 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 if kind.kind not in {'cache_tmp_trash', 'gateway_terminal', 'session_pair_rate'}}
     adapters.update(cache_tmp_trash=quota_step, gateway_terminal=receipt_step, session_pair_rate=session_pair_step)
     original = {**original, 'schema_generation': expected[0], 'maintenance_epoch': expected[1]}
+    expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
     if (not original.get('continuation_pending', False)
-            or original.get('retention_deletion_safe') is False):
+            or original.get('retention_deletion_safe') is False or expired):
+        # 新一轮：全部通道重新排入；本轮到最长时长时也在这里开新一轮（见 _storage_lane_pass_anchor）。
         original.pop('pending_kinds', None)
+        pass_started_at = float(now)
     elif isinstance(original.get('pending_kinds'), list):
         candidates = projection_check_candidates()
         projection_check_only.update((candidates - set(original['pending_kinds']))
                                      | (set(carried_checks) & set(original['pending_kinds'])))
         original['pending_kinds'] = sorted(set(original['pending_kinds']) | candidates)
+    original['pass_started_at'] = pass_started_at
     state = run_storage_maintenance_slice(original, adapters,
         max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
         max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + len(LANE_BINDINGS) * _OWNER_LANE_SLICE_MS / 1000,
