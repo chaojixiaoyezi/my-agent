@@ -109,6 +109,8 @@ _PIN_CURSOR_KEY = "pins:projection"
 _PIN_BUILDS = OrderedDict()
 _PIN_BUILDS_LOCK = threading.Lock()
 _CURRENT_PIN_BUILDS = OrderedDict()
+# 为别的owner让出槽位而停放的构建器（LRU，容量同槽位数）；同owner带同一令牌回来时原样续跑。
+_PARKED_PIN_BUILDS = OrderedDict()
 _EXECUTION_CURSOR_KEY = "execution:pending"
 _EXECUTION_PLANS = OrderedDict()
 _CANDIDATE_NODES_CURSOR_KEY = "candidate:immutable_nodes"
@@ -119,6 +121,8 @@ _PIN_UNIT_HOT_ATTEMPT_COUNT = 3
 _PIN_UNIT_HOT_QUIET_SECONDS = 300
 # 目录单元这么多成员以内在一次调用里同步列完（名字与inode，不逐成员计预算），列表不再跨切片被并发改名打断。
 _PIN_DIRECTORY_SYNC_LIST_MEMBERS = 4096
+# 构建器占住槽位连续用满这么多个维护片后，别的owner被拒时才可被停放让出槽位（时间片）。
+_PIN_SLOT_QUANTUM_SLICE_COUNT = 16
 
 
 # LLM: 单元只缓存自己来源的贡献；代次变化只让本单元失效重读，绝不据旧贡献断言无新引用。
@@ -1027,6 +1031,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.budget = context.scan_budget
         self.phase = "build"
         self.progress_steps = 0
+        self.slices = 0
         self.paused = False
         self.published = False
         self.index_revisions = []
@@ -2458,6 +2463,7 @@ def _budgeted_pin_projection(context):
                 context.scan_partial = True
                 return None, False
             continuation = snapshot.phase == "discovery"
+            snapshot.slices += 1
             snapshot.budget = context.scan_budget
             snapshot.context = context
             protection = snapshot.current(context.errors)
@@ -2509,6 +2515,8 @@ def _budgeted_pin_projection(context):
 
 def _admit_pin_projection(context, owner, token):
     candidate = None
+    roots = context.conversation_roots if context.requested_roots is None else context.requested_roots
+    chunk = getattr(context.config, "memory_reference_pin_chunk_bytes", reference_pins._PIN_SOURCE_CHUNK_BYTES)
     for attempt in range(2):
         retired = []
         probe = None
@@ -2522,17 +2530,29 @@ def _admit_pin_projection(context, owner, token):
                     victim = next(iter(_PIN_BUILDS))
                 retired.append(_PIN_BUILDS.pop(victim))
             snapshot = _PIN_BUILDS.get(owner)
-            if snapshot is not None and (snapshot.token != token or snapshot.requested_roots != (
-                    context.conversation_roots if context.requested_roots is None else context.requested_roots)
-                                         or snapshot.contents["chunk_bytes"] != getattr(context.config,
-                                             "memory_reference_pin_chunk_bytes", reference_pins._PIN_SOURCE_CHUNK_BYTES)):
+            if snapshot is not None and (snapshot.token != token or snapshot.requested_roots != roots
+                                         or snapshot.contents["chunk_bytes"] != chunk):
                 retired.append(_PIN_BUILDS.pop(owner))
                 snapshot = None
+            # 停放的同owner构建器只在同令牌、同根、同块大小时续跑；否则其进度已不可信，直接退休。
+            parked = _PARKED_PIN_BUILDS.pop(owner, None) if snapshot is None else None
+            if parked is not None and (parked.closed or parked.token != token or parked.requested_roots != roots
+                                       or parked.contents["chunk_bytes"] != chunk):
+                retired.append(parked)
+                parked = None
             available = len(_PIN_BUILDS) < capacity
             if snapshot is None and not available and attempt == 0:
-                probe_owner = next(iter(_PIN_BUILDS))
-                probe = (probe_owner, _PIN_BUILDS[probe_owner])
-                _PIN_BUILDS.move_to_end(probe_owner)
+                available = _park_pin_build(capacity, retired)
+                if not available:
+                    probe_owner = next(iter(_PIN_BUILDS))
+                    probe = (probe_owner, _PIN_BUILDS[probe_owner])
+                    _PIN_BUILDS.move_to_end(probe_owner)
+            if parked is not None:
+                if available:
+                    parked.slices = 0
+                    _PIN_BUILDS[owner] = snapshot = parked
+                else:
+                    _PARKED_PIN_BUILDS[owner] = parked
         for old in retired:
             old.close()
         if snapshot is not None:
@@ -2572,6 +2592,28 @@ def _admit_pin_projection(context, owner, token):
         if removed is not None:
             removed.close()
     return None
+
+
+# LLM: 调用方持_PIN_BUILDS_LOCK；只停放已用满时间片且此刻无人持锁的构建器，用片最多者先让；
+#   生成器与单元原样保留供同令牌续跑，缓存FD立即关闭（_chunks从不跨暂停持FD）。
+# 函数用途: 槽位已满时按时间片腾出一个构建器槽位，返回是否腾出。
+def _park_pin_build(capacity, retired):
+    eligible = sorted(((build.slices, key) for key, build in _PIN_BUILDS.items()
+                       if build.slices >= _PIN_SLOT_QUANTUM_SLICE_COUNT), key=lambda item: item[0], reverse=True)
+    for _, key in eligible:
+        build = _PIN_BUILDS[key]
+        if not build.lock.acquire(blocking=False):
+            continue
+        try:
+            del _PIN_BUILDS[key]
+            reference_pins._close_source_descriptors(build.contents["fds"])
+            _PARKED_PIN_BUILDS[key] = build
+            while len(_PARKED_PIN_BUILDS) > capacity:
+                retired.append(_PARKED_PIN_BUILDS.popitem(last=False)[1])
+        finally:
+            build.lock.release()
+        return True
+    return False
 
 
 # LLM: 只非阻塞借用同owner已发布投影的单元表；根、策略或块大小不同则从头构建，借不到锁不等待。

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1840,
+  "count": 1841,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9634,6 +9634,14 @@
       "unit": "个成员",
       "category": "其它",
       "description": "目录单元这么多成员以内在一次调用里同步列完（名字与inode，不逐成员计预算），列表不再跨切片被并发改名打断。"
+    },
+    {
+      "name": "_PIN_SLOT_QUANTUM_SLICE_COUNT",
+      "file": "agent_py_agent/agent/memory_store/retention_scan.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "构建器占住槽位连续用满这么多个维护片后，别的owner被拒时才可被停放让出槽位（时间片）。"
     },
     {
       "name": "_PIN_UNIT_HOT_ATTEMPT_COUNT",

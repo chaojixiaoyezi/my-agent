@@ -37,10 +37,11 @@ def _entry_budget_and_clean_registries(monkeypatch):
     monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
     yield
     with scan._PIN_BUILDS_LOCK:
-        builds = [*scan._PIN_BUILDS.values(), *scan._CURRENT_PIN_BUILDS.values()]
-        scan._PIN_BUILDS.clear()
-        scan._CURRENT_PIN_BUILDS.clear()
-        scan._EXECUTION_PLANS.clear()
+        builds = [*scan._PIN_BUILDS.values(), *scan._CURRENT_PIN_BUILDS.values(),
+                  *getattr(scan, "_PARKED_PIN_BUILDS", {}).values()]
+        for registry in (scan._PIN_BUILDS, scan._CURRENT_PIN_BUILDS, scan._EXECUTION_PLANS,
+                         getattr(scan, "_PARKED_PIN_BUILDS", {})):
+            registry.clear()
     for build in builds:
         build.close()
 
@@ -616,3 +617,52 @@ def test_busy_directory_relisting_fits_in_every_tick(tmp_path, clock):
         report, progress = _tick(service)
         assert not report.scan_partial and not progress, progress
     assert not expired.exists() and not cache.exists()
+
+
+# (d1, S2-3b) 槽位已满时按时间片轮转：长首建owner用满时间片后被停放，短owner在"时间片+自身片数+2"拍内完成；
+#   长owner带同一令牌续跑并完成，结束时至多一个构建器且无停放。
+def test_full_slots_rotate_by_quantum_and_the_parked_build_resumes(tmp_path, monkeypatch, clock):
+    monkeypatch.setattr(scan, "_pin_capacity", lambda: 1)
+    _, alone = _owner(tmp_path / "alone", threads=2, entries=16)
+    short_ticks = _ticks_to_settle(alone)
+    _, long_service = _owner(tmp_path / "long", threads=120, entries=16)
+    _, short_service = _owner(tmp_path / "short", threads=2, entries=16)
+    report, progress = _tick(long_service)
+    token = progress["token"]
+    quantum = scan._PIN_SLOT_QUANTUM_SLICE_COUNT
+    for tick in range(1, 512):
+        report, _ = _tick(short_service)
+        if not report.scan_partial:
+            break
+        long_report, long_progress = _tick(long_service)
+        assert long_report.scan_partial and long_progress["token"] == token
+    else:
+        pytest.fail("short owner never got a slot")
+    assert tick <= quantum + short_ticks + 2, (tick, short_ticks)
+    for _ in range(512):
+        long_report, long_progress = _tick(long_service)
+        if not long_report.scan_partial:
+            break
+        assert long_progress["token"] == token
+    else:
+        pytest.fail("parked build did not resume to completion")
+    with scan._PIN_BUILDS_LOCK:
+        assert len(scan._PIN_BUILDS) <= 1 and not scan._PARKED_PIN_BUILDS
+
+
+# (d2) 热owner每个周期都发布并交还槽位，不会独占唯一槽位（回归守护）。
+def test_hot_owner_releases_its_slot_every_cycle(tmp_path, monkeypatch, clock):
+    monkeypatch.setattr(scan, "_pin_capacity", lambda: 1)
+    _, alone = _owner(tmp_path / "alone", threads=2)
+    short_ticks = _ticks_to_settle(alone)
+    hot_home, hot_service = _owner(tmp_path / "hot", threads=8)
+    _churn_on_open(monkeypatch, _threads_dir(hot_home) / "t000.json")
+    _, short_service = _owner(tmp_path / "short", threads=2)
+    for tick in range(1, 64):
+        _tick(hot_service)
+        report, _ = _tick(short_service)
+        if not report.scan_partial:
+            break
+    else:
+        pytest.fail("hot owner kept the only slot")
+    assert tick <= short_ticks + 2, (tick, short_ticks)
