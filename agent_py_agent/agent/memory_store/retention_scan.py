@@ -1853,8 +1853,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         pass
                 elif self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin source generation changed", str(path))
-                elif (stamp is not None and not reference_pins._is_settled(stamp)
-                      and self.post_scopes.get(path) not in ("settled", current)):
+                elif stamp is not None and self.post_scopes.get(path) not in ("settled", current):
+                    # 双轨审查 D-P1-5：不论现在是否已沉降，post作用域既非settled也非本pass的来源都不算干净：早先pass在
+                    #   未沉降时核过的字节不能凭"现在已沉降且stat未变"为本次发布作证，须回到核验补一次冷态复读（同批内提交扫口径）。
                     clean = False
             except _PinReadChanged as exc:
                 self._source_changed(path, exc)
@@ -2519,7 +2520,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 self.pending = (None, self.sources)
             yield 1
             yield from self._verify()
-            if not self._stale_readable() and self._sweep():
+            # 双轨审查 D-P1-5：提交扫复列目录时可能让某单元失效而不抛错，扫后再查一次，有可读失效单元就回到重读。
+            if not self._stale_readable() and self._sweep() and not self._stale_readable():
                 break
         for unit in self.units.values():
             if unit.state == "read":
@@ -2792,6 +2794,14 @@ def _budgeted_pin_projection(context):
             return None, False
         context.errors.append(_pin_source_error(exc))
         return (_RetentionPins(owner, complete=False), False), False
+    except Exception:
+        # 双轨审查 B-P2-5：其余异常（如超深嵌套 JSON 的 RecursionError）同样退休本次构建，与 current_retention_pins
+        #   同口径，不把已死的生成器留在 _PIN_BUILDS 里让该 owner 一直拿不到发布。
+        with _PIN_BUILDS_LOCK:
+            if _PIN_BUILDS.get(owner) is snapshot:
+                _PIN_BUILDS.pop(owner)
+        snapshot.close()
+        raise
     if protection is None:
         context.scan_partial = True
     return protection, continuation

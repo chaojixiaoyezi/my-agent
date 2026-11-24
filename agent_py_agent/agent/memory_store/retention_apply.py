@@ -124,6 +124,7 @@ def execute_retention_plan(
         if action.operation == "candidate_delete":
             continue
         if stopped or commit_transition is None and not _policy_unchanged(home, plan):
+            stopped = True
             results.append(replace(action, status="not_started", reason=_POLICY_CHANGED_REASON))
             scan_partial = True
             break
@@ -179,8 +180,15 @@ def execute_retention_plan(
     scan_cursor, pending_execution = retain_execution_actions(home, plan, results,
         roots=allowed_external_roots, config=config)
     scan_partial |= pending_execution
-    for root in (home.owner_tmp_dir, home.owner_cache_dir):
-        _prune_empty_ephemeral_dirs(Path(root), now=now.timestamp(), commit_transition=commit_transition)
+    # 双轨审查 D-P1-6：法律保留或策略变化让执行停下后，tmp/cache 的空目录清扫同样不做。直接路径没有逐步短门，
+    #   每次 rmdir 前重查一次策略，变了就停在原处，本轮记 partial、下一片重新规划；短门路径由各步原 transition 核权。
+    direct_check = None if commit_transition is not None else partial(_policy_unchanged, home, plan)
+    if not stopped:
+        for root in (home.owner_tmp_dir, home.owner_cache_dir):
+            _prune_empty_ephemeral_dirs(Path(root), now=now.timestamp(), commit_transition=commit_transition,
+                                        allowed=direct_check)
+        stopped = direct_check is not None and not direct_check()
+    scan_partial |= stopped
     report = MemoryRetentionReport(
         applied=True,
         actions=tuple(results),
@@ -753,7 +761,7 @@ def _prune_ephemeral_parents(root: Path, directory: Path, *, cutoff: float | Non
 #   扫描在门外、rmdir逐次入原短门；不额外回溯删除，以保留逐目录removed计数及短门边界。
 # 函数用途: 回收至少闲置一小时且祖先也过期的空子目录，不创建或删除根目录。
 def _prune_empty_ephemeral_dirs(root: Path, *, now: float, min_age_seconds: float = 3600.0,
-                                 commit_transition=None) -> int:
+                                 commit_transition=None, allowed=None) -> int:
     try:
         descriptor = open_directory_beneath(root, (), require_dir_fd=True)
     except (OSError, NoFollowPathError):
@@ -765,6 +773,8 @@ def _prune_empty_ephemeral_dirs(root: Path, *, now: float, min_age_seconds: floa
             parts = Path(directory).parts
             if not parts:
                 continue
+            if allowed is not None and not allowed():
+                break  # 调用方的删除许可已撤（如直接路径上新写入的法律保留）：剩余目录一个都不再碰。
             # LLM: 绑定本次相对目录，真实年龄和空目录仍由原写步骤重新验证。
             # 函数用途: 对本次枚举目录执行一个有界rmdir步骤。
             def operation(parts=parts):

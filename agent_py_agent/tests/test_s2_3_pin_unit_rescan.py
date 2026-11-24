@@ -353,6 +353,36 @@ def test_legal_hold_written_mid_execution_stops_the_remaining_actions(tmp_path, 
     assert len(remaining) == 3 and all(path.exists() for path in remaining)
 
 
+# (e4, 双轨审查 D-P1-6) 法律保留让直接执行路径停下后，tmp/cache 的过期空目录清扫同样不做：规划后、首个动作后、
+#   最后一个动作后（清扫之前）写入法律保留，三种时机下过期空目录都保留，本轮记 partial。
+@pytest.mark.parametrize("when", ["before", "after_first", "after_last"])
+def test_legal_hold_also_stops_the_ephemeral_directory_sweep(tmp_path, monkeypatch, clock, when):
+    home, service = _owner(tmp_path, threads=2)
+    caches = [_expired_cache(home, f"expired-{index}.bin") for index in range(2)]
+    empties = [Path(root) / "stale-empty" for root in (home.owner_tmp_dir, home.owner_cache_dir)]
+    for path in empties:
+        path.mkdir(parents=True, exist_ok=True)
+        os.utime(path, (1, 1))
+    plan = _settled_plan(service)
+    assert set(caches) <= {action.path for action in plan.actions}
+    planned = sum(action.operation != "candidate_delete" for action in plan.actions)
+    original, executed = apply._apply_action, []
+
+    def hold_at(**kwargs):
+        result = original(**kwargs)
+        executed.append(result)
+        if len(executed) == (1 if when == "after_first" else planned if when == "after_last" else 0):
+            _set_policy(home, legal_hold=True)
+        return result
+
+    if when == "before":
+        _set_policy(home, legal_hold=True)
+    monkeypatch.setattr(apply, "_apply_action", hold_at)
+    report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW,
+                                          allowed_external_roots=service.conversation_roots)
+    assert all(path.is_dir() for path in empties) and report.scan_partial
+
+
 # (e3) 规划后才加入legal_hold_task_ids的任务：执行端不删除。
 def test_task_put_on_legal_hold_after_planning_is_kept(tmp_path, clock):
     home, service = _owner(tmp_path, threads=1)
@@ -1131,3 +1161,61 @@ def test_conversation_trash_whose_thread_carries_a_pinned_id_is_kept(tmp_path, c
     else:
         pytest.fail("the unpinned conversation trash container was never purged")
     assert kept.exists() and not _pin_errors(report)
+
+
+def _projection(home):
+    return scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+
+
+# (d5a, 双轨审查 D-P1-5) 提交扫：post作用域既非settled也非本pass的来源不算干净，即使它现在已沉降、stat未变——
+#   早先pass在未沉降时核过的字节不能为本次发布作证（与批内提交扫同一口径）。
+def test_commit_sweep_rejects_a_source_last_verified_in_an_earlier_pass(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=2)
+    _ticks_to_settle(service)
+    projection = _projection(home)
+    leaf = _threads_dir(home) / "t000.json"
+    assert projection.sources[leaf][0] is not None and scan.reference_pins._is_settled(projection.sources[leaf][0])
+    projection.contents["pass_token"] = object()
+    assert projection._sweep()
+    projection.post_scopes[leaf] = object()
+    assert not projection._sweep()
+
+
+# (d5b, 双轨审查 D-P1-5) 提交扫让某单元失效却未抛错时，settle 不得带着失效单元发布：回到重读，同一拍内发布完整视图。
+def test_settle_rereads_a_unit_the_commit_sweep_invalidated(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    _ticks_to_settle(service)
+    _thread(home, "t001", refs=("ref-new",))
+    original, calls = scan._PinProjection._sweep, []
+
+    def invalidating(projection):
+        calls.append(1)
+        clean = original(projection)
+        if len(calls) == 1:
+            projection._unit_changed(_threads_dir(home) / "t000.json")
+        return clean
+
+    monkeypatch.setattr(scan._PinProjection, "_sweep", invalidating)
+    reads = _count_unit_reads(monkeypatch)
+    report, _ = _tick(service)
+    assert len(calls) >= 2 and not report.scan_partial, (calls, dict(reads))
+
+
+# (p5, 双轨审查 B-P2-5) 规划端投影遇到预期之外的异常（如 RecursionError）时退休本次构建：异常照常上抛，下一拍从新构建
+#   开始并能发布，不复用已死的生成器。
+def test_unexpected_error_retires_the_planning_projection(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    original, state = scan._PinProjection._verify, SimpleNamespace(raised=False)
+
+    def explode_once(projection):
+        if not state.raised:
+            state.raised = True
+            raise RecursionError("deeply nested pin source")
+        return (yield from original(projection))
+
+    monkeypatch.setattr(scan._PinProjection, "_verify", explode_once)
+    with pytest.raises(RecursionError):
+        for _ in range(64):
+            _tick(service)
+    assert Path(home.owner_home_dir) not in scan._PIN_BUILDS
+    _ticks_to_settle(service)
