@@ -47,6 +47,15 @@ def _complete_apply(service, *, now):
     pytest.fail(f"bounded apply failed to finish: {report.scan_cursor}")
 
 
+def _after_hot_quiet(monkeypatch):
+    # 热单元须全部监视路径静默满阈值才回到正常重读；把引用时钟推过阈值，模拟写入停止后的等待。
+    import time
+
+    real_ns = time.time_ns
+    monkeypatch.setattr(scan.reference_pins, "time", SimpleNamespace(
+        time_ns=lambda: real_ns() + (scan._PIN_UNIT_HOT_QUIET_SECONDS + 1) * 1_000_000_000))
+
+
 def _complete_pins(home, roots, errors, *, now):
     for _ in range(256):
         pins, complete = scan.current_retention_pins(home, roots, errors, now=now)
@@ -105,7 +114,7 @@ def test_task_state_discovery_never_rglobs_scratch(tmp_path, monkeypatch):
     _complete_plan(service, now=NOW)
 
 
-# 持续append必须结构化报告restart_required且零删除；停止漂移后沿原预算完成。
+# 持续append只让该来源单元重读，连续失败后转热并结构化报告hot且零删除；停止漂移并静默满阈值后沿原预算完成。
 # 不再把scan_budget=None解释成另一条同步全扫路径。
 def test_pin_append_retry_and_domain_isolation(tmp_path, monkeypatch):
     from itertools import count
@@ -153,14 +162,16 @@ def test_pin_append_retry_and_domain_isolation(tmp_path, monkeypatch):
         report = service.apply(now=NOW)
         assert report.applied and report.scan_partial
         assert not report.errors and report.actions == ()
-        assert report.scan_cursor[scan._PIN_CURSOR_KEY]["phase"] == "restart_required"
-        assert report.scan_cursor[scan._PIN_CURSOR_KEY]["change"]["side_effects"] == "not_started"
+        assert report.scan_cursor[scan._PIN_CURSOR_KEY]["phase"] != "restart_required"
         assert budgets.load_scan_cursor(home) == report.scan_cursor
         assert scratch.exists()
+    progress = report.scan_cursor[scan._PIN_CURSOR_KEY]
+    assert (progress["phase"], progress["hot"], progress["changed"]) == ("hot", 1, "curator_run")
     assert full_calls == []
     assert len(calls) >= 3, "budgeted slices did not exercise racing append"
 
     racing[0] = False
+    _after_hot_quiet(monkeypatch)
     for _ in range(16):
         report = service.apply(now=NOW)
         assert not report.errors
@@ -527,8 +538,9 @@ def test_trash_scoped_pins_revalidate_racing_source(tmp_path, monkeypatch, sourc
     assert calls and destination.exists()
     action = next(a for a in report.actions if a.path == destination)
     assert action.status != "deleted"
-    # 停止写入后才可能建立完整代次；无关正常源必须最终放行，相关/坏源继续保护。
+    # 停止写入且热单元静默满阈值后才可能建立完整代次；无关正常源必须最终放行，相关/坏源继续保护。
     monkeypatch.setattr(scan, "_fingerprint_source", original)
+    _after_hot_quiet(monkeypatch)
     settled = _complete_apply(service, now=later)
     assert destination.exists() is (source_kind in {"referenced", "corrupt"})
     if source_kind in {"unrelated", "mid_read", "unreadable"}:

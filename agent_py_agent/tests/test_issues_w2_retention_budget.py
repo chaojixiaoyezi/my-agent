@@ -1096,6 +1096,18 @@ def test_execution_continuation_loss_restarts_discovery_without_losing_actions(t
     assert not any(path.exists() for path in paths)
 
 
+def _republished_pins(home):
+    """被失效的单元须在下一次发布前重读；返回下一份完整发布的引用视图。"""
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+    for _ in range(128):
+        pins, complete = scan.current_retention_pins(home, (), [], now=NOW,
+            scan_budget=RetentionScanBudget(128, 8 * 1024 * 1024, float("inf")))
+        if complete:
+            return pins
+    pytest.fail("changed unit was not re-read into a complete publication")
+
+
 def test_cold_inventory_still_rechecks_new_workspace_references(tmp_path):
     from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
@@ -1177,10 +1189,12 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
         assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
             parent_before.st_ino, parent_before.st_mtime_ns, parent_before.st_ctime_ns)
         assert snapshot._stamp(leaf) != before
-        with pytest.raises(scan._PinReadChanged):
-            list(stream)
+        # 上一pass的冷叶metadata不能为本次发布作证：所属线程单元失效并遗忘旧观测，核验继续而不整份重启。
+        list(stream)
+        assert snapshot.units[("thread", leaf)].state == "stale" and leaf not in snapshot.sources
     finally:
         stream.close()
+    assert _republished_pins(home).protects(Path(home.owner_home_dir) / "evidence/new-reference", [])
 
 
 
@@ -1206,14 +1220,16 @@ def test_directory_leaf_generation_is_checked_before_yielding_its_budget_step(tm
     stream = snapshot._verify()
     try:
         for _ in range(128):
-            try:
-                next(stream)
-            except scan._PinReadChanged as error:
-                assert error.filename == str(leaf) and changed
+            next(stream)
+            if changed:
+                # 改写后的首次交还预算前已核真实代次：所属线程单元已失效，旧叶观测已遗忘。
+                assert snapshot.units[("thread", leaf)].state == "stale", \
+                    "changed leaf yielded before its real generation was checked"
+                assert leaf not in snapshot.sources
                 break
-            assert not changed, "changed leaf yielded before its real generation was checked"
         else:
             pytest.fail("directory verification never inspected the real cold leaf")
         assert leaf not in snapshot.verified_leaves
     finally:
         stream.close()
+    assert _republished_pins(home).protects(Path(home.owner_home_dir) / "evidence/new-reference", [])

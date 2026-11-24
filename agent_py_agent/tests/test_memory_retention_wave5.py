@@ -376,11 +376,12 @@ def test_legacy_pin_source_mid_read_change_is_not_cached(tmp_path, monkeypatch, 
             yield row
     monkeypatch.setattr(scan._PinProjection, "_rows", rows)
     snapshot = _ProjectionSnapshot(home, (), NOW)
-    with pytest.raises(OSError, match="MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"):
-        snapshot.current([])
-    assert changed == [path] and snapshot.value is None
+    # 读中变化只让正式单元重读（可在同一维护片内完成）；发布视图只能来自变化后的字节，读中旧字节不得缓存。
     pins, complete = _r5_finish_verification(snapshot, [])
+    assert changed == [path] and snapshot.projection.last_change == "formal"
     assert complete and pins.protects(target if source == "formal" else control, [])
+    if source == "formal":
+        assert not pins.protects(control, [])
 
 
 # LLM: 零有效期遵循正式写入的永久语义；实际plan/apply都要保护证据而非全局停清理。
@@ -670,11 +671,10 @@ def test_generic_pin_source_mid_read_change_is_not_cached(tmp_path, monkeypatch,
             yield row
     monkeypatch.setattr(scan._PinProjection, "_rows", rows)
     snapshot = _ProjectionSnapshot(home, (), NOW)
-    with pytest.raises(OSError):
-        snapshot.current([])
-    assert changed == [path] and snapshot.value is None
+    # 读中变化只让所属线程/运行单元重读；发布视图只能来自变化后的字节，读中旧引用不得缓存。
     pins, complete = _r5_finish_verification(snapshot, [])
-    assert complete and pins.protects(target, [])
+    assert changed == [path] and snapshot.projection.last_change == ("thread" if kind == "thread" else "curator_run")
+    assert complete and pins.protects(target, []) and not pins.protects(control, [])
 
 
 # LLM: 小预算和空源分别压体积及条目上限；新一轮来源集合不得滞留已删除路径，外层上下文须恢复。
@@ -888,8 +888,9 @@ def test_apply_rechecks_new_formal_pins(tmp_path):
     JsonlMemory(home.owner_memory_long_term_jsonl).add("user", "fact", attributes={"source_refs": [str(path)]})
     report = apply.execute_retention_plan(home=home, candidates=candidates, plan=plan, now=NOW)
     assert path.exists()
-    assert next(a for a in report.actions if a.path == path).status == "not_started"
-    assert report.scan_partial and path.exists()
+    # 执行前重核只重读变化的正式单元：新引用在同一调用内读入，动作按已受保护跳过，而非整份重启待续。
+    assert next(a for a in report.actions if a.path == path).status == "state_changed"
+    assert path.exists()
 
 
 # LLM: 各pin来源坏行都使相关回收关闭，不将解析器零条视为零引用。
@@ -1133,8 +1134,9 @@ def test_trash_purge_rechecks_original_source_pins(tmp_path, kind):
         ref = str(source) if kind == "path" else {"event_id": "daily-id"}
         JsonlMemory(home.owner_memory_long_term_jsonl).add("user", "fact", attributes={"source_refs": [ref]})
         report = apply.execute_retention_plan(home=home, candidates=candidates, plan=plan, now=later)
-        assert next(a for a in report.actions if a.path == container).status == "not_started"
-        assert report.scan_partial and (container / "payload").exists()
+        # 新增引用只让正式单元重读并在同一调用内读入；purge按已受保护跳过，而非整份重启待续。
+        assert next(a for a in report.actions if a.path == container).status == "state_changed"
+        assert (container / "payload").exists()
     assert (container / "payload").exists()
 
 
@@ -1834,7 +1836,8 @@ def test_r6_small_hot_formal_source_shares_one_mib_digest_budget(tmp_path, monke
         try:
             pins, complete = snapshot.current([])
         except OSError:
-            assert racing and snapshot.value is None
+            # 持续改写的运行文件只让其单元失效/转热；可发布不完整视图，但绝不发布完整视图。
+            assert racing and (snapshot.value is None or not snapshot.value[1])
         else:
             assert not racing and complete and not pins.protects(target, [])
         assert memory.path.stat().st_size <= total[0] <= 1024 * 1024
@@ -2025,12 +2028,9 @@ def test_r7_small_source_growth_probe_never_exceeds_digest_budget(tmp_path, monk
 
     monkeypatch.setattr(scan, "_fingerprint_source", opened)
     snapshot = _ProjectionSnapshot(home, (), NOW)
-    if growth:
-        with pytest.raises(OSError):
-            snapshot.current([])
-        assert snapshot.value is None
-    else:
-        assert snapshot.current([])[1]
+    # 读中增长只让正式单元在剩余预算内重读；发布只绑定增长后的完整字节，绝不发布增长前的观察。
+    assert snapshot.current([])[1]
+    assert snapshot.sources[memory.path][1] == hashlib.sha256(memory.path.read_bytes()).digest()
     assert bool(fired) is bool(growth) and 0 < total[0] <= 1024 * 1024
     assert snapshot.last_budget.size >= total[0]
 
@@ -2124,11 +2124,15 @@ def test_r8_non_streaming_parse_aba_never_publishes_transient_bytes(
         try:
             pins, complete = snapshot.current([])
         except OSError:
-            assert snapshot.value is None
+            assert snapshot.value is None or not snapshot.value[1]
             if fired:
                 break
         else:
-            pytest.fail("transient source bytes were published")
+            # 读中ABA只让所属单元重读；同片完成的发布只能来自恢复后的A（目标仍受保护），绝不来自瞬时B。
+            if source == "policy" or not (complete and pins.protects(target, [])):
+                pytest.fail("transient source bytes were published")
+            if fired:
+                break
     assert fired and path.read_text() == payload
     if source == "policy":
         assert fired[0][0].legal_hold is False

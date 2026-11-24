@@ -304,15 +304,26 @@ def test_relevant_source_change_exposes_structured_restart_reason(tmp_path):
     else:
         pytest.fail('没有推进到候选来源')
     Path(home.owner_memory_candidates_jsonl).write_text('{changed\n')
+    token = cursor[scan._PIN_CURSOR_KEY]['token']
     for _ in range(128):
         report = scan.build_retention_plan(home=home, candidates=service, now=NOW,
             scan_budget=RetentionScanBudget(4, 4096, float('inf')), scan_cursor=cursor)
         cursor = report.scan_cursor
         progress = cursor.get(scan._PIN_CURSOR_KEY, {})
-        if progress.get('phase') == 'restart_required':
-            assert progress['change']['code'] == 'MEMORY_RETENTION_PIN_SOURCE_CHANGED'
-            assert progress['change']['source'] == str(Path(home.owner_memory_candidates_jsonl).relative_to(home.owner_home_dir))
-            assert progress['change']['side_effects'] == 'not_started'
+        # 单元来源变化只让候选单元失效重读：进度令牌不变，游标给出变化的单元类别。
+        assert progress.get('phase') != 'restart_required' and not report.actions
+        if progress.get('changed') == 'candidates':
+            assert progress['token'] == token and progress['stale'] >= 1
             break
     else:
         pytest.fail('真实引用来源变化没有保留准确的失效诊断')
+    # 重读到损坏候选账仍整份拒绝，不能把坏源当作空引用。
+    for _ in range(128):
+        report = scan.build_retention_plan(home=home, candidates=service, now=NOW,
+            scan_budget=RetentionScanBudget(4, 4096, float('inf')), scan_cursor=cursor)
+        cursor = report.scan_cursor
+        if report.errors:
+            break
+        assert report.scan_partial and not report.actions
+    assert [error.error_code for error in report.errors] == ['MEMORY_RETENTION_CANDIDATES_UNREADABLE']
+    assert report.errors[0].path == str(home.owner_memory_candidates_jsonl)

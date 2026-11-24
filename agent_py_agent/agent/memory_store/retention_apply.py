@@ -105,13 +105,24 @@ def execute_retention_plan(
     audit_transition=None,
     config: object = None,
 ) -> MemoryRetentionReport:
-    results, errors = _commit_step(lambda: _apply_candidate_phase(candidates, plan, now=now), commit_transition)
+    # 直接路径没有逐步短提交门；规划后新写入的法律保留或策略变化必须在候选阶段和每个动作前拦下。
+    stopped = commit_transition is None and not _policy_unchanged(home, plan)
+    if stopped:
+        results = [replace(action, status="not_started", reason=_POLICY_CHANGED_REASON)
+                   for action in plan.actions if action.operation == "candidate_delete"]
+        errors = []
+    else:
+        results, errors = _commit_step(lambda: _apply_candidate_phase(candidates, plan, now=now), commit_transition)
     manifest_references = None
-    scan_partial = plan.scan_partial
+    scan_partial = plan.scan_partial or stopped
     pin_snapshot = ReferencePinSnapshot(home, allowed_external_roots, now, current_retention_pins, config=config, resumable=True)
     for action in plan.actions:
         if action.operation == "candidate_delete":
             continue
+        if stopped or commit_transition is None and not _policy_unchanged(home, plan):
+            results.append(replace(action, status="not_started", reason=_POLICY_CHANGED_REASON))
+            scan_partial = True
+            break
         try:
             if action.category == "tool_manifest" and manifest_references is None:
                 manifest_references = current_tool_manifest_references(home)
@@ -177,6 +188,21 @@ def execute_retention_plan(
     )
     _commit_step(lambda: _append_retention_audit(home, report=report, now=now), audit_transition)
     return report
+
+
+# 直接路径因规划后策略变化而未开始的动作原因；动作留待下一维护片重新规划。
+_POLICY_CHANGED_REASON = (RetentionPolicyChangedError.error_code
+                          + ": not_started; retention policy changed after planning, re-plan next maintenance slice")
+
+
+# LLM: 有规划指纹时任何策略字节变化都停；手工构造无指纹的计划至少重读策略，法律保留或读不出即停。
+# 函数用途: 判断直接执行路径的策略与规划时一致且没有新的法律保留。
+def _policy_unchanged(home, plan):
+    path = Path(home.owner_retention_json)
+    if plan.policy_fingerprint:
+        return file_fingerprint(path) == plan.policy_fingerprint
+    policy, error = _load_policy(path)
+    return error is None and policy is not None and not policy.legal_hold
 
 
 # LLM: None直接原调用不增I/O；实际callback只运输原短门，不能替代policy/目标CAS或延后借权。

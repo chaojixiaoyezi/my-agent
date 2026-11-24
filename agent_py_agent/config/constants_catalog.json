@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1837,
+  "count": 1839,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9626,6 +9626,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "一天按 86400 秒算：保留期换算成秒的统一口径。"
+    },
+    {
+      "name": "_PIN_UNIT_HOT_ATTEMPT_COUNT",
+      "file": "agent_py_agent/agent/memory_store/retention_scan.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "同一引用单元连续这么多次尝试都撞上来源变化即转为热单元：停止整份重读，只按元数据探测是否静默。"
+    },
+    {
+      "name": "_PIN_UNIT_HOT_QUIET_SECONDS",
+      "file": "agent_py_agent/agent/memory_store/retention_scan.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": "热单元全部监视路径静默满这么多秒才回到正常重读；与停滞维护的重新到期间隔一致。"
     },
     {
       "name": "_UNCURATED_PROBE_MAX_PAGES_COUNT",

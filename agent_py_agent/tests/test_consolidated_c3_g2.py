@@ -675,13 +675,17 @@ def test_same_stamp_directory_addition_is_rejected_by_prepublication_verificatio
     monkeypatch.setattr(directory_paging, 'directory_page', page)
     try:
         # 走真实build→pending→verify→current发表链；每拍仍使用正式默认预算。
-        with pytest.raises(scan._PinReadChanged):
-            for _ in range(32):
-                projection.budget = RetentionScanBudget.default()
-                assert projection.current([]) is None
-            pytest.fail('changed directory was neither rejected nor completed within bounded continuation')
-        assert added and projection.value is None
-        assert projection.phase == "verify" and projection.pending is not None
+        # 同stamp新增由发布前核验发现：只让所属目录单元重列并读入新任务，发布视图必须同时含新旧引用。
+        for _ in range(64):
+            projection.budget = RetentionScanBudget.default()
+            value = projection.current([])
+            if value is not None:
+                break
+        else:
+            pytest.fail('changed directory was neither re-read nor completed within bounded continuation')
+        pins, complete = value
+        assert added and complete and projection.last_change == 'dir'
+        assert {'old-proof', 'new-proof'} <= pins.ids
         assert state.read_bytes() == before
         assert added[0].is_file()
         assert _target_fds(directory) == []

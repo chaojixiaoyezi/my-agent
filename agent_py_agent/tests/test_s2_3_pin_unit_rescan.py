@@ -1,0 +1,581 @@
+"""S2-3a：引用投影按单元重读、热单元、提交扫、跨周期单元复用与直接路径策略复核。"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
+from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.local_storage.records import owner_protected_ref_ids
+from agent_py_agent.agent.memory_store import retention_apply as apply
+from agent_py_agent.agent.memory_store import retention_scan as scan
+from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
+from agent_py_agent.agent.memory_store.candidate_models import CandidateObservation, MemoryScope
+from agent_py_agent.agent.memory_store.candidates import CandidateService
+from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
+from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionAction
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
+OLD = "2024-01-01T00:00:00+00:00"
+POLICY_CHANGED = "MEMORY_RETENTION_POLICY_CHANGED"
+
+
+@pytest.fixture(autouse=True)
+def _entry_budget_and_clean_registries(monkeypatch):
+    # 只按条目/字节预算切片，不让机器速度决定切片边界；用例结束关闭本进程的全部投影与待办。
+    monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    yield
+    with scan._PIN_BUILDS_LOCK:
+        builds = [*scan._PIN_BUILDS.values(), *scan._CURRENT_PIN_BUILDS.values()]
+        scan._PIN_BUILDS.clear()
+        scan._CURRENT_PIN_BUILDS.clear()
+        scan._EXECUTION_PLANS.clear()
+    for build in builds:
+        build.close()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    # 引用时钟默认比墙钟快60秒：来源一写完即"已沉降"，只剩代次变化决定结果；用例可冻结到精确时刻。
+    state = SimpleNamespace(frozen=None)
+    monkeypatch.setattr(scan.reference_pins, "time", SimpleNamespace(
+        time_ns=lambda: state.frozen if state.frozen is not None else time.time_ns() + 60_000_000_000))
+    return state
+
+
+def _owner(root, *, threads=0, entries=128):
+    home = ensure_my_agent_home(root / "home")
+    service = MemoryRetentionService(home_paths=home, candidates=CandidateService(home.owner_memory_candidates_jsonl))
+    service.config = SimpleNamespace(retention_scan_slice_entries=entries, retention_scan_slice_bytes=8 * 1024 * 1024,
+                                     retention_scan_slice_ms=10_000)
+    for index in range(threads):
+        _thread(home, f"t{index:03d}")
+    return home, service
+
+
+def _threads_dir(home):
+    return Path(home.owner_home_dir) / "conversations" / "threads"
+
+
+# 线程按业务更新时间判定年龄；metadata.source_refs 是线程正文里的引用字段。
+def _thread(home, thread_id, *, days=0, refs=(), atomic=True):
+    path = _threads_dir(home) / f"{thread_id}.json"
+    thread = ConversationThread(thread_id=thread_id, canonical_user_id="probe",
+                                updated_at=(NOW - timedelta(days=days)).timestamp(), metadata={"source_refs": list(refs)})
+    if atomic:
+        write_private_json_file_atomic(path, thread.to_dict())
+    else:
+        path.write_text(json.dumps(thread.to_dict()), encoding="utf-8")
+    return path
+
+
+def _expired_cache(home, name="expired.bin", text="x"):
+    path = Path(home.owner_cache_dir) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, (1, 1))
+    return path
+
+
+# 已过回收宽限的回收容器：清除前须核对完整引用视图（依赖pins的类别），但不依赖Curator事实。
+def _expired_trash(home, name):
+    source = _expired_cache(home, name, "{}\n")
+    destination = Path(home.owner_trash_dir) / "retention" / "cache" / Path(name).stem
+    moved = apply._trash_file(home=home, action=MemoryRetentionAction(
+        action_id=f"fixture-{Path(name).stem}", category="cache", operation="trash_file", path=source,
+        reason="expired cache fixture", destination=destination, source_fingerprint=scan.file_fingerprint(source),
+        cutoff_timestamp=NOW.timestamp()), now=NOW - timedelta(days=60))
+    assert moved.status == "trashed" and destination.exists()
+    return destination
+
+
+def _task(home, task_id, *, status="DONE", updated_at=OLD):
+    root = Path(home.owner_tasks_dir) / "2026-01-01" / task_id
+    state = root / "work" / "state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"task_id": task_id, "status": status, "updated_at": updated_at}), encoding="utf-8")
+    return root
+
+
+def _set_policy(home, **updates):
+    path = Path(home.owner_retention_json)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.update(updates)
+    path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+# 投影每次打开该来源前都先推进其mtime：该单元每次读取尝试都必然撞上代次变化；同时按路径计数打开次数。
+def _churn_on_open(monkeypatch, path):
+    original = scan._fingerprint_source
+    state = SimpleNamespace(on=True, opens=Counter(), bump=time.time_ns())
+
+    def opened(target):
+        state.opens[Path(target)] += 1
+        if state.on and Path(target) == path:
+            state.bump = max(state.bump + 1_000_000, time.time_ns())
+            os.utime(path, ns=(state.bump, state.bump))
+        return original(target)
+
+    monkeypatch.setattr(scan, "_fingerprint_source", opened)
+    return state
+
+
+def _tick(service, *, now=NOW):
+    report = service.apply(now=now)
+    progress = report.scan_cursor.get(scan._PIN_CURSOR_KEY, {})
+    # 单元来源变化只让该单元重读；整份重启只留给全局前奏（owner清单、工作区、策略）。
+    assert progress.get("phase") != "restart_required", progress
+    return report, progress
+
+
+def _ticks_to_settle(service, *, now=NOW):
+    for tick in range(1, 257):
+        report, _ = _tick(service, now=now)
+        if not report.scan_partial:
+            return tick
+    pytest.fail("quiet owner did not settle")
+
+
+def _settled_plan(service):
+    cursor = {}
+    for _ in range(64):
+        plan = service.plan(now=NOW, scan_budget=budgets.RetentionScanBudget.default(), scan_cursor=cursor)
+        cursor = plan.scan_cursor
+        if not plan.scan_partial:
+            return plan
+    pytest.fail("quiet owner did not finish planning")
+
+
+# 周期未结束时单元在规划构建器里，结束后随发布移交执行端。
+def _unit_state(home, key):
+    owner = Path(home.owner_home_dir)
+    with scan._PIN_BUILDS_LOCK:
+        projection = scan._PIN_BUILDS.get(owner) or scan._CURRENT_PIN_BUILDS[owner]
+        return projection.units[key].state
+
+
+# (a1) 一个线程每次读取都在变：三次失败后转热，只按元数据探测；其余类别照常推进，依赖引用的删除暂停。
+def test_churning_thread_goes_hot_while_other_categories_keep_deleting(tmp_path, monkeypatch, clock):
+    quiet_home, quiet = _owner(tmp_path / "quiet", threads=8)
+    _thread(quiet_home, "old-1", days=400)
+    _expired_cache(quiet_home)
+    quiet_ticks = _ticks_to_settle(quiet)
+
+    home, service = _owner(tmp_path / "churn", threads=8)
+    expired = _thread(home, "old-1", days=400)
+    cache = _expired_cache(home)
+    churning = _threads_dir(home) / "t000.json"
+    churn = _churn_on_open(monkeypatch, churning)
+    for _ in range(2 * quiet_ticks):
+        report, progress = _tick(service)
+        if not cache.exists():
+            break
+    assert not cache.exists(), "one churning pin source must not stop non-pin categories"
+    assert (progress["phase"], progress["hot"], progress["stale"], progress["changed"]) == ("hot", 1, 0, "thread")
+    assert report.scan_partial and expired.exists()
+    for _ in range(4):
+        report, progress = _tick(service)
+        assert progress["phase"] == "hot" and expired.exists()
+    # 热单元不再整份重读：只有三次失败尝试真正打开过它；其他线程至多读取一次加首次发布前核验一次。
+    assert churn.opens[churning] == 3
+    others = [path for path in _threads_dir(home).glob("t*.json") if path != churning]
+    assert others and max(churn.opens[path] for path in others) <= 2
+
+
+# (a2) 每拍原子改写一个线程（换inode、目录随之变化），目录列表又跨切片：目录单元转热而不是整份重启。
+def test_directory_rename_churn_never_restarts_the_whole_projection(tmp_path, monkeypatch, clock):
+    quiet_home, quiet = _owner(tmp_path / "quiet", threads=20, entries=16)
+    _thread(quiet_home, "old-1", days=400)
+    _expired_cache(quiet_home)
+    quiet_ticks = _ticks_to_settle(quiet)
+
+    home, service = _owner(tmp_path / "churn", threads=20, entries=16)
+    expired = _thread(home, "old-1", days=400)
+    cache = _expired_cache(home)
+    for tick in range(2 * quiet_ticks):
+        _thread(home, "t000", refs=(f"revision-{tick}",))
+        report, progress = _tick(service)
+        if not cache.exists():
+            break
+    assert not cache.exists(), "directory churn must not stop non-pin categories"
+    assert progress["hot"] == 1 and report.scan_partial
+    assert _unit_state(home, ("dir", _threads_dir(home))) == "hot"
+    assert expired.exists()
+
+
+# (a3) 待续执行动作在单元转热后不可能通过：丢弃待办，让重新规划继续推进不依赖引用的类别。
+def test_hot_unit_drops_pending_pin_actions_so_replanning_continues(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=1)
+    churning = _threads_dir(home) / "t000.json"
+    expired = [_thread(home, f"old-{index}", days=400) for index in range(3)]
+    monkeypatch.setattr(budgets.RetentionScanBudget, "default",
+                        classmethod(lambda cls, config=None: cls(2, 1024 * 1024, float("inf"))))
+    for _ in range(256):
+        report = service.apply(now=NOW)
+        if scan._EXECUTION_CURSOR_KEY in report.scan_cursor:
+            break
+    else:
+        pytest.fail("fixture never left a pending pin action")
+    assert any(action.status == "not_started" for action in report.actions)
+    assert all(path.exists() for path in expired)
+
+    churn = _churn_on_open(monkeypatch, churning)
+    _thread(home, "t000", refs=("old-0",), atomic=False)
+    cache = _expired_cache(home)
+    for _ in range(256):
+        report, progress = _tick(service)
+        if not cache.exists():
+            break
+    else:
+        pytest.fail("pending pin actions kept blocking replanning while a unit was hot")
+    assert progress["hot"] == 1 and _unit_state(home, ("thread", churning)) == "hot"
+    assert churn.opens[churning] == 3 and all(path.exists() for path in expired)
+
+
+# 共用场景：静默期留下一份删除两条过期线程的旧计划；随后t000改为引用old-1并持续改写，转热后再追加old-2。
+#   t000最后一次成功读取不含任一引用，两条线程只靠"热单元使视图不完整"保护。
+def _hot_reference_owner(tmp_path, monkeypatch):
+    home, service = _owner(tmp_path, threads=4)
+    churning = _threads_dir(home) / "t000.json"
+    old1 = _thread(home, "old-1", days=400)
+    old2 = _thread(home, "old-2", days=400)
+    plan = _settled_plan(service)
+    assert {action.path for action in plan.actions if action.category == "conversation"} == {old1, old2}
+
+    _thread(home, "t000", refs=("old-1",), atomic=False)
+    churn = _churn_on_open(monkeypatch, churning)
+    cache = _expired_cache(home)
+    for _ in range(16):
+        report, progress = _tick(service)
+        if progress.get("phase") == "hot" and not cache.exists():
+            break
+    else:
+        pytest.fail("churning thread never went hot")
+    assert (progress["hot"], progress["changed"]) == (1, "thread")
+    assert old1.exists() and old2.exists()
+    _thread(home, "t000", refs=("old-1", "old-2"), atomic=False)
+    return SimpleNamespace(home=home, service=service, plan=plan, old1=old1, old2=old2, churning=churning,
+                           churn=churn)
+
+
+# (b) 热来源的引用（含最后一次读取之后才追加的）在规划、执行和外部通道上都不得删除。
+def test_hot_references_and_post_read_additions_are_never_deleted(tmp_path, monkeypatch, clock):
+    case = _hot_reference_owner(tmp_path, monkeypatch)
+    for _ in range(8):
+        report, progress = _tick(case.service)
+        assert progress["phase"] == "hot" and report.scan_partial
+        assert not [action for action in report.actions if action.category == "conversation"]
+    assert case.old1.exists() and case.old2.exists()
+    for _ in range(4):
+        errors = []
+        pins, complete = scan.current_retention_pins(case.home, (), errors, now=NOW)
+        assert not complete and not pins.complete and not errors
+    with pytest.raises(OSError, match="MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"):
+        owner_protected_ref_ids(Path(case.home.owner_home_dir), NOW.timestamp())
+    report = apply.execute_retention_plan(home=case.home, candidates=case.service.candidates, plan=case.plan,
+                                          now=NOW, allowed_external_roots=case.service.conversation_roots)
+    assert [action.status for action in report.actions if action.category == "conversation"] == ["not_started"]
+    assert not [action for action in report.actions if action.status in {"trashed", "deleted"}]
+    assert case.old1.exists() and case.old2.exists()
+
+
+# (c) 热单元全部监视路径静默满阈值才回到重读：阈值前1秒仍热，阈值后1秒重读，按最新正文放行/保护。
+def test_quiet_hot_unit_decays_and_is_reread(tmp_path, monkeypatch, clock):
+    case = _hot_reference_owner(tmp_path, monkeypatch)
+    case.churn.on = False
+    _thread(case.home, "t000", refs=("old-2",), atomic=False)
+    info = case.churning.stat()
+    newest = max(info.st_mtime_ns, info.st_ctime_ns)
+    quiet = scan._PIN_UNIT_HOT_QUIET_SECONDS * 1_000_000_000
+    clock.frozen = newest + quiet - 1_000_000_000
+    report, progress = _tick(case.service)
+    assert (progress["phase"], progress["hot"]) == ("hot", 1) and case.old1.exists()
+    clock.frozen = newest + quiet + 1_000_000_000
+    for _ in range(32):
+        report, progress = _tick(case.service)
+        if not report.scan_partial:
+            break
+    else:
+        pytest.fail(f"decayed unit did not converge: {progress}")
+    assert not case.old1.exists() and case.old2.exists()
+
+
+# (e1) 规划后才写入的法律保留：直接执行路径在候选阶段与首个动作前即停，零删除。
+def test_legal_hold_written_after_planning_stops_the_direct_executor(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=2)
+    expired = _thread(home, "old-1", days=400)
+    cache = _expired_cache(home)
+    plan = _settled_plan(service)
+    assert {expired, cache} <= {action.path for action in plan.actions}
+    _set_policy(home, legal_hold=True)
+    report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW,
+                                          allowed_external_roots=service.conversation_roots)
+    assert expired.exists() and cache.exists()
+    assert report.actions and all(action.status == "not_started" and action.reason.startswith(POLICY_CHANGED)
+                                  for action in report.actions)
+    assert report.scan_partial
+
+
+# (e2) 第一个动作之后才写入的法律保留：剩余动作全部不开始。
+def test_legal_hold_written_mid_execution_stops_the_remaining_actions(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    caches = [_expired_cache(home, f"expired-{index}.bin") for index in range(3)]
+    expired = _thread(home, "old-1", days=400)
+    plan = _settled_plan(service)
+    assert {*caches, expired} <= {action.path for action in plan.actions}
+    original, executed = apply._apply_action, []
+
+    def first_then_hold(**kwargs):
+        result = original(**kwargs)
+        executed.append(result)
+        if len(executed) == 1:
+            _set_policy(home, legal_hold=True)
+        return result
+
+    monkeypatch.setattr(apply, "_apply_action", first_then_hold)
+    report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW,
+                                          allowed_external_roots=service.conversation_roots)
+    assert len(executed) == 1
+    stopped = [action for action in report.actions if action.status == "not_started"]
+    assert len(stopped) == 1 and stopped[0].reason.startswith(POLICY_CHANGED) and report.scan_partial
+    remaining = [path for path in (*caches, expired) if path != executed[0].path]
+    assert len(remaining) == 3 and all(path.exists() for path in remaining)
+
+
+# (e3) 规划后才加入legal_hold_task_ids的任务：执行端不删除。
+def test_task_put_on_legal_hold_after_planning_is_kept(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=1)
+    task = _task(home, "held-later")
+    plan = _settled_plan(service)
+    assert any(action.category == "completed_task" and action.path == task for action in plan.actions)
+    _set_policy(home, legal_hold_task_ids=["held-later"])
+    report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW,
+                                          allowed_external_roots=service.conversation_roots)
+    assert (task / "work" / "state.json").exists()
+    assert not [action for action in report.actions if action.path == task and action.status != "not_started"]
+    assert all(action.reason.startswith(POLICY_CHANGED) for action in report.actions
+               if action.status == "not_started")
+
+
+# (e4) 已有待续执行动作，随后写入法律保留：下一拍什么都不执行（既有防线，回归守护）。
+def test_pending_plan_executes_nothing_after_a_new_legal_hold(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=1)
+    expired = [_thread(home, f"old-{index}", days=400) for index in range(3)]
+    monkeypatch.setattr(budgets.RetentionScanBudget, "default",
+                        classmethod(lambda cls, config=None: cls(2, 1024 * 1024, float("inf"))))
+    for _ in range(256):
+        report = service.apply(now=NOW)
+        if scan._EXECUTION_CURSOR_KEY in report.scan_cursor:
+            break
+    else:
+        pytest.fail("fixture never left a pending pin action")
+    assert all(path.exists() for path in expired)
+    _set_policy(home, legal_hold=True)
+    report = service.apply(now=NOW)
+    assert report.legal_hold and report.actions == ()
+    assert all(path.exists() for path in expired)
+
+
+# (f) 同一核验pass跨多次调用：某来源在前一片已核过后才变化，发布前同调用的提交扫必须发现并重读它。
+def test_change_after_its_verify_slice_is_caught_before_publication(tmp_path, monkeypatch, clock):
+    home, _ = _owner(tmp_path)
+    for index in range(20):
+        _thread(home, f"t{index:03d}", refs=(f"ref-{index:03d}",))
+    target = _threads_dir(home) / "t005.json"
+    roots = (Path(home.owner_home_dir) / "conversations",)
+
+    def budget(entries):
+        return budgets.RetentionScanBudget(entries, 8 * 1024 * 1024, float("inf"))
+
+    pins, complete = scan.current_retention_pins(home, roots, [], now=NOW, scan_budget=budget(1_000_000))
+    assert complete and "ref-005" in pins.ids
+    original, state = scan._PinProjection._stamp, SimpleNamespace(checked=False, written=False)
+
+    def traced(self, path):
+        if path == target and self.phase == "verify" and not state.written:
+            state.checked = True
+        return original(self, path)
+
+    monkeypatch.setattr(scan._PinProjection, "_stamp", traced)
+    for _ in range(10_000):
+        errors = []
+        pins, complete = scan.current_retention_pins(home, roots, errors, now=NOW, scan_budget=budget(1))
+        assert not errors
+        if complete:
+            break
+        if state.checked and not state.written:
+            _thread(home, "t005", refs=("ref-new",), atomic=False)
+            state.written = True
+    else:
+        pytest.fail("verification never finished")
+    assert state.written, "fixture must rewrite t005 after the slice that verified it"
+    assert "ref-new" in pins.ids
+
+
+# 线程正文改写成超过解析递归上限的深嵌套 JSON：读取抛 RecursionError，不在引用投影的已知异常里。
+def _poison(home, thread_id):
+    path = _threads_dir(home) / f"{thread_id}.json"
+    text = json.dumps(json.loads(path.read_text(encoding="utf-8")))
+    path.write_text(text[:-1] + ', "deep": ' + "[" * 100_000 + "]" * 100_000 + "}", encoding="utf-8")
+
+
+# (f2) 复核途中单元重读被未列出的异常打断：生成器已死，后续调用不得把上一次发布的结果当完整视图再发布。
+def test_settle_that_dies_never_republishes_the_old_pins(tmp_path, clock):
+    home, _ = _owner(tmp_path)
+    for index in range(4):
+        _thread(home, f"t{index:03d}", refs=(f"ref-{index:03d}",))
+    roots = (Path(home.owner_home_dir) / "conversations",)
+    budget = budgets.RetentionScanBudget(1_000_000, 8 * 1024 * 1024, float("inf"))
+    pins, complete = scan.current_retention_pins(home, roots, [], now=NOW, scan_budget=budget)
+    assert complete and "ref-001" in pins.ids
+    _thread(home, "t900", refs=("ref-new",))
+    _poison(home, "t001")
+    for _ in range(4):
+        try:
+            pins, complete = scan.current_retention_pins(home, roots, [], now=NOW, scan_budget=budget)
+        except RecursionError:
+            continue
+        assert not complete, "a dead verify republished the previous pins as complete"
+    _thread(home, "t001", refs=("ref-001",))
+    pins, complete = scan.current_retention_pins(home, roots, [], now=NOW, scan_budget=budget)
+    assert complete and {"ref-001", "ref-new"} <= set(pins.ids)
+
+
+# (f3) 同一场景走执行器：被新线程引用的回收容器不能因为复核死掉而被清除。
+def test_executor_keeps_referenced_trash_when_a_reread_dies(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=4)
+    first, second = _expired_trash(home, "old-00.bin"), _expired_trash(home, "old-01.bin")
+    plan = _settled_plan(service)
+    assert {first, second} <= {action.path for action in plan.actions
+                               if action.category == "trash" and action.operation == "delete_tree"}
+    _thread(home, "t900", refs=(str(Path(home.owner_cache_dir) / "old-01.bin"),))
+    _poison(home, "t001")
+    report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW,
+                                          allowed_external_roots=service.conversation_roots, config=service.config)
+    assert second.exists()
+    assert all(action.status != "deleted" for action in report.actions if action.path == second)
+
+
+# (g) Curator依赖来源持续变化：只关curator_complete，只挡会话删除；其他依赖引用的类别照常推进。
+def test_hot_curator_dependencies_block_only_conversation_deletion(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    expired = _thread(home, "old-1", days=400)
+    trash = _expired_trash(home, "old-cache.jsonl")
+    journal = Path(home.owner_data_dir) / "retention" / "retired_threads.jsonl"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("", encoding="utf-8")
+    original = scan._PinProjection._curator_dependencies
+
+    # 依赖读完后其来源又被写入：本次依赖读取作废（模拟持续追加的依赖账）。
+    def racing(self, pins, state_path, state):
+        yield from original(self, pins, state_path, state)
+        os.utime(journal)
+        raise scan._PinReadChanged(11, "pin source changed while reading", str(journal))
+
+    monkeypatch.setattr(scan._PinProjection, "_curator_dependencies", racing)
+    for _ in range(32):
+        report, progress = _tick(service)
+        if not trash.exists():
+            break
+    else:
+        pytest.fail("curator dependency churn stopped non-conversation pin categories")
+    assert (progress["phase"], progress["changed"]) == ("hot", "curator_deps")
+    assert expired.exists()
+    pins, complete = scan.current_retention_pins(home, (), [], now=NOW)
+    assert complete and pins.complete and not pins.curator_complete
+
+
+# (h) 候选账单元未决/转热时不发布任何候选删除动作；其他类别照常推进。
+def test_hot_candidates_publish_no_candidate_actions(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    candidates = service.candidates
+    row = candidates.observe(CandidateObservation(candidate_type="lesson", content="old", subject_key="test.old",
+                                                  scope=MemoryScope("personal", "personal"), origin="model_inferred",
+                                                  promotion_target="lesson"))
+    candidates.path.write_text(json.dumps(replace(row, updated_at="2020-01-01T00:00:00+00:00",
+                                                  last_observed_at="2020-01-01T00:00:00+00:00").to_record()) + "\n")
+    plan = _settled_plan(service)
+    assert [action.operation for action in plan.actions] == ["candidate_delete"]
+
+    path = Path(candidates.path)
+    churn = _churn_on_open(monkeypatch, path)
+    os.utime(path, ns=(churn.bump, churn.bump))
+    cache = _expired_cache(home)
+    for _ in range(32):
+        report, progress = _tick(service)
+        assert not [action for action in report.actions if action.operation == "candidate_delete"]
+        if not cache.exists():
+            break
+    else:
+        pytest.fail("candidate churn stopped non-pin categories")
+    assert (progress["phase"], progress["changed"]) == ("hot", "candidates")
+    assert row.candidate_id in path.read_text(encoding="utf-8")
+
+
+# (i) 策略属于全局前奏：读取中策略变化仍整份重启（回归守护，不能被单元化放宽）。
+def test_policy_change_still_restarts_the_whole_projection(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    policy = Path(home.owner_retention_json)
+    original, fired = scan._PinProjection._read, []
+
+    def read(self, path):
+        if path == policy and not fired:
+            fired.append(path)
+            _set_policy(home, cache_days=31)
+        return (yield from original(self, path))
+
+    monkeypatch.setattr(scan._PinProjection, "_read", read)
+    report = service.apply(now=NOW)
+    progress = report.scan_cursor[scan._PIN_CURSOR_KEY]
+    assert fired and progress["phase"] == "restart_required"
+    assert progress["change"]["source"] == "retention.json" and report.scan_partial
+
+
+def _count_opens(monkeypatch):
+    original, opens = scan._fingerprint_source, Counter()
+
+    def opened(target):
+        opens[Path(target)] += 1
+        return original(target)
+
+    monkeypatch.setattr(scan, "_fingerprint_source", opened)
+    return opens
+
+
+# (j) 新规划周期沿用上次发布已证实的单元：只重读真正变化的线程。
+def test_next_cycle_rereads_only_the_changed_thread(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=8)
+    _ticks_to_settle(service)
+    opens = _count_opens(monkeypatch)
+    changed = _thread(home, "t003", refs=("ref-new",), atomic=False)
+    _ticks_to_settle(service)
+    assert opens[changed] >= 1
+    assert {path: opens[path] for path in _threads_dir(home).glob("*.json") if path != changed and opens[path]} == {}
+    pins, complete = scan.current_retention_pins(home, (), [], now=NOW)
+    assert complete and "ref-new" in pins.ids
+
+
+# (k) 随时钟变化的单元（正式记忆、候选、任务）满一天强制重读；与时钟无关的线程单元继续沿用。
+def test_time_dependent_units_refresh_after_a_day(tmp_path, monkeypatch, clock):
+    home, service = _owner(tmp_path, threads=2)
+    memory = JsonlMemory(home.owner_memory_long_term_jsonl)
+    memory.add("user", "fact", attributes={"source_refs": ["evidence"]})
+    state = _task(home, "running-task", status="RUNNING", updated_at=NOW.isoformat()) / "work" / "state.json"
+    _ticks_to_settle(service)
+    opens = _count_opens(monkeypatch)
+    _ticks_to_settle(service, now=NOW + timedelta(hours=12))
+    assert (opens[Path(memory.path)], opens[state]) == (0, 0)
+    _ticks_to_settle(service, now=NOW + timedelta(days=1, seconds=1))
+    assert opens[Path(memory.path)] >= 1 and opens[state] >= 1
+    assert not [path for path in _threads_dir(home).glob("*.json") if opens[path]]

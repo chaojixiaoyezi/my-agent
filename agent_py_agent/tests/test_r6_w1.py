@@ -295,7 +295,8 @@ def test_generation_change_during_pending_verification_restarts_closed(tmp_path,
     pins, context = finish_projection(home, candidates, cursor, entries=7)
     assert pins.protects(home.owner_home_dir / "evidence/new", [])
     assert not pins.protects(home.owner_home_dir / "evidence/old", [])
-    assert context.scan_cursor[scan._PIN_CURSOR_KEY]["token"] != snapshot.token
+    # 只重读变化的运行文件单元，不整份重启：同一投影令牌继续，发布前仍丢弃旧解析结果。
+    assert context.scan_cursor[scan._PIN_CURSOR_KEY]["token"] == snapshot.token
 
 
 def test_lost_in_memory_continuation_restarts_instead_of_trusting_cursor(tmp_path, cold_clock):
@@ -392,7 +393,8 @@ def test_unchanged_metadata_still_requires_parsed_byte_generation(tmp_path, monk
     token = cursor[scan._PIN_CURSOR_KEY]["token"]
     source.write_text('{"source_refs":["evidence/new"]}\n')
     pins, context = finish_projection(home, candidates, cursor, entries=7)
-    assert context.scan_cursor[scan._PIN_CURSOR_KEY]["token"] != token
+    # 同stat改写由读后字节复核发现，只让该单元重读；同一投影令牌继续。
+    assert context.scan_cursor[scan._PIN_CURSOR_KEY]["token"] == token
     assert pins.protects(home.owner_home_dir / "evidence/new", [])
     assert not pins.protects(home.owner_home_dir / "evidence/old", [])
 
