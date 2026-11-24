@@ -129,11 +129,12 @@ def test_catchup_uses_multiple_short_batches_and_reaches_complete(database, monk
     assert sum(result["deleted_llm_records"] for result in results) == 600
 
 
-def test_round_one_preserves_the_six_item_split(database):
+def test_round_one_preserves_the_even_item_split(database):
     home, _, conn = database
     _fill(home, conn, 10)
-    result = retention.maintain_runtime_history_lane(_request(home, items=6))
-    assert result["items"] == 6 and not result["complete"]
+    # 首轮四个类别（瘦身、事件、S2-6 删除合同、模型记录）各分 2 条。
+    result = retention.maintain_runtime_history_lane(_request(home, items=8))
+    assert result["items"] == 8 and not result["complete"]
     assert all(result[key] == 2 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
 
 
@@ -171,6 +172,9 @@ def test_incremental_vacuum_reclaims_physical_database_pages(database, monkeypat
 
 def test_idle_passes_drain_audited_scale_vacuum_backlog(database, record_testsuite_property):
     home, repo, conn = database
+    # 本例只看瘦身后的页回收：审计窗口放长，S2-6 删除合同对这些行尚未到期，空闲拍不再有逻辑删除。
+    home.owner_retention_json.write_text(json.dumps(replace(MemoryRetentionPolicy(), audit_days=3650).to_dict()),
+                                         encoding="utf-8")
     body = json.dumps({"output": "x" * (128 * 1024)})
     _run(conn)
     for index in range(1024):
@@ -227,10 +231,11 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     clock = SimpleNamespace(monotonic=time.monotonic)
     monkeypatch.setattr(storage_lanes, "time", clock)
     calls = []
+    logical = 4  # 瘦身、事件、S2-6 删除合同、模型记录各一个逻辑批次。
 
     def commit(operation):
         calls.append(True)
-        if len(calls) == 4:
+        if len(calls) == logical + 1:
             assert reason == "busy"
             # 最后一个逻辑批次已提交，再由真实 SQLite 写锁阻挡页回收。
             conn.execute("BEGIN IMMEDIATE")
@@ -239,7 +244,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
             finally:
                 conn.rollback()
         result = operation()
-        if len(calls) == 3 and reason == "budget_exhausted":
+        if len(calls) == logical and reason == "budget_exhausted":
             clock.monotonic = lambda: time.monotonic() + 60
         return result
 
@@ -247,7 +252,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     storage_lanes.validate_lane_receipt(deferred)
     assert deferred["deleted_llm_records"] == 1
     assert deferred["slimmed"] == deferred["deleted_events"] == 0
-    assert len(calls) == (4 if reason == "busy" else 3)
+    assert len(calls) == (logical + 1 if reason == "busy" else logical)
     assert not deferred["complete"] and deferred["deferred_reason"] == reason
     assert conn.execute("SELECT count(*) FROM llm_call_records").fetchone()[0] == 0
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] >= maintenance.LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
@@ -261,7 +266,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     result = retention.maintain_runtime_history_lane(_request(home, cursor=deferred["cursor"], commit=resume))
     assert result["slimmed"] == result["deleted_events"] == result["deleted_llm_records"] == 0
     assert result["complete"] and result["freed_bytes"] > 0
-    assert len(resumed_calls) == 4
+    assert len(resumed_calls) == logical + 1
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] < maintenance.LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
     assert repo.db_path.stat().st_size < before
 
@@ -281,10 +286,10 @@ def test_idle_small_database_adds_no_physical_write(database):
 
             result = retention.maintain_runtime_history_lane(_request(home, commit=commit, cursor=cursor))
             assert result["items"] == 0 and result.get("freed_bytes", 0) == 0
-            assert len(commits) <= 3  # 仅有三个逻辑批次，没有额外页维护提交。
+            assert len(commits) <= 4  # 仅有四个逻辑批次（含 S2-6 删除合同），没有额外页维护提交。
             assert repo.db_path.stat().st_size == before
             if result["complete"]:
-                assert "deferred_reason" not in result and len(commits) == 3
+                assert "deferred_reason" not in result and len(commits) == 4
                 break
             # 原25ms时片在系统繁忙时可正确延期；续拍不能放宽预算或跳过无物理写断言。
             assert result["deferred_reason"] == "budget_exhausted"
@@ -334,7 +339,9 @@ def test_checkpoint_continues_after_reader_defers_last_eligible_pages(database, 
         assert repo.db_path.stat().st_size == before
     resumed = retention.maintain_runtime_history_lane(_request(home, cursor=result["cursor"]))
     assert resumed["slimmed"] == resumed["deleted_events"] == resumed["deleted_llm_records"] == 0
-    assert resumed["complete"] and resumed["freed_bytes"] > 0
+    # 收缩可能已由本拍逻辑批次提交时 SQLite 的自动检查点完成（S2-6 删除合同首次进入执行时写续点），
+    #   freed_bytes 只计维护片自身的收缩；这里核对回收确已完成：无待回填页、文件变小。
+    assert resumed["complete"]
     with repo._runtime_connection() as observer:
         state = maintenance._local_store_vacuum_state(observer)
     assert not maintenance._local_store_checkpoint_pending(repo.db_path, state)
@@ -354,10 +361,11 @@ def test_legacy_coordinator_never_converts_or_adds_a_vacuum_commit(legacy_databa
         commits.append(True)
         return operation()
 
-    result = retention.maintain_runtime_history_lane(_request(home, items=6, commit=commit))
-    assert result["complete"] and result["items"] == 3
+    # 四个逻辑批次各分 2 条：瘦身、事件、S2-6 删除合同（只有表尾一行，保留）、模型记录。
+    result = retention.maintain_runtime_history_lane(_request(home, items=8, commit=commit))
+    assert result["complete"] and result["items"] == 4
     assert all(result[key] == 1 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
-    assert len(commits) == 3
+    assert len(commits) == 4
     with repo._runtime_connection() as observer:
         assert observer.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     assert result.get("freed_bytes", 0) == 0

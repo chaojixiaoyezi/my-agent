@@ -83,6 +83,7 @@ from .operations import (
     RUN_STATUS_LEGACY_CREATED,
     RuntimeConflictError,
     next_tool_operation_generation,
+    tool_operation_request_fingerprint,
 )
 
 _OUTCOME_SCHEMA = "managed_operation.v1"
@@ -292,6 +293,14 @@ class ManagedOperationStore:
             ).fetchone()
             if existing is not None:
                 decision = _existing_operation_decision(conn, existing, request, now)
+                conn.commit()
+                return decision
+            retired = conn.execute(
+                "SELECT * FROM tool_operation_tombstones WHERE operation_id = ?",
+                (request.operation_id,),
+            ).fetchone()
+            if retired is not None:
+                decision = _retired_operation_decision(conn, retired, request, run)
                 conn.commit()
                 return decision
             from .operation_reconciliation_authority import equivalent_managed_unknown
@@ -1469,6 +1478,45 @@ def _existing_operation_decision(
         "unknown", replace(updated, owner_id=record.owner_id, run_id=record.run_id,
                            task_id=record.task_id) if updated is not None else record, reason
     )
+
+
+# LLM: S2-6：原行已按保留期删除，只剩墓碑。身份校验沿原行口径：operation 范围只认原 run（终态 run 不会再领取，
+#   所以别的 run 撞上同一 operation_id 是身份越界）；业务范围的 operation_id 由 owner/task/业务项派生，原链还在时
+#   再核一次 owner/task。指纹相同按终态重放处理，但原结果已删，重放读口返回"结果不可重放"，handler 绝不重跑；
+#   指纹不同是同一身份换了结构化输入，按冲突拒绝。
+# 函数用途: 把墓碑命中转换成不执行 handler 的领取结论。
+def _retired_operation_decision(conn: Any, row: sqlite3.Row, request: ToolOperationClaimRequest,
+                                run: sqlite3.Row) -> ToolOperationClaim:
+    original = conn.execute(
+        "SELECT ar.run_id, t.owner_id, t.task_id FROM agent_runs ar "
+        "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id "
+        "WHERE ar.agent_run_id=?", (row["agent_run_id"],)).fetchone()
+    if request.idempotency_scope == "business":
+        if original is not None and (original["owner_id"] != request.owner_id
+                                     or not request.task_id or original["task_id"] != request.task_id):
+            raise ToolOperationOwnershipError("业务幂等操作owner/task与当前调用者不匹配")
+    elif str(row["agent_run_id"]) != str(run["agent_run_id"]):
+        raise ToolOperationOwnershipError("已有操作owner/run/root与当前调用者不匹配")
+    status = str(row["status"] or "")
+    record = ToolOperationRecord(
+        owner_id=request.owner_id,
+        run_id=str(original["run_id"]) if original is not None else "",
+        task_id=str(original["task_id"]) if original is not None else request.task_id,
+        operation_id=str(row["operation_id"]), tool=request.tool, args_hash=request.args_hash,
+        idempotency_key=request.idempotency_key, idempotency_scope=request.idempotency_scope,
+        idempotency_namespace=request.idempotency_namespace,
+        status=_STATUS_TO_RUNTIME.get(status, TOOL_OPERATION_UNKNOWN),
+        holder_id="", holder_host="", holder_pid=0, holder_process_start_token="",
+        generation=int(row["tool_operation_generation"] or 0), lease_expires_at=0.0,
+        completed_at=float(row["settled_at"] or 0), attempt_id=str(row["attempt_id"] or ""),
+    )
+    fingerprint = tool_operation_request_fingerprint(
+        request.tool, request.args_hash, request.idempotency_scope,
+        request.idempotency_namespace, request.idempotency_key)
+    if fingerprint != str(row["request_fingerprint"] or ""):
+        return ToolOperationClaim(
+            "conflict", record, "operation identity was reused with different structured input: retired")
+    return ToolOperationClaim("replay", record)
 
 
 def _mark_managed_unknown(

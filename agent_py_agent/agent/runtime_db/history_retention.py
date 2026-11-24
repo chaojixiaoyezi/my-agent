@@ -14,10 +14,26 @@ from pathlib import Path
 from .operations import (
     _ATTEMPT_TERMINAL_STATUSES,
     AGENT_RUN_TERMINAL_STATUSES,
+    ATTEMPT_STATUS_UNKNOWN,
     OP_CANCELLED,
     OP_FAILED,
     OP_SUCCEEDED,
+    tool_operation_request_fingerprint,
 )
+
+# S2-6：结算后仍待人工核对的失败操作（结果 effect_outcome=unknown），与
+#   operation_reconciliation_authority._PENDING_OPERATION_SQL 的 FAILED 分支同一口径。
+#   用 IS 而不是 =：取不到字段时得到假而不是 NULL，取反（瘦身的排除条件）时不会把普通失败行一并排除。
+_PENDING_VERIFICATION_SQL = ("(status='FAILED' AND CASE WHEN json_valid(outcome_json) "
+                             "THEN json_extract(outcome_json,'$.result.effect_outcome') END IS 'unknown')")
+# S2-6：run 下还有未结、未知或待核对的操作即有待恢复的工作。
+_RECOVERY_PENDING_SQL = f"(status IN ('CLAIMED','EXECUTING','UNKNOWN') OR {_PENDING_VERIFICATION_SQL})"
+# unknown 虽算 attempt 终态，却要人工 recovered 才能放行，属待恢复，不可删。
+_RETIRE_SETTLED_ATTEMPTS = tuple(sorted(_ATTEMPT_TERMINAL_STATUSES - {ATTEMPT_STATUS_UNKNOWN}))
+_RETIRE_MODE_KEY = "history_retire_mode:tool_operations"
+_RETIRE_CYCLE_KEY = "history_retire_cycle:tool_operations"
+_RETIRE_LAST_CYCLE_KEY = "history_retire_last_cycle:tool_operations"
+_RETIRE_SHADOW_CURSOR = "tool_operations_retire_shadow"
 
 
 @contextmanager
@@ -87,10 +103,13 @@ def _save_history_meta(conn, key: str, value: str) -> None:
 #   已有库首次运行时前沿从 0 开始，即一次性回扫，按每拍预算分批续做，未追平前通道回执保持未完成。
 #   资格判定（终态、settled、行动中 attempt 等）完全不变，变的只是哪些行会被判定。
 # 函数用途: 合并老化窗口与前沿窗口，返回 (按键去重的到期行, 老化续点, 是否整轮完成, 本拍读取行数)。
-def _history_scan(conn, *, table: str, key: str, query: str, cutoff: float, max_rows: int, time_column: int):
+def _history_scan(conn, *, table: str, key: str, query: str, cutoff: float, max_rows: int, time_column: int,
+                  name: str = ""):
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
-    frontier_key, first_key = "history_retention_frontier:" + table, "history_retention_frontier_first:" + table
+    # 同一张表上的不同步骤（瘦身、S2-6 删除）各用自己的游标名，互不推进对方的续点。
+    label = name or table
+    frontier_key, first_key = "history_retention_frontier:" + label, "history_retention_frontier_first:" + label
     stored, first = _history_meta(conn, frontier_key), _history_meta(conn, first_key)
     frontier = max(0, int(stored)) if stored is not None else 0
     due, items = [], 0
@@ -110,13 +129,13 @@ def _history_scan(conn, *, table: str, key: str, query: str, cutoff: float, max_
     aging_ran = items < max_rows
     if aging_ran:
         old, cursor, aging_complete, read, seen = _history_window(
-            conn, table=table, query=query, cutoff=cutoff, max_rows=max_rows - items, time_column=time_column)
+            conn, table=label, query=query, cutoff=cutoff, max_rows=max_rows - items, time_column=time_column)
         due.extend(old)
         items += read
         if seen is not None and seen > frontier:
             frontier, caught_up = seen, None
     else:
-        cursor = _history_cursor(conn, table)
+        cursor = _history_cursor(conn, label)
         aging_complete = cursor == 0
     if items < max_rows:
         caught_up = advance(max_rows - items)
@@ -142,7 +161,49 @@ def _run_states(conn, identities) -> dict[str, str]:
                              identities).fetchall())
 
 
-def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows) -> dict:
+# S2-6：按任务 legal hold 的行级排除。任务身份取 tasks 的 task_id、conversation_task_id 与 TaskRun 记下的
+#   session_task_ref（子代理并入父 TaskRun，所以根任务的 hold 覆盖整棵树）；身份链缺失或元数据读不出时
+#   无法证明不在 hold 内，同样保留。没有按任务的 hold 时不查库。
+def _held_task_runs(conn, task_run_ids, held) -> set[str]:
+    identities = sorted(set(task_run_ids) - {""})
+    if not held or not identities:
+        return set()
+    slots = ",".join("?" for _ in identities)
+    rows = {row[0]: row[1:] for row in conn.execute(
+        "SELECT tr.task_run_id,t.task_id,t.conversation_task_id,tr.metadata_json FROM task_runs tr "
+        f"LEFT JOIN tasks t ON t.task_id=tr.task_id WHERE tr.task_run_id IN ({slots})", identities).fetchall()}
+    blocked = set()
+    for identity in identities:
+        row = rows.get(identity)
+        if row is None or row[0] is None:
+            blocked.add(identity)
+            continue
+        try:
+            metadata = json.loads(row[2] or "{}")
+        except ValueError:
+            metadata = None
+        if not isinstance(metadata, dict):
+            blocked.add(identity)
+            continue
+        names = {str(row[0] or ""), str(row[1] or ""), str(metadata.get("session_task_ref") or "")} - {""}
+        if names & set(held):
+            blocked.add(identity)
+    return blocked
+
+
+def _held_agent_runs(conn, agent_run_ids, held) -> set[str]:
+    identities = sorted(set(agent_run_ids) - {""})
+    if not held or not identities:
+        return set()
+    slots = ",".join("?" for _ in identities)
+    owners = dict(conn.execute(f"SELECT agent_run_id,task_run_id FROM agent_runs WHERE agent_run_id IN ({slots})",
+                               identities).fetchall())
+    blocked_task_runs = _held_task_runs(conn, owners.values(), held)
+    return {identity for identity in identities
+            if identity not in owners or owners[identity] in blocked_task_runs or not owners[identity]}
+
+
+def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()) -> dict:
     """同事务瘦身到期且所属运行已终态的工具结果；CAS 保留原 status 与 updated_at。"""
     with _history_transaction(conn):
         rows, cursor, complete, items = _history_scan(
@@ -151,16 +212,19 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows) -> dict:
                   "t.agent_run_id,length(t.outcome_json) FROM tool_operations t "
                   "WHERE t.rowid>? ORDER BY t.rowid LIMIT ?")
         states = _run_states(conn, (row[6] for row in rows))
+        held = _held_agent_runs(conn, (row[6] for row in rows), held_task_ids)
         eligible = {row[1]: row for row in rows
-                    if row[2] in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED)
+                    if row[2] in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) and row[6] not in held
                     and 0 < row[3] < cutoff and states.get(row[6]) in AGENT_RUN_TERMINAL_STATUSES}
         slimmed, released = 0, 0
         if eligible:
             slots = ",".join("?" for _ in eligible)
             # 原文只批量读取一次，摘要与改写共享同一写事务快照。
+            # S2-6：待人工核对的失败操作（effect_outcome=unknown）不瘦身，否则 /recover 再也找不到它。
             outcomes = conn.execute(
                 f"SELECT operation_id,outcome_json FROM tool_operations WHERE operation_id IN ({slots}) "
-                "AND json_extract(outcome_json,'$.retention') IS NOT 'slimmed'", tuple(eligible)).fetchall()
+                f"AND json_extract(outcome_json,'$.retention') IS NOT 'slimmed' AND NOT {_PENDING_VERIFICATION_SQL}",
+                tuple(eligible)).fetchall()
             for operation_id, original in outcomes:
                 row = eligible[operation_id]
                 raw = original.encode("utf-8")
@@ -175,7 +239,7 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows) -> dict:
         return {"cursor": cursor, "complete": complete, "items": items, "bytes": released, "slimmed": slimmed}
 
 
-def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows) -> dict:
+def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows, held_task_ids=()) -> dict:
     """同事务删除终态运行的到期事件；活动 attempt、未知身份和近期事件始终保留。"""
     with _history_transaction(conn):
         rows, cursor, complete, items = _history_scan(
@@ -197,9 +261,13 @@ def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows) -> dict:
             slots = ",".join("?" for _ in task_ids)
             tasks = dict(conn.execute(f"SELECT task_run_id,status FROM task_runs WHERE task_run_id IN ({slots})",
                                       task_ids).fetchall())
+        held_runs = _held_agent_runs(conn, (row[2] for row in rows), held_task_ids)
+        held_task_runs = _held_task_runs(conn, (row[3] for row in rows if not row[2]), held_task_ids)
         eligible = [seq for seq, _, agent_id, task_id in rows
                     if (states.get(agent_id) in AGENT_RUN_TERMINAL_STATUSES and agent_id not in unsettled
-                        if agent_id else tasks.get(task_id) in AGENT_RUN_TERMINAL_STATUSES)]
+                        and agent_id not in held_runs
+                        if agent_id else tasks.get(task_id) in AGENT_RUN_TERMINAL_STATUSES
+                        and task_id not in held_task_runs)]
         deleted = 0
         if eligible:
             slots = ",".join("?" for _ in eligible)
@@ -208,7 +276,7 @@ def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows) -> dict:
         return {"cursor": cursor, "complete": complete, "items": items, "bytes": 0, "deleted_events": deleted}
 
 
-def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows) -> dict:
+def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows, held_task_ids=()) -> dict:
     """沿 owner 时间索引删除有界终态模型记录；终态取值与原记录写入方一致，不补建表。"""
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
@@ -216,10 +284,13 @@ def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows) -> dict:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_call_records'").fetchone() is None:
             return {"skipped": "table_absent"}
         # gap158_w1_llm_records._status 仅写这三种已结束状态，finished 是输入状态而非存储状态。
+        held = sorted(set(held_task_ids))
+        # S2-6：按任务 legal hold 的记录留在原处；不在 hold 内的照常按时间索引前进。
+        exclude = f"AND task_id NOT IN ({','.join('?' for _ in held)}) " if held else ""
         rows = conn.execute(
             "SELECT record_id FROM llm_call_records WHERE owner_id=? AND created_at<? "
-            "AND status IN ('completed','failed','cancelled') ORDER BY created_at,record_id LIMIT ?",
-            (owner_id, cutoff, max_rows)).fetchall()
+            f"AND status IN ('completed','failed','cancelled') {exclude}ORDER BY created_at,record_id LIMIT ?",
+            (owner_id, cutoff, *held, max_rows)).fetchall()
         deleted = 0
         if rows:
             identities = [row[0] for row in rows]
@@ -228,6 +299,189 @@ def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows) -> dict:
         complete = len(rows) < max_rows
         return {"cursor": "" if complete else rows[-1][0], "complete": complete, "items": len(rows),
                 "bytes": 0, "deleted_llm_records": deleted}
+
+
+# LLM: S2-6 删除合同的三态判定：可删（deletable）、不可删（keep）、未知（unknown，一律保留）。只有同时满足下列全部
+#   条件的行才可删：终态且已结算、结算早于保留窗口；所属 run 终态，同一 TaskRun 下再无活动 run；run 的 attempt
+#   全部已结算（unknown 待人工恢复不算）；run 下没有未结、未知或待核对的操作；attempt 的资源变更都已 STABLE；
+#   TaskRun 没有未投递的 outbox；任务不在按任务的 legal hold 内。表尾行（最大 rowid）永远保留，防止 rowid 复用。
+#   run 或任务身份链缺失、任务元数据读不出判为未知。各项按批 IN 查询、走既有索引（EXPLAIN QUERY PLAN 由测试锁定）。
+# 函数用途: 对一批 tool_operations 行给出三态判定与原因，不写库。
+def _retire_verdicts(conn, rows, *, cutoff, held) -> dict[str, tuple[str, str]]:
+    verdicts, candidates = {}, []
+    tail = conn.execute("SELECT max(rowid) FROM tool_operations").fetchone()[0]
+    for row in rows:
+        rowid, operation_id, status, settled_at = row[:4]
+        if status not in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) or not 0 < settled_at < cutoff:
+            verdicts[operation_id] = ("keep", "not_due")
+        elif rowid == tail:
+            verdicts[operation_id] = ("keep", "table_tail")
+        else:
+            candidates.append(row)
+    runs = sorted({row[4] for row in candidates})
+    chains, reasons = {}, {}
+    if runs:
+        slots = ",".join("?" for _ in runs)
+        for agent_run_id, status, task_run_id, task_id in conn.execute(
+                "SELECT ar.agent_run_id,ar.status,ar.task_run_id,t.task_id FROM agent_runs ar "
+                "LEFT JOIN task_runs tr ON tr.task_run_id=ar.task_run_id LEFT JOIN tasks t ON t.task_id=tr.task_id "
+                f"WHERE ar.agent_run_id IN ({slots})", runs).fetchall():
+            chains[agent_run_id] = (status, task_run_id)
+            if task_id is None:
+                reasons[agent_run_id] = ("unknown", "task_missing")
+            elif status not in AGENT_RUN_TERMINAL_STATUSES:
+                reasons[agent_run_id] = ("keep", "run_active")
+        for agent_run_id in runs:
+            if agent_run_id not in chains:
+                reasons[agent_run_id] = ("unknown", "run_missing")
+    live = [identity for identity in runs if identity not in reasons]
+    task_runs = sorted({chains[identity][1] for identity in live})
+    if live:
+        slots = ",".join("?" for _ in live)
+        settled = ",".join("?" for _ in _RETIRE_SETTLED_ATTEMPTS)
+        checks = (
+            ("attempt_active", "SELECT DISTINCT agent_run_id FROM agent_attempts "
+                               f"WHERE agent_run_id IN ({slots}) AND status NOT IN ({settled})",
+             (*live, *_RETIRE_SETTLED_ATTEMPTS)),
+            ("recovery_pending", "SELECT DISTINCT agent_run_id FROM tool_operations "
+                                 f"WHERE agent_run_id IN ({slots}) AND {_RECOVERY_PENDING_SQL}", tuple(live)),
+            ("mutation_unsettled", "SELECT DISTINCT a.agent_run_id FROM agent_attempts a "
+                                   "JOIN resource_mutations m ON m.attempt_id=a.attempt_id "
+                                   f"WHERE a.agent_run_id IN ({slots}) AND m.state!='STABLE'", tuple(live)),
+        )
+        for reason, query, params in checks:
+            for (identity,) in conn.execute(query, params).fetchall():
+                reasons.setdefault(identity, ("keep", reason))
+    if task_runs:
+        slots = ",".join("?" for _ in task_runs)
+        terminal = ",".join("?" for _ in AGENT_RUN_TERMINAL_STATUSES)
+        blocked = {}
+        for reason, query, params in (
+                ("task_run_active", "SELECT DISTINCT task_run_id FROM agent_runs "
+                                    f"WHERE task_run_id IN ({slots}) AND status NOT IN ({terminal})",
+                 (*task_runs, *sorted(AGENT_RUN_TERMINAL_STATUSES))),
+                ("delivery_pending", "SELECT DISTINCT task_run_id FROM outbox_entries "
+                                     f"WHERE task_run_id IN ({slots}) AND status NOT IN ('ACKED','DEAD_LETTER')",
+                 tuple(task_runs))):
+            for (identity,) in conn.execute(query, params).fetchall():
+                blocked.setdefault(identity, ("keep", reason))
+        for identity in _held_task_runs(conn, task_runs, held):
+            blocked.setdefault(identity, ("keep", "legal_hold_task"))
+        for identity in live:
+            if chains[identity][1] in blocked:
+                reasons.setdefault(identity, blocked[chains[identity][1]])
+    for row in candidates:
+        verdicts[row[1]] = reasons.get(row[4], ("deletable", ""))
+    return verdicts
+
+
+def _retire_fingerprints(conn, operation_ids) -> dict[str, str | None]:
+    """为可删行算请求指纹；结果 JSON 读不出则为 None（判为未知，保留）。字段取法与 _record_from_row 一致。"""
+    fingerprints = {}
+    if not operation_ids:
+        return fingerprints
+    slots = ",".join("?" for _ in operation_ids)
+    for operation_id, operation_type, outcome in conn.execute(
+            f"SELECT operation_id,operation_type,outcome_json FROM tool_operations WHERE operation_id IN ({slots})",
+            tuple(operation_ids)).fetchall():
+        try:
+            payload = json.loads(outcome)
+        except (TypeError, ValueError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict):
+            fingerprints[operation_id] = None
+            continue
+        fingerprints[operation_id] = tool_operation_request_fingerprint(
+            str(operation_type or ""), *(str(payload.get(key) or "") for key in (
+                "args_hash", "idempotency_scope", "idempotency_namespace", "idempotency_key")))
+    return fingerprints
+
+
+def _retire_digest(operation_ids) -> int:
+    """与顺序无关的集合摘要：影子周期与删除周期在同一份数据上应得到同一个值。"""
+    return sum(int(hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16], 16)
+               for identity in operation_ids) % (1 << 64)
+
+
+# LLM: S2-6：先跑一遍影子周期（只沿 rowid 单调前沿判定一次、只记账不删），完整跑完后才切到删除模式。
+#   影子周期与随后的第一个删除周期在静止数据上给出同一组行（数量与集合摘要都记在 metadata 的周期报告里）。
+#   删除模式沿瘦身同款的老化窗口加单调前沿扫描，近期或暂受保护的行在之后的轮次复判；删除时同一事务写墓碑
+#   （operation_id、请求指纹、终态、代数）、把该 attempt 的代数高水位抬到不低于被删行，再按原 status 与
+#   settled_at 做 CAS 删除。墓碑表或高水位表不在（维护入口只开既有库，不补表）时整步跳过。
+# 函数用途: 推进一片 tool_operations 删除合同，返回通道回执片段。
+def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None) -> dict:
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("历史保留批次条数必须是正整数")
+    now = time.time() if now is None else now
+    with _history_transaction(conn):
+        present = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('tool_operation_tombstones','attempt_tool_generations')").fetchall()}
+        if len(present) != 2:
+            return {"cursor": 0, "complete": True, "items": 0, "bytes": 0}
+        mode = _history_meta(conn, _RETIRE_MODE_KEY) or "shadow"
+        query = ("SELECT rowid,operation_id,status,settled_at,agent_run_id,attempt_id,tool_operation_generation "
+                 "FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?")
+        if mode == "enforce":
+            rows, cursor, complete, items = _history_scan(
+                conn, table="tool_operations", name="tool_operations_retire", key="rowid", query=query,
+                cutoff=cutoff, max_rows=max_rows, time_column=3)
+        else:
+            start = _history_cursor(conn, _RETIRE_SHADOW_CURSOR)
+            rows = conn.execute(query, (start, max_rows)).fetchall()
+            # 恰好读满一批时探一下表尾，免得多跑一片才发现已经到头。
+            complete = len(rows) < max_rows or conn.execute(
+                "SELECT 1 FROM tool_operations WHERE rowid>? LIMIT 1", (rows[-1][0],)).fetchone() is None
+            items, cursor = len(rows), 0 if complete else rows[-1][0]
+        verdicts = _retire_verdicts(conn, rows, cutoff=cutoff, held=held_task_ids)
+        deletable = [row for row in rows if verdicts[row[1]][0] == "deletable"]
+        fingerprints = _retire_fingerprints(conn, [row[1] for row in deletable])
+        for row in deletable:
+            if fingerprints.get(row[1]) is None:
+                verdicts[row[1]] = ("unknown", "outcome_unreadable")
+        deletable = [row for row in deletable if verdicts[row[1]][0] == "deletable"]
+        retired = []
+        if mode == "enforce":
+            for rowid, operation_id, status, settled_at, agent_run_id, attempt_id, generation in deletable:
+                conn.execute(
+                    "INSERT INTO attempt_tool_generations(attempt_id,high_water) VALUES(?,?) "
+                    "ON CONFLICT(attempt_id) DO UPDATE SET high_water=MAX(high_water,excluded.high_water)",
+                    (attempt_id, int(generation)))
+                conn.execute(
+                    "INSERT INTO tool_operation_tombstones(operation_id,agent_run_id,attempt_id,"
+                    "tool_operation_generation,status,request_fingerprint,settled_at,retired_at) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
+                    (operation_id, agent_run_id, attempt_id, int(generation), status,
+                     fingerprints[operation_id], settled_at, now))
+                if conn.execute("DELETE FROM tool_operations WHERE operation_id=? AND rowid=? AND status=? "
+                                "AND settled_at=?", (operation_id, rowid, status, settled_at)).rowcount:
+                    retired.append(operation_id)
+            _save_history_cursor(conn, "tool_operations_retire", cursor)
+        else:
+            retired = [row[1] for row in deletable]
+            _save_history_cursor(conn, _RETIRE_SHADOW_CURSOR, cursor)
+        try:
+            cycle = json.loads(_history_meta(conn, _RETIRE_CYCLE_KEY) or "{}")
+        except ValueError:
+            cycle = {}
+        if not isinstance(cycle, dict) or cycle.get("mode") != mode:
+            cycle = {"mode": mode, "started_at": now, "rows": 0, "digest": 0, "keep": {}, "unknown": {}}
+        cycle["rows"] += len(retired)
+        cycle["digest"] = (int(cycle["digest"]) + _retire_digest(retired)) % (1 << 64)
+        for state, reason in verdicts.values():
+            if state != "deletable":
+                cycle[state][reason] = cycle[state].get(reason, 0) + 1
+        if complete:
+            cycle["completed_at"] = now
+            _save_history_meta(conn, _RETIRE_LAST_CYCLE_KEY, json.dumps(cycle, sort_keys=True))
+            _save_history_meta(conn, _RETIRE_CYCLE_KEY, "{}")
+            if mode != "enforce":
+                _save_history_meta(conn, _RETIRE_MODE_KEY, "enforce")
+        else:
+            _save_history_meta(conn, _RETIRE_CYCLE_KEY, json.dumps(cycle, sort_keys=True))
+        result = {"cursor": cursor, "complete": complete, "items": items, "bytes": 0}
+        result["retired_tool_operations" if mode == "enforce" else "retire_candidates"] = len(retired)
+        return result
 
 
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
@@ -354,9 +608,11 @@ def maintain_runtime_history_lane(request) -> dict:
     if policy.legal_hold or not policy.maintenance_enabled:
         receipt["deferred_reason"] = "legal_hold" if policy.legal_hold else "maintenance_disabled"
         return receipt
-    receipt.update(slimmed=0, deleted_events=0, deleted_llm_records=0)
+    receipt.update(slimmed=0, deleted_events=0, deleted_llm_records=0, retired_tool_operations=0, retire_candidates=0)
+    # S2-6：终态工具操作的删除合同排在事件之后（事件 → 工具操作），窗口复用 audit_days。
     steps = [("tool_operations", policy.tool_output_days_after_terminal, slim_terminal_tool_outcomes_step),
              ("runtime_events", policy.audit_days, prune_terminal_runtime_events_step),
+             ("tool_operations_retire", policy.audit_days, retire_terminal_tool_operations_step),
              ("llm_call_records", policy.audit_days, prune_llm_call_records_step)]
     steps = [(table, days, step) for table, days, step in steps if days > 0]
     if not steps:
@@ -364,9 +620,11 @@ def maintain_runtime_history_lane(request) -> dict:
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
-        for table in ("tool_operations", "runtime_events"):
+        for table in ("tool_operations", "runtime_events", "tool_operations_retire"):
             receipt["cursor"][table] = _history_cursor(conn, table)
     receipt["cursor"].setdefault("llm_call_records", "")
+    # 按任务的 legal hold 由各步骤逐行排除（S2-6）；整体 hold 已在上面整片拒绝。
+    held = tuple(policy.legal_hold_task_ids)
     allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
     if allowance > RETENTION_SCAN_SLICE_ENTRIES:
         allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)
@@ -383,7 +641,11 @@ def maintain_runtime_history_lane(request) -> dict:
         def execute_step():
             """在现有通道写门中借短事务，仅处理当前类别的终态行。"""
             with repo.transaction() as conn:
-                kwargs = {"owner_id": request.home.owner_id} if table == "llm_call_records" else {}
+                kwargs = {"held_task_ids": held}
+                if table == "llm_call_records":
+                    kwargs["owner_id"] = request.home.owner_id
+                elif table == "tool_operations_retire":
+                    kwargs["now"] = request.now
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
         result = _run_write_within_budget(request, request.budget, execute_step)
@@ -396,7 +658,8 @@ def maintain_runtime_history_lane(request) -> dict:
         if not result.get("complete", True):
             pending.append((table, days, step))
         remaining -= result.get("items", 0)
-        for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records"):
+        for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
+                    "retired_tool_operations", "retire_candidates"):
             receipt[key] += result.get(key, 0)
     for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
         if (not pending or receipt.get("deferred_reason") in {"budget_exhausted", "busy"}
@@ -418,7 +681,8 @@ def maintain_runtime_history_lane(request) -> dict:
             receipt["cursor"][table] = result.get("cursor", "")
             if not result.get("complete", True):
                 next_pending.append((table, days, step))
-            for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records"):
+            for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
+                    "retired_tool_operations", "retire_candidates"):
                 receipt[key] += result.get(key, 0)
         pending = next_pending
     receipt["complete"] = not pending and receipt.get("deferred_reason") not in {"budget_exhausted", "busy"}

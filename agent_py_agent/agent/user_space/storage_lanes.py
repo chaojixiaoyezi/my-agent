@@ -73,7 +73,8 @@ LANE_EVICTION_ORDER = (
 # 回执必须提供的计量和续点字段。
 _RECEIPT_REQUIRED = ("cursor", "complete", "items", "bytes")
 # 可选的非负整数计量字段，不将检查量冒充物理释放量。
-_RECEIPT_OPTIONAL_INT = ("deleted_items", "freed_bytes", "backlog", "slimmed", "deleted_events", "deleted_llm_records", "cycle_generation")
+_RECEIPT_OPTIONAL_INT = ("deleted_items", "freed_bytes", "backlog", "slimmed", "deleted_events", "deleted_llm_records", "cycle_generation",
+                         "retired_tool_operations", "retire_candidates")
 
 
 # LLM: 预算不可变；单调时钟仅描述本片剩余额度，不改变领域策略。

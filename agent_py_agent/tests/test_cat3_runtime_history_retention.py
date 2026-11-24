@@ -76,7 +76,8 @@ def _finish_physical_retention(request, receipt):
     """逻辑裁剪已完，按正式游标有限推进物理责任；仅接受自然partial，不重试busy或SQL异常。"""
     from agent_py_agent.agent.memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
-    assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "llm_call_records": ""}
+    assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "tool_operations_retire": 0,
+                                 "llm_call_records": ""}
     for _ in range(32):
         if receipt["complete"]:
             return receipt
@@ -488,10 +489,13 @@ def test_lane_uses_v2_policy_separate_cutoffs_and_owner_under_write_gate(databas
 
     request = _request(home, now=now, commit=commit)
     receipt = retention.maintain_runtime_history_lane(request)
-    assert len(commits) == 3
+    # S2-6 的删除合同是第四步：首片是影子周期，读完两行工具操作、不删。
+    assert len(commits) == 4
     assert receipt["slimmed"] == receipt["deleted_events"] == receipt["deleted_llm_records"] == 1
-    assert receipt["items"] == 5 and receipt["bytes"] > 0
-    assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "llm_call_records": ""}
+    assert receipt["retire_candidates"] == receipt["retired_tool_operations"] == 0
+    assert receipt["items"] == 7 and receipt["bytes"] > 0
+    assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "tool_operations_retire": 0,
+                                 "llm_call_records": ""}
     finished = _finish_physical_retention(request, receipt)
     assert finished["complete"] and finished["cursor"] == receipt["cursor"]
     assert {row[0] for row in conn.execute("SELECT record_id FROM llm_call_records")} == {"recent-llm", "other-owner"}

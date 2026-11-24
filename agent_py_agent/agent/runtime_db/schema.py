@@ -309,6 +309,19 @@ _BASE_RUNTIME_SQL = (
         high_water INTEGER NOT NULL
     )
     """,
+    # S2-6：终态工具操作过保留期删除后留下的最小墓碑；同 operation_id 再领取时按它判重，绝不重跑 handler。
+    """
+    CREATE TABLE IF NOT EXISTS tool_operation_tombstones (
+        operation_id TEXT PRIMARY KEY,
+        agent_run_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        tool_operation_generation INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL,
+        settled_at REAL NOT NULL,
+        retired_at REAL NOT NULL
+    )
+    """,
     # 资源锁（G.6）：holder instance + PID/start token + attempt generation +
     # workspace_epoch + lease。UNIQUE(canonical_scope) = 同一资源至多一个持有者。
     """
