@@ -79,8 +79,13 @@ def _verify_sidefiles(path: Path, *, transient_unlinked=False) -> None:
         _regular_file_stat(path.with_name(path.name + suffix), require_owner=True, transient_unlinked=transient_unlinked)
 
 
+# LLM: S3-8a：提交一致性交给 SQLite 原生读事务（调用方 BEGIN 后首读即固定 SHARED 锁或 WAL 快照），换库只认主库
+#   (dev, ino) 与 .generation.lock 身份（库内 epoch 随 S8-2 引入）。-journal、-wal/-shm 的出现与消失都是正常生命周期：
+#   普通提交改 size/mtime、写者持 RESERVED 时存在 -journal，都不再算代次变化。唯一需要精确文件版本的是没有任何侧车的
+#   冷 WAL：那时 immutable 连接绕过锁直接读主库，前后版本必须一致。活 WAL 缺 SHM 时原生只读连接会新建 SHM，
+#   也不能降级为 immutable，仍判本轮失效。
+# 函数用途: 返回 (是否没有任何侧车, 主库精确版本)；精确版本只在保留冷 WAL 的 immutable 连接时用于前后比对。
 def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
-    """冷页需要精确文件版本；已有 WAL 由原生读事务固定提交快照。"""
     observed = []
     for leaf in (path, *(path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal'))):
         options = {"require_owner": True, "transient_unlinked": leaf != path}
@@ -92,11 +97,10 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     main, wal, shm, journal = observed
     if main is None:
         raise FileNotFoundError(errno.ENOENT, 'readonly SQLite database is missing')
-    if journal is not None or (wal is None) != (shm is None):
-        raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL or journal coverage unavailable')
-    if wal is not None:
-        return False, tuple((item.st_dev, item.st_ino) for item in (main, wal, shm))
-    return True, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
+    if wal is not None and shm is None:
+        raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL coverage unavailable')
+    cold = wal is None and shm is None and journal is None
+    return cold, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
 
 
 def _is_cold_wal(path: Path, size: int) -> bool:
@@ -300,6 +304,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             lock_identity = _regular_identity(generation_path, require_owner=True)
             generation_guarded = lock_identity is not None and (parent_fd is not None or os.name == "nt")
             generation = _read_wal_generation(path) if stable_wal_snapshot else None
+            # S3-8a：只有保留了冷 WAL 的 immutable 连接才记下精确版本做前后比对。
+            immutable_version = []
 
             def verify_read():
                 verify()
@@ -313,8 +319,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 if stage == "not_started" and runtime_db_recovery_pending(path):
                     raise RuntimeDatabaseDeferred("recovery_pending")
                 _verify_sidefiles(path, transient_unlinked=True)
-                if generation is not None and _read_wal_generation(path) != generation:
-                    raise BlockingIOError(errno.EAGAIN, "readonly SQLite WAL generation changed")
+                if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
+                    raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
 
             native_timeout = max(0.0, timeout) if blocking else 0.0
 
@@ -329,6 +335,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                                             factory=_ProjectionSQLiteConnection, **options)
                     try:
                         cold_wal = _is_cold_wal(path, generation[1][2])
+                        if cold_wal:
+                            immutable_version.append(generation[1])
                         verify_read()
                     except BaseException as error:
                         try:
