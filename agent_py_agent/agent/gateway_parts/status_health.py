@@ -130,6 +130,7 @@ def _sqlite_summary() -> dict:
         "ledger": {key: value for key, value in light["ledger"].items() if key != "sqlite_cached_by_db"},
         "admission_wait": health_metrics.SQLITE_WAIT.snapshot(),
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
+        "limits": light["limits"],
     }
 
 

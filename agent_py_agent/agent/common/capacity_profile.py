@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # LLM: 启动时只测一次宿主容量：有效 CPU（C）、有效内存（M）、提升后的 NOFILE 软限（F），按总方案 §2.2 派生容量值。
 #   NOFILE 提升逐级回退，任何失败都不阻断启动，只在 reason 里说明；cgroup 读不到时回退到保守基线并标 cgroup_unreadable。
-#   派生值目前只报告，不改变任何现有配置键或常数；各阶段接入 `auto` 时再读取这里的结果。
+#   派生值不改写任何配置键；由各阶段按需读取：停止车道（S1-11）、SQLite 上限（S3-6，Gateway 启动时生效）。
 #   必须在 select.select 清零（S0-2）之后才能抬高 NOFILE，否则 FD ≥1024 会让 select 抛 ValueError。
 # 模块用途: 宿主容量画像与 NOFILE 提升（S0-3），结果供 /status 与启动日志展示。
 import math
@@ -196,7 +196,8 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
         derived[name] = {"value": int(value), "bound": bound}
         return int(value)
 
-    reserve = put("fd_reserve", *_clamp(nofile // 64, 256, 4096))
+    # S3-6 起 FD 预留真正生效：预留至多占 F 的 1/4，低 NOFILE 宿主上不会把普通连接的 FD 全部划走。
+    reserve = put("fd_reserve", *_clamp(nofile // 64, 256, min(4096, nofile // 4)))
     budget = max(1, nofile - reserve)
     process_cap = put("sqlite_process_max", *_clamp(16 * cpus, 128, budget // 8))
     db_cap = put("sqlite_db_max", *_clamp(2 * cpus, 24, max(1, process_cap // 4)))

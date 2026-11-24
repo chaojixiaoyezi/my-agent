@@ -183,6 +183,27 @@ def _initialize_capacity_profile() -> None:
     print("[gateway-capacity-profile] cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s" % facts, flush=True)
 
 
+# LLM: S3-6：容量画像就绪之后一次性生效 SQLite 上限，现值为下限；运行时 SQLite 未修 WAL-reset 时连接上限保持现值。
+# 函数用途: 按容量画像设置本进程的 SQLite 连接、缓存与 FD 预留上限，写日志并打一行启动状态。
+def _apply_sqlite_capacity_limits() -> None:
+    import sqlite3
+
+    from ..agent.common.capacity_profile import capacity_profile_status
+    from ..agent.common.runtime_manifest import sqlite_wal_reset_fixed
+    from ..agent.io.sqlite_pool import apply_sqlite_capacity_profile
+
+    derived = (capacity_profile_status() or {}).get("derived") or {}
+    limits = apply_sqlite_capacity_profile(derived, wal_reset_fixed=sqlite_wal_reset_fixed(sqlite3.sqlite_version_info))
+    facts = tuple(limits[key] for key in ("per_db", "per_process", "cache_per_db", "cache_per_process", "fd_reserve"))
+    facts += (",".join(limits["reasons"]) or "-",)
+    logging.getLogger(__name__).info(
+        "gateway sqlite limits per_db=%s per_process=%s cache_per_db=%s cache_per_process=%s fd_reserve=%s reasons=%s",
+        *facts, extra={"sqlite_limits": limits},
+    )
+    print("[gateway-sqlite-limits] per_db=%s per_process=%s cache_per_db=%s cache_per_process=%s fd_reserve=%s "
+          "reasons=%s" % facts, flush=True)
+
+
 # LLM: S0-5 常开计量只在 Gateway 进程安装：GC 停顿回调与线程出生计数；两者都幂等，只计量不改行为。
 # 函数用途: 安装 /status health 段依赖的进程级计量。
 def _install_health_meters() -> None:
@@ -1643,6 +1664,7 @@ def _cmd_gateway_run_timed(args) -> int:
     args = frozen_gateway_arguments(args)
     mark_hosting_gateway_process()
     _initialize_capacity_profile()
+    _apply_sqlite_capacity_limits()
     _install_health_meters()
 
     install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))

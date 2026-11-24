@@ -43,6 +43,52 @@ _EXTERNAL_IDLE_CLOCK = None
 _EXTERNAL_IDLE_TICKET = None
 
 
+# LLM: S3-6：生效上限 = max(常数, 容量画像派生值)，常数即现值下限（总方案 §2.2 规则 2）。默认全 0：没有 apply 的进程
+#   （CLI、runner、测试）只按常数；只有 Gateway 启动时 apply 一次。
+@dataclass(frozen=True)
+class _AppliedSqliteLimits:
+    per_db: int = 0
+    per_process: int = 0
+    cache_per_db: int = 0
+    cache_per_process: int = 0
+    fd_reserve: int = 0
+    source: str = "constants"
+    reasons: tuple[str, ...] = ()
+
+
+_APPLIED_LIMITS = _AppliedSqliteLimits()
+
+
+# 函数用途: 返回本进程生效的 SQLite 连接、缓存与 FD 预留上限及来源，供 /status 公布。
+def sqlite_capacity_limits() -> dict[str, object]:
+    applied = _APPLIED_LIMITS
+    return {"per_db": max(SQLITE_CONNECTIONS_PER_DB_COUNT, applied.per_db),
+            "per_process": max(SQLITE_CONNECTIONS_PER_PROCESS_COUNT, applied.per_process),
+            "cache_per_db": max(SQLITE_CACHE_PER_DB_COUNT, applied.cache_per_db),
+            "cache_per_process": max(SQLITE_CACHE_PER_PROCESS_COUNT, applied.cache_per_process),
+            "fd_reserve": max(SQLITE_FD_RESERVE_COUNT, applied.fd_reserve),
+            "source": applied.source, "reasons": list(applied.reasons)}
+
+
+# LLM: 只在 Gateway 启动、容量画像就绪之后调用一次；派生值低于常数时常数胜出，生效值永不低于今天。
+#   SQLite 未含 WAL-reset 修复时，连接与缓存上限保持常数（总方案 §2.4-1：S0-1 先于任何提高每库连接数的改动），
+#   原因写入 reasons；FD 预留与该缺陷无关，照常取派生值（画像已按 FD 预算截断）。
+# 函数用途: 按容量画像派生值设置本进程生效的 SQLite 上限，返回生效值。
+def apply_sqlite_capacity_profile(derived: dict, *, wal_reset_fixed: bool) -> dict[str, object]:
+    global _APPLIED_LIMITS
+
+    def value(name):
+        row = derived.get(name)
+        return max(0, int(row.get("value") or 0)) if isinstance(row, dict) else 0
+
+    connections = {"per_db": value("sqlite_db_max"), "per_process": value("sqlite_process_max"),
+                   "cache_per_db": value("sqlite_db_cache"), "cache_per_process": value("sqlite_process_cache")}
+    _APPLIED_LIMITS = _AppliedSqliteLimits(
+        **(connections if wal_reset_fixed else {}), fd_reserve=value("fd_reserve"), source="capacity_profile",
+        reasons=() if wal_reset_fixed else ("sqlite_wal_reset_affected",))
+    return sqlite_capacity_limits()
+
+
 @dataclass(eq=False)
 class _PathState:
     path: Path
@@ -248,7 +294,7 @@ class _CapacityLedger:
             return backend + "_pool_capacity"
         if not ticket.fds:
             return ""
-        reserved_per_lane = SQLITE_FD_RESERVE_COUNT // 2
+        reserved_per_lane = max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve) // 2
         if lane != "ordinary" and self.fd_by_lane[lane] + ticket.fds > reserved_per_lane:
             return lane + "_fd_capacity"
         soft = _fd_soft_limit()
@@ -301,9 +347,10 @@ class _CapacityLedger:
         with self.lock:
             if ticket.cached:
                 return True
+            limits = _APPLIED_LIMITS
             if (ticket.state != "open" or ticket.lane != "ordinary"
-                    or self.cache_total >= SQLITE_CACHE_PER_PROCESS_COUNT
-                    or self.cached[ticket.database] >= SQLITE_CACHE_PER_DB_COUNT):
+                    or self.cache_total >= max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
+                    or self.cached[ticket.database] >= max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db)):
                 return False
             ticket.cached = True
             self.cached[ticket.database] += 1
@@ -522,10 +569,13 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
 
 def reserve_sqlite_connection(path, *, fds=None):
     ordinary = capacity_class() == "ordinary"
+    limits = _APPLIED_LIMITS
     return reserve_connection(
         "sqlite", _absolute(path), fds=SQLITE_FDS_PER_CONNECTION_COUNT if fds is None else fds,
-        db_limit=SQLITE_CONNECTIONS_PER_DB_COUNT if ordinary else SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT,
-        process_limit=SQLITE_CONNECTIONS_PER_PROCESS_COUNT if ordinary else SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT,
+        db_limit=(max(SQLITE_CONNECTIONS_PER_DB_COUNT, limits.per_db) if ordinary
+                  else SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT),
+        process_limit=(max(SQLITE_CONNECTIONS_PER_PROCESS_COUNT, limits.per_process) if ordinary
+                       else SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT),
     )
 
 
@@ -578,9 +628,10 @@ def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **opt
 def sqlite_cache_has_room(path):
     if capacity_class() != "ordinary":
         return False
+    limits = _APPLIED_LIMITS
     with _CAPACITY.lock:
-        return (_CAPACITY.cache_total < SQLITE_CACHE_PER_PROCESS_COUNT
-                and _CAPACITY.cached[_absolute(path)] < SQLITE_CACHE_PER_DB_COUNT)
+        return (_CAPACITY.cache_total < max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
+                and _CAPACITY.cached[_absolute(path)] < max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db))
 
 
 def register_connection_pool(pool) -> None:
@@ -725,7 +776,8 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
     total = sum(kinds.values())
     soft = _fd_soft_limit()
     return {"total": total, "soft_limit": soft, "headroom": None if soft is None else soft - total,
-            "reserve": SQLITE_FD_RESERVE_COUNT, "by_kind": dict(sorted(kinds.items()))}
+            "reserve": max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve),
+            "by_kind": dict(sorted(kinds.items()))}
 
 
 # LLM: 进程级清点：受管 SQLite 连接按库分在用/闲置，外部池（PG）按登记回调汇报，FD 按类型（含管道、socket、PG socket）计数。
@@ -810,7 +862,7 @@ def sqlite_health_snapshot() -> dict[str, object]:
         row["reserved_by_lane"][lane] = count
     for path, count in queued:
         row_for(path)["queued"] += count
-    return {"ledger": _CAPACITY.snapshot(), "by_db": by_db}
+    return {"ledger": _CAPACITY.snapshot(), "by_db": by_db, "limits": sqlite_capacity_limits()}
 
 
 class PooledSqlite:
