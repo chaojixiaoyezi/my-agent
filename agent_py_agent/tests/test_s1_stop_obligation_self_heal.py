@@ -1,6 +1,7 @@
 """S1 门（独立评审 P1-1/P1-2）：停止义务的失败有界、缺失的义务自愈、期限后 GET 只读投影结论。"""
 from __future__ import annotations
 
+import errno
 import json
 import time
 
@@ -171,3 +172,93 @@ def test_crashed_first_stop_without_obligation_is_restored_by_the_retention_scan
     operations.drain_stop_obligations(agent, paths)
     assert json.loads(receipt_path.read_bytes())["state"] == "physical_exit_unconfirmed"
     assert _obligations(gateway) == []
+
+
+def _fail_receipt_writes(monkeypatch):
+    """推进回执的写入一直失败（如 ENOSPC）：回执本身仍可读、仍停在进行中。"""
+
+    def write(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "controlled persistent receipt write failure")
+
+    original = operations._stop_receipt_write
+    monkeypatch.setattr(operations, "_stop_receipt_write", write)
+    return lambda: monkeypatch.setattr(operations, "_stop_receipt_write", original)
+
+
+def test_abandoned_obligation_of_a_readable_receipt_is_never_resurrected(gateway, monkeypatch, capsys):
+    agent, paths, _ = gateway
+    clock = _Clock()
+    monkeypatch.setattr(stop_convergence, "time", clock)
+    _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-stuck", "stop-stuck")
+    restore_writes = _fail_receipt_writes(monkeypatch)
+    monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0.0)
+    capsys.readouterr()
+    abandoned, restored = _counts().get("obligation_abandoned", 0), _counts().get("obligation_restored", 0)
+    for _ in range(stop_convergence._STOP_OBLIGATION_FAILURE_LIMIT_COUNT):
+        clock.now += 3.0
+        operations.drain_stop_obligations(agent, paths)
+    assert _obligations(gateway) == [] and _counts().get("obligation_abandoned", 0) == abandoned + 1
+    assert json.loads(_receipt_path(gateway, operation_id).read_bytes())["state"] == "stop_convergence_pending"
+    # 回执仍可读、仍进行中：保留扫描与 GET 反复走过它，也不再补登记、不再起一轮放弃。
+    for _ in range(3):
+        result = operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=7)
+        assert result["kept_nonterminal"] >= 1
+        code, polled = _request(gateway, "GET", f"/control-status/{operation_id}")
+        assert code == 200 and polled["control_state"] == "physical_exit_unconfirmed", polled
+        clock.now += 3.0
+        operations.drain_stop_obligations(agent, paths)
+    assert _counts().get("obligation_restored", 0) == restored and _obligations(gateway) == []
+    assert stop_convergence.due_stop_obligations(paths) == ([], None)
+    assert _counts().get("obligation_abandoned", 0) == abandoned + 1
+    assert len(_side_effect_lines(capsys, "abandon_stop_obligation", operation_id)) == 1
+    # 同 ID 重试直接推进回执、不经停止义务：故障消除后照常收口，不需要清除放弃记录。
+    restore_writes()
+    code, retried = _stop(gateway, "stop-stuck")
+    assert code == 202 and retried["control_state"] == "physical_exit_unconfirmed", retried
+    assert json.loads(_receipt_path(gateway, operation_id).read_bytes())["state"] == "physical_exit_unconfirmed"
+    assert _obligations(gateway) == []
+
+
+def test_restored_obligation_keeps_the_receipt_deadline(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    clock = _Clock()
+    monkeypatch.setattr(stop_convergence, "time", clock)
+    _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-old", "stop-old")
+    receipt_path = _receipt_path(gateway, operation_id)
+    payload = json.loads(receipt_path.read_bytes())
+    frozen_at = time.time() - 3 * stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS
+    payload["stop_manifest"]["frozen_at"] = frozen_at
+    write_json_file_atomic(receipt_path, payload)
+    # 义务确实丢失（例如登记时达上限），本进程的收敛车道索引已建立。
+    stop_convergence.settle_stop_obligation(paths, operation_id)
+    assert stop_convergence.due_stop_obligations(paths) == ([], None)
+    restored = _counts().get("obligation_restored", 0)
+    operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=7)
+    assert _obligations(gateway) == [operation_id] and _counts().get("obligation_restored", 0) == restored + 1
+    stored = json.loads((paths.root / "stop_obligations" / f"{operation_id}.json").read_text(encoding="utf-8"))
+    index = stop_convergence._INDEXES[stop_convergence._root_key(paths)]
+    assert stored["noted_at"] == frozen_at and index.records[operation_id]["noted_at"] == frozen_at
+    # 期限从冻结时刻算早已过去：连续失败到上限即放弃，不再白等一个 120 s。
+    _fail_receipt_writes(monkeypatch)
+    abandoned = _counts().get("obligation_abandoned", 0)
+    for _ in range(stop_convergence._STOP_OBLIGATION_FAILURE_LIMIT_COUNT):
+        clock.now += 3.0
+        operations.drain_stop_obligations(agent, paths)
+    assert _obligations(gateway) == [] and _counts().get("obligation_abandoned", 0) == abandoned + 1
+    assert clock.now - time.time() < stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS
+
+
+def test_past_deadline_projection_of_an_unexecuted_stop_carries_the_full_result(gateway, monkeypatch):
+    _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-schema", "stop-schema")
+    receipt_path = _receipt_path(gateway, operation_id)
+    payload = json.loads(receipt_path.read_bytes())
+    payload.update(state="executing", result={}, error={})
+    payload["stop_manifest"]["acted"] = None
+    write_json_file_atomic(receipt_path, payload)
+    monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0.0)
+    code, polled = _request(gateway, "GET", f"/control-status/{operation_id}")
+    assert code == 200 and polled["control_state"] == "physical_exit_unconfirmed", polled
+    # 与旧回执未确认的投影同形：kind/ok/request_id/投递状态俱全，文案与错误码照常。
+    assert polled["kind"] == "stop" and polled["ok"] is False and polled["delivery_status"] == "unknown"
+    assert polled["request_id"] == payload["expected_turn_id"]
+    assert polled["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and "无法确认" in polled["message"]

@@ -1307,6 +1307,7 @@ class _GatewayReplyReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
 class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
     # LLM: Unknown control delivery is reconciled only through its independent operation receipt.
     # Prepared/claimed/executing/unknown remain WAIT; only completed accepted/rejected may reach provider IO.
+    # 终态回执的投递状态仍为 unknown 时只有 steer 继续等待对账，其它命令无正文收口为 unknown，不永久轮询。
     # 函数用途: 轮询 `/btw` 等控制操作的稳定回执，并在明确终态后更新原占位消息。
     def _process_control_receipt(self, record: PendingGatewayReply) -> int:
         if self._poll_control_receipt is None:
@@ -1380,6 +1381,12 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
                                             reason="control_stop_physical_exit_unconfirmed")
             return 0
         if result.delivery_status == "unknown":
+            if record.control_kind != "steer":
+                # 到这里只剩 completed：只有 steer 在 completed 之后还会对账投递，其它终态回执的投递状态不会再变，
+                #   像 terminal_unknown 一样收口，不再永久轮询。
+                self._terminalize_without_reply(record, disposition="unknown",
+                                                reason=f"control_{record.control_kind}_delivery_unknown")
+                return 0
             self.store.release_claim(
                 record,
                 owner=self._claim_owner,

@@ -37,6 +37,15 @@ class FrozenTaskResources:
             self.main.background_freeze_error or self.main.pty_request_error
         ))
 
+    # LLM: 去掉孩子里可重试的待重做步骤后同一份清单即已确认时为真；孩子永久失败、主或孩子的资源冻结错误（以及
+    #   unconfirmed 今后新增的任何原因）都让它为假。只说明准备阶段，重做是否成功仍由清理结果与退出证明决定。
+    # 函数用途: 区分"未确认只因待锁外重做"与永久的准备失败。
+    @property
+    def only_deferred(self) -> bool:
+        children = self.children
+        return bool(children.deferred) and not FrozenTaskResources(
+            self.main, FrozenSubagentStops(children.stops, children.failed)).unconfirmed
+
 
 # LLM: 调用方持原 task/creation 锁且已关闭主权限；主清单提交后，孩子失败不得丢掉已冻结主清单。
 # 函数用途: 同步固定主资源和原子树，清理阶段不能把恢复后新增的资源算进来。

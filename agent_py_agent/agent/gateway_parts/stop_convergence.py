@@ -33,6 +33,9 @@ _OBLIGATION_SCHEMA = "gateway_stop_obligation.v1"
 _OBLIGATION_DIRECTORY = "stop_obligations"
 STOP_TARGET_KINDS = ("requests", "roots", "turns", "processes")
 STOP_PROOF_NAMES = ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")
+# 停止结果详情里的结构化标记：未确认只因子代理可重试的准备步骤留给锁外清理重做（没有永久失败），值是该次清理的登记键；
+#   回执收敛为 completed 且本进程确认该次清理全部完成时据此改报成功。
+STOP_REDO_PENDING_DETAIL = "children_redo_pending"
 # 冻结清单每类候选目标的上限（条）；超出的部分属于未知，回执最终如实报 physical_exit_unconfirmed。
 _STOP_MANIFEST_TARGET_LIMIT_RECORDS = 512
 # 首次受理后这么久仍不能证明全部退出时，回执收为 physical_exit_unconfirmed（秒）。
@@ -66,13 +69,15 @@ _CLEANUPS: OrderedDict[str, bool | None] = OrderedDict()
 _NO_CLEANUP = object()
 
 
-# 类用途: 一次停止执行期间的候选目标过滤器与实际停止目标的收集器（只在本线程本次执行里有效）。
+# 类用途: 一次停止执行期间的候选目标过滤器与实际停止目标的收集器（只在本线程本次执行里有效）；partial 表示有选中的
+#   目标没能计入 acted。
 class _StopTargets:
-    __slots__ = ("candidates", "acted")
+    __slots__ = ("candidates", "acted", "partial")
 
     def __init__(self, candidates: dict[str, frozenset[str]]) -> None:
         self.candidates = candidates
         self.acted: dict[str, set[str]] = {kind: set() for kind in STOP_TARGET_KINDS}
+        self.partial = False
 
 
 _ACTIVE_TARGETS: ContextVar[_StopTargets | None] = ContextVar("gateway_stop_targets", default=None)
@@ -118,6 +123,15 @@ def note_stop_target(kind: str, target_id: object) -> None:
     targets = _ACTIVE_TARGETS.get()
     if targets is not None and target_id:
         targets.acted[kind].add(str(target_id))
+
+
+# LLM: 停止入口选中了却没能计入 acted 的目标（如缺 run 归属或冻结报错的会话遗留资源）退出证明覆盖不到；调用方据此在
+#   冻结清单里记 acted_partial，回执收敛时只能如实收为 physical_exit_unconfirmed，不能声称 completed。
+# 函数用途: 记下本次停止有选中的目标没能计入 acted。
+def note_stop_acted_partial() -> None:
+    targets = _ACTIVE_TARGETS.get()
+    if targets is not None:
+        targets.partial = True
 
 
 # 函数用途: 把收集到的 acted 目标转成可落盘的有序列表。
@@ -211,7 +225,7 @@ def _string_list(value: object) -> bool:
     return type(value) is list and all(type(item) is str and item for item in value)
 
 
-# 冻结清单的全部字段；acted_partial 只在期限过后、无法再重跑时出现，表示 acted 只来自耐久证据。
+# 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
                                  "acted_partial"})
 
@@ -423,14 +437,19 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
     return pending
 
 
-# LLM: 只包装本进程起的清理线程；替身或别的入口发起的清理不登记，证明回落到耐久事实。
+# LLM: 只包装本进程起的清理线程；替身或别的入口发起的清理不登记，证明回落到耐久事实。超出上限时先淘汰最早的已结束
+#   结果，全部仍在清理时才淘汰最早的在途项：在途项一旦被淘汰，退出证明就看不到这次清理还没结束。
 # 函数用途: 记下一个任务资源清理已经开始，供退出证明判断清理是否结束。
 def note_cleanup_started(target_id: str) -> None:
     with _LOCK:
         _CLEANUPS[target_id] = None
         _CLEANUPS.move_to_end(target_id)
         while len(_CLEANUPS) > _STOP_CLEANUP_OUTCOME_LIMIT_RECORDS:
-            _CLEANUPS.popitem(last=False)
+            settled = next((key for key, state in _CLEANUPS.items() if state is not None), None)
+            if settled is None:
+                _CLEANUPS.popitem(last=False)
+            else:
+                del _CLEANUPS[settled]
 
 
 # 函数用途: 在清理线程里运行资源清理，并按清理报告记下是否全部确认。
@@ -458,10 +477,20 @@ def _cleanup_unsettled(target_id: str) -> bool:
     return state is not _NO_CLEANUP and state is not True
 
 
-# 类用途: 本进程对某个 spool 根的停止义务索引：缓存义务的登记时间、下次复查时间与连续未收敛次数。
+# LLM: 正面证据：只有本进程起的这次清理已结束且全部确认才为真；没登记（重启后、被淘汰）、仍在清理或未全部确认都为假，
+#   调用方不能据耐久事实推断清理成功。
+# 函数用途: 判断本进程登记的一次任务资源清理是否已全部确认。
+def cleanup_confirmed(target_id: str) -> bool:
+    with _LOCK:
+        return _CLEANUPS.get(target_id) is True
+
+
+# 类用途: 本进程对某个 spool 根的停止义务索引：缓存义务的登记时间、下次复查时间与连续未收敛次数，以及本进程放弃过、
+#   不再补登记的义务（有界，见 abandon_stop_obligation）。
 class _ObligationIndex:
     def __init__(self) -> None:
         self.records: dict[str, dict] = {}
+        self.abandoned: OrderedDict[str, None] = OrderedDict()
         self.stamp: int | None = None
         self.dirty = True
 
@@ -493,12 +522,14 @@ def count_stop_outcome(outcome: str) -> None:
 
 
 # LLM: 登记失败（容量、磁盘、权限）绝不抛给停止调用方；回执本身仍是权威，进行中的回执由 GET 与回执保留扫描补登记。
+#   noted_at 只由补登记传入回执的冻结时刻，放弃期限仍从首次受理算起；首次登记缺省取当前时刻。
 # 函数用途: 首次受理时登记一条停止义务并唤醒收敛车道。
-def note_stop_obligation(paths, operation_id: str) -> bool:
+def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None) -> bool:
     try:
         directory = _obligation_directory(paths)
         path = directory / f"{operation_id}.json"
         now = time.time()
+        anchor = now if noted_at is None else float(noted_at)
         if not path.exists():
             if len(_obligation_names(directory)) >= _STOP_OBLIGATION_LIMIT_RECORDS:
                 _counted("obligation_capped")
@@ -506,11 +537,11 @@ def note_stop_obligation(paths, operation_id: str) -> bool:
                 return False
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_json_file_atomic_unlocked(path, {
-                "schema_version": _OBLIGATION_SCHEMA, "operation_id": operation_id, "noted_at": now})
+                "schema_version": _OBLIGATION_SCHEMA, "operation_id": operation_id, "noted_at": anchor})
         with _LOCK:
             index = _INDEXES.get(_root_key(paths))
             if index is not None:
-                index.records[operation_id] = {"noted_at": now, "next_check_at": now, "checks": 0}
+                index.records[operation_id] = {"noted_at": anchor, "next_check_at": now, "checks": 0}
         _wake(paths)
         _counted("obligation_noted")
         return True
@@ -520,16 +551,23 @@ def note_stop_obligation(paths, operation_id: str) -> bool:
         return False
 
 
-# LLM: 义务文件只是车道的发现入口：已存在时只做一次 stat，不重置退避；缺失（登记失败、两次写之间崩溃、曾达上限或
-#   已放弃）时按首次登记补上。调用方只在回执仍是带清单的进行中 stop 时调用。
+# LLM: 义务文件只是车道的发现入口：已存在时只做一次 stat，不重置退避；缺失（登记失败、两次写之间崩溃、曾达上限）时
+#   补上，登记时间用调用方给的回执冻结时刻，补登记不会重开收敛期限。本进程放弃过的义务不再补登记，否则卡住的回执会
+#   "放弃→补登记→再放弃"无界循环；先查文件再查放弃记录，与放弃时先记录再删文件配合。调用方只在回执仍是带清单的
+#   进行中 stop 时调用。
 # 函数用途: 为仍进行中的 stop 回执补登记缺失的停止义务，返回是否补登记成功。
-def restore_stop_obligation(paths, operation_id: str) -> bool:
+def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None) -> bool:
     try:
         if (_obligation_directory(paths) / f"{operation_id}.json").exists():
             return False
+        key = _root_key(paths)
     except OSError:
         return False
-    restored = note_stop_obligation(paths, operation_id)
+    with _LOCK:
+        index = _INDEXES.get(key)
+        if index is not None and operation_id in index.abandoned:
+            return False
+    restored = note_stop_obligation(paths, operation_id, noted_at=noted_at)
     if restored:
         _counted("obligation_restored")
     return restored
@@ -640,6 +678,21 @@ def settle_stop_obligation(paths, operation_id: str) -> None:
         index = _INDEXES.get(_root_key(paths))
         if index is not None:
             index.records.pop(operation_id, None)
+
+
+# LLM: 先记下放弃再删义务文件，并发的补登记看到文件已删时必然也看到记录。记录按根保存在本进程，条数与同时登记的义务共用
+#   _STOP_OBLIGATION_LIMIT_RECORDS 上限，超出时最早的先出；进程重启即清空，卡住的回执每个进程至多再走一轮（补登记时间锚定
+#   在冻结时刻，期限早已过去，连续失败到上限就再次放弃）。同 ID 重试直接推进回执、不经义务，不需要清除这条记录。
+# 函数用途: 放弃一条停止义务：删除义务，本进程之后不再为它补登记。
+def abandon_stop_obligation(paths, operation_id: str) -> None:
+    key = _root_key(paths)
+    with _LOCK:
+        abandoned = _INDEXES.setdefault(key, _ObligationIndex()).abandoned
+        abandoned[operation_id] = None
+        abandoned.move_to_end(operation_id)
+        while len(abandoned) > _STOP_OBLIGATION_LIMIT_RECORDS:
+            abandoned.popitem(last=False)
+    settle_stop_obligation(paths, operation_id)
 
 
 # LLM: 未收敛与锁忙只是推迟；推进抛错另计连续失败次数（一次成功推进即清零）。收敛期限过后连续失败到上限时让调用方

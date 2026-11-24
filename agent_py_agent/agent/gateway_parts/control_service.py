@@ -87,8 +87,10 @@ from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .restart_control import execute_restart_control
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
+    STOP_REDO_PENDING_DETAIL,
     allowed_stop_process_ids,
     note_cleanup_started,
+    note_stop_acted_partial,
     note_stop_target,
     run_tracked_cleanup,
     stop_root_allowed,
@@ -1410,7 +1412,12 @@ def _stop_session_leftovers(
         for row in frozen.processes:
             if row.get("run_id"):
                 note_stop_target("processes", row.get("session_id"))
+        if frozen.unconfirmed:
+            # S1-4：缺 run 归属没停的遗留进程、冻结报错的批次都不在 acted 里，回执不能凭其余目标退出收为 completed。
+            note_stop_acted_partial()
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        # S1-4：读不出就一个都没停、也不知道有没有目标，acted 不完整；回执不能凭空的 acted 收为 completed。
+        note_stop_acted_partial()
         return ConversationControlResult(
             "stop", False, "本会话资源状态暂时不可读，未执行停止。", delivery_status="unknown",
             error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
@@ -3136,6 +3143,7 @@ def _stop_unpromoted_main(
     binding_error: str,
 ) -> ConversationControlResult:
     request_id = _record_id(active)
+    redo_pending = False
     try:
         if owner_agent is None or binding_error or not binding or _linked_conversation_task_id(active):
             raise ValueError("本请求缺少可确认的主执行身份")
@@ -3168,11 +3176,14 @@ def _stop_unpromoted_main(
             )
         _cancel_request_execution(request_id, resources=resources)
         if resources.unconfirmed:
+            redo_pending = resources.only_deferred
             raise ValueError("主资源冻结存在未确认项")
     except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        # 未确认只因子代理可重试步骤待重做时带结构化标记（值是锁外清理的登记键），停止回执收敛后据此改报成功。
         return ConversationControlResult(
             "stop", False, "本轮中断已受理；任务资源停止尚未确认。", request_id=request_id,
             delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
+            details={STOP_REDO_PENDING_DETAIL: request_id} if redo_pending else None,
         )
     return ConversationControlResult(
         "stop", True, "已受理停止请求，正在清理本任务资源。", request_id=request_id,
@@ -3332,9 +3343,13 @@ def _stop_active_task(
         task_id, resources=prepared.resources,
     )
     if prepared.preparation_errors or (prepared.resources is not None and prepared.resources.unconfirmed):
+        # 未确认只因子代理可重试步骤待重做（没有准备错误或永久失败）时带结构化标记（值是锁外清理的登记键），
+        #   停止回执收敛后据此改报成功。
+        redo_pending = not prepared.preparation_errors and prepared.resources.only_deferred
         return ConversationControlResult(
             "stop", False, "原执行轮已关闭，部分资源停止仍未确认；已选中的资源继续清理。",
             request_id=task_id, delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
+            details={STOP_REDO_PENDING_DETAIL: task_id} if redo_pending else None,
         )
     return ConversationControlResult(
         "stop",

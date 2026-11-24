@@ -181,18 +181,16 @@ def test_unsettled_or_missing_result_does_not_gain_acceptance(tmp_path, kind, st
     assert payload.get("delivery_status") != "accepted"
 
 
+# completed 之后只有 steer 还会对账投递；其它命令终态回执的投递状态为 unknown 时无正文收口，不永久轮询（Neon P1-2）。
 @pytest.mark.parametrize("value,disposition", [("", "quarantined"), (None, "quarantined"),
-    ("invalid", "quarantined"), ("unknown", None)])
+    ("invalid", "quarantined"), ("unknown", "unknown")])
 def test_explicit_unsafe_result_never_crosses_provider(tmp_path, monkeypatch, value, disposition):
     receipt = completed_case(tmp_path, "/help")
     receipt = replace(receipt, result={**receipt.result, "delivery_status": value})
     worker, _pending, _current, attempts, _messages, _seen = delivery_case(tmp_path, monkeypatch, receipt)
     assert worker.run_once() == 0 and attempts == []
     terminal = worker.store.terminal_receipt(receipt.operation_id)
-    if disposition is None:
-        assert terminal is None and len(worker.store.pending()) == 1
-    else:
-        assert terminal["disposition"] == disposition
+    assert terminal["disposition"] == disposition and worker.store.pending() == []
 
 
 @pytest.mark.parametrize("field,value", [("operation_id", "other-operation"),

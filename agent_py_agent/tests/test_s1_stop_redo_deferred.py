@@ -2,15 +2,24 @@
 from __future__ import annotations
 
 import threading
+import time
+from collections import OrderedDict
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.conversation import task_resources
 from agent_py_agent.agent.conversation.task_resources import (
+    FrozenTaskResources,
     cleanup_task_resources,
     freeze_task_resources,
 )
+from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
+from agent_py_agent.agent.gateway_parts.control_service import (
+    GatewayControlScope,
+    _GatewayRequestRecord,
+)
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
@@ -18,6 +27,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
 )
 from agent_py_agent.agent.subagents import cancellation
 from agent_py_agent.agent.subagents.cancellation import (
+    FrozenSubagentStops,
     cleanup_subagent_stops,
     deferrable_stop_error,
     prepare_subagent_stops,
@@ -27,6 +37,9 @@ from agent_py_agent.agent.subagents.services.persistence.run_index import (
 )
 from agent_py_agent.agent.tooling import process_resource_stop
 from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
+from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
+from agent_py_agent.tests.test_gateway_unpromoted_stop import _stop as _stop_hot
+from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 from agent_py_agent.tests.test_subagent_resource_stop import (
     _child,
     _record_cleanups,
@@ -35,6 +48,11 @@ from agent_py_agent.tests.test_subagent_resource_stop import (
 )
 from agent_py_agent.tests.test_task_resource_stop import _write
 from agent_py_agent.tests.test_task_resource_stop import main_task as main_task
+
+_PROVEN = {"proofs": dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, True), "pending_count": 0, "pending": []}
+_PENDING = {"proofs": {**_PROVEN["proofs"], "physical_exit": False}, "pending_count": 1,
+            "pending": [{"kind": "root", "id": "task", "missing": ["physical_exit"]}]}
+_MANIFEST = {"frozen_at": 1000.0, "complete": True}
 
 
 def _admission_refusal():
@@ -299,3 +317,104 @@ def test_a_held_runner_is_still_cleaned_when_its_projection_cannot_be_redone(mai
     assert ("runner", runner.id) in events and not result["ok"], result
     codes = {row.get("context") or row.get("error_code") for row in result["failed"]}
     assert {"subagent_stop.projection", "RUNNER_TOOL_EXIT_UNCONFIRMED"} <= codes, result["failed"]
+
+
+def _wait_cleanup_settled(target_id):
+    deadline = time.monotonic() + 10
+    while stop_convergence._cleanup_unsettled(target_id) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not stop_convergence._cleanup_unsettled(target_id)
+
+
+def _completed(result):
+    return operations._stop_convergence_result(_MANIFEST, result, _PROVEN, "completed")
+
+
+def test_only_deferred_separates_retryable_redo_from_permanent_failures():
+    deferred = FrozenSubagentStops(deferred=({"run_id": "deferred"},))
+    assert FrozenTaskResources(None, deferred).only_deferred
+    assert not FrozenTaskResources(None, FrozenSubagentStops()).only_deferred
+    # 同一批里另有永久失败、主资源或孩子资源冻结报错时，未确认不再只因待重做。
+    assert not FrozenTaskResources(None, FrozenSubagentStops(
+        failed=({"run_id": "permanent"},), deferred=deferred.deferred)).only_deferred
+    broken = SimpleNamespace(background_freeze_error="OSError", pty_request_error="")
+    assert not FrozenTaskResources(broken, deferred).only_deferred
+    child = cancellation.FrozenSubagentStop({}, None, SimpleNamespace(background_freeze_error="", pty_request_error="OSError"))
+    assert not FrozenTaskResources(None, FrozenSubagentStops((child,), deferred=deferred.deferred)).only_deferred
+
+
+def test_redo_pending_stop_reports_success_only_once_converged(main_task, monkeypatch):
+    agent, link, _record, scope, _store = main_task
+    child = _child(agent, scope)
+    calls = []
+    _refuse_once(monkeypatch, "_close_authority", child.id, calls)
+    _record_cleanups(monkeypatch)
+    active = _GatewayRequestRecord(None, {
+        "id": "task", "conversation_task_link_status": "active", "conversation_thread_id": link.thread_id,
+    }, target_kind="task")
+    result = control_service._stop_active_task(agent, active, GatewayControlScope("tester", "chat", "test-session"))
+    assert not result.ok and result.delivery_status == "unknown"
+    assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert result.details == {stop_convergence.STOP_REDO_PENDING_DETAIL: "task"}
+    # 锁外清理重做被拒绝的那一步并全部确认，退出证明不再等这次清理。
+    assert _wait_cleanup_settled("task") and agent.subagents.load(child.id).status == "CANCELLED"
+    pending = operations._stop_convergence_result(_MANIFEST, result.to_dict(), _PENDING, "stop_convergence_pending")
+    # 收敛前如实未确认，标记原样保留；收为 completed 时才改报成功并去掉过时错误码。
+    assert pending["ok"] is False and pending["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert pending["details"][stop_convergence.STOP_REDO_PENDING_DETAIL] == "task"
+    completed = _completed(pending)
+    assert completed["ok"] is True and completed["delivery_status"] == "accepted" and "error_code" not in completed
+    assert stop_convergence.STOP_REDO_PENDING_DETAIL not in completed["details"]
+    assert completed["request_id"] == "task" and "已确认退出" in completed["message"]
+    assert _completed(completed) == completed
+
+
+def test_permanent_child_failure_is_never_upgraded_to_success(main_task, monkeypatch):
+    agent, link, _record, scope, _store = main_task
+    child = _child(agent, scope)
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeDatabaseRecoveryRequired("corrupt", effect_outcome="not_started")
+
+    monkeypatch.setattr(cancellation, "_close_authority", refuse)
+    _record_cleanups(monkeypatch)
+    active = _GatewayRequestRecord(None, {
+        "id": "task", "conversation_task_link_status": "active", "conversation_thread_id": link.thread_id,
+    }, target_kind="task")
+    result = control_service._stop_active_task(agent, active, GatewayControlScope("tester", "chat", "test-session"))
+    assert not result.ok and result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED" and result.details is None
+    completed = _completed(result.to_dict())
+    assert completed["ok"] is False and completed["delivery_status"] == "unknown"
+    assert completed["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert agent.subagents.load(child.id).status == "RUNNING"
+
+
+def test_unpromoted_main_marks_only_retryable_child_deferral(hot, monkeypatch):
+    _publish(hot)
+    child = _child(hot.agent, hot.scope)
+    calls = []
+    _refuse_once(monkeypatch, "_close_authority", child.id, calls)
+    _record_cleanups(monkeypatch)
+    result = _stop_hot(hot)
+    assert not result.ok and result.delivery_status == "unknown"
+    assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert result.details == {stop_convergence.STOP_REDO_PENDING_DETAIL: "message"}
+    assert _wait_cleanup_settled("message") and hot.agent.subagents.load(child.id).status == "CANCELLED"
+    completed = _completed(result.to_dict())
+    assert completed["ok"] is True and completed["delivery_status"] == "accepted" and "error_code" not in completed
+
+
+@pytest.mark.parametrize("state", ["missing", None, False])
+def test_redo_pending_upgrade_needs_this_process_to_confirm_the_cleanup(monkeypatch, state):
+    cleanups = OrderedDict() if state == "missing" else OrderedDict({"t-redo": state})
+    monkeypatch.setattr(stop_convergence, "_CLEANUPS", cleanups)
+    result = {"kind": "stop", "ok": False, "message": "原执行轮已关闭，部分资源停止仍未确认；已选中的资源继续清理。",
+              "request_id": "t-redo", "delivery_status": "unknown", "error_code": "TASK_RESOURCE_STOP_UNCONFIRMED",
+              "details": {stop_convergence.STOP_REDO_PENDING_DETAIL: "t-redo"}}
+    # 重启后只剩耐久事实（没登记）、仍在清理、重做窗口耗尽（未全部确认）：收为 completed 也不推断成功。
+    completed = _completed(result)
+    assert completed["ok"] is False and completed["delivery_status"] == "unknown"
+    assert completed["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED" and completed["message"] == result["message"]
+    assert stop_convergence.STOP_REDO_PENDING_DETAIL not in completed["details"]
+    cleanups["t-redo"] = True
+    assert _completed(result)["ok"] is True
