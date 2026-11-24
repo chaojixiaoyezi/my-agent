@@ -5406,8 +5406,12 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
         if row.get("status") != "trashed" or not isinstance(original, str) or not original:
             return True
         payload = container / "payload"
+        # S2-3g：会话回收把线程及其相关文件按会话根相对路径移进 payload/ 目录，原线程正文在 payload/threads/<名>
+        #   （与 _trash_curator_dependency 同一读法）；其余类别的 payload 就是原文件本身。此前把目录当正文读必然失败，
+        #   只要引用视图里有任一 ID，会话回收容器就被判为受保护（每拍记一条不可读错误），永远不会清除。
+        content = payload / "threads" / Path(original).name if row.get("category") == "conversation" else payload
         return (_trash_curator_dependency(pins, container, row) != "settled"
-                or pins.protects(payload, errors) or pins.protects(Path(original), errors, content_path=payload))
+                or pins.protects(payload, errors) or pins.protects(Path(original), errors, content_path=content))
     except (OSError, ValueError, TypeError, IndexError):
         errors.append(_state_error("MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", container))
         return True

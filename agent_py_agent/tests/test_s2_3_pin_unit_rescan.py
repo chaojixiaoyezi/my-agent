@@ -1035,9 +1035,10 @@ def test_needed_trash_container_is_not_accepted(tmp_path, monkeypatch, clock):
 
 # (z5, S2-3f) 一个执行调用清除多个过期会话回收容器：容器本身不是来源，按执行前lstat身份记入回收目录的精确删除差分，
 #   全量核验次数不随动作数增长；下一调用核验时依赖单元只遗忘被清除的墓碑来源、保留贡献，不重读、curator_complete不掉。
-#   不留活线程：现有线程正文都带引用ID，而会话容器的正文核对按目录读取，任一引用ID都会把它判为受保护。
+#   活线程带引用（引用视图有 ID）：容器正文核对读负载里的线程文件（S2-3g）。
 def test_several_conversation_trash_purges_in_one_apply_call(tmp_path, monkeypatch, clock):
-    home, service, expired = _expired_conversations(tmp_path, 4, days=800, threads=0)
+    home, service, expired = _expired_conversations(tmp_path, 4, days=800, threads=8)
+    _thread(home, "t000", refs=("unrelated-ref",))
     for _ in range(64):
         _tick(service, now=NOW - timedelta(days=40))
         if not any(path.exists() for path in expired):
@@ -1080,3 +1081,53 @@ def test_journal_appends_are_accepted_and_carried_into_the_next_call(tmp_path, m
     assert reads["curator_deps"] == 0, reads
     assert len(journal.read_text(encoding="utf-8").splitlines()) == 4
     assert pins.curator_journal_source == (journal, scan.reference_pins._metadata_stamp(journal.stat()))
+
+
+def _pin_errors(report):
+    return [error for error in (*report.errors, *report.isolated_errors)
+            if error.error_code == "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"]
+
+
+# (g1, S2-3g) 会话回收容器的负载是目录：清除前的正文引用核对读其中的线程文件，而不是把目录当文件读。活线程带引用、
+#   引用视图里有任一 ID 时，此前按目录读必然失败：容器每拍被判为受保护并记一条不可读错误，会话回收永不清除。
+def test_conversation_trash_is_purged_while_other_threads_hold_references(tmp_path, clock):
+    home, service, expired = _expired_conversations(tmp_path, 2, days=800, threads=8)
+    _thread(home, "t000", refs=("unrelated-ref",))
+    for _ in range(64):
+        _tick(service, now=NOW - timedelta(days=40))
+        if not any(path.exists() for path in expired):
+            break
+    containers = sorted((Path(home.owner_trash_dir) / "retention" / "conversation").iterdir())
+    assert len(containers) == 2
+    for _ in range(64):
+        report, _ = _tick(service)
+        assert not _pin_errors(report), _pin_errors(report)
+        if not any(path.exists() for path in containers):
+            break
+    else:
+        pytest.fail("conversation trash containers were never purged")
+
+
+# (g2, S2-3g，守卫) 正文核对仍然生效：被回收线程的正文带一个仍被引用的 ID 时，该容器保留，另一个照常清除。
+def test_conversation_trash_whose_thread_carries_a_pinned_id_is_kept(tmp_path, clock):
+    home, service, expired = _expired_conversations(tmp_path, 2, days=800, threads=8)
+    held = ConversationThread(thread_id="old-00", canonical_user_id="probe",
+                              updated_at=(NOW - timedelta(days=800)).timestamp(),
+                              metadata={"source_refs": [], "task_id": "task-pinned"})
+    write_private_json_file_atomic(expired[0], held.to_dict())
+    _thread(home, "t000", refs=("task-pinned",))
+    for _ in range(64):
+        _tick(service, now=NOW - timedelta(days=40))
+        if not any(path.exists() for path in expired):
+            break
+    trash = Path(home.owner_trash_dir) / "retention" / "conversation"
+    containers = {json.loads((container / "tombstone.json").read_text(encoding="utf-8"))["source_path"]: container
+                  for container in trash.iterdir()}
+    kept, purged = containers[str(expired[0])], containers[str(expired[1])]
+    for _ in range(64):
+        report, _ = _tick(service)
+        if not purged.exists():
+            break
+    else:
+        pytest.fail("the unpinned conversation trash container was never purged")
+    assert kept.exists() and not _pin_errors(report)
