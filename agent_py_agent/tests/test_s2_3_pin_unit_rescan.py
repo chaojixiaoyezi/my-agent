@@ -194,7 +194,8 @@ def test_churning_thread_goes_hot_while_other_categories_keep_deleting(tmp_path,
     assert others and max(churn.opens[path] for path in others) <= 2
 
 
-# (a2) 每拍原子改写一个线程（换inode、目录随之变化），核验pass又跨切片：变化单元转热而不是整份重启。
+# (a2) 每拍原子改写一个线程（换inode、目录随之变化）：只重读变化单元，投影不整份重启；冷来源核验不再跨切片，
+# 引用视图照常完整发布，依赖引用的过期会话与不依赖引用的类别都照常回收。
 def test_directory_rename_churn_never_restarts_the_whole_projection(tmp_path, monkeypatch, clock):
     quiet_home, quiet = _owner(tmp_path / "quiet", threads=20, entries=16)
     _thread(quiet_home, "old-1", days=400)
@@ -207,10 +208,10 @@ def test_directory_rename_churn_never_restarts_the_whole_projection(tmp_path, mo
     for tick in range(2 * quiet_ticks):
         _thread(home, "t000", refs=(f"revision-{tick}",))
         report, progress = _tick(service)
-        if not cache.exists():
+        if not cache.exists() and not expired.exists():
             break
     assert not cache.exists(), "directory churn must not stop non-pin categories"
-    assert progress["hot"] >= 1 and report.scan_partial and expired.exists()
+    assert not expired.exists(), "directory churn must not stop pin-dependent categories"
 
 
 # (a3) 待续执行动作在单元转热后不可能通过：丢弃待办，让重新规划继续推进不依赖引用的类别。
@@ -387,6 +388,8 @@ def test_pending_plan_executes_nothing_after_a_new_legal_hold(tmp_path, monkeypa
 
 
 # (f) 同一核验pass跨多次调用：某来源在前一片已核过后才变化，发布前同调用的提交扫必须发现并重读它。
+# 冷且已核的来源只stat、不计量，不再让核验跨片：先原地改写目标，使它重读后走一次计量的字节复核；
+# 复核完成后插入一次暂停，代表其后来源的复核（热组、超上限目录、首次复核）仍可能跨片。
 def test_change_after_its_verify_slice_is_caught_before_publication(tmp_path, monkeypatch, clock):
     home, _ = _owner(tmp_path)
     for index in range(20):
@@ -399,14 +402,16 @@ def test_change_after_its_verify_slice_is_caught_before_publication(tmp_path, mo
 
     pins, complete = scan.current_retention_pins(home, roots, [], now=NOW, scan_budget=budget(1_000_000))
     assert complete and "ref-005" in pins.ids
-    original, state = scan._PinProjection._stamp, SimpleNamespace(checked=False, written=False)
+    _thread(home, "t005", refs=("ref-005b",), atomic=False)
+    original, state = scan._PinProjection._verify_source, SimpleNamespace(checked=False, written=False)
 
     def traced(self, path):
-        if path == target and self.phase == "verify" and not state.written:
+        yield from original(self, path)
+        if path == target and self.phase == "verify" and not state.checked:
             state.checked = True
-        return original(self, path)
+            yield 1
 
-    monkeypatch.setattr(scan._PinProjection, "_stamp", traced)
+    monkeypatch.setattr(scan._PinProjection, "_verify_source", traced)
     for _ in range(10_000):
         errors = []
         pins, complete = scan.current_retention_pins(home, roots, errors, now=NOW, scan_budget=budget(1))
@@ -419,7 +424,7 @@ def test_change_after_its_verify_slice_is_caught_before_publication(tmp_path, mo
     else:
         pytest.fail("verification never finished")
     assert state.written, "fixture must rewrite t005 after the slice that verified it"
-    assert "ref-new" in pins.ids
+    assert "ref-new" in pins.ids and "ref-005b" not in pins.ids
 
 
 # 线程正文改写成超过解析递归上限的深嵌套 JSON：读取抛 RecursionError，不在引用投影的已知异常里。
@@ -770,3 +775,59 @@ def test_batch_stops_at_the_call_deadline(tmp_path, monkeypatch, clock):
     assert purged == ["deleted"]
     assert [action.category for action in report.actions if action.status == "not_started"][:1] == ["trash"]
     assert sum(path.exists() for path in containers) == len(containers) - 1
+
+
+# S2-3e：核验只为真实工作计量。冷态已核且未变的来源只差代次比对，交给发布前同一调用内的提交扫；
+#   目录复列与单元列目录同一同步上限。来源数远大于单片条目时，单元变化后的重新核验不再跨调用。
+def _pins_call(home, service):
+    errors = []
+    pins, complete = scan.current_retention_pins(
+        home, (Path(home.owner_home_dir) / "conversations",), errors, now=NOW,
+        scan_budget=budgets.RetentionScanBudget(128, 8 * 1024 * 1024, float("inf")), config=service.config)
+    assert not errors
+    return pins, complete
+
+
+def _publish(home, service):
+    for _ in range(256):
+        if _pins_call(home, service)[1]:
+            return
+    pytest.fail("quiet projection never published")
+
+
+# (y1, S2-3e) 600 个冷态已核线程里只有一个被原地改写（目录不变）：下一次调用就带着新引用完整发布。
+#   此前核验按来源逐条计量，单片 128 条要跨约 5 次调用才发布一次。
+def test_unchanged_cold_sources_do_not_spread_a_reverify_across_calls(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=600)
+    _publish(home, service)
+    for revision in range(3):
+        _thread(home, "t005", refs=(f"ref-{revision}",), atomic=False)
+        pins, complete = _pins_call(home, service)
+        assert complete and f"ref-{revision}" in pins.ids
+
+
+# (y2, S2-3e) 原子换名改写让线程目录在每次调用前都变：目录复列在同步上限内只计一步，每次调用都完整发布最新引用。
+def test_threads_directory_relist_fits_in_the_publishing_call(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=600)
+    _publish(home, service)
+    for revision in range(3):
+        _thread(home, "t005", refs=(f"ref-{revision}",))
+        pins, complete = _pins_call(home, service)
+        assert complete and f"ref-{revision}" in pins.ids
+        assert f"ref-{revision - 1}" not in pins.ids
+
+
+# (y3, S2-3e) 维护链路：另一个线程每拍都被原子改写，过期会话仍在有限拍内进回收站，改写中的线程保留。
+#   此前每轮核验跨多拍，期间的改写让单元连续失败转热，依赖引用的删除一直暂停。
+def test_expired_conversation_is_trashed_while_another_thread_keeps_changing(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=600)
+    expired = _thread(home, "old-1", days=400)
+    for tick in range(64):
+        _thread(home, "t005", refs=(f"ref-{tick}",))
+        report, _ = _tick(service)
+        if not expired.exists():
+            break
+    else:
+        pytest.fail("expired conversation was never trashed while another thread kept changing")
+    assert [action.status for action in report.actions if action.path == expired] == ["trashed"]
+    assert (_threads_dir(home) / "t005.json").exists()

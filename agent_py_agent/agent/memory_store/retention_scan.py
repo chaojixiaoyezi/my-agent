@@ -1553,9 +1553,22 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise _PinReadChanged(11, "pin source generation changed", str(path))
         if stamp is not None:
             if stat.S_ISDIR(stamp[2]):
+                # 复列与单元列目录同一同步上限：整页取满，上限内整份复列只计末尾一个条目；超出上限的成员恢复逐个计量。
+                # 按成员跨切片复列时，活跃 owner 的目录在片间必然变化，核验永远走不完。
+                members = 0
                 with closing(self._entries(path, verifying=True)) as stream:
-                    for _ in stream:
-                        yield 1
+                    while True:
+                        self.full_pages = True
+                        try:
+                            member, _directory = next(stream)
+                        except StopIteration:
+                            break
+                        finally:
+                            self.full_pages = False
+                        if members >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
+                            yield 1
+                        if member is not None:
+                            members += 1
             else:
                 for _ in self._chunks(path, verifying=True):
                     yield 1
@@ -1571,7 +1584,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 continue
             stamp, _digest = self.sources[path]
             try:
-                if any(parent in self.removed_roots for parent in (path, *path.parents)):
+                if self.removed_roots and any(parent in self.removed_roots for parent in (path, *path.parents)):
                     if self._stamp(path) is not None:
                         raise _PinReadChanged(11, "removed pin source reappeared", str(path))
                     self.sources[path] = (None, None)
@@ -1585,10 +1598,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     if (self.post_scopes.get(path) != "settled"
                             or path in self.inventory or path in self.directory_removals or self._stamp(path) != stamp):
                         yield from self._verify_source(path)
-                    else:
-                        yield 1
                 elif path in self.verified_leaves:
-                    yield 0  # 已在本轮目录页真实stat后立即完成，不再重新计同一份验证工作。
+                    pass  # 已在本轮目录页真实stat后立即完成。
                 elif stamp is not None and self.post_scopes.get(path) != "settled":
                     # 首次发布须绑定解析字节与真实复读；热转冷也必须补完一次字节复核，不能只信相同stat。
                     yield from self._verify_source(path)
@@ -1596,11 +1607,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                       and self.metadata_checks[path][1] is self.contents["pass_token"]):
                     if self.metadata_checks[path][0] != stamp:
                         raise _PinReadChanged(11, "pin source generation changed", str(path))
-                    yield 0  # 同一目录页已计量并取得该冷文件的完整stat，不再读一次。
-                else:
-                    if self._stamp(path) != stamp:
-                        raise _PinReadChanged(11, "pin source generation changed", str(path))
-                    yield 1
+                elif self._stamp(path) != stamp:
+                    # 其余来源已在本投影冷态核过：每轮仍真实stat比对（上一pass的观测不能为本次发布作证），但不计量、不暂停，
+                    # 发布前同一调用的提交扫还会再stat一次。按来源计量会让核验跨调用，活跃 owner 的单元在片间变化就永远发布不了。
+                    raise _PinReadChanged(11, "pin source generation changed", str(path))
             except _PinReadChanged as exc:
                 self._source_changed(path, exc)
                 yield 1
