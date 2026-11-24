@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import sqlite3
 import time
@@ -103,6 +104,25 @@ class _ObservationRequestData:
 
 class ObservationSourceError(BusinessError):
     """可信只读来源的脱敏固定错误；保留原因和恢复指引，不扩大授权。"""
+
+
+# LLM: S2-6c（D6）：读方未命中运行时行、而条目自己的参考时刻 ts（登记时间、执行结束时间、回执结算时间）早于任务树
+#   已归档水位时，用这个类型化提示替换原错误；只是提示（水位之前的未命中"可能"已归档），不授予访问、不带条目内容。
+#   ts 或水位缺失、不是有限正数、水位换不成 UTC 时间、或 ts 不早于水位时返回 None，读方照旧抛原错误。
+#   reason 记原未命中的原因码（原错误的 reason，没有时是原错误码）。
+# 函数用途: 生成统一形状的 RUNTIME_HISTORY_ARCHIVED 观察错误，不适用时返回 None。
+def runtime_history_archived(reason, ts, archived_before, next_action):
+    if not all(type(value) in (int, float) and math.isfinite(value) and value > 0 for value in (ts, archived_before)):
+        return None
+    if ts >= archived_before:
+        return None
+    try:
+        archived_at = _timestamp(archived_before)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return ObservationSourceError('RUNTIME_HISTORY_ARCHIVED', details={
+        'reason': reason, 'archived_before': archived_at, 'side_effect_state': 'none',
+        'next_action': next_action})
 
 
 # LLM: 只复用当前调用栈的数据，不保存actor或授权裁决；异常退出也必须丢弃。

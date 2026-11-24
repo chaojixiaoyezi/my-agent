@@ -21,6 +21,7 @@ from .business_observability import (
     _observation_task,
     _observation_thread,
     observation_request,
+    runtime_history_archived,
 )
 from .task_artifact_observation import (
     _CONTENT_BYTES,
@@ -149,7 +150,8 @@ def _unassigned_session_root(source, row, task, task_id):
 
 
 @observation_request()
-def registered_artifact(source, artifact_id, version_ref=None, *, discover=True, with_content=True, authority=None):
+def registered_artifact(source, artifact_id, version_ref=None, *, discover=True, with_content=True, authority=None,
+                        archived_hint=True):
     try:
         located = registry_locator.lookup(source.home, artifact_id)
         if located is None and discover:
@@ -165,55 +167,6 @@ def registered_artifact(source, artifact_id, version_ref=None, *, discover=True,
         raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_ROOT_OUTSIDE_OWNER', '核对原登记位置，不允许跨Owner读取。')
     if source.repo is None or source.store is None:
         raise _error('HOST_NOT_READY', 'ARTIFACT_RUNTIME_UNAVAILABLE', '恢复原运行归属与任务来源后重试。')
-    def binding():
-        with source.repo._runtime_connection() as db:
-            return db.execute('SELECT t.owner_id,t.thread_id,t.conversation_task_id,tr.metadata_json,ar.agent_run_id,ar.task_run_id,ar.run_id,ar.role,ar.parent_agent_run_id,ar.current_attempt_id AS attempt_id '
-                'FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
-                'JOIN tasks t ON t.task_id=tr.task_id WHERE ar.run_id=? AND t.owner_id=? LIMIT 2',
-                (run_id, source.owner)).fetchall()
-    row = _observation_cached((source.owner, str(source.home), 'artifact_run', run_id), binding)
-    if len(row) != 1:
-        raise _error('HOST_NOT_READY', 'ARTIFACT_RUN_BINDING_UNAVAILABLE', '原登记run无法唯一关联当前Owner，禁止猜测归属。')
-    row = row[0]
-    meta = json.loads(row['metadata_json'])
-    context = BusinessExecutionContext.from_dict(meta['business_context']) if meta.get('business_context') else None
-    task = _observation_task(source.store, task_id)
-    native_main = (task is None and row['role'] == 'main' and not row['parent_agent_run_id']
-        and row['conversation_task_id'] == task_id
-        and meta.get('session_task_ref') is None and meta.get('business_context') is None)
-    session_root = (_unassigned_session_root(source, row, task, task_id)
-                    if context is None and meta.get('session_task_ref') is None else None)
-    if not native_main and session_root is None and (context is None or context.owner_id != source.owner or context.task_id != task_id
-            or meta.get('session_task_ref') != task_id or task is None):
-        raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_PARENT_TASK_MISMATCH', '原run和登记必须绑定同一规范父任务及业务范围。')
-    thread_ids = (row['thread_id'],) if native_main else (row['thread_id'], task.sender_thread_id, task.target_thread_id)
-    for thread_id in thread_ids:
-        if _observation_thread(source.store, thread_id).owner_id != source.owner:
-            raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_OWNER_MISMATCH', '原运行和父任务线程必须属于当前Owner。')
-    space_id, project_ref = (context.space_id, context.project_ref) if context else (None, None)
-    scope = ObservationRecord({}, source.owner, space_id, project_ref,
-        task_id, row['thread_id'], run_id)
-    if not check_artifact_access(scope, authority=authority):
-        return None
-    link, error = _observation_cached((source.store.tasks, 'artifact_link', row['thread_id'], run_id),
-        lambda: source.store.tasks.link_report(row['thread_id'], run_id))
-    if link is None and not error and task is not None:
-        # 主任务沿既有SessionTask关联，子run沿自己的关联；两者都必须精确同根。
-        link, error = _observation_cached((source.store.tasks, 'artifact_link', task.target_thread_id, task_id),
-            lambda: source.store.tasks.link_report(task.target_thread_id, task_id))
-    if native_main and link is not None:
-        origin = getattr(link, 'host_user_origin', None)
-        thread = _observation_thread(source.store, row['thread_id'])
-        if origin is None and not thread.metadata.get('background_agent'):
-            raise _error('HOST_NOT_READY', 'ARTIFACT_MAIN_ORIGIN_UNAVAILABLE',
-                '主会话原始请求来源尚未由宿主结案固定；等待原运行结案后查询，不把暂缺证明当产物不存在。')
-        if (not isinstance(origin, dict) or origin.get('owner_id') != source.owner
-                or origin.get('thread_id') != row['thread_id'] or origin.get('task_id') != task_id
-                or origin.get('request_id') != run_id or thread.metadata.get('background_agent')):
-            raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_MAIN_ORIGIN_MISMATCH',
-                '主会话产物必须核对宿主原始用户请求、线程、任务和运行；不借无上下文后台记录扩大范围。')
-    if error or link is None or Path(link.task_path).absolute() != root:
-        raise _error('HOST_NOT_READY', 'ARTIFACT_RUN_ROOT_UNAVAILABLE', '原run工作区关联与定位索引不一致；等待原索引自动重建。')
     def registry():
         budget = _observation_request_data.get().registry_budget
         limits = budget.limits(_REGISTRY_BYTES, 8192, 8)
@@ -261,6 +214,76 @@ def registered_artifact(source, artifact_id, version_ref=None, *, discover=True,
             reason = report.errors[-1].get('error_code', 'ARTIFACT_REGISTRY_UNREADABLE')
             raise unavailable(reason)
         return report.records, []
+    def binding():
+        from ..runtime_db.task_tree_retention import task_trees_archived_before
+
+        with source.repo._runtime_connection() as db:
+            rows = db.execute('SELECT t.owner_id,t.thread_id,t.conversation_task_id,tr.metadata_json,ar.agent_run_id,ar.task_run_id,ar.run_id,ar.role,ar.parent_agent_run_id,ar.current_attempt_id AS attempt_id '
+                'FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
+                'JOIN tasks t ON t.task_id=tr.task_id WHERE ar.run_id=? AND t.owner_id=? LIMIT 2',
+                (run_id, source.owner)).fetchall()
+            # S2-6c：未命中时用同一连接再读归档水位。水位与删树在同一写事务提交且只增不减，这里看到行已删就一定
+            #   看得到对应水位，不需要同一读快照。
+            return rows, (task_trees_archived_before(db) if not rows else None)
+    row, archived_before = _observation_cached((source.owner, str(source.home), 'artifact_run', run_id), binding)
+    if len(row) != 1:
+        # S2-6c（D6）：原run整行未命中、库里有归档水位时，读原登记取该产物最新一次登记的 updated_at 作参考时刻（与成功
+        #   路径同一有界、计预算、按请求缓存的登记簿读取）；早于水位就换成归档提示。登记簿缺失或读不出、记录与定位不符
+        #   时没有参考时刻，照旧报错。两者都是拒绝：归档的run同样不授予访问，只换错误。列表页吞掉单条错误，
+        #   传 archived_hint=False 不为提示多读登记簿，页面行为不变。
+        if not row and archived_before is not None and archived_hint:
+            try:
+                records, _ = _observation_cached((source.owner, str(source.home), 'artifact_registry', relative), registry)
+            except (OSError, ValueError, TypeError, KeyError):
+                records = {}
+            record = records.get(artifact_id)
+            if record is not None and (record.run_id, record.task_id) == (run_id, task_id):
+                archived = runtime_history_archived('ARTIFACT_RUN_BINDING_UNAVAILABLE', record.updated_at,
+                    archived_before, '原登记run的运行记录早于归档水位archived_before，可能已按保留策略归档；'
+                    '不要重试或猜测归属，需要时重新生成该产物。')
+                if archived is not None:
+                    raise archived
+        raise _error('HOST_NOT_READY', 'ARTIFACT_RUN_BINDING_UNAVAILABLE', '原登记run无法唯一关联当前Owner，禁止猜测归属。')
+    row = row[0]
+    meta = json.loads(row['metadata_json'])
+    context = BusinessExecutionContext.from_dict(meta['business_context']) if meta.get('business_context') else None
+    task = _observation_task(source.store, task_id)
+    native_main = (task is None and row['role'] == 'main' and not row['parent_agent_run_id']
+        and row['conversation_task_id'] == task_id
+        and meta.get('session_task_ref') is None and meta.get('business_context') is None)
+    session_root = (_unassigned_session_root(source, row, task, task_id)
+                    if context is None and meta.get('session_task_ref') is None else None)
+    if not native_main and session_root is None and (context is None or context.owner_id != source.owner or context.task_id != task_id
+            or meta.get('session_task_ref') != task_id or task is None):
+        raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_PARENT_TASK_MISMATCH', '原run和登记必须绑定同一规范父任务及业务范围。')
+    thread_ids = (row['thread_id'],) if native_main else (row['thread_id'], task.sender_thread_id, task.target_thread_id)
+    for thread_id in thread_ids:
+        if _observation_thread(source.store, thread_id).owner_id != source.owner:
+            raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_OWNER_MISMATCH', '原运行和父任务线程必须属于当前Owner。')
+    space_id, project_ref = (context.space_id, context.project_ref) if context else (None, None)
+    scope = ObservationRecord({}, source.owner, space_id, project_ref,
+        task_id, row['thread_id'], run_id)
+    if not check_artifact_access(scope, authority=authority):
+        return None
+    link, error = _observation_cached((source.store.tasks, 'artifact_link', row['thread_id'], run_id),
+        lambda: source.store.tasks.link_report(row['thread_id'], run_id))
+    if link is None and not error and task is not None:
+        # 主任务沿既有SessionTask关联，子run沿自己的关联；两者都必须精确同根。
+        link, error = _observation_cached((source.store.tasks, 'artifact_link', task.target_thread_id, task_id),
+            lambda: source.store.tasks.link_report(task.target_thread_id, task_id))
+    if native_main and link is not None:
+        origin = getattr(link, 'host_user_origin', None)
+        thread = _observation_thread(source.store, row['thread_id'])
+        if origin is None and not thread.metadata.get('background_agent'):
+            raise _error('HOST_NOT_READY', 'ARTIFACT_MAIN_ORIGIN_UNAVAILABLE',
+                '主会话原始请求来源尚未由宿主结案固定；等待原运行结案后查询，不把暂缺证明当产物不存在。')
+        if (not isinstance(origin, dict) or origin.get('owner_id') != source.owner
+                or origin.get('thread_id') != row['thread_id'] or origin.get('task_id') != task_id
+                or origin.get('request_id') != run_id or thread.metadata.get('background_agent')):
+            raise _error('SPACE_SCOPE_MISMATCH', 'ARTIFACT_MAIN_ORIGIN_MISMATCH',
+                '主会话产物必须核对宿主原始用户请求、线程、任务和运行；不借无上下文后台记录扩大范围。')
+    if error or link is None or Path(link.task_path).absolute() != root:
+        raise _error('HOST_NOT_READY', 'ARTIFACT_RUN_ROOT_UNAVAILABLE', '原run工作区关联与定位索引不一致；等待原索引自动重建。')
     records, errors = _observation_cached((source.owner, str(source.home), 'artifact_registry', relative), registry)
     record = records.get(artifact_id)
     if errors or record is None:

@@ -5457,6 +5457,11 @@ ERROR_CONTRACTS.update({
         code="OBSERVATION_NOT_FOUND", category="state", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="当前范围没有可用的目标观察记录；核对当前空间和原目标引用，从当前授权目录选择已有记录，不创建假观察记录或换身份。"),
+    # S2-6c（D6）：运行时行已不在、条目时间早于任务树已归档水位；只是提示，不授予访问。
+    "RUNTIME_HISTORY_ARCHIVED": ErrorContract(
+        code="RUNTIME_HISTORY_ARCHIVED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="该条目的运行记录早于 details.archived_before（任务树已归档水位），可能已按保留策略归档；不要原样重试或换编号猜测，需要时按原会话、任务或目标对象的当前状态重新核对或发起。"),
     "HUMAN_RESPONSE_REQUIRED": ErrorContract(
         code="HUMAN_RESPONSE_REQUIRED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_PERMISSION.value,

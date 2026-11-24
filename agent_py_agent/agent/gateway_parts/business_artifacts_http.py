@@ -360,6 +360,16 @@ class _UploadContentHeaders(dict):
     registry_proof = None
 
 
+# LLM: S2-6c：下载错误只带错误码与说明、没有 details；归档提示把 archived_before 附在原因后面供人核对，
+#   控制流仍只看错误码和 HTTP 状态。其它错误照旧只给原因码。
+# 函数用途: 取观察错误在下载错误说明里的原因部分。
+def _observation_error_reason(error):
+    reason = str(error.details.get('reason') or error.code)
+    if error.code == 'RUNTIME_HISTORY_ARCHIVED':
+        reason += '；archived_before=' + str(error.details.get('archived_before'))
+    return reason
+
+
 def artifact_content(artifact_id, version_ref, context, services, *, range_header=None, if_range='',
                      page_proof=None, expected_space_id=None, registry_max_bytes=None):
     validate_object({'artifact_id': artifact_id}, standalone_schema(business_api()['media_routes'][1]['request_path']))
@@ -368,8 +378,8 @@ def artifact_content(artifact_id, version_ref, context, services, *, range_heade
         native = _native_registry_content(artifact_id, version_ref, context, services,
             range_header=range_header, if_range=if_range, page_proof=page_proof, expected_space_id=expected_space_id)
     except BusinessError as error:
-        status = 404 if error.code in {'OBSERVATION_NOT_FOUND', 'BUSINESS_ACCESS_DENIED', 'SPACE_SCOPE_MISMATCH'} else 409 if error.code == 'STATE_CONFLICT' else 503
-        reason = str(error.details.get('reason') or error.code)
+        status = 404 if error.code in {'OBSERVATION_NOT_FOUND', 'BUSINESS_ACCESS_DENIED', 'SPACE_SCOPE_MISMATCH', 'RUNTIME_HISTORY_ARCHIVED'} else 409 if error.code == 'STATE_CONFLICT' else 503
+        reason = _observation_error_reason(error)
         raise HostAPIError(error.code, status, message=(reason + '；未读取对外内容，请核验原登记或授权后重试。')[:256]) from error
     if native is not None:
         return native
@@ -388,8 +398,8 @@ def artifact_content(artifact_id, version_ref, context, services, *, range_heade
             services.observation.query('artifacts.get', {'artifact_id': artifact_id, 'version_ref': version_ref},
                 actor=services.observation_actor(context))
         except BusinessError as error:
-            status = 404 if error.code in {'OBSERVATION_NOT_FOUND', 'BUSINESS_ACCESS_DENIED', 'SPACE_SCOPE_MISMATCH'} else 409 if error.code == 'STATE_CONFLICT' else 503
-            raise HostAPIError(error.code, status, message=str(error.details.get('reason') or error.code)[:256]) from error
+            status = 404 if error.code in {'OBSERVATION_NOT_FOUND', 'BUSINESS_ACCESS_DENIED', 'SPACE_SCOPE_MISMATCH', 'RUNTIME_HISTORY_ARCHIVED'} else 409 if error.code == 'STATE_CONFLICT' else 503
+            raise HostAPIError(error.code, status, message=_observation_error_reason(error)[:256]) from error
     if (record is None or record.artifact_id != artifact_id or record.status != 'ready'
             or record.metadata.get('owner_id') != services.owner_id
             or record.metadata.get('version_ref') != version_ref or record.source != 'business_upload'):

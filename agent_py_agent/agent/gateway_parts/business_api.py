@@ -986,7 +986,8 @@ def _error_code(error):
                               'WORKFLOW_REFERENCED_OR_COVERAGE_UNKNOWN', 'WORKFLOW_UNASSIGNED',
                               'WORKFLOW_RECONCILIATION_REQUIRED', 'WORKFLOW_RESOLUTION_UNAVAILABLE',
                               'WORKFLOW_SPACE_MISMATCH', 'SUBSCRIPTION_REMOVED'} else
-              404 if code.endswith('_NOT_FOUND') or code == 'SPACE_SCOPE_MISMATCH' else
+              # S2-6c：归档提示同属未找到；只是"可能已归档"，不能断言永久消失，所以不用 410。
+              404 if code.endswith('_NOT_FOUND') or code in {'SPACE_SCOPE_MISMATCH', 'RUNTIME_HISTORY_ARCHIVED'} else
               403 if code in {'ACTOR_REQUIRED', 'BUSINESS_ACCESS_DENIED', 'HUMAN_RESPONSE_REQUIRED',
                              'SOURCE_SCOPE_MISMATCH', 'POLICY_AUTHORIZATION_REQUIRED'} else
               410 if code == 'CURSOR_EXPIRED' else

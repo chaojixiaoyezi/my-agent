@@ -43,6 +43,7 @@ from ..conversation.business_observability import (
     bounded_observation_reader,
     observation_request,
     public_result_refs,
+    runtime_history_archived,
     runtime_source_revision,
     source_after,
 )
@@ -352,6 +353,24 @@ def _observed_tool_error(control_code, *, result=None, workflow=None, fallback_m
             'details': []}
 
 
+# LLM: S2-6c（D6）：运行时回执未命中时只认所属 run 已随整棵任务树删除的 S2-6 墓碑；墓碑里的 settled_at 是这条回执
+#   自己的结算时刻，早于任务树已归档水位才给归档提示。run 还在（树没归档、只是回执行已按 S2-6 删除）、没有墓碑或
+#   墓碑已过期时没有参考时刻，照旧未找到。两次都是主键点查，用同一只读连接。
+# 函数用途: 返回回执未命中时的归档提示错误，不适用时返回 None。
+def _archived_receipt(conn, operation_id):
+    from ..runtime_db.task_tree_retention import task_trees_archived_before
+
+    tombstone = conn.execute(
+        'SELECT tb.settled_at FROM tool_operation_tombstones tb WHERE tb.operation_id=? '
+        'AND NOT EXISTS (SELECT 1 FROM agent_runs ar WHERE ar.agent_run_id=tb.agent_run_id)',
+        (operation_id,)).fetchone()
+    if tombstone is None:
+        return None
+    return runtime_history_archived('OBSERVATION_NOT_FOUND', tombstone[0], task_trees_archived_before(conn),
+        '该操作回执的运行记录早于归档水位archived_before，可能已按保留策略归档；不要重发原写请求，'
+        '需要时核对目标对象的当前状态。')
+
+
 # LLM: 跨业务空间、工作流、后台助手及受管操作账本核验操作回执；仅本owner可见。
 # 函数用途: 跨多个持久事实源统一检索操作回执。
 def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, operation_id: str) -> dict[str, Any] | None:
@@ -364,6 +383,7 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
     ):
         return None
 
+    archived = None
     if repo is not None:
         try:
             with repo._runtime_connection() as conn:
@@ -403,6 +423,7 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
                         'target_refs': target_refs,
                         'error': error,
                     }
+                archived = _archived_receipt(conn, operation_id)
         except Exception:
             pass
 
@@ -520,6 +541,9 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
     except Exception:
         pass
 
+    # S2-6c（D6）：其它来源也都没有时才给归档提示；任一来源命中照旧返回它的回执。
+    if archived is not None:
+        raise archived
     return None
 
 
@@ -1139,7 +1163,9 @@ class _OwnerReaders:
             incomplete = False
             for artifact_id, _, _, _ in rows:
                 try:
-                    found = registered_artifact(self, artifact_id, discover=False, with_content=False)
+                    # S2-6c：列表页吞掉单条错误，不为归档提示多读登记簿、不多耗本请求的登记簿预算。
+                    found = registered_artifact(self, artifact_id, discover=False, with_content=False,
+                                                archived_hint=False)
                 except ObservationSourceError:
                     incomplete = True
                     source_coverage = 'unknown'

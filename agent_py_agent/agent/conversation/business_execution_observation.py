@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 from ..common.log_redaction import redact_sensitive_value
 from .business_access import BusinessError
-from .business_observability import _observation_task, _observation_thread, _timestamp
+from .business_observability import (
+    _observation_task,
+    _observation_thread,
+    _timestamp,
+    runtime_history_archived,
+)
 from .run_claim import detached_task_claim_scope_id
 
 
@@ -18,6 +24,17 @@ def execution_lifecycle(service, execution):
             'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
             'WHERE aa.attempt_id=? AND ar.run_id=? AND t.owner_id=?',
             (attempt_id, run_id, service.owner_id)).fetchone()
+        if row is None and isinstance(execution.get('ended_at'), str):
+            # S2-6c（D6）：整行未命中时以本请求刚从运行时读出的该 attempt 结束时刻作参考，早于任务树已归档水位就换成
+            #   归档提示。整树归档要求每个 attempt 都已结束，没有 ended_at 的执行照旧未找到；线程不符不是未命中。
+            from ..runtime_db.task_tree_retention import task_trees_archived_before
+
+            archived = runtime_history_archived('OBSERVATION_NOT_FOUND',
+                datetime.fromisoformat(execution['ended_at']).timestamp(), task_trees_archived_before(conn),
+                '该执行的运行记录早于归档水位archived_before，可能已按保留策略归档；不要原样重试，'
+                '需要时从原会话或任务重新发起。')
+            if archived is not None:
+                raise archived
         if row is None or row['thread_id'] not in ('', execution['thread_id']):
             raise BusinessError('OBSERVATION_NOT_FOUND')
         attempts = conn.execute(

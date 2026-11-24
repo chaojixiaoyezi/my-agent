@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -77,6 +78,19 @@ def idle_retirement_steps(conn, *, now, interval) -> set[str]:
         if _finite(completed) and 0 <= now - completed < interval:
             idle.add(name)
     return idle
+
+
+# LLM: S2-6c（D6）：读方未命中运行时行时只读这一行，作"可能已归档"提示的水位；用读方手上的连接，不开事务、不写。
+#   行不存在、值读不成有限正数、这一行读不出（SQLite 错误）都按没有水位处理：提示读不到时读方照旧返回原错误，
+#   不能因为多读了一行把原错误换成库错误。
+# 函数用途: 返回任务树已归档水位（删过树的删除批次里最大的 cutoff），没有或读不出时返回 None。
+def task_trees_archived_before(conn) -> float | None:
+    try:
+        value = _history_meta(conn, TASK_TREES_ARCHIVED_BEFORE_KEY)
+        value = float(value) if value is not None else None
+    except (sqlite3.Error, ValueError):
+        return None
+    return value if _finite(value) and value > 0 else None
 
 
 # 函数用途: 子代理状态目录名只能是单个安全路径段；否则无法判断它在不在，判为未知。
