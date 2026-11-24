@@ -227,3 +227,75 @@ def test_gateway_cleanup_worker_redoes_in_a_fresh_context(monkeypatch):
     assert done.wait(5)
     # 3.14t 的线程默认继承调用方 Context；清理线程必须回到普通车道，不占控制面保留额度。
     assert observed == [("frozen", stop_convergence.STOP_CHILD_REDO_WINDOW_SECONDS, "ordinary")]
+
+
+def _exclusive_runner_stops(monkeypatch, agent, run_id, events):
+    """把 run_id 冻结成已跑过工具的独占 runner；它的工具退出证明与真实实现一样只认 canonical 里的停止回执。"""
+    original = cancellation.freeze_runner_stop
+
+    def freeze(task, *args, **kwargs):
+        if task.id != run_id:
+            return original(task, *args, **kwargs)
+        return cancellation.FrozenRunnerStop({"status": "cooperative_requested", "pid": 424242}, 424242, "birth",
+                                             1.0, True, "", task.id, str(task.runner_active_attempt_id or ""), "s")
+
+    def cleanup(stop):
+        if stop.run_id != run_id:
+            events.append(("runner", "other"))
+            return {"status": "no_pid"}
+        receipt = (agent.subagents.load(run_id).attributes.get("cancel_subagents") or {}).get("stop_receipt") or {}
+        events.append(("runner", run_id))
+        return {"status": "exited", "host_exited": True, "tools_exit_confirmed": receipt.get("run_id") == run_id}
+
+    monkeypatch.setattr(cancellation, "freeze_runner_stop", freeze)
+    monkeypatch.setattr(cancellation, "cleanup_runner_stop", cleanup)
+
+
+def test_a_projection_pending_exclusive_runner_is_cleaned_after_its_receipt_is_written(main_task, monkeypatch):
+    # Neon P1-1：投影在写停止回执之前被拒绝时，先清理会把独占 runner 的工具退出判成未确认；必须等投影重做写下回执。
+    agent, _link, _record, scope, _store = main_task
+    healthy, runner = _child(agent, scope), _child(agent, scope)
+    events, calls, original_projection = [], [], cancellation._close_projection
+
+    def projection(agent_, request, authority, **kwargs):
+        events.append(("projection", request.task.id))
+        calls.append(request.task.id)
+        if request.task.id == runner.id and calls.count(runner.id) == 1:
+            raise _admission_refusal()
+        return original_projection(agent_, request, authority, **kwargs)
+
+    monkeypatch.setattr(cancellation, "_close_projection", projection)
+    _exclusive_runner_stops(monkeypatch, agent, runner.id, events)
+    requests = [_request(agent.subagents.load(run_id)) for run_id in (healthy.id, runner.id)]
+    batch = prepare_subagent_stops(agent, requests, defer_retryable=True)
+    assert [row["context"] for row in batch.deferred] == ["subagent_stop.projection"]
+    _record_cleanups(monkeypatch)
+    events.clear()
+    result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
+    assert result["ok"] and result["redo_attempts"] == 1 and result["failed"] == [], result
+    # 健康的兄弟不等重做；独占 runner 在投影重做之后才清理，且清理时已能读到停止回执。
+    assert events.index(("runner", "other")) < events.index(("projection", runner.id)) < events.index(
+        ("runner", runner.id)), events
+    cancelled = {row["run_id"]: row for row in result["cancelled"]}
+    assert cancelled[runner.id]["pid_report"]["tools_exit_confirmed"] is True
+    assert cancelled[runner.id]["stop_receipt"]["run_id"] == runner.id
+
+
+def test_a_held_runner_is_still_cleaned_when_its_projection_cannot_be_redone(main_task, monkeypatch):
+    agent, _link, _record, scope, _store = main_task
+    runner = _child(agent, scope)
+    events = []
+
+    def projection(agent_, request, authority, **kwargs):
+        events.append(("projection", request.task.id))
+        raise _admission_refusal() if len(events) == 1 else OSError("fixture: projection storage failure")
+
+    monkeypatch.setattr(cancellation, "_close_projection", projection)
+    _exclusive_runner_stops(monkeypatch, agent, runner.id, events)
+    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(runner.id))], defer_retryable=True)
+    _record_cleanups(monkeypatch)
+    result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
+    # 投影永久失败：物理清理照样做，结果如实未确认（投影失败 + 工具退出未证实）。
+    assert ("runner", runner.id) in events and not result["ok"], result
+    codes = {row.get("context") or row.get("error_code") for row in result["failed"]}
+    assert {"subagent_stop.projection", "RUNNER_TOOL_EXIT_UNCONFIRMED"} <= codes, result["failed"]

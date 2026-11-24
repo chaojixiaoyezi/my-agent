@@ -288,12 +288,15 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
     if not request_path.exists():
         return True
     report = read_json_file_report(request_path, context="gateway.recovery.deferred_closeout.read")
+    if report.load_error is not None:
+        # 读不出就核不了 attempt：锁忙、瞬时 IO 错只推迟本条（退避，连续未结清转毒记录）；读的同时已被归档则已结清。
+        # 真损坏的记录留给全量恢复扫描按原合同收口，定向收尾不走无 attempt 围栏的失败收口。
+        return not request_path.exists()
     payload = report.payload or {}
-    if report.load_error is None:
-        if payload.get("execution_attempt_id") != entry.attempt_id:
-            return True
-        if _deferred_closeout_moot(paths, request_path, payload):
-            return True
+    if payload.get("execution_attempt_id") != entry.attempt_id:
+        return True
+    if _deferred_closeout_moot(paths, request_path, payload):
+        return True
     action = _recover_one_processing_request(paths, request_path, context, report)
     return bool(action) or not request_path.exists()
 
@@ -338,6 +341,9 @@ def _recover_one_processing_request(
     )
 
     if payload_report.load_error is not None:
+        # 锁忙（另一方正持有这份记录）或读的同时已被归档都不是损坏：本轮不动，下一轮按当时状态再判。
+        if payload_report.lock_busy or not request_path.exists():
+            return ""
         if processing_recovery_required(context):
             raise DataCorruptionError("processing recovery source is unreadable; original responsibility retained")
         return _fail_unreadable_processing(paths, request_path, payload_report.load_error, context)

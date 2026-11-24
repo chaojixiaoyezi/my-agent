@@ -243,10 +243,10 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
 
 
 # LLM: 只在锁外清理线程里按退避调用批次自带的重做入口；截止时刻由调用方在清理开始时定下，窗口为 0 时不重做。
-#   每次重做新冻结的停止项立即交给 clean，不等其它仍被拒绝的步骤；窗口耗尽或遇到不可重做错误时，
+#   每次重做后把新冻结的停止项连同当前仍待重做的步骤交给 clean，不等其它仍被拒绝的步骤；窗口耗尽或遇到不可重做错误时，
 #   仍待重做的步骤如实计入失败，清理结果 ok=False。
 # 函数用途: 重做可重试的停止准备步骤，返回 (重做新冻结的停止项, 失败项, 重做次数)。
-def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Callable[[tuple], None],
+def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Callable[[tuple, tuple], None],
                          ) -> tuple[list[FrozenSubagentStop], list[dict[str, object]], int]:
     stops, failed = [], []
     deferred, redo = batch.deferred, batch.redo
@@ -262,7 +262,7 @@ def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Cal
                 continue
             failed.append(_failure("", exc, "subagent_stop.redo"))
             break
-        clean(extra.stops)
+        clean(extra.stops, extra.deferred)
         stops.extend(extra.stops)
         failed.extend(extra.failed)
         deferred, redo = extra.deferred, extra.redo
@@ -308,15 +308,30 @@ def _control_identity(task: SubAgentTask) -> tuple:
 
 
 # LLM: 无 agent 参数，无法重新发现后代；逐项异常保留其它资源清理，原业务状态不由进程退出回写。
-#   已冻结项立即清理，不等重做；redo_window_seconds>0 只由锁外异步清理线程传入，窗口从清理开始计，
-#   重做新冻结的项随到随清。
+#   已冻结项立即清理，不等重做；只有投影仍待重做的项要等投影写下停止回执再清理（独占 runner 的工具退出证明要读它）。
+#   redo_window_seconds>0 只由锁外异步清理线程传入，窗口从清理开始计，重做新冻结的项随到随清。
 # 函数用途: 锁外清理固定批次，独占 runner 升级后仍活/身份不明必须失败，共享宿主不发信号。
 def cleanup_subagent_stops(batch: FrozenSubagentStops, *, redo_window_seconds: float = 0.0) -> dict[str, object]:
     deadline = time.monotonic() + max(0.0, redo_window_seconds)
     reports, failed = [], list(batch.failed)
     clean = partial(_cleanup_frozen_stops, reports=reports, failed=failed)
-    clean(batch.stops)
-    redone, redo_failed, redo_attempts = _redo_deferred_stops(batch, deadline, clean)
+    held: dict[str, FrozenSubagentStop] = {}
+
+    # Neon P1-1：投影仍待重做的项先扣住——独占 runner 的工具退出证明要读投影写下的停止回执，先清理必然判成未确认；
+    #   其余项照常立即清理。投影重做成功（不再出现在待重做里）的项随即放行。
+    def release(stops, deferred) -> None:
+        pending = ({str(row.get("run_id") or "") for row in deferred if row.get("context") == "subagent_stop.projection"}
+                   if redo_window_seconds > 0 else set())
+        for stop in stops:
+            held[str(stop.report["run_id"])] = stop
+        clean(tuple(held.pop(run_id) for run_id in tuple(held) if run_id not in pending))
+
+    release(batch.stops, batch.deferred)
+    try:
+        redone, redo_failed, redo_attempts = _redo_deferred_stops(batch, deadline, release)
+    finally:
+        # 窗口耗尽、不可重做或异常时，仍扣着的项照样做物理清理；投影未写成的独占 runner 如实计未确认。
+        clean(tuple(held.values()))
     failed.extend(redo_failed)
     if failed:
         logging.getLogger(__name__).warning("子代理停止存在未确认项: %s", failed)

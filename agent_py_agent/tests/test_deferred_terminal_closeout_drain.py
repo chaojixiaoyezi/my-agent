@@ -267,3 +267,67 @@ def test_a_deferral_wakes_the_recovery_lane_before_the_full_scan_is_due(tmp_path
     assert (paths.terminal / claim.path.name).is_file() and _due_files(paths) == []
     assert full_scans == []
     assert due._root_key(paths) not in due._WAKERS
+
+
+def _unreadable_once(monkeypatch, request_path, *, lock_busy, unlink=False):
+    """把下一次对该记录的读取换成读失败（可选同时把文件挪走，模拟读的同时被归档）；之后恢复真实读取。"""
+    from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport
+
+    real = recovery.read_json_file_report
+    calls = []
+
+    def reader(path, **kwargs):
+        if path == request_path and not calls:
+            calls.append(path)
+            if unlink:
+                path.unlink()
+            return GatewayJsonReadReport({}, {"error_type": "BlockingIOError" if lock_busy else "OSError",
+                                              "message": "fixture: unreadable once"}, lock_busy=lock_busy)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(recovery, "read_json_file_report", reader)
+    return calls
+
+
+@pytest.mark.parametrize("lock_busy", [True, False], ids=["lock_busy", "transient_oserror"])
+def test_an_unreadable_drain_read_never_fails_a_live_successor_attempt(tmp_path, clock, monkeypatch, lock_busy):
+    # Neon P1-4：读不出时核不了 attempt，定向收尾只推迟；绝不走无 attempt 围栏的失败收口去改写后继执行轮。
+    agent, paths, (claim,) = _claimed(tmp_path)
+    assert due.note_deferred_terminal_closeout(paths, read_json_file(claim.path)) == "noted"
+    successor = read_json_file(claim.path)
+    successor["execution_attempt_id"] = "a-live-successor-attempt"
+    claim.path.write_text(json.dumps(successor))
+    calls = _unreadable_once(monkeypatch, claim.path, lock_busy=lock_busy)
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is not None
+    assert calls == [claim.path]
+    assert read_json_file(claim.path) == successor
+    assert not (paths.failed / claim.path.name).exists() and not (paths.terminal / claim.path.name).exists()
+    (record_path,) = _due_files(paths)
+    assert json.loads(record_path.read_text())["failures"] == 1
+    # 下次重试读得出：旧 attempt 的提示只删 due，后继执行轮原样不动。
+    clock["offset"] = due._DUE_RETRY_BASE_SECONDS + 0.1
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert _due_files(paths) == [] and read_json_file(claim.path) == successor
+
+
+def test_a_record_archived_during_the_drain_read_settles_without_corruption(tmp_path, monkeypatch):
+    agent, paths, (claim,) = _claimed(tmp_path)
+    assert due.note_deferred_terminal_closeout(paths, read_json_file(claim.path)) == "noted"
+    errors = []
+    monkeypatch.setattr(recovery, "_report_gateway_side_effect_error", lambda *args: errors.append(args))
+    _unreadable_once(monkeypatch, claim.path, lock_busy=False, unlink=True)
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert _due_files(paths) == [] and errors == []
+    assert not (paths.failed / claim.path.name).exists()
+
+
+def test_the_full_scan_leaves_a_lock_busy_or_vanished_record_for_the_next_pass(tmp_path, monkeypatch):
+    agent, paths, (busy, vanished) = _claimed(tmp_path, 2)
+    before = read_json_file(busy.path)
+    _unreadable_once(monkeypatch, busy.path, lock_busy=True)
+    summary = recovery.recover_gateway_processing_requests(paths, agent=agent)
+    assert summary["failed"] == 0 and read_json_file(busy.path) == before
+    assert not (paths.failed / busy.path.name).exists()
+    _unreadable_once(monkeypatch, vanished.path, lock_busy=False, unlink=True)
+    summary = recovery.recover_gateway_processing_requests(paths, agent=agent)
+    assert summary["failed"] == 0 and not (paths.failed / vanished.path.name).exists()
