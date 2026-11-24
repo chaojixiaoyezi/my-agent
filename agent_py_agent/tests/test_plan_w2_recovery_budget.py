@@ -216,16 +216,27 @@ def test_derived_prune_resumes_bounded_scan_and_keeps_cross_batch_active_group(t
 
 
 def _seal_event_prefix(store, count):
-    """用真实追加字节布置封存前缀，后续裁剪仍由原 Store 执行。"""
-    from agent_py_agent.agent.local_storage.events import event_segments_dir
+    """用真实追加字节布置封存前缀，后续裁剪仍由原 Store 执行。
+
+    S2-1：轮转出的封存段带 manifest（事件库身份与文件身份），段内事件都已不在表中才按量删除；
+    没有 manifest 的段只按龄删除，而这里的直接调用不带按龄上限。
+    """
+    from agent_py_agent.agent.local_storage.events import (
+        event_segments_dir,
+        read_events_db_identity,
+        write_event_segment_manifest_unlocked,
+    )
 
     lines = store.events_path.read_bytes().splitlines(keepends=True)
     directory = event_segments_dir(store.events_path)
     directory.mkdir()
+    with store._connection() as conn:
+        identity = read_events_db_identity(conn)
     segments = []
     for index, line in enumerate(lines[:count]):
         segment = directory / f'2020-01-01.{index}.jsonl'
         segment.write_bytes(line)
+        write_event_segment_manifest_unlocked(segment, identity)
         segments.append(segment)
     store.events_path.write_bytes(b''.join(lines[count:]))
     return segments

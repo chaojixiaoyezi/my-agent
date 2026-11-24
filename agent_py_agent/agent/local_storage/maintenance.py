@@ -34,7 +34,23 @@ from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
-from .events import iter_event_jsonl_paths
+from .event_segment_proofs import (
+    EVENT_SEGMENT_VERIFY_KEY,
+    EventSegmentCorrupt,
+    expire_quarantined_segments,
+    quarantine_segment,
+    read_segment_manifest,
+    segment_day,
+    segment_name_expired,
+    segment_tail_facts,
+    verify_segment_absent,
+)
+from .events import (
+    event_segment_manifest_path,
+    event_segments_dir,
+    iter_event_jsonl_paths,
+    read_events_db_identity,
+)
 from .search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
 
 if TYPE_CHECKING:
@@ -144,16 +160,18 @@ class LocalStoreMaintenanceMixin:
     # LLM: SQL每事务至多五千行；只按封存段尾事件检查过期，活动文件及其追加者互不干涉。
     # 函数用途: 后台推进一拍事件及段级维护，消化旧游标，不执行VACUUM。
     def prune_events_step(self, *, before: float, keep_last: int = 1000, max_delete: int = 256,
-                          max_bytes: int = 256 * 1024):
+                          max_bytes: int = 256 * 1024, age_before: float | None = None):
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("event scan byte budget must be positive")
-        options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))))
+        # S2-1：age_before 是按龄上限（now − 保留天数）；None 时只按条数保留，与原行为一致。
+        options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
+                   None if age_before is None else float(age_before))
         # 同类step串行，但不反向持JSONL锁等待SQLite；旧append/显式维护仍用原锁。
         step_lock = (self._coordinator_events_lock() if self.coordinator_io else
                      locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
         with step_lock:
             selected, deleted, targets = _event_step_transaction(self, lambda conn: _event_step_prepare(conn, options))
-            progress = _event_jsonl_step(self, targets, max_bytes)
+            progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3])
         with self._connection() as conn:
             free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
             pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
@@ -161,6 +179,7 @@ class LocalStoreMaintenanceMixin:
                 "partial": not progress["complete"], "cursor": progress["cursor"],
                 "scanned_bytes": progress["scanned_bytes"], "expired_rows": {"deleted": len(deleted)},
                 "removed_segments": progress["removed_segments"], "removed_bytes": progress["removed_bytes"],
+                "expired_by_age": progress["expired_by_age"], "quarantined_segments": progress["quarantined_segments"],
                 "errors": progress["errors"],
                 "free_page_reuse": {"available_pages": free, "page_count": pages},
                 "physical_shrink": {"performed": False, "reason_code": "explicit_maintenance_required"}}
@@ -457,8 +476,9 @@ def _local_store_conversion_deferral(db_path, state, *, coordinator, allow_conve
 
 
 # LLM: metadata旧pending也属于恢复责任，不能只看已经删空的SQL范围而漏掉JSONL清账。
+#   S2-1：按龄上限到期时只报"至少 1 条"（最老一行已过期），不为精确计数全扫无 created_at 索引的表。
 # 函数用途: 在一个只读事务快照中取得事件积压、恢复标记和页回收状态。
-def _local_events_snapshot(conn, db_path):
+def _local_events_snapshot(conn, db_path, age_before=None):
     # 两个独立极值子查询才命中SQLite MIN/MAX优化；合并聚合会全扫历史事件索引。
     lo, hi = conn.execute("SELECT (SELECT MIN(seq) FROM events), (SELECT MAX(seq) FROM events)").fetchone()
     backlog = max(0, hi - lo + 1 - STEADY_STATE_EVENTS_KEEP_LAST) if lo is not None and hi is not None else 0
@@ -466,6 +486,9 @@ def _local_events_snapshot(conn, db_path):
                                 (STEADY_STATE_EVENTS_KEEP_LAST,)).fetchone() is None:
         # seq有空洞时跨度会高估；至多检查固定保留窗口，不能让已经空闲的库永久假积压。
         backlog = 0
+    if not backlog and age_before is not None and lo is not None and conn.execute(
+            "SELECT 1 FROM events WHERE seq=? AND created_at < ?", (lo, age_before)).fetchone() is not None:
+        backlog = 1
     resumable = conn.execute(
         "SELECT 1 FROM metadata WHERE key IN ('events_prune_cursor', 'events_prune_pending_ids') LIMIT 1"
     ).fetchone() is not None
@@ -476,7 +499,7 @@ def _local_events_snapshot(conn, db_path):
 # LLM: 仅SQLite API打开发现器给出的既有库，mode=ro不改业务/schema；允许SQLite管理自身WAL/SHM。
 #   此辅助文件边界由恢复派发显式批准；不用immutable忽略活跃WAL，也不手工开关或删除db/sidecar FD。
 # 函数用途: 构造Store前识别真正空闲的库，保证协调器空闲片零业务提交。
-def _local_events_precheck(db_path):
+def _local_events_precheck(db_path, age_before=None):
     try:
         if os.stat(db_path).st_size == 0:
             return None
@@ -487,7 +510,7 @@ def _local_events_precheck(db_path):
         conn.execute("BEGIN")
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('events','metadata')")}
-        return _local_events_snapshot(conn, db_path) if tables == {"events", "metadata"} else None
+        return _local_events_snapshot(conn, db_path, age_before) if tables == {"events", "metadata"} else None
     finally:
         conn.close()
 
@@ -521,10 +544,10 @@ def _local_events_extra_work(db_path):
 
 # LLM: 只驱动原冻结裁剪step；最多16拍，后续拍受累计JSONL字节和协作时间限制，首拍即使过期也推进。
 # 函数用途: 追赶一个Store并在事件阶段后执行一次独立页回收。
-def _local_events_advance(store, request, snapshot, budget, receipt, *, segments_due=False):
+def _local_events_advance(store, request, snapshot, budget, receipt, *, segments_due=False, age_before=None):
     if snapshot is None:
         with store._connection() as conn:
-            snapshot = _local_events_snapshot(conn, store.db_path)
+            snapshot = _local_events_snapshot(conn, store.db_path, age_before)
     backlog, resumable = snapshot[:2]
     deleted_db = deleted_jsonl = 0
     scanned_bytes = receipt['bytes']
@@ -538,7 +561,7 @@ def _local_events_advance(store, request, snapshot, budget, receipt, *, segments
                 break
             result = store.prune_events_step(
                 before=request.now, keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
-                max_delete=STEADY_STATE_EVENTS_MAX_DELETE, max_bytes=remaining)
+                max_delete=STEADY_STATE_EVENTS_MAX_DELETE, max_bytes=remaining, age_before=age_before)
             deleted_db += result["deleted_db"]
             deleted_jsonl += result["deleted_jsonl"]
             scanned_bytes += result["scanned_bytes"]
@@ -556,7 +579,7 @@ def _local_events_advance(store, request, snapshot, budget, receipt, *, segments
     else:
         vacuum = store.incremental_vacuum_step(allow_convert=not request.coordinator)
     with store._connection() as conn:
-        after = _local_events_snapshot(conn, store.db_path)
+        after = _local_events_snapshot(conn, store.db_path, age_before)
     return deleted_db, deleted_jsonl, scanned_bytes, vacuum, after, segments_pending
 
 
@@ -612,6 +635,14 @@ def _local_events_database_page(request, cursor, budget, receipt):
     return None, False
 
 
+# LLM: S2-1：沿 runtime_history 同一严格加载器只读本 owner 策略；读不出返回 (None, error)，调用方只关闭按龄删除。
+# 函数用途: 取本 owner 的保留策略，供 legal hold 否决与按龄上限使用。
+def _local_events_retention(request):
+    from ..memory_store.retention_scan import _load_policy
+
+    return _load_policy(Path(request.home.owner_retention_json))
+
+
 # LLM: owner发现器是唯一路径来源；空闲预检不构造Store，实际维护只沿LocalStore原_local_write写门。
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
@@ -634,8 +665,13 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
     receipt = {"cursor": cursor, "complete": False, "items": 0, "bytes": 0, "deleted_items": 0,
                "freed_bytes": 0, "backlog": 0, "skipped": {"vacuum_deferred": 0}, "errors": [],
                "cycle_generation": generation}
-    if request.legal_hold:
+    policy, policy_error = _local_events_retention(request)
+    if request.legal_hold or (policy is not None and policy.legal_hold):
         return {**receipt, "complete": True, "deferred_reason": "legal_hold"}
+    # S2-1（D-7）：按龄上限复用 audit_days；策略读不出或维护关闭时不按龄删除（按条数保留与逐段按量证明照旧）。
+    age_before = (request.now - policy.audit_days * 86400.0
+                  if policy is not None and policy_error is None and policy.maintenance_enabled
+                  and policy.audit_days > 0 else None)
     budget = request.budget.capped(
         items=getattr(request.config, "retention_scan_slice_entries", STORAGE_LANE_SLICE_ENTRIES),
         size=getattr(request.config, "retention_scan_slice_bytes", STORAGE_LANE_SLICE_BYTES),
@@ -680,7 +716,7 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
             raise
 
     try:
-        snapshot = _local_events_precheck(db_path)
+        snapshot = _local_events_precheck(db_path, age_before)
         event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
         segment_work = False
         if snapshot is not None:
@@ -707,7 +743,7 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
                 finally:
                     _FTS_BATCH_LIMITS.reset(token)
                 deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
-                    store, request, snapshot, budget, receipt, segments_due=segment_work)
+                    store, request, snapshot, budget, receipt, segments_due=segment_work, age_before=age_before)
                 if source_failure:
                     raise source_failure[0]
             receipt.update(deleted_items=deleted, bytes=scanned,
@@ -768,17 +804,28 @@ def _discard_event_temp(temporary, primary):
 
 
 # LLM: 只读当前事务中的events；时间相等时沿原timeline的seq定序，不以JSONL、显示时间或条数猜删除集合。
-# 函数用途: 选出不在最新保护窗口内、严格过期且至多max_delete条的事件ID。
-def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: int) -> set[str]:
+#   S2-1：按龄上限与按条数保留共用同一条 seq 连续前缀：一行要么在保护窗口之外且早于 before，要么早于 age_before；
+#   遇到两条都不满足的第一行即停，绝不跳过中间的行。
+# 函数用途: 选出不在最新保护窗口内（或已过按龄上限）、严格过期且至多max_delete条的事件ID。
+def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: int,
+                               age_before: float | None = None) -> set[str]:
     # 保护窗口沿 seq，与 JSONL 追加次序一致；时间相等不再改变窗口或删除次序。
     boundary = conn.execute("SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?", (keep_last,)).fetchone()
-    if boundary is None:
-        return set()
     selected = set()
+    if boundary is not None:
+        for event_id, created_at in conn.execute(
+                "SELECT event_id, created_at FROM events WHERE seq <= ? ORDER BY seq ASC LIMIT ?",
+                (boundary[0], max_delete)):
+            if created_at >= before and (age_before is None or created_at >= age_before):
+                return selected
+            selected.add(event_id)
+    if age_before is None or len(selected) >= max_delete:
+        return selected
+    after = -1 if boundary is None else boundary[0]
     for event_id, created_at in conn.execute(
-            "SELECT event_id, created_at FROM events WHERE seq <= ? ORDER BY seq ASC LIMIT ?",
-            (boundary[0], max_delete)):
-        if created_at >= before:
+            "SELECT event_id, created_at FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            (after, max_delete - len(selected))):
+        if created_at >= age_before:
             break
         selected.add(event_id)
     return selected
@@ -835,11 +882,11 @@ def _event_step_temp(store, job):
 
 # LLM: 只检查封存段尾，活动JSONL不参与；旧游标只清理其校验过的字面临时路径。
 # 函数用途: 过期整段并消化旧pending/游标，保留原分步回执结构。
-def _event_jsonl_step(store, targets, max_bytes):
+def _event_jsonl_step(store, targets, max_bytes, *, age_before=None):
     with store._connection() as conn:
         job = _read_event_step_job(conn)
         pending = conn.execute("SELECT 1 FROM metadata WHERE key=?", (_EVENTS_PRUNE_PENDING_KEY,)).fetchone()
-    result = _expire_event_segments(store, max_bytes)
+    result = _expire_event_segments(store, max_bytes, age_before=age_before)
     if job is not None:
         write = store._local_write if store.coordinator_io else lambda operation: operation()
         # 只删除游标中通过原 basename 校验的那个临时文件，绝不按模式批量清理。
@@ -849,63 +896,128 @@ def _event_jsonl_step(store, targets, max_bytes):
     return result
 
 
-def _event_segment_tail(path, max_bytes):
-    """只读封存段最后至多 64KiB；不完整、过长或损坏的末行均保守保留。"""
-    amount = 0
-    try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(descriptor, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError('invalid event segment shape')
-            amount = min(info.st_size, 64 * 1024)
-            if amount > max_bytes:
-                return None, info.st_size, 0
-            offset = info.st_size - amount
-            handle.seek(offset)
-            tail = handle.read(amount)
-        end = tail.rfind(b'\n')
-        start = tail.rfind(b'\n', 0, end) + 1
-        if end < 0 or end != len(tail) - 1 or (offset and start == 0):
-            raise ValueError('incomplete event segment tail')
-        row = json.loads(tail[start:end])
-        if not isinstance(row, dict) or not isinstance(row.get('event_id'), str) or not row['event_id']:
-            raise ValueError('invalid event segment tail')
-        return row['event_id'], info.st_size, amount
-    except (OSError, ValueError, RecursionError) as error:
-        # 坏尾行也保留本次有界读取量，不把解析失败当作零成本继续下一拍。
-        error.scanned_bytes = amount
-        raise
-
-
-def _expire_event_segments(store, max_bytes) -> dict:
-    """SQL 已删掉封存段末事件才整段过期；活动文件从不打开、截断或替换。"""
+# LLM: S2-1（裁决 1）：每段独立证明后才删除，`break` 只在遇到仍有活 ID 的段时作扫描优化；活动文件从不打开、截断或替换。
+#   按龄：段名日期（留一天余量）与段尾 created_at 都早于 age_before，不依赖 SQL。
+#   按量：manifest 的 DB 身份与当前库一致，且逐行读完整段（游标跨拍续读，按字节预算）、全部 event_id 都已不在表中。
+#   manifest 缺失、身份不符或文件已不是 manifest 描述的那份：只等按龄规则，不阻塞其后的段。
+#   读不出内容的坏段移入隔离目录并留记录，同样不阻塞；隔离段只按龄删除。连接只执行 SELECT，文件操作沿原写门。
+# 函数用途: 推进一拍封存段删除证明，返回原分步回执结构（另含按龄删除数与隔离数）。
+def _expire_event_segments(store, max_bytes, *, age_before: float | None = None) -> dict:
     result = {"removed": 0, "removed_segments": 0, "removed_bytes": 0, "scanned_bytes": 0,
-              "complete": True, "cursor": {}, "errors": []}
+              "complete": True, "cursor": {}, "errors": [], "expired_by_age": 0, "quarantined_segments": 0}
     paths = [path for path in iter_event_jsonl_paths(store.events_path) if path != store.events_path]
-    if not paths:
-        return result
+    segment_dir = event_segments_dir(store.events_path)
     write = store._local_write if store.coordinator_io else lambda operation: operation()
     with store._connection() as conn:
+        identity = read_events_db_identity(conn)
+        saved = _read_segment_verify_cursor(conn)
+        cursor = saved
         for path in paths:
+            remaining = max_bytes - result["scanned_bytes"]
+            if remaining <= 0:
+                result["complete"] = False
+                break
+            if segment_day(path.name) is None:
+                continue
             try:
-                event_id, size, scanned = _event_segment_tail(path, max_bytes - result['scanned_bytes'])
-            except (OSError, ValueError, RecursionError) as error:
-                result['scanned_bytes'] += getattr(error, 'scanned_bytes', 0)
-                result.update(complete=False, errors=[{'code': 'event_segment_tail_unreadable', 'path': path.name}])
-                break
-            result['scanned_bytes'] += scanned
-            if event_id is None:
-                result['complete'] = False
-                break
-            if conn.execute('SELECT 1 FROM events WHERE event_id=?', (event_id,)).fetchone() is not None:
-                break
-            # 连接只执行 SELECT；先关闭段 FD，再沿原写门 unlink，未持 SQLite 写锁。
-            write(path.unlink)
-            write(partial(_sync_parent_directory, path))
-            result['removed_segments'] += 1
-            result['removed_bytes'] += size
+                state, position = _segment_step(conn, path, identity, cursor, remaining, age_before, result)
+            except EventSegmentCorrupt as error:
+                result["scanned_bytes"] += getattr(error, "scanned_bytes", 0)
+                _quarantine_event_segment(path, str(error), write, result)
+                cursor = None if (cursor or {}).get("segment") == path.name else cursor
+                continue
+            except OSError:
+                # 形状不符或读不出的对象不是可证明的封存段：不改动它，也不阻塞其后的段。
+                _append_segment_error(result, "event_segment_unreadable", path.name)
+                continue
+            if state in {"expired", "absent"}:
+                _unlink_event_segment(path, write, result)
+                result["expired_by_age"] += state == "expired"
+                cursor = None if (cursor or {}).get("segment") == path.name else cursor
+                continue
+            if state == "age_only":
+                cursor = None if (cursor or {}).get("segment") == path.name else cursor
+                continue
+            cursor = position
+            if state == "partial":
+                result["complete"] = False
+            break
+        removed, removed_bytes = expire_quarantined_segments(segment_dir, age_before, write)
+    result["removed_segments"] += removed
+    result["removed_bytes"] += removed_bytes
+    result["expired_by_age"] += removed
+    if cursor != saved:
+        _event_step_transaction(store, lambda conn: _save_segment_verify_cursor(conn, cursor))
     return result
+
+
+# 函数用途: 对一个封存段跑一步证明，返回 (expired | absent | age_only | live | partial, 续读游标)。
+def _segment_step(conn, path, identity, cursor, remaining, age_before, result):
+    if segment_name_expired(segment_day(path.name), age_before):
+        facts, scanned = segment_tail_facts(path, remaining)
+        result["scanned_bytes"] += scanned
+        remaining -= scanned
+        if facts is None:
+            return "partial", cursor
+        if facts[1] < age_before:
+            return "expired", None
+    manifest = read_segment_manifest(path)
+    if manifest is None or not identity or manifest["db_identity"] != identity:
+        return "age_only", None
+    if remaining <= 0:
+        return "partial", cursor
+    state, position, scanned = verify_segment_absent(conn, path, manifest, identity, cursor, remaining)
+    result["scanned_bytes"] += scanned
+    return ("age_only", None) if state == "mismatch" else (state, position)
+
+
+# LLM: 游标只是续读位置，不是删除授权；坏JSON或非对象按无游标处理（从头读）。
+# 函数用途: 读取同库metadata中的封存段按量证明游标。
+def _read_segment_verify_cursor(conn):
+    row = conn.execute("SELECT value FROM metadata WHERE key=?", (EVENT_SEGMENT_VERIFY_KEY,)).fetchone()
+    try:
+        cursor = json.loads(row[0]) if row is not None else None
+    except (TypeError, ValueError):
+        return None
+    return cursor if isinstance(cursor, dict) else None
+
+
+# 函数用途: 在调用方的短写事务里保存或清除封存段按量证明游标。
+def _save_segment_verify_cursor(conn, cursor):
+    if cursor is None:
+        conn.execute("DELETE FROM metadata WHERE key=?", (EVENT_SEGMENT_VERIFY_KEY,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)",
+                     (EVENT_SEGMENT_VERIFY_KEY, json.dumps(cursor, sort_keys=True)))
+
+
+# LLM: 先删 manifest 再删段：中途崩溃只会留下无 manifest 的段（之后只按龄删除），不会留下孤儿 manifest。
+# 函数用途: 沿原写门删除一个已证明可删的封存段并计入回执。
+def _unlink_event_segment(path, write, result):
+    size = os.stat(path, follow_symlinks=False).st_size
+    write(partial(Path.unlink, event_segment_manifest_path(path), missing_ok=True))
+    write(path.unlink)
+    write(partial(_sync_parent_directory, path))
+    result["removed_segments"] += 1
+    result["removed_bytes"] += size
+
+
+# 函数用途: 隔离一个内容无法证明的封存段，结果（含失败）写进回执错误供运维核对。
+def _quarantine_event_segment(path, reason, write, result):
+    try:
+        quarantine_segment(path, reason, write)
+    except OSError:
+        _append_segment_error(result, "event_segment_quarantine_failed", path.name)
+        return
+    result["quarantined_segments"] += 1
+    _append_segment_error(result, "event_segment_quarantined", path.name)
+
+
+def _append_segment_error(result, code, name):
+    from ..user_space.storage_lanes import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
+
+    if len(result["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
+        result["errors"].append({"code": code, "path": name})
 
 
 # LLM: 名字不符固定模式的不是本维护创建的文件，不碰；已被原子发表消费则无需清理；形状不符仍按原合同拒绝。
@@ -934,8 +1046,9 @@ def _event_step_save(conn, job, targets):
 
 # LLM: 调用方已BEGIN IMMEDIATE；每批900参数兼容SQLite变量上限，删除后重查避免触发器忽略的行被误清JSONL。
 # 函数用途: 重核本批选择并删除，返回实际选择数量和真正从数据库消失的精确ID集合。
-def _delete_prunable_events(conn, before: float, keep_last: int, max_delete: int) -> tuple[int, set[str]]:
-    selected = _select_prunable_event_ids(conn, before, keep_last, max_delete)
+def _delete_prunable_events(conn, before: float, keep_last: int, max_delete: int,
+                            age_before: float | None = None) -> tuple[int, set[str]]:
+    selected = _select_prunable_event_ids(conn, before, keep_last, max_delete, age_before)
     identifiers, deleted = sorted(selected), set()
     for offset in range(0, len(identifiers), 900):
         batch = identifiers[offset:offset + 900]

@@ -426,6 +426,7 @@ def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, sta
 # 函数用途: 验证SQL和封存段删除走原短门，段尾读取与锁等待在门外，活动流水保持原件。
 def test_b2_r3_actual_c_local_events_use_short_writes_and_outside_reads(tmp_path, monkeypatch):
     import sqlite3
+    import time
     from contextlib import closing, contextmanager
 
     from agent_py_agent.agent.common.request_execution_ports import (
@@ -435,7 +436,11 @@ def test_b2_r3_actual_c_local_events_use_short_writes_and_outside_reads(tmp_path
         require_background_transaction,
     )
     from agent_py_agent.agent.local_storage import LocalStore, maintenance
-    from agent_py_agent.agent.local_storage.events import event_segments_dir
+    from agent_py_agent.agent.local_storage.events import (
+        event_segments_dir,
+        read_events_db_identity,
+        write_event_segment_manifest_unlocked,
+    )
     from agent_py_agent.agent.local_storage.maintenance import STEADY_STATE_EVENTS_KEEP_LAST
     from agent_py_agent.tests.test_gateway_background_curator_transactions import (
         curator_case,
@@ -450,13 +455,21 @@ def test_b2_r3_actual_c_local_events_use_short_writes_and_outside_reads(tmp_path
         store = LocalStore(agent.config.local_store_path)
         store.reset()
         _b2_seed_events(store, 25005)
+        # S2-1 起本地事件另有按龄上限（audit_days）：种子事件的 created_at=1 会被存储通道整批按龄删掉。
+        #   本例只核读写门归属，把种子时间放到当下，留给按条数保留（保留最近两万条）处理。
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute("UPDATE events SET created_at=?", (time.time(),))
         active_bytes = store.events_path.read_bytes()
         active_inode = store.events_path.stat().st_ino
         directory = event_segments_dir(store.events_path)
         directory.mkdir()
         expired, retained = (directory / name for name in ("2020-01-01.jsonl", "2020-01-02.jsonl"))
-        expired.write_text(json.dumps({"event_id": "b2-000000"}) + "\n")
-        retained.write_text(json.dumps({"event_id": "b2-025004"}) + "\n")
+        # S2-1：带 manifest 的封存段按量证明（库身份一致、段内事件都已不在表中）才删；没有 manifest 的段
+        #   只按龄删除，段名日期与段尾 created_at 都要过期——retained 的段尾是新的，两条规则都不删它。
+        expired.write_text(json.dumps({"event_id": "b2-000000", "created_at": 1}) + "\n")
+        retained.write_text(json.dumps({"event_id": "b2-025004", "created_at": time.time()}) + "\n")
+        with store._connection() as conn:
+            write_event_segment_manifest_unlocked(expired, read_events_db_identity(conn))
         retained_bytes, retained_inode = retained.read_bytes(), retained.stat().st_ino
         segment_identities = {(path.stat().st_dev, path.stat().st_ino) for path in (expired, retained)}
         original_open, original_connect = Path.open, sqlite3.connect

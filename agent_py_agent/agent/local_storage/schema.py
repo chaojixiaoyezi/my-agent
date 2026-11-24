@@ -31,7 +31,12 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
-from .events import rotate_event_jsonl_if_due_unlocked
+from .events import (
+    EVENTS_DB_IDENTITY_KEY,
+    read_events_db_identity,
+    rotate_event_jsonl_if_due_unlocked,
+    write_event_segment_manifest_unlocked,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +116,12 @@ _BASE_SCHEMA_SQL = (
         created_at REAL NOT NULL
     )
     """,
+)
+
+# LLM: S2-1：本库事件身份只在缺行时生成一次随机值，之后不变；随结构摘要变化，存量库下次打开时补一次，不需要迁移。
+#   任何不带走全部事件行的重建都必须换新身份，否则封存段会被"同一身份下已不在表中"误证明为可删。
+_EVENTS_IDENTITY_SQL = (
+    f"INSERT OR IGNORE INTO metadata(key, value) VALUES ('{EVENTS_DB_IDENTITY_KEY}', lower(hex(randomblob(16))))",
 )
 
 _TASK_REGISTRY_SQL = (
@@ -330,7 +341,7 @@ def _newer_fts_version(stored: str | None) -> bool:
 # 函数用途: 自动计算 LocalStore 当前结构版本，不需手工递增版本号。
 def _local_schema_fingerprint(enable_fts: bool) -> str:
     return schema_fingerprint((
-        _BASE_SCHEMA_SQL, _TASK_REGISTRY_SQL, _CONTROL_PLANE_SQL,
+        _BASE_SCHEMA_SQL, _EVENTS_IDENTITY_SQL, _TASK_REGISTRY_SQL, _CONTROL_PLANE_SQL,
         _RUNTIME_GATE_LEDGER_SQL, _TOOL_OPERATIONS_SQL, _LOCAL_MIGRATION_SQL,
         _TOOL_OPERATION_COLUMN_SQL,
         enable_fts, _FTS_TABLE_SQL, _FTS_DROP_SQL, _FTS_SCHEMA_VERSION, _FTS_TOKENIZE,
@@ -371,6 +382,8 @@ class LocalStoreSchemaMixin:
             if not self.enable_fts and _read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY) != 'false':
                 _write_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY, 'false')
                 conn.commit()
+            # S2-1：库内身份不变，构造时读一次；轮转写 manifest 时不再为它查库。
+            self._events_db_identity = read_events_db_identity(conn)
         # 正文重建仅由正式维护按持久job续作；构造不能同步遍历旧库。
 
     # LLM: 写锁内复查命中需结束本初始化事务；仅实际安装者返回True，避免重复迁移或报警。
@@ -383,6 +396,7 @@ class LocalStoreSchemaMixin:
             conn.rollback()
             return False
         self._execute_schema(conn, _BASE_SCHEMA_SQL)
+        self._execute_schema(conn, _EVENTS_IDENTITY_SQL)
         self._migrate_legacy_agent_runs_rename(conn)
         self._execute_schema(conn, _TASK_REGISTRY_SQL)
         self._execute_schema(conn, _CONTROL_PLANE_SQL)
@@ -622,6 +636,7 @@ class LocalStoreSchemaMixin:
             if not self.enable_fts and _read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY) != 'false':
                 _write_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY, 'false')
                 conn.commit()
+            self._events_db_identity = read_events_db_identity(conn)
         except BaseException as exc:
             primary = exc
             raise
@@ -703,7 +718,10 @@ class LocalStoreSchemaMixin:
 
         def append():
             # 调用方已持原事件锁，rename 与追加必须同在当次原写门内。
-            rotate_event_jsonl_if_due_unlocked(self.events_path)
+            sealed = rotate_event_jsonl_if_due_unlocked(self.events_path)
+            if sealed is not None:
+                # S2-1：manifest 同在原写门与原锁内、追加之前写出。
+                write_event_segment_manifest_unlocked(sealed, getattr(self, "_events_db_identity", ""))
             return append_private_jsonl_records_unlocked(self.events_path, records, sort_keys=sort_keys)
 
         return self._local_write(append)

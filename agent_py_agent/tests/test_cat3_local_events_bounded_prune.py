@@ -14,6 +14,7 @@ from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.local_storage.events import (
     event_segments_dir,
     rotate_event_jsonl_if_due_unlocked,
+    write_event_segment_manifest_unlocked,
 )
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -34,6 +35,12 @@ def _seed(store, count, *, timestamp=1):
 
 def _line(identifier, **extra):
     return json.dumps({'event_id': identifier, **extra}).encode() + b'\n'
+
+
+def _sealed(store, path, data):
+    """S2-1：按轮转同样的方式给封存段写 manifest，按量删除才能逐段证明。"""
+    path.write_bytes(data)
+    write_event_segment_manifest_unlocked(path, store._events_db_identity)
 
 
 def _meta(store, key):
@@ -100,10 +107,9 @@ def test_expiry_removes_only_sealed_prefix_and_keeps_active_inode(tmp_path):
     directory = event_segments_dir(store.events_path)
     directory.mkdir()
     first, second, third = [directory / f'2020-01-0{index}.jsonl' for index in range(1, 4)]
-    first.write_bytes(_line('event-000000'))
-    second.write_bytes(_line('event-000001'))
-    third.write_bytes(_line('event-000002'))
-    store.events_path.write_bytes(_line('event-000003'))
+    for index, path in enumerate((first, second, third)):
+        _sealed(store, path, _line(f'event-00000{index}', created_at=1))
+    store.events_path.write_bytes(_line('event-000003', created_at=1))
     original = [(path.stat().st_ino, path.stat().st_size) for path in (second, third, store.events_path)]
     with store._connection() as conn:
         conn.execute("DELETE FROM events WHERE event_id='event-000000'")
@@ -122,7 +128,7 @@ def test_expiry_obeys_tail_read_budget(tmp_path):
     directory = event_segments_dir(store.events_path)
     directory.mkdir()
     segment = directory / '2020-01-01.jsonl'
-    segment.write_bytes(_line('expired', padding='x' * 1000))
+    _sealed(store, segment, _line('expired', created_at=1, padding='x' * 1000))
     result = maintenance._expire_event_segments(store, 1)
     assert not result['complete'] and result['scanned_bytes'] <= 1
     assert segment.exists()
@@ -135,7 +141,8 @@ def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path)
     directory.mkdir()
     segment = directory / '2020-01-01.jsonl'
     window = 64 * 1024
-    segment.write_bytes(_line('expired', padding='x' * (window - len(_line('expired', padding='')))))
+    _sealed(store, segment, _line('expired', created_at=1,
+                                  padding='x' * (window - len(_line('expired', created_at=1, padding='')))))
     store.events_path.write_bytes(_line('untouched-active'))
     result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, size=window)))
     assert not segment.exists(), result
@@ -145,7 +152,7 @@ def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path)
     store.record_event('live')
     with store._connection() as conn:
         live_id = conn.execute('SELECT event_id FROM events ORDER BY seq DESC LIMIT 1').fetchone()[0]
-    segment.write_bytes(_line(live_id))
+    _sealed(store, segment, _line(live_id, created_at=time.time()))
     result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home)))
     assert segment.exists() and not result['deleted_items'], result
     finished = validate_lane_receipt(maintenance.maintain_local_events_lane(
@@ -156,28 +163,31 @@ def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path)
 
 @pytest.mark.parametrize('tail', [b'broken\n', b'{"event_id":', b'{}\n'])
 def test_bad_segment_tail_is_retained_with_structured_error(tmp_path, tail):
+    # S2-1：坏段写不出 manifest，未过保留期时只等按龄规则、原地不动；过了保留期的坏段先隔离（结构化错误）再按龄删除。
     store = LocalStore(tmp_path / 'local.db', enable_fts=False)
     directory = event_segments_dir(store.events_path)
     directory.mkdir()
-    segment = directory / '2020-01-01.jsonl'
-    segment.write_bytes(tail)
-    result = store.prune_events_step(before=50)
-    assert segment.read_bytes() == tail and result['errors']
-    assert isinstance(result['errors'][0]['code'], str)
-    assert result['deleted_jsonl'] == 0
+    recent, expired = directory / '2026-11-20.jsonl', directory / '2020-01-01.jsonl'
+    recent.write_bytes(tail)
+    expired.write_bytes(tail)
+    result = store.prune_events_step(before=50, age_before=time.mktime((2026, 11, 1, 0, 0, 0, 0, 0, 0)))
+    assert recent.read_bytes() == tail and not expired.exists()
+    assert result['errors'] == [{'code': 'event_segment_quarantined', 'path': expired.name}]
+    assert result['quarantined_segments'] == 1 and result['deleted_jsonl'] == 1
 
 
 def test_legacy_active_file_expires_only_after_real_rotation(tmp_path):
     store = LocalStore(tmp_path / 'local.db', enable_fts=False)
     line = _line('legacy-event', created_at='2020-01-01T00:00:00Z', padding='x' * 1000)
     store.events_path.write_bytes(line * (STORAGE_LANE_SLICE_BYTES // len(line) + 1))
-    assert maintenance._expire_event_segments(store, 64 * 1024)['removed_segments'] == 0
+    # S2-1：活动文件即使全是旧行也从不打开或改写；直接轮转不写 manifest，封存后按龄规则删除。
+    assert maintenance._expire_event_segments(store, 64 * 1024, age_before=time.time())['removed_segments'] == 0
     with locked_json_path(store.events_path):
         segment = rotate_event_jsonl_if_due_unlocked(store.events_path)
     assert segment is not None
     store.record_event('current')
     active = store.events_path.read_bytes()
-    result = maintenance._expire_event_segments(store, 64 * 1024)
+    result = maintenance._expire_event_segments(store, 64 * 1024, age_before=time.time())
     assert result['removed_segments'] == 1 and not segment.exists()
     assert store.events_path.read_bytes() == active
 

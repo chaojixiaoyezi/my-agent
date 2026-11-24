@@ -22,6 +22,7 @@ from ..common.json_io import (
     _tighten_private_file,
     append_private_jsonl_records_unlocked,
     locked_json_path,
+    write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
@@ -31,6 +32,10 @@ from .models import LocalStoreEvent, LocalTimelineItem
 
 # 只保留最近一个文件身份；多 Store 交错时整份替换，避免热路径缓存随历史增长。
 _event_first_day_cache: dict[tuple[int, int], str] = {}
+# S2-1：本库事件身份在 metadata 表中的键；封存段 manifest 记下它，按量删除只认同一身份。
+EVENTS_DB_IDENTITY_KEY = "events_db_identity"
+# S2-1：封存段 manifest 的结构版本。
+EVENT_SEGMENT_MANIFEST_SCHEMA = "local_events_segment_manifest.v1"
 
 
 def event_segments_dir(events_path: Path) -> Path:
@@ -51,15 +56,64 @@ def iter_event_jsonl_paths(events_path: Path) -> list[Path]:
     return paths
 
 
-def _event_line_day(line: bytes) -> str | None:
-    """坏行或无效时间不能借归档日期的今日兜底误封存，日期口径仍复用原实现。"""
+# LLM: S2-1：只读 metadata 一行；缺行或非字符串返回空串，调用方按"无身份"走保守路径（封存段只按龄删除）。
+# 函数用途: 读取本库事件身份。
+def read_events_db_identity(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT value FROM metadata WHERE key=?", (EVENTS_DB_IDENTITY_KEY,)).fetchone()
+    value = row[0] if row is not None else ""
+    return value if isinstance(value, str) else ""
+
+
+def event_segment_manifest_path(segment: Path) -> Path:
+    """manifest 与封存段同目录同名（.jsonl 换成 .manifest.json），不被 .jsonl 枚举选中。"""
+    return segment.with_name(segment.name.removesuffix(".jsonl") + ".manifest.json")
+
+
+def _event_line_facts(line: bytes) -> tuple[str | None, str]:
+    """返回 (日期键, event_id)；坏行或无效时间返回 (None, "")，日期口径仍复用原实现。"""
     try:
         record = json.loads(line)
     except (ValueError, UnicodeError, RecursionError):
-        return None
+        return None, ""
     if not isinstance(record, dict) or _coerce_datetime(record.get("created_at")) is None:
-        return None
-    return _date_key(record["created_at"])
+        return None, ""
+    event_id = record.get("event_id")
+    return _date_key(record["created_at"]), event_id if isinstance(event_id, str) else ""
+
+
+def _event_line_day(line: bytes) -> str | None:
+    """坏行或无效时间不能借归档日期的今日兜底误封存，日期口径仍复用原实现。"""
+    return _event_line_facts(line)[0]
+
+
+# LLM: S2-1：调用方持原 JSONL 锁、刚 rename 完；只读新封存段的首行与尾窗（各至多 64KiB）。失败只少一份按量证明
+#   （该段只走按龄规则），绝不让事件写入失败。整段行数与校验和不在这里算：那要在事件写路径里多读一遍整段；
+#   按量证明由维护通道逐行读一次，核对这里记下的身份、字节数、mtime 和首尾 event_id。
+# 函数用途: 为刚封存的段写同目录小 manifest；没有本库身份时不写。
+def write_event_segment_manifest_unlocked(segment: Path, identity: str) -> None:
+    if not identity:
+        return
+    try:
+        info = os.stat(segment, follow_symlinks=False)
+        with segment.open("rb") as handle:
+            first_day, first_event_id = _event_line_facts(handle.readline(64 * 1024))
+            offset = max(0, info.st_size - 64 * 1024)
+            handle.seek(offset)
+            tail = handle.read(64 * 1024)
+        end = tail.rfind(b"\n")
+        start = tail.rfind(b"\n", 0, end) + 1
+        if end < 0 or (start == 0 and offset > 0):
+            return
+        last_day, last_event_id = _event_line_facts(tail[start:end])
+        if first_day is None or last_day is None or not first_event_id or not last_event_id:
+            return
+        write_private_json_file_atomic_unlocked(event_segment_manifest_path(segment), {
+            "schema": EVENT_SEGMENT_MANIFEST_SCHEMA, "db_identity": identity, "segment": segment.name,
+            "bytes": info.st_size, "mtime_ns": info.st_mtime_ns, "first_event_id": first_event_id,
+            "last_event_id": last_event_id, "first_day": first_day, "last_day": last_day,
+            "rotated_at": time.time()})
+    except OSError:
+        return
 
 
 def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
@@ -225,7 +279,10 @@ class LocalStoreEventMixin:
             if append_records is None:
                 # 保持 SQL 写事务在先、JSONL 锁在后；封存和追加共用原锁，不能嵌套自取锁。
                 with locked_json_path(self.events_path):
-                    rotate_event_jsonl_if_due_unlocked(self.events_path)
+                    sealed = rotate_event_jsonl_if_due_unlocked(self.events_path)
+                    if sealed is not None:
+                        # S2-1：仍在原锁内、追加之前，给刚封存的段写 manifest。
+                        write_event_segment_manifest_unlocked(sealed, getattr(self, "_events_db_identity", ""))
                     append_private_jsonl_records_unlocked(self.events_path, records, sort_keys=True)
             else:
                 append_records(self.events_path, records, sort_keys=True)

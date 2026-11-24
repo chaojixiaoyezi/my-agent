@@ -466,7 +466,6 @@ def test_corrected_b5_probe_splits_occupancy_by_lease_state(tmp_path, monkeypatc
     assert json.loads((tmp_path / "probe.json").read_text())["refusals"] >= 2
 
 
-@pytest.mark.xfail(strict=True, raises=SampleNotYetFixed, reason="S2-1：封存段逐段证明全部 ID 已不在表中才删除")
 def test_sample5_rolled_back_tail_does_not_expire_a_live_segment(tmp_path):
     from agent_py_agent.agent.local_storage import LocalStore, maintenance
     from agent_py_agent.agent.local_storage.events import event_segments_dir
