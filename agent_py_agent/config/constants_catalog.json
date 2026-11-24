@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1839,
+  "count": 1840,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9626,6 +9626,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "一天按 86400 秒算：保留期换算成秒的统一口径。"
+    },
+    {
+      "name": "_PIN_DIRECTORY_SYNC_LIST_MEMBERS",
+      "file": "agent_py_agent/agent/memory_store/retention_scan.py",
+      "value": 4096,
+      "unit": "个成员",
+      "category": "其它",
+      "description": "目录单元这么多成员以内在一次调用里同步列完（名字与inode，不逐成员计预算），列表不再跨切片被并发改名打断。"
     },
     {
       "name": "_PIN_UNIT_HOT_ATTEMPT_COUNT",

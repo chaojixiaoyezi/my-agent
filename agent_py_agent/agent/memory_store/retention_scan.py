@@ -117,6 +117,8 @@ _CANDIDATE_NODE_MARKS = OrderedDict()
 _PIN_UNIT_HOT_ATTEMPT_COUNT = 3
 # 热单元全部监视路径静默满这么多秒才回到正常重读；与停滞维护的重新到期间隔一致。
 _PIN_UNIT_HOT_QUIET_SECONDS = 300
+# 目录单元这么多成员以内在一次调用里同步列完（名字与inode，不逐成员计预算），列表不再跨切片被并发改名打断。
+_PIN_DIRECTORY_SYNC_LIST_MEMBERS = 4096
 
 
 # LLM: 单元只缓存自己来源的贡献；代次变化只让本单元失效重读，绝不据旧贡献断言无新引用。
@@ -1046,6 +1048,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.units = {}
         self.source_units = {}
         self.reading_unit = None
+        # 只在目录单元同步推进成员流期间为真：原生目录页取满页长，不按剩余条目预算缩页。
+        self.full_pages = False
         self.retired = []
         self.last_change = None
         self.hot_count = 0
@@ -1497,7 +1501,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 names, cursor, complete = directory_page(path.parent, (path.name,), cursor,
-                    max(1, min(RETENTION_SCAN_SLICE_ENTRIES,
+                    RETENTION_SCAN_SLICE_ENTRIES if self.full_pages else max(1, min(RETENTION_SCAN_SLICE_ENTRIES,
                         self.budget.max_entries - self.budget.entries)))
                 if (cursor.get("directory_identity") != [stamp[0], stamp[1]]
                         or self._stamp(path) != stamp):
@@ -2287,13 +2291,25 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         yield from self._unit_step(unit, lambda pins: self._listing(path))
         return unit.extra or ()
 
+    # LLM: 同步上限内整页列完只计一个条目，代次仍逐页与列完后核对；超出上限的成员恢复逐个计量，可跨切片。
+    #   满页长只在同步取下一成员期间生效，交还预算前复位；列目录方法签名不变。
+    # 函数用途: 读取目录单元的成员表。
     def _listing(self, path):
         members = []
         with closing(self._entries(path)) as stream:
-            for member, directory in stream:
-                yield 1
+            while True:
+                self.full_pages = True
+                try:
+                    member, directory = next(stream)
+                except StopIteration:
+                    break
+                finally:
+                    self.full_pages = False
+                if len(members) >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
+                    yield 1
                 if member is not None:
                     members.append((member, directory))
+        yield 1
         return tuple(members)
 
     def _curator_tree(self, directory):

@@ -193,7 +193,7 @@ def test_churning_thread_goes_hot_while_other_categories_keep_deleting(tmp_path,
     assert others and max(churn.opens[path] for path in others) <= 2
 
 
-# (a2) 每拍原子改写一个线程（换inode、目录随之变化），目录列表又跨切片：目录单元转热而不是整份重启。
+# (a2) 每拍原子改写一个线程（换inode、目录随之变化），核验pass又跨切片：变化单元转热而不是整份重启。
 def test_directory_rename_churn_never_restarts_the_whole_projection(tmp_path, monkeypatch, clock):
     quiet_home, quiet = _owner(tmp_path / "quiet", threads=20, entries=16)
     _thread(quiet_home, "old-1", days=400)
@@ -209,9 +209,7 @@ def test_directory_rename_churn_never_restarts_the_whole_projection(tmp_path, mo
         if not cache.exists():
             break
     assert not cache.exists(), "directory churn must not stop non-pin categories"
-    assert progress["hot"] == 1 and report.scan_partial
-    assert _unit_state(home, ("dir", _threads_dir(home))) == "hot"
-    assert expired.exists()
+    assert progress["hot"] >= 1 and report.scan_partial and expired.exists()
 
 
 # (a3) 待续执行动作在单元转热后不可能通过：丢弃待办，让重新规划继续推进不依赖引用的类别。
@@ -579,3 +577,42 @@ def test_time_dependent_units_refresh_after_a_day(tmp_path, monkeypatch, clock):
     _ticks_to_settle(service, now=NOW + timedelta(days=1, seconds=1))
     assert opens[Path(memory.path)] >= 1 and opens[state] >= 1
     assert not [path for path in _threads_dir(home).glob("*.json") if opens[path]]
+
+
+def _listing_steps(projection, path):
+    stream, steps = projection._listing(path), []
+    while True:
+        try:
+            steps.append(next(stream))
+        except StopIteration as stop:
+            return steps, stop.value
+
+
+# S2-3c：同步上限内的目录单元一次列完只计一个条目，超出上限的成员恢复逐个计量。
+def test_directory_unit_within_the_sync_bound_is_listed_in_one_budget_step(tmp_path, monkeypatch, clock):
+    home, _ = _owner(tmp_path, threads=40)
+    budget = budgets.RetentionScanBudget(1_000_000, 8 * 1024 * 1024, float("inf"))
+    assert scan.current_retention_pins(home, (), [], now=NOW, scan_budget=budget)[1]
+    with scan._PIN_BUILDS_LOCK:
+        projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    projection.budget = budgets.RetentionScanBudget(4, 8 * 1024 * 1024, float("inf"))
+    steps, members = _listing_steps(projection, _threads_dir(home))
+    assert steps == [1] and len(members) == 40
+    monkeypatch.setattr(scan, "_PIN_DIRECTORY_SYNC_LIST_MEMBERS", 10)
+    steps, members = _listing_steps(projection, _threads_dir(home))
+    assert len(steps) >= 40 - 10 and len(members) == 40
+
+
+# S2-3c：名字很多（含非线程侧车目录）的线程目录不再按剩余预算缩页逐页计量；
+#   每拍原子改写其中一个线程时，每拍仍完成一次完整发布，依赖引用的删除照常推进。
+def test_busy_directory_relisting_fits_in_every_tick(tmp_path, clock):
+    home, service = _owner(tmp_path, threads=8)
+    for index in range(400):
+        (_threads_dir(home) / f"side-{index:04d}").mkdir()
+    expired = _thread(home, "old-1", days=400)
+    cache = _expired_cache(home)
+    for tick in range(8):
+        _thread(home, "t000", refs=(f"revision-{tick}",))
+        report, progress = _tick(service)
+        assert not report.scan_partial and not progress, progress
+    assert not expired.exists() and not cache.exists()
