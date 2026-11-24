@@ -1,4 +1,4 @@
-"""GW-03 / MAX1-C3：投影 SQLite 读头先试线程本地 FD 号提示，列表投影不再每次重跑建表。
+"""GW-03 / MAX1-C3：投影 SQLite 读头先试进程级 FD 号提示（S3-2 前为线程本地），列表投影不再每次重跑建表。
 
 不变量：
 - 提示只是整数：fstat→pread→fstat 与全量扫描同一核验，从不 dup/关闭/持有 FD，不缓存头内容；
@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX /dev/fd �
 
 @pytest.fixture(autouse=True)
 def _fresh_caches(monkeypatch):
-    monkeypatch.setattr(sqlite_probe, "_HEADER_FD_HINTS", threading.local())
+    monkeypatch.setattr(sqlite_probe, "_HEADER_FD_HINTS", {})
     monkeypatch.setattr(session_list_index, "_LIST_PROJECTION_DDL_MEMO",
                         type(session_list_index._LIST_PROJECTION_DDL_MEMO)())
 
@@ -63,7 +63,8 @@ def _identity(path: Path) -> tuple[int, int]:
 
 
 def _hints() -> dict:
-    return getattr(sqlite_probe._HEADER_FD_HINTS, "descriptors", {})
+    with sqlite_probe._HEADER_FD_HINTS_LOCK:
+        return dict(sqlite_probe._HEADER_FD_HINTS)
 
 
 def _connect_and_close(path: Path) -> None:
@@ -109,7 +110,8 @@ def test_stale_or_foreign_hint_falls_back_to_full_scan(tmp_path, fd_scans):
     with open(other, "rb") as foreign, closing(sqlite3.connect(db)) as holder:
         holder.execute("SELECT 1").fetchone()
         for bogus in (foreign.fileno(), 1_000_000):
-            sqlite_probe._HEADER_FD_HINTS.descriptors = {_identity(db): bogus}
+            sqlite_probe._HEADER_FD_HINTS.clear()
+            sqlite_probe._HEADER_FD_HINTS[_identity(db)] = bogus
             assert sqlite_probe._opened_sqlite_header(db)[:16] == b"SQLite format 3\0"
             hinted = _hints()[_identity(db)]
             assert hinted != bogus and os.fstat(hinted).st_ino == _identity(db)[1]
@@ -185,7 +187,8 @@ def test_exclusive_handle_check_always_scans_every_descriptor(tmp_path, fd_scans
     assert len(fd_scans) == scans + 2
 
 
-def test_hints_are_thread_local_and_bounded(tmp_path, monkeypatch):
+# S3-2：提示是进程级的。新线程（线程频繁生灭是常态）直接用别的线程留下的提示命中，不再全量扫描 /dev/fd；条数仍有上限。
+def test_hints_are_shared_across_threads_and_bounded(tmp_path, monkeypatch, fd_scans):
     monkeypatch.setattr(sqlite_probe, "_SQLITE_HEADER_FD_HINT_MAX_ENTRIES", 2)
     paths = [_database(tmp_path / f"p{index}.sqlite3") for index in range(4)]
     holders = [sqlite3.connect(path) for path in paths]
@@ -193,17 +196,18 @@ def test_hints_are_thread_local_and_bounded(tmp_path, monkeypatch):
         for path in paths:
             assert sqlite_probe._opened_sqlite_header(path)[:16] == b"SQLite format 3\0"
         assert list(_hints()) == [_identity(path) for path in paths[-2:]]
+        scans = len(fd_scans)
         seen = {}
 
         def worker():
-            seen["before"] = dict(getattr(sqlite_probe._HEADER_FD_HINTS, "descriptors", {}))
-            seen["header"] = sqlite_probe._opened_sqlite_header(paths[0])[:16]
+            seen["before"] = set(_hints())
+            seen["header"] = sqlite_probe._opened_sqlite_header(paths[-1])[:16]
 
         thread = threading.Thread(target=worker)
         thread.start()
         thread.join()
-        assert seen == {"before": {}, "header": b"SQLite format 3\0"}
-        assert _identity(paths[0]) not in _hints()
+        assert seen == {"before": {_identity(path) for path in paths[-2:]}, "header": b"SQLite format 3\0"}
+        assert len(fd_scans) == scans
     finally:
         for holder in holders:
             holder.close()

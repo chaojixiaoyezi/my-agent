@@ -12,11 +12,13 @@ from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 
 # SQLite unix VFS 的固定文件格式边界，不是等待或容量参数。
 _SQLITE_SHARED_FIRST, _SQLITE_SHARED_SIZE = 0x40000000 + 2, 510
-# 线程本地、非持有的 FD 号提示：键为库文件 (st_dev, st_ino)，值只是上次借读成功的描述符号整数；
+# 进程级、非持有的 FD 号提示：键为库文件 (st_dev, st_ino)，值只是上次借读成功的描述符号整数；
 # 从不 dup/关闭/持有该 FD，也不延长任何 FD 寿命，每次使用前都按 fstat→pread→fstat 重新核验身份。
-_HEADER_FD_HINTS = threading.local()
-# 每线程最多记住的库文件 FD 号提示条数；超出时淘汰最早写入的一条。
-_SQLITE_HEADER_FD_HINT_MAX_ENTRIES = 32
+# S3-2：原为线程本地；线程频繁生灭时新线程的提示必然落空、退回 /dev/fd 全量扫描（负载下约 31.6k 次 fstat/s）。
+_HEADER_FD_HINTS: dict[tuple[int, int], int] = {}
+_HEADER_FD_HINTS_LOCK = threading.Lock()
+# 进程内最多记住的库文件 FD 号提示条数；超出时淘汰最早写入的一条。
+_SQLITE_HEADER_FD_HINT_MAX_ENTRIES = 1024
 
 
 def _require_no_local_database_handles(db: Path) -> None:
@@ -88,21 +90,22 @@ def _borrowed_sqlite_header(descriptor: int, identity: tuple[int, int]) -> bytes
 def _opened_sqlite_header(db: Path) -> bytes:
     """仅在调用方持有 SQLite 连接时借读其 FD；不接管、不复制或关闭库描述符。
 
-    先试本线程上次命中的 FD 号（只是整数提示，核验同全量扫描）；未命中或身份不符再走原 /dev/fd 全量扫描。
+    先试本进程上次命中的 FD 号（只是整数提示，核验同全量扫描）；未命中或身份不符再走原 /dev/fd 全量扫描。
+    头内容从不缓存：命中提示也照样借读现盘字节。
     """
     expected = os.lstat(db)
     identity = expected.st_dev, expected.st_ino
     if not hasattr(os, "pread"):
         return b""
-    hints = getattr(_HEADER_FD_HINTS, "descriptors", None)
-    if hints is None:
-        hints = _HEADER_FD_HINTS.descriptors = {}
-    hinted = hints.pop(identity, None)
+    with _HEADER_FD_HINTS_LOCK:
+        hinted = _HEADER_FD_HINTS.get(identity)
     if hinted is not None:
         header = _borrowed_sqlite_header(hinted, identity)
         if header is not None:
-            hints[identity] = hinted
             return header
+        with _HEADER_FD_HINTS_LOCK:
+            if _HEADER_FD_HINTS.get(identity) == hinted:
+                del _HEADER_FD_HINTS[identity]
     try:
         # 只查本进程当前活 FD，不扫描历史目录；数据库的打开/关闭仍全由 SQLite 管理。
         with os.scandir("/dev/fd") as entries:
@@ -114,9 +117,11 @@ def _opened_sqlite_header(db: Path) -> bytes:
                 header = _borrowed_sqlite_header(descriptor, identity)
                 if header is None:
                     continue
-                while hints and len(hints) >= _SQLITE_HEADER_FD_HINT_MAX_ENTRIES:
-                    hints.pop(next(iter(hints)))
-                hints[identity] = descriptor
+                with _HEADER_FD_HINTS_LOCK:
+                    _HEADER_FD_HINTS.pop(identity, None)
+                    while _HEADER_FD_HINTS and len(_HEADER_FD_HINTS) >= _SQLITE_HEADER_FD_HINT_MAX_ENTRIES:
+                        _HEADER_FD_HINTS.pop(next(iter(_HEADER_FD_HINTS)))
+                    _HEADER_FD_HINTS[identity] = descriptor
                 return header
     except OSError:
         pass

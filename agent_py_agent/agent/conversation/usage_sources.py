@@ -22,6 +22,7 @@ from ..common.json_io import locked_json_path, write_private_json_file_atomic_un
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
 from .observation_index import _identity, _stat_identity
+from .session_list_index import _projection_ddl_current, _remember_projection_ddl
 from .store_io import safe_file_stem
 
 
@@ -124,6 +125,10 @@ class UsageSourceIndex:
         return {'directory': directory, 'archive': _stamp(self.directory / 'archive'),
                 'pending': _stamp(self.pending_directory)}
 
+    # LLM: 只在写者锁内由 write_connection 调用。连接级 PRAGMA 每条物理连接设一次；S3-2：同一 inode 的建表已在
+    #   本进程提交且 schema_version 未变时跳过全部 CREATE（与列表投影同一记忆，键带 kind 区分）。建表与
+    #   schema_version 读取在同一写事务内完成，提交成功后才记忆；换 inode、删库重建或他处改表都重新走原 DDL。
+    # 函数用途: 打开来源投影写连接并保证表结构存在。
     def _open(self):
         conn = connect_projection_sqlite(self.path, timeout=0.0)
         try:
@@ -131,13 +136,22 @@ class UsageSourceIndex:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=FULL')
             conn.execute('PRAGMA cache_size=-1024')
-            conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
-            conn.execute('CREATE TABLE IF NOT EXISTS sources(thread_id TEXT PRIMARY KEY,minimum REAL,maximum REAL,'
-                         'revision TEXT NOT NULL,complete INTEGER NOT NULL,epoch INTEGER NOT NULL)')
-            conn.execute('CREATE INDEX IF NOT EXISTS sources_window ON sources(maximum,thread_id)')
-            conn.execute('CREATE INDEX IF NOT EXISTS sources_incomplete ON sources(thread_id) WHERE complete=0')
-            conn.execute('CREATE INDEX IF NOT EXISTS sources_epoch ON sources(epoch,thread_id)')
-            conn.commit()
+            try:
+                info = self.path.lstat()
+                key = (str(self.path), info.st_dev, info.st_ino, 'usage_sources')
+            except OSError:
+                key = None
+            if not _projection_ddl_current(key, conn.execute('PRAGMA schema_version').fetchone()[0]):
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+                conn.execute('CREATE TABLE IF NOT EXISTS sources(thread_id TEXT PRIMARY KEY,minimum REAL,maximum REAL,'
+                             'revision TEXT NOT NULL,complete INTEGER NOT NULL,epoch INTEGER NOT NULL)')
+                conn.execute('CREATE INDEX IF NOT EXISTS sources_window ON sources(maximum,thread_id)')
+                conn.execute('CREATE INDEX IF NOT EXISTS sources_incomplete ON sources(thread_id) WHERE complete=0')
+                conn.execute('CREATE INDEX IF NOT EXISTS sources_epoch ON sources(epoch,thread_id)')
+                version = conn.execute('PRAGMA schema_version').fetchone()[0]
+                conn.commit()
+                _remember_projection_ddl(key, version)
             return conn
         except BaseException as error:
             try:
