@@ -252,16 +252,10 @@ def expire_quarantined_segments(segment_dir: Path, age_before: float | None, wri
     directory = segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME
     if age_before is None:
         return 0, 0
-    try:
-        with os.scandir(directory) as entries:
-            names = sorted(entry.name for entry in entries
-                           if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False))
-    except FileNotFoundError:
-        return 0, 0
+    names = _quarantine_page(directory)
     removed = removed_bytes = 0
-    for name in names[:STORAGE_LANE_SLICE_ENTRIES]:
-        day = segment_day(re.sub(r"\.q\d+\.jsonl$", ".jsonl", name))
-        if not segment_name_expired(day, age_before):
+    for name in names:
+        if not _quarantine_name_expired(name, age_before):
             continue
         path = directory / name
         size = os.stat(path, follow_symlinks=False).st_size
@@ -273,6 +267,32 @@ def expire_quarantined_segments(segment_dir: Path, age_before: float | None, wri
     if removed:
         write(partial(_sync_parent_directory, directory / names[0]))
     return removed, removed_bytes
+
+
+# 函数用途: 隔离目录里本维护命名的段名，排序后取一页；目录不存在时为空。
+def _quarantine_page(directory: Path) -> list[str]:
+    try:
+        with os.scandir(directory) as entries:
+            names = sorted(entry.name for entry in entries
+                           if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False))
+    except FileNotFoundError:
+        return []
+    return names[:STORAGE_LANE_SLICE_ENTRIES]
+
+
+# 函数用途: 隔离段名（可带 .qN 去重后缀）按段日期是否已整体落在保留期之外。
+def _quarantine_name_expired(name: str, age_before: float | None) -> bool:
+    return segment_name_expired(segment_day(re.sub(r"\.q\d+\.jsonl$", ".jsonl", name)), age_before)
+
+
+# LLM: 双轨审查 D-P1-7：通道预检用的只读判定，与 expire_quarantined_segments 同一页、同一命名与按龄规则；
+#   常规封存段删空后，到期的隔离段要靠它唤起执行步骤，否则再也不会按龄删除。
+# 函数用途: 隔离目录的当前一页里是否有已到期的段。
+def quarantined_segments_due(segment_dir: Path, age_before: float | None) -> bool:
+    if age_before is None:
+        return False
+    return any(_quarantine_name_expired(name, age_before)
+               for name in _quarantine_page(segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME))
 
 
 def _unlink_if_present(path: Path) -> None:

@@ -882,6 +882,13 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float, commit_transition
 # 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
 def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_transition=None, cursor=None) -> dict[str, Any]:
     try:
+        from ..local_storage.maintenance import local_events_deletion_veto
+        from ..memory_store.retention_scan import _load_policy
+
+        # 双轨审查 D-P1-1：日维护、transition 与配额续作都走这里；按执行时现读的策略否决（含按任务 hold）。
+        veto = local_events_deletion_veto(*_load_policy(Path(home.owner_retention_json)))
+        if veto is not None:
+            return {"executed": False, "reason": veto}
         databases, discovery_errors = _local_store_database_paths(home.owner_home_dir, include_event_files=True)
         if not databases:
             if discovery_errors:

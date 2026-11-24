@@ -39,6 +39,7 @@ from .event_segment_proofs import (
     EventSegmentCorrupt,
     expire_quarantined_segments,
     quarantine_segment,
+    quarantined_segments_due,
     read_segment_manifest,
     segment_day,
     segment_name_expired,
@@ -532,14 +533,11 @@ def _local_events_alignment_needed(conn):
     return not fts_rowid_aligned(conn)
 
 
-def _local_events_extra_work(db_path):
-    """预检只发现封存段责任，段尾读取留给执行步骤以免重复消耗预算。"""
-    conn = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.0)
-    try:
-        active = db_path.parent / 'events.jsonl'
-        return any(path != active for path in iter_event_jsonl_paths(active))
-    finally:
-        conn.close()
+def _local_events_extra_work(db_path, age_before=None):
+    """预检只发现封存段与到期隔离段的责任，段尾读取留给执行步骤以免重复消耗预算。"""
+    active = db_path.parent / 'events.jsonl'
+    return (any(path != active for path in iter_event_jsonl_paths(active))
+            or quarantined_segments_due(event_segments_dir(active), age_before))
 
 
 # LLM: 只驱动原冻结裁剪step；最多16拍，后续拍受累计JSONL字节和协作时间限制，首拍即使过期也推进。
@@ -643,6 +641,22 @@ def _local_events_retention(request):
     return _load_policy(Path(request.home.owner_retention_json))
 
 
+# LLM: 双轨审查 D-P1-1：本库事件行与封存段都不带任务身份，无法按任务排除；策略里有任何 legal hold（整 owner 或按任务）
+#   就整条不删。策略文件在但读不出或无效时 legal hold 不可知，同样不删；文件不存在时没有任何 hold，按条数保留照旧（S2-1 D-7）。
+#   存储通道与日维护/transition/配额续作两条执行入口都按执行时现读的策略调用它，不信闸门读到的旧结论。
+# 函数用途: 给出本 owner 策略对本库事件删除的否决原因；None 表示可删。
+def local_events_deletion_veto(policy, policy_error) -> str | None:
+    from ..memory_store.retention_models import MEMORY_RETENTION_POLICY_MISSING
+
+    if policy_error is not None and policy_error.error_code != MEMORY_RETENTION_POLICY_MISSING:
+        return "retention_not_safe"
+    if policy is not None and policy.legal_hold:
+        return "legal_hold"
+    if policy is not None and policy.legal_hold_task_ids:
+        return "legal_hold_task"
+    return None
+
+
 # LLM: owner发现器是唯一路径来源；空闲预检不构造Store，实际维护只沿LocalStore原_local_write写门。
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
@@ -666,8 +680,10 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
                "freed_bytes": 0, "backlog": 0, "skipped": {"vacuum_deferred": 0}, "errors": [],
                "cycle_generation": generation}
     policy, policy_error = _local_events_retention(request)
-    if request.legal_hold or (policy is not None and policy.legal_hold):
-        return {**receipt, "complete": True, "deferred_reason": "legal_hold"}
+    veto = "legal_hold" if request.legal_hold else local_events_deletion_veto(policy, policy_error)
+    if veto is not None:
+        # hold 期间本轮无事可做；策略读不出时不算完成，修好后本轮还要再来。
+        return {**receipt, "complete": veto != "retention_not_safe", "deferred_reason": veto}
     # S2-1（D-7）：按龄上限复用 audit_days；策略读不出或维护关闭时不按龄删除（按条数保留与逐段按量证明照旧）。
     age_before = (request.now - policy.audit_days * 86400.0
                   if policy is not None and policy_error is None and policy.maintenance_enabled
@@ -720,7 +736,7 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
         event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
         segment_work = False
         if snapshot is not None:
-            segment_work = _local_events_extra_work(db_path)
+            segment_work = _local_events_extra_work(db_path, age_before)
         vacuum = {"performed": False, "deferred_reason": "below_threshold"}
         vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
         if vacuum_work and snapshot[2][0] == 0:

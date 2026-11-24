@@ -269,3 +269,78 @@ def test_lane_without_a_readable_policy_keeps_count_only_retention(tmp_path):
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
     assert segment.exists() and not result["errors"]
+
+
+# 双轨审查 D-P1-7：常规封存段删空后只剩到期的隔离段，预检也要唤起执行步骤；否则隔离段永远不会按龄删除。
+def test_lane_expires_quarantined_segments_after_regular_segments_drain(tmp_path):
+    home = home_paths(tmp_path / "home")
+    store = LocalStore(home.owner_data_dir / "local_store" / "local.db", enable_fts=False)
+    created = time.mktime((2026, 11, 19, 12, 0, 0, 0, 0, 0))
+    # manifest 取首尾两行，坏行放在中间才会走按量证明并被隔离。
+    bad = _seal(store, "2026-11-19.jsonl", [_line("gone-a", created), b"{broken\n", _line("gone-b", created)])
+    assert maintenance._expire_event_segments(store, 64 * 1024)["quarantined_segments"] == 1
+    quarantine = event_segments_dir(store.events_path) / EVENT_SEGMENT_QUARANTINE_DIRNAME
+    assert not bad.exists() and (quarantine / bad.name).exists()
+    assert (quarantine / "2026-11-19.quarantine.json").exists()
+    _policy(home, audit_days=90)
+    now = created + 93 * _DAY_SECONDS
+    cursor = {}
+    for _ in range(8):
+        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now, cursor=cursor)))
+        cursor = result["cursor"]
+        if result["complete"]:
+            break
+    assert result["complete"] and not result["errors"]
+    # 段、manifest 与隔离记录一起按龄删除。
+    assert not any(quarantine.iterdir())
+
+
+# 双轨审查 D-P1-1：本库事件不带任务身份；策略里有按任务 legal hold 时，存储通道与日维护入口都整条不删（行与封存段）。
+def test_task_hold_vetoes_local_events_deletion_on_every_entry(tmp_path):
+    from agent_py_agent.agent.user_space.owner_maintenance import _maintain_local_store_events
+
+    home = home_paths(tmp_path / "home")
+    store = LocalStore(home.owner_data_dir / "local_store" / "local.db", enable_fts=False)
+    now = time.time()
+    old = now - 200 * _DAY_SECONDS
+    _insert(store, [(f"aged-{index}", old) for index in range(3)] + [("fresh", now)])
+    aged = _seal(store, "2020-01-01.jsonl", [_line("aged-x", "2020-01-01T00:00:00Z")], identity="")
+    proven = _seal(store, "2026-11-20.jsonl", [_line("gone-a", now), _line("gone-b", now)])
+    _policy(home, audit_days=90, legal_hold_task_ids=("task-held",))
+    held = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    assert held["complete"] and held["deferred_reason"] == "legal_hold_task"
+    assert _maintain_local_store_events(home, now=now) == {"executed": False, "reason": "legal_hold_task"}
+    with store._connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
+    assert aged.exists() and proven.exists()
+    # 解除按任务 hold 后同一份数据照常删除：否决不是过度阻塞。
+    _policy(home, audit_days=90)
+    assert _maintain_local_store_events(home, now=now)["executed"] and not proven.exists()
+    cursor = {}
+    for _ in range(8):
+        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now, cursor=cursor)))
+        cursor = result["cursor"]
+        if result["complete"]:
+            break
+    with store._connection() as conn:
+        assert [row[0] for row in conn.execute("SELECT event_id FROM events")] == ["fresh"]
+    assert not aged.exists()
+
+
+# 双轨审查 D-P1-1：策略文件在但读不出时 legal hold 不可知，两条入口都不删（含按量证明）；文件不存在时按条数保留照旧。
+def test_unreadable_policy_vetoes_local_events_deletion_but_a_missing_one_does_not(tmp_path):
+    from agent_py_agent.agent.user_space.owner_maintenance import _maintain_local_store_events
+
+    home = home_paths(tmp_path / "home")
+    store = LocalStore(home.owner_data_dir / "local_store" / "local.db", enable_fts=False)
+    now = time.time()
+    proven = _seal(store, "2026-11-20.jsonl", [_line("gone-a", now), _line("gone-b", now)])
+    home.owner_retention_json.parent.mkdir(parents=True, exist_ok=True)
+    home.owner_retention_json.write_text("{broken", encoding="utf-8")
+    refused = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    assert not refused["complete"] and refused["deferred_reason"] == "retention_not_safe"
+    assert _maintain_local_store_events(home, now=now) == {"executed": False, "reason": "retention_not_safe"}
+    assert proven.exists()
+    home.owner_retention_json.unlink()
+    result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    assert result.get("deferred_reason") != "retention_not_safe" and not proven.exists()
