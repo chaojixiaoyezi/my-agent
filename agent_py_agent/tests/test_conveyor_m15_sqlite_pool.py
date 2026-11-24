@@ -86,7 +86,8 @@ def test_reuses_one_sqlite_open_for_500_checkouts(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", observed_connect)
     with ThreadPoolExecutor(max_workers=1) as executor:
         executor.submit(checkouts).result()
-    assert len(opens) == 1
+    # S3-7 起空闲连接跨线程共享：构造索引时主线程打开的那条直接被工作线程复用，500 次借用最多再开一条。
+    assert len(opens) <= 1
 
 
 def test_readonly_supervision_defers_one_pending_row_in_fifty(tmp_path):
@@ -214,7 +215,8 @@ def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkey
 
 
 def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
-    # 保留高容量线程复用合同，默认较低的共用容量由 K01 饱和验证。
+    # 保留高容量复用合同，默认较低的共用容量由 K01 饱和验证。S3-7 起空闲连接跨线程共享：打开数不超过并发峰值，
+    #   即每个工作线程至多一条；留在空闲栈里的连接全部按空闲超时退役。
     workers = 128
     monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", workers)
     monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_DB_COUNT", workers)
@@ -247,10 +249,10 @@ def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
         results = [executor.submit(checkouts) for _ in range(workers)]
         for result in results:
             result.result(timeout=45)
-    assert len(opens) == workers
+    assert 1 <= len(opens) <= workers
     if (count := _database_fd_count(index.path)) is not None:
         assert 0 < count <= workers
-    assert sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS) == workers
+    assert sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS) == len(opens)
     if (count := _database_fd_count(index.path)) is not None:
         assert count == 0
 

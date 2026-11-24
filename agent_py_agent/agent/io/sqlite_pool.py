@@ -1,4 +1,4 @@
-"""按线程复用已核验的 SQLite 连接，由进程级登记表回收闲置连接，并为续租与控制面保留 FD 余量。"""
+"""跨线程复用已核验的 SQLite 连接，由进程级登记表回收闲置连接，并为续租与控制面保留 FD 余量。"""
 
 from __future__ import annotations
 
@@ -117,6 +117,8 @@ class _Entry:
     leased_since: float = field(default_factory=health_metrics.monotonic)
     capacity: _ConnectionTicket | None = None
     cache_kind: object = None
+    # S3-7：打开时的行/文本工厂，归还到共享空闲栈前恢复。
+    factories: tuple = (None, str)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -125,7 +127,8 @@ class _Registry:
         self.lock = threading.Lock()
         self.paths: WeakValueDictionary[Path, _PathState] = WeakValueDictionary()
         self.entries: dict[Path, set[_Entry]] = {}
-        self.local = threading.local()
+        # S3-7：每个 (库路径, 池种类) 一个跨线程共享的空闲栈（后进先出），只放已缓存、未借出的条目。
+        self.idle: dict[tuple, list[_Entry]] = {}
         self.next_retirement = float("-inf")
 
     def state(self, path: Path) -> _PathState:
@@ -135,14 +138,24 @@ class _Registry:
                 self.paths[path] = state = _PathState(path)
             return state
 
-    def cache(self) -> WeakValueDictionary:
-        if not hasattr(self.local, "entries"):
-            self.local.entries = WeakValueDictionary()
-        return self.local.entries
-
     def add(self, entry: _Entry) -> None:
         with self.lock:
             self.entries.setdefault(entry.state.path, set()).add(entry)
+
+    def push_idle(self, entry: _Entry) -> None:
+        with self.lock:
+            self.idle.setdefault((entry.state.path, entry.cache_kind), []).append(entry)
+
+    # 函数用途: 取该池种类最近归还的一条空闲条目；栈空返回 None（取到的条目仍须由调用方在条目锁下确认可借）。
+    def pop_idle(self, key: tuple) -> _Entry | None:
+        with self.lock:
+            stack = self.idle.get(key)
+            if not stack:
+                return None
+            entry = stack.pop()
+            if not stack:
+                del self.idle[key]
+            return entry
 
     def close(self, entry: _Entry) -> None:
         # 调用方已独占租期或已标记关闭。保留登记直到物理关闭完成。
@@ -161,6 +174,12 @@ class _Registry:
             group.remove(entry)
             if not group:
                 del self.entries[path]
+            key = path, entry.cache_kind
+            stack = self.idle.get(key)
+            if stack is not None and entry in stack:
+                stack.remove(entry)
+                if not stack:
+                    del self.idle[key]
 
     def retire_idle(self, now: float, *, from_checkout: bool = False) -> int:
         with self.lock:
@@ -1009,7 +1028,7 @@ def sqlite_health_snapshot() -> dict[str, object]:
 
 
 class PooledSqlite:
-    """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程及时回收。"""
+    """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程复用与及时回收。"""
 
     def __init__(self, path: Path, *, verify_open: Callable[[], sqlite3.Connection],
                  ensure_schema: Callable[[sqlite3.Connection], None]) -> None:
@@ -1080,7 +1099,8 @@ class PooledSqlite:
                 with state.lock:
                     if generation != state.generation:
                         raise sqlite3.OperationalError("SQLite pool generation changed during open")
-                    entry = _Entry(state, conn, identity, generation, capacity=capacity, cache_kind=self._cache_kind)
+                    entry = _Entry(state, conn, identity, generation, capacity=capacity, cache_kind=self._cache_kind,
+                                   factories=(conn.row_factory, conn.text_factory))
                     registry.add(entry)
                 return entry
             except BaseException:
@@ -1109,48 +1129,41 @@ class PooledSqlite:
         self._release(registry, entry, keep=False)
         return False
 
-    def _take_shared_idle(self, registry, state, local_entry):
-        with registry.lock:
-            peers = tuple(registry.entries.get(self.path, ()))
-        for entry in peers:
-            if (entry is not local_entry and entry.cache_kind == self._cache_kind
-                    and entry.capacity.cached and self._reuse(registry, state, entry)):
+    # 函数用途: 从共享空闲栈取一条可借的条目（后进先出）；不可复用的由 _reuse 关闭，继续取下一条。
+    def _take_idle(self, registry: _Registry, state: _PathState, key: tuple) -> _Entry | None:
+        while (entry := registry.pop_idle(key)) is not None:
+            if self._reuse(registry, state, entry):
                 return entry
         return None
 
-    def _open_or_share(self, registry, state, cache, key, entry):
+    # LLM: S3-7：先复用共享空闲栈里同种类的条目，栈空才新开；容量被拒时再看一次栈（打开尝试期间可能有人归还）。
+    #   新开的连接拿到缓存额度才会在归还时放回栈中，否则归还即关闭。
+    # 函数用途: 取得一条借出的条目，返回 (条目, 归还时是否放回空闲栈)。
+    def _open_or_share(self, registry: _Registry, state: _PathState, key: tuple) -> tuple[_Entry, bool]:
         from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-        if not sqlite_cache_has_room(self.path):
-            shared = self._take_shared_idle(registry, state, entry)
-            if shared is not None:
-                return shared, True
+        shared = self._take_idle(registry, state, key)
+        if shared is not None:
+            return shared, True
         try:
             fresh = self._open(registry, state)
         except RuntimeDatabaseDeferred as error:
             if error.reason in SQLITE_CONNECTION_CAPACITY_REASONS:
-                shared = self._take_shared_idle(registry, state, entry)
+                shared = self._take_idle(registry, state, key)
                 if shared is not None:
                     return shared, True
             raise
-        cacheable = (entry is None or entry.closed) and fresh.capacity.offer_cache()
-        if cacheable:
-            cache[key] = fresh
-        return fresh, cacheable
+        return fresh, fresh.capacity.offer_cache()
 
     def _acquire(self, registry: _Registry, state: _PathState) -> tuple[_Entry, bool]:
         from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-        cache = registry.cache()
         key = self.path, self._cache_kind
-        entry = cache.get(key)
-        if entry is not None and self._reuse(registry, state, entry):
-            return entry, True
         wait_key = self.path, capacity_class()
         queued_reason = _CAPACITY.waiter_refusal(wait_key)
         if queued_reason is None:
             try:
-                return self._open_or_share(registry, state, cache, key, entry)
+                return self._open_or_share(registry, state, key)
             except RuntimeDatabaseDeferred as error:
                 if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS:
                     raise
@@ -1163,7 +1176,7 @@ class PooledSqlite:
             while True:
                 sequence = _CAPACITY.progress()
                 try:
-                    return self._open_or_share(registry, state, cache, key, entry)
+                    return self._open_or_share(registry, state, key)
                 except RuntimeDatabaseDeferred as error:
                     remaining = deadline - _now()
                     if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS or remaining <= 0:
@@ -1171,6 +1184,8 @@ class PooledSqlite:
                     if not _CAPACITY.wait_for_progress((_progress_scope(self.path, error.reason), sequence), remaining):
                         raise
 
+    # LLM: 放回空闲栈与置“未借出”在同一把条目锁下完成：并发的代次失效要么先关掉它（这里看到代次变化就不放回），
+    #   要么在放回之后关掉它（关闭时从栈中摘除），栈里不会留下已关闭的条目。
     @staticmethod
     def _release(registry: _Registry, entry: _Entry, *, keep: bool) -> None:
         with entry.lock:
@@ -1178,10 +1193,32 @@ class PooledSqlite:
             entry.idle_since = _now()
             entry.closed = not keep or entry.generation != entry.state.current_generation()
             closed = entry.closed
+            if not closed:
+                registry.push_idle(entry)
         if closed:
             registry.close(entry)
         else:
             _CAPACITY.note_progress(entry.state.path)
+
+    # LLM: S3-7：放回跨线程共享的空闲栈之前，清掉上一个借用者可能留下的连接状态：
+    #   - 未结束的事务回滚；
+    #   - 行工厂与文本工厂恢复为打开时的值；
+    #   - 授权、进度与跟踪回调清空（池连接不得依赖打开时安装的回调）。
+    #   借用期间的游标已由 checkout 关闭。任何一步失败都不放回：调用方按 keep=False 物理关闭，关闭之后才归还额度。
+    # 函数用途: 把借出的连接复位成可以交给任意线程的状态；成功返回真。
+    @staticmethod
+    def _reset_for_reuse(entry: _Entry) -> bool:
+        db = entry.conn
+        try:
+            if db.in_transaction:
+                db.rollback()
+            db.row_factory, db.text_factory = entry.factories
+            db.set_authorizer(None)
+            db.set_progress_handler(None, 0)
+            db.set_trace_callback(None)
+            return not db.in_transaction
+        except sqlite3.Error:
+            return False
 
     @contextmanager
     def checkout(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1215,6 +1252,6 @@ class PooledSqlite:
                     self._validate_before_return(db, entry.identity)
                 if isinstance(db, TrackedSQLiteConnection):
                     db.close_lease_cursors()
-                keep = cacheable
+                keep = cacheable and self._reset_for_reuse(entry)
             finally:
                 self._release(registry, entry, keep=keep)

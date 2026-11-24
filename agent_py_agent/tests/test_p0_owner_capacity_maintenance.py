@@ -148,7 +148,7 @@ def test_single_worker_reuses_deduplicates_and_scope_shutdown(tmp_path, monkeypa
         assert oc.shutdown_owner_capacity_maintenance()
 
 
-def test_passive_checkpoint_only_above_existing_journal_limit(tmp_path):
+def test_passive_checkpoint_only_above_existing_journal_limit(tmp_path, monkeypatch):
     directory = tmp_path / "capacity"
     directory.mkdir(mode=0o700)
     projection = oc._capacity_index(directory)
@@ -157,23 +157,27 @@ def test_passive_checkpoint_only_above_existing_journal_limit(tmp_path):
         db.execute("PRAGMA wal_autocheckpoint=0")
         db.execute("CREATE TABLE checkpoint_test(value BLOB)")
     calls = []
-    with projection.connect() as db:
-        db.set_trace_callback(calls.append)
-    try:
+    connect = projection.connect
+
+    # S3-7：池连接归还时清空回调，下一个借用者不继承；每次借用各自挂上跟踪。
+    @contextmanager
+    def traced(*, write=False):
+        with connect(write=write) as db:
+            db.set_trace_callback(calls.append)
+            yield db
+
+    monkeypatch.setattr(projection, "connect", traced)
+    projection.checkpoint_oversized_wal()
+    assert not calls
+    with projection.committed() as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
+        with projection.connect(write=True) as db:
+            db.execute("INSERT INTO checkpoint_test VALUES (zeroblob(?))",
+                       (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES + 4096,))
         projection.checkpoint_oversized_wal()
-        assert not calls
-        with projection.committed() as reader:
-            reader.execute("BEGIN")
-            assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
-            with projection.connect(write=True) as db:
-                db.execute("INSERT INTO checkpoint_test VALUES (zeroblob(?))",
-                           (oc._OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES + 4096,))
-            projection.checkpoint_oversized_wal()
-            assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
-        assert calls.count("PRAGMA wal_checkpoint(PASSIVE)") == 1
-    finally:
-        with projection.connect() as db:
-            db.set_trace_callback(None)
+        assert reader.execute("SELECT COUNT(*) FROM checkpoint_test").fetchone() == (0,)
+    assert calls.count("PRAGMA wal_checkpoint(PASSIVE)") == 1
 
 
 def test_fork_does_not_inherit_worker_or_queued_owner(tmp_path):
