@@ -59,6 +59,9 @@ LANE_PROJECTION_BINDINGS = {
     "thread_index": LANE_BINDINGS["thread_index"],
     "task_call_telemetry": "observability.telemetry_ledger:maintain_tool_call_projection_lane",
 }
+# S2-2：删除判定只依赖本库事实（终态、时间、逐段证明）并自行读取保留策略、从不读 pin 的通道。
+#   它们只受 legal hold 与策略可读性约束，不受 pin 覆盖未完成的全局否决；未列出的通道照旧 fail-closed。
+LANE_OWN_STORE_PROOF_KINDS = frozenset({"runtime_history", "local_events"})
 
 # 压力只调整既有合格候选的通道次序，不缩短保留期。
 LANE_EVICTION_ORDER = (

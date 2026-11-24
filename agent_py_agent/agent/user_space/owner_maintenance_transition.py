@@ -37,6 +37,7 @@ def run_with_transition(home, now, transition, *, expected_policy_fingerprint=No
         _advance_local_fts_projection,
         _backfill_hung_runs,
         _cleanup_owner_runtime,
+        _lane_deletion_safe,
         _maintain_local_store_events,
         _maintenance_state_path,
         _partial_store_cursor,
@@ -103,7 +104,7 @@ def run_with_transition(home, now, transition, *, expected_policy_fingerprint=No
     backfill = _backfill_hung_runs(home, now=now, commit_transition=commit)
     local_events = (_maintain_local_store_events(home, now=now, commit_transition=commit,
                                                  cursor=_partial_store_cursor(header, "local_store_events_maintenance"))
-                    if _retention_deletion_safe(retention) else
+                    if _lane_deletion_safe("local_events", retention, home) else
                     {"executed": False, "reason": "legal_hold" if retention.legal_hold else "retention_refused"})
     effects = {"text_vector_cache_reclaimed": reclaimed, "text_vector_cache_reclaim_error": error,
                "indexes_compacted": [], "indexes_compact_failed": [],

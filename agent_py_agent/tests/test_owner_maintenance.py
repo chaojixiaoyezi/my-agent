@@ -744,8 +744,9 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
     called = []
 
     def resolve(kind, *, projection_only=False):
-        assert projection_only
-        assert kind in storage_lanes.LANE_PROJECTION_BINDINGS
+        # S2-2：本库自证的两条通道不受全局否决，以删除入口运行；其余删除通道只跑投影。
+        assert projection_only is (kind not in storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
+        assert kind in storage_lanes.LANE_PROJECTION_BINDINGS or kind in storage_lanes.LANE_OWN_STORE_PROOF_KINDS
         def lane(request):
             called.append(request.home)
             return {"cursor": {}, "complete": True, "items": 0, "bytes": 0}
@@ -762,7 +763,7 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
         assert report["errors"][0]["side_effects_unknown"] is True
         assert report["errors"][0]["next_action"]
     else:
-        assert len(called) == len(storage_lanes.LANE_PROJECTION_BINDINGS)
+        assert len(called) == len(storage_lanes.LANE_PROJECTION_BINDINGS) + len(storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
         assert all(value.owner_id == "local/main" and value.owner_home_dir == home.owner_home_dir
                    for value in called)
         assert not report["errors"]
@@ -804,7 +805,9 @@ def test_coordinator_projection_completion_survives_quota_continuation_and_new_d
     options = dict(now=200_000, coordinator=True, commit_transition=lambda operation: operation())
     unsafe = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     first = maintenance.run_owner_storage_maintenance_slice(home, {}, unsafe, **options)
-    assert {kind for kind, _ in calls} == set(storage_lanes.LANE_PROJECTION_BINDINGS)
+    # S2-2：全局否决下本库自证的两条通道仍以删除入口运行。
+    assert {kind for kind, _ in calls} == set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS
+    assert {kind for kind, projection in calls if not projection} == storage_lanes.LANE_OWN_STORE_PROOF_KINDS
     assert first["pending_kinds"] == [] and first["continuation_pending"]
     calls.clear()
     second = maintenance.run_owner_storage_maintenance_slice(home, {"storage_maintenance": first}, unsafe, **options)

@@ -87,12 +87,15 @@ def test_coordinator_without_commit_never_enters_lane(lane_home, monkeypatch):
 
 
 # 函数用途: 保留不安全时不进入lane，原配额动作仍按既有合同处理。
+#   S2-2：本库自证通道（runtime_history、local_events）不看全局闸门，策略文件本身可读、无 hold 时照常带删除运行，
+#   所以和投影通道一起出现在 fallback 里；其余通道仍不进入。
 @pytest.mark.parametrize('report', [_policy(applied=False), _policy(load_errors=['unavailable'])])
 def test_coordinator_unsafe_retention_never_enters_lane(lane_home, monkeypatch, report):
     _bind_lane(monkeypatch, lambda request: pytest.fail('unsafe retention entered lane'))
     state = _run(lane_home, retention=report, coordinator=True, commit_transition=lambda operation: operation())
     assert state['coordinator_lanes']['ran'] == []
-    assert set(state['coordinator_lanes']['fallback_kinds']) == set(storage_lanes.LANE_PROJECTION_BINDINGS)
+    assert set(state['coordinator_lanes']['fallback_kinds']) == (
+        set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
     assert not state['coordinator_lanes']['errors']
 
 

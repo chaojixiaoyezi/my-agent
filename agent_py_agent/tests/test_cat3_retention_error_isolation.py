@@ -100,14 +100,15 @@ def test_one_unsafe_error_closes_the_whole_deletion_gate(path_error):
 
 
 @pytest.mark.parametrize("coordinator", [False, True])
-@pytest.mark.parametrize("error_form", ["object", "dict", "unstructured", "policy"])
+@pytest.mark.parametrize("error_form", ["object", "dict", "unstructured", "policy", "candidates"])
 def test_storage_lanes_only_defer_unsafe_retention(tmp_path, monkeypatch, path_error, coordinator, error_form):
     home = ensure_my_agent_home(tmp_path / "home")
     error = {
         "object": path_error,
         "dict": path_error.to_dict(),
         "unstructured": "bad",
-        "policy": MemoryRetentionError(next(iter(_POLICY_LEVEL_ERROR_CODES)), path_error.path, "x"),
+        "policy": MemoryRetentionError("MEMORY_RETENTION_POLICY_INVALID", path_error.path, "x"),
+        "candidates": MemoryRetentionError("MEMORY_RETENTION_CANDIDATES_UNREADABLE", path_error.path, "x"),
     }[error_form]
     retention = SimpleNamespace(applied=True, legal_hold=False, load_errors=[error])
     called = []
@@ -126,7 +127,10 @@ def test_storage_lanes_only_defer_unsafe_retention(tmp_path, monkeypatch, path_e
     )
 
     safe = error_form in {"object", "dict"}
-    assert {request.kind for request in called} == (set(storage_lanes.LANE_BINDINGS) if safe else set(storage_lanes.LANE_PROJECTION_BINDINGS))
+    # S2-2：全局闸门不放行时，策略可读且无 legal hold 的"本库自证"通道仍照常运行。
+    own_store = storage_lanes.LANE_OWN_STORE_PROOF_KINDS if error_form in {"unstructured", "candidates"} else set()
+    assert {request.kind for request in called} == (
+        set(storage_lanes.LANE_BINDINGS) if safe else set(storage_lanes.LANE_PROJECTION_BINDINGS) | own_store)
     assert all(request.coordinator is (coordinator or request.kind == "global_indexes")
                and request.commit is transition for request in called)
     if coordinator:

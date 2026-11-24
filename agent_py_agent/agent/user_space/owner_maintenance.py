@@ -352,7 +352,7 @@ def run_owner_retention_if_due(
         run_closeout_backfill = _backfill_hung_runs(home, now=current)
         local_events = (_maintain_local_store_events(home, now=current,
                                                      cursor=_partial_store_cursor(previous, "local_store_events_maintenance"))
-                        if _retention_deletion_safe(retention) else
+                        if _lane_deletion_safe("local_events", retention, home) else
                         {"executed": False, "reason": "legal_hold" if retention.legal_hold else "retention_refused"})
         effects = {"text_vector_cache_reclaimed": dropped_cache_keys,
                    "derived_records_pruned": derived_prune,
@@ -772,6 +772,59 @@ def _retention_deletion_safe(retention) -> bool:
     return (bool(retention.applied) and not retention.legal_hold
             and not getattr(retention, "scan_partial", False)
             and _retention_errors_path_scoped(retention.load_errors))
+
+
+# 保留策略文件自身的错误：策略缺失、无效或读不了时，连 legal hold 都不可知。
+_POLICY_FILE_ERROR_CODES = _POLICY_LEVEL_ERROR_CODES - {"MEMORY_RETENTION_CANDIDATES_UNREADABLE"}
+
+
+# 函数用途: 基础 Home 的默认身份元数据可为空；只按原解析器的精确 local/main 路径补齐，显式冲突仍由身份检查拒绝。
+def _default_identity_home(home):
+    if isinstance(home, MyAgentHomePaths) and not home.owner_id:
+        from .owner_resolver import home_paths_with_owner, resolve_owner_home
+
+        default_owner = resolve_owner_home(home.root)
+        if home.owner_home_dir == default_owner.home_dir:
+            return home_paths_with_owner(home, default_owner)
+    return home
+
+
+# 函数用途: home 的 owner 身份是否规范且与其目录一致（local/<名> 或 providers/<p>/users|groups/<id>）。
+def _canonical_owner_home(home) -> bool:
+    owner_id = getattr(home, 'owner_id', '')
+    parts = Path(owner_id).parts
+    valid_identity = ((len(parts) == 2 and parts[0] == 'local')
+                      or (len(parts) == 4 and parts[0] == 'providers' and parts[2] in ('users', 'groups')))
+    return bool(valid_identity and owner_id and Path(home.owner_home_dir) == Path(home.root) / 'owners' / owner_id
+                and '..' not in Path(owner_id).parts and not Path(owner_id).is_absolute())
+
+
+# LLM: S2-2：只给 LANE_OWN_STORE_PROOF_KINDS 用。这些通道从本库事实证明可删、自读策略、从不读 pin，
+#   所以不受 pin 覆盖未完成（scan_partial）、路径级错误或候选账本错误的连坐；只要求 legal hold 已知为否。
+#   本闸门另外要求策略里没有任何按任务的 legal hold：这两条通道还不按任务排除行，有就整条不删（S2-6 细化）；
+#   并要求 home 的 owner 身份规范——它读的是该 home 下的策略，身份对不上就不知道读的是谁的策略。
+# 函数用途: 判断"本库自证"通道在全局闸门不放行时，这一拍能否删除。
+def _own_store_deletion_safe(retention, home) -> bool:
+    from ..memory_store.retention_scan import _load_policy
+
+    # 日维护与 transition 传入的是未补齐身份的基础 Home；与存储维护片同一补齐规则后再检查。
+    if retention.legal_hold or not _canonical_owner_home(_default_identity_home(home)):
+        return False
+    for error in retention.load_errors or ():
+        code = error.get("error_code") if isinstance(error, dict) else getattr(error, "error_code", None)
+        if code in _POLICY_FILE_ERROR_CODES:
+            return False
+    policy, error = _load_policy(Path(home.owner_retention_json))
+    return error is None and policy is not None and not policy.legal_hold and not policy.legal_hold_task_ids
+
+
+# 函数用途: 按通道声明的依赖选择删除闸门：全局闸门放行时照旧；不放行时只有"本库自证"通道看自己的闸门。
+def _lane_deletion_safe(kind: str, retention, home) -> bool:
+    from .storage_lanes import LANE_OWN_STORE_PROOF_KINDS
+
+    if _retention_deletion_safe(retention):
+        return True
+    return kind in LANE_OWN_STORE_PROOF_KINDS and _own_store_deletion_safe(retention, home)
 
 
 # LLM: 所有普通与transition维护写者共用此路径，不能另建epoch账本。
@@ -1245,17 +1298,22 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
                            continuation_pending=continuation)
 
     auxiliary = {}
-    if previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold'):
-        for key, operation in (
-            ('derived_records_pruned', lambda cursor: _prune_local_store_derived_records(home.owner_home_dir,
-                now=datetime.fromtimestamp(current, timezone.utc), commit_transition=commit_transition, cursor=cursor)),
-            ('local_store_events_maintenance', lambda cursor: _maintain_local_store_events(home, now=current,
-                commit_transition=commit_transition, cursor=cursor)),
-        ):
-            before = previous.get(key, {})
-            if before.get('partial') is True:
-                auxiliary[key] = operation(before.get('cursor'))
-        continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
+    applied = previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
+    # S2-2：本地事件按"本库自证"闸门续作；派生记录仍只认全局保留结论。
+    own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
+                                legal_hold=bool(previous.get('legal_hold', False)))
+    for key, allowed, operation in (
+        ('derived_records_pruned', lambda: applied, lambda cursor: _prune_local_store_derived_records(
+            home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
+            commit_transition=commit_transition, cursor=cursor)),
+        ('local_store_events_maintenance', lambda: applied or _own_store_deletion_safe(own_store, home),
+         lambda cursor: _maintain_local_store_events(home, now=current, commit_transition=commit_transition,
+                                                     cursor=cursor)),
+    ):
+        before = previous.get(key, {})
+        if before.get('partial') is True and allowed():
+            auxiliary[key] = operation(before.get('cursor'))
+    continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
 
     # 函数用途: 校验维护CAS前像并写入配额续扫后的维护状态。
     def finish():
@@ -1322,6 +1380,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     from .storage_lanes import (
         LANE_BINDINGS,
         LANE_EVICTION_ORDER,
+        LANE_OWN_STORE_PROOF_KINDS,
         LANE_PROJECTION_BINDINGS,
         STORAGE_LANE_SLICE_ENTRIES,
         StorageLaneBudget,
@@ -1369,12 +1428,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 state['continuation_pending'] = True
 
     # 基础Home的默认身份元数据可为空；只按原解析器的精确local/main路径补齐，显式冲突仍由下方门拒绝。
-    if isinstance(home, MyAgentHomePaths) and not home.owner_id:
-        from .owner_resolver import home_paths_with_owner, resolve_owner_home
-
-        default_owner = resolve_owner_home(home.root)
-        if home.owner_home_dir == default_owner.home_dir:
-            home = home_paths_with_owner(home, default_owner)
+    home = _default_identity_home(home)
 
     scan_limits = RetentionScanBudget.default(config)
     lane_ms = max(0.0, (scan_limits.deadline - time.monotonic()) * 1000)
@@ -1421,14 +1475,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             bounded = outer.capped(items=scan_limits.max_entries, size=scan_limits.max_bytes, ms=lane_ms)
             if bounded.exhausted():
                 return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
-            if kind.kind in projection_kinds:
-                owner_id = getattr(home, 'owner_id', '')
-                parts = Path(owner_id).parts
-                valid_identity = ((len(parts) == 2 and parts[0] == 'local')
-                                  or (len(parts) == 4 and parts[0] == 'providers' and parts[2] in ('users', 'groups')))
-                if (not valid_identity or not owner_id or Path(home.owner_home_dir) != Path(home.root) / 'owners' / owner_id
-                        or '..' in Path(owner_id).parts or Path(owner_id).is_absolute()):
-                    raise ValueError('CANONICAL_OWNER_SCOPE_REQUIRED')
+            if kind.kind in projection_kinds and not _canonical_owner_home(home):
+                raise ValueError('CANONICAL_OWNER_SCOPE_REQUIRED')
             projection = (resolve_storage_lane(kind.kind, projection_only=True)
                           if kind.kind in projection_kinds else None)
             probe = getattr(projection, 'maintenance_source_revision', None)
@@ -1445,7 +1493,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             # 已确认需要实际刷新才转入领域待办；预算/yield前未到达的check必须跨拍保持只检查身份。
             projection_check_only.discard(kind.kind)
             lane = (projection if kind.kind in projection_kinds and not retention_safe
-                    else resolve_storage_lane(kind.kind, projection_only=not retention_safe))
+                    else resolve_storage_lane(kind.kind, projection_only=not deletion_allowed(kind.kind)))
             if lane is None:
                 lane_fallbacks.append(kind.kind)
                 return preservation_receipt(kind, home, cursor, budget)
@@ -1477,6 +1525,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     original = previous.get('storage_maintenance', {})
     require_schema_generation(original)
     retention_safe = _retention_deletion_safe(retention)
+    # S2-2：全局闸门不放行时，"本库自证"通道按自己声明的依赖放行；legal hold 两边都拦。
+    own_store_safe = not retention_safe and _own_store_deletion_safe(retention, home)
+
+    def deletion_allowed(name):
+        return retention_safe or (own_store_safe and name in LANE_OWN_STORE_PROOF_KINDS)
+
     if coordinator or not retention_safe:
         state = run_storage_maintenance_slice(original, {})
         reconciliation = _deferred_quota_reconciliation(
@@ -1493,7 +1547,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if (coordinator and commit_transition is not None) or (not coordinator and state_locked):
             lane_adapters = {kind.kind: lane_adapter(kind, coordinator=coordinator, commit=commit_transition)
                              for kind in registry if kind.kind in LANE_BINDINGS
-                             and (retention_safe or kind.kind in projection_kinds)
+                             and (deletion_allowed(kind.kind) or kind.kind in projection_kinds)
                              and (kind.kind != 'global_indexes' or global_allowed)}
             # 同资格续片只恢复原待续集合（空集合也有意义）；删除证明首次完成才纳入尚未合格的领域。
             if original.get('continuation_pending') and isinstance(original.get('coordinator_lanes'), dict):
