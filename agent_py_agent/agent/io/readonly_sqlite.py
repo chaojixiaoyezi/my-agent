@@ -201,9 +201,7 @@ class ProjectionPermissionRepairRequired(PermissionError):
 
 
 class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
-    def _checkpoint_idle_writes(self):
-        # 只读租期只回滚、收游标，绝不能运行写端 checkpoint。
-        pass
+    """只读投影连接：租期归还只回滚、收游标（跟踪连接归还从不 checkpoint，S2-8）。"""
 
 
 class ProjectionReadUnavailableError(OSError):

@@ -31,7 +31,7 @@ from pathlib import Path
 from types import EllipsisType
 
 from ..contracts.optimization_contracts import require_schema_generation
-from ..io.sqlite_connection import TrackedSQLiteConnection
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
@@ -615,6 +615,9 @@ class RuntimeWriteFence:
             return None
         if re.fullmatch(r'PRAGMA\s+(?:auto_vacuum|freelist_count|page_count|page_size)\s*;?\s*', statement, re.I):
             return None
+        # 忙等是本连接的设置，不写库；维护片的 TRUNCATE 前后要临时改它（S2-8）。
+        if re.fullmatch(r'PRAGMA\s+busy_timeout\s*(?:=\s*\d+\s*)?;?\s*', statement, re.I):
+            return None
         # 页维护不改业务行，且 SQLite 要求在事务外执行；仍复核原连接代际。
         if re.fullmatch(r'(?:VACUUM|PRAGMA\s+wal_checkpoint\((?:PASSIVE|TRUNCATE)\))\s*;?\s*', statement, re.I):
             require_runtime_schema_generation(self._connection)
@@ -934,6 +937,8 @@ class RuntimeSchemaMixin:
                     conn.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.OperationalError:
                     pass
+                # S2-8：归还不再 checkpoint，WAL 回绕时截到上限，防止一次突发后长期占着高水位。
+                conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA foreign_keys=ON")
         except BaseException as error:
             _close_runtime_after_error(conn, error)

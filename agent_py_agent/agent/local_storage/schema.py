@@ -22,7 +22,7 @@ from ..common.global_write_commit import execute_global_write
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
-from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_probe import require_plain_sqlite_files
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
@@ -530,6 +530,8 @@ class LocalStoreSchemaMixin:
             except sqlite3.OperationalError as exc:
                 if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
                     raise
+            # S2-8：归还不再 checkpoint，WAL 回绕时截到上限。
+            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA foreign_keys=ON")
             if fresh or not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
@@ -661,6 +663,7 @@ class LocalStoreSchemaMixin:
             except sqlite3.OperationalError as exc:
                 if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
                     raise
+            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA foreign_keys=ON")
             _private_sqlite_files(self.db_path)
             return conn

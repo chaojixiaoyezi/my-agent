@@ -137,7 +137,7 @@ def foreign_return(store, mode, fillers):
 @pytest.mark.parametrize('mode', ['cached', 'nested', 'overflow'])
 def test_real_factory_foreign_return_releases_wal_writer_at_creator_scope_exit(tmp_path, monkeypatch, store_type, mode):
     foreign = []
-    for operation in ('close', 'rollback', 'close_lease_cursors', '_checkpoint_idle_writes', '_truncate_idle_wal'):
+    for operation in ('close', 'rollback', 'close_lease_cursors'):
         original = getattr(TrackedSQLiteConnection, operation)
         monkeypatch.setattr(TrackedSQLiteConnection, operation, observe_creator_only(original, operation, foreign))
     path = tmp_path / 'real-wal.db'

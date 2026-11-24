@@ -116,15 +116,14 @@ def test_managed_tool_call_uses_one_runtime_connection(tmp_path, runtime_connect
     assert settle == ["NORMAL"]
 
 
-def test_handler_runs_without_open_transaction_or_pending_wal_frames(tmp_path):
+def test_handler_runs_without_an_open_transaction(tmp_path):
     repo, attempt_id = _chain(tmp_path)
     store = ManagedOperationStore(repo)
     observed = {}
 
     def invoke():
-        wal = Path(f"{repo.db_path}-wal")
-        observed["wal_bytes"] = wal.stat().st_size if wal.exists() else 0
-        # 领取连接仍缓存在作用域内，但归还时已结束事务并截断 WAL：别的写者零等待即可拿到写锁。
+        # 领取连接仍缓存在作用域内，但归还时已结束事务：别的写者零等待即可拿到写锁，并看到已提交的 EXECUTING。
+        #   S2-8 起归还不再截断 WAL（检查点只由 SQLite 自动回绕与维护连接发起）；效果前的领取由 FULL 同步落盘。
         probe = sqlite3.connect(repo.db_path, timeout=0)
         try:
             probe.execute("BEGIN IMMEDIATE")
@@ -136,7 +135,7 @@ def test_handler_runs_without_open_transaction_or_pending_wal_frames(tmp_path):
         return _ok()
 
     assert execute_tool_operation(_execution_request(store, attempt_id, "op-handler", invoke)).ok
-    assert observed == {"wal_bytes": 0, "status": "EXECUTING"}
+    assert observed == {"status": "EXECUTING"}
     assert _operation_status(repo.db_path, "op-handler") == "SUCCEEDED"
 
 

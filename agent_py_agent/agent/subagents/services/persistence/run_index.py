@@ -85,9 +85,7 @@ class CandidatePage:
 
 
 class _RunIndexConnection(TrackedSQLiteConnection):
-    def _checkpoint_idle_writes(self) -> None:
-        # 池中的连接保留 SQLite 自身的检查点策略，归还只结束本次借用的游标。
-        pass
+    """池中的连接保留 SQLite 自身的检查点策略，归还只结束本次借用的游标。"""
 
 
 class _RunIndexPool(PooledSqlite):

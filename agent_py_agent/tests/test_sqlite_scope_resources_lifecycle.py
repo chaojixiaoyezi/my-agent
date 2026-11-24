@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -137,13 +138,17 @@ def _nested_borrows(borrow, path):
         assert len({id(outer), id(inner), id(deeper)}) == 3
 
 
-def test_cursor_ddl_survives_database_only_rename_after_return(tmp_path):
+def test_cursor_ddl_survives_a_rename_with_its_sidecars_after_return(tmp_path):
     source = tmp_path / "source.db"
     destination = tmp_path / "destination.db"
     with sqlite_connection_scope(True):
         with scoped_connection(source, False, lambda: sqlite3.connect(source, factory=TrackedSQLiteConnection)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.cursor().execute("CREATE TABLE ddl_only(value TEXT)")
-        source.replace(destination)
+        # S2-8：归还不再 checkpoint，已提交的帧可以还在 WAL 里；主文件不保证独立，搬库必须连同 -wal/-shm 一起
+        #   （生产的换库路径见 salvage 的四文件复制与候选 TRUNCATE、retire_projection 的三文件改名）。
+        assert Path(f"{source}-wal").stat().st_size > 0
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{source}{suffix}").replace(f"{destination}{suffix}")
         with scoped_connection(destination, False, lambda: sqlite3.connect(destination, factory=TrackedSQLiteConnection)) as fresh:
             assert fresh.execute("SELECT 1 FROM sqlite_master WHERE name='ddl_only'").fetchone()

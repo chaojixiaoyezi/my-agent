@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..common import json_io
+from ..observability import health_metrics
 
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 _CONNECTIONS = threading.local()
@@ -346,7 +347,8 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
             raise RuntimeDatabaseDeferred("connection_generation_conflict")
         return conn
     record = dict(conn=conn, path=_path(path), guard=guard, pid=os.getpid(),
-                  thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity, readonly=readonly)
+                  thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity, readonly=readonly,
+                  leased_since=None if idle else health_metrics.monotonic())
     by_id[id(conn)] = record
     by_path.setdefault(record["path"], {})[id(conn)] = record
     # 线程退出不是物理关闭证明，未确认的连接及容量保留。
@@ -363,6 +365,9 @@ def offer_runtime_connection_cache(conn) -> bool:
 def mark_runtime_connection_idle(conn, idle, detach=None):
     record = _records()[0].get(id(conn))
     if record is not None:
+        if record["idle"] != idle:
+            # S2-8：借出起点供健康快照报最老租期（WAL 回绕被长读者挡住时的诊断）。
+            record["leased_since"] = None if idle else health_metrics.monotonic()
         record["idle"] = idle
         if detach is not None:
             record["detach"] = detach

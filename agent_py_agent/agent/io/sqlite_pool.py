@@ -780,7 +780,7 @@ def _wait_label(wait_key) -> str:
 #   reserved 取容量账本（准入实际看到的占用，含池外受管连接与尚未打开的预约），按车道细分；
 #   in_use / idle 合并池内条目与 runtime 受管连接（同一连接只计一次），idle 只算“已缓存且未借出”；
 #   池内已标记关闭、物理关闭尚未完成的单列为 closing，不冒充空闲；queued 按准入等待键（库路径, 车道）汇总。
-#   最久借出时长是池内连接上读事务年龄的上界（借出期间可能持有读快照），池外连接不在此列。
+#   最久借出时长是读事务年龄的上界（借出期间可能持有读快照）：池内按条目借出起点，池外受管连接按登记的借出起点（S2-8）。
 # 函数用途: 返回 /status 每次可读的 SQLite 轻快照：账本计数与每库预约、在用、空闲、关闭中、排队和最久借出秒数。
 def sqlite_health_snapshot() -> dict[str, object]:
     from ..runtime_db import recovery_guard
@@ -788,7 +788,7 @@ def sqlite_health_snapshot() -> dict[str, object]:
     now = health_metrics.monotonic()
     pid = os.getpid()
     with recovery_guard._HELD_LOCK:
-        guarded = [(id(record["conn"]), str(record["path"]), bool(record["idle"]))
+        guarded = [(id(record["conn"]), str(record["path"]), bool(record["idle"]), record.get("leased_since"))
                    for (owner, _), record in recovery_guard._HELD_CONNECTIONS.items() if owner == pid]
     registry = _REGISTRY
     with registry.lock:
@@ -816,10 +816,13 @@ def sqlite_health_snapshot() -> dict[str, object]:
             row["oldest_lease_seconds"] = max(row["oldest_lease_seconds"], round(max(0.0, now - since), 3))
         else:
             row["idle"] += 1
-    for conn_id, path, idle in guarded:
+    for conn_id, path, idle, since in guarded:
         if conn_id not in seen:
             seen.add(conn_id)
-            row_for(path)["idle" if idle else "in_use"] += 1
+            row = row_for(path)
+            row["idle" if idle else "in_use"] += 1
+            if not idle and since is not None:
+                row["oldest_lease_seconds"] = max(row["oldest_lease_seconds"], round(max(0.0, now - since), 3))
     for path, lane, count in reserved:
         row = row_for(path)
         row["reserved"] += count

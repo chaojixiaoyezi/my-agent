@@ -277,7 +277,13 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
                         conn.commit()
                     busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                     if not busy and frames == copied:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                        # S2-8：等读者的 TRUNCATE 会挡住同库所有写者；零忙等，读者在就留给下一片。
+                        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                        conn.execute("PRAGMA busy_timeout=0").fetchall()
+                        try:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                        finally:
+                            conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                 after = _local_store_vacuum_state(conn)
                 if ((after[0] == 2 and after[1] >= LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT)
                         or _local_store_checkpoint_pending(db_path, after)):

@@ -36,10 +36,6 @@ class ObservedConnection(TrackedSQLiteConnection):
         if not foreign_call('close_lease_cursors'):
             super().close_lease_cursors()
 
-    def _checkpoint_idle_writes(self):
-        if not foreign_call('checkpoint'):
-            super()._checkpoint_idle_writes()
-
     def close(self):
         if not foreign_call('close'):
             super().close()

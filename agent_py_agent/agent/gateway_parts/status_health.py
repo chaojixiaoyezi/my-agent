@@ -12,6 +12,7 @@ import threading
 from collections import deque
 
 from ..io import sqlite_pool
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..observability import gc_pause_meter, health_metrics
 from .loop_health import loop_health
 from .read_views import ReadView
@@ -87,7 +88,9 @@ def _sample() -> tuple[dict, str]:
                 "by_kind": dict(fds.get("by_kind") or {}), "trend": _fd_trend(total)},
         "sqlite_connections": {"total": budget["sqlite"]["total"],
                                "top": {_label(path): counts for path, counts in busiest[:HEALTH_SQLITE_TOP_COUNT]}},
-        "wal_bytes_top": [{"db": _label(path), "bytes": size} for size, path in wal[:HEALTH_WAL_TOP_COUNT]],
+        # 超过回绕截断上限说明 WAL 长时间没能回绕（常见于长读者）；同库最老借出见 sqlite.top 的 oldest_lease_seconds。
+        "wal_bytes_top": [{"db": _label(path), "bytes": size, "alarm": size > SQLITE_JOURNAL_SIZE_LIMIT_BYTES}
+                          for size, path in wal[:HEALTH_WAL_TOP_COUNT]],
     }, "complete"
 
 
