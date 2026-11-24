@@ -86,11 +86,13 @@ def test_live_descriptor_hint_skips_dev_fd_scan(tmp_path, fd_scans):
     with closing(sqlite3.connect(db)) as holder:
         holder.execute("SELECT count(*) FROM t").fetchone()
         _connect_and_close(db)
-        assert len(fd_scans) == 1
+        # S3-2b：新连接先试打开前取得的最低空闲 FD 号附近，第一次通常也不用全扫。
+        first = len(fd_scans)
+        assert first <= 1
         for _ in range(5):
             _connect_and_close(db)
         # 同 inode 上仍有活连接时 FD 号稳定：之后的连接都由提示核验命中，不再逐个 fstat /dev/fd。
-        assert len(fd_scans) == 1
+        assert len(fd_scans) == first
         assert _identity(db) in _hints()
 
 

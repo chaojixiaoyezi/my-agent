@@ -19,6 +19,8 @@ _HEADER_FD_HINTS: dict[tuple[int, int], int] = {}
 _HEADER_FD_HINTS_LOCK = threading.Lock()
 # 进程内最多记住的库文件 FD 号提示条数；超出时淘汰最早写入的一条。
 _SQLITE_HEADER_FD_HINT_MAX_ENTRIES = 1024
+# S3-2b：新连接的库 FD 候选窗口，从连接打开前的最低空闲 FD 号起往后试几个（并发线程同时开 FD 会把它往后挤）。
+_SQLITE_HEADER_NEAR_PROBE_COUNT = 8
 
 
 def _require_no_local_database_handles(db: Path) -> None:
@@ -74,6 +76,28 @@ def sqlite_readonly_probe_uri(db: Path) -> str:
     return Path(db).absolute().as_uri() + "?mode=ro"
 
 
+# LLM: S3-2b：SQLite 打开库文件时按 POSIX 拿最低空闲 FD 号，所以新连接的库 FD 通常就是连接前的最低空闲号
+#   （其他线程同时开 FD 时往后挪几位）。取号时只开关 /dev/null，不碰任何 SQLite 文件；结果只是候选，借读照样核 inode。
+# 函数用途: 返回此刻最低的空闲 FD 号；取不到时返回 None。
+def lowest_free_descriptor() -> int | None:
+    if os.name == "nt":
+        return None
+    try:
+        descriptor = os.open(os.devnull, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    os.close(descriptor)
+    return descriptor
+
+
+def _remember_header_fd(identity: tuple[int, int], descriptor: int) -> None:
+    with _HEADER_FD_HINTS_LOCK:
+        _HEADER_FD_HINTS.pop(identity, None)
+        while _HEADER_FD_HINTS and len(_HEADER_FD_HINTS) >= _SQLITE_HEADER_FD_HINT_MAX_ENTRIES:
+            _HEADER_FD_HINTS.pop(next(iter(_HEADER_FD_HINTS)))
+        _HEADER_FD_HINTS[identity] = descriptor
+
+
 # 函数用途: 借读一个现有 FD 的库头；读前读后 fstat 都必须仍是同一 inode，FD 被关闭或复用则放弃。
 def _borrowed_sqlite_header(descriptor: int, identity: tuple[int, int]) -> bytes | None:
     try:
@@ -87,10 +111,11 @@ def _borrowed_sqlite_header(descriptor: int, identity: tuple[int, int]) -> bytes
     return header if (after.st_dev, after.st_ino) == identity else None
 
 
-def _opened_sqlite_header(db: Path) -> bytes:
+def _opened_sqlite_header(db: Path, *, near: int | None = None) -> bytes:
     """仅在调用方持有 SQLite 连接时借读其 FD；不接管、不复制或关闭库描述符。
 
-    先试本进程上次命中的 FD 号（只是整数提示，核验同全量扫描）；未命中或身份不符再走原 /dev/fd 全量扫描。
+    先试本进程上次命中的 FD 号（只是整数提示，核验同全量扫描）；再试调用方在打开连接前取得的最低空闲 FD 号
+    起的一小段（near，新连接的库 FD 通常落在这里）；都未命中再走原 /dev/fd 全量扫描。
     头内容从不缓存：命中提示也照样借读现盘字节。
     """
     expected = os.lstat(db)
@@ -106,6 +131,12 @@ def _opened_sqlite_header(db: Path) -> bytes:
         with _HEADER_FD_HINTS_LOCK:
             if _HEADER_FD_HINTS.get(identity) == hinted:
                 del _HEADER_FD_HINTS[identity]
+    if near is not None:
+        for descriptor in range(near, near + _SQLITE_HEADER_NEAR_PROBE_COUNT):
+            header = _borrowed_sqlite_header(descriptor, identity)
+            if header is not None:
+                _remember_header_fd(identity, descriptor)
+                return header
     try:
         # 只查本进程当前活 FD，不扫描历史目录；数据库的打开/关闭仍全由 SQLite 管理。
         with os.scandir("/dev/fd") as entries:
@@ -117,11 +148,7 @@ def _opened_sqlite_header(db: Path) -> bytes:
                 header = _borrowed_sqlite_header(descriptor, identity)
                 if header is None:
                     continue
-                with _HEADER_FD_HINTS_LOCK:
-                    _HEADER_FD_HINTS.pop(identity, None)
-                    while _HEADER_FD_HINTS and len(_HEADER_FD_HINTS) >= _SQLITE_HEADER_FD_HINT_MAX_ENTRIES:
-                        _HEADER_FD_HINTS.pop(next(iter(_HEADER_FD_HINTS)))
-                    _HEADER_FD_HINTS[identity] = descriptor
+                _remember_header_fd(identity, descriptor)
                 return header
     except OSError:
         pass

@@ -103,7 +103,7 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     return cold, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
 
 
-def _is_cold_wal(path: Path, size: int) -> bool:
+def _is_cold_wal(path: Path, size: int, *, near: int | None = None) -> bool:
     """借 SQLite 已打开的句柄读格式头。POSIX 上另开再关同 inode 会影响其它连接的锁。"""
     from .sqlite_probe import _opened_sqlite_header
 
@@ -111,7 +111,7 @@ def _is_cold_wal(path: Path, size: int) -> bool:
         with path.open("rb") as reader:
             header = reader.read(20)
     else:
-        header = _opened_sqlite_header(path)
+        header = _opened_sqlite_header(path, near=near)
     if not header and size:
         raise BlockingIOError(errno.EAGAIN, "readonly SQLite journal format could not be observed")
     return header[:16] == b"SQLite format 3\x00" and header[18:20] == b"\x02\x02"
@@ -331,10 +331,13 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 options = {"cached_statements": 0} if stable_wal_snapshot else {}
                 if generation is not None and generation[0]:
                     # 无侧车时先无 SQL 地核实日志格式。冷 WAL 可保留此连接，回滚日志须由 SQLite 原生协调。
+                    from .sqlite_probe import lowest_free_descriptor
+
+                    near = lowest_free_descriptor()
                     probe = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=budget,
                                             factory=_ProjectionSQLiteConnection, **options)
                     try:
-                        cold_wal = _is_cold_wal(path, generation[1][2])
+                        cold_wal = _is_cold_wal(path, generation[1][2], near=near)
                         if cold_wal:
                             immutable_version.append(generation[1])
                         verify_read()

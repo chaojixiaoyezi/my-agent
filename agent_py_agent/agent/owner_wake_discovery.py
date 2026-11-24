@@ -61,7 +61,11 @@ from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy,
 from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
 from .io.sqlite_pool import open_budgeted_sqlite
-from .io.sqlite_probe import _opened_sqlite_header, sqlite_readonly_probe_uri
+from .io.sqlite_probe import (
+    _opened_sqlite_header,
+    lowest_free_descriptor,
+    sqlite_readonly_probe_uri,
+)
 from .local_storage.owner_read_index import (
     OwnerReadIndex,
     acknowledge_pending_projection_changes,
@@ -1366,8 +1370,9 @@ def _quiescent_probe_connection(owner_home: Path) -> Iterator[sqlite3.Connection
     address = sqlite_readonly_probe_uri(db_path)
     if not has_wal and not shm.exists():
         # 兼容冷 WAL 零旁文件合同：只借 SQLite 已管理的 FD 读头，DELETE 库仍保留正常读锁。
+        near = lowest_free_descriptor()
         with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)):
-            cold_wal = _opened_sqlite_header(db_path)[18:20] == b"\x02\x02"
+            cold_wal = _opened_sqlite_header(db_path, near=near)[18:20] == b"\x02\x02"
         if cold_wal and not wal.exists() and not shm.exists():
             address += "&immutable=1"
     with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)) as conn:

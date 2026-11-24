@@ -441,9 +441,10 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5):
 
     POSIX不能为此另开关DB FD（会释放同进程SQLite record locks）；Windows句柄锁无此限制。
     """
-    from .sqlite_probe import _opened_sqlite_header
+    from .sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
 
     path = Path(path).absolute()
+    near = lowest_free_descriptor()
     conn = sqlite3.connect(path.as_uri() + ('?mode=ro' if read_only else '?mode=rw'), uri=True, timeout=timeout)
     try:
         info = path.lstat()
@@ -454,7 +455,7 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5):
                 with path.open('rb') as reader:
                     header = reader.read(16)
             else:
-                header = _opened_sqlite_header(path)
+                header = _opened_sqlite_header(path, near=near)
             if not header:
                 raise RuntimeDatabaseDeferred('sqlite_projection_header_probe_unavailable')
             if header[:16] != b'SQLite format 3\0':
