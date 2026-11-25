@@ -179,26 +179,36 @@ class Subscription:
             return result
 
     # LLM: Wait outside hub locks; stop checks and lazy imports are also unlocked.
+    #   S5-2a：停止事件可订阅唤醒（subscribe_wake，如 WakeableEvent、宿主停机事件）时，等待期间把本订阅的唤醒事件挂到
+    #   停止上，停止置位即唤醒、按整段剩余时间等待，不再每 20 ms 轮询一次；返回前退订。普通 threading.Event 仍按原
+    #   轮询间隔复查停止。停止的唤醒只置位本订阅事件，循环顶部先判停止，因此仍返回 False。
     # 函数用途: 等待通知或超时，并在收到停止信号时及时退出。
     def wait(self, timeout: float | None, stop=None) -> bool:
         deadline = None if timeout is None else time.monotonic() + _seconds(timeout)
-        quantum = _wait_quantum(self._hub.fallback_poll_seconds) if stop is not None else None
-        while True:
-            if stop is not None and stop.is_set():
-                return False
-            with self._lock:
-                if self._closed and self._gap is None:
+        subscribe = getattr(stop, "subscribe_wake", None) if stop is not None else None
+        unsubscribe = subscribe(self._event.set) if callable(subscribe) else None
+        try:
+            quantum = (_wait_quantum(self._hub.fallback_poll_seconds)
+                       if stop is not None and unsubscribe is None else None)
+            while True:
+                if stop is not None and stop.is_set():
                     return False
-                if (self._gap is not None or self._event.is_set()
-                        or (self._state is not None and self._cursor < self._state.last_seq)):
-                    return True
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return False
-            interval = remaining
-            if quantum is not None:
-                interval = quantum if remaining is None else min(quantum, remaining)
-            self._event.wait(interval)
+                with self._lock:
+                    if self._closed and self._gap is None:
+                        return False
+                    if (self._gap is not None or self._event.is_set()
+                            or (self._state is not None and self._cursor < self._state.last_seq)):
+                        return True
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                interval = remaining
+                if quantum is not None:
+                    interval = quantum if remaining is None else min(quantum, remaining)
+                self._event.wait(interval)
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
 
     # LLM: Detach idempotently and wake waiters without invoking consumers.
     # 函数用途: 关闭订阅、释放主题名额，并唤醒正在等待的线程。

@@ -34,6 +34,7 @@ from ..agent.common.fast_dataclass import fast_frozen, fast_replace
 from ..agent.common.fast_time import utc_now_iso
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
 from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout
+from ..agent.concurrency.wake_event import WakeableEvent
 from ..agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -964,10 +965,11 @@ def _maintain_gateway_history_repairs() -> None:
 #   直接调 tick 的用例不启动车道，维护段仍在 tick 内按原顺序内联。
 # 类用途: 派发者维护段的独立车道：启动后接管维护段，随派发循环停止有界回收。
 class _DispatcherMaintenanceLanes:
+    # LLM: S5-2a：停止事件可订阅唤醒，车道在事件中心信号上等待时停止即醒，不再每 20 ms 轮询它。
     # 函数用途: 绑定派发者；车道线程在 start 时才创建。
     def __init__(self, dispatcher: _RequestDispatcher) -> None:
         self._dispatcher = dispatcher
-        self._stop = threading.Event()
+        self._stop = WakeableEvent()
         self._threads: tuple[threading.Thread, ...] = ()
         self._history_wake = threading.Event()
         self._ready_wake = threading.Event()

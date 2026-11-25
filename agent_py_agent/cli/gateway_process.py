@@ -621,6 +621,9 @@ class _GatewayHostStop(threading.Event):
 
         return unsubscribe
 
+    # S5-2a：事件中心等待按 subscribe_wake 协议订阅停止唤醒（与 WakeableEvent 同语义），派发循环在信号上等待时停机即醒。
+    subscribe_wake = subscribe_dispatch_stop
+
     def set(self) -> None:
         with self._dispatch_stop_lock:
             super().set()

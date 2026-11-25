@@ -9,6 +9,7 @@ from collections.abc import Mapping
 
 from ..common.fd_wait import fd_ready
 from ..concurrency import DurableDaemonThreadPoolExecutor
+from ..concurrency.wake_event import WakeableEvent
 from ..conversation.business_access import BusinessError
 from ..plugin_host.errors import HostAPIError
 from .http_lanes import _CancellableWorkQueue
@@ -23,11 +24,11 @@ class NativeStreamStopped(Exception):
 # LLM: 票据从handler预留到writer退出一直占位，关闭socket与释放额度分开。
 # 类用途: 保存一个owner的预留额度、停止事件及移交后的连接。
 class StreamTicket:
-    # LLM: 创建时尚未移交fd；池锁不跨票据锁或套接字操作。
+    # LLM: 创建时尚未移交fd；池锁不跨票据锁或套接字操作。S5-2a：停止事件可订阅唤醒，事件中心等待据此醒来，不再轮询它。
     # 函数用途: 建立一次流预留的生命周期。
     def __init__(self, pool, owner_key):
         self.owner_key = owner_key
-        self.stop_event = threading.Event()
+        self.stop_event = WakeableEvent()
         self._pool = pool
         self._lock = threading.Lock()
         self._sock = None
