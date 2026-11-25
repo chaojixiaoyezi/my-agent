@@ -306,7 +306,16 @@ def capacity_class() -> str:
 #   - 定向唤醒：等待者按被拒原因登记。每库上限只等同库的归还，进程级与 FD 原因等任意归还。
 #     归还只唤醒这两类相关的等待者，不再 notify_all 所有队头。
 #   - 不按库拆计数锁：CPython 没有原子 CAS，进程级计数每次预约都要加锁，按库再拆一把锁只会多加一次锁。
+#   - S3 复审 D-P1-3：入睡前的"尝试之后有没有进展"也按范围判断。每库原因只看该库所在格的进展序号，不再看全局序号：
+#     否则多库高频归还时，尝试与入睡之间几乎总有别的库归还，队头每次都不睡，空转着反复抢这把锁直到等待上限。
 _ANY_DATABASE = None
+# 按库进展序号的分格数（个）：固定大小，不随库的数量增长；不同库落在同一格只会多一次无害的重试。
+_PROGRESS_STRIPES_COUNT = 1024
+
+
+# 函数用途: 库在按库进展序号里的格号（在锁外算好再进锁）。
+def _progress_stripe(database) -> int:
+    return hash(database) % _PROGRESS_STRIPES_COUNT
 
 
 class _CapacityLedger:
@@ -314,6 +323,7 @@ class _CapacityLedger:
         self.lock = threading.Lock()
         self.sampling = threading.Lock()
         self.sequence = 0
+        self.db_sequences = [0] * _PROGRESS_STRIPES_COUNT
         self.wakeups = {}
         self.cached = Counter()
         self.waiters = {}
@@ -435,28 +445,41 @@ class _CapacityLedger:
 
     # 函数用途: 记一次与 database 相关的进展（池归还空闲连接、取消或中断），只唤醒相关等待者。
     def note_progress(self, database):
+        stripe = _progress_stripe(database)
         with self.lock:
             self.sequence += 1
+            self.db_sequences[stripe] += 1
             self._wake(database)
 
-    def progress(self):
+    # 函数用途: 尝试前的进展快照：(全局序号, database 所在格的序号)。
+    def progress(self, database=_ANY_DATABASE):
+        stripe = _progress_stripe(database)
         with self.lock:
-            return self.sequence
+            return self.sequence, self.db_sequences[stripe]
 
-    # LLM: previous 为 (库, 尝试前的序号)。库为 _ANY_DATABASE 时，任意归还都唤醒（进程级与 FD 原因）；否则只等该库的归还或进展通知。
-    #   入睡前序号已经变过（尝试与入睡之间有任意归还）就立即返回真，由调用方重试，不会漏掉唤醒。
+    # LLM: previous 为 (库, 尝试前的 progress(库) 快照)。库为 _ANY_DATABASE 时看全局序号，任意归还都算进展（进程级与 FD
+    #   原因）；否则只看该库所在格的序号，只有该库（或同格的库）的归还与进展通知才算。入睡前已经有相关进展就立即返回真，
+    #   由调用方重试，不会漏掉唤醒。
     # 函数用途: 等到 previous 之后的相关进展；返回是否有进展（超时为假）。
     def wait_for_progress(self, previous, timeout):
-        database, sequence = previous
+        database, (sequence, db_sequence) = previous
+        if database is _ANY_DATABASE:
+            def moved():
+                return self.sequence != sequence
+        else:
+            stripe = _progress_stripe(database)
+
+            def moved():
+                return self.db_sequences[stripe] != db_sequence
         with self.lock:
-            if self.sequence != sequence:
+            if moved():
                 return True
             slot = self.wakeups.get(database)
             if slot is None:
                 slot = self.wakeups[database] = [threading.Condition(self.lock), 0]
             slot[1] += 1
             try:
-                return slot[0].wait_for(lambda: self.sequence != sequence, timeout=timeout)
+                return slot[0].wait_for(moved, timeout=timeout)
             finally:
                 slot[1] -= 1
                 if not slot[1]:
@@ -520,6 +543,7 @@ class _CapacityLedger:
                     queue[0][0].set()
 
     def release(self, ticket):
+        stripe = _progress_stripe(ticket.database)
         with self.lock:
             if ticket.state not in {"pending", "open"}:
                 return
@@ -539,6 +563,7 @@ class _CapacityLedger:
             if ticket.fds:
                 self._decrement(self.fd_by_lane, ticket.lane, ticket.fds)
             self.sequence += 1
+            self.db_sequences[stripe] += 1
             self._wake(ticket.database)
             hold = health_metrics.monotonic() - held
         health_metrics.SQLITE_LEDGER_HOLD.observe(hold, "release")
@@ -692,7 +717,7 @@ def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
     with (ledger.fifo_turn(wait_key, deadline, refusal, cancellable=True, check=lambda: check(refusal)),
           register_interrupt_callback(wake), register_cancellation_callback(wake)):
         while True:
-            sequence = ledger.progress()
+            sequence = ledger.progress(path)
             try:
                 return reserve()
             except RuntimeDatabaseDeferred as error:
@@ -1303,7 +1328,7 @@ class PooledSqlite:
         deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
         with _CAPACITY.fifo_turn(wait_key, deadline, refusal):
             while True:
-                sequence = _CAPACITY.progress()
+                sequence = _CAPACITY.progress(self.path)
                 try:
                     return self._open_or_share(registry, state, key)
                 except RuntimeDatabaseDeferred as error:
