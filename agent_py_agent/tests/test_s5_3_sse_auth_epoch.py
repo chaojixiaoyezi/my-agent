@@ -157,6 +157,9 @@ def _snapshot(**overrides):
     return replace(base, **overrides)
 
 
+# LLM: 只用内存快照调用发布点，不读文件。守卫失败按路径分作用域后，“仍在失败”取同一作用域（主 YAML）换一个失败对象；
+#   守卫路径间的翻转由 test_t4_r5_live_switch_review 覆盖。
+# 函数用途: 锁定发布点只在内容或失败状态变化时递增撤销代次。
 def test_publish_bumps_only_on_content_or_failure_change(tmp_path):
     source = live._FileConfigs(path=tmp_path / "agent.yaml", snapshot=_snapshot())
     start = auth_epoch()
@@ -166,7 +169,7 @@ def test_publish_bumps_only_on_content_or_failure_change(tmp_path):
     assert auth_epoch() == start + 1
     live._publish(source, _snapshot(generation=4, yaml_failure=OSError("broken")))
     assert auth_epoch() == start + 2, "失败出现：配置绑定的认证改为拒绝"
-    live._publish(source, _snapshot(generation=4, guard_failure=ValueError("still broken")))
+    live._publish(source, _snapshot(generation=4, yaml_failure=ValueError("still broken")))
     assert auth_epoch() == start + 2, "仍在失败，不重复递增"
     live._publish(source, _snapshot(generation=4))
     assert auth_epoch() == start + 3, "失败恢复"

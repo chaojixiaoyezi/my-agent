@@ -116,7 +116,8 @@ def live_switch_snapshot(config: object) -> dict[str, bool | int | str]:
 
 # LLM: 发布后绝不修改：字段只有 tuple/frozenset/MappingProxyType（私有副本）与冻结守卫对象；fresh 是加载器的私有解析结果，
 #   发布后只读不写，也不交给调用方修改。version 逐来源记录 stat 身份（缺失记 None），一次引用赋值即原子发布，
-#   读者要么看到整份旧快照、要么看到整份新快照。失败对象已脱离回溯，只用于按作用域重抛副本。
+#   读者要么看到整份旧快照、要么看到整份新快照。失败对象已脱离回溯，只用于按作用域重抛副本：主 YAML 失败作用于全部绑定；
+#   守卫失败按守卫路径分别记在 guard_failures（只读映射），只作用于引用该路径的绑定。
 # 类用途: 某个主 YAML 来源及其守卫文件的一次一致读取结果，供热路径无锁、无 stat 地判断与应用。
 @dataclass(frozen=True, slots=True, eq=False)
 class _LiveSnapshot:
@@ -129,13 +130,14 @@ class _LiveSnapshot:
     untrusted: frozenset
     checked_at: float
     yaml_failure: BaseException | None = None
-    guard_failure: BaseException | None = None
+    guard_failures: MappingProxyType = MappingProxyType({})
 
-    # LLM: 主 YAML 失败优先；只读属性，不改变快照。
+    # LLM: 主 YAML 失败优先，其次是按守卫路径序的首个守卫失败（与按路径分记之前的单一失败相同）；只读属性，不改变快照。
+    #   供不带配置、按 path 刷新的调用方使用：任一来源失败都重抛；配置绑定改用 _binding_failure 按作用域取失败。
     # 函数用途: 返回本快照需要向调用方重抛的首个来源失败。
     @property
     def failure(self) -> BaseException | None:
-        return self.yaml_failure or self.guard_failure
+        return self.yaml_failure or next(iter(self.guard_failures.values()), None)
 
 
 # LLM: snapshot 只被整体替换（_publish），从不就地修改；policies 是刷新器私有的可信守卫缓存，只在持 refresh_lock 时改写。
@@ -359,7 +361,7 @@ def _clone_error(error: BaseException) -> BaseException:
 
 # LLM: 不持 _LOCK；调用方持该来源刷新锁或正在首次加载。先 stat 全部来源，只重读变化、不可信或强制的来源，读后再 stat
 #   全部来源，任何签名变化都整轮重读，确保发布的是同一时刻的组合。无变化时不读也不复核（每来源一次 stat）。
-#   主 YAML 失败保留上一版 fresh，守卫失败保留该路径上一版策略；无上一版的主 YAML 失败直接抛出。
+#   主 YAML 失败保留上一版 fresh，守卫失败保留该路径上一版策略并按路径分别记录；无上一版的主 YAML 失败直接抛出。
 #   代次只在内容变化（重读主 YAML、守卫策略或覆盖集合变化）时前进；checked_at 取成功一轮开始前的时钟。
 # 函数用途: 对主 YAML 与守卫文件做一致读取，组成新的不可变快照。
 def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, guard_paths, *,
@@ -369,11 +371,12 @@ def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, gu
         started = _monotonic()
         stamps = {item: _stat_stamp(item) for item in order}
         fresh, yaml_failure, read = _read_yaml(path, previous, stamps[path], force=force)
-        guards, guard_failure = {}, None
+        guards, guard_failures = {}, {}
         for item in order[1:]:
             policy, failure, guard_read = _read_guard(item, previous, policies, stamps[item], force=force)
             read = read or guard_read
-            guard_failure = guard_failure or failure
+            if failure is not None:
+                guard_failures[item] = failure
             if policy is not None:
                 guards[item] = policy
         if not read or all(_stat_stamp(item)[0] == stamps[item][0] for item in order):
@@ -382,7 +385,7 @@ def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, gu
         if previous is None:
             raise OSError("config generation changed during read")
         fresh, guards = previous.fresh, {item: previous.guards[item] for item in order[1:] if item in previous.guards}
-        yaml_failure, guard_failure = OSError("config generation changed during read"), None
+        yaml_failure, guard_failures = OSError("config generation changed during read"), {}
     changed = (previous is None or fresh is not previous.fresh or guards.keys() != previous.guards.keys()
                or any(policy != previous.guards[item] for item, policy in guards.items()))
     reused = previous is not None and fresh is previous.fresh
@@ -397,20 +400,21 @@ def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, gu
         untrusted=frozenset(item for item in order if not stamps[item][1]),
         checked_at=started,
         yaml_failure=_clone_error(yaml_failure) if yaml_failure is not None else None,
-        guard_failure=_clone_error(guard_failure) if guard_failure is not None else None,
+        guard_failures=MappingProxyType({item: _clone_error(error) for item, error in guard_failures.items()}),
     )
 
 
 # LLM: 唯一发布点：一次引用赋值替换整份快照，读者无需加锁。S5-3：快照代次前进（YAML 或守卫内容有变）或失败状态翻转
-#   （读失败出现或恢复，配置绑定的认证据此失败关闭或恢复）时，先发布、后递增进程级撤销代次，让已建流的 SSE 下一帧就
-#   重做完整授权。不区分哪些键与认证相关：内容变更很少，多一次复核比漏掉一次撤权便宜。仅刷新检查时刻的重发布
-#   （代次与失败状态都不变）不递增。
+#   （主 YAML 或任一守卫路径的读失败出现或恢复，受影响作用域的认证据此失败关闭或恢复；守卫失败按路径分作用域，
+#   失败路径集合变化即翻转）时，先发布、后递增进程级撤销代次，让已建流的 SSE 下一帧就重做完整授权。不区分哪些键与
+#   认证相关：内容变更很少，多一次复核比漏掉一次撤权便宜。仅刷新检查时刻的重发布（代次与失败状态都不变）不递增。
 # 函数用途: 原子发布某来源的新快照，内容或失败状态变化时递增撤销代次。
 def _publish(source: _FileConfigs, snapshot: _LiveSnapshot) -> None:
     previous = source.snapshot
     source.snapshot = snapshot
     if (previous is None or snapshot.generation != previous.generation
-            or (snapshot.failure is None) != (previous.failure is None)):
+            or (snapshot.yaml_failure is None) != (previous.yaml_failure is None)
+            or snapshot.guard_failures.keys() != previous.guard_failures.keys()):
         from ..auth.epoch import bump_auth_epoch
 
         bump_auth_epoch()
@@ -534,8 +538,9 @@ def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
 
 
 # LLM: 热路径：不可登记的配置（None，如生产 Gateway 的 AuthManager；空路径的 managed owner）与 _register 同判据立即返回；
-#   快照未过半个时效界且本绑定已对齐当前代次时，不取任何锁、不 stat、不解析，直接返回（来源失败则按作用域重抛副本，
-#   认证调用方因此拒绝）。其余情况走慢路径；force 与 path 一律走慢路径并同步重读。返回值是本次实际应用到同源各副本的变化键。
+#   快照未过半个时效界且本绑定已对齐当前代次时，不取任何锁、不 stat、不解析，直接返回（来源失败则按作用域重抛副本：
+#   主 YAML 失败对全部绑定、守卫失败只对引用该守卫路径的绑定，认证调用方因此拒绝）。其余情况走慢路径；force 与 path
+#   一律走慢路径并同步重读，只给 path 时任一来源失败都重抛。返回值是本次实际应用到同源各副本的变化键。
 # 函数用途: 把最新文件开关与闭环策略应用到所有已注册副本，并返回实际变化的键。
 def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[str]:
     if path is None:
@@ -548,8 +553,9 @@ def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[s
             snapshot = binding.source.snapshot
             if (_monotonic() - snapshot.checked_at < LIVE_CONFIG_MAX_STALENESS_SECONDS / 2
                     and _binding_current(config, binding, snapshot)):
-                if snapshot.failure is not None:
-                    raise _clone_error(snapshot.failure)
+                failure = _binding_failure(config, snapshot)
+                if failure is not None:
+                    raise _clone_error(failure)
                 return frozenset()
     return _refresh_slow(config, path, force)
 
@@ -574,8 +580,21 @@ def _binding_current(config, binding: _ConfigBinding, snapshot: _LiveSnapshot) -
         for key in binding.pending)
 
 
+# LLM: 纯读、无锁、无 IO；常态（快照无任何失败）只读两个字段。主 YAML 失败作用于全部绑定；守卫失败只作用于引用该守卫
+#   路径的绑定，同一主 YAML 的其它绑定照常返回自己的结果（一个 owner 的守卫文件坏了不连坐其它 owner 的认证）。
+# 函数用途: 返回某配置绑定在给定快照下需要重抛的来源失败。
+def _binding_failure(config, snapshot: _LiveSnapshot) -> BaseException | None:
+    if snapshot.yaml_failure is not None or not snapshot.guard_failures:
+        return snapshot.yaml_failure
+    policy = config.runtime_guard_policy
+    if not isinstance(policy, RuntimeGuardPolicy) or not policy.source_path:
+        return None
+    return snapshot.guard_failures.get(Path(policy.source_path))
+
+
 # LLM: 慢路径：锁外解析路径与首次加载；短暂持 _LOCK 登记并取得需覆盖的守卫路径；锁外单航班刷新；最后持 _LOCK 只做应用。
-#   path 与 config 同给时沿原语义：登记 config，刷新 path 指向的来源。
+#   path 与 config 同给时沿原语义：登记 config，刷新 path 指向的来源。config 的绑定就在该来源上时按它的作用域重抛失败，
+#   否则（只给 path）任一来源失败都重抛。
 # 函数用途: 热路径未命中时，按需刷新快照并应用到同源全部副本。
 def _refresh_slow(config, path, force) -> frozenset[str]:
     own = _preload(config) if config is not None else None
@@ -591,14 +610,18 @@ def _refresh_slow(config, path, force) -> frozenset[str]:
         needed = _live_guard_paths(source)
     _usable_snapshot(source, needed, force=force)
     with _LOCK:
-        return _apply_snapshot(source, force=force)
+        return _apply_snapshot(source, force=force,
+                               scope=config if binding is not None and binding.source is source else None)
 
 
 # LLM: 调用方持有 _LOCK；只把当前已发布快照套用到全部活绑定，不做文件 IO；未安定绑定照旧每次重核覆盖。
-#   守卫缓存只在完整且无失败的一轮之后、并能非阻塞拿到刷新锁时退役（不在 _LOCK 下等待刷新锁）。
-#   有效部分全部应用并发布来源元数据之后，才对失败作用域重抛副本。
+#   热路径只凭代次与来源元数据身份无锁放行，所以每个绑定先发布来源元数据、后记安定与守卫代次：先记代次会让读者在新代次下
+#   拿到旧基线提前返回，随后 replace 出的副本把新值当局部覆盖冻结。应用或守卫刷新抛错时不记代次，来源元数据照常在
+#   finally 发布。守卫缓存只在完整扫描且主 YAML 无失败的一轮之后、并能非阻塞拿到刷新锁时退役（不在 _LOCK 下等待刷新锁；
+#   无关守卫路径的失败不阻止退役）。有效部分全部应用并发布来源元数据之后，才对失败作用域重抛副本：scope 是调用方配置时
+#   只抛主 YAML 失败或它自己守卫路径的失败，scope 为 None（只给 path 的刷新）时任一来源失败都抛。
 # 函数用途: 把最新快照应用到同源所有已注册副本，并返回实际变化的键。
-def _apply_snapshot(source: _FileConfigs, *, force: bool) -> frozenset[str]:
+def _apply_snapshot(source: _FileConfigs, *, force: bool, scope=None) -> frozenset[str]:
     snapshot = source.snapshot
     changed = set()
     checked_policies = {}
@@ -610,24 +633,34 @@ def _apply_snapshot(source: _FileConfigs, *, force: bool) -> frozenset[str]:
         guard_before = registered.guard_applied.copy()
         try:
             if apply_switches:
+                # T4-12（同代次未安定绑定）：先撤下 pending 代次再应用。_apply_switches 先写配置值、后改 applied 基线，
+                #   两步之间热路径的 pending 复核会把刚写入的新值当成“仍被局部覆盖挡住”而判定已对齐；撤下后读者走慢路径、
+                #   在 _LOCK 上等到来源元数据发布，_settle 随后重记。
+                registered.pending_revision = None
                 changed.update(_apply_switches(candidate, registered, snapshot.fresh))
-                _settle(registered, snapshot)
-            changed.update(_refresh_guard(candidate, registered, checked_policies, snapshot))
+            guard_changed, aligned = _refresh_guard(candidate, registered, checked_policies, snapshot)
+            changed.update(guard_changed)
         finally:
             # 策略加载失败不能丢掉已经采用的 YAML 基线；无变化时发布器不分配新来源对象。
             if (apply_switches or guard_before != registered.guard_applied
                     or candidate.config_sources is not registered.published_provenance):
                 _publish_provenance(candidate, registered)
+        # 来源元数据已发布，此后才记代次。
+        if apply_switches:
+            _settle(registered, snapshot)
+        if aligned is not _MISSING:
+            registered.guard_revision, registered.guard_policy = snapshot.generation, aligned
     # 完整成功扫描才退役已无活绑定使用的守卫快照；常态只比较大小，不遍历缓存。
-    if (snapshot.failure is None and len(source.policies) > len(checked_policies)
+    if (snapshot.yaml_failure is None and len(source.policies) > len(checked_policies)
             and source.refresh_lock.acquire(blocking=False)):
         try:
             for stale_path in source.policies.keys() - checked_policies.keys():
                 del source.policies[stale_path]
         finally:
             source.refresh_lock.release()
-    if snapshot.failure is not None:
-        raise _clone_error(snapshot.failure)
+    failure = _binding_failure(scope, snapshot) if scope is not None else snapshot.failure
+    if failure is not None:
+        raise _clone_error(failure)
     return frozenset(changed)
 
 
@@ -706,23 +739,23 @@ def _apply_switches(config, binding, fresh) -> set[str]:
     return changed
 
 
-# LLM: 调用方持有 _LOCK；只读已发布快照中的守卫策略，不做 stat 或解析。快照未覆盖该路径（策略刚被替换）时不记对齐，
-#   留待下一次慢路径补读；该路径读失败且无上一版时保留配置现值、只记对齐（失败由快照重抛）。数字预算保持原快照，不从 YAML 猜宿主根。
-# 函数用途: 将两个守卫 bool 的新快照交给配置消费者，并记录该绑定已对齐的快照代次。
-def _refresh_guard(config, binding, checked, snapshot) -> set[str]:
+# LLM: 调用方持有 _LOCK；只读已发布快照中的守卫策略，不做 stat 或解析。快照未覆盖该路径（策略刚被替换）时不对齐，
+#   留待下一次慢路径补读；该路径读失败且无上一版时保留配置现值、只对齐（失败由快照按作用域重抛）。数字预算保持原快照，
+#   不从 YAML 猜宿主根。guard_applied 在此更新（来源元数据携带它）；守卫代次不在此写入：返回对齐到的策略对象（未对齐为
+#   _MISSING），由调用方在发布来源元数据之后连同代次一起记下。
+# 函数用途: 将两个守卫 bool 的新快照交给配置消费者，返回变化键与该绑定可对齐的守卫策略。
+def _refresh_guard(config, binding, checked, snapshot) -> tuple[set[str], object]:
     policy = config.runtime_guard_policy
     if not isinstance(policy, RuntimeGuardPolicy) or not policy.source_path:
-        binding.guard_revision, binding.guard_policy = snapshot.generation, policy
-        return set()
+        return set(), policy
     path = Path(policy.source_path)
     if path not in snapshot.covered:
-        return set()
+        return set(), _MISSING
     if path not in checked:
         checked[path] = snapshot.guards.get(path)
     fresh = checked[path]
     if fresh is None:
-        binding.guard_revision, binding.guard_policy = snapshot.generation, policy
-        return set()
+        return set(), policy
     updates = {
         key: getattr(fresh, key) for key in _GUARD_KEYS
         if getattr(policy, key) == binding.guard_applied.get(key, getattr(policy, key))
@@ -734,24 +767,53 @@ def _refresh_guard(config, binding, checked, snapshot) -> set[str]:
             object.__setattr__(replacement, name, getattr(fresh, name))
         config.runtime_guard_policy = replacement
     binding.guard_applied.update(updates)
-    binding.guard_revision, binding.guard_policy = snapshot.generation, config.runtime_guard_policy
-    return changed
+    return changed, config.runtime_guard_policy
+
+
+# LLM: 持 _LOCK 只取来源引用与守卫路径集合，路径 resolve 在锁外。受影响规则：主 YAML 路径命中写入目标，或该来源活绑定
+#   引用的、快照已覆盖的任一守卫路径命中写入目标。按路径排序，写入作用域入口据此按序取刷新锁，退出时按同一规则复查；
+#   退出复查传入已持有的来源，它们在取快照引用时就跳过，不再为它们 resolve 守卫路径。
+# 函数用途: 收集一组写入目标此刻影响到的已登记来源（held 中的除外）。
+def _write_scope_sources(targets, held=()) -> list:
+    with _LOCK:
+        candidates = [(source, _live_guard_paths(source) | source.snapshot.covered)
+                      for source in list(_FILES.values()) if source not in held]
+    return sorted(
+        (source for source, guards in candidates
+         if source.path in targets or any(item.expanduser().resolve() in targets for item in guards)),
+        key=lambda source: str(source.path))
+
+
+# LLM: 调用方已持有该来源的刷新锁（写入作用域退出时）；IO 在 _LOCK 之外，_LOCK 只用于读取活守卫路径。强制一致重读并发布；
+#   任何失败（含 KeyboardInterrupt 等非 Exception）都只把快照标为立即过期，不改变写入结果。刷新锁无论如何都释放；
+#   非 Exception 的失败返回给调用方，由它在全部刷新锁释放之后重抛。
+# 函数用途: 写入作用域退出时重新发布一个已持锁的来源并释放它的刷新锁。
+def _republish_and_release(source: _FileConfigs) -> BaseException | None:
+    try:
+        with _LOCK:
+            needed = _live_guard_paths(source)
+        _publish(source, _read_sources(source.path, source.snapshot, source.policies, needed, force=True))
+    except BaseException as error:
+        _publish(source, replace(source.snapshot, checked_at=float("-inf")))
+        if not isinstance(error, Exception):
+            return error
+    finally:
+        source.refresh_lock.release()
+    return None
 
 
 # LLM: 进程内写入口专用（参数中心事务、部署策略写入）：必须在文件锁之内、_LOCK 之外进入；按路径排序获取受影响来源的
 #   刷新锁，写盘、回读与回滚期间并发刷新看不到半写的多文件状态。退出（含异常）时持锁强制一致重读并发布快照，
-#   因此写入口返回前新值已对本进程热路径可见；发布出错只把快照标为立即过期，不改变写入结果。刷新器与热路径从不拿
-#   文件锁，锁序恒为 文件锁 → 刷新锁 → _LOCK。不直接改配置对象：各副本在下一次热路径调用时应用并得到变化键。
+#   因此写入口返回前新值已对本进程热路径可见；发布出错只把快照标为立即过期，不改变写入结果。每把刷新锁无论如何都释放，
+#   KeyboardInterrupt 等非 Exception 失败也先兜底发布，全部锁释放之后才重抛其中第一个。持有的来源发布完毕后按入口同一
+#   规则重新收集：作用域期间才首次加载（另一线程 _preload 可能读到旧字节或随后回滚的候选字节）或才变为受影响的来源，
+#   逐个阻塞取刷新锁、强制重读发布、释放，从不同时持两把刷新锁。刷新器与热路径从不拿文件锁，锁序恒为
+#   文件锁 → 刷新锁 → _LOCK。不直接改配置对象：各副本在下一次热路径调用时应用并得到变化键。
 # 函数用途: 让配置或守卫文件的进程内写入在写入口返回前就发布为新快照。
 @contextmanager
 def live_config_write_scope(*paths):
     targets = {Path(item).expanduser().resolve() for item in paths}
-    with _LOCK:
-        candidates = [(source, _live_guard_paths(source) | source.snapshot.covered) for source in list(_FILES.values())]
-    affected = sorted(
-        (source for source, guards in candidates
-         if source.path in targets or any(item.expanduser().resolve() in targets for item in guards)),
-        key=lambda source: str(source.path))
+    affected = _write_scope_sources(targets)
     held = []
     try:
         for source in affected:
@@ -759,12 +821,10 @@ def live_config_write_scope(*paths):
             held.append(source)
         yield
     finally:
-        for source in held:
-            try:
-                with _LOCK:
-                    needed = _live_guard_paths(source)
-                _publish(source, _read_sources(source.path, source.snapshot, source.policies, needed, force=True))
-            except Exception:
-                _publish(source, replace(source.snapshot, checked_at=float("-inf")))
-            finally:
-                source.refresh_lock.release()
+        interrupts = [_republish_and_release(source) for source in held]
+        for source in _write_scope_sources(targets, held):
+            source.refresh_lock.acquire()
+            interrupts.append(_republish_and_release(source))
+        for error in interrupts:
+            if error is not None:
+                raise error
