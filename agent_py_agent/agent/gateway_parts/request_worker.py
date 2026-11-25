@@ -280,6 +280,8 @@ class GatewayInboxScanGate:
     请求时也不跳过，保证延迟请求到点被处理。"""
 
     _COARSE_MTIME_GUARD_SECONDS = 2.0
+    # S4-5e：空闲拍（本拍不扫描）补建 Gateway 目录的有界复查间隔秒数，与空载退避封顶同为 30 秒；扫描拍每次照旧先补建。
+    _FOLDER_RECHECK_SECONDS = 30.0
 
     # LLM: 三个字段的唯一定义处：_last_mtime_ns 是"已见过"基线，_scan_started_mtime_ns 是本轮扫描前样本，
     #   _scan_required 初始为 True 保证新门第一轮必扫。每个派发者一份，不跨线程共享。
@@ -296,6 +298,20 @@ class GatewayInboxScanGate:
         # S4-5d：待派发目录有增删时的提示（后台就绪索引车道空载退避中才会被它唤醒）。
         self.note_inbox_changed: Callable[[], None] | None = None
         self._ready_index_changed = threading.Event()
+        self._folders_checked_at: float | None = None
+
+    # LLM: S4-5e：只供派发空闲拍使用；单调钟，新门首个调用即到期，到期即记下本次时刻（失败也按此节拍重试）。
+    # 函数用途: 判断空闲拍是否到了补建 Gateway 目录的有界复查时刻。
+    def folders_recheck_due(self) -> bool:
+        now = time.monotonic()
+        if self._folders_checked_at is not None and now - self._folders_checked_at < self._FOLDER_RECHECK_SECONDS:
+            return False
+        self._folders_checked_at = now
+        return True
+
+    # 函数用途: 记下扫描拍刚补建过 Gateway 目录，空闲复查从此刻重新计时。
+    def note_folders_ensured(self) -> None:
+        self._folders_checked_at = time.monotonic()
 
     def mark_ready_index_changed(self) -> None:
         self._ready_index_changed.set()
@@ -658,6 +674,8 @@ def _positive_int(value: object, fallback: int) -> int:
 
 # LLM: hold_reason 非空时（Gateway 安全重启排空）整轮只给每个待处理请求记一次结构化等待事实、不认领，
 # 请求留给接班进程；等待事实让客户端按活动续期，不把长时间排空误判为超时。改动须同步 test_gateway_safe_restart.py。
+#   S4-5e：扫描拍（含重启排空拍）先补建 Gateway 目录，与原来一致；扫描门判定本拍不扫时只按 30 s 有界复查补建，
+#   空闲时不再每拍 stat/mkdir。无扫描门的调用方每次扫描都补建。
 # 函数用途: 按两层限流派发；已提交过期输入先补交不认领，排空时仍只记录等待。
 def dispatch_pending_requests(
     paths: GatewayPaths,
@@ -673,8 +691,8 @@ def dispatch_pending_requests(
     公平性:单用户小坑满后扫描继续走到后面用户的请求——先到先服务但不许独吞;
     坑释放后下一轮扫描按同一顺序补位,任何用户至多再等一个空位周期,不会饿死。
     内部多进程模式由 admission_gate 接管准入(持久预留+盖章);默认 None 时进程内两层限流一字不变。"""
-    ensure_gateway_folders(paths)
     if hold_reason:
+        ensure_gateway_folders(paths)
         requests, _, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
         for request in requests:
             if request.busy:
@@ -683,7 +701,14 @@ def dispatch_pending_requests(
                 _record_admission_wait(request, reason=hold_reason, paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
         return 0
     if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
+        # S4-5e：空闲拍不再每 0.2 s 补建 6 个目录（9 次系统调用）。待派发目录缺失时 should_scan 取不到样本必扫，同拍补建；
+        #   其余目录在下一次扫描、写者自建父目录或 30 s 有界复查时补建。
+        if scan_gate.folders_recheck_due():
+            ensure_gateway_folders(paths)
         return 0
+    ensure_gateway_folders(paths)
+    if scan_gate is not None:
+        scan_gate.note_folders_ensured()
     claimed = 0
     blocked = 0
     requests, deferred_present, durable_pins = _ready_dispatch_page(
