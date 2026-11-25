@@ -19,6 +19,35 @@ _MAX_TENANT_COUNT = 5_000
 _MAX_PENDING_DAYS = 5_000
 _BATCH_READY_DAYS = 256
 _BATCH_DELAY_SECONDS = 0.015
+# S4-1：写者写完一批后常驻等新记录，空闲这么久才退出（原先队列一空就退出，负载下每秒新建约 2 个写者线程）。
+_WRITER_IDLE_SECONDS = 30.0
+# 解释器关停时（在等待非守护线程之前）置位：常驻写者不再空等，写完已排队的记录即退出，不拖住进程退出。
+_WRITERS_STOP = threading.Event()
+
+
+# 有常驻写者的账本；写者退出时自行摘除。关停时逐个唤醒。
+_LIVE_LEDGERS: set = set()
+_LIVE_LEDGERS_LOCK = threading.Lock()
+
+
+def _stop_writers_at_exit() -> None:
+    _WRITERS_STOP.set()
+    with _LIVE_LEDGERS_LOCK:
+        ledgers = tuple(_LIVE_LEDGERS)
+    for ledger in ledgers:
+        with ledger._condition:
+            ledger._condition.notify_all()
+
+
+threading._register_atexit(_stop_writers_at_exit)
+
+
+def _track_writer(ledger, live: bool) -> None:
+    with _LIVE_LEDGERS_LOCK:
+        if live:
+            _LIVE_LEDGERS.add(ledger)
+        else:
+            _LIVE_LEDGERS.discard(ledger)
 
 
 class CostLedger:
@@ -90,14 +119,20 @@ class CostLedger:
             )
 
     def _write_pending(self) -> None:
+        stop = _WRITERS_STOP
         while True:
             with self._condition:
                 if not self._pending:
-                    self._writer = None
+                    # 队列已空：先放行 flush 等待者，再常驻等新记录；空闲超时或进程关停才退出。
                     self._condition.notify_all()
-                    return
+                    if stop.is_set() or not self._condition.wait_for(
+                            lambda: self._pending or stop.is_set(), timeout=_WRITER_IDLE_SECONDS) or not self._pending:
+                        self._writer = None
+                        _track_writer(self, False)
+                        self._condition.notify_all()
+                        return
                 self._condition.wait_for(
-                    lambda: self._flush_requested or len(self._pending) >= _BATCH_READY_DAYS,
+                    lambda: self._flush_requested or stop.is_set() or len(self._pending) >= _BATCH_READY_DAYS,
                     timeout=_BATCH_DELAY_SECONDS,
                 )
                 batch, self._pending = self._pending, {}
@@ -125,20 +160,24 @@ class CostLedger:
             self._persistence_error = "COST_BATCH_CAPACITY"
             record_cost_accounting_issue("batch_capacity")
             return
+        first = not self._pending
         self._pending[key] = self._pending.get(key, 0.0) + cost_usd
         self._pending_records += 1
         if self._writer is None:
             self._writer = threading.Thread(target=self._write_pending, name="local-cost-ledger", daemon=False)
             try:
+                _track_writer(self, True)
                 self._writer.start()
             except RuntimeError:
+                _track_writer(self, False)
                 self._writer = None
                 self._persistence_errors += self._pending_records
                 self._persistence_error = "COST_WRITER_START_FAILED"
                 record_cost_accounting_issue("writer_start_failed", self._pending_records)
                 self._pending.clear()
                 self._pending_records = 0
-        if len(self._pending) >= _BATCH_READY_DAYS:
+        if first or len(self._pending) >= _BATCH_READY_DAYS:
+            # 常驻写者在空闲等待里：队列由空变非空时唤醒它（批内续到的记录仍按批延迟合并）。
             self._condition.notify_all()
 
     def record(self, cost_usd: float, *, tenant: str = "", run_id: str = "") -> None:

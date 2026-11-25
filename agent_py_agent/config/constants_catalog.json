@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1845,
+  "count": 1846,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8354,6 +8354,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": ""
+    },
+    {
+      "name": "_WRITER_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/llm_scale/cost_ledger.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "S4-1：写者写完一批后常驻等新记录，空闲这么久才退出（原先队列一空就退出，负载下每秒新建约 2 个写者线程）。"
     },
     {
       "name": "_MAX_TRANSPORT_SLOT_COUNT",
