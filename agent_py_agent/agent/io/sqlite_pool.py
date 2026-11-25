@@ -798,8 +798,9 @@ def _refuse_if_stopped(refusal) -> None:
 def reserve_sqlite_connection_waiting(path, *, wait_seconds=SQLITE_POOLED_CAPACITY_WAIT_SECONDS):
     path = _absolute(path)
     wait = min(max(0.0, float(wait_seconds)), SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
-    if capacity_class() != "ordinary" or wait <= 0:
+    if capacity_class() != "ordinary":
         return reserve_sqlite_connection(path)
+    # S3 复审 D-P2-5：不等待（wait=0）的打开也先回收一条本线程/本车道的闲置连接再试一次，只是不排队。
     return _reserve_waiting(path, lambda: reserve_sqlite_connection(path), deadline=_now() + wait,
                             wait_key=(path, "ordinary"), check=_refuse_if_stopped,
                             may_wait=_may_wait_outside_transaction)
@@ -908,12 +909,18 @@ def _release_collected_ticket(ticket) -> None:
     ticket.release()
 
 
-def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, **options):
-    """打开独立短连接，延续原 URI/事务选项，关闭时凭原物理对象归还容量。"""
+def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, before_connect=None, **options):
+    """打开独立短连接，延续原 URI/事务选项，关闭时凭原物理对象归还容量。
+
+    before_connect（S3 复审 D-P2-1）在准入之后、真正打开之前调用：调用方在这里取"打开前"的快照（例如 FD 表），
+    快照与打开之间不再夹着可能长达等待上限的准入等待。
+    """
     concrete_factory = _budgeted_factory(factory)
     # S3-4：准入等待不超过调用方给 SQLite 的忙等上限（sqlite3 默认 5 秒；timeout=0 的非阻塞打开不等）。
     capacity = reserve_sqlite_connection_waiting(path, wait_seconds=options.get("timeout", 5.0))
     try:
+        if before_connect is not None:
+            before_connect()
         connection = sqlite3.connect(path if target is None else target, factory=concrete_factory, **options)
     except BaseException:
         capacity.release()
@@ -1365,6 +1372,9 @@ class PooledSqlite:
     @staticmethod
     def _reset_for_reuse(entry: _Entry) -> bool:
         db = entry.conn
+        # S3 复审 D-P2-6：借用期间记过语句错误的连接不放回共享栈（与作用域连接一致），也不让错误的回溯随连接留存。
+        if getattr(db, "_lease_error", None) is not None:
+            return False
         try:
             if db.in_transaction:
                 db.rollback()

@@ -29,8 +29,13 @@ def execution_lifecycle(service, execution):
             #   归档提示。整树归档要求每个 attempt 都已结束，没有 ended_at 的执行照旧未找到；线程不符不是未命中。
             from ..runtime_db.task_tree_retention import task_trees_archived_before
 
-            archived = runtime_history_archived('OBSERVATION_NOT_FOUND',
-                datetime.fromisoformat(execution['ended_at']).timestamp(), task_trees_archived_before(conn),
+            # S3 复审 D-P2-7：结束时刻读不成时间就按未命中处理，与其它归档提示读者一致。
+            try:
+                ended_at = datetime.fromisoformat(execution['ended_at']).timestamp()
+            except ValueError:
+                ended_at = None
+            archived = None if ended_at is None else runtime_history_archived('OBSERVATION_NOT_FOUND',
+                ended_at, task_trees_archived_before(conn),
                 '该执行的运行记录早于归档水位archived_before，可能已按保留策略归档；不要原样重试，'
                 '需要时从原会话或任务重新发起。')
             if archived is not None:

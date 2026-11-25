@@ -405,6 +405,8 @@ def execute_work_items(items, submit, *, await_futures=None):
         for index, item in ordered:
             futures[index] = submit(item)
     except BaseException:
+        # S3 复审 D-P2-8：部分提交失败时也要等已提交的项，等之前同样归还本线程的空闲缓存连接。
+        release_idle_scope_connections()
         _settle_futures([future for _, future in sorted(futures.items())], ignore_errors=True)
         raise
     ordered_futures = [future for _, future in sorted(futures.items())]

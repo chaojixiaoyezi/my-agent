@@ -55,8 +55,11 @@ def index_connection(owner_home, filename, *, directory=('data',)):
             before = stat_current()
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise ValueError('运行投影库必须是单链接普通文件')
-            descriptors = _regular_fds()
-            connection = open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True, timeout=5)
+            # S3 复审 D-P2-1：打开前的 FD 快照在准入之后才取，快照与打开之间不夹准入等待（窗口越宽，并发换 FD 越容易误判）。
+            snapshot = {}
+            connection = open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True, timeout=5,
+                                              before_connect=lambda: snapshot.update(fds=_regular_fds()))
+            descriptors = snapshot.get('fds')
             try:
                 after = stat_current()
                 if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
