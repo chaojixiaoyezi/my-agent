@@ -46,6 +46,8 @@ _EXTERNAL_IDLE_CLOCK = None
 _EXTERNAL_IDLE_TICKET = None
 # S3-4：本线程正借出的池写连接层数（BEGIN IMMEDIATE 之后到归还之前），供“事务内不等待”判定。
 _POOLED_WRITE_DEPTH = threading.local()
+# S3 复审 D-P1-4：本线程正借出的池连接（读写都算，只由本线程增删），供“事务内不等待”判定逐条看 in_transaction。
+_POOLED_LEASED = threading.local()
 # S3-4b：本线程经 open_budgeted_sqlite 打开的独立连接（弱引用列表，只由本线程增删），供“事务内不等待”判定。
 _BUDGETED_OPENED = threading.local()
 # S3-4b：上面的列表长到这么多条时，先清掉已关闭或已回收的连接再追加。
@@ -705,7 +707,18 @@ def thread_holds_sqlite_transaction() -> bool:
     from ..runtime_db.recovery_guard import thread_holds_runtime_transaction
 
     return (getattr(_POOLED_WRITE_DEPTH, "depth", 0) > 0 or thread_holds_runtime_transaction()
-            or _budgeted_transaction_open())
+            or _budgeted_transaction_open() or _pooled_lease_in_transaction())
+
+
+# 函数用途: 本线程借出中的池连接里是否有未结束的事务（S3 复审 D-P1-4：读借出里显式 BEGIN 或延迟写入的也算）。
+def _pooled_lease_in_transaction() -> bool:
+    for connection in getattr(_POOLED_LEASED, "connections", ()):
+        try:
+            if sqlite3.Connection.in_transaction.__get__(connection):
+                return True
+        except sqlite3.ProgrammingError:
+            continue
+    return False
 
 
 # 函数用途: 本线程打开的预算连接里是否有未结束的事务；顺手移除已关闭或已回收的。只在本线程调用。
@@ -1275,6 +1288,10 @@ class PooledSqlite:
         else:
             refusal = RuntimeDatabaseDeferred(queued_reason, effect_scope="database_connection_admission",
                                               effect_outcome="not_started")
+        # S3 复审 D-P1-4：本线程借出着处在事务中的受管连接时（例如运行索引的写事务里再借投影库的池连接）不进入
+        #   容量等待，直接拒绝，拒绝上标 skipped_in_transaction；与 open_budgeted_sqlite 等普通路径一致。
+        if not _may_wait_outside_transaction(refusal):
+            raise refusal
         deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
         with _CAPACITY.fifo_turn(wait_key, deadline, refusal):
             while True:
@@ -1334,6 +1351,10 @@ class PooledSqlite:
         with state.writer if write else nullcontext():
             entry, cacheable = self._acquire(registry, state)
             db = entry.conn
+            leased = getattr(_POOLED_LEASED, "connections", None)
+            if leased is None:
+                leased = _POOLED_LEASED.connections = []
+            leased.append(db)
             keep = False
             try:
                 with db:
@@ -1358,4 +1379,5 @@ class PooledSqlite:
                     db.close_lease_cursors()
                 keep = cacheable and self._reset_for_reuse(entry)
             finally:
+                leased.remove(db)
                 self._release(registry, entry, keep=keep)
