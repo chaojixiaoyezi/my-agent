@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1847,
+  "count": 1848,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3762,6 +3762,14 @@
       "unit": "秒",
       "category": "超时",
       "description": "优雅中断等待的秒数；慢 socket 关闭不能拖住 IM/CLI 的停止响应（上限保护）。"
+    },
+    {
+      "name": "_INTERRUPT_CLEANUP_WORKERS_COUNT",
+      "file": "agent_py_agent/agent/concurrency/interrupt.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "同时在跑的停止回调批上限（个）：慢的 socket 关闭各占一个工位，池按需长到此数，满了才排队；调用方仍只等上面的时限。"
     },
     {
       "name": "LEASE_RENEW_IDLE_SECONDS",

@@ -21,7 +21,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -42,6 +42,8 @@ _thread_wakeups: dict[int, set[threading.Event]] = {}
 # a slow socket close must never make an IM/CLI stop wait for the provider timeout.
 # 优雅中断等待的秒数；慢 socket 关闭不能拖住 IM/CLI 的停止响应（上限保护）。
 _GRACEFUL_INTERRUPT_TIMEOUT_SECONDS = 0.1
+# 同时在跑的停止回调批上限（个）：慢的 socket 关闭各占一个工位，池按需长到此数，满了才排队；调用方仍只等上面的时限。
+_INTERRUPT_CLEANUP_WORKERS_COUNT = 64
 
 # 只冻结解释器原启动代码及所有权容器，不安装 hook 或维护另一张线程登记表。
 _NATIVE_THREAD_TYPE = threading.Thread
@@ -674,6 +676,26 @@ def _run_interrupt_callbacks(callbacks: tuple[Callable[[], object], ...]) -> Non
             continue
 
 
+# S4-1：停止回调改由常驻守护池执行，不再每次停止新建线程（负载下约占全部线程创建的 9.5%）；空闲工位按池的空闲超时退役。
+_INTERRUPT_CLEANUPS = None
+_INTERRUPT_CLEANUPS_LOCK = threading.Lock()
+
+
+# 函数用途: 首次用到时建停止回调池（本模块在进程早期就被导入，池延后到真有停止时才建）。
+def _interrupt_cleanups():
+    global _INTERRUPT_CLEANUPS
+    pool = _INTERRUPT_CLEANUPS
+    if pool is None:
+        from .daemon_executor import DurableDaemonThreadPoolExecutor
+
+        with _INTERRUPT_CLEANUPS_LOCK:
+            if _INTERRUPT_CLEANUPS is None:
+                _INTERRUPT_CLEANUPS = DurableDaemonThreadPoolExecutor(
+                    max_workers=_INTERRUPT_CLEANUP_WORKERS_COUNT, thread_name_prefix="interrupt-cleanup")
+            pool = _INTERRUPT_CLEANUPS
+    return pool
+
+
 def _run_interrupt_callbacks_bounded(callbacks: tuple[Callable[[], object], ...]) -> None:
     """Start transport cleanup now but never block a stop caller beyond 100 ms."""
 
@@ -687,7 +709,8 @@ def _run_interrupt_callbacks_bounded(callbacks: tuple[Callable[[], object], ...]
         finally:
             completed.set()
 
-    threading.Thread(target=run, name="interrupt-cleanup", daemon=True).start()
+    # 在调用方上下文的副本里运行（与 3.14t 上新建线程继承上下文一致）；工位自身上下文为空，回调设置的变量不留给下一批。
+    _interrupt_cleanups().submit(copy_context().run, run)
     completed.wait(_GRACEFUL_INTERRUPT_TIMEOUT_SECONDS)
 
 
