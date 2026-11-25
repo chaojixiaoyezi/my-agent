@@ -986,6 +986,13 @@ def retain_execution_actions(home, plan, results, *, roots=(), config=None):
     cursor = deepcopy(plan.scan_cursor)
     with _PIN_BUILDS_LOCK:
         previous = _EXECUTION_PLANS.pop(owner, None)
+        # S2-3i：待办续办期间规划端只交回规划时存下的游标，执行端复核共享投影的推进不在其中，维护进度摘要连续相同
+        #   就判停滞、每 300 秒才续一次。把同一投影的实时阶段与推进步数写回游标：复核推进了摘要随之变化，没推进则不变。
+        shared = _CURRENT_PIN_BUILDS.get(owner)
+        pins = cursor.get(_PIN_CURSOR_KEY)
+        if (pending and shared is not None and not shared.closed and isinstance(pins, dict)
+                and pins.get("token") == shared.token):
+            cursor[_PIN_CURSOR_KEY] = {**pins, "phase": shared.phase, "steps": shared.progress_steps}
         if pending:
             token = previous[0] if previous is not None else secrets.token_hex(16)
             cursor[_EXECUTION_CURSOR_KEY] = token
