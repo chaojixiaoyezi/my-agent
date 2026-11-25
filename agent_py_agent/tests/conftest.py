@@ -631,6 +631,19 @@ def _isolate_my_agent_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pin_live_config_staleness(monkeypatch):
+    """进程内用例默认把热配置快照的时效界钉为 0：每次刷新都同步重读，等价于 S4-2 之前“改文件后下一次调用即采用”。
+
+    S4-2 起生产按 D-5 允许带外编辑在 ≤1 s 内生效。不少既有用例在带外改写 YAML 后立即断言新值，其中很多是经整理、
+    退役、服务循环等间接读取热开关的用例，逐个钉界会漏掉。验证时效界本身的用例（test_s4_2_live_config_snapshot）
+    在自己的夹具里显式设回生产值；子进程用例不受本夹具影响，需要时在子进程脚本里自行设置。
+    """
+    from agent_py_agent.agent.settings import live_switches
+
+    monkeypatch.setattr(live_switches, "LIVE_CONFIG_MAX_STALENESS_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_decision_reach_counts(monkeypatch):
     """每个测试用自己的决策点到达计数待写队列，测完丢弃。
 

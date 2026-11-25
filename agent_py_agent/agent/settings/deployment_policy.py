@@ -497,6 +497,7 @@ def _confirm_deployment_policy_commit(*, trusted_host_paths: MyAgentHomePaths, p
 
 
 # LLM: 身份拒门先于 I/O；锁内核旧版本及完整回读目标；写入错误后先核实内容，已提交也不能冒称目录耐久性成功。
+#   文件锁内进入 live_config_write_scope：写入与确认期间挡住并发热刷新，退出时同步发布引用本守卫文件的配置快照。
 # 函数用途: 经同一部署策略写入器应用稀疏变更，拒绝并发覆盖和普通 owner 写入。
 def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_revision: int, changes: dict) -> DeploymentPolicy:
     from ..common.global_write_guard import require_global_writer
@@ -506,6 +507,7 @@ def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_r
         write_private_json_file_atomic_unlocked,
     )
     from ..user_space.owner_access import is_complete_local_admin_owner
+    from .live_switches import live_config_write_scope
 
     path = deployment_policy_path(trusted_host_paths)
     if not is_complete_local_admin_owner(trusted_host_paths):
@@ -518,7 +520,7 @@ def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_r
     checked = deployment_policy_from_dict({"schema_version": _SCHEMA, **changes}).to_dict()
     checked.pop("schema_version")
     checked.pop("revision")
-    with locked_json_path(path):
+    with locked_json_path(path), live_config_write_scope(path):
         current = load_deployment_policy(trusted_host_paths=trusted_host_paths)
         if current.revision != expected_revision:
             raise DeploymentPolicyError("deployment_policy_conflict")

@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import threading
+import time
 import weakref
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from types import MappingProxyType
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from .config import AgentConfig, load_config, normalize_agent_memory_config
@@ -89,6 +92,12 @@ _GUARD_KEYS = frozenset({"terminal_block_enabled", "hard_failure_halt_enabled"})
 _MEMORY_KEYS = (LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS) & frozenset(item.name for item in fields(MemorySettings))
 _LOCK = threading.RLock()
 _AUTH_PIPELINE_PRESENT = threading.Event()
+# D-5 鉴权时效上限：已发布快照最多被热路径沿用这么久，带外编辑因此在此时限内生效；快照过半时由单个线程刷新。
+LIVE_CONFIG_MAX_STALENESS_SECONDS = 1.0
+# 一致读最多整轮尝试的次数：读后复核 stat 仍见来源变化就整轮重读，用尽即按刷新失败处理并保留上一版。
+LIVE_CONFIG_CONSISTENT_READ_ATTEMPTS_COUNT = 3
+# 单调时钟接缝：生产恒为 time.monotonic，测试可替换以验证时效界而不真实等待。
+_monotonic = time.monotonic
 
 
 def _same_live_value(left: object, right: object) -> bool:
@@ -105,14 +114,60 @@ def live_switch_snapshot(config: object) -> dict[str, bool | int | str]:
     return snapshot
 
 
+# LLM: 发布后绝不修改：字段只有 tuple/frozenset/MappingProxyType（私有副本）与冻结守卫对象；fresh 是加载器的私有解析结果，
+#   发布后只读不写，也不交给调用方修改。version 逐来源记录 stat 身份（缺失记 None），一次引用赋值即原子发布，
+#   读者要么看到整份旧快照、要么看到整份新快照。失败对象已脱离回溯，只用于按作用域重抛副本。
+# 类用途: 某个主 YAML 来源及其守卫文件的一次一致读取结果，供热路径无锁、无 stat 地判断与应用。
+@dataclass(frozen=True, slots=True, eq=False)
+class _LiveSnapshot:
+    generation: int
+    version: tuple
+    fresh: AgentConfig
+    file_sources: tuple
+    guards: MappingProxyType
+    covered: frozenset
+    untrusted: frozenset
+    checked_at: float
+    yaml_failure: BaseException | None = None
+    guard_failure: BaseException | None = None
+
+    # LLM: 主 YAML 失败优先；只读属性，不改变快照。
+    # 函数用途: 返回本快照需要向调用方重抛的首个来源失败。
+    @property
+    def failure(self) -> BaseException | None:
+        return self.yaml_failure or self.guard_failure
+
+
+# LLM: snapshot 只被整体替换（_publish），从不就地修改；policies 是刷新器私有的可信守卫缓存，只在持 refresh_lock 时改写。
+#   refresh_lock 是该来源的单航班刷新锁，与全局 _LOCK 分离：持它可做文件 IO，持 _LOCK 时绝不做 IO、也不阻塞等待它。
+#   它可重入：写入作用域内同一线程再走慢路径刷新同一来源不会自锁（自锁会让过期后的全部热路径读者排队卡死）。
+# 类用途: 一个主 YAML 路径的来源状态、活绑定集合与刷新互斥。
 @dataclass(eq=False)
 class _FileConfigs:
     path: Path
-    fresh: AgentConfig
-    signature: tuple | None
+    snapshot: _LiveSnapshot
     configs: weakref.WeakSet = field(default_factory=weakref.WeakSet)
     policies: dict = field(default_factory=dict)
-    revision: int = 0
+    refresh_lock: threading.RLock = field(default_factory=threading.RLock)
+
+    # LLM: 只读兼容视图，返回当前快照的私有解析结果；调用方不得修改它。
+    # 函数用途: 给诊断与回归读取当前文件配置。
+    @property
+    def fresh(self) -> AgentConfig:
+        return self.snapshot.fresh
+
+    # LLM: 只读兼容视图，等于当前快照代次；代次只增不减。
+    # 函数用途: 给诊断与回归读取当前文件代次。
+    @property
+    def revision(self) -> int:
+        return self.snapshot.generation
+
+    # LLM: 来源是本进程按主 YAML 路径登记的唯一状态（刷新锁、只读快照），不可也不应复制。深拷贝配置（例如工作进程池
+    #   create_worker_pool 的配置快照）时共享它；拷贝上的绑定仍弱引用原配置，各读取处核对 binding.config() is config
+    #   不成立，拷贝在首次热刷新时登记自己的绑定，与 S4-2 之前深拷贝出一份脱离登记的来源效果相同。
+    # 函数用途: 深拷贝时返回来源本身。
+    def __deepcopy__(self, memo):
+        return self
 
 
 @dataclass(eq=False)
@@ -124,6 +179,12 @@ class _ConfigBinding:
     raw_path: str | Path
     settled_revision: int | None = None
     published_provenance: dict | None = None
+    # 未安定时被覆盖挡住的文件键，以及计算它们时的快照代次；热路径据此无锁判断是否需要重新应用。
+    pending: tuple = ()
+    pending_revision: int | None = None
+    # 守卫最近一次对齐的快照代次与当时的策略对象；对象被外部替换即视为未对齐。
+    guard_revision: int | None = None
+    guard_policy: object = None
 
 
 # 来源字典的公开键值不变；replace 保留本进程来源对象，下一份配置可继承原文件基线。
@@ -137,32 +198,57 @@ class _ConfigSources(dict):
 _FILES: weakref.WeakValueDictionary[Path, _FileConfigs] = weakref.WeakValueDictionary()
 
 
-# LLM: 仅登记真实文件配置；空路径的 managed owner 不参与，内部绑定不被 replace 复制；不写文件。
+# LLM: 仅登记真实文件配置；空路径的 managed owner 不参与，内部绑定不被 replace 复制；不写文件。首次加载在 _LOCK 之外完成。
 # 函数用途: 将一个配置副本加入同源文件的弱引用组，保留每个字段上次采用的文件值。
 def register_live_config(config) -> None:
+    source = _preload(config)
     with _LOCK:
-        _register(config)
+        _register(config, source)
 
 
-# LLM: 调用方持有模块锁；用文件值建立三方基线，不把已有 owner 覆盖误当作文件默认。
+# LLM: 不持 _LOCK 调用；已有绑定直接复用其来源（不 resolve、不 stat）；否则 resolve 路径，仅在本进程首次遇到该路径时
+#   做一次一致读。返回强引用，调用方持有到登记完成，弱值表才不会立即回收新来源；首次读失败直接抛出。
+# 函数用途: 在锁外取得配置所属的文件来源，必要时完成首次加载。
+def _preload(config) -> _FileConfigs | None:
+    raw_path = getattr(config, "config_path", "")
+    if not isinstance(config, AgentConfig) or not isinstance(raw_path, (str, Path)) or not raw_path:
+        return None
+    binding = getattr(config, "_live_switch_binding", None)
+    if isinstance(binding, _ConfigBinding) and binding.config() is config and binding.raw_path == raw_path:
+        return binding.source
+    path = Path(raw_path).expanduser().resolve()
+    with _LOCK:
+        source = _FILES.get(path)
+    if source is not None:
+        return source
+    policy = config.runtime_guard_policy
+    guards = {Path(policy.source_path)} if isinstance(policy, RuntimeGuardPolicy) and policy.source_path else set()
+    policies: dict = {}
+    loaded = _FileConfigs(path, _read_sources(path, None, policies, guards, force=True), policies=policies)
+    with _LOCK:
+        source = _FILES.get(path)
+        if source is None:
+            _FILES[path] = source = loaded
+    return source
+
+
+# LLM: 调用方持有模块锁，且已在锁外经 _preload 取得 source；这里不做任何文件 IO。
+#   用文件值建立三方基线，不把已有 owner 覆盖误当作文件默认。
 # 函数用途: 取得或创建配置对象的独立身份绑定。
-def _register(config) -> _ConfigBinding | None:
+def _register(config, source) -> _ConfigBinding | None:
     raw_path = getattr(config, "config_path", "")
     if not isinstance(config, AgentConfig) or not isinstance(raw_path, (str, Path)) or not raw_path:
         return None
     binding = getattr(config, "_live_switch_binding", None)
     if isinstance(binding, _ConfigBinding) and binding.config() is config and binding.raw_path == raw_path:
         return binding
-    path = Path(raw_path).expanduser().resolve()
-    source = _FILES.get(path)
     if source is None:
-        fresh, signature = _load_file_generation(path, cache_stat_signature(path.stat()))
-        source = _FileConfigs(path, fresh, signature if cache_entry_trustworthy(signature[3]) else None)
-        _FILES[path] = source
+        return None
+    path = source.path
     policy = config.runtime_guard_policy
     provenance = config.config_sources
     inherited = isinstance(provenance, _ConfigSources) and getattr(provenance, "path", None) == path
-    applied = dict(provenance.applied) if inherited else live_switch_snapshot(source.fresh)
+    applied = dict(provenance.applied) if inherited else live_switch_snapshot(source.snapshot.fresh)
     guard_applied = dict(provenance.guard_applied) if inherited and provenance.guard_applied else (
         {key: getattr(policy, key) for key in _GUARD_KEYS} if isinstance(policy, RuntimeGuardPolicy) else {}
     )
@@ -205,17 +291,170 @@ def _load_file_generation(path: Path, signature: tuple) -> tuple[AgentConfig, tu
     return fresh, signature
 
 
-def _refresh_file_generation(source: _FileConfigs, *, force: bool = False) -> tuple:
-    stat = source.path.stat()
-    signature = cache_stat_signature(stat)
-    trustworthy = cache_entry_trustworthy(stat.st_mtime_ns)
-    if force or not trustworthy or signature != source.signature:
-        source.fresh, _signature = _load_file_generation(source.path, signature)
-        source.revision += 1
-        source.signature = signature if trustworthy else None
-    return signature
+# LLM: 只 stat 一次，不读内容。缺失记 None 且视为可信：出现必改签名，不存在同一时间片内的内容漂移；其它错误转成
+#   ("unreadable", 类型名) 标记并带回异常，签名比较只看第一项。mtime 未出 2 s 窗口即不可信，下次刷新必须重读。
+# 函数用途: 取得一个来源的代次签名、可信与否及 stat 失败。
+def _stat_stamp(item: Path) -> tuple:
+    try:
+        stat = item.stat()
+    except FileNotFoundError:
+        return None, True, None
+    except OSError as error:
+        return ("unreadable", type(error).__name__), False, error
+    return cache_stat_signature(stat), cache_entry_trustworthy(stat.st_mtime_ns), None
 
 
+# LLM: 不持 _LOCK。仅当上一版成功、签名相同且上一版可信时复用解析结果；失败时保留上一版 fresh，无上一版则抛出。
+# 函数用途: 按需重读主 YAML，返回 (fresh, 失败, 是否真的读过)。
+def _read_yaml(path: Path, previous: _LiveSnapshot | None, stamp: tuple, *, force: bool) -> tuple:
+    signature, trusted, error = stamp
+    if (error is None and not force and trusted and previous is not None and previous.yaml_failure is None
+            and previous.version[0][1] == signature and path not in previous.untrusted):
+        return previous.fresh, None, False
+    if error is not None:
+        if previous is None:
+            raise error
+        return previous.fresh, error, False
+    try:
+        return load_config(path), None, True
+    except Exception as failure:
+        if previous is None:
+            raise
+        return previous.fresh, failure, True
+
+
+# LLM: 调用方持该来源刷新锁（或正在首次加载）；policies 只缓存可信读取，失败与不可信结果一律移出缓存。
+#   失败时沿用上一版快照里该路径的策略（无则 None），由快照记录失败并对受影响作用域重抛。
+# 函数用途: 按需重读一个守卫文件，返回 (策略, 失败, 是否真的读过)。
+def _read_guard(item: Path, previous: _LiveSnapshot | None, policies: dict, stamp: tuple, *, force: bool) -> tuple:
+    signature, trusted, error = stamp
+    kept = previous.guards.get(item) if previous is not None else None
+    if error is not None:
+        policies.pop(item, None)
+        return kept, error, False
+    cached = policies.get(item)
+    if not force and trusted and cached is not None and cached[0] == signature:
+        return cached[1], None, False
+    try:
+        policy = runtime_guard_policy(item, home_root=item.parent.parent)
+    except Exception as failure:
+        policies.pop(item, None)
+        return kept, failure, True
+    if trusted:
+        policies[item] = (signature, policy)
+    else:
+        policies.pop(item, None)
+    return policy, None, True
+
+
+# LLM: 复制异常类型、参数与属性，不带回溯、上下文或原对象，避免钉住刷新帧和旧快照；无法复制时退为固定 OSError。
+# 函数用途: 生成可以安全记入快照、也可以每次重抛的失败副本。
+def _clone_error(error: BaseException) -> BaseException:
+    try:
+        clone = copy(error)
+    except Exception:
+        return OSError("live config source unavailable")
+    return clone if isinstance(clone, BaseException) else OSError("live config source unavailable")
+
+
+# LLM: 不持 _LOCK；调用方持该来源刷新锁或正在首次加载。先 stat 全部来源，只重读变化、不可信或强制的来源，读后再 stat
+#   全部来源，任何签名变化都整轮重读，确保发布的是同一时刻的组合。无变化时不读也不复核（每来源一次 stat）。
+#   主 YAML 失败保留上一版 fresh，守卫失败保留该路径上一版策略；无上一版的主 YAML 失败直接抛出。
+#   代次只在内容变化（重读主 YAML、守卫策略或覆盖集合变化）时前进；checked_at 取成功一轮开始前的时钟。
+# 函数用途: 对主 YAML 与守卫文件做一致读取，组成新的不可变快照。
+def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, guard_paths, *,
+                  force: bool) -> _LiveSnapshot:
+    order = (path, *sorted(guard_paths, key=str))
+    for _attempt in range(LIVE_CONFIG_CONSISTENT_READ_ATTEMPTS_COUNT):
+        started = _monotonic()
+        stamps = {item: _stat_stamp(item) for item in order}
+        fresh, yaml_failure, read = _read_yaml(path, previous, stamps[path], force=force)
+        guards, guard_failure = {}, None
+        for item in order[1:]:
+            policy, failure, guard_read = _read_guard(item, previous, policies, stamps[item], force=force)
+            read = read or guard_read
+            guard_failure = guard_failure or failure
+            if policy is not None:
+                guards[item] = policy
+        if not read or all(_stat_stamp(item)[0] == stamps[item][0] for item in order):
+            break
+    else:
+        if previous is None:
+            raise OSError("config generation changed during read")
+        fresh, guards = previous.fresh, {item: previous.guards[item] for item in order[1:] if item in previous.guards}
+        yaml_failure, guard_failure = OSError("config generation changed during read"), None
+    changed = (previous is None or fresh is not previous.fresh or guards.keys() != previous.guards.keys()
+               or any(policy != previous.guards[item] for item, policy in guards.items()))
+    reused = previous is not None and fresh is previous.fresh
+    return _LiveSnapshot(
+        generation=(previous.generation if previous is not None else 0) + (1 if changed else 0),
+        version=tuple((item, stamps[item][0]) for item in order),
+        fresh=fresh,
+        file_sources=previous.file_sources if reused else (
+            MappingProxyType({}), *(MappingProxyType(dict(layer)) for layer in fresh.config_layers)),
+        guards=MappingProxyType(guards),
+        covered=frozenset(order[1:]),
+        untrusted=frozenset(item for item in order if not stamps[item][1]),
+        checked_at=started,
+        yaml_failure=_clone_error(yaml_failure) if yaml_failure is not None else None,
+        guard_failure=_clone_error(guard_failure) if guard_failure is not None else None,
+    )
+
+
+# LLM: 唯一发布点：一次引用赋值替换整份快照，读者无需加锁。S5-3 钩子：新快照代次前进且认证相关内容（认证开关、凭据）
+#   有变时，应在此递增进程级撤销代次 auth_epoch，让已建流的 SSE 立即复核；本切片不实现。
+# 函数用途: 原子发布某来源的新快照。
+def _publish(source: _FileConfigs, snapshot: _LiveSnapshot) -> None:
+    source.snapshot = snapshot
+
+
+# LLM: 调用方持有 _LOCK（遍历弱集合需要与登记互斥）；只读配置对象上的守卫来源路径，不做 IO。
+# 函数用途: 收集同源活绑定当前引用的全部守卫文件路径。
+def _live_guard_paths(source: _FileConfigs) -> frozenset:
+    paths = set()
+    for registered in tuple(source.configs):
+        candidate = registered.config()
+        policy = getattr(candidate, "runtime_guard_policy", None) if candidate is not None else None
+        if isinstance(policy, RuntimeGuardPolicy) and policy.source_path:
+            paths.add(Path(policy.source_path))
+    return frozenset(paths)
+
+
+# LLM: 不持 _LOCK 调用。快照未过半个时效界且覆盖所需守卫时直接返回；过半但未超 D-5 上限时只让非阻塞抢到刷新锁的
+#   一个线程重读，其余继续用当前快照；超过上限、缺守卫覆盖或 force 时排队等待，拿到锁后先复核是否已被别人刷新，
+#   因此 N 个并发线程只触发一次读取。读失败也发布（带失败记录），同样受时效界约束，不会让每次调用都重读。
+# 函数用途: 返回某来源在时效界内可用的快照，必要时单航班刷新。
+def _usable_snapshot(source: _FileConfigs, needed: frozenset, *, force: bool = False) -> _LiveSnapshot:
+    acquired = False
+    if not force:
+        snapshot = source.snapshot
+        if needed <= snapshot.covered:
+            age = _monotonic() - snapshot.checked_at
+            if age < LIVE_CONFIG_MAX_STALENESS_SECONDS / 2:
+                return snapshot
+            if age < LIVE_CONFIG_MAX_STALENESS_SECONDS:
+                acquired = source.refresh_lock.acquire(blocking=False)
+                if not acquired:
+                    return snapshot
+    if not acquired:
+        source.refresh_lock.acquire()
+    try:
+        snapshot = source.snapshot
+        if (not force and needed <= snapshot.covered
+                and _monotonic() - snapshot.checked_at < LIVE_CONFIG_MAX_STALENESS_SECONDS / 2):
+            return snapshot
+        with _LOCK:
+            needed = needed | _live_guard_paths(source)
+        snapshot = _read_sources(source.path, snapshot, source.policies, needed, force=force)
+        _publish(source, snapshot)
+        return snapshot
+    finally:
+        source.refresh_lock.release()
+
+
+# LLM: 绑定来源走时效界内的快照，锁外刷新；未绑定的 MY_AGENT_CONFIG 路径无缓存，锁外直接一致读。主 YAML 失败重抛副本，
+#   解析诊断有 error 时仍按原语义失败关闭；_LOCK 只用于登记与读取覆盖基线，不做 IO。
+# 函数用途: 读取此配置绑定的提取值和文件代次。保留宿主覆盖，无须遍历其它配置副本。
 def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
     """读取此配置绑定的提取值和文件代次。保留宿主覆盖，无须遍历其它配置副本。"""
     from .user_config_capability import user_config_path
@@ -229,20 +468,24 @@ def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
         signature = ()
     else:
         path = path.resolve()
+        own = _preload(config) if path == bound_path else None
         with _LOCK:
-            binding = _register(config) if path == bound_path else None
+            binding = _register(config, own) if path == bound_path else None
             source = binding.source if binding is not None else _FILES.get(path)
-            if source is None:
-                fresh, signature = _load_file_generation(path, cache_stat_signature(path.stat()))
-            else:
-                signature = _refresh_file_generation(source)
-                fresh = source.fresh
-            if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
-                raise ValueError("curator configuration has parse errors")
-            enabled = fresh.memory_curator_enabled
-            profile = fresh.memory_curator_model_profile
-            if binding is not None:
-                key = "memory_curator_enabled"
+        if source is None:
+            fresh, signature = _load_file_generation(path, cache_stat_signature(path.stat()))
+        else:
+            snapshot = _usable_snapshot(source, frozenset())
+            if snapshot.yaml_failure is not None:
+                raise _clone_error(snapshot.yaml_failure)
+            fresh, signature = snapshot.fresh, snapshot.version[0][1]
+        if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
+            raise ValueError("curator configuration has parse errors")
+        enabled = fresh.memory_curator_enabled
+        profile = fresh.memory_curator_model_profile
+        if binding is not None:
+            key = "memory_curator_enabled"
+            with _LOCK:
                 current = getattr(config, key)
                 if (config.config_sources.get(key, {}) not in ({}, *fresh.config_layers)
                         or not _same_live_value(current, binding.applied.get(key, _MISSING))):
@@ -256,66 +499,140 @@ class BackgroundAgentIdlePolicyUnavailable(ValueError):
     """本次退役策略来源未知，维护不能据此退役身份。"""
 
 
+# LLM: 读快照（锁外单航班刷新），主 YAML 失败重抛副本；解析诊断有 error 时按原语义失败关闭；_LOCK 只用于登记与读取覆盖基线。
+# 函数用途: 读取当前宿主的退役策略，保留显式的作用域覆盖。
 def read_live_background_agent_idle_retire_hours(config: AgentConfig) -> int:
     """读取当前宿主的退役策略，保留显式的作用域覆盖。"""
     if failure := getattr(config, "_background_agent_idle_policy_failure", ""):
         raise BackgroundAgentIdlePolicyUnavailable(f"background agent idle retirement policy unavailable: {failure}")
     key = _BACKGROUND_IDLE_POLICY_KEY
+    own = _preload(config)
     with _LOCK:
-        binding = _register(config)
-        current = config.background_agent_idle_retire_hours
+        binding = _register(config, own)
         if binding is None:
-            return current
-        source = binding.source
-        _refresh_file_generation(source)
-        fresh = source.fresh
-        if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
-            raise BackgroundAgentIdlePolicyUnavailable("background agent idle retirement configuration has parse errors")
+            return config.background_agent_idle_retire_hours
+    snapshot = _usable_snapshot(binding.source, frozenset())
+    if snapshot.yaml_failure is not None:
+        raise _clone_error(snapshot.yaml_failure)
+    fresh = snapshot.fresh
+    if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
+        raise BackgroundAgentIdlePolicyUnavailable("background agent idle retirement configuration has parse errors")
+    with _LOCK:
+        current = config.background_agent_idle_retire_hours
         if (config.config_sources.get(key, {}) in ({}, *fresh.config_layers)
                 and _same_live_value(current, binding.applied[key])):
             return fresh.background_agent_idle_retire_hours
         return current
 
 
-# LLM: 同一锁内按文件代次解析并整值赋值；未变 YAML 一次 stat、零解析，近期 mtime 不缓存；只更新热刷新字段与守卫快照。
+# LLM: 热路径：不可登记的配置（None，如生产 Gateway 的 AuthManager；空路径的 managed owner）与 _register 同判据立即返回；
+#   快照未过半个时效界且本绑定已对齐当前代次时，不取任何锁、不 stat、不解析，直接返回（来源失败则按作用域重抛副本，
+#   认证调用方因此拒绝）。其余情况走慢路径；force 与 path 一律走慢路径并同步重读。返回值是本次实际应用到同源各副本的变化键。
 # 函数用途: 把最新文件开关与闭环策略应用到所有已注册副本，并返回实际变化的键。
 def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[str]:
+    if path is None:
+        raw_path = getattr(config, "config_path", "")
+        if not isinstance(config, AgentConfig) or not isinstance(raw_path, (str, Path)) or not raw_path:
+            return frozenset()
+        binding = getattr(config, "_live_switch_binding", None)
+        if (not force and isinstance(binding, _ConfigBinding) and binding.config() is config
+                and binding.raw_path == raw_path):
+            snapshot = binding.source.snapshot
+            if (_monotonic() - snapshot.checked_at < LIVE_CONFIG_MAX_STALENESS_SECONDS / 2
+                    and _binding_current(config, binding, snapshot)):
+                if snapshot.failure is not None:
+                    raise _clone_error(snapshot.failure)
+                return frozenset()
+    return _refresh_slow(config, path, force)
+
+
+# LLM: 纯读、无锁、无 IO；与 _apply_snapshot 判定一致：守卫对象与代次、来源元数据身份都未变，且开关已安定，
+#   或未安定键当前仍被覆盖挡住（来源不是文件层或值已偏离基线）。并发应用期间读到旧值只等价于“早一步调用”。
+# 函数用途: 判断某绑定在给定快照下是否已无事可做。
+def _binding_current(config, binding: _ConfigBinding, snapshot: _LiveSnapshot) -> bool:
+    generation = snapshot.generation
+    sources = config.config_sources
+    if (binding.guard_revision != generation or config.runtime_guard_policy is not binding.guard_policy
+            or sources is not binding.published_provenance):
+        return False
+    if binding.settled_revision == generation:
+        return True
+    if binding.pending_revision != generation:
+        return False
+    applied = binding.applied
+    return not any(
+        sources.get(key, {}) in snapshot.file_sources
+        and _same_live_value(getattr(config, key, _MISSING), applied.get(key, _MISSING))
+        for key in binding.pending)
+
+
+# LLM: 慢路径：锁外解析路径与首次加载；短暂持 _LOCK 登记并取得需覆盖的守卫路径；锁外单航班刷新；最后持 _LOCK 只做应用。
+#   path 与 config 同给时沿原语义：登记 config，刷新 path 指向的来源。
+# 函数用途: 热路径未命中时，按需刷新快照并应用到同源全部副本。
+def _refresh_slow(config, path, force) -> frozenset[str]:
+    own = _preload(config) if config is not None else None
+    target = Path(path).expanduser().resolve() if path is not None else None
     with _LOCK:
-        binding = _register(config) if config is not None else None
-        if path is None:
-            source = binding.source if binding is not None else None
+        binding = _register(config, own) if config is not None else None
+        if target is not None:
+            source = _FILES.get(target)
         else:
-            source = _FILES.get(Path(path).expanduser().resolve())
+            source = binding.source if binding is not None else None
         if source is None:
             return frozenset()
-        _refresh_file_generation(source, force=force)
-        changed = set()
-        checked_policies = {}
-        for registered in tuple(source.configs):
-            candidate = registered.config()
-            if candidate is None:
-                continue
-            apply_switches = force or registered.settled_revision != source.revision
-            guard_before = registered.guard_applied.copy()
-            try:
-                if apply_switches:
-                    changed.update(_apply_switches(candidate, registered, source.fresh))
-                    # 只有全部文件基线都已采用，外部局部覆盖才不可能产生待补的文件更新。
-                    registered.settled_revision = source.revision if all(
-                        _same_live_value(previous, getattr(source.fresh, key, _MISSING))
-                        for key, previous in registered.applied.items()
-                    ) else None
-                changed.update(_refresh_guard(candidate, registered, checked_policies, force=force))
-            finally:
-                # 策略加载失败不能丢掉已经采用的 YAML 基线；无变化时发布器不分配新来源对象。
-                if (apply_switches or guard_before != registered.guard_applied
-                        or candidate.config_sources is not registered.published_provenance):
-                    _publish_provenance(candidate, registered)
-        # 完整成功扫描才退役已无活绑定使用的守卫快照；常态只比较大小，不遍历缓存。
-        if len(source.policies) > len(checked_policies):
+        needed = _live_guard_paths(source)
+    _usable_snapshot(source, needed, force=force)
+    with _LOCK:
+        return _apply_snapshot(source, force=force)
+
+
+# LLM: 调用方持有 _LOCK；只把当前已发布快照套用到全部活绑定，不做文件 IO；未安定绑定照旧每次重核覆盖。
+#   守卫缓存只在完整且无失败的一轮之后、并能非阻塞拿到刷新锁时退役（不在 _LOCK 下等待刷新锁）。
+#   有效部分全部应用并发布来源元数据之后，才对失败作用域重抛副本。
+# 函数用途: 把最新快照应用到同源所有已注册副本，并返回实际变化的键。
+def _apply_snapshot(source: _FileConfigs, *, force: bool) -> frozenset[str]:
+    snapshot = source.snapshot
+    changed = set()
+    checked_policies = {}
+    for registered in tuple(source.configs):
+        candidate = registered.config()
+        if candidate is None:
+            continue
+        apply_switches = force or registered.settled_revision != snapshot.generation
+        guard_before = registered.guard_applied.copy()
+        try:
+            if apply_switches:
+                changed.update(_apply_switches(candidate, registered, snapshot.fresh))
+                _settle(registered, snapshot)
+            changed.update(_refresh_guard(candidate, registered, checked_policies, snapshot))
+        finally:
+            # 策略加载失败不能丢掉已经采用的 YAML 基线；无变化时发布器不分配新来源对象。
+            if (apply_switches or guard_before != registered.guard_applied
+                    or candidate.config_sources is not registered.published_provenance):
+                _publish_provenance(candidate, registered)
+    # 完整成功扫描才退役已无活绑定使用的守卫快照；常态只比较大小，不遍历缓存。
+    if (snapshot.failure is None and len(source.policies) > len(checked_policies)
+            and source.refresh_lock.acquire(blocking=False)):
+        try:
             for stale_path in source.policies.keys() - checked_policies.keys():
                 del source.policies[stale_path]
-        return frozenset(changed)
+        finally:
+            source.refresh_lock.release()
+    if snapshot.failure is not None:
+        raise _clone_error(snapshot.failure)
+    return frozenset(changed)
+
+
+# LLM: 调用方持有 _LOCK；安定判定与原实现一致（全部文件基线都已采用）；未安定时记下仍待采用的键供热路径无锁复核。
+# 函数用途: 记录绑定对当前快照的安定状态。
+def _settle(binding: _ConfigBinding, snapshot: _LiveSnapshot) -> None:
+    fresh = snapshot.fresh
+    settled = all(_same_live_value(previous, getattr(fresh, key, _MISSING)) for key, previous in binding.applied.items())
+    binding.settled_revision = snapshot.generation if settled else None
+    binding.pending = () if settled else tuple(
+        key for key, previous in binding.applied.items()
+        if (value := getattr(fresh, key, _MISSING)) is not _MISSING and not _same_live_value(previous, value))
+    binding.pending_revision = snapshot.generation
 
 
 # LLM: 认证与边缘身份开关作为一组校验，既核新文件，也核 owner 覆盖后的实际组合；错误仅投影固定原因，不回显凭据。
@@ -381,33 +698,23 @@ def _apply_switches(config, binding, fresh) -> set[str]:
     return changed
 
 
-# LLM: 仅重核已绑定宿主策略的来源，每个策略文件每次刷新只 stat 一次；数字预算保持原快照，不从 YAML 猜宿主根。
-# 函数用途: 检测部署策略文件变化，将两个守卫 bool 的新快照交给配置消费者。
-def _refresh_guard(config, binding, checked, *, force) -> set[str]:
+# LLM: 调用方持有 _LOCK；只读已发布快照中的守卫策略，不做 stat 或解析。快照未覆盖该路径（策略刚被替换）时不记对齐，
+#   留待下一次慢路径补读；该路径读失败且无上一版时保留配置现值、只记对齐（失败由快照重抛）。数字预算保持原快照，不从 YAML 猜宿主根。
+# 函数用途: 将两个守卫 bool 的新快照交给配置消费者，并记录该绑定已对齐的快照代次。
+def _refresh_guard(config, binding, checked, snapshot) -> set[str]:
     policy = config.runtime_guard_policy
     if not isinstance(policy, RuntimeGuardPolicy) or not policy.source_path:
+        binding.guard_revision, binding.guard_policy = snapshot.generation, policy
         return set()
     path = Path(policy.source_path)
-    source = binding.source
+    if path not in snapshot.covered:
+        return set()
     if path not in checked:
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            signature, trustworthy = None, False
-        else:
-            signature = cache_stat_signature(stat)
-            trustworthy = cache_entry_trustworthy(stat.st_mtime_ns)
-        cached = source.policies.get(path)
-        if force or not trustworthy or cached is None or cached[0] != signature:
-            fresh = runtime_guard_policy(path, home_root=path.parent.parent)
-            if trustworthy:
-                source.policies[path] = (signature, fresh)
-            else:
-                source.policies.pop(path, None)
-        else:
-            fresh = cached[1]
-        checked[path] = fresh
+        checked[path] = snapshot.guards.get(path)
     fresh = checked[path]
+    if fresh is None:
+        binding.guard_revision, binding.guard_policy = snapshot.generation, policy
+        return set()
     updates = {
         key: getattr(fresh, key) for key in _GUARD_KEYS
         if getattr(policy, key) == binding.guard_applied.get(key, getattr(policy, key))
@@ -419,4 +726,37 @@ def _refresh_guard(config, binding, checked, *, force) -> set[str]:
             object.__setattr__(replacement, name, getattr(fresh, name))
         config.runtime_guard_policy = replacement
     binding.guard_applied.update(updates)
+    binding.guard_revision, binding.guard_policy = snapshot.generation, config.runtime_guard_policy
     return changed
+
+
+# LLM: 进程内写入口专用（参数中心事务、部署策略写入）：必须在文件锁之内、_LOCK 之外进入；按路径排序获取受影响来源的
+#   刷新锁，写盘、回读与回滚期间并发刷新看不到半写的多文件状态。退出（含异常）时持锁强制一致重读并发布快照，
+#   因此写入口返回前新值已对本进程热路径可见；发布出错只把快照标为立即过期，不改变写入结果。刷新器与热路径从不拿
+#   文件锁，锁序恒为 文件锁 → 刷新锁 → _LOCK。不直接改配置对象：各副本在下一次热路径调用时应用并得到变化键。
+# 函数用途: 让配置或守卫文件的进程内写入在写入口返回前就发布为新快照。
+@contextmanager
+def live_config_write_scope(*paths):
+    targets = {Path(item).expanduser().resolve() for item in paths}
+    with _LOCK:
+        candidates = [(source, _live_guard_paths(source) | source.snapshot.covered) for source in list(_FILES.values())]
+    affected = sorted(
+        (source for source, guards in candidates
+         if source.path in targets or any(item.expanduser().resolve() in targets for item in guards)),
+        key=lambda source: str(source.path))
+    held = []
+    try:
+        for source in affected:
+            source.refresh_lock.acquire()
+            held.append(source)
+        yield
+    finally:
+        for source in held:
+            try:
+                with _LOCK:
+                    needed = _live_guard_paths(source)
+                _publish(source, _read_sources(source.path, source.snapshot, source.policies, needed, force=True))
+            except Exception:
+                _publish(source, replace(source.snapshot, checked_at=float("-inf")))
+            finally:
+                source.refresh_lock.release()

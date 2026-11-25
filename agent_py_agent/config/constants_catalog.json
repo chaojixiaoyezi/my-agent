@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1851,
+  "count": 1853,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11178,6 +11178,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "进程内按宿主根缓存已解析部署策略的根数上限；超出时逐出最久未用的根，未命中只是重新读取解析。"
+    },
+    {
+      "name": "LIVE_CONFIG_CONSISTENT_READ_ATTEMPTS_COUNT",
+      "file": "agent_py_agent/agent/settings/live_switches.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "一致读最多整轮尝试的次数：读后复核 stat 仍见来源变化就整轮重读，用尽即按刷新失败处理并保留上一版。"
+    },
+    {
+      "name": "LIVE_CONFIG_MAX_STALENESS_SECONDS",
+      "file": "agent_py_agent/agent/settings/live_switches.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "D-5 鉴权时效上限：已发布快照最多被热路径沿用这么久，带外编辑因此在此时限内生效；快照过半时由单个线程刷新。"
     },
     {
       "name": "BROWSER_LOGIN_SECONDS",

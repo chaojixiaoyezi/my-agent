@@ -394,7 +394,10 @@ def test_service_tick_applies_real_config_file_switches_without_snapshot_polling
         from agent_py_agent.cli import gateway_process as gp
         from agent_py_agent.agent.settings.config import load_config
         from agent_py_agent.agent.settings.live_switches import register_live_config
+        from agent_py_agent.agent.settings import live_switches
         from agent_py_agent.agent.gateway_parts.background_resource_report import gateway_memory_tracing
+        # 逐 tick 断言刚写入的 YAML 立即被采用；D-5 只要求带外编辑 ≤1 s 生效，这里把时效界钉为 0 同步重读。
+        live_switches.LIVE_CONFIG_MAX_STALENESS_SECONDS=0.0
         path=Path.cwd()/'agent.yaml'
         def write(value):
             pending=path.with_suffix('.pending')

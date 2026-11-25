@@ -32,6 +32,7 @@ from .config_io import (
     validate_config_scalar_text,
     write_config_bytes_atomic_unlocked,
 )
+from .live_switches import live_config_write_scope
 from .parameter_registry import (
     SOURCE_AGENT,
     SOURCE_CAPABILITY,
@@ -417,6 +418,7 @@ def _validate_secret_source(key: str, actual: object) -> None:
 
 
 # LLM: 原单项调用与追加批次共享路径锁->账本锁、一次候选发布、CAS及两份原字节恢复；旧调用返回字段不变。
+#   账本锁内再进入 live_config_write_scope：写盘、回读与回滚期间挡住并发热刷新，退出时同步发布新快照（锁序 文件锁→刷新锁）。
 # 函数用途: 为单值和多字段配置变更执行唯一事务，回执只报告完整候选的正式回读结果。
 def _config_transaction(spec, paths, rendered, origin, *, action, expected=_UNSPECIFIED, reverts="", updates=()):
     source_path = _write_target(spec, paths)
@@ -457,7 +459,7 @@ def _config_transaction(spec, paths, rendered, origin, *, action, expected=_UNSP
             raise ParameterChangeError("CONFIG_REVISION_CONFLICT", "预检期间配置发生变化，没有覆盖。")
         ledger_base = paths.user_path if paths.user_path is not None else path
         ledger = ledger_path(Path(ledger_base)).resolve()
-        with locked_json_path(ledger):
+        with locked_json_path(ledger), live_config_write_scope(path):
             # 账本锁可能等待；冲突必须发生在发布及恢复边界之外，不能把并发新版本恢复成旧字节。
             if source_path.is_symlink() or source_path.resolve() != path or path.is_symlink():
                 raise ParameterChangeError("CONFIG_PATH_INVALID", "配置目标已改变。")
