@@ -15,6 +15,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ from ..common.json_io import (
     write_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..settings.defaults import resident_owner_capacity
 from .process_cleanup_evidence import confirm_cleanup_reference, validate_cleanup_reference
@@ -117,8 +119,21 @@ class _ProcessRecordFiles:
 _PROCESS_RECORD_FILES_CACHE: OrderedDict[str, _ProcessRecordFiles] = OrderedDict()
 
 
-# 无队列的冷读额度；卡在宿主文件系统的读者占住自己的额度，调用者按墙钟期限退出。
-_PROCESS_RECORDS_SCAN_SLOTS = threading.BoundedSemaphore(16)
+# 无队列的冷读额度（同时在读的读者数）；卡在宿主文件系统的读者占住自己的额度，调用者按墙钟期限退出。
+_PROCESS_RECORDS_SCAN_READERS_COUNT = 16
+_PROCESS_RECORDS_SCAN_SLOTS = threading.BoundedSemaphore(_PROCESS_RECORDS_SCAN_READERS_COUNT)
+# S4-1：读者线程常驻复用、空闲超时退役，不再每次读取新建线程（负载下约占全部线程创建的一半）。
+#   额度先于提交取得、在读者收尾时归还，池内工位数等于额度：提交至多等一个刚归还额度的读者回到池里，
+#   卡住的读者照旧只占自己的工位。
+_PROCESS_RECORDS_SCAN_READERS = DurableDaemonThreadPoolExecutor(
+    max_workers=_PROCESS_RECORDS_SCAN_READERS_COUNT, thread_name_prefix="process-session-list")
+
+
+# 函数用途: 读者内未归类的异常原先随线程退出打到 threading.excepthook；改用池后记一条告警，不让它静默消失。
+def _report_reader_escape(future) -> None:
+    error = None if future.cancelled() else future.exception()
+    if error is not None:
+        _LOGGER.warning("PROCESS_LIST_READER_FAILED %s", type(error).__name__, exc_info=error)
 
 
 class _ProcessRecordsScanBatch:
@@ -1008,9 +1023,11 @@ class ProcessSessionStore:
                     _PROCESS_RECORDS_SCAN_SLOTS.release()
                     batch.done.set()
 
-            reader = threading.Thread(target=scan, name="process-session-list", daemon=True)
             try:
-                reader.start()
+                # 每次读取在提交方上下文的副本里运行（与 3.14t 上新建线程继承上下文一致，控制面容量类别等随调用方），
+                #   读者线程自身的上下文保持为空，前一次读取设置的上下文变量不会留给下一次。
+                _PROCESS_RECORDS_SCAN_READERS.submit(copy_context().run, scan).add_done_callback(
+                    _report_reader_escape)
             except RuntimeError as exc:
                 with _PROCESS_RECORDS_PROJECTION_LOCK:
                     _PROCESS_RECORDS_SCAN_BATCHES.pop(key, None)
