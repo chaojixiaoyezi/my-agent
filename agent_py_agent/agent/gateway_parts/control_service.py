@@ -90,9 +90,11 @@ from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
     allowed_stop_process_ids,
+    note_cleanup_abandoned,
     note_cleanup_started,
     note_stop_acted_partial,
     note_stop_target,
+    report_cleanup_escape,
     run_tracked_cleanup,
     stop_root_allowed,
     stop_target_allowed,
@@ -3602,10 +3604,17 @@ def _cancel_request_execution(request_id: str, *, resources: object) -> None:
 
     # S1-4：本进程发起的整树清理登记结束与否，停止回执的“进程已物理退出”证明据此等待。
     note_cleanup_started(request_id)
-    _STOP_CLEANUPS.submit(
-        Context().run, _run_named_cleanup, request_id,
-        lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS),
-    )
+    try:
+        future = _STOP_CLEANUPS.submit(
+            Context().run, _run_named_cleanup, request_id,
+            lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS),
+        )
+    except BaseException:
+        # T4-05：提交失败时作业不会执行（池的提交是原子的）：登记改记结束且未确认，再原样上抛。
+        note_cleanup_abandoned(request_id)
+        raise
+    # T4-05：清理里漏出的异常不随 Future 静默消失。
+    future.add_done_callback(report_cleanup_escape)
 
 
 # 每个会话视图每个目录最多核读这么多份候选记录（常规 .json 文件）；超出后必须标部分覆盖，不能把未知当成空闲。

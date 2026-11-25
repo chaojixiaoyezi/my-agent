@@ -165,6 +165,28 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self._waiting_workers = 0
         # 用户 initializer 可能长时间持有启动阶段，不能把它计为即将可用的队列工位。
         self._account_worker_start = account_worker_start and initializer is None
+        # T4-05：本线程正在本池 submit 里扩容时，扩容失败先记在这里，由 submit 决定撤回作业还是按已提交返回。
+        self._submit_expansion = threading.local()
+
+    # LLM: T4-05：标准库 submit 先把作业放进队列、再扩容；扩容抛错（起线程失败）时作业已在队列里，调用方却按“没交出去”
+    #   回滚登记、归还额度，作业之后仍会被已有工位执行（额度重复归还、单飞被打破）。这里让提交原子化：扩容失败时取消
+    #   本次作业的 Future；取消成功（还没有工位领走）就原样上抛，作业永不执行；已被工位领走（取消失败）说明作业确实在跑，
+    #   记一条告警后按提交成功返回（KeyboardInterrupt 一类非 Exception 仍上抛）。不复制标准库 submit（3.12 与 3.14
+    #   构造作业项的方式不同），只截住它调用的扩容。
+    # 函数用途: 原子地提交作业：要么返回一个会执行的 Future，要么抛错且作业不会执行。
+    def submit(self, fn, /, *args, **kwargs):
+        state = self._submit_expansion
+        state.active, state.error = True, None
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        finally:
+            state.active = False
+        error, state.error = state.error, None
+        if error is not None:
+            if future.cancel() or not isinstance(error, Exception):
+                raise error
+            _base.LOGGER.warning("Durable executor expansion failed after a worker took the work", exc_info=error)
+        return future
 
     # LLM: 只在空闲线程到期判定时读取（持 _shutdown_lock），只读整数，不取别的锁；进程默认在到期时才读，
     #   模块导入时就建好的池也能用上 Gateway 启动后设定的值。
@@ -172,7 +194,20 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     def _core_worker_count(self) -> int:
         return min(_core_resident_threads, self._max_workers) if self._resident_core else 0
 
+    # LLM: T4-05：在本池 submit 里调用时把扩容失败交给 submit（见上）；工位线程里的补扩容照旧上抛给调用方处理。
+    # 函数用途: 按需为本池补一个工位线程。
     def _adjust_thread_count(self) -> None:
+        state = self._submit_expansion
+        if not getattr(state, "active", False):
+            self._start_worker_if_needed()
+            return
+        try:
+            self._start_worker_if_needed()
+        except BaseException as error:  # noqa: BLE001 交给 submit 撤回作业后原样上抛
+            state.error = error
+
+    # 函数用途: 队列里的作业多于空闲工位、且未到上限时起一个守护工位线程（起线程失败原样上抛）。
+    def _start_worker_if_needed(self) -> None:
         if len(self._threads) >= self._max_workers:
             return
         queue = self._work_queue

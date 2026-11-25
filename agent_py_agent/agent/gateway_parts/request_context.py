@@ -765,7 +765,19 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
         _maintain_history_repair(jobs[0])
     elif jobs:
         # 同一轮至多并行上限个作业，全部完成后归还维护槽；作业在调用方上下文的副本里运行（与 3.14t 上新建线程继承上下文一致）。
-        futures = [_HISTORY_REPAIR_WORKERS.submit(copy_context().run, _maintain_pooled_history_repair, job) for job in jobs]
+        futures = []
+        try:
+            for job in jobs:
+                futures.append(_HISTORY_REPAIR_WORKERS.submit(copy_context().run, _maintain_pooled_history_repair, job))
+        except BaseException:
+            # T4-05：提交失败的作业不会执行（池的提交是原子的）：它和之后没交出去的作业归还运行位、退回队列（期间若有
+            #   新通知已重新入队，保留新的那条）；已交出去的照常做完，再上抛。
+            with _HISTORY_REPAIR_LOCK:
+                for key, store, failures in jobs[len(futures):]:
+                    _HISTORY_REPAIR_RUNNING.discard(key)
+                    _HISTORY_REPAIR_QUEUE.setdefault(key, (store, failures, 0.0, ""))
+            wait_futures(futures)
+            raise
         wait_futures(futures)
         for future in futures:
             future.result()

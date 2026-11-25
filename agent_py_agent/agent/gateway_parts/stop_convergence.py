@@ -452,6 +452,24 @@ def note_cleanup_started(target_id: str) -> None:
                 del _CLEANUPS[settled]
 
 
+# LLM: T4-05：登记了却没能交给清理池（提交抛错，作业不会执行）时调用：在途项改记结束且未确认，不再占着在途名额；
+#   退出证明照旧缺 physical_exit（未确认），不会因此被当成清理成功。
+# 函数用途: 把一次登记了但没能启动的任务资源清理记为结束且未确认。
+def note_cleanup_abandoned(target_id: str) -> None:
+    with _LOCK:
+        if target_id in _CLEANUPS and _CLEANUPS[target_id] is None:
+            _CLEANUPS[target_id] = False
+
+
+# LLM: T4-05：清理作业里漏出的异常原先随线程退出打到 threading.excepthook；改用池后 Future 无人读取，异常静默消失。
+#   作为清理池 Future 的 done 回调记一条告警；清理状态已由 run_tracked_cleanup 的 finally 记成未确认，这里不改。
+# 函数用途: 清理池作业结束时报告漏出的异常。
+def report_cleanup_escape(future) -> None:
+    error = None if future.cancelled() else future.exception()
+    if error is not None:
+        logger.warning("STOP_CLEANUP_FAILED %s", type(error).__name__, exc_info=error)
+
+
 # 函数用途: 在清理线程里运行资源清理，并按清理报告记下是否全部确认。
 def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict]) -> dict | None:
     confirmed = False

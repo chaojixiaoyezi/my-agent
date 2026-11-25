@@ -1028,11 +1028,15 @@ class ProcessSessionStore:
                 #   读者线程自身的上下文保持为空，前一次读取设置的上下文变量不会留给下一次。
                 _PROCESS_RECORDS_SCAN_READERS.submit(copy_context().run, scan).add_done_callback(
                     _report_reader_escape)
-            except RuntimeError as exc:
+            except BaseException as exc:
+                # T4-05：池的提交是原子的，抛错即作业不会执行，额度与合并批次在这里归还一次。只有 RuntimeError（起线程
+                #   失败、池已关）按读不到返回；其余异常归还后原样上抛，不留下永远不完成的批次（同键读者会一直等到期限）。
                 with _PROCESS_RECORDS_PROJECTION_LOCK:
                     _PROCESS_RECORDS_SCAN_BATCHES.pop(key, None)
                 _PROCESS_RECORDS_SCAN_SLOTS.release()
                 batch.done.set()
+                if not isinstance(exc, RuntimeError):
+                    raise
                 return unavailable(type(exc).__name__)
         while (remaining := deadline - time.monotonic()) > 0:
             raise_if_cancelled()
