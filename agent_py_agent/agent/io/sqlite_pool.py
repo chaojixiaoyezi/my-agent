@@ -313,9 +313,19 @@ def capacity_class() -> str:
 #   - 不按库拆计数锁：CPython 没有原子 CAS，进程级计数每次预约都要加锁，按库再拆一把锁只会多加一次锁。
 #   - S3 复审 D-P1-3：入睡前的"尝试之后有没有进展"也按范围判断。每库原因只看该库所在格的进展序号，不再看全局序号：
 #     否则多库高频归还时，尝试与入睡之间几乎总有别的库归还，队头每次都不睡，空转着反复抢这把锁直到等待上限。
+#   - S3-11e（锁内尾延迟）：锁内不分配会计入回收阈值的对象（集合、生成器、迭代器、deque、条件变量），也不做 Path 的
+#     首次哈希（要解析并格式化路径）。计数键在票据构造时算好并先哈希一次（3.14 起元组缓存哈希）；唤醒与 FIFO 移交
+#     在放锁之后：进展等待者的条件变量挂在单独的 wake_lock 上，推进序号与登记/注销等待者都在 self.lock 内，所以
+#     推进的一方在锁内就取到了要唤醒的等待格，放锁后再 notify，被唤醒者不再回头挤账本锁。
+#     两把锁从不嵌套：持 self.lock 时不取 wake_lock，持 wake_lock 时不取 self.lock。
+#   - 锁内持有时长按墙钟每次都记（ledger_hold）；同一窗口的本线程 CPU 时长按 1/N 采样（ledger_hold_cpu），
+#     两者相差大说明持锁时被抢占或被别的线程的 STW 回收停住，相近说明是锁内工作本身。
 _ANY_DATABASE = None
 # 按库进展序号的分格数（个）：固定大小，不随库的数量增长；不同库落在同一格只会多一次无害的重试。
 _PROGRESS_STRIPES_COUNT = 1024
+# thread_time_ns 在 macOS 上是一次 mach 调用（实测单线程约 0.2 µs、16 线程并发约 0.35–0.7 µs），每次持锁都测会拉长锁内时长。
+# 账本锁内 CPU 时长的采样间隔（次）：预约与归还各自每这么多次持锁测一次本线程 CPU 时间，摊到每次持锁约几十纳秒。
+_LEDGER_CPU_SAMPLE_EVERY_COUNT = 16
 
 
 # 函数用途: 库在按库进展序号里的格号（在锁外算好再进锁）。
@@ -327,6 +337,12 @@ class _CapacityLedger:
     def __init__(self):
         self.lock = threading.Lock()
         self.sampling = threading.Lock()
+        # S3-11e：进展等待者的条件变量用的锁；只在 notify 与入睡/醒来复查时持有，与 self.lock 从不嵌套。
+        self.wake_lock = threading.Lock()
+        # S3-11e：预约与归还各自距下一次 CPU 时长采样还剩的持锁次数（在 self.lock 内递减）。分开计数：两者常成对交替，
+        #   合用一个计数且间隔为偶数时会只采到其中一种。
+        self.reserve_cpu_countdown = _LEDGER_CPU_SAMPLE_EVERY_COUNT
+        self.release_cpu_countdown = _LEDGER_CPU_SAMPLE_EVERY_COUNT
         self.sequence = 0
         self.db_sequences = [0] * _PROGRESS_STRIPES_COUNT
         self.wakeups = {}
@@ -341,14 +357,16 @@ class _CapacityLedger:
         self.live_fd = 0
         self.fd_sample = None
 
+    # LLM: S3-11e：计数键用票据构造时算好的（哈希也已在锁外算过），不在锁内拼元组；两条保留车道的 FD 余量逐条相加，
+    #   不用生成器（生成器与迭代器都会计入回收阈值，可能让一次 STW 回收落在锁内）。判定结果与旧写法相同。
     # 函数用途: 锁内判定（调用方持 self.lock）。返回 (拒绝原因, 是否离 FD 软限过近)；过近时由调用方在锁外重新测量后复判。
     def _refusal(self, ticket, db_limit, process_limit, source_limit, soft):
-        backend, database, lane = ticket.backend, ticket.database, ticket.lane
-        if self.by_type[backend, lane] >= process_limit:
+        backend, lane = ticket.backend, ticket.lane
+        if self.by_type[ticket.type_key] >= process_limit:
             return backend + "_connection_capacity_process", False
-        if self.by_db[backend, database, lane] >= db_limit:
+        if self.by_db[ticket.db_key] >= db_limit:
             return backend + "_connection_capacity_database", False
-        if ticket.source is not None and self.by_source[ticket.source, lane] >= source_limit:
+        if ticket.source_key is not None and self.by_source[ticket.source_key] >= source_limit:
             return backend + "_pool_capacity", False
         if not ticket.fds:
             return "", False
@@ -358,14 +376,18 @@ class _CapacityLedger:
         sample = self.fd_sample
         if soft is None or sample is None:
             return "", False
-        keep = sum(max(0, reserved_per_lane - self.fd_by_lane[reserved])
-                   for reserved in ("renewal", "control") if reserved != lane)
+        keep = 0
+        if lane != "renewal":
+            keep += max(0, reserved_per_lane - self.fd_by_lane["renewal"])
+        if lane != "control":
+            keep += max(0, reserved_per_lane - self.fd_by_lane["control"])
         estimate = sample[1] + max(0, self.live_fd - sample[2])
         near = soft - estimate - self.pending_fd < 2 * (keep + ticket.fds)
         return ("fd_reserve_exhausted" if estimate + self.pending_fd + ticket.fds + keep > soft else ""), near
 
     # LLM: 锁外列一次 /dev/fd。样本的时刻取列目录之前，live_fd 也在列目录之前读取，这期间打开的连接可能被重复计入，
     #   估算只会偏保守。新样本与旧估算相差超过 FD 预留时计 fd_estimate_drift，并以实数为准。
+    #   S3-11e：新样本元组在锁外建好，锁内只交换引用。
     # 函数用途: 确保 FD 样本不早于 stale_before：已经够新就直接返回；否则单飞测量，并发请求排在同一把采样锁后复用结果。
     def calibrate(self, stale_before):
         sample = self.fd_sample
@@ -381,32 +403,43 @@ class _CapacityLedger:
             fds = _open_fds()
             if fds is None:
                 return
+            sample = (started, len(fds), live)
             with self.lock:
-                previous, self.fd_sample = self.fd_sample, (started, len(fds), live)
+                previous, self.fd_sample = self.fd_sample, sample
         if previous is not None:
             drift = abs(len(fds) - (previous[1] + max(0, live - previous[2])))
             if drift > max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve):
                 health_metrics.SQLITE_ADMISSION.add("fd_estimate_drift")
 
+    # LLM: S3-11e：记账用票据上现成的计数键（锁内不分配）。墙钟窗口（ledger_hold）每次都记，语义不变：取锁之后到
+    #   放锁之前；每 _LEDGER_CPU_SAMPLE_EVERY_COUNT 次预约持锁在同一窗口内再测一次本线程 CPU 时长（ledger_hold_cpu），
+    #   两个直方图都在放锁后写入。
     # 函数用途: 一次锁内判定与记账，返回 (拒绝原因, 是否需要重新测量后复判)。
     #   离软限过近时（FD 拒绝必然过近），decide 为假就不记账、不拒绝，交给调用方在锁外重新测量后复判。
     def _admit(self, ticket, db_limit, process_limit, source_limit, soft, *, decide):
         with self.lock:
             held = health_metrics.monotonic()
+            self.reserve_cpu_countdown -= 1
+            cpu = health_metrics.thread_time_ns() if self.reserve_cpu_countdown <= 0 else None
             refusal, near = self._refusal(ticket, db_limit, process_limit, source_limit, soft)
             recheck = near and not decide
             if recheck:
                 refusal = ""
             elif not refusal:
-                self.by_type[ticket.backend, ticket.lane] += 1
-                self.by_db[ticket.backend, ticket.database, ticket.lane] += 1
-                if ticket.source is not None:
-                    self.by_source[ticket.source, ticket.lane] += 1
+                self.by_type[ticket.type_key] += 1
+                self.by_db[ticket.db_key] += 1
+                if ticket.source_key is not None:
+                    self.by_source[ticket.source_key] += 1
                 self.pending_fd += ticket.fds
                 self.fd_by_lane[ticket.lane] += ticket.fds
                 ticket.state = "pending"
+            if cpu is not None:
+                self.reserve_cpu_countdown = _LEDGER_CPU_SAMPLE_EVERY_COUNT
+                cpu = health_metrics.thread_time_ns() - cpu
             hold = health_metrics.monotonic() - held
         health_metrics.SQLITE_LEDGER_HOLD.observe(hold, "reserve")
+        if cpu is not None:
+            health_metrics.SQLITE_LEDGER_HOLD_CPU.observe(cpu / 1e9, "reserve")
         return refusal, recheck
 
     def reserve(self, ticket, db_limit, process_limit, source_limit):
@@ -441,30 +474,49 @@ class _CapacityLedger:
             self.cache_total += 1
             return True
 
-    # 函数用途: 唤醒等该库与等任意归还的等待者（调用方持 self.lock）。
-    def _wake(self, database):
-        for key in {database, _ANY_DATABASE}:
-            slot = self.wakeups.get(key)
-            if slot is not None:
-                slot[0].notify_all()
+    # LLM: S3-11e：调用方不持 self.lock。两个等待格由调用方在推进序号的同一段 self.lock 内取出（等待者的登记/注销也在
+    #   self.lock 内），所以取到的就是推进那一刻在等的全部等待者；之后才来的等待者登记时已能看到新序号，不会入睡。
+    #   notify 在 wake_lock 下进行，被唤醒者在 wake_lock 下复查，不再回头挤账本锁。取到的格可能已被注销：notify 一个
+    #   没人等的条件变量无害。两格都为空时不取任何锁。
+    # 函数用途: 放锁后唤醒归还/进展时取出的两类等待格（等该库的与等任意归还的）。
+    def _wake(self, waiting, any_waiting):
+        if waiting is None and any_waiting is None:
+            return
+        with self.wake_lock:
+            if waiting is not None:
+                waiting[0].notify_all()
+            if any_waiting is not None and any_waiting is not waiting:
+                any_waiting[0].notify_all()
 
+    # LLM: S3-11e：推进序号与取出等待格在同一段 self.lock 内，notify 在放锁之后（见 _wake）。没有任何等待者时（常态）
+    #   不算库路径的哈希。
     # 函数用途: 记一次与 database 相关的进展（池归还空闲连接、取消或中断），只唤醒相关等待者。
     def note_progress(self, database):
         stripe = _progress_stripe(database)
         with self.lock:
             self.sequence += 1
             self.db_sequences[stripe] += 1
-            self._wake(database)
+            waiting = any_waiting = None
+            if self.wakeups:
+                waiting = self.wakeups.get(database)
+                any_waiting = self.wakeups.get(_ANY_DATABASE)
+        self._wake(waiting, any_waiting)
 
+    # LLM: S3-11e：锁内只读两个整数，结果元组在放锁后组装。
     # 函数用途: 尝试前的进展快照：(全局序号, database 所在格的序号)。
     def progress(self, database=_ANY_DATABASE):
         stripe = _progress_stripe(database)
         with self.lock:
-            return self.sequence, self.db_sequences[stripe]
+            sequence, db_sequence = self.sequence, self.db_sequences[stripe]
+        return sequence, db_sequence
 
     # LLM: previous 为 (库, 尝试前的 progress(库) 快照)。库为 _ANY_DATABASE 时看全局序号，任意归还都算进展（进程级与 FD
     #   原因）；否则只看该库所在格的序号，只有该库（或同格的库）的归还与进展通知才算。入睡前已经有相关进展就立即返回真，
     #   由调用方重试，不会漏掉唤醒。
+    #   S3-11e：条件变量挂在 wake_lock 上。"复查进展 + 登记"在同一段 self.lock 内：推进序号的一方（也在 self.lock 内）
+    #   要么排在登记之前（登记时的复查已看到新序号，立即返回），要么排在之后（它取到这个等待格，放锁后在 wake_lock 下
+    #   notify：本线程若已入睡就被唤醒；若还没入睡，入睡前在 wake_lock 下的复查已能看到新序号）。所以不会漏唤醒。
+    #   等待格在锁外预先建好，锁内只挂上去；注销在放开 wake_lock 之后另取 self.lock，两把锁从不嵌套。
     # 函数用途: 等到 previous 之后的相关进展；返回是否有进展（超时为假）。
     def wait_for_progress(self, previous, timeout):
         database, (sequence, db_sequence) = previous
@@ -476,16 +528,19 @@ class _CapacityLedger:
 
             def moved():
                 return self.db_sequences[stripe] != db_sequence
+        fresh = [threading.Condition(self.wake_lock), 0]
         with self.lock:
             if moved():
                 return True
             slot = self.wakeups.get(database)
             if slot is None:
-                slot = self.wakeups[database] = [threading.Condition(self.lock), 0]
+                slot = self.wakeups[database] = fresh
             slot[1] += 1
-            try:
+        try:
+            with self.wake_lock:
                 return slot[0].wait_for(moved, timeout=timeout)
-            finally:
+        finally:
+            with self.lock:
                 slot[1] -= 1
                 if not slot[1]:
                     del self.wakeups[database]
@@ -495,10 +550,11 @@ class _CapacityLedger:
             queue = self.waiters.get(database)
             return queue[0][1] if queue else None
 
-    # LLM: ready 有两种唤醒来源：队头移交（在 self.lock 下置位）与取消（中断/取消令牌回调）。只凭"被唤醒"进入会在
-    #   唤醒与取消判断不一致时越过队头（例如收尾屏蔽了取消判断），所以醒来后在锁下确认自己是队头（S1-2）：
-    #   是就进入；不是就清零，再查一次取消（清零前到达的取消靠持久的中断/取消标志看见，之后到达的会重新置位），
-    #   然后按原 deadline 的剩余时间重等；超时仍按原拒绝退出。
+    # LLM: ready 有两种唤醒来源：队头移交（离队者在 self.lock 下摘除自己、放锁后置位，S3-11e）与取消（中断/取消令牌
+    #   回调）。只凭"被唤醒"进入会在唤醒与取消判断不一致时越过队头（例如收尾屏蔽了取消判断），所以醒来后在锁下确认
+    #   自己是队头（S1-2）：是就进入；不是就清零，再查一次取消（清零前到达的取消靠持久的中断/取消标志看见，之后到达的
+    #   会重新置位），然后按原 deadline 的剩余时间重等；超时仍按原拒绝退出。清零必须留在 self.lock 内：移交方的摘除
+    #   也在 self.lock 内，于是"不是队头 → 清零"总排在使本线程成为队头的那次摘除之前，放锁后的置位不会被清掉。
     # 函数用途: 等到自己成为该键 FIFO 的队头；超时抛出原拒绝，可取消时取消即抛出。
     def _wait_for_head(self, queue, ready, deadline, refusal, *, cancellable, check=None):
         check = check or check_read_cancelled
@@ -515,6 +571,11 @@ class _CapacityLedger:
             if cancellable:
                 check()
 
+    # LLM: S3-11e：入队用的 deque 与条目元组在锁外建好，等待键也在锁外先哈希一次；锁内只挂上去、摘下来（摘除按同一
+    #   条目对象的身份命中）。置位都在放锁之后：入队即队头的置位自己的 ready（只有本线程等它）；离队者在锁内摘除自己
+    #   并取出新队头，放锁后再置位它。新队头若在置位前因别的原因醒来，它在锁下看到自己已是队头就进入，迟到的置位落在
+    #   不再等待的 Event 上；它若在置位前离队，离队时会把队头继续移交下去。清零与摘除的先后见 _wait_for_head。
+    # 函数用途: 按等待键排 FIFO，只有队头进入；离队时把队头移交给下一位。
     @contextmanager
     def fifo_turn(self, database, deadline, refusal, *, cancellable=False, check=None):
         from ..common.cancellation import register_cancellation_callback
@@ -524,13 +585,19 @@ class _CapacityLedger:
             # S3-4 断言：事务内不进入容量等待；普通路径已在入队前拒绝，计数只应来自尚未收口的路径。
             health_metrics.SQLITE_ADMISSION.add("wait_in_transaction")
         ready = threading.Event()
+        entry = (ready, refusal.reason)
+        fresh = deque()
+        hash(database)
         waited_from = health_metrics.monotonic()
         with self.lock:
-            queue = self.waiters.setdefault(database, deque())
-            if not queue:
-                ready.set()
-            queue.append((ready, refusal.reason))
+            queue = self.waiters.get(database)
+            if queue is None:
+                queue = self.waiters[database] = fresh
+            head = not queue
+            queue.append(entry)
         try:
+            if head:
+                ready.set()
             with ExitStack() as wakeups:
                 if cancellable:
                     wakeups.enter_context(register_interrupt_wakeup(ready))
@@ -539,20 +606,28 @@ class _CapacityLedger:
             yield
         finally:
             health_metrics.SQLITE_WAIT.observe(health_metrics.monotonic() - waited_from, _wait_label(database))
+            successor = None
             with self.lock:
                 first = queue[0][0] is ready
-                queue.remove((ready, refusal.reason))
+                queue.remove(entry)
                 if not queue:
                     del self.waiters[database]
                 elif first:
-                    queue[0][0].set()
+                    successor = queue[0][0]
+            if successor is not None:
+                successor.set()
 
+    # LLM: S3-11e：计数键与进展格号都取票据上现成的（锁内不拼元组、不算 Path 哈希）。锁内只记账、推进序号并取出要唤醒
+    #   的等待格；notify 在放锁之后（见 _wake），所以墙钟窗口（ledger_hold，语义不变：取锁之后到放锁之前）不再含唤醒
+    #   的系统调用。CPU 时长每 _LEDGER_CPU_SAMPLE_EVERY_COUNT 次归还在同一窗口内测一次（计数与预约分开）。
+    # 函数用途: 归还一张票据的额度（待开或已开），推进进展序号并唤醒相关等待者；重复归还什么也不做。
     def release(self, ticket):
-        stripe = _progress_stripe(ticket.database)
         with self.lock:
             if ticket.state not in {"pending", "open"}:
                 return
             held = health_metrics.monotonic()
+            self.release_cpu_countdown -= 1
+            cpu = health_metrics.thread_time_ns() if self.release_cpu_countdown <= 0 else None
             if ticket.state == "pending":
                 self.pending_fd -= ticket.fds
             else:
@@ -561,17 +636,26 @@ class _CapacityLedger:
             if ticket.cached:
                 self._decrement(self.cached, ticket.database)
                 self.cache_total -= 1
-            self._decrement(self.by_type, (ticket.backend, ticket.lane))
-            self._decrement(self.by_db, (ticket.backend, ticket.database, ticket.lane))
-            if ticket.source is not None:
-                self._decrement(self.by_source, (ticket.source, ticket.lane))
+            self._decrement(self.by_type, ticket.type_key)
+            self._decrement(self.by_db, ticket.db_key)
+            if ticket.source_key is not None:
+                self._decrement(self.by_source, ticket.source_key)
             if ticket.fds:
                 self._decrement(self.fd_by_lane, ticket.lane, ticket.fds)
             self.sequence += 1
-            self.db_sequences[stripe] += 1
-            self._wake(ticket.database)
+            self.db_sequences[ticket.stripe] += 1
+            waiting = any_waiting = None
+            if self.wakeups:
+                waiting = self.wakeups.get(ticket.database)
+                any_waiting = self.wakeups.get(_ANY_DATABASE)
+            if cpu is not None:
+                self.release_cpu_countdown = _LEDGER_CPU_SAMPLE_EVERY_COUNT
+                cpu = health_metrics.thread_time_ns() - cpu
             hold = health_metrics.monotonic() - held
+        self._wake(waiting, any_waiting)
         health_metrics.SQLITE_LEDGER_HOLD.observe(hold, "release")
+        if cpu is not None:
+            health_metrics.SQLITE_LEDGER_HOLD_CPU.observe(cpu / 1e9, "release")
 
     @staticmethod
     def _decrement(counter, key, amount=1):
@@ -589,6 +673,8 @@ class _CapacityLedger:
                     "sqlite_cached_by_db": {str(path): count for path, count in self.cached.items()}}
 
 
+# LLM: S3-11e：backend / database / lane / source 构造后不再改；账本按这几个字段计数用的键与进展格号在构造时（账本锁外）
+#   算好，锁内的判定、记账与归还只用这些现成的键。
 @dataclass
 class _ConnectionTicket:
     ledger: _CapacityLedger
@@ -599,6 +685,21 @@ class _ConnectionTicket:
     source: Hashable | None = None
     state: str = ""
     cached: bool = False
+    type_key: tuple = field(init=False, repr=False, compare=False)
+    db_key: tuple = field(init=False, repr=False, compare=False)
+    source_key: tuple | None = field(init=False, repr=False, compare=False)
+    stripe: int = field(init=False, repr=False, compare=False)
+
+    # LLM: 先各哈希一次只为在锁外完成两件事：Path 的首次哈希（解析并格式化路径，会分配列表与字符串）；3.14 起元组缓存
+    #   自己的哈希，锁内查表不再调用元素的 __hash__。哈希值本身不用；不可哈希的库或来源在这里就报错（旧实现在锁内报）。
+    # 函数用途: 在账本锁外算好本票据的计数键 (backend, lane)、(backend, database, lane)、(source, lane) 与进展格号。
+    def __post_init__(self):
+        self.type_key = (self.backend, self.lane)
+        self.db_key = (self.backend, self.database, self.lane)
+        self.source_key = None if self.source is None else (self.source, self.lane)
+        self.stripe = _progress_stripe(self.database)
+        for key in (self.type_key, self.db_key, self.source_key):
+            hash(key)
 
     def offer_cache(self):
         return self.ledger.offer_cache(self)
@@ -952,13 +1053,20 @@ def _remember_budgeted(connection) -> None:
     opened.append(ref(connection))
 
 
+# LLM: S3-11e：_absolute() 每次新建 Path，它的首次哈希要解析并格式化路径；两者都在取账本锁之前做完，两个上限也在锁外
+#   算好，锁内只读两个计数。只读判断，不记账：真正记为已缓存的是 offer_cache。
+# 函数用途: 判断普通车道还能否再缓存一条该库的连接（进程级与每库缓存额度都未满）。
 def sqlite_cache_has_room(path):
     if capacity_class() != "ordinary":
         return False
     limits = _APPLIED_LIMITS
-    with _CAPACITY.lock:
-        return (_CAPACITY.cache_total < max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
-                and _CAPACITY.cached[_absolute(path)] < max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db))
+    database = _absolute(path)
+    hash(database)
+    process_room = max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
+    database_room = max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db)
+    ledger = _CAPACITY
+    with ledger.lock:
+        return ledger.cache_total < process_room and ledger.cached[database] < database_room
 
 
 def register_connection_pool(pool) -> None:

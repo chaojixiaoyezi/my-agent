@@ -114,6 +114,8 @@ def _gc_summary() -> dict:
     return {**snapshot, "p99_bucket": p99}
 
 
+# LLM: ledger_hold 是账本锁内的墙钟时长（每次持锁都记）；ledger_hold_cpu 是同一窗口里本线程的 CPU 时长
+#   （S3-11e，按 1/N 次持锁采样，计数约为前者的 1/N），两者都按 reserve / release 分组。
 # 函数用途: 汇总每库连接状态：总计、预约加排队最多的前几个库与全局最久借出时长。
 def _sqlite_summary() -> dict:
     light = sqlite_pool.sqlite_health_snapshot()
@@ -132,6 +134,7 @@ def _sqlite_summary() -> dict:
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
         "admission": health_metrics.SQLITE_ADMISSION.snapshot(),
         "ledger_hold": health_metrics.SQLITE_LEDGER_HOLD.snapshot(),
+        "ledger_hold_cpu": health_metrics.SQLITE_LEDGER_HOLD_CPU.snapshot(),
         "limits": light["limits"],
     }
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1856,
+  "count": 1857,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8298,6 +8298,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "S3-4b：上面的列表长到这么多条时，先清掉已关闭或已回收的连接再追加。"
+    },
+    {
+      "name": "_LEDGER_CPU_SAMPLE_EVERY_COUNT",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "账本锁内 CPU 时长的采样间隔（次）：预约与归还各自每这么多次持锁测一次本线程 CPU 时间，摊到每次持锁约几十纳秒。"
     },
     {
       "name": "_PROGRESS_STRIPES_COUNT",

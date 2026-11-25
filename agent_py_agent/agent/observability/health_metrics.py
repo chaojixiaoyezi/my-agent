@@ -15,6 +15,7 @@ import os
 import threading
 import weakref
 from time import monotonic as _monotonic
+from time import thread_time_ns as _thread_time_ns
 from time import time as _wall_time
 
 # 直方图桶数：2 的幂微秒桶覆盖 1 µs 到约 1.1 小时，再往上计入最后一桶。
@@ -179,6 +180,9 @@ SQLITE_WRITE_WAIT = ShardedHistogram("sqlite_write_wait")
 SQLITE_ADMISSION = ShardedCounter("sqlite_admission")
 # SQLite 容量账本锁的持有时长（S3-5），按操作分组：reserve（一次判定与记账）、release（归还与定向唤醒）。
 SQLITE_LEDGER_HOLD = ShardedHistogram("sqlite_ledger_hold")
+# 同一持锁窗口里本线程的 CPU 时长（S3-11e），标签同上，按 1/N 次持锁采样：墙钟远大于它说明持锁时被抢占或被
+#   别的线程的 STW 回收停住，两者相近说明是锁内工作本身。
+SQLITE_LEDGER_HOLD_CPU = ShardedHistogram("sqlite_ledger_hold_cpu")
 # 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / idle（一拍里没有任何连接就绪）。
 PARKED_WAKES = ShardedCounter("http_parked_wakes")
 # 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。
@@ -196,6 +200,12 @@ _THREAD_COUNTER_STATE = {"installed": False}
 # 函数用途: 计量用的单调时钟（导入时绑定的原函数）。
 def monotonic() -> float:
     return _monotonic()
+
+
+# LLM: S3-11e：macOS 上是一次 mach 调用（约 0.2–0.7 µs，比 monotonic 贵一个数量级），热路径只在采样点调用。
+# 函数用途: 计量用的本线程 CPU 时钟（纳秒，导入时绑定的原函数）。
+def thread_time_ns() -> int:
+    return _thread_time_ns()
 
 
 # LLM: 只包一层计数后调用原 start，不改线程语义；幂等，只在 Gateway 进程启动时安装。
