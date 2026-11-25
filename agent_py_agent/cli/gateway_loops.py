@@ -1709,6 +1709,7 @@ class _RequestDispatcher:
 
 
     # LLM: 终态post只能复用本dispatcher的原gate重新核Runtime/owner政策；Count0无来源查询，原分页/追平合同不变。
+    #   S5-1c：满页判断改用修复函数回填的领取页条数，"满页"即"还有待核积压"，只需确认的行不再让车道提前退避。
     # 函数用途: 用本代准入来源补原终态欠账，启动完整核对后沿原扫描游标低频重核。
     def _project_terminals_once(self) -> None:
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
@@ -1721,10 +1722,11 @@ class _RequestDispatcher:
                 admission_gate=self._admission_gate,
             )
         limit, self._projection_page_full = 16, True
+        page: dict = {}
         try:
             projected, errors = repair_gateway_terminal_projections(
                 self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
-                recovery_context=recovery_context,
+                recovery_context=recovery_context, page_report=page,
             )
         except Exception as exc:
             # S1-6（V2-W8a）：终态投影段的异常同样挂上脱敏诊断字段后原样上抛。
@@ -1732,8 +1734,9 @@ class _RequestDispatcher:
             _annotate_segment_failure(exc, phase="terminal_projection",
                                       attempt=(backoff.consecutive_failures if backoff is not None else 0) + 1)
             raise
-        # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。
-        self._projection_page_full = projected + len(errors) >= limit
+        # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。S5-1c：满页按本拍领取的待核页条数算（含只需确认
+        #   的行），积压只剩“确认即可”的行时也保持平常节拍；替身没回报页条数时沿用处理数。
+        self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）

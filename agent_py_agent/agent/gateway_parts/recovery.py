@@ -19,6 +19,7 @@ processing liveness 直接读取 lease_service，不再经过 runtime 聚合层�
 
 import json
 import math
+import threading
 import time
 from contextlib import ExitStack
 from contextvars import ContextVar
@@ -742,6 +743,8 @@ def _reconcile_capability_closeout(workspace, proof, *, close=None, publish=None
 
 
 # LLM: 冷C只取已认证source原workspace及同claim证明，Count0只用已有同owner Agent；pending沿共享转换，不补建manager。
+#   S5-1c：Count0投影车道拿的是宿主bootstrap Agent，证明属于作用域owner时改借owner池里已常驻的原owner实例
+#   （_capability_closeout_owner_agent），找不到就原样返回，由投影marker停放后重试；不构造owner、不跨用户回落。
 # 函数用途: 在合法恢复短窗中补精确孩子清理，不重跑模型或更换终答。
 def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=None):
     import copy
@@ -756,14 +759,39 @@ def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=N
     try:
         if source is not None:
             workspace = source.existing_child_workspace(proof)
-        elif agent is not None and agent.home_paths.owner_id == proof["owner_id"]:
-            workspace = agent.subagents.workspace
         else:
-            return payload
+            owner_agent = _capability_closeout_owner_agent(agent, payload, proof["owner_id"])
+            if owner_agent is None:
+                return payload
+            workspace = owner_agent.subagents.workspace
     except OSError:
         return payload
     proof["acknowledged"] = _reconcile_capability_closeout(workspace, proof, publish=publish)
     return dict(payload, capability_closeout=proof)
+
+
+# LLM: S5-1c：宿主Agent本身就是证明owner时直接用；否则按请求冻结owner（host_request_owner.v1，经与会话库同一个resolver）
+#   只peek owner池里已常驻的实例——不构造、不touch、不登记活跃owner（Count0恢复取会话库时已按原路径解析过它）。
+#   实例home的owner必须与证明owner完全一致；解析失败、冷owner或不一致都返回None，欠账原样保留，绝不回落到别的用户。
+# 函数用途: 为Count0能力收口找到证明所属owner的既有Agent。
+def _capability_closeout_owner_agent(agent, payload, owner_id):
+    if agent is None:
+        return None
+    if agent.home_paths.owner_id == owner_id:
+        return agent
+    from .request_worker import (
+        _resolve_loaded_request_agent_for_owner,
+        _resolve_request_owner_identity,
+    )
+
+    try:
+        owner_agent = _resolve_loaded_request_agent_for_owner(agent, _resolve_request_owner_identity(agent, payload))
+    except Exception:  # noqa: BLE001 归属解析失败只保留原欠账，等下一次停放到期重试。
+        return None
+    if (owner_agent is None or getattr(getattr(owner_agent, "home_paths", None), "owner_id", None) != owner_id
+            or getattr(owner_agent, "subagents", None) is None):
+        return None
+    return owner_agent
 
 
 def _terminal_closeout_owner_epoch(payload, agent, owner_epoch):
@@ -822,6 +850,7 @@ def _capability_closeout_pending(payload):
 # are committed without re-running the provider. Exact request-affine claim cleanup precedes
 # the same canonical commit, so a cleanup I/O failure remains a commit retry, not a model retry.
 # LLM: 原issued源内只锁内封存，跨输入T的结算交同issuer后段，缺来源不改执行归属。
+#   S5-1c：能力收口按证明owner路由（见 _recover_parent_capability_closeout），收尾marker带 closeout_retry 以便未确认时停放。
 # 函数用途: 补交已封口的答复和执行权释放，不重跑模型；随后修复用户可见投影。
 def _recover_committed_terminal_processing(
     paths: GatewayPaths,
@@ -955,7 +984,8 @@ def _recover_committed_terminal_processing(
     write_json_file_atomic(gateway_response_path(paths, request_id), projection)
     append_gateway_history_once(paths, projection)
     mark_gateway_terminal_projection_complete(paths, request_id, terminal_response,
-                                              settlement_pending=not settlement_ok or bool(summary.get("errors")))
+                                              settlement_pending=not settlement_ok or bool(summary.get("errors")),
+                                              closeout_retry=True)
     return "archived"
 
 
@@ -963,12 +993,15 @@ def _recover_committed_terminal_processing(
 # a rebuildable acknowledgement that every derived projection was checked once for the exact
 # canonical file version; changing or deleting a projection invalidates the fast path.
 # LLM: marker仅为投影与原结算欠账，不授完成/释放权；展示补交不能清掉已存在的pending。
+#   S5-1c：closeout_retry=True 只由恢复路径（刚按原owner试过能力收口）传入：收口仍未确认就按次数倍增停放到期时间，
+#   投影车道据此先确认这一行、到期再唤醒重试，不再每拍重结算；正常完成路径不停放，首个投影拍立即重试一次。
 # 函数用途: 记录原终态展示版本，保留未结输入等待下轮准确补交。
 def mark_gateway_terminal_projection_complete(
     paths: GatewayPaths,
     request_id: str,
     terminal_response: dict,
     *, settlement_pending: bool | None = None,
+    closeout_retry: bool = False,
 ) -> Path:
     selected = str(request_id or "").strip()
     if not selected:
@@ -1032,6 +1065,7 @@ def mark_gateway_terminal_projection_complete(
             previous = read_json_file_report(marker).payload
     if settlement_pending is None:
         settlement_pending = previous.get("settlement_pending", False) is not False
+    closeout_pending = _capability_closeout_pending(canonical_report.payload)
     write_json_file_atomic(
         marker,
         {
@@ -1041,7 +1075,8 @@ def mark_gateway_terminal_projection_complete(
             "request_id": selected,
             "projection_folder": target.name,
             "settlement_pending": settlement_pending is not False,
-            "capability_closeout_pending": _capability_closeout_pending(canonical_report.payload),
+            "capability_closeout_pending": closeout_pending,
+            **_capability_closeout_park(previous, closeout_pending, closeout_retry),
             "canonical_stamp": _terminal_projection_file_stamp(canonical),
             "projection_stamp": _terminal_projection_file_stamp(projection),
             "response_stamp": _terminal_projection_file_stamp(response_path),
@@ -1051,11 +1086,56 @@ def mark_gateway_terminal_projection_complete(
     return marker
 
 
+# 恢复路径试过原owner收口仍未确认时，投影行第一次停放的秒数；之后每次未确认翻倍。
+_CAPABILITY_CLOSEOUT_RETRY_BASE_SECONDS = 60.0
+# 能力收口停放的封顶秒数，与终态投影每小时完整复核同频。
+_CAPABILITY_CLOSEOUT_RETRY_MAX_SECONDS = 3600.0
+
+
+# LLM: S5-1c：停放只是投影车道的重试节拍提示，不确认、不改证明，也不进canonical。收口已确认就不再带停放字段；恢复路径
+#   （attempted）每次未确认把次数+1并倍增到期时间（封顶每小时）；其它写入沿用上一份marker的停放，不把退避清零。
+# 函数用途: 计算未确认能力收口写进投影marker的停放字段。
+def _capability_closeout_park(previous: dict, pending: bool, attempted: bool) -> dict:
+    if not pending:
+        return {}
+    attempts = previous.get("capability_closeout_attempts")
+    attempts = attempts if type(attempts) is int and attempts > 0 else 0
+    if not attempted:
+        retry_at = previous.get("capability_closeout_retry_at")
+        if attempts and type(retry_at) in (int, float) and math.isfinite(retry_at):
+            return {"capability_closeout_attempts": attempts, "capability_closeout_retry_at": retry_at}
+        return {}
+    attempts += 1
+    delay = min(_CAPABILITY_CLOSEOUT_RETRY_MAX_SECONDS,
+                _CAPABILITY_CLOSEOUT_RETRY_BASE_SECONDS * 2 ** min(attempts - 1, 16))
+    return {"capability_closeout_attempts": attempts, "capability_closeout_retry_at": time.time() + delay}
+
+
+# LLM: S5-1c：到期时间必须是有限数、在未来且不超过封顶窗口；坏值或过远的值一律按已到期处理，不能把欠账永久藏起来。
+# 函数用途: 判断marker里未确认的能力收口此刻是否仍在停放期内，停放中返回到期时间。
+def _capability_closeout_parked_until(marker: dict, now: float | None = None) -> float | None:
+    retry_at = marker.get("capability_closeout_retry_at")
+    if marker.get("capability_closeout_pending") is not True or type(retry_at) not in (int, float):
+        return None
+    now = time.time() if now is None else now
+    if not math.isfinite(retry_at) or not now < retry_at <= now + _CAPABILITY_CLOSEOUT_RETRY_MAX_SECONDS:
+        return None
+    return float(retry_at)
+
+
 # LLM: A marker may skip expensive conversation/history reconciliation only while all three exact
 # files still match the versions observed after the successful projection transaction.
 # LLM: 未结输入标记不构成追平，旧无字段仍沿Count0原合同；快照不授owner写权。
+#   S5-1c：严格口径不变（能力收口未确认就不算追平），封存/失败观察照旧只认它；停放口径另见 _terminal_projection_parked_until。
 # 函数用途: 检查原终态展示与结算欠账，变化后回原幂等修复。
 def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> bool:
+    marker = _terminal_projection_current_marker(paths, canonical, marker_report=marker_report)
+    return marker is not None and marker.get("capability_closeout_pending", False) is False
+
+
+# LLM: 原严格核对去掉能力收口一项后的公共部分：schema、无未结输入、三份文件的stamp都与marker记录一致。
+# 函数用途: 读出与原终态三份文件当前版本一致的marker，不一致或读不出返回None。
+def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> dict | None:
     if marker_report is None:
         marker_report = read_json_snapshot(
             _terminal_projection_marker_path(paths, canonical.stem),
@@ -1063,7 +1143,7 @@ def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *,
         )
     marker = marker_report.payload
     if marker_report.load_error is not None or not marker:
-        return False
+        return None
     folder_name = str(marker.get("projection_folder") or "").strip()
     target = (
         paths.done
@@ -1073,14 +1153,13 @@ def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *,
         else None
     )
     if target is None:
-        return False
+        return None
     projection = target / canonical.name
     response_path = gateway_response_path(paths, canonical.stem)
-    return bool(
+    current = bool(
         marker.get("schema_version") == _TERMINAL_PROJECTION_MARKER_SCHEMA
         and marker.get("display_derivation_version") == 1
         and marker.get("settlement_pending", False) is False
-        and marker.get("capability_closeout_pending", False) is False
         and str(marker.get("request_id") or "").strip() == canonical.stem
         and marker.get("canonical_stamp")
         == _terminal_projection_file_stamp(canonical)
@@ -1089,6 +1168,30 @@ def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *,
         and marker.get("response_stamp")
         == _terminal_projection_file_stamp(response_path)
     )
+    return marker if current else None
+
+
+# LLM: S5-1c：只给投影车道用（确认、审计唤醒）。marker在严格口径下只差“能力收口未确认”且停放未到期时，本行可先确认出待核页，
+#   到期后由已知键审计唤醒、交恢复路径按原owner重试；封存与失败观察不用它，停放中的终态不会被封存或报告为已结算。
+# 函数用途: 返回停放中能力收口的到期时间（三份文件须与marker一致），不处于停放返回None。
+def _terminal_projection_parked_until(paths: GatewayPaths, canonical: Path, *, now: float | None = None) -> float | None:
+    report = read_json_snapshot(
+        _terminal_projection_marker_path(paths, canonical.stem),
+        context="gateway.recovery.terminal_marker.parked",
+    )
+    if report.load_error is not None or not report.payload:
+        return None
+    parked_until = _capability_closeout_parked_until(report.payload, now)
+    if parked_until is None or _terminal_projection_current_marker(paths, canonical, marker_report=report) is None:
+        return None
+    return parked_until
+
+
+# LLM: S5-1c：投影车道的确认口径 = 严格一致，或能力收口停放中；严格核对先走（测试替身与原快速路径不变）。
+# 函数用途: 判断投影车道此刻能否确认这一终态行。
+def _terminal_projection_settled(paths: GatewayPaths, canonical: Path, *, now: float | None = None) -> bool:
+    return (_terminal_projection_marker_matches(paths, canonical)
+            or _terminal_projection_parked_until(paths, canonical, now=now) is not None)
 
 
 # LLM: File stamps are projection freshness hints, never task-completion authority. Missing files
@@ -1156,7 +1259,68 @@ def _write_terminal_projection_cursor(
     )
 
 
+# LLM: S5-1c P3：游标除 updated_at 外的全部字段与盘上上一份相同就不再原子重写（稳态每拍省一次锁+临时文件+rename）；
+#   读不出、schema不同或任一字段不同都照常写，updated_at 不参与任何判断。
+# 函数用途: 判断本拍游标状态是否与盘上已有游标完全相同。
+def _terminal_projection_cursor_unchanged(previous: dict, state: _TerminalProjectionCursor) -> bool:
+    return bool(
+        previous.get("schema_version") == "gateway_terminal_projection_cursor.v1"
+        and previous.get("last_name") == state.last_name
+        and previous.get("directory_stamp") == (list(state.directory_stamp) if state.directory_stamp is not None else None)
+        and previous.get("caught_up") is bool(state.caught_up)
+        and previous.get("settlement_pending") is bool(state.settlement_pending)
+        and type(previous.get("quarantined")) is int and previous.get("quarantined") == state.quarantined
+        and type(previous.get("full_scan_at")) is float and previous.get("full_scan_at") == state.full_scan_at
+    )
+
+
+# 已知键审计里“marker已核且一致”的进程内stat缓存最多保留的终态条数；超出按插入序淘汰，淘汰后回到逐条读marker。
+_TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT = 8192
+_TERMINAL_MARKER_AUDIT_CACHE: dict[str, tuple[tuple, float]] = {}
+_TERMINAL_MARKER_AUDIT_LOCK = threading.Lock()
+
+
+# LLM: S5-1c P4：缓存键只用投影目录给出的派生文件（marker、两种展示投影、答复）；canonical不必再stat——审计返回的已确认行
+#   说明canonical与确认时记录的stamp相同。paths缺这些目录（轻量替身）返回None，退回逐条完整核对。
+# 函数用途: 取一条已确认终态的派生文件stat指纹。
+def _terminal_marker_audit_stamps(paths, canonical: Path) -> tuple | None:
+    folders = (getattr(paths, "done", None), getattr(paths, "failed", None), getattr(paths, "responses", None))
+    if any(folder is None for folder in folders):
+        return None
+    files = (_terminal_projection_marker_path(paths, canonical.stem), folders[0] / canonical.name,
+             folders[1] / canonical.name, gateway_response_path(paths, canonical.stem))
+    return tuple(tuple(_terminal_projection_file_stamp(path).values()) for path in files)
+
+
+# LLM: S5-1c P4：已知键审计对已确认行的marker核对是可重建投影的新鲜度检查。派生文件stat指纹都没变、距上次完整读核不到一小时
+#   （停放中的行不超过停放到期）就沿用上次“一致”的结论，省掉nofollow逐级打开读marker；任一指纹变化、淘汰或到期都回到完整核对，
+#   每行至少每小时完整复核一次。缓存只记“已核且一致”，不确认、不唤醒、不授结算或owner权限；进程重启即清空。
+# 函数用途: 按stat指纹节流已确认终态的marker重读，同时保住每小时完整复核。
+def _terminal_marker_audit_matches(paths, canonical: Path, now: float) -> bool:
+    key, stamps = str(canonical), _terminal_marker_audit_stamps(paths, canonical)
+    if stamps is not None:
+        with _TERMINAL_MARKER_AUDIT_LOCK:
+            cached = _TERMINAL_MARKER_AUDIT_CACHE.get(key)
+        if cached is not None and cached[0] == stamps and now < cached[1]:
+            return True
+    valid_until = now + _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS
+    if not _terminal_projection_marker_matches(paths, canonical):
+        parked_until = _terminal_projection_parked_until(paths, canonical, now=now)
+        if parked_until is None:
+            with _TERMINAL_MARKER_AUDIT_LOCK:
+                _TERMINAL_MARKER_AUDIT_CACHE.pop(key, None)
+            return False
+        valid_until = min(valid_until, parked_until)
+    if stamps is not None:
+        with _TERMINAL_MARKER_AUDIT_LOCK:
+            if key not in _TERMINAL_MARKER_AUDIT_CACHE and len(_TERMINAL_MARKER_AUDIT_CACHE) >= _TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT:
+                _TERMINAL_MARKER_AUDIT_CACHE.pop(next(iter(_TERMINAL_MARKER_AUDIT_CACHE)), None)
+            _TERMINAL_MARKER_AUDIT_CACHE[key] = (stamps, valid_until)
+    return True
+
+
 # LLM: 缓存只留至多128个pending候选，目录发现与已知文件审计均按持久位置推进，不作全量glob或排序。
+#   S5-1c：已确认行的审计改走 _terminal_marker_audit_matches（stat指纹节流+每小时完整复核，停放到期即唤醒）。
 # 函数用途: 从部分索引领取一页终态责任，并保留本页确切版本供CAS确认。
 def _sorted_terminal_candidates(
     terminal_dir: Path,
@@ -1167,8 +1331,9 @@ def _sorted_terminal_candidates(
     index = RecoveryPendingIndex(root)
     audited = index.refresh("terminal", terminal_dir, force=force)
     if paths is not None:
+        now = time.time()
         for key, version, pending in audited:
-            if not pending and not _terminal_projection_marker_matches(paths, terminal_dir / f"{key}.json"):
+            if not pending and not _terminal_marker_audit_matches(paths, terminal_dir / f"{key}.json", now):
                 index.wake("terminal", key, version)
     page = index.page("terminal", after=after, limit=limit)
     _terminal_page_versions.set(page)
@@ -1184,6 +1349,7 @@ def _sorted_terminal_candidates(
 
 
 # LLM: marker核验与确认均在原canonical路径锁内；writer先拿同一锁再登记，不能确认尚未发布的新写前责任。
+#   S5-1c：确认口径为 _terminal_projection_settled（严格一致，或能力收口停放中）；停放行到期由已知键审计重新唤醒。
 # 函数用途: 只确认领取的确切终态版本，缺失松散文件仅去掉调度引用，不碰封存历史。
 def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: RecoveryPendingIndex, version: int) -> bool:
     with locked_json_path(canonical):
@@ -1191,13 +1357,15 @@ def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: Recove
         if stamp == "missing":
             index.forget("terminal", canonical.stem, version)
             return True
-        if stamp == "invalid" or not _terminal_projection_marker_matches(paths, canonical):
+        if stamp == "invalid" or not _terminal_projection_settled(paths, canonical):
             return False
         return index.acknowledge("terminal", canonical.stem, version, stamp)
 
 
 # LLM: 只从pending部分索引按调用方持久keyset位置领取有界页，原终态/typed gate/owner/结算链完全保留。
 #   full_scan只开始有界再审计，不同步全目录枚举；并发提交以写前版本CAS留到下一拍，坏行不会挡住后页。
+#   S5-1c：返回值不变（重结算条数, 错误）；page_report（可选）回填本拍领取的待核页条数 selected，含只需确认的行，
+#   车道据此判断“还有积压”。停放中的能力收口行按停放口径直接确认；游标未变化不重写。
 # 函数用途: 分页修复原终态投影并确认本拍版本，不把检索索引变成业务权威。
 def repair_gateway_terminal_projections(
     paths: GatewayPaths,
@@ -1206,6 +1374,7 @@ def repair_gateway_terminal_projections(
     limit: int = 16,
     full_scan: bool = False,
     recovery_context: _RecoveryContext | None = None,
+    page_report: dict | None = None,
 ) -> tuple[int, list[dict]]:
     projected = 0
     errors: list[dict] = []
@@ -1239,7 +1408,7 @@ def repair_gateway_terminal_projections(
         version = versions[canonical.stem]
         with segment_stage("read"):
             observed_stamp = projection_file_stamp(canonical)
-            marker_matches = observed_stamp != "missing" and _terminal_projection_marker_matches(paths, canonical)
+            marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
         if observed_stamp == "missing" or marker_matches:
             with segment_stage("ack"):
                 _ack_terminal_projection(paths, canonical, index, version)
@@ -1301,18 +1470,19 @@ def repair_gateway_terminal_projections(
     with segment_stage("cursor"):
         drained, quarantined = index.terminal_work_state()
         runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
-        _write_terminal_projection_cursor(
-            cursor_path,
-            _TerminalProjectionCursor(
-                last_name=selected[-1].name if selected else "",
-                directory_stamp=directory_stamp,
-                full_scan_at=now_epoch if full_due else last_full_scan_at,
-                caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
-                # 投影可运行队列排空不能核销隔离中的原业务欠账。
-                settlement_pending=runnable_pending or quarantined > 0,
-                quarantined=quarantined,
-            ),
+        state = _TerminalProjectionCursor(
+            last_name=selected[-1].name if selected else "",
+            directory_stamp=directory_stamp,
+            full_scan_at=now_epoch if full_due else last_full_scan_at,
+            caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
+            # 投影可运行队列排空不能核销隔离中的原业务欠账。
+            settlement_pending=runnable_pending or quarantined > 0,
+            quarantined=quarantined,
         )
+        if not _terminal_projection_cursor_unchanged(cursor, state):
+            _write_terminal_projection_cursor(cursor_path, state)
+    if page_report is not None:
+        page_report["selected"] = len(selected)
     return projected, errors
 
 
@@ -3198,6 +3368,7 @@ def _complete_gateway_terminal_projection(paths, turn_id, conversation_store, se
 
 
 # LLM: 原current source短门已实际持T/controller/lease；只读原canonical响应后重建展示，不缓存结算许可或改变响应权威。
+#   S5-1c：本段之前原owner已试过能力收口，marker带 closeout_retry，未确认时按次数停放而不是每拍重结算。
 # 函数用途: 在真实metadata区间补齐chunk/response/history和幂等投影marker。
 def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
     report = read_json_file_report(paths.terminal / (turn_id + ".json"), context="gateway.recovery.post.canonical")
@@ -3208,7 +3379,8 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
     projection = gateway_terminal_response_projection(paths, turn_id, response)
     write_json_file_atomic(gateway_response_path(paths, turn_id), projection)
     append_gateway_history_once(paths, projection)
-    mark_gateway_terminal_projection_complete(paths, turn_id, response, settlement_pending=not settlement_ok)
+    mark_gateway_terminal_projection_complete(paths, turn_id, response, settlement_pending=not settlement_ok,
+                                              closeout_retry=True)
 
 
 

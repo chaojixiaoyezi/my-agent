@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1871,
+  "count": 1874,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7052,6 +7052,22 @@
       "description": "同一个 Gateway 用户回合因非计划重启自动续跑的次数上限；用完后再被打断就收成 failed，不再续跑。"
     },
     {
+      "name": "_CAPABILITY_CLOSEOUT_RETRY_BASE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "恢复路径试过原owner收口仍未确认时，投影行第一次停放的秒数；之后每次未确认翻倍。"
+    },
+    {
+      "name": "_CAPABILITY_CLOSEOUT_RETRY_MAX_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 3600.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "能力收口停放的封顶秒数，与终态投影每小时完整复核同频。"
+    },
+    {
       "name": "_HISTORY_PREPARATION_RETRY_LIMIT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 16,
@@ -7074,6 +7090,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "网关终态请求目录候选列表缓存的最大目录数。"
+    },
+    {
+      "name": "_TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 8192,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "已知键审计里“marker已核且一致”的进程内stat缓存最多保留的终态条数；超出按插入序淘汰，淘汰后回到逐条读marker。"
     },
     {
       "name": "_TERMINAL_PROJECTION_FULL_RESCAN_SECONDS",
