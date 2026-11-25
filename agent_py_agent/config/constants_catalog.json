@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1857,
+  "count": 1858,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14516,6 +14516,14 @@
       "description": "owner 唤醒发现整轮磁盘扫描结束后休眠 120 秒再扫下一轮"
     },
     {
+      "name": "GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "T4-16：本进程有停放连接时控制回执退役车道空载等待的上限秒数；外部恢复要等该车道扫到才关停放连接（SH 挡着 EX）。"
+    },
+    {
       "name": "GATEWAY_REQUEST_POLL_INTERVAL_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 0.2,
@@ -14582,7 +14590,7 @@
     {
       "name": "_GATEWAY_VIEW_MARKS_MAX_COUNT",
       "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 4096,
+      "value": 16384,
       "unit": "个",
       "category": "上限预算",
       "description": "S4-5c：读视图维护记住的 owner 投影标记条数上限；超过即整表清空，下一轮各 owner 重新取证（只会更晚进入空载，不会更早）。"

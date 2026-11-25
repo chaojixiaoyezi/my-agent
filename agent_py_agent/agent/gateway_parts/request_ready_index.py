@@ -239,6 +239,7 @@ def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
 
 
 # LLM: S4-5d：确认失败时脏行对派发不可见，除原持久脏登记补偿外立即唤醒本进程就绪索引维护车道；其余语义不变。
+#   T4-01：原写入本身抛错时脏行同样已提交、同样不可见，也立即唤醒，再原样上抛。
 # 函数用途: 先登记变更，再执行原写入，写入后确认就绪索引并在转为就绪时通知派发。
 @contextmanager
 def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
@@ -269,7 +270,11 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         # 原终态的可靠写前登记由 P0 处理；派发提示失败不能阻止原终态提交。
         yield
         return
-    yield
+    try:
+        yield
+    except BaseException:
+        _wake_ready_dirty(path.parent)
+        raise
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:
         published_due = None
@@ -294,22 +299,28 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
 
 
 # LLM: S4-5d：登记失败时原样搬运，随后唤醒就绪索引维护车道补偿；登记已提交而搬运失败仍上抛，不重试搬运。
+#   T4-01：登记已提交而搬运没完成（任何异常）时，请求仍在待派发目录里、它的索引行却是脏的（对派发不可见），只有维护
+#   车道能补：上抛之前立即唤醒它。搬运已完成后的异常不唤醒（请求已离开待派发目录，脏行隐藏它正是对的）。
 # 函数用途: 认领搬运 pending→processing：先提交脏行，再在投影写锁内 rename。
 def _move_claimed_pending_request(source: Path, target: Path) -> None:
     """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。"""
-    committed = False
+    committed = moved = False
     try:
         with private_projection_connection(_database(source.parent), blocking=False) as db:
             _register_pending_change(db, source, uuid.uuid4().hex)
             db.commit()
             committed = True
             source.replace(target)
+            moved = True
     except _RETRYABLE:
         if committed:
             raise  # 规范 rename 失败沿原调用方恢复，不能重试搬运。
         _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
         source.replace(target)
         _wake_ready_dirty(source.parent)
+    finally:
+        if committed and not moved:
+            _wake_ready_dirty(source.parent)
 
 
 # LLM: S4-5d：登记失败时搬运照常进行，搬运后唤醒就绪索引维护车道补偿；认领搬运走专用路径。

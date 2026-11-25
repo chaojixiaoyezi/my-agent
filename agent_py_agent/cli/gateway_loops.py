@@ -441,11 +441,15 @@ _LOCK_SIDECAR_CLEANUP_SITE = _LoopSite(
     "lock-sidecar-sweep", "gateway_lock_sidecar_cleanup.iteration", "lock-sidecar-cleanup",
     _LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
 )
+# T4-08：上限须大于轮转里的 owner 数（否则每轮都有 owner 变成首访、整轮证明凑不齐，空载退避从不生效），取 5,000 owner
+#   目标的 3 倍余量，每条约数百字节、满表约数 MB；超过上限的部署回到 S4-5c 之前的平常节拍。
 # S4-5c：读视图维护记住的 owner 投影标记条数上限；超过即整表清空，下一轮各 owner 重新取证（只会更晚进入空载，不会更早）。
-_GATEWAY_VIEW_MARKS_MAX_COUNT = 4096
+_GATEWAY_VIEW_MARKS_MAX_COUNT = 16384
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
+# T4-16：本进程有停放连接时控制回执退役车道空载等待的上限秒数；外部恢复要等该车道扫到才关停放连接（SH 挡着 EX）。
+GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS = 2.0
 # 派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
 _MAINTENANCE_LANE_JOIN_SECONDS = 2.0
 # 未到宽限的孤儿锁候选到龄时提前开下一轮清扫，但两轮之间至少隔这么多秒，避免候选接连到龄时整目录反复重扫。
@@ -975,6 +979,8 @@ class _DispatcherMaintenanceLanes:
         self._ready_hints: dict[str, None] = {}
         # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
         self._ready_backed_off = False
+        # T4-01：本步开始之后到来的目录变化提示（与 _ready_backed_off 同在 _ready_hint_gate 下读写）；步后据此不进退避。
+        self._ready_inbox_hint = False
         self.running = False
 
     # 函数用途: 为每个维护段启动一个车道线程；任一线程起不来就撤回已起的车道并上抛，维护段留在 tick 内联执行。
@@ -1010,11 +1016,30 @@ class _DispatcherMaintenanceLanes:
         dispatcher._scan_gate.ready_reconcile_in_background = True
 
     # LLM: S4-5d：派发侧看到待派发目录有增删时调用；只在就绪索引车道空载退避（等待超过平常节拍）时唤醒它，平常节拍下
-    #   不加步，负载下就绪索引库的写锁争用与原来一致。读写标志不加锁：错过一次唤醒最多等到退避到期（≤封顶）。
-    # 函数用途: 把待派发目录变化转成就绪索引车道的唤醒（仅退避中）。
+    #   不加步，负载下就绪索引库的写锁争用与原来一致。
+    #   T4-01：派发侧记过这次扫描后不会再报同一变化，所以提示不能丢：先在小锁下记下提示、读退避标志。车道在退避中就唤醒；
+    #   车道正在跑步，步后看到提示就按平常节拍再跑一步、不进退避（_ready_wait_after_step）。两边在同一把锁下，没有空隙。
+    # 函数用途: 把待派发目录变化转成就绪索引车道的唤醒（退避中）或步后不退避的提示（步内）。
     def _note_inbox_changed(self) -> None:
-        if self._ready_backed_off:
+        with self._ready_hint_gate:
+            self._ready_inbox_hint = True
+            backed_off = self._ready_backed_off
+        if backed_off:
             self._ready_wake.set()
+
+    # LLM: T4-01：步后计算就绪索引车道的等待。步内到来过目录变化提示且本要退避时，改按平常节拍等待并清空空载档位；
+    #   之后在同一把锁下发布是否处于退避中。提示方要么在此之前记下提示（这里看到、不退避），要么在此之后（看到退避标志、
+    #   直接唤醒等待），不会漏。
+    # 函数用途: 返回就绪索引车道步后的等待秒数，并发布退避标志。
+    def _ready_wait_after_step(self, wait: float, cadence: float, poll: float, idle: IdleBackoff) -> float:
+        steady = max(poll, cadence)
+        with self._ready_hint_gate:
+            hinted, self._ready_inbox_hint = self._ready_inbox_hint, False
+            if hinted and wait > steady:
+                wait = steady
+                idle.reset()
+            self._ready_backed_off = wait > steady
+        return wait
 
     def _note_ready_stale(self, names: tuple[str, ...]) -> None:
         with self._ready_hint_gate:
@@ -1066,11 +1091,13 @@ class _DispatcherMaintenanceLanes:
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
-        if site is _RECONCILE_SITE and signal is None:
+        if site is _RECONCILE_SITE:
             from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
 
+            # T4-15：回执写入（pending/queued/terminal_unknown/consumed）只经写前登记唤醒，不发布 hub("input")；
+            #   有事件中心时同样登记，回调改为唤醒信号等待（SignalView.wake 只置事件，不发布、不调消费方）。
             unregister = register_recovery_change_waker(self._dispatcher.paths.root, "receipt",
-                                                         self._reconcile_wake.set)
+                                                         signal.wake if signal is not None else self._reconcile_wake.set)
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._recovery_wake if recovery
                 else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
@@ -1081,6 +1108,10 @@ class _DispatcherMaintenanceLanes:
             while not self._stop.is_set():
                 if wake is not None:
                     wake.clear()
+                if site is _READY_INDEX_SITE:
+                    # T4-01：本步会读到此刻之前的目录变化；只有本步开始之后到来的提示才需要留到步后。
+                    with self._ready_hint_gate:
+                        self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
                 try:
                     wait = step()
@@ -1098,7 +1129,7 @@ class _DispatcherMaintenanceLanes:
                     idle.reset()
                 wait = max(poll, float(wait))
                 if site is _READY_INDEX_SITE:
-                    self._ready_backed_off = wait > max(poll, cadence)
+                    wait = self._ready_wait_after_step(wait, cadence, poll, idle)
                 if wake is not None:
                     woken = wake.wait(wait)
                 elif signal is not None:
@@ -1107,6 +1138,11 @@ class _DispatcherMaintenanceLanes:
                     woken = self._stop.wait(wait)
                 if woken:
                     idle.reset()
+                    if site is _PROJECTION_SITE:
+                        # T4-18：终态投影的空载档位在派发器上（_projection_idle_delay），hub 终态提示唤醒时一并复位。
+                        note_woken = getattr(self._dispatcher, "_note_projection_woken", None)
+                        if note_woken is not None:
+                            note_woken()
                 if site is _READY_INDEX_SITE:
                     self._ready_backed_off = False
                 # 通知可提前于周期对账。持续通知仍须给前台留出最小片间隙。
@@ -1430,7 +1466,12 @@ class _RequestDispatcher:
             return delay
         if result.get("budget_exhausted") is True:
             return LaneContinue(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
-        return LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
+        # T4-16：本进程有停放连接时空载等待有上限：外部进程写下恢复意图后，要等本车道（retire_idle_connections →
+        #   sweep_parked_runtime_connections）扫到才关掉停放连接，它们持着代次门 SH，挡着对方的 EX。
+        from ..agent.runtime_db.recovery_guard import parked_runtime_connections_present
+
+        due = GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS if parked_runtime_connections_present() else None
+        return LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS, due)
 
     # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），S1-4 再推进一页到期的停止义务，然后按原节流跑全量
     #   恢复扫描；两本账里还有记录时按各自下一条到期时刻醒来，取与全量扫描剩余时间的最小者。全量扫描节流与退避不变。
@@ -1704,6 +1745,14 @@ class _RequestDispatcher:
             return idle.next_wait(LaneIdle(0.75))
         idle.reset()
         return 0.0
+
+    # LLM: T4-18：投影车道被 hub 终态提示提前唤醒时由车道调用；只复位终态投影段自己的空载档位，下一拍按平常节拍复查
+    #   目录（粗粒度 mtime 的文件系统上目录戳可能没变，档位不能靠戳复位）。不做 IO。
+    # 函数用途: 复位终态投影段的空载退避档位。
+    def _note_projection_woken(self) -> None:
+        idle = self.__dict__.get("_projection_idle_backoff")
+        if idle is not None:
+            idle.reset()
 
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。

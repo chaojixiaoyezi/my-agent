@@ -725,6 +725,13 @@ def _prune_parked_epoch(path) -> None:
             _PARKED_EPOCHS.pop(path, None)
 
 
+# LLM: T4-16：只读停放栈是否非空（不取锁读一次字典真值，两种构建上都安全，读到旧值只影响一次等待上限）；
+#   控制回执退役车道据此给空载等待加上限，外部恢复意图不必等满空载封顶。
+# 函数用途: 返回本进程此刻是否有跨线程停放的连接。
+def parked_runtime_connections_present() -> bool:
+    return bool(_PARKED)
+
+
 # LLM: S3-11a：容量或 FD 受压时最先回收的对象（不属于任何线程）。path 为 None 时取全进程最早停放的一条，否则只取该库的。
 # 函数用途: 回收一条停放连接；返回是否回收了。
 def evict_parked_runtime_connection(path=None) -> bool:
