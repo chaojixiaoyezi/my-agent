@@ -17,6 +17,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextvars import Context
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.request_execution_ports import gateway_short_transaction
 from ....common.value_parsing import sequence_strings
+from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.exceptions import ConcurrencyConflictError
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....runtime_db.operations import directory_id_for_opaque
@@ -100,6 +102,30 @@ from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable, current_ru
 # 仅保活正在维护的工作区。不同服务包装同一工作区时仍只运行一位维护者。
 _RUN_INDEX_MAINTENANCE_LOCK = threading.Lock()
 _RUN_INDEX_MAINTENANCE_ACTIVE = {}
+# 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
+_RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
+# S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
+_RUN_INDEX_MAINTENANCE_POOL = DurableDaemonThreadPoolExecutor(
+    max_workers=_RUN_INDEX_MAINTENANCE_WORKERS_COUNT, thread_name_prefix="subagent-run-index")
+
+
+# LLM: 句柄只表示一次维护作业是否已从作业函数返回（完成信号是作业收尾的最后一步）；池线程常驻复用，句柄不代表线程退出。
+#   join/is_alive 与原 Thread 用法一致，供宿主和测试有界等待。
+# 类用途: 一次工作区运行索引维护的完成句柄。
+class _RunIndexMaintenanceRun:
+    __slots__ = ("_done",)
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+
+    # 函数用途: 等待本次维护结束；超时直接返回（同 Thread.join，不抛超时）。
+    def join(self, timeout: float | None = None) -> None:
+        self._done.wait(timeout)
+
+    # 函数用途: 本次维护是否仍未结束。
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
 
 _HIGH_RISK_FAILURE_TYPES = {"tool_output_context_overflow", "context_overflow", "blackbox_output_overflow"}
 
@@ -283,7 +309,7 @@ class SubAgentPersistenceService:
         self._run_cache_canonical: dict[str, tuple[Path, tuple]] = {}
         self._missing_canonical_cache: dict[str, tuple[tuple[int, int, int, int, int], Path]] = {}
         self._run_cache_lock = threading.RLock()
-        self._run_index_maintenance_thread: threading.Thread | None = None
+        self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
         if not self.read_only and start_maintenance:
             from .owner_capacity import initialize_owner_capacity
@@ -381,18 +407,22 @@ class SubAgentPersistenceService:
                 self._run_index_maintenance_thread = worker
                 return
 
+            run = _RunIndexMaintenanceRun()
+
             def execute():
                 try:
                     self._maintain_run_index()
                 finally:
                     with _RUN_INDEX_MAINTENANCE_LOCK:
-                        if _RUN_INDEX_MAINTENANCE_ACTIVE.get(key) is threading.current_thread():
+                        if _RUN_INDEX_MAINTENANCE_ACTIVE.get(key) is run:
                             del _RUN_INDEX_MAINTENANCE_ACTIVE[key]
+                    run._done.set()
 
-            worker = threading.Thread(target=execute, name="subagent-run-index", daemon=True)
-            _RUN_INDEX_MAINTENANCE_ACTIVE[key] = self._run_index_maintenance_thread = worker
+            _RUN_INDEX_MAINTENANCE_ACTIVE[key] = self._run_index_maintenance_thread = run
             try:
-                worker.start()
+                # 维护是进程级单飞的后台作业，不属于哪个调用方：在空 Context 里运行，不继承调用方的取消、SQLite
+                #   容量类别或连接作用域（原新建线程在 3.12 上同样从空上下文开始；3.14t 上曾继承调用方副本）。
+                _RUN_INDEX_MAINTENANCE_POOL.submit(Context().run, execute)
             except BaseException:
                 del _RUN_INDEX_MAINTENANCE_ACTIVE[key]
                 self._run_index_maintenance_thread = None

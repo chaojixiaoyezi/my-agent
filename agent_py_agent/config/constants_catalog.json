@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1848,
+  "count": 1849,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11602,6 +11602,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "子代理只读投影账本最多保留的行数，不替代原执行账本。"
+    },
+    {
+      "name": "_RUN_INDEX_MAINTENANCE_WORKERS_COUNT",
+      "file": "agent_py_agent/agent/subagents/services/persistence/service.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。"
     },
     {
       "name": "CLOSEOUT_RETRY_BACKOFF_AFTER_ATTEMPTS_COUNT",
