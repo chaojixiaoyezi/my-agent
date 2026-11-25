@@ -183,7 +183,7 @@ SQLITE_LEDGER_HOLD = ShardedHistogram("sqlite_ledger_hold")
 # 同一持锁窗口里本线程的 CPU 时长（S3-11e），标签同上，按 1/N 次持锁采样：墙钟远大于它说明持锁时被抢占或被
 #   别的线程的 STW 回收停住，两者相近说明是锁内工作本身。
 SQLITE_LEDGER_HOLD_CPU = ShardedHistogram("sqlite_ledger_hold_cpu")
-# 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / idle（一拍里没有任何连接就绪）。
+# 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / data（停泊期间客户端又发来字节，提前恢复）/ idle（一批补查里没有任何连接就绪）。
 PARKED_WAKES = ShardedCounter("http_parked_wakes")
 # 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。
 THREAD_STARTS = ShardedCounter("thread_starts")

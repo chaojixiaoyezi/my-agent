@@ -2065,9 +2065,12 @@ def handle_client_notices(handler, server) -> None:
                 "message": "无法确认本次通知等待的用户作用域，请重新连接当前会话。",
                 "effect": "not_started"})
             return
+        from .request_event_hub import hub_for_paths
+
+        # 事件中心只作 owner 级唤醒提示；未绑定（ring=0）时停泊 reactor 按原节拍补查。
         if defer(handler, {**body, "wait": 0}, owner_id=owner_id,
                  scope_key=(result["thread_id"], after, event_after, event_stream_id),
-                 watch=watch, seconds=seconds):
+                 watch=watch, seconds=seconds, hub=hub_for_paths(getattr(server, "paths", None))):
             return
     handler._send_json(200, result)
 

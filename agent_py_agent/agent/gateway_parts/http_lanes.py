@@ -20,6 +20,7 @@ from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket, comp
 from .http_routes import match_gateway_http_route
 from .io import gateway_request_deadline_scope
 from .multiprocess_http_transport import HTTPBirthGateBusy
+from .request_event_hub import Gap
 
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
 http_enqueued_at: ContextVar[float | None] = ContextVar('gateway_http_enqueued_at', default=None)
@@ -618,9 +619,72 @@ class HTTPLaneRouter:
             executor.shutdown(wait=False, cancel_futures=True)
 
 
-class _DeferredHTTPResponses:
-    """暂存已完成解析的连接。只在线程池中恢复原始路由；等待期间不持有请求槽位。"""
+# 停泊补查的节拍粒度：没有存活事件中心订阅的来源（中心关闭或订阅失败）每拍补查一次，即原 125 ms 节奏，ring=0 时唤醒延迟不劣化。
+PARKED_RECHECK_TICK_SECONDS = 0.125
+# 有存活事件中心订阅的来源只为外部写者兜底：每个来源约每 2 秒补查一次，按来源哈希分散到 周期/节拍 个桶。
+PARKED_RECHECK_PERIOD_SECONDS = 2.0
+# 每轮 reactor 循环最多按计划补查的来源数；其余留到紧接着的下一轮，不让一次补查拖住断连检测与派发。
+PARKED_RECHECK_BATCH_MAX_COUNT = 64
+# 两次收集事件中心提示之间的最小间隔秒数：发布风暴时限制订阅扫描频率，安静期的首个提示不等待。
+PARKED_HINT_COALESCE_SECONDS = 0.05
+# owner 最后一条停泊连接离开后订阅保留的秒数；客户端很快重新停泊时沿用同一订阅，失败订阅也按此间隔重试。
+PARKED_HUB_LINGER_SECONDS = 2.0
+# close() 等 reactor 与提示桥线程退出的上限秒数；超时后由线程自己的收尾关闭 FD 与订阅。
+PARKED_CLOSE_JOIN_SECONDS = 2.0
+# 订阅回执里表示订阅已失效（不会再收到提示）的缺口原因；其余缺口只表示提示丢失，按变化处理。
+_PARKED_HUB_DEAD_REASONS = frozenset({"closed", "invalid", "topic_capacity", "subscriber_capacity"})
 
+
+# 类用途: 一条已登记到 selector 的停泊连接；只由 reactor 线程读写。
+class _ParkedSlot:
+    __slots__ = ("response", "key", "seq", "hub_key")
+
+    # LLM: 序号用于让截止堆里的旧条目自然失效，不保存 socket 之外的任何身份。
+    # 函数用途: 记录停泊连接所属来源、截止堆序号与提示订阅键。
+    def __init__(self, response, key, seq):
+        self.response = response
+        self.key = key
+        self.seq = seq
+        self.hub_key = None
+
+
+# 类用途: 同一来源（owner、线程、watch 来源）下的停泊连接集合与补查计划；只由 reactor 线程读写。
+class _ParkedSource:
+    __slots__ = ("key", "connections", "hub_key", "due_seq")
+
+    # LLM: 计划堆条目以 due_seq 识别，重排或来源清空后旧条目自然失效。
+    # 函数用途: 创建空来源，记录其连接与订阅归属。
+    def __init__(self, key):
+        self.key = key
+        self.connections = {}
+        self.hub_key = None
+        self.due_seq = -1
+
+
+# 类用途: 某个 owner 在事件中心上的唯一订阅及其停泊引用计数；只由 reactor 线程读写。
+class _ParkedHubOwner:
+    __slots__ = ("subscription", "sources", "refs", "idle_since", "dead", "retry_at")
+
+    # LLM: 订阅只是唤醒提示，失效时退回原节拍补查，不影响停泊连接本身。
+    # 函数用途: 保存订阅、来源集合与订阅失效后的重试时刻。
+    def __init__(self, subscription, now):
+        self.subscription = subscription
+        self.sources = set()
+        self.refs = 0
+        self.idle_since = 0.0
+        self.dead = subscription is None
+        self.retry_at = now + PARKED_HUB_LINGER_SECONDS
+
+
+class _DeferredHTTPResponses:
+    """暂存已完成解析的连接。只在线程池中恢复原始路由；等待期间不持有请求槽位。
+
+    停泊线程是一个 selectors reactor：连接读就绪表示对端关闭或送来新字节；截止时间放在最小堆；来源补查按哈希分桶；
+    事件中心的 owner 提示经共享事件与桥线程敲自唤醒 socketpair。空闲时没有按连接的工作。
+    """
+
+    # LLM: 构造不创建 FD；selector 与自唤醒 socketpair 在首次停泊启动 reactor 时一次创建，close() 时关闭。
+    # 函数用途: 初始化容量、公平与 reactor 的私有状态。
     def __init__(self, server):
         self.server = server
         self.capacity = server.max_outstanding_requests
@@ -628,21 +692,63 @@ class _DeferredHTTPResponses:
         self.resume_capacity = max(1, server.max_request_workers // 4)
         self._lock = threading.Lock()
         self._startup_lock = threading.Lock()
-        self._wake = threading.Event()
         self._closing = False
         self._thread = None
         self._owners = {}
         self._total = 0
         self._waiting = {}
         self._running = 0
+        # 跨线程部分：移交收件箱与自唤醒（均在 _lock 下）。
+        self._inbox = []
+        self._poked = False
+        self._hub_dirty = False
+        self._selector = None
+        self._wake_r = None
+        self._wake_w = None
+        self._fds_closed = False
+        # 事件中心提示：全部订阅共用一个 Event，桥线程把它转成一次自唤醒。
+        self._hub_wake = threading.Event()
+        self._bridge = None
+        self._bridge_stop = False
+        # 以下只由 reactor 线程读写。
+        self._slots = {}
+        self._sources = {}
+        self._hub_owners = {}
+        self._hub_idle = deque()
+        self._deadlines = []
+        self._schedule = []
+        self._sequence = count()
+        self._recheck = set()
+        self._hint_pending = False
+        self._hint_after = 0.0
 
-    def _ensure_thread(self):
-        if self._thread is not None:
-            return
-        # 原出生门可能等待，绝不在持有票据锁时进入。
-        with self._startup_lock:
-            if self._thread is not None:
-                return
+    # LLM: 原出生门可能等待，绝不在持有票据锁时进入；FD 与线程在启动锁内成对创建，失败时立即关闭已建 FD。
+    # 函数用途: 首次停泊时启动 reactor；带事件中心的停泊再启动一次提示桥线程。
+    def _ensure_thread(self, *, hub=False):
+        if self._thread is None:
+            with self._startup_lock:
+                if self._thread is None and not self._fds_closed:
+                    self._start_reactor_locked()
+        if hub and self._bridge is None and self._thread is not None:
+            with self._startup_lock:
+                if self._bridge is None and not self._fds_closed:
+                    self._start_bridge_locked()
+
+    # LLM: kqueue/epoll（DefaultSelector）不受 FD≥1024 限制；自唤醒读端以 data=None 登记，其余登记都带停泊响应。
+    # 函数用途: 创建 selector 与自唤醒 socketpair，并按原排空组登记启动 reactor 线程。
+    def _start_reactor_locked(self):
+        selector = selectors.DefaultSelector()
+        try:
+            wake_r, wake_w = socket.socketpair()
+        except BaseException:
+            selector.close()
+            raise
+        try:
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            selector.register(wake_r, selectors.EVENT_READ, None)
+            with self._lock:
+                self._selector, self._wake_r, self._wake_w = selector, wake_r, wake_w
             with self.server._lane_birth():
                 thread = threading.Thread(target=self._run, name='gateway-http-parked', daemon=True)
                 runtime = self.server._request_drain_runtime
@@ -653,12 +759,85 @@ class _DeferredHTTPResponses:
                     if group is not None:
                         group.retain_fault(error)
                     raise
-                self._thread = thread
+        except BaseException:
+            with self._lock:
+                self._selector = self._wake_r = self._wake_w = None
+            selector.close()
+            wake_r.close()
+            wake_w.close()
+            raise
+        self._thread = thread
 
+    # LLM: 桥线程只把事件中心的 Event.set 转成一次自唤醒；起不来时退回节拍补查，不拒绝本次停泊。
+    # 函数用途: 启动等待共享提示事件的桥线程。
+    def _start_bridge_locked(self):
+        try:
+            with self.server._lane_birth():
+                thread = threading.Thread(target=self._run_bridge, name='gateway-http-parked-hub', daemon=True)
+                runtime = self.server._request_drain_runtime
+                group = runtime.retain_thread('control', 'http/parked-hub', thread) if runtime is not None else None
+                try:
+                    thread.start()
+                except BaseException as error:
+                    if group is not None:
+                        group.retain_fault(error)
+                    raise
+        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError):
+            return
+        self._bridge = thread
+
+    # LLM: 先清事件再敲门：清之前到达的发布由随后这次敲门覆盖，清之后到达的发布会再次置位事件。
+    # 函数用途: 等待事件中心的共享提示事件，每次置位换成一次 reactor 自唤醒。
+    def _run_bridge(self):
+        event = self._hub_wake
+        while True:
+            event.wait()
+            if self._bridge_stop:
+                return
+            event.clear()
+            self._poke(hub=True)
+
+    # LLM: 发送与关闭写端都在 _lock 内，避免并发关闭后 FD 号被复用时把字节写进别的文件；缓冲满说明已有未读唤醒。
+    # 函数用途: 合并多次唤醒，只在没有未处理唤醒时向自唤醒 socket 写一个字节。
+    def _poke(self, *, hub=False):
+        with self._lock:
+            if hub:
+                self._hub_dirty = True
+            if self._poked or self._wake_w is None:
+                return
+            self._poked = True
+            try:
+                self._wake_w.send(b'\0')
+            except OSError:
+                pass
+
+    # LLM: 只读完自唤醒端的待处理字节，不做其它工作。
+    # 函数用途: 清空自唤醒 socket。
+    def _drain_wake(self):
+        while True:
+            try:
+                if not self._wake_r.recv(4096):
+                    return
+            except OSError:
+                return
+
+    # LLM: 清 _poked 与取收件箱在同一把锁内：之后的移交一定会再敲一次门。
+    # 函数用途: 取走新移交的停泊连接，并把桥线程的提示标记转给 reactor。
+    def _take_inbox(self):
+        with self._lock:
+            self._poked = False
+            inbox, self._inbox = self._inbox, []
+            if self._hub_dirty:
+                self._hub_dirty = False
+                self._hint_pending = True
+        return inbox
+
+    # LLM: 容量与 owner 上限语义不变；带事件中心的响应额外确保桥线程存在。
+    # 函数用途: 为一次停泊预留总量与 owner 名额。
     def reserve(self, response):
         if self.server._closing.is_set():
             return False
-        self._ensure_thread()
+        self._ensure_thread(hub=getattr(response, 'hub', None) is not None)
         with self._lock:
             count = self._owners.get(response.owner_id, 0)
             if self._closing or count >= self.owner_capacity or self._total >= self.capacity:
@@ -675,33 +854,31 @@ class _DeferredHTTPResponses:
         else:
             del self._owners[owner_id]
 
+    # LLM: 只在锁内入表与入收件箱；selector 登记只由 reactor 线程做，关闭后到达的移交立即归还名额。
+    # 函数用途: 接收已预留的停泊连接并唤醒 reactor 登记它。
     def handoff(self, response, *, valid):
         with self._lock:
             if self._closing or not valid:
                 self._release_locked(response.owner_id)
                 return False
             self._waiting[response.connection] = response
-        self._wake.set()
+            self._inbox.append(response)
+        self._poke()
         return True
 
+    # LLM: 只处理被唤醒或已到期的连接：每个来源每批只读一次 stamp，各连接仍比较自己初读前的基线。
+    #   S0-5：按来源计数每次唤醒（变化 / 超时 / 断开）；一批里没有任何连接就绪记为 idle（虚假唤醒）。
+    # 函数用途: 评估一批停泊连接，把变化或到期的移入就绪队列，本地已关闭的释放。
     def _probe(self, waiting, now, ready):
-        # 每个活动源每拍只核一次。连接各自比较初读前的证据，避免把旧订阅的变化抹掉。
-        # S0-5：按来源计数每次唤醒（变化 / 超时 / 断开）；一拍里没有任何连接就绪记为 idle（虚假唤醒）。
         stamps = {}
         woke = False
         for response in waiting:
             if response.ready:
                 continue
-            try:
-                disconnected = response.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            except OSError:
-                disconnected = True
-            if disconnected:
+            if response.connection.fileno() < 0:
                 woke = True
                 health_metrics.PARKED_WAKES.add("disconnect")
-                if self._take(response, running=False):
-                    response.prefix.clear()
-                    self.server.shutdown_request(response.connection)
+                self._release(response)
                 continue
             if response.deadline > now:
                 watch = response.watch
@@ -714,8 +891,7 @@ class _DeferredHTTPResponses:
             else:
                 health_metrics.PARKED_WAKES.add("timeout")
             woke = True
-            response.ready = True
-            ready.setdefault(response.owner_id, deque()).append(response)
+            self._mark_ready(response, ready)
         if waiting and not woke:
             health_metrics.PARKED_WAKES.add("idle")
 
@@ -724,27 +900,287 @@ class _DeferredHTTPResponses:
         with self._lock:
             return len(self._waiting)
 
+    # LLM: 阻塞在 selector.select；超时取截止堆、补查计划、就绪队首过期与提示合并时刻的最小值，没有停泊时无限等待。
+    #   每轮先处理读就绪（断开/新字节），再登记新连接，最后只评估被唤醒或到期的连接。异常与停止都经 close() 收尾。
+    # 函数用途: 停泊连接的 reactor 主循环。
     def _run(self):
+        ready = {}
         try:
-            ready = {}
-            poll_at = 0.0
-            while not self.server._closing.is_set():
-                self._wake.clear()
+            while not self.server._closing.is_set() and not self._closing:
+                events = self._selector.select(self._select_timeout(ready, time.monotonic()))
                 now = time.monotonic()
-                if now >= poll_at:
-                    with self._lock:
-                        waiting = tuple(self._waiting.values())
-                    self._probe(waiting, now, ready)
-                    # 完成 Future 只促进已就绪队列，不会为每个响应重新扫描全部停泊连接。
-                    poll_at = min((item.deadline for item in waiting if not item.ready), default=now + 0.125)
-                    poll_at = min(poll_at, now + 0.125) if waiting else 0.0
-                    del waiting
-                self._dispatch_ready(ready, now)
-                if self.server._closing.is_set():
+                for key, _mask in events:
+                    if key.data is None:
+                        self._drain_wake()
+                    else:
+                        self._readable(key.data, ready)
+                for response in self._take_inbox():
+                    self._admit(response, now)
+                if self.server._closing.is_set() or self._closing:
                     return
-                self._wake.wait(max(0, poll_at - time.monotonic()) if poll_at else None)
+                self._collect_hints(now)
+                self._expire_hub_owners(now)
+                batch = self._collect_due(now)
+                if batch:
+                    self._probe(tuple(batch.values()), now, ready)
+                self._dispatch_ready(ready, now)
         finally:
             self.close()
+
+    # LLM: 先丢弃堆顶的失效条目；就绪队首过期时刻只在派发被恢复容量挡住时才有意义，已过期仍挡住时退回节拍防空转。
+    # 函数用途: 计算下一次 select 的超时；没有任何待办时返回 None。
+    def _select_timeout(self, ready, now):
+        if self._recheck:
+            return 0.0
+        due = None
+        deadlines = self._deadlines
+        while deadlines:
+            slot = self._slots.get(deadlines[0][2])
+            if slot is not None and slot.seq == deadlines[0][1]:
+                due = deadlines[0][0]
+                break
+            heappop(deadlines)
+        schedule = self._schedule
+        while schedule:
+            source = self._sources.get(schedule[0][2])
+            if source is not None and source.due_seq == schedule[0][1]:
+                due = schedule[0][0] if due is None else min(due, schedule[0][0])
+                break
+            heappop(schedule)
+        if ready:
+            head = ready[next(iter(ready))][0]
+            expiry = head.deadline + self.server.request_queue_timeout
+            expiry = expiry if expiry > now else now + PARKED_RECHECK_TICK_SECONDS
+            due = expiry if due is None else min(due, expiry)
+        if self._hint_pending:
+            due = self._hint_after if due is None else min(due, self._hint_after)
+        return None if due is None else max(0.0, due - now)
+
+    # LLM: 只在仍属本表的连接上登记；登记失败（FD 已失效）按断开释放。登记后立即复核一次：
+    #   watch 的基线取于通知初读之前，订阅在此刻建立，基线到订阅之间的写入由这次复核补上（先订阅、再复核）。
+    # 函数用途: 把新移交的连接登记进 selector、截止堆、来源计划与 owner 订阅。
+    def _admit(self, response, now):
+        connection = response.connection
+        with self._lock:
+            if self._closing or self._waiting.get(connection) is not response:
+                return
+        try:
+            connection.setblocking(False)
+            self._selector.register(connection, selectors.EVENT_READ, response)
+        except (OSError, ValueError, KeyError):
+            health_metrics.PARKED_WAKES.add("disconnect")
+            if self._take(response, running=False):
+                response.prefix.clear()
+                self.server.shutdown_request(connection)
+            return
+        key = (response.owner_id, response.scope_key[0], response.watch.source_key)
+        slot = _ParkedSlot(response, key, next(self._sequence))
+        self._slots[connection] = slot
+        heappush(self._deadlines, (response.deadline, slot.seq, connection))
+        source = self._sources.get(key)
+        if source is None:
+            source = self._sources[key] = _ParkedSource(key)
+        source.connections[connection] = response
+        hub = getattr(response, 'hub', None)
+        if hub is not None and self._bridge is not None:
+            slot.hub_key = self._attach_hub(hub, response.owner_id, key, now)
+            source.hub_key = slot.hub_key
+        if source.due_seq < 0:
+            self._reschedule(source, now)
+        self._recheck.add(key)
+        self._compact_heaps()
+
+    # LLM: 每个 owner 只订阅一次 ("owner", owner_id)，所有订阅共用桥线程等待的 Event；失效订阅按间隔重试。
+    # 函数用途: 增加 owner 订阅的停泊引用，必要时建立或重建订阅。
+    def _attach_hub(self, hub, owner_id, key, now):
+        hub_key = (id(hub), owner_id)
+        owner = self._hub_owners.get(hub_key)
+        if owner is None:
+            owner = self._hub_owners[hub_key] = _ParkedHubOwner(self._subscribe(hub, owner_id), now)
+        elif owner.dead and now >= owner.retry_at:
+            self._close_subscription(owner)
+            owner.subscription = self._subscribe(hub, owner_id)
+            owner.dead = owner.subscription is None
+            owner.retry_at = now + PARKED_HUB_LINGER_SECONDS
+        owner.refs += 1
+        owner.sources.add(key)
+        return hub_key
+
+    # LLM: 订阅本身可能立刻带回缺口（容量、关闭）；该缺口经共享事件进入下一次提示收集再判定失效。
+    # 函数用途: 以共享唤醒事件订阅 owner 主题，失败时返回 None。
+    def _subscribe(self, hub, owner_id):
+        try:
+            return hub.subscribe(('owner', owner_id), wake_event=self._hub_wake)
+        except Exception:
+            return None
+
+    # LLM: 关闭订阅会置位共享事件，只造成一次空的提示收集。
+    # 函数用途: 幂等关闭一个 owner 订阅。
+    def _close_subscription(self, owner):
+        subscription, owner.subscription = owner.subscription, None
+        if subscription is not None:
+            try:
+                subscription.close()
+            except Exception:
+                pass
+
+    # LLM: 有存活订阅的来源只为外部写者兜底，用长周期；其余按节拍补查。相位按来源哈希分桶，不在同一拍集中补查。
+    # 函数用途: 为来源排下一次补查（严格晚于 now 的下一个对齐时刻）。
+    def _reschedule(self, source, now):
+        owner = self._hub_owners.get(source.hub_key) if source.hub_key is not None else None
+        hinted = owner is not None and not owner.dead
+        tick = PARKED_RECHECK_TICK_SECONDS
+        period = PARKED_RECHECK_PERIOD_SECONDS if hinted else tick
+        buckets = max(1, round(period / tick))
+        phase = (hash(source.key) % buckets) * tick
+        due = ((now - phase) // period + 1) * period + phase
+        source.due_seq = next(self._sequence)
+        heappush(self._schedule, (due, source.due_seq, source.key))
+
+    # LLM: 失效条目最多保留到有效条目的两倍，再按序号整体重建。
+    # 函数用途: 压缩截止堆与补查计划堆里的失效条目。
+    def _compact_heaps(self):
+        if len(self._deadlines) > 2 * len(self._slots) + 64:
+            self._deadlines = [entry for entry in self._deadlines
+                               if (slot := self._slots.get(entry[2])) is not None and slot.seq == entry[1]]
+            heapify(self._deadlines)
+        if len(self._schedule) > 2 * len(self._sources) + 64:
+            self._schedule = [entry for entry in self._schedule
+                              if (source := self._sources.get(entry[2])) is not None and source.due_seq == entry[1]]
+            heapify(self._schedule)
+
+    # LLM: 先注销再关闭，避免 FD 号复用后 selector 内仍留旧登记；来源清空时其计划条目随之失效，owner 归零后进入保留期。
+    # 函数用途: 让一条连接离开 reactor 的私有登记（不在 reactor 内时为空操作）。
+    def _detach(self, response):
+        connection = response.connection
+        slot = self._slots.pop(connection, None)
+        if slot is None:
+            return
+        try:
+            self._selector.unregister(connection)
+        except (KeyError, ValueError, OSError):
+            pass
+        source = self._sources.get(slot.key)
+        if source is not None:
+            source.connections.pop(connection, None)
+            if not source.connections:
+                del self._sources[slot.key]
+                owner = self._hub_owners.get(source.hub_key) if source.hub_key is not None else None
+                if owner is not None:
+                    owner.sources.discard(slot.key)
+        owner = self._hub_owners.get(slot.hub_key) if slot.hub_key is not None else None
+        if owner is not None:
+            owner.refs -= 1
+            if owner.refs == 0:
+                owner.idle_since = time.monotonic()
+                self._hub_idle.append((owner.idle_since, slot.hub_key))
+
+    # LLM: 就绪连接不再登记读事件（与原实现一样不再探测断开），由派发决定恢复或过期拒绝。
+    # 函数用途: 把连接从停泊转为就绪并按 owner 排队。
+    def _mark_ready(self, response, ready):
+        self._detach(response)
+        response.ready = True
+        ready.setdefault(response.owner_id, deque()).append(response)
+
+    # LLM: 只有选中本连接的一方能关闭它；注销总在关闭之前。
+    # 函数用途: 释放一条已断开的停泊连接。
+    def _release(self, response):
+        self._detach(response)
+        if self._take(response, running=False):
+            response.prefix.clear()
+            self.server.shutdown_request(response.connection)
+
+    # LLM: 读就绪时只窥视一个字节：b"" 或错误表示对端 FIN/RST，立即释放；有字节表示客户端在停泊期间又发了数据，
+    #   提前恢复原请求（回放 wait=0 并带 Connection: close 应答，未读字节不被吞掉，客户端按 HTTP 关闭语义重发），
+    #   不静默丢弃也不空转；TLS 套接字不能带标志窥视，同样按有数据处理。
+    # 函数用途: 处理停泊连接的读就绪事件。
+    def _readable(self, response, ready):
+        connection = response.connection
+        if self._slots.get(connection) is None:
+            return
+        try:
+            data = connection.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return
+        except ValueError:
+            data = b'?'
+        except OSError:
+            data = b''
+        if data:
+            health_metrics.PARKED_WAKES.add("data")
+            self._mark_ready(response, ready)
+            return
+        health_metrics.PARKED_WAKES.add("disconnect")
+        self._release(response)
+
+    # LLM: 只用公开 API：wait(0) 是不清事件的非阻塞检查，read() 消费提示（会清共享事件，故读到内容后再置一次事件让桥线程补一轮）。
+    #   提示只把该 owner 的来源标记为复核，本轮同源去重；订阅失效时退回节拍补查并立即重排其来源。
+    # 函数用途: 收集事件中心提示，标记受影响来源的复核。
+    def _collect_hints(self, now):
+        if not self._hint_pending or now < self._hint_after:
+            return
+        self._hint_pending = False
+        self._hint_after = now + PARKED_HINT_COALESCE_SECONDS
+        consumed = False
+        for owner in tuple(self._hub_owners.values()):
+            subscription = owner.subscription
+            if subscription is None or owner.dead:
+                continue
+            try:
+                events = subscription.read() if subscription.wait(0) else ()
+            except Exception:
+                events = ()
+            if not events:
+                continue
+            consumed = True
+            if any(isinstance(event, Gap) and event.reason in _PARKED_HUB_DEAD_REASONS for event in events):
+                owner.dead = True
+                owner.retry_at = now + PARKED_HUB_LINGER_SECONDS
+                for key in owner.sources:
+                    source = self._sources.get(key)
+                    if source is not None:
+                        self._reschedule(source, now)
+            self._recheck.update(owner.sources)
+        if consumed:
+            self._hub_wake.set()
+
+    # LLM: 保留期只在下一次 reactor 醒来时检查，不为它单独定时；关闭订阅只会多一次空提示。
+    # 函数用途: 关闭已无停泊连接且超过保留期的 owner 订阅。
+    def _expire_hub_owners(self, now):
+        idle = self._hub_idle
+        while idle and idle[0][0] + PARKED_HUB_LINGER_SECONDS <= now:
+            since, hub_key = idle.popleft()
+            owner = self._hub_owners.get(hub_key)
+            if owner is not None and owner.refs == 0 and owner.idle_since == since:
+                del self._hub_owners[hub_key]
+                self._close_subscription(owner)
+
+    # LLM: 截止到期的连接直接入批（超时）；计划补查每轮至多 PARKED_RECHECK_BATCH_MAX_COUNT 个来源，余下的下一轮立即继续。
+    # 函数用途: 汇总本轮需要评估的连接（到期、计划补查、提示与登记复核）。
+    def _collect_due(self, now):
+        batch = {}
+        deadlines = self._deadlines
+        while deadlines and deadlines[0][0] <= now:
+            _deadline, seq, connection = heappop(deadlines)
+            slot = self._slots.get(connection)
+            if slot is not None and slot.seq == seq:
+                batch[connection] = slot.response
+        budget = PARKED_RECHECK_BATCH_MAX_COUNT
+        schedule = self._schedule
+        while budget and schedule and schedule[0][0] <= now:
+            _due, seq, key = heappop(schedule)
+            source = self._sources.get(key)
+            if source is None or source.due_seq != seq:
+                continue
+            budget -= 1
+            self._recheck.add(key)
+            self._reschedule(source, now)
+        for key in self._recheck:
+            source = self._sources.get(key)
+            if source is not None:
+                batch.update(source.connections)
+        self._recheck.clear()
+        return batch
 
     def _dispatch_ready(self, ready, now):
         while ready:
@@ -778,12 +1214,17 @@ class _DeferredHTTPResponses:
                 self._release_locked(response.owner_id)
             return True
 
+    # LLM: 恢复容量释放后自唤醒一次，让 reactor 继续派发就绪队列。
+    # 函数用途: 记录一次恢复结束并归还名额。
     def finished(self, response):
         with self._lock:
             self._running -= 1
             self._release_locked(response.owner_id)
-        self._wake.set()
+        self._poke()
 
+    # LLM: 先在锁内领取全部停泊连接并归还名额，再唤醒并等待 reactor 与桥线程退出（有界）；selector、自唤醒 FD 与订阅
+    #   只在 reactor 不再运行时关闭（本线程即 reactor、从未启动或已退出），否则由 reactor 自己的收尾关闭。
+    # 函数用途: 关闭停泊表，释放全部连接、线程、FD 与事件中心订阅。
     def close(self):
         with self._lock:
             self._closing = True
@@ -791,10 +1232,46 @@ class _DeferredHTTPResponses:
             self._waiting.clear()
             for response in waiting:
                 self._release_locked(response.owner_id)
-        self._wake.set()
+        self._bridge_stop = True
+        self._hub_wake.set()
+        self._poke()
         for response in waiting:
             response.prefix.clear()
             self.server.shutdown_request(response.connection)
+        current = threading.current_thread()
+        for thread in (self._thread, self._bridge):
+            if thread is not None and thread is not current and thread.ident is not None:
+                thread.join(PARKED_CLOSE_JOIN_SECONDS)
+        self._release_reactor_resources()
+
+    # LLM: 只在 reactor 不再运行时调用；写端在 _lock 内关闭，与 _poke 的发送互斥。selector.close 不关闭已登记的连接。
+    # 函数用途: 幂等关闭 selector、自唤醒 socketpair 与全部 owner 订阅，清空 reactor 私有登记。
+    def _release_reactor_resources(self):
+        current = threading.current_thread()
+        with self._startup_lock:
+            reactor = self._thread
+            # 并发启动的 reactor 仍在运行时不碰它的 selector；它看到关闭标记后由自己的收尾释放。
+            if reactor is not None and reactor is not current and reactor.is_alive():
+                return
+            self._fds_closed = True
+            with self._lock:
+                selector, wake_r, wake_w = self._selector, self._wake_r, self._wake_w
+                self._selector = self._wake_r = self._wake_w = None
+                if wake_w is not None:
+                    wake_w.close()
+        owners = tuple(self._hub_owners.values())
+        self._hub_owners.clear()
+        for owner in owners:
+            self._close_subscription(owner)
+        self._slots.clear()
+        self._sources.clear()
+        self._deadlines.clear()
+        self._schedule.clear()
+        self._recheck.clear()
+        if selector is not None:
+            selector.close()
+        if wake_r is not None:
+            wake_r.close()
 
     def counts(self):
         with self._lock:

@@ -131,7 +131,9 @@ def test_parked_wakes_are_counted_by_source():
         quiet = _parked(left, deadline=now + 30)
         deferred._probe((quiet,), now, {})
         after = hm.PARKED_WAKES.snapshot()
-        delta = {label: after.get(label, 0) - before.get(label, 0) for label in after}
+        # 只比较本用例改变过的标签：同进程里更早的用例可能已建出别的唤醒标签（如 S5-4 的 data）。
+        delta = {label: after.get(label, 0) - before.get(label, 0) for label in after
+                 if after.get(label, 0) != before.get(label, 0)}
         assert delta == {"change": 1, "timeout": 1, "disconnect": 1, "idle": 1}
         assert deferred.parked_count() == 0
     finally:

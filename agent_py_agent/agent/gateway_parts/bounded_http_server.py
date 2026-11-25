@@ -61,6 +61,8 @@ class _DeferredHTTPResponse:
     watch: object
     deadline: float
     ready: bool = False
+    # 本 Gateway 根绑定的事件中心（可为空）：只供停泊 reactor 订阅 owner 唤醒提示，不参与恢复时的认证。
+    hub: object = None
 
 
 # 只在原处理器运行期间接受连接移交，退出后不传播请求 Context。
@@ -348,7 +350,9 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                 handed_off = self._deferred.handoff(handoff[1], valid=success)
         return handed_off
 
-    def defer_http_response(self, handler, body, *, owner_id, scope_key, watch, seconds):
+    # LLM: hub 只是唤醒提示来源，可为空；恢复仍回放原请求并重新认证，停泊期间不持有 handler 或身份。
+    # 函数用途: 在原已认证 handler 完成后移交连接，交给停泊 reactor 等待变化、提示或截止。
+    def defer_http_response(self, handler, body, *, owner_id, scope_key, watch, seconds, hub=None):
         """在原已认证 handler 完成后移交连接。恢复时原路由重新认证，票据不持有 handler。"""
         handoff = _deferred_handoff.get()
         if handoff is None or handoff[0] is not handler.connection or handoff[1] is not None:
@@ -375,7 +379,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         if len(prefix) > HTTP_READY_PREFIX_BYTES:
             return False
         response = _DeferredHTTPResponse(handler.connection, handler.client_address, prefix,
-            owner_id, scope_key, watch, time.monotonic() + seconds)
+            owner_id, scope_key, watch, time.monotonic() + seconds, hub=hub)
         try:
             reserved = self._deferred.reserve(response)
         except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError) as error:

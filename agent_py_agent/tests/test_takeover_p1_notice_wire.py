@@ -119,7 +119,7 @@ def test_60_parked_connections_release_four_original_workers(gateway):
         # 即时普通请求经真实 HTTP 路由，仍能返回。
         seen = client.request_background_notices('session-b', after=0, cursor_thread_id=thread_b)
         assert seen['ok'] and not seen['notices']
-        other.shutdown(socket.SHUT_WR)
+        # S5-4：停泊 reactor 把对端 FIN 视为断开并立即释放，半关闭的客户端不再等到应答，这里保持连接完整。
         started = time.monotonic()
         message_b = append(agent, thread_b, '只出现在 B')
         status, result = finish(other)

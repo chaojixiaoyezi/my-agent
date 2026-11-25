@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1862,
+  "count": 1868,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6362,6 +6362,54 @@
       "unit": "秒",
       "category": "其它",
       "description": "其余车道一次请求从入车道起到开工前取锁的单调截止秒数（L07）；到期未开工的路由回 503，不占 worker 等锁。"
+    },
+    {
+      "name": "PARKED_CLOSE_JOIN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "close() 等 reactor 与提示桥线程退出的上限秒数；超时后由线程自己的收尾关闭 FD 与订阅。"
+    },
+    {
+      "name": "PARKED_HINT_COALESCE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": "两次收集事件中心提示之间的最小间隔秒数：发布风暴时限制订阅扫描频率，安静期的首个提示不等待。"
+    },
+    {
+      "name": "PARKED_HUB_LINGER_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "owner 最后一条停泊连接离开后订阅保留的秒数；客户端很快重新停泊时沿用同一订阅，失败订阅也按此间隔重试。"
+    },
+    {
+      "name": "PARKED_RECHECK_BATCH_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每轮 reactor 循环最多按计划补查的来源数；其余留到紧接着的下一轮，不让一次补查拖住断连检测与派发。"
+    },
+    {
+      "name": "PARKED_RECHECK_PERIOD_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 2.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "有存活事件中心订阅的来源只为外部写者兜底：每个来源约每 2 秒补查一次，按来源哈希分散到 周期/节拍 个桶。"
+    },
+    {
+      "name": "PARKED_RECHECK_TICK_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_lanes.py",
+      "value": 0.125,
+      "unit": "秒",
+      "category": "其它",
+      "description": "停泊补查的节拍粒度：没有存活事件中心订阅的来源（中心关闭或订阅失败）每拍补查一次，即原 125 ms 节奏，ring=0 时唤醒延迟不劣化。"
     },
     {
       "name": "_EMPTY_PAGE_CAPACITY_COUNT",
