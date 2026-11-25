@@ -49,10 +49,12 @@ def merge_agent_config_sources(
 
 
 # LLM: 配置来源投影；只承接真实默认/环境层，不把派生记录当新授权，联测配置加载。
+#   S5-A：容量键取解析记录里的请求值（schema 默认即 auto），不把本次解析出的整数当成显式值传给最终构造。
 # 函数用途: 提取配置schema的默认值，作为最低优先级来源。
 def _schema_default_values(config_cls: type, allowed: set[str]) -> dict[str, Any]:
     defaults = config_cls()
-    return {key: getattr(defaults, key) for key in allowed}
+    requested = getattr(defaults, "_capacity_resolution", None) or {}
+    return {key: requested[key]["requested"] if key in requested else getattr(defaults, key) for key in allowed}
 
 
 # LLM: 配置来源投影；只承接真实默认/环境层，不把派生记录当新授权，联测配置加载。

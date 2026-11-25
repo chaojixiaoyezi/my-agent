@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from .common import cache_capacity
+from .common.capacity_profile import capacity_floor, derived_at_least
 from .delivery import RuntimeHealthProvider
-from .settings.config import AgentConfig
 from .settings.defaults import register_resident_owner_capacity
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,20 @@ _OWNER_CONSTRUCTION_SLOTS = threading.BoundedSemaphore(
     1 if getattr(sys, "_is_gil_enabled", lambda: True)() else max(1, min(4, os.cpu_count() or 1)))
 
 # 池的总实例容量沿唯一配置默认；显式max_agents及运行时config仍按原优先级覆盖。
-_DEFAULT_MAX_AGENT_COUNT = AgentConfig.owner_agent_pool_max_agents
+#   S5-A：字段默认已是 auto（构造配置时归一），这里的兜底取该键的现值（auto 的下限）。
+_DEFAULT_MAX_AGENT_COUNT = capacity_floor("owner_agent_pool_max_agents")
+
+
+# LLM: S5-7 构造槽：Gateway 启动、首次构造 owner 之前调用一次，按 §2.2 取 max(现值, clamp(C/4, 4, 16))；
+#   GIL 构建保持 1（并发构造只会争用受理线程，派生不改变这条理由）。只替换模块级信号量，进行中的构造仍持旧槽位。
+# 函数用途: 按容量画像设定 owner 构造槽位数，返回实际槽位数。
+def apply_owner_construction_slots() -> int:
+    global _OWNER_CONSTRUCTION_SLOTS
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        return 1
+    count = derived_at_least("owner_construction_slots", max(1, min(4, os.cpu_count() or 1)))
+    _OWNER_CONSTRUCTION_SLOTS = threading.BoundedSemaphore(count)
+    return count
 
 
 # LLM: Exhaustion is transient local backpressure, not permission denial or a durable task failure.

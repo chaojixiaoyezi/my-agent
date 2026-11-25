@@ -125,18 +125,20 @@ def _non_empty_text(value: object) -> tuple[bool, str, object]:
     return True, "", text
 
 
-# LLM: 纯整数范围工厂，和AgentConfig同界；0关闭独立池，拒绝布尔/小数，不启动或重配资源。
+# LLM: 纯整数范围工厂，和AgentConfig同界；0关闭独立池，拒绝布尔/小数，不启动或重配资源；S5-A 起也接受 auto（§2.2 派生）。
 # 函数用途: 为控制车道和流池生成保存时的有界容量校验。
 def _pool_capacity_within(maximum: int) -> Callable[[object], tuple[bool, str, object]]:
-    # LLM: 只返回校验结果，保存后仍须重启；非法输入不被当作零值启用或关闭。
-    # 函数用途: 检查本次提交是否是允许范围内的非负整数。
+    # LLM: 只返回校验结果，保存后仍须重启；非法输入不被当作零值启用或关闭；auto 原样返回，由配置边界归一。
+    # 函数用途: 检查本次提交是 auto 或允许范围内的非负整数。
     def validate(value: object) -> tuple[bool, str, object]:
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            return True, "", "auto"
         try:
             number = int(str(value).strip())
         except (TypeError, ValueError):
-            return False, f"必须是0~{maximum}之间的整数（0关闭独立池）", 0
+            return False, f"必须是 auto 或 0~{maximum}之间的整数（0关闭独立池）", 0
         if not 0 <= number <= maximum:
-            return False, f"必须是0~{maximum}之间的整数（0关闭独立池）", 0
+            return False, f"必须是 auto 或 0~{maximum}之间的整数（0关闭独立池）", 0
         return True, "", number
 
     return validate
@@ -285,14 +287,14 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
     ),
     "gateway_http_control_lane_workers": TunableSpec(
         key="gateway_http_control_lane_workers",
-        describe="控制请求VIP车道的独立线程数，0关闭独立车道（默认10，范围0~128）",
+        describe="控制请求VIP车道的独立线程数，0关闭独立车道（默认 auto=Gateway 按宿主派生、至少10，范围0~128）",
         validate=_pool_capacity_within(128),
         effect=EFFECT_GATEWAY_RESTART,
     ),
     "gateway_native_stream_max": TunableSpec(
         key="gateway_native_stream_max",
-        describe="Web/SSE独立流池容量，飞书不占用，0关闭独立池（默认128，范围0~4096）",
-        validate=_pool_capacity_within(4096),
+        describe="Web/SSE独立流池容量，飞书不占用，0关闭独立池（默认 auto=Gateway 按宿主派生、至少128，范围0~16384）",
+        validate=_pool_capacity_within(16384),
         effect=EFFECT_GATEWAY_RESTART,
     ),
     "memory_compact_trigger_percent": TunableSpec(

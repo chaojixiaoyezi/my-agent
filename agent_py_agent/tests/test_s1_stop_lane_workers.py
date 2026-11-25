@@ -75,7 +75,8 @@ def test_router_runs_as_many_stops_at_once_as_the_derived_stop_lane(monkeypatch,
     _profile(monkeypatch, 18)
     server = stop_server()
     lanes = server._lanes
-    assert (lanes._stop_executor._max_workers, lanes._status_executor._max_workers) == (4, HTTP_FAST_LANE_WORKERS_COUNT)
+    # S5-5：状态车道与停止车道同一公式，18C 画像上都是 4。
+    assert (lanes._stop_executor._max_workers, lanes._status_executor._max_workers) == (4, 4)
     assert server.effective_capacity()["stop_lane_workers"] == 4
     clients = [_open(server, _post_control_bytes('', path='/stop')) for _ in range(5)]
     try:

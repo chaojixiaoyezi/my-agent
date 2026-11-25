@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 from ..common import hot_json
+from ..common.capacity_profile import capacity_floor
 from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.daemon_executor import gateway_worker_idle_timeout
@@ -124,9 +125,10 @@ def _gateway_http_config(handler):
 # Handlers retain all authorization and durable per-owner operation semantics; 原work仅绑定本设施寿命，不扩大任何owner业务权限。
 # 类用途: 用固定工作线程和有界排队承接多个 TUI，避免每次轮询都新建系统线程。
 class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
-    request_queue_size = getattr(AgentConfig, "gateway_http_listen_backlog", 128)
-    max_request_workers = getattr(AgentConfig, "gateway_http_max_request_workers", 32)
-    max_outstanding_requests = getattr(AgentConfig, "gateway_http_max_outstanding_requests", 256)
+    # S5-A：三项的字段默认已是 auto（构造配置时归一）；类级回退取各键的现值（auto 的下限）。
+    request_queue_size = capacity_floor("gateway_http_listen_backlog")
+    max_request_workers = capacity_floor("gateway_http_max_request_workers")
+    max_outstanding_requests = capacity_floor("gateway_http_max_outstanding_requests")
     request_socket_timeout = getattr(AgentConfig, "gateway_http_socket_timeout_seconds", 5.0)
     request_queue_timeout = getattr(AgentConfig, "gateway_http_queue_timeout_seconds", 2.0)
     http_birth_gate_timeout_seconds = getattr(AgentConfig, "gateway_http_birth_gate_timeout_seconds", 1.0)

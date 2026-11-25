@@ -113,10 +113,11 @@ def gateway_paths(agent: SimpleAgent) -> GatewayPaths:
 # 函数用途: 根据已经确认的 Gateway 根目录构造完整路径合同。
 def gateway_paths_from_root(root: Path, *, inbox_policy: GatewayInboxPolicy | None = None) -> GatewayPaths:
     if inbox_policy is None:
-        from ..settings.config import AgentConfig
+        from ..settings.defaults import default_agent_config
         from .inbox_fairness import GatewayInboxPolicy
 
-        inbox_policy = GatewayInboxPolicy.from_config(AgentConfig)
+        # S5-A：全局待领上限的字段默认已是 auto；未给策略时取已归一的默认配置（各键现值），与原类级默认同值。
+        inbox_policy = GatewayInboxPolicy.from_config(default_agent_config())
     root = _canonical_gateway_root(Path(root))
     paths = GatewayPaths(
         root=root,

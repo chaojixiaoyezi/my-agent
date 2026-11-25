@@ -292,7 +292,7 @@ class GatewayFieldsService:
         ("gateway_user_inflight_limit", 1, None),
         ("gateway_global_inflight_limit", 1, None),
         ("gateway_http_control_lane_workers", 0, 128),
-        ("gateway_native_stream_max", 0, 4096),
+        ("gateway_native_stream_max", 0, 16384),
         ("gateway_event_hub_ring_events", 0, 65536),
         ("conversation_actor_workers", 0, 64),
         ("background_owner_wake_rescan_seconds", 30, 86400),
@@ -828,8 +828,13 @@ def validate_runner_role_limits(value: object) -> dict[str, int]:
 
 
 # LLM: __post_init__/replace使用严格校验，不用YAML的错误回默认掩盖编程错误；仅归一float类型和复制角色映射。
-# 函数用途: 拒绝非法构造和请求容量联合约束。
+#   S5-A：先把 §2.2 容量键的 auto 归一为整数（唯一归一点，解析记录挂在 _capacity_resolution 供 /status 与参数中心），
+#   再对归一后的值做同一严格校验；显式整数只被物理上限截断。
+# 函数用途: 归一容量 auto 后拒绝非法构造和请求容量联合约束。
 def validate_central_parameters(config: object) -> None:
+    from ...common.capacity_profile import resolve_config_capacity
+
+    config._capacity_resolution = resolve_config_capacity(config)
     for item in _central_numeric_fields(type(config)):
         value = getattr(config, item.name)
         _validate_central_number(item, value)
@@ -841,8 +846,10 @@ def validate_central_parameters(config: object) -> None:
 
 
 # LLM: YAML沿既有coercion归一，非法值告警回默认；联合回落后仍必须满足请求容量关系，不接线消费者。
+#   S5-A：任一方是 auto 时联合约束留给构造期的 auto 解析（auto 的停泊容量自动不小于请求线程数），这里不回落也不告警。
 # 函数用途: 将集中参数的原始配置归一为可安全构造的有效值。
-def _normalize_central_parameters(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
+def _normalize_central_parameters(data: dict[str, object], defaults: object,
+                                  auto_keys: frozenset[str] = frozenset()) -> tuple[dict[str, object], list[str]]:
     out, warnings = dict(data), []
     for item in _central_numeric_fields(type(defaults)):
         key, default = item.name, getattr(defaults, item.name)
@@ -861,7 +868,7 @@ def _normalize_central_parameters(data: dict[str, object], defaults: object) -> 
         out["runner_role_limits"] = dict(defaults.runner_role_limits)
         warnings.append(str(error) + "；使用默认值")
     workers, outstanding = "gateway_http_max_request_workers", "gateway_http_max_outstanding_requests"
-    if out[outstanding] < out[workers]:
+    if not {workers, outstanding} & auto_keys and out[outstanding] < out[workers]:
         out[outstanding] = max(getattr(defaults, outstanding), out[workers])
         warnings.append(f"{outstanding}: 小于{workers}；回落到满足联合约束的容量")
     return out, warnings
@@ -887,18 +894,26 @@ class AgentConfigNormalizer:
     """Service for normalizing all non-memory AgentConfig fields."""
 
     # LLM: 原服务顺序不变，最后按字段元数据归一集中参数；仅返回候选和告警，不写盘或调用消费者。
+    #   S5-A：§2.2 容量键写 auto 时先取出、全部归一后原样放回（整数校验链不见 auto，不告警），由构造期统一解析；
+    #   显式值仍走原 coercion：非法/越界照旧告警并回落到现值默认。
     # 函数用途: 统一原配置和集中字段的类型、范围及联合约束。
     @staticmethod
     def normalize(data: dict[str, object]) -> tuple[dict[str, object], list[str]]:
         """Validate and coerce all non-memory AgentConfig fields with safe defaults."""
+        from ...common.capacity_profile import AUTO_CAPACITY_KEYS, CAPACITY_AUTO, is_capacity_auto
+
         warnings: list[str] = []
         out: dict[str, object] = dict(data)
         defaults = default_agent_config()
+        auto_keys = frozenset(key for key in AUTO_CAPACITY_KEYS if is_capacity_auto(out.get(key)))
+        for key in auto_keys:
+            del out[key]
 
         for service in _NORMALIZE_SERVICES:
             out, service_warnings = service.normalize(out, defaults)
             warnings.extend(service_warnings)
 
-        out, central_warnings = _normalize_central_parameters(out, defaults)
+        out, central_warnings = _normalize_central_parameters(out, defaults, auto_keys)
         warnings.extend(central_warnings)
+        out.update(dict.fromkeys(auto_keys, CAPACITY_AUTO))
         return out, warnings

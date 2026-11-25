@@ -43,7 +43,6 @@ from ..conversation.store_io import (
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.workspace_paths import canonical_task_root, durable_work_root
 from ..local_storage.records import derived_terminal_expired
-from ..settings.config import AgentConfig
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from . import candidate_node_maintenance, reference_pins, retention_scan_budget
@@ -2958,7 +2957,10 @@ def _seed_pin_projection(projection, owner):
 
 def _pin_capacity():
     # CLI尚未登记全局并发槽位时仍采用唯一配置默认值，显式capacity=1不会被默认下限盖掉。
-    return cache_capacity.resident_owners(0) or AgentConfig.__dataclass_fields__["owner_agent_pool_max_agents"].default
+    # S5-A：字段默认已是 auto，取该键的现值（auto 的下限）。
+    from ..common.capacity_profile import capacity_floor
+
+    return cache_capacity.resident_owners(0) or capacity_floor("owner_agent_pool_max_agents")
 
 
 def _discovery_pending(cursor):

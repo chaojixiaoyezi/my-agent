@@ -47,8 +47,14 @@ def _load_consumer(monkeypatch, original, suffix):
     ],
 )
 def test_fallbacks_follow_authoritative_defaults(monkeypatch, source, module, constant, replacement):
+    from agent_py_agent.agent.common import capacity_profile
+
     monkeypatch.setattr(AgentConfig, source, replacement)
     monkeypatch.setattr(AgentConfig.__dataclass_fields__[source], "default", replacement)
+    if source in capacity_profile.AUTO_CAPACITY_KEYS:
+        # S5-A：容量键的字段默认是 auto，兜底的权威现值在 AUTO_CAPACITY_KEYS（auto 的下限）。
+        name, _, cap = capacity_profile.AUTO_CAPACITY_KEYS[source]
+        monkeypatch.setitem(capacity_profile.AUTO_CAPACITY_KEYS, source, (name, replacement, cap))
     isolated = _load_consumer(monkeypatch, module, source)
     assert getattr(isolated, constant) == replacement
     if module is owner_pool:

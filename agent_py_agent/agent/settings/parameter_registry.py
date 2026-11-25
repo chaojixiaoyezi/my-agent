@@ -20,6 +20,12 @@ from dataclasses import MISSING, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
+from ..common.capacity_profile import (
+    AUTO_CAPACITY_KEYS,
+    CAPACITY_AUTO,
+    effective_capacity_value,
+    is_capacity_auto,
+)
 from .config import AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import effective_max_output_tokens
@@ -301,11 +307,14 @@ def category_for(key: str) -> str:
     return next((name for prefixes, name in _CATEGORIES if key.startswith(prefixes)), "其它")
 
 
-# LLM: 以字段默认值的真实类型为准（bool 先于 int 判断）；默认 None 或工厂值时退回注解文本。只读。
+# LLM: 以字段默认值的真实类型为准（bool 先于 int 判断）；默认 None 或工厂值时退回注解文本；容量键的 auto 默认取注解。只读。
 # 函数用途: 给出参数的值类型名（bool/int/float/str/list/dict/other）。
 def _value_type(default: object, annotation: object) -> str:
     if isinstance(default, tuple):
         return "list"
+    # S5-A：§2.2 容量键默认 auto，类型取归一后的注解（int/float），不当作文本参数。
+    if default == CAPACITY_AUTO and str(annotation) in ("int", "float"):
+        return str(annotation)
     for name, kind in (("bool", bool), ("int", int), ("float", float), ("str", str), ("list", list), ("dict", dict)):
         if isinstance(default, kind):
             return name
@@ -638,22 +647,28 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         "自学习开启且处于 autonomous 自动维护模式、宿主空闲时生效：USER.md token 估算超过该阈值触发做梦整合；0 表示关闭 token 触发（两项均为 0 时关闭自动整合，配置热刷新立即生效）",
     ),
     "gateway_event_fallback_poll_seconds": (
-        lambda config: getattr(config, "gateway_event_fallback_poll_seconds", 0.0)
-        if getattr(config, "gateway_event_hub_ring_events", 0) > 0 else 0,
-        "只在事件中心开启时生效",
+        lambda config: effective_capacity_value(config, "gateway_event_fallback_poll_seconds")
+        if effective_capacity_value(config, "gateway_event_hub_ring_events") > 0 else 0,
+        "只在事件中心开启时生效；auto 派生 clamp((SSE流上限+停泊容量)÷2048, 2, 4) 秒，无画像取 0（各循环原间隔）",
     ),
     "gateway_worker_process_count": (
         lambda config: 0,
         "多进程拓扑已退役：大于 0 时启动先执行一次迁移，然后按单进程运行",
     ),
     "gateway_http_control_lane_workers": (
-        lambda config: config.gateway_http_control_lane_workers,
-        "配置容量预览：0关闭独立控制车道，正数为独立线程上限；保存后重启Gateway加载，未探测当前实例",
+        lambda config: effective_capacity_value(config, "gateway_http_control_lane_workers"),
+        "配置容量预览：0关闭独立控制车道，正数为独立线程上限；auto 按本进程容量画像取 max(10, 派生值)；保存后重启Gateway加载，未探测当前实例",
     ),
     "gateway_native_stream_max": (
-        lambda config: config.gateway_native_stream_max,
-        "配置容量预览：0关闭独立Web/SSE流池，飞书不占此池；保存后重启Gateway加载，未探测当前实例",
+        lambda config: effective_capacity_value(config, "gateway_native_stream_max"),
+        "配置容量预览：0关闭独立Web/SSE流池，飞书不占此池；auto 按本进程容量画像取 max(128, 派生值)，显式值超过 FD 预算时截断；"
+        "保存后重启Gateway加载，未探测当前实例",
     ),
+    **{key: ((lambda config, key=key: effective_capacity_value(config, key)),
+             "§2.2 容量键：auto 在 Gateway 启动时取 max(现值, 派生值) 并受物理上限截断，无画像（CLI）取现值；显式整数优先，"
+             "只被物理上限截断；实际 requested/effective/reason 见 /status capacity_profile.keys；保存后重启Gateway生效")
+       for key in AUTO_CAPACITY_KEYS
+       if key not in {"gateway_event_fallback_poll_seconds", "gateway_http_control_lane_workers", "gateway_native_stream_max"}},
     "max_tokens": (effective_max_output_tokens, "未测量/探针的兜底上限：不超过窗口 ÷ 4，窗口没填时按 128000 算；"
                    "已计量且配置共享总窗口的请求可用配置天花板，仍须逐次减去实际输入和安全余量"),
     "memory_compact_summary_max_output_tokens": (_compact_output_reserve,
@@ -701,13 +716,15 @@ class _ConfigWithValue:
         return self._value if name == self._key else getattr(self._base, name)
 
 
-# LLM: 只对 _APPLIED_RULES 登记的参数计算；新值按登记类型从回执文本转回，转不了返回 None，不猜。config 决定按哪个模型算
+# LLM: 只对 _APPLIED_RULES 登记的参数计算；新值按登记类型从回执文本转回（容量键的 auto 原样代入），转不了返回 None，不猜。config 决定按哪个模型算
 #   （user_config 传本片会话模型的配置，/settings 传 Gateway 启动配置即默认模型）。只读，不写配置。
 # 函数用途: 给修改回执算出“按新值在这个模型上的实际效果”，让改了但当前模型不起作用的情况当下就能看见。
 def applied_value_with(key: str, value: object, config: object) -> tuple[object, str] | None:
     spec = parameter_registry().get(key)
     if key not in _APPLIED_RULES or spec is None or config is None:
         return None
+    if key in AUTO_CAPACITY_KEYS and is_capacity_auto(value):
+        return applied_value(key, _ConfigWithValue(config, key, CAPACITY_AUTO))
     try:
         typed = _TEXT_TO_TYPE.get(spec.value_type, str)(str(value))
     except ValueError:

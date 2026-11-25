@@ -39,7 +39,10 @@ def test_stage2_defaults_registry_and_deployment_boundary(key, default, range_te
     registry = parameter_registry()
     assert key in registry
     spec = registry[key]
-    assert getattr(AgentConfig(), key) == getattr(load_config(packaged_config_path()), key) == spec.default == default
+    # S5-A/D-6：事件中心两项默认 auto；无画像（本进程）时取原默认值 0，事件中心仍关闭。
+    hub_key = key in {"gateway_event_hub_ring_events", "gateway_event_fallback_poll_seconds"}
+    assert getattr(AgentConfig(), key) == getattr(load_config(packaged_config_path()), key) == default
+    assert spec.default == ("auto" if hub_key else default)
     assert spec.tier == "deployment" and key in DEPLOYMENT_ONLY_KEYS
     assert key not in TUNABLE_KEYS and not spec.writable and not spec.user_editable
     assert any("\u4e00" <= char <= "\u9fff" for char in spec.description)
@@ -127,7 +130,7 @@ def test_only_epoch_fence_can_be_written_in_cli_deployment_scope(tmp_path, key):
 
 def test_applied_rules_report_disabled_hub_and_retired_worker_topology():
     assert applied_value("gateway_event_fallback_poll_seconds", SimpleNamespace()) == (
-        0, "只在事件中心开启时生效")
+        0, "只在事件中心开启时生效；auto 派生 clamp((SSE流上限+停泊容量)÷2048, 2, 4) 秒，无画像取 0（各循环原间隔）")
     for ring, expected in ((0, 0), (1024, 2.0)):
         config = SimpleNamespace(gateway_event_hub_ring_events=ring, gateway_event_fallback_poll_seconds=2.0)
         assert applied_value("gateway_event_fallback_poll_seconds", config)[0] == expected

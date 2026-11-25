@@ -261,6 +261,11 @@ def _render(spec: ParameterSpec, value: object) -> tuple[object, str]:
             raise ParameterChangeError("PARAMETER_INVALID", f"'{spec.key}' 取值不合法：必须是 true 或 false")
         return word in _TRUE_WORDS, "true" if word in _TRUE_WORDS else "false"
     if spec.value_type in {"int", "float"}:
+        from ..common.capacity_profile import AUTO_CAPACITY_KEYS, CAPACITY_AUTO, is_capacity_auto
+
+        # S5-A：§2.2 容量键接受 auto，原样写成 YAML 标量，由配置边界归一。
+        if spec.key in AUTO_CAPACITY_KEYS and is_capacity_auto(text):
+            return CAPACITY_AUTO, CAPACITY_AUTO
         return _render_number(spec, text)
     if spec.value_type == "str":
         if len(text) > _MAX_TEXT_CHARS or any(mark in text for mark in ('"', "'", "\n", "\r")):
@@ -359,7 +364,7 @@ def _render_number(spec: ParameterSpec, text: str) -> tuple[object, str]:
     return number, str(number)
 
 
-# LLM: 用正式加载器读出进程重启后会拿到的值；这是“改了是否真的生效”的唯一判据。主配置用 load_config，
+# LLM: 用正式加载器读出进程重启后会拿到的值；这是“改了是否真的生效”的唯一判据。主配置用 load_config（容量键取请求值），
 #   capability 用 load_capability_config（capability 目标路径是运行时实际读取的那份，见 _write_target），
 #   runtime_guard 用 runtime_guard_policy（values 字典）。
 # 函数用途: 读取目标文件经完整加载后的某个参数值（按来源选加载器）。
@@ -373,9 +378,11 @@ def _effective(path: Path, key: str) -> object:
         from .runtime_guard_config import runtime_guard_policy
 
         return runtime_guard_policy(path=path).values.get(key)
+    from ..common.capacity_profile import requested_capacity_value
     from .config import load_config
 
-    return getattr(load_config(path), key)
+    # S5-A：容量键比对“请求值”（auto 或显式整数）；生效值随宿主而变，由 /status 与 applied 回执给出。
+    return requested_capacity_value(load_config(path), key)
 
 
 # LLM: 数字序列按元素递归核类型，允许YAML将元组读成列表；布尔不能冒充整数，小数沿原有限数值核对。

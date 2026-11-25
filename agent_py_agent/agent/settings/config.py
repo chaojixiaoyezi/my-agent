@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..common.capacity_profile import CAPACITY_AUTO
 from ..path_access_policy import (
     DEFAULT_DANGEROUS_PATH_ROOTS,
     DEFAULT_PATH_ACCESS_MODE,
@@ -339,17 +340,20 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
                                                      metadata={"host_only": True})
 
     # PARAM-W0：范围元数据由构造校验、YAML 归一和登记表共用；model_read_only 不授予部署修改权限。
-    gateway_http_listen_backlog: int = field(default=128, metadata={"bounds": (1, 65535), "unit": "个连接", "model_read_only": True})
-    gateway_http_max_request_workers: int = field(default=32, metadata={"bounds": (1, 1024), "unit": "个线程", "model_read_only": True})
-    gateway_http_max_outstanding_requests: int = field(default=256, metadata={"bounds": (1, None), "range": "≥gateway_http_max_request_workers", "unit": "次", "model_read_only": True})
+    # S5-A：§2.2 容量键（common/capacity_profile.AUTO_CAPACITY_KEYS）默认 auto，构造时由 validate_central_parameters
+    #   归一为已验证的整数（有画像取 max(现值, 派生值) 并受物理上限截断，无画像取现值）；注解写归一后的类型。
+    gateway_http_listen_backlog: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, 65535), "unit": "个连接", "model_read_only": True})
+    gateway_http_max_request_workers: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, 1024), "unit": "个线程", "model_read_only": True})
+    gateway_http_max_outstanding_requests: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, None), "range": "≥gateway_http_max_request_workers", "unit": "次", "model_read_only": True})
     gateway_worker_idle_retire_seconds: float = field(
         default=30.0, kw_only=True, metadata={"bounds": (0.0, 86400.0)},
     )
-    gateway_http_control_lane_workers: int = field(default=10, metadata={"bounds": (0, 128), "unit": "个线程"})
-    gateway_native_stream_max: int = field(default=128, metadata={"bounds": (0, 4096), "unit": "条流"})
-    # 事件中心与其兜底轮询默认关闭；数值范围由构造、归一与登记表共享。
-    gateway_event_hub_ring_events: int = field(default=0, metadata={"bounds": (0, 65536), "clamp": True})
-    gateway_event_fallback_poll_seconds: float = field(default=0.0, metadata={"bounds": (0.0, 60.0), "clamp": True})
+    gateway_http_control_lane_workers: int = field(default=CAPACITY_AUTO, metadata={"bounds": (0, 128), "unit": "个线程"})
+    # S5-6 第一步：上界随 §2.2 公式放到 16384，显式值再受 FD 预算截断。
+    gateway_native_stream_max: int = field(default=CAPACITY_AUTO, metadata={"bounds": (0, 16384), "unit": "条流"})
+    # S5-2/D-6：事件中心默认 auto（Gateway 内开启，ring 与补查周期由其它键派生）；显式 0 关闭。数值范围由构造、归一与登记表共享。
+    gateway_event_hub_ring_events: int = field(default=CAPACITY_AUTO, metadata={"bounds": (0, 65536), "clamp": True})
+    gateway_event_fallback_poll_seconds: float = field(default=CAPACITY_AUTO, metadata={"bounds": (0.0, 60.0), "clamp": True})
     gateway_http_socket_timeout_seconds: float = field(default=5.0, metadata={"bounds": (0.1, 300.0), "model_read_only": True})
     gateway_http_queue_timeout_seconds: float = field(default=2.0, metadata={"bounds": (0.01, 300.0), "model_read_only": True})
     gateway_http_birth_gate_timeout_seconds: float = field(default=1.0, metadata={"bounds": (0.01, 30.0), "model_read_only": True})
@@ -618,13 +622,14 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 每用户「小坑」=单用户同时在飞上限(防一个用户独吞把别人饿死);
     # 全局「大坑」=总在飞上限(高天花板,超出留在 pending 排队、不拒不崩)。
     # 都是先设的限制值(不是吞吐目标),按机器/模型承载力调。执行线程按需起、用后驻留复用。
-    gateway_user_inflight_limit: int = 128
-    gateway_global_inflight_limit: int = 500
+    # S5-9 auto 部分：两项默认 auto，现值 128 / 500 为下限；全局在途另受 FD 预算截断。
+    gateway_user_inflight_limit: int = CAPACITY_AUTO
+    gateway_global_inflight_limit: int = CAPACITY_AUTO
     gateway_inbox_owner_pending_limit: int = field(
         default=32, kw_only=True, metadata={"bounds": (0, None), "unit": "请求", "model_read_only": True},
     )
     gateway_inbox_global_pending_limit: int = field(
-        default=128, kw_only=True, metadata={"bounds": (0, None), "unit": "请求", "model_read_only": True},
+        default=CAPACITY_AUTO, kw_only=True, metadata={"bounds": (0, None), "unit": "请求", "model_read_only": True},
     )
     gateway_inbox_owner_pending_max_bytes: int = field(
         default=16777216, kw_only=True, metadata={"bounds": (0, None), "unit": "字节", "model_read_only": True},
@@ -655,7 +660,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     background_admin_threads_per_owner: int = 64
     # per-owner 作用域 agent 实例池上限(原 owner_scoped_pool.py 硬编码 64):有界 LRU,
     # 超出逐出最久未用;千并发多用户时的驻留 agent 数调参入口。
-    owner_agent_pool_max_agents: int = 128
+    # S5-7 容量部分：默认 auto，按画像派生（现值 128 为下限）。
+    owner_agent_pool_max_agents: int = CAPACITY_AUTO
     # 空闲实例寿命；只回收无执行租用、无持久工作者，0 关闭，身份和会话不删除。
     owner_agent_idle_seconds: float = 60.0
     # 代次戳始终记录；仅终态拒绝策略热切换，会话 Actor 数量则在启动时读取。

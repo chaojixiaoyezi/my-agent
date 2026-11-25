@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..agent.common import hot_json
+from ..agent.common.capacity_profile import capacity_floor, derived_at_least
 from ..agent.common.fast_dataclass import fast_frozen, fast_replace
 from ..agent.common.fast_time import utc_now_iso
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
@@ -133,6 +134,10 @@ if TYPE_CHECKING:
 # 参数减量第 3 批 B 组（2026-09-27）：后台车道的三个节奏不再是配置项（原 gateway_request_poll_interval /
 # background_main_error_backoff_seconds / background_owner_wake_rescan_seconds），值不变；心跳节奏见 lease_service。
 GATEWAY_REQUEST_POLL_INTERVAL_SECONDS = 0.2  # request worker 空闲时多久检查一次 pending
+# owner 池上限的兜底个数：字段默认已是 auto（S5-A），缺配置时取该键的现值（auto 的下限）。
+_OWNER_POOL_DEFAULT_COUNT = capacity_floor("owner_agent_pool_max_agents")
+# gw-ready 探针执行池的现值上限（个线程），也是 §2.2 派生 clamp(C/2, 4, 32) 的下限（S5-5）。
+GATEWAY_READY_WORKERS_FLOOR_COUNT = 4
 # 后台主代理车道出错后冷却 30 秒再重试，避免崩溃循环空转
 BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS = 30.0  # 后台普通宿主异常按 owner/thread 冷却多久再重试
 # owner 唤醒发现整轮磁盘扫描结束后休眠 120 秒再扫下一轮
@@ -1248,7 +1253,8 @@ class _RequestDispatcher:
                     return subscriptions.pop_all().close
 
             running, owner_running = _runnable_gateway_worker_limits(self.limits)
-            ready_running = min(running, 4)
+            # S5-5：原写死 4，改为 max(4, 派生值)；仍不超过执行位上限。
+            ready_running = min(running, derived_at_least("gateway_ready_workers", GATEWAY_READY_WORKERS_FLOOR_COUNT))
             # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
             self._executor = DurableDaemonThreadPoolExecutor(
                 max_workers=running, thread_name_prefix="gw-exec",
@@ -3432,7 +3438,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if not owners_dir:
             self._next_wake_rescan_at = now + self._wake_rescan_interval
             return
-        limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=AgentConfig.owner_agent_pool_max_agents)
+        limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT)
         interval = min(self._wake_rescan_interval, hints.backstop) if hints is not None else self._wake_rescan_interval
         cursor = self._wake_discovery_cursor
         future = _owner_discovery_executor().submit(
@@ -4498,7 +4504,7 @@ class _GatewayOwnerMaintenanceController:
                 limit = _positive_int_config(
                     self._base_agent,
                     "owner_agent_pool_max_agents",
-                    default=AgentConfig.owner_agent_pool_max_agents,
+                    default=_OWNER_POOL_DEFAULT_COUNT,
                 )
                 priority_deadline = started + _OWNER_MAINTENANCE_TICK_BUDGET_SECONDS / 2
                 visited, scanned = set(), 0
@@ -4768,7 +4774,7 @@ class _GatewaySchedulerDueController:
         pool_limit = _positive_int_config(
             self._base_agent,
             "owner_agent_pool_max_agents",
-            default=AgentConfig.owner_agent_pool_max_agents,
+            default=_OWNER_POOL_DEFAULT_COUNT,
         )
         self._claim_limit = max(1, min(pool_limit, _background_owner_workers(self._base_agent)))
         self._lease_seconds = max(30.0, self.interval * 6)
@@ -5101,7 +5107,7 @@ class _GatewayOrphanReconciler:
         if not owners_dir:
             self._discovery_cursor = None
             return
-        limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=AgentConfig.owner_agent_pool_max_agents)
+        limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT)
         page = seed_registry_page_from_disk(
             self._registry,
             owners_dir,

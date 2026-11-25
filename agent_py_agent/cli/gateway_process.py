@@ -214,6 +214,21 @@ def _apply_core_resident_threads() -> None:
     apply_core_resident_threads(int((derived.get("core_resident_threads") or {}).get("value") or 0))
 
 
+# LLM: S5-A：冻结配置已在画像就绪后构造，§2.2 键已归一；这里只把逐键 requested/effective/reason 记进画像（/status，
+#   applied 置 True），并按画像设定 owner 构造槽（S5-7）。写日志并打一行启动状态，不改任何配置值。
+# 函数用途: 记录本进程容量键的实际取值并生效 owner 构造槽。
+def _apply_capacity_auto(config) -> None:
+    from ..agent.common.capacity_profile import record_config_capacity
+    from ..agent.owner_scoped_pool import apply_owner_construction_slots
+
+    keys = record_config_capacity(config)
+    slots = apply_owner_construction_slots()
+    facts = " ".join(f"{key}={record['effective']}({record['source']}:{record['reason']})" for key, record in keys.items())
+    logging.getLogger(__name__).info("gateway capacity auto %s owner_construction_slots=%s", facts, slots,
+                                     extra={"capacity_keys": keys})
+    print(f"[gateway-capacity-auto] {facts} owner_construction_slots={slots}", flush=True)
+
+
 # LLM: S0-5 常开计量只在 Gateway 进程安装：GC 停顿回调与线程出生计数；两者都幂等，只计量不改行为。
 # 函数用途: 安装 /status health 段依赖的进程级计量。
 def _install_health_meters() -> None:
@@ -1674,11 +1689,13 @@ def _cmd_gateway_run_timed(args) -> int:
         from .common import frozen_gateway_arguments
         from .gateway_log_stamp import install_gateway_log_timestamps
 
+    # S5-A：容量画像先于冻结配置测得，§2.2 键的 auto 才能在配置边界按本机派生（否则只会取现值）。
+    _initialize_capacity_profile()
     args = frozen_gateway_arguments(args)
     mark_hosting_gateway_process()
-    _initialize_capacity_profile()
     _apply_sqlite_capacity_limits()
     _apply_core_resident_threads()
+    _apply_capacity_auto(getattr(args, "_gateway_frozen_config", None))
     _install_health_meters()
 
     install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))

@@ -76,13 +76,18 @@ def defaults_snapshot():
 @pytest.mark.parametrize("key,expected", DEFAULTS.items())
 def test_defaults_yaml_and_registry_agree(key, expected, defaults_snapshot):
     _require_schema()
+    from agent_py_agent.agent.common.capacity_profile import AUTO_CAPACITY_KEYS
+
     raw, constructed, loaded, registry = defaults_snapshot
     spec = registry[key]
-    raw_expected = str(expected) if type(expected) is float else expected
+    # S5-A：§2.2 容量键在 YAML 与登记表里默认 auto，构造/加载（无画像）后等于原默认值。
+    auto = key in AUTO_CAPACITY_KEYS
+    raw_expected = "auto" if auto else str(expected) if type(expected) is float else expected
     assert type(raw[key]) is type(raw_expected) and raw[key] == raw_expected
-    for value in (getattr(constructed, key), getattr(loaded, key), spec.default):
+    for value in (getattr(constructed, key), getattr(loaded, key), *(() if auto else (spec.default,))):
         assert type(value) is type(expected)
         assert value == expected
+    assert spec.default == ("auto" if auto else expected)
     assert spec.value_type == type(expected).__name__
     assert spec.source == "agent" and spec.description
     assert any("\u4e00" <= char <= "\u9fff" for char in spec.description)
@@ -145,7 +150,9 @@ def test_direct_constructor_rejects_bad_numeric_types(key, bad):
 # 函数用途: 验证非法组合在直接构造被拒绝、在 YAML 归一后保持有效并告警。
 @pytest.mark.parametrize("values,marker", [
     ({"gateway_http_max_request_workers": 512, "gateway_http_max_outstanding_requests": 16}, "gateway_http_max_outstanding_requests"),
-    ({"gateway_http_max_request_workers": 512}, "gateway_http_max_outstanding_requests"),
+    # S5-A：停泊容量默认 auto 时会自动不小于请求线程数，只有显式写小才构成非法组合。
+    ({"gateway_http_max_request_workers": 512, "gateway_http_max_outstanding_requests": 256},
+     "gateway_http_max_outstanding_requests"),
 ])
 def test_joint_constraints(values, marker):
     _require_schema()
@@ -329,9 +336,12 @@ def test_host_capacity_keys_are_static_and_match_schema():
     ],
 )
 def test_receipt_and_inbox_host_settings_load_and_are_model_read_only(tmp_path, key, default, override):
+    from agent_py_agent.agent.common.capacity_profile import AUTO_CAPACITY_KEYS
+
     assert getattr(load_config(packaged_config_path()), key) == default
     spec = parameter_registry()[key]
-    assert spec.default == default and spec.tier == "deployment"
+    # S5-A：全局待领上限默认 auto，无画像时等于原默认值。
+    assert spec.default == ("auto" if key in AUTO_CAPACITY_KEYS else default) and spec.tier == "deployment"
     assert not spec.writable and not spec.user_editable
 
     cfg = tmp_path / "agent_config.yaml"

@@ -18,10 +18,11 @@ from ..common.cancellation import (
     bind_cancellation_token,
     current_cancellation_token,
 )
+from ..common.capacity_profile import capacity_floor
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import set_interrupt
 from ..concurrency.work_item_pool import TOOL_WAIT_POOL
-from ..settings.config import DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT, AgentConfig
+from ..settings.config import DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT
 
 
 class ForeachInvalid(ValueError):
@@ -36,7 +37,8 @@ class ForeachInvalid(ValueError):
 
 
 _configured_max_parallel = DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT
-_configured_host_parallel = AgentConfig.gateway_http_max_request_workers
+# S5-A：类级默认已是 auto；未配置时沿用该键的现值（auto 的下限）。
+_configured_host_parallel = capacity_floor("gateway_http_max_request_workers")
 
 
 def configure_from_config(config: object) -> None:
@@ -44,7 +46,7 @@ def configure_from_config(config: object) -> None:
     limit = getattr(config, 'workflow_foreach_max_parallel', DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT)
     if type(limit) is not int or limit < 1:
         raise ValueError('workflow_foreach_max_parallel 必须为正整数')
-    host_limit = getattr(config, 'gateway_http_max_request_workers', AgentConfig.gateway_http_max_request_workers)
+    host_limit = getattr(config, 'gateway_http_max_request_workers', capacity_floor('gateway_http_max_request_workers'))
     if type(host_limit) is not int or host_limit < 1:
         raise ValueError('gateway_http_max_request_workers must be a positive integer')
     _configured_max_parallel, _configured_host_parallel = limit, host_limit

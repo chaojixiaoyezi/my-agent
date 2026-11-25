@@ -12,7 +12,7 @@ from functools import partial
 from heapq import heapify, heappop, heappush
 from itertools import count
 
-from ..common.capacity_profile import capacity_profile_status
+from ..common.capacity_profile import derived_at_least
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.lifo_work_queue import CancellableWorkQueue as _CancellableWorkQueue
 from ..observability import health_metrics
@@ -40,7 +40,7 @@ HTTP_STATUS_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({('GET', '/statu
 HTTP_STOP_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ('POST', '/stop'), ('POST', '/client/agent-stop'), ('POST', '/client/turn-stop'),
 })
-# 状态执行池的工作线程数，也是停止执行池的下限（停止池按容量画像派生）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
+# 状态与停止执行池的工作线程数下限（两池按容量画像派生，S5-5）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
 HTTP_FAST_LANE_WORKERS_COUNT = 2
 # 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
 HTTP_STATUS_LANE_DEADLINE_SECONDS = 2.0
@@ -56,11 +56,23 @@ def http_lane_queued_requests() -> int:
 
 
 # LLM: 停止车道按容量画像的 C/4 派生（总方案 §2.2，与 S5-5 同一公式，S1-11 只提前停止车道）；现值作为下限，
-#   画像未初始化（非 Gateway 进程）时沿用现值。状态车道仍用常数，留给 S5-5。
+#   画像未初始化（非 Gateway 进程）时沿用现值。取值记进画像的 constants（/status）。
 # 函数用途: 返回停止车道的工作线程数。
 def http_stop_lane_workers() -> int:
-    derived = ((capacity_profile_status() or {}).get("derived") or {}).get("http_stop_lane_workers") or {}
-    return max(HTTP_FAST_LANE_WORKERS_COUNT, int(derived.get("value") or 0))
+    return derived_at_least("http_stop_lane_workers", HTTP_FAST_LANE_WORKERS_COUNT)
+
+
+# LLM: S5-5：状态车道与停止车道同一公式 clamp(C/4, 2, 16)，现值 2 为下限；无画像时沿用现值。
+# 函数用途: 返回状态车道（/status、/metrics）的工作线程数。
+def http_status_lane_workers() -> int:
+    return derived_at_least("http_status_lane_workers", HTTP_FAST_LANE_WORKERS_COUNT)
+
+
+# LLM: S5-5：读就绪分片取 max(冻结合约的现值 min(8, max(1, 普通worker/32)), clamp(C/4, 1, 16))；
+#   原 8 片封顶只约束现值那一项，派生项的上界是 §2.2 的 16。无画像时等于现值。
+# 函数用途: 返回读就绪选择器分片数。
+def http_ready_shard_count(max_workers: int) -> int:
+    return derived_at_least("http_ready_shards", min(8, max(1, max_workers // 32)))
 
 
 # LLM: 只解析已窥视的首行；不认识或不在控制类的路由返回 None，不授予任何身份。
@@ -428,7 +440,7 @@ class HTTPLaneRouter:
         self.queue_capacity = server.max_outstanding_requests
         server._request_executor._work_queue = _CancellableWorkQueue()
         if control_workers:
-            for lane, workers in (('control', control_workers), ('status', HTTP_FAST_LANE_WORKERS_COUNT),
+            for lane, workers in (('control', control_workers), ('status', http_status_lane_workers()),
                                   ('stop', http_stop_lane_workers())):
                 executor = DurableDaemonThreadPoolExecutor(
                     max_workers=workers,
@@ -447,8 +459,8 @@ class HTTPLaneRouter:
 
         self.shards = []
         try:
-            # 冻结合约按每 32 个普通 worker 建一个选择器，最多八片。
-            for index in range(min(8, max(1, max_workers // 32))):
+            # 冻结合约按每 32 个普通 worker 建一个选择器，最多八片；S5-5 起再与 §2.2 派生的分片数取大。
+            for index in range(http_ready_shard_count(max_workers)):
                 shard = _ReadinessShard(self)
                 self.shards.append(shard)
                 shard.thread = threading.Thread(target=shard.run, name=f'gateway-http-readiness-{index}', daemon=True)

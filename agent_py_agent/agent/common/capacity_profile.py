@@ -2,13 +2,17 @@ from __future__ import annotations
 
 # LLM: 启动时只测一次宿主容量：有效 CPU（C）、有效内存（M）、提升后的 NOFILE 软限（F），按总方案 §2.2 派生容量值。
 #   NOFILE 提升逐级回退，任何失败都不阻断启动，只在 reason 里说明；cgroup 读不到时回退到保守基线并标 cgroup_unreadable。
-#   派生值不改写任何配置键；由各阶段按需读取：停止车道（S1-11）、SQLite 上限（S3-6，Gateway 启动时生效）。
+#   派生值不改写显式配置：S5-A 起 §2.2 的键接受 auto（默认），在配置边界（AgentConfig 构造）归一为
+#   max(现值, 派生值) 并受物理上限（FD 预算 / somaxconn）截断；显式整数原样生效，只被物理上限截断并记理由。
+#   无画像的进程（CLI、单测）auto 取现值。内部常数（状态/停止车道、读就绪分片、gw-ready、构造槽）经 derived_at_least 按需读取。
 #   必须在 select.select 清零（S0-2）之后才能抬高 NOFILE，否则 FD ≥1024 会让 select 抛 ValueError。
 # 模块用途: 宿主容量画像与 NOFILE 提升（S0-3），结果供 /status 与启动日志展示。
 import math
 import os
 import sys
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 # NOFILE 软限的目标上界：单进程 26 万个 FD 已远超 64C 的设计负载。
 NOFILE_TARGET_MAX_COUNT = 262144
@@ -19,6 +23,40 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 
 _LOCK = threading.Lock()
 _PROFILE: dict | None = None
+# 置位时本上下文把容量画像当作不存在（auto 取现值）；进程级默认配置缓存靠它不随画像漂移。
+_PROFILE_IGNORED: ContextVar[bool] = ContextVar("capacity_profile_ignored", default=False)
+
+# S5-A：容量键接受的派生取值字面量（配置边界归一为已验证的整数）。
+CAPACITY_AUTO = "auto"
+# 事件中心每个主题 ring 的派生下限（条）：订阅者之间落后几拍也能回放，溢出只会按持久游标重读。
+EVENT_HUB_RING_MIN_COUNT = 64
+# 事件中心每个主题 ring 的派生上限（条）：每条约 0.5 KiB，最坏内存约为 主题容量 × ring × 0.5 KiB。
+EVENT_HUB_RING_MAX_COUNT = 1024
+# 兜底补查周期的派生下限（秒，D-6 取 2–4 s）；也是 S5-3 SSE 完整复核的心跳下限。
+EVENT_FALLBACK_POLL_MIN_SECONDS = 2.0
+# 兜底补查周期的派生上限（秒）：D-6 允许 2–4 s，但它也是 SSE 心跳与 S5-3 完整复核周期，D-5 要求复核 ≤2 s，故封顶 2 s。
+EVENT_FALLBACK_POLL_MAX_SECONDS = 2.0
+# 全部 SSE 流与停泊长轮询合计每秒重读持久前沿的预算（次/秒）；消费者越多补查越稀，受 D-5 封顶 2 s。
+EVENT_FALLBACK_RECHECKS_PER_SECOND_COUNT = 2048
+
+# §2.2 标注为“键”的条目：配置键 -> (derive_capacity 中的派生名, 现值下限, 物理上限种类)。
+#   物理上限只认 FD 预算（每条连接/流/在途请求占 FD）与 somaxconn（内核本就截断积压）；内存不设静态硬顶（§2.2 规则 4）。
+#   事件中心两项没有 C/M/F 派生名：由同一配置里其它键的生效值派生（D-6），放在最后按顺序解析。
+AUTO_CAPACITY_KEYS: dict[str, tuple[str, int | float, str | None]] = {
+    "gateway_http_max_request_workers": ("http_request_workers", 32, None),
+    "gateway_http_max_outstanding_requests": ("http_outstanding_requests", 256, "fd_budget"),
+    "gateway_http_listen_backlog": ("http_listen_backlog", 128, "somaxconn"),
+    "gateway_http_control_lane_workers": ("http_control_lane_workers", 10, None),
+    "gateway_native_stream_max": ("native_stream_max", 128, "fd_budget"),
+    "gateway_global_inflight_limit": ("global_inflight", 500, "fd_budget"),
+    "gateway_user_inflight_limit": ("user_inflight", 128, None),
+    "gateway_inbox_global_pending_limit": ("inbox_global_pending", 128, None),
+    "owner_agent_pool_max_agents": ("owner_pool_max", 128, None),
+    "gateway_event_hub_ring_events": ("", 0, None),
+    "gateway_event_fallback_poll_seconds": ("", 0.0, None),
+}
+# 记入 /status first_saturated 的物理上界。
+_PHYSICAL_REASONS = frozenset({"fd_budget", "somaxconn"})
 
 
 def _clamp(value: int, low: int, high: int) -> tuple[int, str]:
@@ -238,14 +276,17 @@ def initialize_capacity_profile() -> dict:
         memory, memory_source, memory_reasons = effective_memory_bytes()
         nofile = raise_nofile_soft_limit()
         fd_budget = nofile.get("usable") or 256
+        somaxconn = _somaxconn()
         _PROFILE = {
             "inputs": {
                 "cpu": {"value": cpus, "source": cpu_source},
                 "memory": {"bytes": memory, "source": memory_source},
                 "nofile": nofile,
+                # S5-A：显式积压高于内核上限时据此截断并记理由。
+                "somaxconn": {"value": somaxconn},
             },
             "reasons": sorted(set(cpu_reasons + memory_reasons)),
-            "derived": derive_capacity(cpus, memory, fd_budget, somaxconn=_somaxconn()),
+            "derived": derive_capacity(cpus, memory, fd_budget, somaxconn=somaxconn),
             "applied": False,
         }
         return _PROFILE
@@ -257,5 +298,177 @@ def capacity_profile_status() -> dict | None:
         profile = _PROFILE
     if profile is None:
         return None
-    return {**profile, "inputs": {key: dict(value) for key, value in profile["inputs"].items()},
-            "derived": {key: dict(value) for key, value in profile["derived"].items()}}
+    copied = {**profile, "inputs": {key: dict(value) for key, value in profile["inputs"].items()},
+              "derived": {key: dict(value) for key, value in profile["derived"].items()}}
+    for section in ("keys", "constants"):
+        if section in profile:
+            copied[section] = {key: dict(value) for key, value in profile[section].items()}
+    return copied
+
+
+
+# LLM: 只在本上下文内把画像当作不存在；进程级默认配置（default_agent_config 的缓存）在此构造，
+#   这样它的 auto 值恒为现值，不随“缓存首次构造时有没有画像”漂移。不改画像本身，可嵌套。
+# 函数用途: 在 with 块内让 auto 解析忽略容量画像。
+@contextmanager
+def capacity_profile_ignored():
+    token = _PROFILE_IGNORED.set(True)
+    try:
+        yield
+    finally:
+        _PROFILE_IGNORED.reset(token)
+
+
+# 函数用途: 判断一个原始配置值是不是 auto（去空白、不分大小写；布尔与数字都不是）。
+def is_capacity_auto(value: object) -> bool:
+    return type(value) is str and value.strip().lower() == CAPACITY_AUTO
+
+
+# LLM: 现值即 auto 的下限，也是“无画像 / 类级默认”时的取值；只读常量表，不读画像。
+# 函数用途: 返回 §2.2 容量键今天的默认值（auto 的下限）。
+def capacity_floor(key: str) -> int | float:
+    return AUTO_CAPACITY_KEYS[key][1]
+
+
+def _active_profile() -> dict | None:
+    return None if _PROFILE_IGNORED.get() else _PROFILE
+
+
+# LLM: FD 预算 = usable − fd_reserve，与 derive_capacity 同一口径；somaxconn 读不到时不截断。
+# 函数用途: 返回某类物理上限在本画像下的数值，没有画像或该类上限未知时返回 None。
+def _physical_cap(kind: str | None, profile: dict | None) -> int | None:
+    if kind is None or profile is None:
+        return None
+    inputs = profile.get("inputs") or {}
+    if kind == "somaxconn":
+        value = (inputs.get("somaxconn") or {}).get("value")
+        return int(value) if type(value) is int and value > 0 else None
+    usable = (inputs.get("nofile") or {}).get("usable") or 256
+    reserve = ((profile.get("derived") or {}).get("fd_reserve") or {}).get("value") or 0
+    return max(1, int(usable) - int(reserve))
+
+
+# LLM: 事件中心两项由同一配置中已解析的键派生（D-6）：ring 跟每主题订阅者上限（gateway_user_inflight_limit）同量级，
+#   使 owner 主题上每个在途请求各发一条提示也不溢出；补查周期 = (SSE 流上限 + 停泊长轮询容量) ÷ 每秒补查预算，
+#   夹到 [EVENT_FALLBACK_POLL_MIN_SECONDS, EVENT_FALLBACK_POLL_MAX_SECONDS]（D-5 让上限为 2 s：补查周期也是 SSE 完整
+#   复核周期）。ring 为 0（事件中心关闭）时补查周期取 0，与“事件中心关闭时不生效”一致。
+# 函数用途: 返回事件中心两项的 (派生值, 约束来源)；其余键返回画像里的 (派生值, 约束来源) 或 (None, None)。
+def _derived_value(key: str, name: str, values: dict, profile: dict) -> tuple[int | float | None, str | None]:
+    if key == "gateway_event_hub_ring_events":
+        users = values.get("gateway_user_inflight_limit")
+        return _clamp(users if type(users) is int else 0, EVENT_HUB_RING_MIN_COUNT, EVENT_HUB_RING_MAX_COUNT)
+    if key == "gateway_event_fallback_poll_seconds":
+        if not values.get("gateway_event_hub_ring_events"):
+            return 0.0, "hub_off"
+        consumers = sum(value for value in (values.get("gateway_native_stream_max"),
+                                            values.get("gateway_http_max_outstanding_requests"))
+                        if type(value) is int and value > 0)
+        seconds = consumers / EVENT_FALLBACK_RECHECKS_PER_SECOND_COUNT
+        bounded = min(EVENT_FALLBACK_POLL_MAX_SECONDS, max(EVENT_FALLBACK_POLL_MIN_SECONDS, seconds))
+        bound = "formula" if bounded == seconds else ("floor" if bounded > seconds else "ceiling")
+        return round(bounded, 1), bound
+    entry = (profile.get("derived") or {}).get(name) or {}
+    value = entry.get("value")
+    return (value, entry.get("bound") or "formula") if type(value) is int else (None, None)
+
+
+# LLM: §2.2 规则：显式整数优先，只被物理上限截断（理由=该上限）；auto = max(现值, 派生值) 再受物理上限截断；
+#   无画像时 auto 取现值（no_profile）。0 是显式值，截断只会向下，所以 0 的原义（关闭/跟随/不限）不变。
+#   非数值的显式值原样返回，由调用方的严格校验报错。
+# 函数用途: 解析单个容量键，返回 (生效值, 来源 auto/explicit, 理由)。
+def _resolve_key(key: str, requested: object, values: dict, profile: dict | None) -> tuple[object, str, str]:
+    name, floor, cap_kind = AUTO_CAPACITY_KEYS[key]
+    cap = _physical_cap(cap_kind, profile)
+    if requested != CAPACITY_AUTO:
+        if type(requested) in (int, float) and cap is not None and requested > cap:
+            return cap, "explicit", cap_kind
+        return requested, "explicit", "explicit"
+    if profile is None:
+        return floor, "auto", "no_profile"
+    derived, bound = _derived_value(key, name, values, profile)
+    if derived is None:
+        return floor, "auto", "not_derived"
+    value, reason = (derived, bound) if derived >= floor else (floor, "floor")
+    if cap is not None and value > cap:
+        value, reason = cap, cap_kind
+    return value, "auto", reason
+
+
+# LLM: 配置边界的唯一 auto 归一点（AgentConfig.__post_init__ 经 validate_central_parameters 调用）：按表序解析并把
+#   生效整数写回配置，事件中心两项最后解析以读取其它键的生效值。auto 的停泊容量至少等于请求线程数（原联合约束）；
+#   FD 预算把它截到请求线程数以下时，请求线程数也随之截断并记 fd_budget。返回逐键 requested/effective/source/reason。
+# 函数用途: 把配置里的 auto 与显式容量值归一为已截断的整数，返回解析记录。
+def resolve_config_capacity(config: object) -> dict[str, dict]:
+    profile = _active_profile()
+    values: dict[str, object] = {}
+    resolution: dict[str, dict] = {}
+    for key in AUTO_CAPACITY_KEYS:
+        raw = getattr(config, key)
+        requested = CAPACITY_AUTO if is_capacity_auto(raw) else raw
+        effective, source, reason = _resolve_key(key, requested, values, profile)
+        if key == "gateway_http_max_outstanding_requests" and source == "auto":
+            workers = values.get("gateway_http_max_request_workers")
+            if type(workers) is int and effective < workers:
+                cap = _physical_cap("fd_budget", profile)
+                effective, reason = (workers, "request_workers") if cap is None or workers <= cap else (cap, "fd_budget")
+                if workers > effective:
+                    values["gateway_http_max_request_workers"] = effective
+                    resolution["gateway_http_max_request_workers"].update(effective=effective, reason="fd_budget")
+        values[key] = effective
+        resolution[key] = {"requested": requested, "effective": effective, "source": source, "reason": reason}
+    for key, value in values.items():
+        setattr(config, key, value)
+    return resolution
+
+
+# LLM: 供参数中心预览（_APPLIED_RULES / applied_value_with）：同一解析规则，只读，不写回配置；
+#   其它键取该配置上已解析的生效值。
+# 函数用途: 返回某个容量键在给定配置（可能是“假设改成新值”的视图）下的生效值。
+def effective_capacity_value(config: object, key: str) -> object:
+    values = {name: getattr(config, name, AUTO_CAPACITY_KEYS[name][1]) for name in AUTO_CAPACITY_KEYS}
+    requested = CAPACITY_AUTO if is_capacity_auto(values[key]) else values[key]
+    for name, value in values.items():
+        if name != key and is_capacity_auto(value):
+            values[name] = AUTO_CAPACITY_KEYS[name][1]
+    return _resolve_key(key, requested, values, _active_profile())[0]
+
+
+# 函数用途: 返回配置加载时记录的请求值（auto 或显式整数）；没有解析记录时退回当前属性值。
+def requested_capacity_value(config: object, key: str) -> object:
+    record = (getattr(config, "_capacity_resolution", None) or {}).get(key)
+    return record["requested"] if record else getattr(config, key)
+
+
+# LLM: Gateway 启动时对冻结配置调用一次；把逐键解析记录写进画像（/status capacity_profile.keys），applied 置 True，
+#   并给出第一个被物理上限截断的键（§2.2 规则 3）。无画像时什么都不写，返回空。写时整体替换画像字典（读者拿快照）。
+# 函数用途: 记录本进程配置里 §2.2 键的 requested/effective/source/reason，并如实标记 applied。
+def record_config_capacity(config: object) -> dict[str, dict]:
+    global _PROFILE
+    resolution = getattr(config, "_capacity_resolution", None) or {}
+    keys = {key: dict(resolution[key]) for key in AUTO_CAPACITY_KEYS if key in resolution}
+    first = next(({"key": key, "resource": record["reason"]} for key, record in keys.items()
+                  if record["reason"] in _PHYSICAL_REASONS), None)
+    with _LOCK:
+        if _PROFILE is None:
+            return {}
+        _PROFILE = {**_PROFILE, "keys": keys, "applied": True, "first_saturated": first}
+    return keys
+
+
+# LLM: 内部常数（无配置键）的同一规则：max(现值, 派生值)；画像缺席或不含该项时取现值。取值时记进画像
+#   （/status capacity_profile.constants），记录的就是消费方实际拿到的数，不另算一份。只在构造车道/池时调用，不在热路径。
+# 函数用途: 返回派生常数的生效值（现值为下限），并记录到容量画像。
+def derived_at_least(name: str, floor: int) -> int:
+    global _PROFILE
+    profile = _active_profile()
+    entry = ((profile or {}).get("derived") or {}).get(name) or {}
+    derived = entry.get("value")
+    value = max(int(floor), derived) if type(derived) is int else int(floor)
+    if profile is not None:
+        reason = "floor" if type(derived) is not int or derived <= floor else (entry.get("bound") or "formula")
+        with _LOCK:
+            if _PROFILE is not None:
+                constants = {**(_PROFILE.get("constants") or {}),
+                             name: {"effective": value, "floor": int(floor), "reason": reason}}
+                _PROFILE = {**_PROFILE, "constants": constants}
+    return value

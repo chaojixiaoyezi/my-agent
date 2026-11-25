@@ -108,11 +108,14 @@ _GATEWAY_PRESETS = {
 # 函数用途: 防止只改模板、只改构造或登记表展示与实际加载脱节。
 @pytest.mark.parametrize("key,expected", _GATEWAY_PRESETS.items())
 def test_gw12_presets_match_yaml_constructor_and_registry(key, expected):
+    from agent_py_agent.agent.common.capacity_profile import AUTO_CAPACITY_KEYS
+
     loaded = load_config(packaged_config_path())
     assert getattr(AgentConfig(), key, None) == expected
     assert getattr(loaded, key, None) == expected
     spec = parameter_registry()[key]
-    assert spec.default == expected
+    # S5-A：§2.2 容量键默认 auto，无画像时取上面的现值。
+    assert spec.default == ("auto" if key in AUTO_CAPACITY_KEYS else expected)
     assert any("\u4e00" <= char <= "\u9fff" for char in spec.description)
     assert loaded.gateway_owner_inflight_limit == 0
 
@@ -121,7 +124,7 @@ def test_gw12_presets_match_yaml_constructor_and_registry(key, expected):
 # 函数用途: 两条新容量键必须可发现、可合法保存且如实声明重启后生效。
 @pytest.mark.parametrize("key,default,upper", [
     ("gateway_http_control_lane_workers", 10, 128),
-    ("gateway_native_stream_max", 128, 4096),
+    ("gateway_native_stream_max", 128, 16384),
 ])
 def test_gw12_new_pools_share_bounds_and_restart_contract(key, default, upper):
     from agent_py_agent.agent.settings.parameter_metadata import ranges
@@ -129,7 +132,8 @@ def test_gw12_new_pools_share_bounds_and_restart_contract(key, default, upper):
     from agent_py_agent.agent.settings.user_config_capability import TUNABLE_KEYS
 
     spec = parameter_registry()[key]
-    assert spec.value_type == "int" and spec.default == default
+    # S5-A：默认 auto（无画像时等于原默认值）。
+    assert spec.value_type == "int" and spec.default == "auto" and getattr(AgentConfig(), key) == default
     assert spec.category == "Gateway 与调度" and spec.effect == "restart_gateway"
     assert spec.range == ranges()[key] == f"0-{upper}"
     assert spec.user_editable and key in TUNABLE_KEYS

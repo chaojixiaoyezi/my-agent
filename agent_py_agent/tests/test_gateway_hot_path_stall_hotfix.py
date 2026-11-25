@@ -308,7 +308,10 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
 
 def test_root_caches_follow_resident_owner_capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_defaults, "_RESIDENT_OWNER_CAPACITIES", [])
-    assert settings_defaults.resident_owner_capacity() == AgentConfig.owner_agent_pool_max_agents
+    # S5-A：字段默认已是 auto；未登记时取该键的现值（auto 的下限）。
+    from agent_py_agent.agent.common.capacity_profile import capacity_floor
+
+    assert settings_defaults.resident_owner_capacity() == capacity_floor("owner_agent_pool_max_agents")
     OwnerScopedAgentPool(SimpleNamespace(owner_agent_pool_max_agents=3), tmp_path)  # 池构造登记配置的常驻容量
     assert settings_defaults.resident_owner_capacity() == 3
 

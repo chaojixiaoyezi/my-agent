@@ -669,6 +669,19 @@ def _isolate_model_call_admission(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_capacity_profile(monkeypatch):
+    """每条用例从“无容量画像”开始，测完复原（S5-A）。
+
+    画像（common/capacity_profile._PROFILE）是进程级的：进程内跑过 cmd_gateway_run 的用例会真实测量并留下画像，
+    之后同一 pytest 进程里构造的 AgentConfig 会把 §2.2 键的 auto 解析成本机派生值（并默认开启事件中心），
+    用例结果就依赖运行顺序。需要画像的用例自己 monkeypatch 一份。
+    """
+    from agent_py_agent.agent.common import capacity_profile
+
+    monkeypatch.setattr(capacity_profile, "_PROFILE", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_gateway_bound_ports():
     """每条用例前后保存并复原本机 Gateway 端口注册表（G4）。
 

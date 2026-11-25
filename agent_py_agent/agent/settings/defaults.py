@@ -77,11 +77,16 @@ def context_window_or_default(config: Any) -> int:
     return configured_context_window_tokens(config) or DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS
 
 
+# LLM: 进程级缓存只构造一次；S5-A 起在“忽略容量画像”的上下文里构造，§2.2 容量键的 auto 恒取现值，
+#   不随缓存首次构造时进程里有没有画像而漂移（归一回落值与 default_config_int 的取值都保持原义）。
+# 函数用途: 返回进程级共享的默认配置（容量键取现值）。
 @lru_cache(maxsize=1)
 def default_agent_config() -> Any:
+    from ..common.capacity_profile import capacity_profile_ignored
     from .config import AgentConfig
 
-    return AgentConfig()
+    with capacity_profile_ignored():
+        return AgentConfig()
 
 
 def default_config_value(key: str) -> Any:

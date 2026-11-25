@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1860,
+  "count": 1861,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6353,7 +6353,7 @@
       "value": 2,
       "unit": "个",
       "category": "其它",
-      "description": "状态执行池的工作线程数，也是停止执行池的下限（停止池按容量画像派生）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
+      "description": "状态与停止执行池的工作线程数下限（两池按容量画像派生，S5-5）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。"
     },
     {
       "name": "HTTP_REQUEST_DEADLINE_SECONDS",
@@ -14546,6 +14546,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "T4-16：本进程有停放连接时控制回执退役车道空载等待的上限秒数；外部恢复要等该车道扫到才关停放连接（SH 挡着 EX）。"
+    },
+    {
+      "name": "GATEWAY_READY_WORKERS_FLOOR_COUNT",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "gw-ready 探针执行池的现值上限（个线程），也是 §2.2 派生 clamp(C/2, 4, 32) 的下限（S5-5）。"
     },
     {
       "name": "GATEWAY_REQUEST_POLL_INTERVAL_SECONDS",
