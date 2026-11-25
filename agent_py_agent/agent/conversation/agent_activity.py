@@ -1226,11 +1226,15 @@ def _row_run_ids(rows: list[dict[str, object]]) -> set[str]:
 
 # LLM: Owner root lookup follows the same structured home/root fallback as the
 # progress tool but remains read-only and never creates directories.
+#   S4-5n：规范解析经 resolve_directory_cached 复用（输入与缓存规范路径须解析到同一目录 (dev, ino)，否则重解析），
+#   结果与 Path.expanduser().resolve(strict=False) 相同，轮询不再逐级 lstat。
 # 函数用途: 找到 task_progress 账本所在的 owner 根目录。
 def _owner_runtime_root(agent: object) -> Path | None:
+    from ..io.verified_read_cache import resolve_directory_cached
+
     owner_home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
     root = owner_home or getattr(agent, "root", None)
-    return Path(root).expanduser().resolve(strict=False) if root else None
+    return resolve_directory_cached(root) if root else None
 
 
 # LLM: Direct-child selection uses only root/parent/depth fields from canonical
@@ -1304,8 +1308,9 @@ def _child_subagent_rows(
     ], warnings
 
 
-# SQLite 只按 root/parent/depth 选 ID，持久层仍回读 canonical；生产投影不可用时保持未知。
+# LLM: SQLite 只按 root/parent/depth 选 ID，持久层仍回读 canonical；生产投影不可用时保持未知。
 # 只有未提供精确读口的旧适配器保留兼容行为，不以正文、名称或状态文案决定范围。
+#   S4-5n：把 local_store 交给索引读取，原生 LocalStore 读口可复用已核读结果；canonical 逐 ID 重读不变。
 # 函数用途: 先按结构化父子关系查索引，再只读取命中的子代理，避免每个 TUI 快照复制全部历史 run。
 def _related_subagent_tasks(
     agent: object,
@@ -1329,6 +1334,7 @@ def _related_subagent_tasks(
                 root_task_ids=root_task_ids,
                 parent_run_ids=parent_run_ids,
                 depth=depth,
+                projection_store=local_store,
             )
             report = selected_reader(selected_ids)
             tasks = list(report.runs or ())
@@ -1368,6 +1374,9 @@ def _projection_transient_warning(exc: BaseException) -> list[str]:
 # LLM: This helper reads each requested root through the bounded SQLite projection and delegates
 # per-record structural filtering. It returns stable unique ids only; canonical task reads happen
 # afterward and remain authoritative.
+#   S4-5n：读口是原生 LocalStore.list_agent_tree 时，按根经 read_verified_projection_keys 复用已核读结果（同一库一次
+#   O(1) 观测戳覆盖全部根；戳或可信窗口不满足即走原只读完整核验）；缓存值只是不可变的 (root, parent, depth, run)
+#   行，作用域带存储根。替身、子类覆写或实例替换的读口一律按原逻辑逐根直读。
 # 函数用途: 从一个或多个根任务索引中收集符合父级和层级条件的唯一子代理 id。
 def _indexed_related_run_ids(
     tree_reader: object,
@@ -1375,13 +1384,27 @@ def _indexed_related_run_ids(
     root_task_ids: set[str],
     parent_run_ids: set[str],
     depth: int,
+    projection_store: object | None = None,
 ) -> list[str]:
+    roots = sorted(root_task_ids)
+    projection = _verified_tree_projection(projection_store, tree_reader)
+    if projection is None:
+        rows_by_root = {root_id: _tree_run_rows(tree_reader(root_id)) for root_id in roots}
+    else:
+        from ..io.verified_read_cache import read_verified_projection_keys
+
+        db_path, store_root = projection
+        rows_by_root = read_verified_projection_keys(
+            db_path,
+            roots,
+            lambda root_id: _tree_run_rows(tree_reader(root_id)),
+            scope=("legacy_agent_tree", str(store_root)),
+        )
     selected: list[str] = []
-    for root_id in sorted(root_task_ids):
-        tree = tree_reader(root_id)
+    for root_id in roots:
         selected.extend(
             _indexed_run_ids_for_root(
-                tree,
+                rows_by_root[root_id],
                 root_id=root_id,
                 parent_run_ids=parent_run_ids,
                 depth=depth,
@@ -1390,29 +1413,60 @@ def _indexed_related_run_ids(
     return list(dict.fromkeys(selected))
 
 
+# LLM: 只认原生实现：读口须是该 LocalStore 实例上未被替换的 list_agent_tree 绑定方法，且类上的 list_agent_tree 与
+#   _passive_connection 都是原 mixin 实现、库与根是绝对路径；否则返回 None（调用方逐根直读，不缓存）。
+# 函数用途: 判断子代理树读口能否使用已核读结果复用，返回 (库路径, 存储根) 或 None。
+def _verified_tree_projection(local_store: object, tree_reader: object) -> tuple[Path, Path] | None:
+    if local_store is None:
+        return None
+    from ..local_storage.control_plane import LocalStoreControlPlaneMixin
+    from ..local_storage.schema import LocalStoreSchemaMixin
+
+    cls = type(local_store)
+    if (getattr(tree_reader, "__self__", None) is not local_store
+            or getattr(tree_reader, "__func__", None) is not LocalStoreControlPlaneMixin.list_agent_tree
+            or getattr(cls, "list_agent_tree", None) is not LocalStoreControlPlaneMixin.list_agent_tree
+            or getattr(cls, "_passive_connection", None) is not LocalStoreSchemaMixin._passive_connection):
+        return None
+    db_path = getattr(local_store, "db_path", None)
+    store_root = getattr(local_store, "root", None)
+    if not isinstance(db_path, Path) or not isinstance(store_root, Path):
+        return None
+    if not db_path.is_absolute() or not store_root.is_absolute():
+        return None
+    return db_path, store_root
+
+
+# LLM: Index records are reduced to typed (root, parent, depth, run) fields only; display names,
+# task prose, status labels, and paths never enter the cached rows or select a child relation.
+# 函数用途: 把一份子代理树报告压成不可变的结构化行，供筛选与已核读结果缓存共用。
+def _tree_run_rows(tree: object) -> tuple[tuple[str, str, int, str], ...]:
+    return tuple(
+        (
+            str(getattr(record, "root_task_id", "") or "").strip(),
+            str(getattr(record, "parent_run_id", "") or "").strip(),
+            _safe_int(getattr(record, "depth", 0)),
+            str(getattr(record, "run_id", "") or "").strip(),
+        )
+        for record in list(getattr(tree, "runs", ()) or ())
+    )
+
+
 # LLM: Index records are matched only by typed root, parent, depth, and run id fields. Display
 # names, task prose, status labels, and paths must never select a child relation.
-# 函数用途: 在单个根任务的索引结果中筛出指定直属层级的 run id。
+# 函数用途: 在单个根任务的结构化行中筛出指定直属层级的 run id。
 def _indexed_run_ids_for_root(
-    tree: object,
+    rows: tuple[tuple[str, str, int, str], ...],
     *,
     root_id: str,
     parent_run_ids: set[str],
     depth: int,
 ) -> list[str]:
-    selected: list[str] = []
-    for record in list(getattr(tree, "runs", ()) or ()):
-        if str(getattr(record, "root_task_id", "") or "").strip() != root_id:
-            continue
-        parent_id = str(getattr(record, "parent_run_id", "") or "").strip()
-        if parent_id not in parent_run_ids:
-            continue
-        if _safe_int(getattr(record, "depth", 0)) != depth:
-            continue
-        run_id = str(getattr(record, "run_id", "") or "").strip()
-        if run_id:
-            selected.append(run_id)
-    return selected
+    return [
+        run_id
+        for record_root, parent_id, record_depth, run_id in rows
+        if record_root == root_id and parent_id in parent_run_ids and record_depth == depth and run_id
+    ]
 
 
 # LLM: One bounded report read is shared by root and nested child projections;

@@ -2485,6 +2485,7 @@ def _notice_view_error(view, activity):
 
 # LLM: 规范线程持有任务候选，每个类型化任务链接负责自己的生命周期。响应从规范run添加有界直属子任务显示投影；
 # 通知及投影都不能创建任务状态、授权工作、重试或决定完成。进程流身份和事件序列共同回显，与持久消息字节游标独立。
+#   S4-5n：游标重置与等待水位在 notice_pre_read_stamps 内共用一次读前消息源观测；空页缓存的读后复核仍各自重新观测。
 # 函数用途: 投影线程身份、正文与执行绑定及独立失败原因；消息页失败不伪报绑定失信，轮询不初始化owner。
 def read_gateway_client_notices(
     agent: object,
@@ -2557,9 +2558,13 @@ def read_gateway_client_notices(
             agent_activity=ConversationAgentActivity().to_dict(),
         )
     thread_id = str(getattr(thread, "thread_id", "") or "")
-    if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
-        return reset
-    watch = notice_watch(store, thread_id, owner_agent) if notice_watch is not None else None
+    from .idle_notice_page import notice_pre_read_stamps
+
+    # S4-5n：游标重置判定与等待水位共用同一次读前消息源观测（只在本次读取内有效）。
+    with notice_pre_read_stamps():
+        if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+            return reset
+        watch = notice_watch(store, thread_id, owner_agent) if notice_watch is not None else None
     permission_requests = _gateway_agent_permission_requests(
         owner_agent,
         thread,
@@ -2604,6 +2609,7 @@ def read_gateway_client_notices(
 
 # LLM: 冷owner保持未加载，但已提交通知不能因Gateway重启丢失。只解析已认证home，检查有限规范存储布局，
 # 恢复最新精确通道绑定；不构造Agent/backend/tool。加载前易失活动和审批保持空，回显旧流游标直到新真实流存在。
+#   S4-5n：游标重置与等待水位在 notice_pre_read_stamps 内共用一次读前消息源观测。
 # 函数用途: 冷用户只读恢复精确线程；owner/索引错误独立拒绝，消息页失败保留可信线程，不拉起Agent。
 def _read_cold_owner_notice_projection(
     base_agent: object,
@@ -2679,10 +2685,14 @@ def _read_cold_owner_notice_projection(
 
     _updated_at, _root_key, store, thread = max(candidates, key=lambda item: item[:2])
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
-    if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
-        return reset
-    if notice_watch is not None:
-        notice_watch(store, thread_id, None)
+    from .idle_notice_page import notice_pre_read_stamps
+
+    # S4-5n：与热 owner 路径相同，游标重置判定与等待水位共用一次读前消息源观测。
+    with notice_pre_read_stamps():
+        if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+            return reset
+        if notice_watch is not None:
+            notice_watch(store, thread_id, None)
     payload["thread_id"] = thread_id
     payload["binding_state"] = "confirmed"
     from .idle_notice_page import read_idle_message_page
@@ -2702,6 +2712,8 @@ def _read_cold_owner_notice_projection(
     return payload
 
 
+# LLM: 游标重置只在已鉴权线程与已核实消息源尺寸之上判定，返回稳定的重置响应形状。
+# 函数用途: 需要重置游标时返回重置响应，否则返回 None。
 def _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
     from .idle_notice_page import notice_cursor_reset
 

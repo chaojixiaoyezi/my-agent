@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1874,
+  "count": 1878,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8466,6 +8466,38 @@
       "unit": "个",
       "category": "上限预算",
       "description": "一个 WAL 库约三个句柄；每作用域八条仅限制闲置缓存，不是进程上限，也不限制在用的嵌套短连接。"
+    },
+    {
+      "name": "RESOLVED_DIRECTORY_CACHE_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/io/verified_read_cache.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": "路径解析结果缓存的条目上限（进程内 LRU）"
+    },
+    {
+      "name": "VERIFIED_READ_CACHE_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/io/verified_read_cache.py",
+      "value": 512,
+      "unit": "个",
+      "category": "其它",
+      "description": "已核读结果缓存的条目上限（进程内 LRU，所有 owner 共用这一份额度）"
+    },
+    {
+      "name": "VERIFIED_READ_REUSE_MAX_SECONDS",
+      "file": "agent_py_agent/agent/io/verified_read_cache.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "已核读结果不重做完整链式核验时最多复用的秒数（祖先目录权限漂移最迟在这个间隔内被原核验发现）"
+    },
+    {
+      "name": "_GETPATH_BUFFER_BYTES",
+      "file": "agent_py_agent/agent/io/verified_read_cache.py",
+      "value": 1024,
+      "unit": "字节",
+      "category": "其它",
+      "description": "macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）"
     },
     {
       "name": "_BATCH_DELAY_SECONDS",
