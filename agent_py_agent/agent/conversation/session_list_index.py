@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
@@ -43,6 +44,9 @@ _LIST_PAGE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 _LIST_PROJECTION_DDL_MEMO_ENTRIES = 4096
 _LIST_PROJECTION_DDL_MEMO: OrderedDict[tuple[str, int, int, str], int] = OrderedDict()
 _LIST_PROJECTION_DDL_LOCK = threading.Lock()
+# S4-5c：本进程定位投影发布失败（规范写入已落盘、投影没跟上）时的唤醒钩子；Gateway 读视图维护据此退出空载退避。
+_PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
+_PUBLISH_FAILURE_WAKERS_LOCK = threading.Lock()
 
 
 # LLM: 只省去已提交且 schema_version 未变的幂等建表；换 inode、删库重建或他处改表都重新走原 DDL。
@@ -66,6 +70,21 @@ def _remember_projection_ddl(key: tuple[str, int, int, str] | None, version: int
         _LIST_PROJECTION_DDL_MEMO.move_to_end(key)
         while len(_LIST_PROJECTION_DDL_MEMO) > _LIST_PROJECTION_DDL_MEMO_ENTRIES:
             _LIST_PROJECTION_DDL_MEMO.popitem(last=False)
+
+
+# LLM: 钩子只能做常数时间、不抛异常的事（如 Event.set）：它在发布失败的异常上抛前同步调用；注销函数可重复调用。
+# 函数用途: 登记一个本进程定位投影发布失败的唤醒钩子，返回注销函数。
+def register_list_publish_failure_waker(waker: Callable[[], None]) -> Callable[[], None]:
+    global _PUBLISH_FAILURE_WAKERS
+    with _PUBLISH_FAILURE_WAKERS_LOCK:
+        _PUBLISH_FAILURE_WAKERS = (*_PUBLISH_FAILURE_WAKERS, waker)
+
+    def unregister() -> None:
+        global _PUBLISH_FAILURE_WAKERS
+        with _PUBLISH_FAILURE_WAKERS_LOCK:
+            _PUBLISH_FAILURE_WAKERS = tuple(item for item in _PUBLISH_FAILURE_WAKERS if item is not waker)
+
+    return unregister
 
 
 def _stamp(path: Path) -> str:
@@ -252,8 +271,20 @@ class SessionListIndex:
                          "DO UPDATE SET position=excluded.position", (relative, position))
         self._put_meta(conn, "task_change_position", position)
 
+    # LLM: S4-5c：发布失败（任何异常）照原样上抛，上抛前唤醒已登记的读视图维护，让后台尽快补齐这条没跟上的投影。
+    # 函数用途: 在原定位事务中发布规范变更及可排序水位。
     def publish(self, path: Path, *, source_before=None, lock_held=False) -> None:
         """在原定位事务中发布规范变更及可排序水位。"""
+        try:
+            self._publish_projection(path, source_before=source_before, lock_held=lock_held)
+        except Exception:
+            for waker in _PUBLISH_FAILURE_WAKERS:
+                waker()
+            raise
+
+    # LLM: 原 publish 事务体原样搬入，语义不变；只能经 publish 调用，失败唤醒由 publish 负责。
+    # 函数用途: publish 的原事务体：写入定位记录、推进版本与任务变更水位。
+    def _publish_projection(self, path: Path, *, source_before=None, lock_held=False) -> None:
         with self._connection(lock_held=lock_held) as conn:
             generation = int(self._meta(conn, "generation", "0"))
             known = self._tracks_task_changes and conn.execute(

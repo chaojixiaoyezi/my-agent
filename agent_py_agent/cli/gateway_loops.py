@@ -441,6 +441,8 @@ _LOCK_SIDECAR_CLEANUP_SITE = _LoopSite(
     "lock-sidecar-sweep", "gateway_lock_sidecar_cleanup.iteration", "lock-sidecar-cleanup",
     _LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
 )
+# S4-5c：读视图维护记住的 owner 投影标记条数上限；超过即整表清空，下一轮各 owner 重新取证（只会更晚进入空载，不会更早）。
+_GATEWAY_VIEW_MARKS_MAX_COUNT = 4096
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
@@ -705,6 +707,8 @@ class _GatewayHistoryWaitSweep:
 class _GatewayViewMaintenance:
     """在既有后台车道按基础、活跃与磁盘 owner 轮转，只推进一组有界投影片。"""
 
+    # LLM: S4-5c：owner 轮转的空载退避状态只在本线程读写；读视图维护与锁清扫仍按 0.5 s 节拍，不受影响。
+    # 函数用途: 绑定 Gateway 上下文与目录，建空的轮转与空载证明状态。
     def __init__(self, context, paths):
         self.paths = paths
         self.agent = getattr(context, "agent", None)
@@ -720,7 +724,25 @@ class _GatewayViewMaintenance:
         self._active = deque()
         self._discovered = deque()
         self._cursor = None
+        # S4-5c：owner 轮转的下次可跑时刻、空载退避档位、连续证明无事的轮转步数与轮转长度估计。
+        self._owner_next = 0.0
+        self._owner_idle = IdleBackoff()
+        self._settled_ticks = 0
+        self._active_cycle = 0
+        self._discovered_cycle: int | None = None
+        self._discovered_seen = 0
+        self._view_marks: dict[str, tuple] = {}
+        self._owner_wake = threading.Event()
 
+    # LLM: S4-5c：只登记本进程定位投影发布失败的唤醒（成功发布是写穿的，不需要维护）；注销函数可重复调用。
+    # 函数用途: 登记 owner 轮转的唤醒钩子，返回注销函数。
+    def register_wakers(self):
+        from ..agent.conversation.session_list_index import register_list_publish_failure_waker
+
+        return register_list_publish_failure_waker(self._owner_wake.set)
+
+    # LLM: S4-5c：读视图维护与协调模式分支不变；只有 owner 轮转受 _owner_next 门控。被唤醒时清空证明与退避立即跑一步。
+    # 函数用途: 按 0.5 s 节拍推进读视图维护，并在到期时推进一步 owner 轮转。
     def tick(self, stop_event):
         if stop_event.is_set() or (not self.coordinated and self.ready is not None and not self.ready.is_set()):
             return
@@ -754,26 +776,55 @@ class _GatewayViewMaintenance:
             return
         if self.home is None:
             return
+        if self._owner_wake.is_set():
+            self._owner_wake.clear()
+            self._settled_ticks = 0
+            self._owner_idle.reset()
+        elif now < self._owner_next:
+            return
         try:
-            self._tick_owner(stop_event)
+            settled = self._tick_owner(stop_event)
         except Exception as exc:
+            settled = False
             _print_gateway_loop_error("gateway_read_views.tick", "owner", exc)
+        self._owner_next = time.monotonic() + self._owner_pause(settled is True)
+
+    # LLM: S4-5c：空载按整轮证明——连续证明无事的步数达到一整轮（3 × max(活跃轮长, 磁盘发现轮长)，磁盘发现至少绕回过一次）
+    #   才停顿一次；停顿按 IdleBackoff 从 0.5 s 倍增到 30 s 封顶，停顿后重新逐步取证，下一轮仍按 0.5 s 走完。
+    #   因此外部写者最迟在“一整轮基础节拍 + 封顶”内被复查到（逐步退避会变成 3N × 封顶，否决）。任何一步没证明（有活、失败、
+    #   提交被拒、首访）都清零证明与退避档位，回到基础节拍。
+    # 函数用途: 记一步 owner 轮转的证明结果，返回下一步之前额外停顿的秒数（0 表示下一拍照常）。
+    def _owner_pause(self, settled: bool) -> float:
+        if not settled:
+            self._settled_ticks = 0
+            self._owner_idle.reset()
+            return 0.0
+        self._settled_ticks += 1
+        rotation = 3 * max(1, self._active_cycle, self._discovered_cycle or 0)
+        if self._discovered_cycle is None or self._settled_ticks < rotation:
+            return 0.0
+        self._settled_ticks = 0
+        return self._owner_idle.next_wait(LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS))
 
     def _maintain_history(self):
         _maintain_gateway_history_repairs()
         self._history_wait.step(self.paths, self._control_plane if self.agent is None else self.agent)
 
-    def _tick_owner(self, stop_event):
+    # LLM: S4-5c：返回本步是否证明无事可做；没有可维护对象（基础库缺失、活跃表或磁盘页为空）也算无事。顺带记下活跃快照
+    #   长度与磁盘发现一整轮的 owner 数（游标绕回时），供整轮证明计算轮长。
+    # 函数用途: 按基础、活跃、磁盘三路轮转推进一步 owner 读视图维护，返回本步是否无事。
+    def _tick_owner(self, stop_event) -> bool:
         turn = self._turn
         self._turn = (turn + 1) % 3
         if turn == 0:
             store = getattr(self.agent, "conversation_store", None)
             if store is not None:
-                self._refresh_store(store, self.home.owner_id, stop_event)
-            return
+                return self._refresh_store(store, self.home.owner_id, stop_event)
+            return True
         if turn == 1:
             if not self._active:
                 self._active.extend(shared_active_owner_registry(self.agent).snapshot())
+                self._active_cycle = len(self._active)
             identity = self._active.popleft() if self._active else None
         else:
             if not self._discovered:
@@ -782,11 +833,17 @@ class _GatewayViewMaintenance:
                 )
                 self._cursor = page.next_cursor
                 self._discovered.extend(target.identity for target in page.targets)
+                self._discovered_seen += len(page.targets)
+                if page.next_cursor is None:
+                    self._discovered_cycle, self._discovered_seen = self._discovered_seen, 0
             identity = self._discovered.popleft() if self._discovered else None
         if identity is not None:
-            self._refresh_owner(identity, stop_event)
+            return self._refresh_owner(identity, stop_event)
+        return True
 
-    def _refresh_owner(self, identity, stop_event):
+    # LLM: S4-5c：会话库根不是本 owner 下的真实目录时原本就不维护，算无事；解析、准入或刷新抛错算有活（不是空载）。
+    # 函数用途: 解析一个 owner 的会话库并推进其读视图片，返回本步是否证明无事。
+    def _refresh_owner(self, identity, stop_event) -> bool:
         from ..agent.gateway_parts.owner_conversation_store import (
             owner_conversation_store_from_config,
         )
@@ -799,30 +856,48 @@ class _GatewayViewMaintenance:
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
             if root.is_dir() and root.resolve() == root and root.is_relative_to(owner.owner_home_dir):
-                self._refresh_store(store, identity.owner_id, stop_event)
+                return self._refresh_store(store, identity.owner_id, stop_event)
+            return True
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
+            return False
 
-    def _refresh_store(self, store, owner, stop_event):
+    # LLM: S4-5c：空载证明 = 本步实际跑过的每一片都返回 coverage=complete 的结果，且 (coverage, generation,
+    #   publication_position) 与上次访问同一 owner 时相同、没被要求停止。片失败、提交被拒、忙锁（原本就被吞掉）记 None，
+    #   一律算有活；首访没有上次标记也算有活。只读结果，不改刷新片本身。
+    # 函数用途: 推进一个会话库的两片读视图刷新，返回本步是否证明该 owner 无事可做。
+    def _refresh_store(self, store, owner, stop_event) -> bool:
         import sqlite3
 
         from ..agent.gateway_parts.owner_conversation_store import refresh_owner_conversation_views
 
+        results: list[object] = []
+
         def run_slice(operation):
             try:
-                _commit_gateway_background(
+                results.append(_commit_gateway_background(
                     self.control, operation, owner=owner, watermark="gateway_owner_read_view",
-                )
-            except (BackgroundCommitRefused, BlockingIOError):
+                ))
                 return
+            except (BackgroundCommitRefused, BlockingIOError):
+                pass
             except sqlite3.OperationalError as exc:
                 if (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
             except Exception as exc:
                 _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
+            results.append(None)
 
         refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
                                          stop_requested=stop_event.is_set)
+        marks = tuple((result.get("coverage"), result.get("generation"), result.get("publication_position"))
+                      if isinstance(result, dict) else None for result in results)
+        previous = self._view_marks.get(owner)
+        if len(self._view_marks) >= _GATEWAY_VIEW_MARKS_MAX_COUNT and previous is None:
+            self._view_marks.clear()
+        self._view_marks[owner] = marks
+        return (bool(marks) and not stop_event.is_set() and previous == marks
+                and all(mark is not None and mark[0] == "complete" for mark in marks))
 
 
 # 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
@@ -834,9 +909,18 @@ def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecar
         if not stop_event.is_set():
             sweeper.tick()
 
+    unregister = None
     try:
+        # S4-5c：本进程定位投影发布失败时唤醒 owner 轮转；登记失败只降级为封顶复查。
+        if views is not None:
+            try:
+                unregister = views.register_wakers()
+            except Exception as exc:
+                _print_gateway_loop_error("gateway_read_views.wakers", "gateway", exc)
         _run_loop_with_backoff(stop_event, tick, _LOCK_SIDECAR_CLEANUP_SITE)
     finally:
+        if unregister is not None:
+            unregister()
         sweeper.close()
 
 
