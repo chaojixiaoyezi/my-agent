@@ -61,7 +61,11 @@ def _regular_file_stat(path: Path, *, require_owner=False, transient_unlinked=Fa
     if require_owner and not _windows_sqlite_platform() and info.st_uid != os.geteuid():
         raise PermissionError("readonly SQLite file must belong to current identity")
     if transient_unlinked and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
-        # 原生 SQLite 会自然退役侧车；无链接观测只能使本轮失效。
+        if path.name.endswith("-journal"):
+            # S3-8c：回滚日志库每次提交都删 -journal，读者观测到时已无链接是常态（60 会话门里约每 5 分钟一次）：
+            #   按已不存在处理，不使本轮失效。无链接文件不可能经链接产生副作用；侧车身份本就不作代次权威（S3-8a）。
+            return None
+        # WAL/SHM 只在最后一个连接关闭时退役，少见；无链接观测仍只使本轮失效（可重试），不授权这次读。
         raise BlockingIOError(errno.EAGAIN, "readonly SQLite sidefile unlinked during observation")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"projection requires a single-link regular file: {path}")
@@ -91,7 +95,10 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
         options = {"require_owner": True, "transient_unlinked": leaf != path}
         before = _regular_file_stat(leaf, **options)
         info = _regular_file_stat(leaf, **options) if before is not None else None
-        if before is not None and (info is None or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)):
+        # S3-8c：-journal 在两次观测之间被删除或重建是回滚日志库提交的正常生命周期，按第二次观测的现状计入；
+        #   主库与 WAL/SHM 身份变化仍使本轮失效（可重试）。
+        if (not leaf.name.endswith("-journal") and before is not None
+                and (info is None or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino))):
             raise BlockingIOError(errno.EAGAIN, 'readonly SQLite file changed during observation')
         observed.append(info)
     main, wal, shm, journal = observed
