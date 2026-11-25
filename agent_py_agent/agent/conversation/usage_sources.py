@@ -130,7 +130,8 @@ class UsageSourceIndex:
     #   schema_version 读取在同一写事务内完成，提交成功后才记忆；换 inode、删库重建或他处改表都重新走原 DDL。
     # 函数用途: 打开来源投影写连接并保证表结构存在。
     def _open(self):
-        conn = connect_projection_sqlite(self.path, timeout=0.0)
+        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 write_connection 的借用处执行，可在作用域里复用。
+        conn = connect_projection_sqlite(self.path, timeout=0.0, reusable=True)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA journal_mode=WAL')
@@ -236,7 +237,8 @@ class UsageSourceIndex:
         if before is None:
             raise ValueError('usage source index unavailable; coverage=unknown')
         def connect():
-            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0)
+            # S3-10h：工厂只设行工厂；query_only 与 BEGIN 在借用处执行，可在作用域里复用。
+            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0, reusable=True)
             try:
                 conn.row_factory = sqlite3.Row
                 return conn

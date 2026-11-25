@@ -214,7 +214,9 @@ class ObservationIndex:
     def _open(self):
         identity = _identity(self.path)
         key = (str(self.path), *identity[:2])
-        conn = connect_projection_sqlite(self.path, timeout=5)
+        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 _connection 的借用处执行，可在作用域里复用。只读快路的工厂里
+        #   有 BEGIN、按期限的 busy_timeout 与 meta 探测，不声明复用（见 _read_connection）。
+        conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")

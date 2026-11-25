@@ -11,7 +11,7 @@ S3 macOS 门（60 会话）每分钟 connect 只比基线降 12%（门槛 50%）
 - 停泊后在另一线程续作：续作片沿用恢复线程此刻的连接作用域，片内对同一库的多次访问只开一次；正常结束与 close 收尾都如此；
   片结束后不留打开的连接。
 - usage 排水窗口在本线程自有的作用域里执行，结束后不留作用域。
-- 投影连接在自有作用域里复用；无作用域时仍逐次新开（守护）。
+- 投影连接在自有作用域里复用；无作用域时仍逐次新开（守护）。S3-10h：只对声明 reusable 的开启方，未声明的在作用域里也逐次新开（守护）。
 - 子代理保存一次只开一条本库写连接；调用方已有自有作用域时并入，连续两次保存共用同一条。
 """
 from __future__ import annotations
@@ -100,8 +100,10 @@ def test_usage_drain_window_runs_in_an_owned_connection_scope(monkeypatch):
 
 
 # (e) 投影连接在自有作用域里可复用：同一作用域内两次读写投影只新开一次、只借读一次库头；无作用域时仍各开一次。
-@pytest.mark.parametrize("scoped", [True, False], ids=["owned-scope", "no-scope"])
-def test_projection_connections_are_reused_inside_an_owned_scope(tmp_path, monkeypatch, scoped):
+#     S3-10h：只对声明 reusable 的开启方；未声明的在自有作用域里也各开一次。
+@pytest.mark.parametrize(("scoped", "reusable"), [(True, True), (False, True), (True, False)],
+                         ids=["owned-scope", "no-scope", "not-declared"])
+def test_projection_connections_are_reused_inside_an_owned_scope(tmp_path, monkeypatch, scoped, reusable):
     from contextlib import nullcontext
 
     from agent_py_agent.agent.io import sqlite_probe
@@ -125,13 +127,14 @@ def test_projection_connections_are_reused_inside_an_owned_scope(tmp_path, monke
     monkeypatch.setattr(sqlite_probe, "_opened_sqlite_header", counting_probe)
 
     def use():
-        with sqlite_scope.scoped_connection(path, False, lambda: sqlite_scope.connect_projection_sqlite(path)) as conn:
+        with sqlite_scope.scoped_connection(
+                path, False, lambda: sqlite_scope.connect_projection_sqlite(path, reusable=reusable)) as conn:
             conn.execute("SELECT count(*) FROM proof").fetchone()
 
     with sqlite_scope.sqlite_connection_scope(True) if scoped else nullcontext():
         use()
         use()
-    assert len(connects) == (1 if scoped else 2)
+    assert len(connects) == (1 if scoped and reusable else 2)
     assert len(probes) == len(connects)
 
 

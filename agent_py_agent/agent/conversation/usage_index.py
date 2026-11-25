@@ -45,7 +45,8 @@ class UsageIndex(ObservationIndex):
     # LLM: 事件表只保存身份/位置；范围和总量为增量数字投影，可从原账重建。
     # 函数用途: 初始化私有数据库及主键索引。
     def _open(self):
-        conn = connect_projection_sqlite(self.path, timeout=5)
+        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 ObservationIndex._connection 的借用处执行，可在作用域里复用。
+        conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000")
@@ -335,7 +336,8 @@ class UsageIndex(ObservationIndex):
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
         def connect():
-            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0)
+            # S3-10h：工厂只设行工厂；query_only 与 BEGIN 在借用处执行，可在作用域里复用。
+            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0, reusable=True)
             try:
                 conn.row_factory = sqlite3.Row
                 return conn

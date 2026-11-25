@@ -453,11 +453,14 @@ def _scope_connection(scope: _ConnectionScope, key: tuple[int, int, Path, bool |
         _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
 
 
-def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False):
+def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False, reusable=False):
     """只在原连接FD借读固定格式头；任何SQL前识别NOTADB，不让SQLite先改SHM。
 
     POSIX不能为此另开关DB FD（会释放同进程SQLite record locks）；Windows句柄锁无此限制。
     作用域/代次门工厂里的调用已由外层预约额度；直接调用方传 budgeted=True 计入统一额度（S3-4b）。
+    S3-10h：reusable=True 声明这条连接可留在自有作用域里复用。作用域缓存命中时不再调用开启方的工厂，所以只有
+    工厂里的设置固定不变、每次借用的事务与 PRAGMA 都在借用处执行的开启方才能声明；工厂里做逐次借用工作的
+    （BEGIN、按期限的 busy_timeout、按调用切换日志模式）不声明，仍用标准库连接，归还即丢弃。
     """
     from .sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
 
@@ -465,7 +468,8 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     address = path.as_uri() + ('?mode=ro' if read_only else '?mode=rw')
     # S3-10e：本线程有自有作用域时用可跟踪游标的连接类，归还后才能留在作用域里复用（原先一律标准库连接，
     #   作用域归还时总被丢弃，每次读写投影都新开一次、再借读一次库头）；无作用域时仍是标准库连接。
-    factory = sqlite_connection_factory()
+    # S3-10h：只对声明 reusable 的开启方这样做，其余开启方仍用标准库连接（见上）。
+    factory = sqlite_connection_factory() if reusable else sqlite3.Connection
     near = lowest_free_descriptor()
     conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout, factory=factory) if budgeted
             else sqlite3.connect(address, uri=True, timeout=timeout, factory=factory))
