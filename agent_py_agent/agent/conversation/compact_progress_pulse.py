@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
 
-_SCHEDULER = SharedDeferredCalls('compact-progress')
+_SCHEDULER = SharedDeferredCalls('compact-progress', resident=True)
 
 
 class _Pulse:

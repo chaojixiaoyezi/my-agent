@@ -986,7 +986,7 @@ def schedule_external_pool_retirement(deadline: float) -> None:
         if pending is not None and pending[0] <= deadline:
             return
         if _EXTERNAL_IDLE_CLOCK is None:
-            _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement")
+            _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement", resident=True)
         clock = _EXTERNAL_IDLE_CLOCK
         marker = object()
         call = Context().run(DeferredCall, lambda: _retire_external_pools_due(marker))

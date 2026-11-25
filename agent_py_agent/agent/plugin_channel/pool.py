@@ -28,7 +28,7 @@ _CONNECTION_FAILURE_CODES = frozenset({
     "MCP_CONNECTION_CLOSED", "MCP_SERVER_START_FAILED", "MCP_TIMEOUT", "PLUGIN_CHANNEL_START_FAILED",
 })
 # 空闲关闭到期检查：全进程共用一条常驻延时线程，回调只投递；复核与 stop（可能阻塞）在守护池里做。
-_IDLE_CLOSE_TICKS = daemon_executor.SharedDeferredCalls("plugin-channel-idle-close")
+_IDLE_CLOSE_TICKS = daemon_executor.SharedDeferredCalls("plugin-channel-idle-close", resident=True)
 _IDLE_CLOSE_RUNS = daemon_executor.DurableDaemonThreadPoolExecutor(thread_name_prefix="plugin-channel-idle-close")
 
 

@@ -21,7 +21,7 @@ _THINKING_FLUSH_IDLE_SLICE_SECONDS = 1.0
 # 在途发布线程存活时跨线程等待排空的最大轮数
 _THINKING_FLUSH_IDLE_MAX_TURNS = 3
 # 思考尾块刷新共用一条常驻延时线程：每个刷新窗口不再新建一条 Timer 线程（3.14t 短命线程按创建次数涨 RSS）。
-_THINKING_FLUSH_CALLS = SharedDeferredCalls("thinking-flush-timer")
+_THINKING_FLUSH_CALLS = SharedDeferredCalls("thinking-flush-timer", resident=True)
 _CONTEXT_USAGE_TOKEN_FIELDS = (
     "context_window_tokens",
     "compact_trigger_tokens",

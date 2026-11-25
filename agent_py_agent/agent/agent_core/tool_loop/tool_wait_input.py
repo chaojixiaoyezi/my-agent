@@ -102,7 +102,7 @@ class _InputWatermarks:
         self._pending = OrderedDict()
         self._scheduled = None
         self._interval = _WATERMARK_INTERVAL
-        self._scheduler = SharedDeferredCalls("tool-input-watermarks")
+        self._scheduler = SharedDeferredCalls("tool-input-watermarks", resident=True)
 
     def _schedule(self, delay):
         call = Context().run(DeferredCall, self._sweep)

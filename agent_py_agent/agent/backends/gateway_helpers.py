@@ -531,7 +531,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
 
 # 每条在途模型流的空闲/硬期限检查共用一条常驻延时线程（3.14t 下每流一条 Timer 线程既常驻又随创建次数涨 RSS）；
 # 回调只 shutdown 当前 socket。响应所属传输执行可能阻塞的 close。
-_STREAM_WATCHDOG_CALLS = SharedDeferredCalls("stream-idle-watchdog")
+_STREAM_WATCHDOG_CALLS = SharedDeferredCalls("stream-idle-watchdog", resident=True)
 
 
 # LLM: watchdog 只关闭当前 guard；SSE 有效 data 后滚动续期，严格 JSON 不调用 touch，始终使用原绝对期限。

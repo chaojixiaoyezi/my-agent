@@ -240,8 +240,12 @@ class DeferredCall:
 class SharedDeferredCalls:
     """以一条懒启动的守护线程运行短回调，允许相邻刷新窗口复用线程。"""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, resident: bool = False) -> None:
         self._name = name
+        # S4-1h：进程级单例声明 resident：空闲宽限取持久池的空闲时长，负载下的流量间隙里不反复退场、重建线程
+        #   （原 1 s 宽限下约 9 次/min）；按对象或在测试里新建的调度器沿用 1 s 宽限。
+        self._resident = resident
+        self._idle_grace = DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS if resident else DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS
         self._cv = threading.Condition()
         self._heap = []
         self._seq = itertools.count()
@@ -251,7 +255,7 @@ class SharedDeferredCalls:
 
     def _reset_after_fork(self) -> None:
         # 子进程仅能安排自己的期限，不能恢复父进程的线程、持锁对象或执行上下文。
-        self.__init__(self._name)
+        self.__init__(self._name, resident=self._resident)
 
     def start(self, call: DeferredCall, delay: float) -> None:
         deadline = _monotonic() + max(0.0, float(delay))
@@ -285,7 +289,7 @@ class SharedDeferredCalls:
                     # 流式尾块的相邻窗口通常在一秒内接续，避免每个窗口新起线程。
                     now = _monotonic()
                     if idle_deadline is None:
-                        idle_deadline = now + DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS
+                        idle_deadline = now + self._idle_grace
                     if idle_deadline <= now:
                         # start 与退场共用条件锁，随后补入的任务一定能唤起工作线程。
                         self._thread = None
@@ -327,7 +331,7 @@ class SharedDeferredCalls:
                 del fn, context, pair
 
 
-RUNTIME_DEADLINES = SharedDeferredCalls("runtime-deadline")
+RUNTIME_DEADLINES = SharedDeferredCalls("runtime-deadline", resident=True)
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=RUNTIME_DEADLINES._reset_after_fork)
 

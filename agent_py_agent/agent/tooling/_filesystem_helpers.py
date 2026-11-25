@@ -204,7 +204,7 @@ def _scan_budget_details(tool, state) -> dict[str, object]:
     }
 
 
-_DISCOVERY_DEADLINES = SharedDeferredCalls("discovery-deadline")
+_DISCOVERY_DEADLINES = SharedDeferredCalls("discovery-deadline", resident=True)
 _DISCOVERY_STOPS = DurableDaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="discovery-stop")
 _DISCOVERY_DEADLINE_CAPACITY = 256
 _DISCOVERY_DEADLINE_SLOTS = threading.BoundedSemaphore(_DISCOVERY_DEADLINE_CAPACITY)
