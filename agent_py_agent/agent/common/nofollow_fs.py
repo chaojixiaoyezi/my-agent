@@ -200,45 +200,49 @@ def _close_snapshot_fds(descriptors, primary=None):
 
 
 # LLM: 逐prefix复用原strict目录入口；只初次最终parent FD用于叶读，其它FD只是身份观察且立即归还。
+#   S4-4/V2-W7：整条链只从根走一次，下一级相对本次刚打开的上一级FD打开（O(深度)），不再每个prefix各从根重走。
 # 函数用途: 捕获本次原root和完整父链身份，初始root缺失可空，已经建立绑定后缺失硬拒。
 def _snapshot_parent(root, parts):
-    bindings, descriptors = [], []
-    try:
-        for length in range(len(parts)):
-            try:
-                descriptor = open_directory_beneath(root, parts[:length], require_dir_fd=True)
-            except FileNotFoundError:
-                if not bindings:
-                    return None, ()
-                raise
-            descriptors.append(descriptor)
-            metadata = os.fstat(descriptor)
-            bindings.append((metadata.st_dev, metadata.st_ino))
-    except BaseException as error:
-        _close_snapshot_fds(descriptors, error)
-        raise
-    parent_fd = descriptors.pop()
-    try:
-        _close_snapshot_fds(descriptors)
-    except BaseException as error:
-        _close_snapshot_fds([parent_fd], error)
-        raise
-    return parent_fd, tuple(bindings)
+    return _walk_snapshot_chain(root, parts, None)
 
 
-# LLM: 验证FD不成为新锚；每个prefix必须仍等于本次初始身份，根/中间/parent任何缺失、链接或更换立即硬拒。
+# LLM: 验证FD不成为新锚：每次都从原root路径重新起步、逐级相对本次遍历的上一级FD打开并立即比对初始身份；
+#   根/中间/parent任何缺失、链接或更换立即硬拒，异常类型与文案同旧逐prefix实现（S4-4，O(深度)）。
 # 函数用途: 在尝试前、候选后及返回前核完整原目录链，不能只核旧parent FD仍可用。
 def _verify_snapshot_parents(root, parts, bindings):
-    for length, identity in enumerate(bindings):
-        descriptor = open_directory_beneath(root, parts[:length], require_dir_fd=True)
-        try:
+    descriptor, _identities = _walk_snapshot_chain(root, parts, bindings)
+    _close_snapshot_fds([descriptor])
+
+
+# LLM: 入口门同 open_directory_beneath(require_dir_fd=True)：能力检查、根 lstat/no-follow open/fstat、每级 fstatat 拒链接与
+#   非目录后 no-follow open 再比对；每级另取一次 fstat 记身份。任何异常只归还本次唯一持有的FD且不覆盖首因。
+#   expected 给定时逐级打开后立即比对，第一处失配抛 NoFollowPathError；只有 expected 为空的初次捕获在根缺失时返回 (None, ())。
+# 函数用途: 一次遍历 root 到叶的父目录，返回最终父目录FD与逐级 (dev, ino) 身份。
+def _walk_snapshot_chain(root, parts, expected):
+    if not _supports_dir_fd() or not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_DIRECTORY", 0):
+        raise NoFollowPathError("strict no-follow opening is unavailable")
+    try:
+        descriptor = _open_verified_root(Path(root).expanduser())
+    except FileNotFoundError:
+        if expected is None:
+            return None, ()
+        raise
+    identities = []
+    try:
+        for depth in range(len(parts) if expected is None else len(expected)):
+            if depth:
+                child = _openat_directory(descriptor, parts[depth - 1])
+                parent, descriptor = descriptor, child
+                os.close(parent)
             metadata = os.fstat(descriptor)
-            if (metadata.st_dev, metadata.st_ino) != identity:
+            identity = (metadata.st_dev, metadata.st_ino)
+            if expected is not None and identity != expected[depth]:
                 raise NoFollowPathError("managed snapshot directory changed")
-        except BaseException as error:
-            _close_snapshot_fds([descriptor], error)
-            raise
-        _close_snapshot_fds([descriptor])
+            identities.append(identity)
+    except BaseException as error:
+        _close_snapshot_fds([descriptor], error)
+        raise
+    return descriptor, tuple(identities)
 
 
 # LLM: 仅在current为regular0且原类型门已通过时调用；保原A/B身份拒绝、已观察元数据和准确原FD脱链证明，只抛原typed废弃，不能授权任何bytes。

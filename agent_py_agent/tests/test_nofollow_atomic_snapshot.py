@@ -292,17 +292,19 @@ def test_initial_prefix_close_failure_also_releases_retained_parent(tmp_path, mo
     (tmp_path / 'parent').mkdir()
     (tmp_path / 'parent/leaf').write_bytes(b'old')
     records, active, failures, control = monitor_descriptors(monkeypatch)
-    original = fs.open_directory_beneath
+    # S4-4：初次捕获整条链只走一次（不再逐 prefix 调 open_directory_beneath）；在第一次下行打开 parent 之后，
+    #   关闭根 FD 即失败，仍须保留首因并让已打开的 parent FD 只关一次。
+    original = fs._openat_directory
     calls = []
 
     def directory(*args, **kwargs):
         descriptor = original(*args, **kwargs)
         calls.append(1)
-        if len(calls) == 2:
+        if len(calls) == 1:
             control['fail_close'] = True
         return descriptor
 
-    monkeypatch.setattr(fs, 'open_directory_beneath', directory)
+    monkeypatch.setattr(fs, '_openat_directory', directory)
     with pytest.raises(OSError) as caught:
         fs.read_bytes_beneath(tmp_path, ('parent', 'leaf'), snapshot_retries=2)
     assert caught.value is failures[0]

@@ -145,6 +145,23 @@ def _ensure_trusted_ancestor(descriptor, current_path: Path, parent_stat, *, rea
     return parent_stat
 
 
+# LLM: S4-4/V2-W7：持有上一级FD且 os.stat 支持 dir_fd 时，只相对它做一次单分量 no-follow 观测；根级或平台不支持时
+#   退回绝对路径 lstat（逐级从根重走，O(深度)分量）。两种观测都不跟随该级自身的符号链接，结论一致。
+# 函数用途: 观测投影父链某一级当前名字所指的目录项。
+def _chain_level_stat(directory: Path, parent_fd: int | None) -> os.stat_result:
+    if parent_fd is None or os.stat not in os.supports_dir_fd:
+        return directory.lstat()
+    return os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
+
+
+# LLM: 观测必须仍是目录，且 (dev, ino, 文件类型, 属主) 与该级FD打开时的 fstat 全同；任何一项不同都按父链换代处理，不自愈。
+# 函数用途: 判断父链某一级当前名字是否仍指向本链已持有的那个目录。
+def _same_chain_level(observed: os.stat_result, opened: os.stat_result) -> bool:
+    return stat.S_ISDIR(observed.st_mode) and (
+        (observed.st_dev, observed.st_ino, stat.S_IFMT(observed.st_mode), observed.st_uid)
+        == (opened.st_dev, opened.st_ino, stat.S_IFMT(opened.st_mode), opened.st_uid))
+
+
 # LLM: 逐层dir_fd/no-follow保留父链；按共用信任门收紧.my-agent祖先，投影父目录始终要求本人私有。
 # 函数用途: 在SQLite按路径打开之前建立私有父目录，并提供同一目录链的身份复核。
 @contextmanager
@@ -158,12 +175,14 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
         raise OSError(errno.ENOTSUP, "projection requires descriptor-relative directory access")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     chain = []
+    # 与 chain 逐级对齐：各级FD打开后的 fstat（经信任门），verify 以其 (dev, ino, 类型, 属主) 为该级身份。
+    opened_stats = []
     current = Path(path.anchor)
     descriptor = os.open(current, flags)
     chain.append((current, descriptor))
     try:
         for part in path.parent.parts[1:]:
-            _ensure_trusted_ancestor(descriptor, current, os.fstat(descriptor), read_only=read_only)
+            opened_stats.append(_ensure_trusted_ancestor(descriptor, current, os.fstat(descriptor), read_only=read_only))
             try:
                 child = os.open(part, flags, dir_fd=descriptor)
             except FileNotFoundError:
@@ -178,6 +197,7 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
             descriptor = child
             chain.append((current, descriptor))
         parent = _ensure_trusted_ancestor(descriptor, current, os.fstat(descriptor), read_only=read_only)
+        opened_stats.append(parent)
         if parent.st_uid != os.geteuid():
             raise PermissionError("projection directory must belong to the current identity")
         forbidden = 0o077 if require_private_directory else 0o022
@@ -186,16 +206,20 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
                 raise ProjectionPermissionRepairRequired("projection directory requires permission repair")
             os.fchmod(descriptor, 0o700)
 
-        # LLM: 复核所有已打开父节点及相同信任门；不以旧路径stat替代持有FD上的权限事实。
+        # LLM: 复核所有已打开父节点及相同信任门。S4-4/V2-W7：每级只做一次单分量观测——名字相对本链已持有的上一级FD
+        #   no-follow fstatat（根按绝对路径），与该级打开时 fstat 的 (dev, ino, 类型, 属主) 比对，整链 O(深度)。持有FD期间
+        #   inode 不会被复用，身份相同即同一 inode，信任门因此直接用这次观测的当前权限事实（不是旧路径 stat，也不再逐级
+        #   fstat）。从根逐级归纳等价于从根重走：祖先被 rename 或换成 symlink 都在该级失配；不能退化为只 fstat 持有FD（C16）。
         # 函数用途: 在原锁等待后及SQLite连接前后拒绝父链换代，并自愈允许收紧的组写权限。
         def verify():
-            for directory, held in chain:
-                observed, opened = directory.lstat(), os.fstat(held)
-                if (not stat.S_ISDIR(observed.st_mode)
-                        or (observed.st_dev, observed.st_ino) != (opened.st_dev, opened.st_ino)):
+            parent_fd, trusted = None, None
+            for (directory, held), opened in zip(chain, opened_stats):
+                observed = _chain_level_stat(directory, parent_fd)
+                if not _same_chain_level(observed, opened):
                     raise ValueError("projection parent identity or trust changed")
-                _ensure_trusted_ancestor(held, directory, opened, read_only=read_only)
-            if os.fstat(descriptor).st_mode & forbidden:
+                trusted = _ensure_trusted_ancestor(held, directory, observed, read_only=read_only)
+                parent_fd = held
+            if trusted.st_mode & forbidden:
                 raise PermissionError("projection directory is no longer private")
 
         verify()
