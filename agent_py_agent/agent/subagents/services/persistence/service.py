@@ -1029,6 +1029,21 @@ def _persist_task_inside_guard(
     *,
     preserve_child_links: bool,
 ) -> None:
+    from ....io.sqlite_scope import sqlite_connection_reuse
+
+    # S3-10f：子代理派工线程没有连接作用域，一次提交里本库的索引日志、控制面投影与任务注册每次读写各开一条连接；
+    #   提交在权威锁内、不等模型或工具，整次提交共用连接（已有自有作用域时并入），返回前作用域关闭。
+    with sqlite_connection_reuse():
+        _commit_task_inside_guard(service, task, preserve_child_links=preserve_child_links)
+
+
+# 函数用途: _persist_task_inside_guard 的本体：读旧版本、递增版本、写入 canonical 并刷新派生投影。
+def _commit_task_inside_guard(
+    service: SubAgentPersistenceService,
+    task: SubAgentTask,
+    *,
+    preserve_child_links: bool,
+) -> None:
     previous_locked = _existing_locked_files(service, task)
     if preserve_child_links:
         _merge_existing_child_links(service, task)

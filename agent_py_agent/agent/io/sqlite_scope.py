@@ -346,6 +346,23 @@ def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
         _cleanup_preserving_error(lambda: _finish_scope(scope, token), body_error)
 
 
+# LLM: S3-10：跨线程恢复的执行体（停泊后续作的一轮）带着首片复制的 Context，里面的连接作用域属于首片线程、停泊时已关闭，
+#   沿用它只能每次新开短连接。恢复时取调用线程此刻的作用域带进去，离开时还原；只换本次调用期间的绑定，不转移所有权。
+# 函数用途: 返回当前 Context 绑定的连接作用域（可能为空、已关闭或属于别的线程），供 adopt_connection_scope 带入另一个 Context。
+def current_connection_scope() -> _ConnectionScope | None:
+    return _SQLITE_ACTIVE_SCOPE.get()
+
+
+# 函数用途: 在本段执行期间把连接作用域绑定为调用方给出的那个，退出时还原原绑定。
+@contextmanager
+def adopt_connection_scope(scope: _ConnectionScope | None) -> Iterator[None]:
+    token = _SQLITE_ACTIVE_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _SQLITE_ACTIVE_SCOPE.reset(token)
+
+
 # LLM: 本线程已有有效作用域时只并入（寿命与清理仍归原创建者），否则为本段新开并在退出时回收；不跨线程、不持事务。
 # 函数用途: 让一次工具领取→执行→结算或一次调用记账共用同一条物理连接。
 @contextmanager
@@ -446,9 +463,12 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
 
     path = Path(path).absolute()
     address = path.as_uri() + ('?mode=ro' if read_only else '?mode=rw')
+    # S3-10e：本线程有自有作用域时用可跟踪游标的连接类，归还后才能留在作用域里复用（原先一律标准库连接，
+    #   作用域归还时总被丢弃，每次读写投影都新开一次、再借读一次库头）；无作用域时仍是标准库连接。
+    factory = sqlite_connection_factory()
     near = lowest_free_descriptor()
-    conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout) if budgeted
-            else sqlite3.connect(address, uri=True, timeout=timeout))
+    conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout, factory=factory) if budgeted
+            else sqlite3.connect(address, uri=True, timeout=timeout, factory=factory))
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

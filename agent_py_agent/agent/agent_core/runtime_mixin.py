@@ -1000,24 +1000,35 @@ class _RuntimeSteps:
         return self.send(None)
 
     def send(self, value):
-        return self._context.run(self._invoke, self._steps.send, value)
+        return self._resume(self._steps.send, value)
 
     def throw(self, *args):
-        return self._context.run(self._invoke, self._steps.throw, *args)
+        return self._resume(self._steps.throw, *args)
 
     def close(self):
-        return self._context.run(self._invoke, self._steps.close)
+        return self._resume(self._steps.close)
 
-    def _invoke(self, callback, *args):
-        if self._scope is None:
-            return callback(*args)
-        try:
-            with self._scope.activate():
+    # LLM: S3-10：本轮 Context 在首片复制，里面的 SQLite 连接作用域属于首片线程，停泊时已随首片关闭；沿用它，后续各片的
+    #   每次库访问都只能新开短连接。每次恢复改用恢复线程此刻的连接作用域（续作片自己开的那个）：片内复用，停泊前仍随片关闭。
+    # 函数用途: 在本轮 Context 里执行一步，期间沿用调用线程当前的连接作用域。
+    def _resume(self, callback, *args):
+        from ..io.sqlite_scope import current_connection_scope
+
+        return self._context.run(self._invoke, callback, current_connection_scope(), *args)
+
+    def _invoke(self, callback, connection_scope, *args):
+        from ..io.sqlite_scope import adopt_connection_scope
+
+        with adopt_connection_scope(connection_scope):
+            if self._scope is None:
                 return callback(*args)
-        finally:
-            if self._steps.gi_frame is None:
-                self._scope = None
-                self._context = Context()
+            try:
+                with self._scope.activate():
+                    return callback(*args)
+            finally:
+                if self._steps.gi_frame is None:
+                    self._scope = None
+                    self._context = Context()
 
 
 def _run_scoped_steps(agent, user_prompt: str, params: RunParams, *, park: bool):

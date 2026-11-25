@@ -222,9 +222,13 @@ class UsageProjectionCombiner:
             return self._idle.wait_for(lambda: not self._active, timeout)
 
     def _run(self, repair, retry_until):
+        from ..io.sqlite_scope import sqlite_connection_reuse
+
         # 每片排空后让出池线程；仍有工作就排到池队尾，各索引轮流前进。
         try:
-            progressed, repair = self._drain_window(repair)
+            # S3-10：一个排水窗口内各批共用投影与索引连接（窗口结束即关闭），不再每批各开一次。
+            with sqlite_connection_reuse():
+                progressed, repair = self._drain_window(repair)
             with self._lock:
                 # 队列复核与退役共用提交锁，迟到的提交会接棒或留给已选排空者。
                 if not self._pending and repair is None:
