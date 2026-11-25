@@ -276,11 +276,16 @@ def invalidate(path: Path) -> None:
         registry.invalidate(state)
 
 
+# LLM: 由 Gateway 退役段定期调用；S3-11a 起也清理跨线程停放栈（到期的、库已有恢复意图的）。只关闲置项，不碰借出中的连接。
+# 函数用途: 回收达到空闲期限的物理连接，返回实际关闭数。
 def retire_idle_connections(*, now: float | None = None) -> int:
     """回收达到空闲期限的物理连接，返回实际关闭数。"""
+    from ..runtime_db.recovery_guard import sweep_parked_runtime_connections
+
     drain_collected_releases()
     cutoff = _now() if now is None else now
-    return _REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
+    return (_REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
+            + sweep_parked_runtime_connections(cutoff))
 
 
 # LLM: 只在本执行段内生效、退出即还原；类别不授予任何数据库权限，只决定能否动用保留的 FD 余量。
@@ -693,9 +698,13 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
 #   闲置连接，回收到了就立即重试，回收不到才睡。每库上限只回收该库的闲置项，进程级与 FD 原因回收任意库的。
 # 函数用途: 按被拒原因回收一条闲置连接（本线程作用域项优先，其次本车道池内闲置）；返回是否回收了。
 def _evict_for_refusal(path, reason) -> bool:
+    from ..runtime_db.recovery_guard import evict_parked_runtime_connection
     from .sqlite_scope import evict_idle_scope_connection
 
     pressured = path if reason == "sqlite_connection_capacity_database" else None
+    # S3-11a：跨线程停放的连接不属于任何线程，最先回收；它们只占 ordinary 车道额度，FD 原因则任何车道都受益。
+    if (capacity_class() == "ordinary" or reason == "fd_reserve_exhausted") and evict_parked_runtime_connection(pressured):
+        return True
     return evict_idle_scope_connection(pressured) or _REGISTRY.evict_idle(lane=capacity_class(), path=pressured)
 
 

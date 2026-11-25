@@ -162,6 +162,8 @@ class UsageSourceIndex:
                 object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
             raise
 
+    # LLM: 只在跨进程写锁内借连接；BEGIN IMMEDIATE 与提交/回滚都在借用处，S3-11a 停放复用的连接因此与新开等价。
+    # 函数用途: 借出来源投影的写连接并在一次写事务里提交。
     @contextmanager
     def write_connection(self, *, deadline_s=None, committed_tokens=(), pending_fd=None, isolated_tokens=()):
         ensure_private_dir(self.path.parent)
@@ -171,8 +173,9 @@ class UsageSourceIndex:
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
                 os.close(fd)
             _identity(self.path)
+            # S3-11a：事务在借用处开启、工厂超时固定，物理连接可跨线程停放复用。
             with scoped_connection(self.path, False, self._open, rebuild_projection=self._projection_rebuild_proof,
-                                   admission_wait_seconds=0.0) as conn:
+                                   admission_wait_seconds=0.0, shared="usage_sources.write") as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 try:
                     yield conn
@@ -230,6 +233,8 @@ class UsageSourceIndex:
             except FileNotFoundError:
                 pass
 
+    # LLM: query_only 与读事务都在借用处设置；S3-11a 停放复用的只读连接按 "usage_sources.read" 标签与写连接分开。
+    # 函数用途: 借出来源投影的只读快照连接。
     @contextmanager
     def read_connection(self):
         pending_stamp = _stamp(self.pending_directory)
@@ -249,7 +254,7 @@ class UsageSourceIndex:
                     object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
                     object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
                 raise
-        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0) as conn:
+        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0, shared="usage_sources.read") as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
             try:

@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -19,11 +20,30 @@ _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 _CONNECTIONS = threading.local()
 _HELD_CONNECTIONS = {}
 _HELD_LOCK = threading.Lock()
+# S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
+#   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
+_PARKED = {}
+_PARKED_LOCK = threading.Lock()
+# S3-11a：按库的停放代次；恢复退役该库时加一。借出期间代次变了的连接归还时不再停放。
+_PARKED_EPOCHS = {}
+# S3-11a：物理关闭未确认的停放记录，保留强引用（SH 门与额度照旧占着），下一次退役该库时重试。
+_UNCLOSED_PARKED = []
+# S3-11a：fork 前的停放栈；子进程只保留引用，不借出、不关闭（不调 SQLite C 接口，代次锁 flock 与父进程共享）。
+_INHERITED_PARKED = []
+# 每个库最多停放的空闲受守护连接条数（各开启方合计）。
+SQLITE_PARKED_PER_DB_COUNT = 3
+# 本进程最多停放的空闲受守护连接条数；另受连接账本的缓存上限约束（停放即计入 sqlite_cached）。
+SQLITE_PARKED_PER_PROCESS_COUNT = 48
 
 
+# LLM: fork 回调里不调 SQLite C 接口、不关任何 FD；继承的停放栈只留引用（S3-11a）。
+# 函数用途: 子进程重置登记锁并换一个空的停放栈。
 def _after_fork():
-    global _HELD_LOCK
+    global _HELD_LOCK, _PARKED, _PARKED_LOCK, _UNCLOSED_PARKED
     _HELD_LOCK = threading.Lock()
+    _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
+    _PARKED, _UNCLOSED_PARKED = {}, []
+    _PARKED_LOCK = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -442,8 +462,14 @@ def record_runtime_corruption(conn):
         request_runtime_db_recovery(record["path"], reason="sqlite_structural_error")
 
 
+# LLM: 恢复入口调用；本线程只关闲置项，停放栈（S3-11a）不属于任何线程、整库关闭。返回值不是跨进程排空证明。
+# 函数用途: 退役该库本线程闲置连接与全部停放连接。
 def retire_idle_runtime_connections(path):
-    """只遍历本线程、该库的活连接；True 只表示本地排空，跨进程证明仍须 EX。"""
+    """只遍历本线程、该库的活连接；True 只表示本地排空，跨进程证明仍须 EX。
+
+    S3-11a：同时关闭该库在跨线程停放栈里的全部连接（任何线程都能关），并使该库停放代次加一。
+    """
+    retire_parked_runtime_connections(_path(path))
     group = _records()[1].get(_path(path), {})
     for record in tuple(group.values()):
         if record["pid"] != os.getpid() or record["thread"] is not threading.current_thread() or not record["idle"]:
@@ -455,3 +481,232 @@ def retire_idle_runtime_connections(path):
         except Exception:
             pass  # 未确认关闭的记录继续持门，下一次原恢复入口可重试。
     return not group
+
+
+# LLM: S3-11a：库文件与代次锁侧车的 (dev, ino) 是换库的唯一依据（I6）；size/mtime/ctime 不参与。任一缺失或不可读
+#   都返回 None，调用方必须当作"不再是同一库"。只做两次 lstat，不打开任何 SQLite 文件。
+# 函数用途: 读出库文件与 .generation.lock 的身份，供停放连接绑定与借出核对。
+def _parked_facts(path):
+    lock = path.with_name(path.name + ".generation.lock")
+    try:
+        db, guard = os.lstat(path), os.lstat(lock)
+    except OSError:
+        return None
+    return (db.st_dev, db.st_ino), (guard.st_dev, guard.st_ino)
+
+
+# LLM: S3-11a：只给按 shareable 打开（check_same_thread=False、可跟踪游标）的写模式受守护连接用，由打开它的线程在
+#   登记之后立即调用；只读预约（readonly_sqlite）与没有额度票据的连接不停放。绑定的是打开那一刻的身份、代次与连接属性，
+#   文件头已在这次打开里核过（S3-2），之后借出不再探针。
+# 函数用途: 把刚打开的受守护连接标为可停放，返回是否标记成功。
+def mark_runtime_connection_shareable(conn, key) -> bool:
+    record = _records()[0].get(id(conn))
+    if record is None or record["readonly"] or record.get("capacity") is None:
+        return False
+    # 本线程持该库 EX 时打开的连接，代次门借的是 EX 描述符的副本（见 runtime_db_generation_guard）；停放它会把 EX
+    #   延长到 EX 作用域之外，本进程与别的进程此后的 SH 打开全都报 generation_busy。这种连接照旧归还即关闭。
+    if runtime_db_exclusive_owned(record["path"]):
+        return False
+    facts = _parked_facts(record["path"])
+    if facts is None:
+        return False
+    with _PARKED_LOCK:
+        epoch = _PARKED_EPOCHS.get(record["path"], 0)
+    record.update(shared=key, facts=facts, epoch=epoch,
+                  attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+    return True
+
+
+# LLM: S3-7 的归还清单：有语句错误的不复用；先清空授权、进度与跟踪回调（否则借用者装的授权会拒绝 ROLLBACK、进度回调
+#   会中断它）；再回滚未结束事务、关闭本次游标；行/文本工厂与 isolation_level 恢复为打开时的值。任何 sqlite3.Error 都返回假，
+#   由调用方物理关闭；其它异常照常上抛。
+# 函数用途: 把用完的连接复位成可以交给任意线程的状态；成功返回真。
+def _scrub_for_parking(conn, record) -> bool:
+    if getattr(conn, "_lease_error", None) is not None:
+        return False
+    try:
+        conn.set_authorizer(None)
+        conn.set_progress_handler(None, 0)
+        conn.set_trace_callback(None)
+        if conn.in_transaction:
+            conn.rollback()
+        close_cursors = getattr(conn, "close_lease_cursors", None)
+        if close_cursors is not None:
+            close_cursors()
+        row_factory, text_factory, isolation_level = record["attributes"]
+        conn.row_factory, conn.text_factory = row_factory, text_factory
+        if conn.isolation_level != isolation_level:
+            conn.isolation_level = isolation_level
+        return not conn.in_transaction
+    except sqlite3.Error:
+        return False
+
+
+# LLM: 停放前的核对：无恢复意图、库与代次锁身份未变、额度票据拿到缓存名额（只有 ordinary 车道能拿到，控制面连接从不停放）。
+# 函数用途: 判断一条已复位的连接此刻能否停放。
+def _parkable(record) -> bool:
+    if runtime_db_recovery_pending(record["path"]) or _parked_facts(record["path"]) != record["facts"]:
+        return False
+    return bool(record["capacity"].offer_cache())
+
+
+# LLM: S3-11a：只由当前借用线程在借用结束后调用（借出的租期须已失效）；成功后调用方不得再碰该连接。复位或核对任何一步
+#   失败都物理关闭：关闭确认之后才退出 SH 门、归还额度（I11）。不可停放的连接（非 shareable、他线程或他进程的登记）
+#   同样直接关闭，所以调用方可以把它当作 close_runtime_connection 的替代。
+# 函数用途: 把用完的可停放连接复位、核对后放回跨线程停放栈；不能停放就物理关闭。返回是否已停放。
+def park_runtime_connection(conn) -> bool:
+    by_id, by_path = _records()
+    record = by_id.get(id(conn))
+    if (record is None or record.get("shared") is None or record["pid"] != os.getpid()
+            or record["thread"] is not threading.current_thread()):
+        close_runtime_connection(conn)
+        return False
+    try:
+        clean = _scrub_for_parking(conn, record) and _parkable(record)
+    except BaseException as error:
+        try:
+            close_runtime_connection(conn)
+        except BaseException as cleanup:
+            error.sqlite_cleanup_error = cleanup
+        raise
+    if not clean:
+        close_runtime_connection(conn)
+        return False
+    path = record["path"]
+    by_id.pop(id(conn))
+    group = by_path[path]
+    group.pop(id(conn))
+    if not group:
+        by_path.pop(path)
+    record.update(thread=None, idle=True, detach=None, leased_since=None, parked_since=time.monotonic())
+    with _PARKED_LOCK:
+        same_db = sum(len(stack) for key, stack in _PARKED.items() if key[0] == path)
+        total = sum(len(stack) for stack in _PARKED.values())
+        parked = (_PARKED_EPOCHS.get(path, 0) == record["epoch"] and same_db < SQLITE_PARKED_PER_DB_COUNT
+                  and total < SQLITE_PARKED_PER_PROCESS_COUNT)
+        if parked:
+            _PARKED.setdefault(record["shared"], []).append(record)
+    if not parked:
+        _close_parked(record)
+    return parked
+
+
+# LLM: S3-11a：后进先出取一条停放记录，在停放锁外核对：同进程、停放代次未变、未超空闲期限、无恢复意图、库与代次锁身份
+#   未变。身份不符即视为换库：关闭它并退役该库全部停放连接（I6），返回 None 让调用方走原新开路径（重新探库头）。
+#   成功后记录转入本线程登记，之后由本线程照常归还、停放或关闭；"事务内不等待"与损坏登记都看本线程登记，不受影响。
+# 函数用途: 从跨线程停放栈借出一条可用的受守护连接；没有可用的返回 None。
+def checkout_parked_runtime_connection(key):
+    from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+    while True:
+        with _PARKED_LOCK:
+            stack = _PARKED.get(key)
+            if not stack:
+                return None
+            record = stack.pop()
+            if not stack:
+                del _PARKED[key]
+            epoch = _PARKED_EPOCHS.get(record["path"], 0)
+        path = record["path"]
+        if record["pid"] != os.getpid():
+            _INHERITED_PARKED.append({key: [record]})
+            continue
+        if (record["epoch"] != epoch or time.monotonic() - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+                or runtime_db_recovery_pending(path)):
+            _close_parked_quietly(record)
+            continue
+        if _parked_facts(path) != record["facts"]:
+            _close_parked_quietly(record)
+            retire_parked_runtime_connections(path)
+            return None
+        record.update(thread=threading.current_thread(), idle=False, leased_since=health_metrics.monotonic())
+        record.pop("parked_since", None)
+        by_id, by_path = _records()
+        conn = record["conn"]
+        by_id[id(conn)] = record
+        by_path.setdefault(path, {})[id(conn)] = record
+        return conn
+
+
+# LLM: 只用于已从停放栈摘下、不属于任何线程的记录；连接以 check_same_thread=False 打开，任一线程都能关。关闭确认之后才
+#   摘除 _HELD_CONNECTIONS、退出 SH 门、归还额度（I11）；未确认关闭则保留强引用，门与额度照旧占着，等下次退役重试。
+# 函数用途: 物理关闭一条停放记录；返回是否确认关闭。
+def _close_parked(record) -> bool:
+    conn = record["conn"]
+    try:
+        sqlite3.Connection.close(conn)
+    except BaseException:
+        _UNCLOSED_PARKED.append(record)
+        raise
+    try:
+        sqlite3.Connection.in_transaction.__get__(conn)
+    except sqlite3.ProgrammingError:
+        pass
+    else:
+        _UNCLOSED_PARKED.append(record)
+        return False
+    with _HELD_LOCK:
+        _HELD_CONNECTIONS.pop((record["pid"], id(conn)), None)
+    try:
+        record["guard"].__exit__(None, None, None)
+    finally:
+        record["capacity"].release()
+    return True
+
+
+# 函数用途: 关闭一条停放记录，普通异常只留待下次退役重试（与 retire_idle_runtime_connections 的忽略语义一致）。
+def _close_parked_quietly(record) -> bool:
+    try:
+        return _close_parked(record)
+    except Exception:
+        return False
+
+
+# LLM: S3-11a：恢复、换库与意图处理的入口。先把该库停放代次加一（借出中的连接归还时就不再停放），再在锁外逐条物理关闭；
+#   之前关闭未确认的记录一并重试。返回确认关闭的条数。
+# 函数用途: 退役该库在跨线程停放栈里的全部连接。
+def retire_parked_runtime_connections(path) -> int:
+    with _PARKED_LOCK:
+        _PARKED_EPOCHS[path] = _PARKED_EPOCHS.get(path, 0) + 1
+        records = [record for key in [key for key in _PARKED if key[0] == path] for record in _PARKED.pop(key)]
+        retry = [record for record in _UNCLOSED_PARKED if record["path"] == path and record["pid"] == os.getpid()]
+        for record in retry:
+            _UNCLOSED_PARKED.remove(record)
+    return sum(_close_parked_quietly(record) for record in (*records, *retry))
+
+
+# LLM: S3-11a：容量或 FD 受压时最先回收的对象（不属于任何线程）。path 为 None 时取全进程最早停放的一条，否则只取该库的。
+# 函数用途: 回收一条停放连接；返回是否回收了。
+def evict_parked_runtime_connection(path=None) -> bool:
+    with _PARKED_LOCK:
+        candidates = [(stack[0]["parked_since"], key) for key, stack in _PARKED.items() if path is None or key[0] == path]
+        if not candidates:
+            return False
+        key = min(candidates, key=lambda item: item[0])[1]
+        stack = _PARKED[key]
+        record = stack.pop(0)
+        if not stack:
+            del _PARKED[key]
+    _close_parked_quietly(record)
+    return True
+
+
+# LLM: S3-11a：由 retire_idle_connections（Gateway 退役段定期调用）驱动：已有恢复意图的库全部退役（外部进程的 EX
+#   不必等到空闲期限），停放超过 SQLITE_POOL_IDLE_TIMEOUT_SECONDS 的逐条关闭。每个停放库只多一次意图 lexists。
+# 函数用途: 清理到期或待恢复库的停放连接；返回确认关闭的条数。
+def sweep_parked_runtime_connections(now) -> int:
+    from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+    with _PARKED_LOCK:
+        paths = {key[0] for key in _PARKED}
+    closed = sum(retire_parked_runtime_connections(path) for path in paths if runtime_db_recovery_pending(path))
+    expired = []
+    with _PARKED_LOCK:
+        for key, stack in tuple(_PARKED.items()):
+            keep = [record for record in stack if now - record["parked_since"] < SQLITE_POOL_IDLE_TIMEOUT_SECONDS]
+            expired.extend(record for record in stack if now - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+            if keep:
+                _PARKED[key] = keep
+            else:
+                del _PARKED[key]
+    return closed + sum(_close_parked_quietly(record) for record in expired)

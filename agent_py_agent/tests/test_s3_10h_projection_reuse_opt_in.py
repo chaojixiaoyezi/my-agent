@@ -11,7 +11,7 @@ S3-10e 让自有作用域里的投影连接改用可跟踪游标的连接类，�
 锁定：
 - 未声明的开启方在自有作用域里每次借用都调用工厂：快路每次借用都在自己的读事务里，busy_timeout 按本次的 blocking；
   插话写路径的 busy_timeout 按本次的 blocking；列表投影每次借用都执行打开；
-- 声明了的开启方（观测写路径）仍在自有作用域里只开一条物理连接。
+- 声明了的开启方（观测写路径）仍在自有作用域里只用一条物理连接（S3-11a 起可能是先前停放的那条）。
 """
 from __future__ import annotations
 
@@ -92,8 +92,12 @@ def test_declared_opener_still_reuses_one_connection_per_scope(tmp_path, monkeyp
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", counting)
+    physical = set()
     with sqlite_scope.sqlite_connection_scope(True):
         for _ in range(3):
             with index._connection() as conn:
                 conn.execute("SELECT 1 FROM meta").fetchone()
-    assert len([address for address in connects if index.path.name in address]) == 1
+                physical.add(id(object.__getattribute__(conn, "_target")))
+    # S3-11a：pending() 归还时停放的连接可被这里借出，所以作用域里至多新开一条；三次借用用的是同一条物理连接。
+    assert len([address for address in connects if index.path.name in address]) <= 1
+    assert len(physical) == 1

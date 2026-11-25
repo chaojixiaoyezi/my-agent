@@ -16,10 +16,13 @@ from pathlib import Path
 
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
+    checkout_parked_runtime_connection,
     close_runtime_connection,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
+    mark_runtime_connection_shareable,
     offer_runtime_connection_cache,
+    park_runtime_connection,
     request_runtime_db_recovery,
     retire_idle_runtime_connections,
     runtime_db_corruption_recovery_pending,
@@ -145,6 +148,9 @@ class _ConnectionScope:
 
 
 _SQLITE_ACTIVE_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_connection_scope", default=None)
+# S3-11a：正在以可跨线程停放方式打开的库路径；只在 _shared_connector 调用原工厂期间设置，只对同一路径的
+#   connect_projection_sqlite 生效（check_same_thread=False + 可跟踪游标），其余打开不受影响。
+_SHAREABLE_OPEN: ContextVar[Path | None] = ContextVar("sqlite_shareable_open", default=None)
 
 
 # LLM: PID、Thread对象与closed共同证明作用域有效；fork、线程标识复用或复制的过期Context都不能访问缓存。
@@ -214,7 +220,8 @@ def evict_idle_scope_connection(path: Path | None) -> bool:
 
 # LLM: S3-3：模型调用、工具等待等长等待之前调用。只退役本线程作用域里的闲置缓存项（归还时已回滚、关游标，没有
 #   未结束事务）；在用项和其它线程的作用域都不碰。代价是等待之后按需重开，作用域本身照常存活。
-# 函数用途: 长等待前把本线程作用域缓存的空闲连接还给进程额度，返回关闭条数。
+#   S3-11a：可停放的闲置项交回跨线程停放栈（别的线程可借、受压时最先回收），其余照旧物理关闭。
+# 函数用途: 长等待前把本线程作用域缓存的空闲连接停放或还给进程额度，返回摘下的条数。
 def release_idle_scope_connections() -> int:
     scope = _SQLITE_ACTIVE_SCOPE.get()
     if scope is None or not _scope_owned(scope):
@@ -222,9 +229,21 @@ def release_idle_scope_connections() -> int:
     released = 0
     for key, entry in tuple(scope.entries.items()):
         if not entry.in_use:
-            _discard_entry(scope, key)
+            _park_entry(scope, key)
             released += 1
     return released
+
+
+# LLM: S3-11a：闲置项（归还时已回滚、关游标、核过身份）可停放的交回跨线程停放栈，别的线程等待期间就能借用；
+#   不可停放的照旧物理关闭。普通关闭错误沿 _close_connection 的语义忽略，中断照常上抛。
+# 函数用途: 从作用域摘下一条闲置项并停放或关闭。
+def _park_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tuple]) -> None:
+    entry = scope.entries.pop(key)
+    mark_runtime_connection_idle(entry.conn, True)
+    try:
+        park_runtime_connection(entry.conn)
+    except Exception:  # noqa: BLE001 清理失败不得阻止其它连接回收
+        pass
 
 
 def _retire_stale_entries(scope: _ConnectionScope) -> None:
@@ -301,11 +320,14 @@ def _release_entry(scope: _ConnectionScope, key: tuple[int, int, Path, bool | tu
 
 
 # LLM: 只由创建者清理；先永久关闭scope并摘除全部登记，再记首个BaseException继续关闭，使未归还lease也立刻过期且不提交。
+#   S3-11a：已归还的闲置项改为停放（不可停放的由 park_runtime_connection 照旧物理关闭）；在用项与溢出短连接仍关闭。
 # 函数用途: 请求结束时回收本次所有连接，包括在其它线程结束租期但尚未关闭的短连接。
 def _close_scope(scope: _ConnectionScope) -> None:
     if not _scope_owned(scope):
         return
     scope.closed = True
+    # S3-11a：已归还的闲置项可停放给别的线程复用；仍在借出的项与溢出短连接照旧物理关闭（租期已随 closed 失效）。
+    idle = {id(entry.conn) for entry in scope.entries.values() if not entry.in_use}
     connections = tuple(entry.conn for entry in scope.entries.values()) + tuple(scope.uncached.values())
     scope.entries.clear()
     scope.uncached.clear()
@@ -313,7 +335,10 @@ def _close_scope(scope: _ConnectionScope) -> None:
     for conn in connections:
         try:
             mark_runtime_connection_idle(conn, True)
-            close_runtime_connection(conn)
+            if id(conn) in idle:
+                park_runtime_connection(conn)
+            else:
+                close_runtime_connection(conn)
         except BaseException as exc:
             first_error = exc if first_error is None else first_error
     if first_error is not None:
@@ -407,13 +432,17 @@ def _leased_connection(conn: sqlite3.Connection, scope: _ConnectionScope) -> Ite
 
 
 # LLM: 非创建者不摘原线程登记、不维护SQLite；归还租期已失效，物理回收留给创建者退出scope。原线程先摘后关避免重复回收。
-# 函数用途: 原线程立即关闭正常归还的非缓存连接，异地归还保持创建者的回收记录。
-def _release_uncached_connection(scope: _ConnectionScope, conn: sqlite3.Connection) -> None:
+#   S3-11a：park 为真（借用正常结束）时可停放的连接交回停放栈，否则物理关闭。
+# 函数用途: 原线程立即关闭或停放正常归还的非缓存连接，异地归还保持创建者的回收记录。
+def _release_uncached_connection(scope: _ConnectionScope, conn: sqlite3.Connection, *, park: bool = False) -> None:
     if not _scope_owned(scope):
         return
     if scope.uncached.pop(id(conn), None) is not None:
         mark_runtime_connection_idle(conn, True)
-        close_runtime_connection(conn)
+        if park:
+            park_runtime_connection(conn)
+        else:
+            close_runtime_connection(conn)
 
 
 # LLM: 嵌套/溢出不是缓存但仍归创建者scope管理；交租期前登记强引用，异地只失效访问层，关闭中断不覆盖原异常。
@@ -430,7 +459,8 @@ def _uncached_scope_connection(scope: _ConnectionScope, connect: Callable[[], sq
         body_error = exc
         raise
     finally:
-        _cleanup_preserving_error(lambda: _release_uncached_connection(scope, conn), body_error)
+        # S3-11a：正常结束的溢出借用可停放（停放前照样复位与核对），异常结束一律物理关闭。
+        _cleanup_preserving_error(lambda: _release_uncached_connection(scope, conn, park=body_error is None), body_error)
 
 
 # LLM: 启用时缓存和溢出连接都包租期，缓存归还先失效且不覆盖业务异常，默认关闭短连接不改变。
@@ -453,6 +483,9 @@ def _scope_connection(scope: _ConnectionScope, key: tuple[int, int, Path, bool |
         _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
 
 
+# LLM: 头探针只在这次物理打开里做一次（S3-2）；S3-11a 的可停放打开只由 _SHAREABLE_OPEN 指明同一路径时生效，
+#   预算直连（budgeted=True）从不可停放。打开失败照旧关闭并把未关连接挂在异常上。
+# 函数用途: 打开投影库连接并在任何 SQL 之前核对文件头。
 def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False, reusable=False):
     """只在原连接FD借读固定格式头；任何SQL前识别NOTADB，不让SQLite先改SHM。
 
@@ -469,10 +502,14 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     # S3-10e：本线程有自有作用域时用可跟踪游标的连接类，归还后才能留在作用域里复用（原先一律标准库连接，
     #   作用域归还时总被丢弃，每次读写投影都新开一次、再借读一次库头）；无作用域时仍是标准库连接。
     # S3-10h：只对声明 reusable 的开启方这样做，其余开启方仍用标准库连接（见上）。
-    factory = sqlite_connection_factory() if reusable else sqlite3.Connection
+    # S3-11a：可停放打开（只对 _shared_connector 指明的这一路径）用可跟踪游标且允许异线程独占借用；借出由停放栈保证独占。
+    shareable = not budgeted and _SHAREABLE_OPEN.get() == Path(os.path.abspath(path))
+    factory = (TrackedSQLiteConnection if shareable
+               else sqlite_connection_factory() if reusable else sqlite3.Connection)
+    options = {'check_same_thread': False} if shareable else {}
     near = lowest_free_descriptor()
     conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout, factory=factory) if budgeted
-            else sqlite3.connect(address, uri=True, timeout=timeout, factory=factory))
+            else sqlite3.connect(address, uri=True, timeout=timeout, factory=factory, **options))
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -490,6 +527,8 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
                 error.sqlite_errorcode = sqlite3.SQLITE_NOTADB
                 error.sqlite_errorname = 'SQLITE_NOTADB'
                 raise error
+        if shareable:
+            conn._cross_thread_shareable = True
         return conn
     except BaseException as error:
         try:
@@ -500,14 +539,19 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
         raise
 
 
+# LLM: 结构错误只对可重建写投影在 yield 之前恢复重试一次；shared（S3-11a）只改变物理连接的去向（停放复用），
+#   不改变准入、代次门与错误分型。
+# 函数用途: 在代次门与作用域缓存之下借用一条投影/运行库连接。
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                      *, rebuild_projection=False, admission_wait_seconds=None) -> Iterator[sqlite3.Connection]:
+                      *, rebuild_projection=False, admission_wait_seconds=None, shared=None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
     S3 复审 D-P1-6：admission_wait_seconds 是新开连接时容量准入的等待上限，调用方按自己给 SQLite 的忙等上限传
     （timeout=0 的非阻塞打开传 0）；不传时沿用 guarded_runtime_connect 的默认上限。
+    S3-11a：shared 是开启方标签（常量）。给出时物理连接归还后停放到跨线程停放栈，按 (库, 只读与否, 标签) 复用；
+    只给每次借用的事务/PRAGMA 都在借用处设置、且工厂超时固定的开启方使用。
     """
     if (not read_only and runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
             and not runtime_db_exclusive_owned(path)):
@@ -533,8 +577,55 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
                 deferred.sqlite_recovery = report
                 raise deferred from error
             return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
-    with scoped_guarded_connection(path, read_only, guarded_connect) as conn:
+    with scoped_guarded_connection(path, read_only, guarded_connect, shared=shared) as conn:
         yield conn
+
+
+# LLM: S3-11a：先借停放栈里同键的连接（借出时已核身份与代次，不再探库头）；没有才在 shareable 标记下调用原工厂新开，
+#   开好后绑定可停放事实。工厂不经 connect_projection_sqlite（连接不是 shareable）时，连接照旧线程私有、归还即关闭。
+# 函数用途: 返回"先复用、后新开"的连接工厂，作用域与短连接路径共用。
+def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection]) -> Callable[[], sqlite3.Connection]:
+    key = (path, read_only, tag)
+
+    def shared_connect() -> sqlite3.Connection:
+        conn = checkout_parked_runtime_connection(key)
+        if conn is not None:
+            return conn
+        token = _SHAREABLE_OPEN.set(path)
+        try:
+            conn = connect()
+        finally:
+            _SHAREABLE_OPEN.reset(token)
+        if getattr(conn, "_cross_thread_shareable", False):
+            mark_runtime_connection_shareable(conn, key)
+        return conn
+
+    return shared_connect
+
+
+# LLM: S3-11a：无作用域时的可停放借用。借用者只拿到租期访问层，归还后旧引用立即失效（异线程、异进程也拒绝）；
+#   正常结束先失效租期再停放（复位、核对失败即物理关闭），异常结束一律物理关闭，清理不覆盖原异常。
+# 函数用途: 借出一条可跨线程复用的连接，结束时停放或关闭。
+@contextmanager
+def _shared_short_connection(connect: Callable[[], sqlite3.Connection]) -> Iterator[SQLiteConnectionLease]:
+    conn = connect()
+    owner, pid = threading.current_thread(), os.getpid()
+    lease = SQLiteConnectionLease(conn, lambda: threading.current_thread() is owner and os.getpid() == pid)
+    original = None
+    try:
+        yield lease
+    except BaseException as error:
+        original = error
+        raise
+    finally:
+        def finish() -> None:
+            lease._invalidate()
+            mark_runtime_connection_idle(conn, True)
+            if original is None:
+                park_runtime_connection(conn)
+            else:
+                close_runtime_connection(conn)
+        _cleanup_preserving_error(finish, original)
 
 
 # 已登记的工厂在初始化前持门；缓存命中复用同一物理连接，不再重入锁。
@@ -551,17 +642,27 @@ def scoped_projection_read(path, connect, *, generation):
         yield conn
 
 
+# LLM: 恢复意图优先：有意图时先退役本线程闲置连接与该库全部停放连接再拒绝；shared 给出时作用域未命中与无作用域
+#   借用都先查停放栈（S3-11a）。结构错误照旧登记恢复意图。
+# 函数用途: 为已有代次门的工厂选择作用域缓存、停放复用或短连接。
 @contextmanager
-def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection]) -> Iterator[sqlite3.Connection]:
-    """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理。"""
+def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
+                              *, shared=None) -> Iterator[sqlite3.Connection]:
+    """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 见 scoped_connection（S3-11a）。"""
     if runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")
     try:
         scope = _SQLITE_ACTIVE_SCOPE.get()
+        if shared is not None:
+            connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect)
         if scope is not None and _scope_owned(scope):
             key = scope.pid, scope.thread_id, Path(os.path.abspath(path)), read_only
             with _scope_connection(scope, key, connect) as conn:
+                yield conn
+            return
+        if shared is not None:
+            with _shared_short_connection(connect) as conn:
                 yield conn
             return
         with _short_connection(connect) as conn:

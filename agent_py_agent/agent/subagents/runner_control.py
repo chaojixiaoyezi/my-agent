@@ -5,24 +5,27 @@ from __future__ import annotations
 
 # LLM: 只把明确取消、UNKNOWN、废弃、代次替换或显式暂停/待生效控制当原轮失效；自然完成/失败不在正常结果提交途中制造中断。
 # 查询错误由调用方保留，不能把暂时读失败当取消；空身份的 dry run 不受此入口控制。
+# S3-11a-cw：两次 runtime.db 读在同一连接作用域里共用一条物理连接（心跳每拍原先各新开一次）；作用域不跨等待、不持事务。
 # 函数用途: 从唯一状态源判断原 runner 是否应停止，无写入、信号或新执行副作用。
 def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> bool:
+    from ..io.sqlite_scope import sqlite_connection_reuse
     from .task_control import task_control_blocks_execution
 
     if not attempt_id:
         return False
     repo = manager.runtime_db
     if repo is not None:
-        row = repo.agent_run_for_run_id(run_id)
-        if row is None:
-            raise RuntimeError("runner 原执行权记录不可读")
-        if str(row["current_attempt_id"] or "") != attempt_id:
-            return True
-        attempt = repo.get_attempt(attempt_id)
-        if attempt is None:
-            raise RuntimeError("runner 原执行轮不可读")
-        if attempt["status"] in {"cancelled", "unknown", "abandoned"}:
-            return True
+        with sqlite_connection_reuse():
+            row = repo.agent_run_for_run_id(run_id)
+            if row is None:
+                raise RuntimeError("runner 原执行权记录不可读")
+            if str(row["current_attempt_id"] or "") != attempt_id:
+                return True
+            attempt = repo.get_attempt(attempt_id)
+            if attempt is None:
+                raise RuntimeError("runner 原执行轮不可读")
+            if attempt["status"] in {"cancelled", "unknown", "abandoned"}:
+                return True
     task = manager.load(run_id)
     from .capability_updates import observe_capability_updates
     observe_capability_updates(manager, task)

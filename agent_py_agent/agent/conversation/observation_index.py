@@ -190,8 +190,9 @@ class ObservationIndex:
             os.chmod(self.path, 0o600, follow_symlinks=False)
             for suffix in ("-wal", "-shm", "-journal"):
                 _identity(Path(str(self.path) + suffix))
-            with scoped_connection(self.path, False, self._open,
-                                   rebuild_projection=self._projection_rebuild_proof) as conn:
+            # S3-11a：写事务在借用处开启、工厂超时固定；按类区分开启方，物理连接可跨线程停放复用。
+            with scoped_connection(self.path, False, self._open, rebuild_projection=self._projection_rebuild_proof,
+                                   shared=(type(self).__qualname__, "write")) as conn:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     yield conn

@@ -326,6 +326,8 @@ class UsageIndex(ObservationIndex):
             raise DataCorruptionError("model usage indexed row identity mismatch")
         return event
 
+    # LLM: query_only、temp_store 与读事务都在借用处设置，工厂超时固定为 0；S3-11a 停放复用的只读连接与新开等价。
+    # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
     @contextmanager
     def _range_connection(self):
         """只读时间索引定位后核原行；坏/未完成投影明确unknown，绝不读全历史兜底。"""
@@ -348,7 +350,7 @@ class UsageIndex(ObservationIndex):
                     object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
                     object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
                 raise
-        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0) as conn:
+        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0, shared="usage_index.read") as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')
