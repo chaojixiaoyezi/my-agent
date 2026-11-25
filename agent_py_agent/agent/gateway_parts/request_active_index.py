@@ -1,0 +1,459 @@
+"""S5-1：按 owner 分片的活动请求索引与覆盖前沿。
+
+权威仍是 requests/pending、processing、terminal 下的原 JSON。本索引只回答“哪些请求名可能属于这个 owner”，
+状态读路径据此逐个核读本 owner 自己的原文件，不再扫描全机目录、不读别人的正文。表与就绪索引同库
+（request-ready.sqlite3），入队的登记与确认复用就绪索引已有的两次写事务，不新增提交。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from contextvars import Context
+from dataclasses import dataclass
+from pathlib import Path
+
+from .recovery_pending_index import (
+    ProjectionReadUnavailableError,
+    directory_page,
+    private_projection_connection,
+    projection_file_stamp,
+    projection_key,
+)
+
+_log = logging.getLogger(__name__)
+_RETRYABLE = (OSError, ValueError, sqlite3.Error)
+_READ_FAILURES = (OSError, ValueError, RuntimeError, sqlite3.Error, ProjectionReadUnavailableError)
+_TABLES = ("active_members", "active_frontiers", "active_intents", "active_coverage")
+_FOLDERS = ("pending", "processing")
+# 后台重建每步最多转换的未决意图、清理核对的成员、以及触发停页的未登记正文读数（个）；与就绪索引分页一致。
+_ACTIVE_INDEX_PAGE_ENTRIES_COUNT = 128
+# 重建每步每轮最多翻的目录名字页数（页）；名字遍历不读正文，已是成员的 .json 也不读。
+_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT = 16
+# 无热文件、无终态、无未决意图的孤儿成员（写入失败或终态已封存的遗留）保留多久才清理（秒）；远长于写者的锁内窗口。
+_ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS = 3600.0
+# 读路径可以协助推进一步重建的缺口（索引缺失、本进程启动核对未完成）；前沿缺口与不可读只交后台。
+ACTIVE_INDEX_ASSISTABLE_GAPS = frozenset({"STATUS_ACTIVE_INDEX_MISSING", "STATUS_ACTIVE_INDEX_REBUILDING"})
+_STATE_LOCK = threading.Lock()
+# 本进程各库的启动全量核对进度与后台线程；进程重启必须重新核对一轮，读者才认覆盖。
+_PASSES: dict[str, _Pass] = {}
+_LANES: dict[str, threading.Thread] = {}
+_LANES_AGAIN: set[str] = set()
+
+
+# 类用途: 记录本进程对一个库的启动核对游标（代次、目录序号、目录游标）与成员清理游标。
+class _Pass:
+    __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock")
+
+    def __init__(self) -> None:
+        self.generation, self.folder, self.cookie, self.done, self.clean_after = "", 0, "", False, ""
+        self.step_lock = threading.Lock()
+
+
+# 类用途: 一次只读快照得到的分片成员名、各分片提交前沿与缺口诊断码（空串表示已覆盖）。
+@dataclass(frozen=True)
+class ActiveShardRead:
+    names: tuple[str, ...]
+    committed: tuple[int, ...]
+    gap: str = ""
+
+
+# LLM: 只拼路径，不建库；与就绪索引共用同一个文件，库锁与提交也共用。
+# 函数用途: 活动索引与就绪索引同库，按待派发目录求库路径。
+def _database(inbox: Path) -> Path:
+    from .request_ready_index import _database as ready_database
+
+    return ready_database(inbox)
+
+
+# LLM: 状态只在本进程内有效；键是库路径字面，不同拼写各算一份（只会多核对一轮，不会误判覆盖）。
+# 函数用途: 取得（必要时登记）本进程对该库的启动核对状态。
+def _pass_state(db_path: Path) -> _Pass:
+    with _STATE_LOCK:
+        return _PASSES.setdefault(str(db_path), _Pass())
+
+
+# LLM: 分片键必须是状态范围匹配的“粗化”：凡 _stop_request_owner_matches(payload, scope) 为真的记录，
+#   其分片一定在 status_scope_shards(scope) 之内。冻结 owner 按 owner 三元组；旧记录按状态匹配同口径的用户字段
+#   （user_id → canonical_user_id → channel_user_id → metadata.user_id）。正文缺失或 owner 绑定损坏的记录
+#   永远匹配不到任何会话，落到不会被状态读取的分片。
+# 函数用途: 由请求正文求它所属的 owner 分片键。
+def active_request_shard(payload: dict) -> str:
+    from ..runtime_errors import DataCorruptionError
+    from .request_owner_binding import frozen_request_owner
+
+    if not isinstance(payload, dict) or not payload:
+        return "unreadable:"
+    try:
+        owner = frozen_request_owner(payload)
+    except DataCorruptionError:
+        return "corrupt:"
+    if owner is not None:
+        return _owner_shard(owner)
+    conversation = payload.get("conversation")
+    conversation = conversation if isinstance(conversation, dict) else {}
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    user = str(payload.get("user_id") or conversation.get("canonical_user_id")
+               or conversation.get("channel_user_id") or metadata.get("user_id") or "").strip()
+    return "user:" + user
+
+
+# LLM: 必须与 frozen_request_owner 的三元组同序同值，写者与读者两边都只经这里拼键。
+# 函数用途: owner 身份的分片键（provider、owner_kind、owner_id 三元组）。
+def _owner_shard(owner) -> str:
+    return "owner:" + json.dumps([owner.provider, owner.owner_kind, owner.owner_id],
+                                 ensure_ascii=False, separators=(",", ":"))
+
+
+# LLM: 会话范围没有用户编号时旧记录可匹配任意用户，无法分片，返回 None，由调用方按缺口处理（绝不判空闲）。
+# 函数用途: 求一个状态会话范围需要读取的分片键：冻结 owner 分片与旧记录用户分片。
+def status_scope_shards(scope) -> tuple[str, ...] | None:
+    if not scope.user_id:
+        return None
+    owner = getattr(scope, "resolved_owner", None)
+    return ((_owner_shard(owner),) if owner is not None else ()) + ("user:" + scope.user_id,)
+
+
+# LLM: 只查 sqlite_master，读写连接都可用；表不齐由调用方按缺失处理。
+# 函数用途: 列出库里已存在的活动索引表名。
+def _present_tables(db: sqlite3.Connection) -> set[str]:
+    placeholders = ",".join("?" for _ in _TABLES)
+    return {name for name, in db.execute(
+        f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})", _TABLES)}
+
+
+# LLM: 四张表成组出现；缺任何一张（库被删、表被清）都整组重建，覆盖标记归零并换新代次，读者据此回到未覆盖。
+# 函数用途: 在调用方已打开的写连接里确保活动索引表存在，返回当前代次。
+def _active_schema(db: sqlite3.Connection) -> str:
+    present = _present_tables(db)
+    if len(present) == len(_TABLES):
+        row = db.execute("SELECT generation FROM active_coverage WHERE id=1").fetchone()
+        if row is not None:
+            return row[0]
+    for name in sorted(present):
+        db.execute(f"DROP TABLE {name}")
+    db.execute("CREATE TABLE active_members(name TEXT PRIMARY KEY, shard TEXT NOT NULL, added_at REAL NOT NULL)")
+    db.execute("CREATE INDEX active_members_shard ON active_members(shard, name)")
+    db.execute("""CREATE TABLE active_frontiers(shard TEXT PRIMARY KEY,
+                  committed INTEGER NOT NULL, applied INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE active_intents(shard TEXT NOT NULL, seq INTEGER NOT NULL, name TEXT NOT NULL,
+                  PRIMARY KEY(shard, seq))""")
+    db.execute("CREATE INDEX active_intents_name ON active_intents(name)")
+    db.execute("""CREATE TABLE active_coverage(id INTEGER PRIMARY KEY CHECK(id=1),
+                  complete INTEGER NOT NULL, generation TEXT NOT NULL)""")
+    generation = uuid.uuid4().hex
+    db.execute("INSERT INTO active_coverage VALUES(1, 0, ?)", (generation,))
+    return generation
+
+
+# LLM: 本模块可能先于就绪索引建库（重建、直接新建 processing 记录），必须先按就绪索引自己的口径建好它的表，
+#   否则就绪维护车道的只读快路径会撞上缺表。
+# 函数用途: 在新开的写连接上确保就绪索引与活动索引两组表都存在，返回活动索引代次。
+def _ensure_schemas(db: sqlite3.Connection) -> str:
+    from .request_ready_index import _initialize
+
+    _initialize(db)
+    return _active_schema(db)
+
+
+# LLM: 必须在调用方的写事务里执行，与该事务的其余登记一同提交或一同回滚。
+# 函数用途: 规范提交前沿 +1 并返回新序号（每个分片一行，不存在全局计数器）。
+def _next_seq(db: sqlite3.Connection, shard: str) -> int:
+    db.execute("INSERT INTO active_frontiers VALUES(?, 0, 0) ON CONFLICT(shard) DO NOTHING", (shard,))
+    db.execute("UPDATE active_frontiers SET committed=committed+1 WHERE shard=?", (shard,))
+    return db.execute("SELECT committed FROM active_frontiers WHERE shard=?", (shard,)).fetchone()[0]
+
+
+# LLM: 乱序应用也只推进连续前缀；在删除或新增意图的同一事务里调用。
+# 函数用途: 把已应用前沿推进到最早未决意图之前的连续前缀；没有未决意图时等于提交前沿。
+def _advance(db: sqlite3.Connection, shard: str) -> None:
+    db.execute("""UPDATE active_frontiers SET applied=COALESCE(
+        (SELECT MIN(seq) FROM active_intents WHERE shard=?) - 1, committed) WHERE shard=?""", (shard, shard))
+
+
+# LLM: 成员只增不减（删除只走 _forget_finished 的终态/孤儿证明）；新加入或换分片时推进该分片前沿，
+#   读者核读前后比对提交前沿，借此看见核读期间新加入的名字。
+# 函数用途: 把请求名并入 owner 分片成员。
+def _adopt(db: sqlite3.Connection, name: str, shard: str) -> None:
+    row = db.execute("SELECT shard FROM active_members WHERE name=?", (name,)).fetchone()
+    if row is not None and row[0] == shard:
+        return
+    db.execute("""INSERT INTO active_members VALUES(?,?,?)
+        ON CONFLICT(name) DO UPDATE SET shard=excluded.shard, added_at=excluded.added_at""",
+               (name, shard, time.time()))
+    _next_seq(db, shard)
+    _advance(db, shard)
+
+
+# LLM: 必须在 canonical 写入之前、与就绪索引脏登记同一写事务提交；提交失败时原写入不得进行（调用方原样上抛）。
+#   意图行即“规范提交前沿已推进、投影尚未应用”的持久证据：写者崩溃或确认失败时它留下来，读者见缺口不判空闲。
+# 函数用途: 为一次可能让请求名加入 owner 分片的写入登记意图，返回 (分片, 序号)。
+def register_active_intent(db: sqlite3.Connection, path: Path, payload: dict) -> tuple[str, int]:
+    _active_schema(db)
+    shard = active_request_shard(payload)
+    seq = _next_seq(db, shard)
+    db.execute("INSERT INTO active_intents VALUES(?,?,?)", (shard, seq, path.name))
+    return shard, seq
+
+
+# LLM: 原写入之后调用；只删本写者自己的意图（别的写者的意图保留），并无条件并入成员（超集安全，读者逐个核原文件）。
+#   表若在两次事务之间丢失则按新代次重建，成员照常写入，覆盖由重建决定。
+# 函数用途: 应用一次已登记的写入：删除本意图、并入成员、推进已应用前沿。
+def resolve_active_intent(db: sqlite3.Connection, path: Path, intent: tuple[str, int], payload: dict) -> None:
+    _active_schema(db)
+    shard, seq = intent
+    db.execute("DELETE FROM active_intents WHERE shard=? AND seq=?", (shard, seq))
+    _adopt(db, path.name, active_request_shard(payload))
+    _advance(db, shard)
+
+
+# LLM: 就绪索引每发布一行（含维护车道发现的外部投递）都同事务调用：外部投递在派发方能看见它的同一时刻
+#   成为该 owner 的规范成员；派发方看不见之前，它对任何会话都不算已受理。
+# 函数用途: 把就绪索引刚发布的请求名并入 owner 分片。
+def adopt_active_request(db: sqlite3.Connection, path: Path, payload: dict) -> None:
+    _active_schema(db)
+    _adopt(db, path.name, active_request_shard(payload))
+
+
+# LLM: 只拦 requests/processing/*.json 的“新建”写（原文件不存在，调用方持该文件的 JSON 锁）；更新沿既有成员资格，
+#   不新增事务。登记失败原样上抛、原写入不进行；确认失败留下意图并唤醒后台重建。
+# 函数用途: 为直接新建 processing 记录的写入登记并应用活动索引意图。
+@contextmanager
+def processing_active_change(path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None):
+    if (path.suffix != ".json" or path.parent.name != "processing" or path.parent.parent.name != "requests"
+            or not isinstance(payload, dict) or projection_file_stamp(path) != "missing"):
+        yield
+        return
+    inbox = path.parent.with_name("pending")
+    with private_projection_connection(_database(inbox), blocking=blocking, deadline=deadline) as db:
+        _ensure_schemas(db)
+        intent = register_active_intent(db, path, payload)
+    yield
+    try:
+        with private_projection_connection(_database(inbox), blocking=blocking, deadline=deadline) as db:
+            resolve_active_intent(db, path, intent, payload)
+    except _RETRYABLE:
+        _log.debug("Gateway active index confirmation deferred for %s", path.name, exc_info=True)
+        wake_active_index(inbox)
+
+
+# LLM: 在写事务内调用；删除前复核热文件都不在、无未决意图，且（终态在 或 成员已超孤儿时限）。
+#   写者的意图先于 canonical 写入提交，所以“无未决意图”保证没有已登记写者正要重新建出这个名字。
+# 函数用途: 已结束请求移出 owner 成员，返回是否删除。
+def _forget_finished(db: sqlite3.Connection, inbox: Path, name: str, *, now: float) -> bool:
+    row = db.execute("SELECT added_at FROM active_members WHERE name=?", (name,)).fetchone()
+    if row is None:
+        return False
+    if any(projection_file_stamp(inbox.parent / folder / name) != "missing" for folder in _FOLDERS):
+        return False
+    finished = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+    if not finished and now - float(row[0]) < _ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS:
+        return False
+    return bool(db.execute("""DELETE FROM active_members WHERE name=?
+        AND NOT EXISTS (SELECT 1 FROM active_intents WHERE name=?)""", (name, name)).rowcount)
+
+
+# LLM: 尽力而为：库不存在就不建库；非阻塞取写锁，忙或出错留给后台清理。
+# 函数用途: 终态提交移除热文件后，把已结束请求从 owner 成员里摘掉，保持读路径 O(在途条目)。
+def forget_finished_active_request(inbox: Path, name: str) -> None:
+    db_path = _database(inbox)
+    try:
+        if not db_path.exists():
+            return
+        with private_projection_connection(db_path, blocking=False) as db:
+            if len(_present_tables(db)) == len(_TABLES):
+                _forget_finished(db, inbox, name, now=time.time())
+    except _RETRYABLE:
+        _log.debug("Gateway active index cleanup deferred for %s", name, exc_info=True)
+
+
+# LLM: 一次只读快照内依次核：表齐全、覆盖完成且该代次已被本进程启动核对过、每个分片提交前沿等于已应用前沿，
+#   才返回成员名；否则只给缺口码。只读这些分片的索引行，不读任何请求正文。
+# 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
+def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int) -> ActiveShardRead:
+    placeholders = ",".join("?" for _ in shards)
+    db_path = _database(inbox)
+    try:
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+            if len(_present_tables(db)) != len(_TABLES):
+                return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
+            complete, generation = db.execute(
+                "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
+            state = _pass_state(db_path)
+            if not complete or not state.done or state.generation != generation:
+                return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
+            frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
+                f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
+            committed = tuple(frontiers.get(shard, (0, 0))[0] for shard in shards)
+            if any(done != applied for done, applied in frontiers.values()):
+                return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
+            names = tuple(name for name, in db.execute(
+                f"SELECT name FROM active_members WHERE shard IN ({placeholders}) ORDER BY name LIMIT ?",
+                (*shards, limit + 1)))
+    except _READ_FAILURES as error:
+        return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING" if _database_missing(error, db_path)
+                               else "STATUS_ACTIVE_INDEX_UNREADABLE")
+    return ActiveShardRead(names, committed)
+
+
+# LLM: 只有“库不存在”才算缺失（可协助重建）；其余打开失败一律按不可读处理，绝不判空闲。
+# 函数用途: 判断只读打开失败是否只是库文件不存在（异常口径同 waiting_history_page，另直接核库路径）。
+def _database_missing(error: BaseException, db_path: Path) -> bool:
+    return (isinstance(error, FileNotFoundError)
+            or getattr(error, "reason", "") == "projection_file_missing"
+            or isinstance(error.__cause__, FileNotFoundError)
+            or projection_file_stamp(db_path) == "missing")
+
+
+# LLM: 只读、非阻塞；返回 None 时调用方必须当作前沿已变（不能当作未变）。
+# 函数用途: 复读若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
+def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[int, ...] | None:
+    placeholders = ",".join("?" for _ in shards)
+    try:
+        with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+            frontiers = dict(db.execute(
+                f"SELECT shard, committed FROM active_frontiers WHERE shard IN ({placeholders})", shards).fetchall())
+    except _READ_FAILURES:
+        return None
+    return tuple(frontiers.get(shard, 0) for shard in shards)
+
+
+# LLM: 只认能作投影键的 .json 名；锁、分块、临时文件与子目录名一律不是候选。
+# 函数用途: 判断目录项名能否作为请求投影键。
+def _valid_leaf(name: str) -> bool:
+    try:
+        projection_key(name)
+    except ValueError:
+        return False
+    return name.endswith(".json")
+
+
+# LLM: 读阶段不持库写锁：按目录游标翻名字页，已是成员的不读正文，未登记的 .json 读正文求分片；锁忙的正文本步不推进
+#   游标（下一步重读）。单步最多 _ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT 页，未登记读数到一页即停在页尾。
+# 函数用途: 推进本进程启动核对的一段，返回 (新目录序号, 新游标, 是否到尾, {名字: 分片})。
+def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, str, bool, dict[str, str]]:
+    from .io import read_json_snapshot
+
+    folder, cookie = state.folder, state.cookie
+    observed: dict[str, str] = {}
+    with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+        for _page in range(_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT):
+            directory = inbox.parent / _FOLDERS[folder]
+            try:
+                names, next_cookie, eof = directory_page(directory, cookie)
+            except FileNotFoundError:
+                names, next_cookie, eof = (), "", True
+            candidates = tuple(name for name in names if _valid_leaf(name))
+            members = set()
+            if candidates:
+                placeholders = ",".join("?" for _ in candidates)
+                members = {name for name, in db.execute(
+                    f"SELECT name FROM active_members WHERE name IN ({placeholders})", candidates)}
+            page_observed = {}
+            for name in candidates:
+                if name in members:
+                    continue
+                report = read_json_snapshot(directory / name, context="gateway.active_index.rebuild",
+                                            trusted_root=inbox.parent.parent)
+                if report.lock_busy:
+                    return folder, cookie, False, observed
+                if report.load_error is None and not report.payload:
+                    continue  # 已被移走或删除
+                page_observed[name] = active_request_shard(report.payload if report.load_error is None else {})
+            observed.update(page_observed)
+            cookie = next_cookie
+            if eof:
+                if folder + 1 == len(_FOLDERS):
+                    return folder, "", True, observed
+                folder, cookie = folder + 1, ""
+            if len(observed) >= _ACTIVE_INDEX_PAGE_ENTRIES_COUNT:
+                break
+    return folder, cookie, False, observed
+
+
+# LLM: 每步有界：至多转一页未决意图为成员（超集安全，无须判断写者是否仍在途）、推进一段启动核对、清理一页已结束成员；
+#   写入合成一个非阻塞写事务，代次变化（表被重建）时本步作废、下一步从头核对。覆盖完成按代次 CAS 落库，
+#   并只在本进程完成一整轮后才让读者认覆盖。wait=False 时步锁被占直接返回 True。
+# 函数用途: 执行一步活动索引重建/修复，返回是否还有剩余工作。
+def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
+    db_path = _database(inbox)
+    state = _pass_state(db_path)
+    if not state.step_lock.acquire(blocking=wait):
+        return True
+    try:
+        now = time.time()
+        with private_projection_connection(db_path, blocking=False) as db:
+            generation = _ensure_schemas(db)
+            intents = db.execute("SELECT shard, seq, name FROM active_intents ORDER BY shard, seq LIMIT ?",
+                                 (_ACTIVE_INDEX_PAGE_ENTRIES_COUNT,)).fetchall()
+            cleanup = [name for name, in db.execute(
+                "SELECT name FROM active_members WHERE name>? ORDER BY name LIMIT ?",
+                (state.clean_after, _ACTIVE_INDEX_PAGE_ENTRIES_COUNT))]
+        if state.generation != generation:
+            state.generation, state.folder, state.cookie, state.done = generation, 0, "", False
+        folder, cookie, eof, observed = (state.folder, state.cookie, True, {}) if state.done else (
+            _scan_unregistered(inbox, db_path, state))
+        with private_projection_connection(db_path, blocking=False) as db:
+            if _active_schema(db) != generation:
+                return True
+            for shard, seq, name in intents:
+                if db.execute("DELETE FROM active_intents WHERE shard=? AND seq=?", (shard, seq)).rowcount:
+                    _adopt(db, name, shard)
+                    _advance(db, shard)
+            for name, shard in observed.items():
+                _adopt(db, name, shard)
+            for name in cleanup:
+                _forget_finished(db, inbox, name, now=now)
+            if eof and not state.done:
+                db.execute("UPDATE active_coverage SET complete=1 WHERE id=1 AND generation=?", (generation,))
+        progressed = bool(intents or observed or cleanup or (folder, cookie) != (state.folder, state.cookie)
+                          or (eof and not state.done))
+        state.folder, state.cookie = folder, cookie
+        state.done = state.done or eof
+        state.clean_after = cleanup[-1] if len(cleanup) == _ACTIVE_INDEX_PAGE_ENTRIES_COUNT else ""
+        more = len(intents) == _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or not state.done or bool(state.clean_after)
+        return more and progressed
+    finally:
+        state.step_lock.release()
+
+
+# LLM: 每个库本进程至多一条后台线程；线程在空 Context 中运行、做完即退出，不常驻空转；唤醒只置标记或起线程。
+#   出错（库忙、损坏）时线程退出，下一次缺口读再唤醒；读者在此期间一律得到缺口码。
+# 函数用途: 唤醒（必要时启动）该待派发目录对应的活动索引后台分页重建。
+def wake_active_index(inbox: Path) -> None:
+    key = str(inbox)
+    with _STATE_LOCK:
+        running = _LANES.get(key)
+        if running is not None and running.is_alive():
+            _LANES_AGAIN.add(key)
+            return
+        thread = threading.Thread(target=Context().run, args=(_run_lane, Path(inbox)),
+                                  name="gateway-active-index", daemon=True)
+        _LANES[key] = thread
+    thread.start()
+
+
+# LLM: 出错即退出，不重试、不睡眠；退出前在锁内复核是否有新唤醒，避免丢唤醒。
+# 函数用途: 后台线程主体：连续执行有界步直到无剩余工作且没有新的唤醒。
+def _run_lane(inbox: Path) -> None:
+    key = str(inbox)
+    while True:
+        try:
+            more = reconcile_active_slice(inbox, wait=True)
+        except _READ_FAILURES:
+            _log.debug("Gateway active index rebuild deferred for %s", inbox, exc_info=True)
+            more = False
+        if more:
+            continue
+        with _STATE_LOCK:
+            if key not in _LANES_AGAIN:
+                if _LANES.get(key) is threading.current_thread():
+                    _LANES.pop(key, None)
+                return
+            _LANES_AGAIN.discard(key)

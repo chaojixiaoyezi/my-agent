@@ -66,11 +66,20 @@ def test_non_json_entries_do_not_consume_the_candidate_cap(spool):
 
 
 def test_more_candidates_than_the_cap_stay_fail_closed_with_a_gap_code(spool):
-    paths, folder, status, source, root = spool
-    _foreign(folder, _CAP + 1, status)
+    paths, folder, status, _source, root = spool
+    # S5-1：判空只读本 owner 分片，别人的在途记录超过上限也不再使本会话变成未知。
+    for index in range(_CAP + 1):
+        write_json_file_atomic(folder / f"foreign-{index:04d}.json",
+                               _record(f"foreign-{index:04d}", f"bob-{index}", "session", status=status))
+    result, coverage = _snapshot(paths, root)
+    assert result["ok"] is True and result["task_status"]["state"] == "idle", result
+    # 本会话自己的候选超过上限仍 fail-closed，并给出分片截断缺口码。
+    for index in range(_CAP + 1):
+        write_json_file_atomic(folder / f"own-{index:04d}.json",
+                               _record(f"own-{index:04d}", "alice", "other-session", status=status))
     result, coverage = _snapshot(paths, root)
     assert coverage == "unknown" and result["error_code"] == "CONVERSATION_STATUS_COVERAGE_UNKNOWN", result
-    assert result["coverage_gaps"] == [f"STATUS_{source}_CANDIDATES_TRUNCATED"]
+    assert result["coverage_gaps"] == ["STATUS_ACTIVE_INDEX_SHARD_TRUNCATED"]
 
 
 def test_own_record_behind_many_non_json_entries_is_found(spool):
@@ -83,8 +92,13 @@ def test_own_record_behind_many_non_json_entries_is_found(spool):
 
 
 def test_unreadable_candidate_names_its_gap(spool):
-    paths, folder, _status, source, root = spool
+    paths, folder, status, source, root = spool
+    # S5-1：认不出 owner 的坏直投不属于任何会话，不再拖累别人的判空；本会话自己的记录坏了仍给原缺口码。
     (folder / "broken.json").write_text("{not json")
+    result, coverage = _snapshot(paths, root)
+    assert result["ok"] is True and result["task_status"]["state"] == "idle", result
+    write_json_file_atomic(folder / "mine.json", _record("mine", "alice", "session", status=status))
+    (folder / "mine.json").write_text("{not json")
     result, coverage = _snapshot(paths, root)
     assert coverage == "unknown" and result["coverage_gaps"] == [f"STATUS_{source}_RECORD_UNREADABLE"], result
 

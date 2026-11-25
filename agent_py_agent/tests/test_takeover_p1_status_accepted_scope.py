@@ -30,15 +30,15 @@ def test_accepted_input_publishes_original_scope_and_cold_build_can_finish(tmp_p
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
     server.start()
     cold_entered, cold_release = Event(), Event()
-    real_scan = control_service._snapshot_status_queue
+    real_scan = control_service._snapshot_status_index
     scanned = []
 
-    def scan(paths, folder, scope, *, processing, thread_id=""):
+    def scan(paths, scope, *, thread_id=""):
         scanned.append(scope.conversation_id)
         if scope.conversation_id == "cold-scope":
             cold_entered.set()
             assert cold_release.wait(5)
-        return real_scan(paths, folder, scope, processing=processing, thread_id=thread_id)
+        return real_scan(paths, scope, thread_id=thread_id)
 
     def exchange(route, payload, *, actor="alice"):
         connection = http.client.HTTPConnection("127.0.0.1", server.server.server_address[1], timeout=30)
@@ -85,7 +85,7 @@ def test_accepted_input_publishes_original_scope_and_cold_build_can_finish(tmp_p
             "thread_id": thread.thread_id, "task_id": task_id,
         }})
         inbox.unlink()
-        monkeypatch.setattr(control_service, "_snapshot_status_queue", scan)
+        monkeypatch.setattr(control_service, "_snapshot_status_index", scan)
         fcntl = pytest.importorskip("fcntl")
         real_flock = fcntl.flock
         locks = []

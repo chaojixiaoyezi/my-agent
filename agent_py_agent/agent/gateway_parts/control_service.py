@@ -3617,7 +3617,7 @@ def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     future.add_done_callback(report_cleanup_escape)
 
 
-# 每个会话视图每个目录最多核读这么多份候选记录（常规 .json 文件）；超出后必须标部分覆盖，不能把未知当成空闲。
+# 每个会话视图最多核读这么多份候选记录（本 owner 分片成员，S5-1 起不再是全机目录项）；超出后不能把未知当成空闲。
 _STATUS_VIEW_MAX_QUEUE_ENTRIES = 128
 _STATUS_VIEW_MAX_TASK_LINKS = 32
 # 本次会话状态快照的覆盖缺口诊断码；只在 build_gateway_status_snapshot 调用期间有值。
@@ -3631,6 +3631,9 @@ def _note_status_gap(code: str) -> None:
         gaps.append(code)
 
 
+# LLM: 返回 (记录或 None, 是否可读)；不匹配本会话、已分离或已有终态都算可读的“非候选”。S5-1：认领搬运先 rename
+#   再改写 claimed 正文，processing 里仍是 pending 状态的记录同样在途，按运行中计，不能落成空闲。
+# 函数用途: 核读一份请求原文件并判断它是否为本会话的运行中（processing）或排队（pending）候选。
 def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
     from .io import read_json_snapshot
 
@@ -3651,53 +3654,93 @@ def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
     record = _GatewayRequestRecord(path, payload)
     state = payload.get("status", "processing" if processing else "pending")
     if (_request_is_detached(record)
-            or state not in (("processing", "running") if processing else ("pending",))):
+            or state not in (("processing", "running", "pending") if processing else ("pending",))):
         return None, True
     if processing and (paths.terminal / path.name).is_file():
         return None, True
     return record, True
 
 
-# LLM: 目录项全部遍历，但只有常规 .json 文件是候选记录；锁、分块、审批目录等杂项既不核读也不占名额（S1-1）。
-#   昂贵的是逐份读 JSON，仍受 _STATUS_VIEW_MAX_QUEUE_ENTRIES 约束；名字遍历在 macOS 上靠 d_type，不额外 stat。
-# 函数用途: 核读一个请求目录里属于本会话的候选记录，返回 (选中记录, 计数, 是否完整覆盖)。
-def _snapshot_status_queue(paths, folder, scope, *, processing, thread_id=""):
-    import os
+# 会话判空最多读几次活动索引快照（次）：核读本 owner 原文件期间分片提交前沿变了就重读，仍在变按缺口处理。
+_STATUS_ACTIVE_INDEX_READ_ATTEMPTS_COUNT = 2
 
-    selected = None
-    count = 0
-    candidates = 0
-    complete = True
-    source = "PROCESSING" if processing else "QUEUE"
-    try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                    continue
-                if candidates >= _STATUS_VIEW_MAX_QUEUE_ENTRIES:
-                    complete = False
-                    _note_status_gap(f"STATUS_{source}_CANDIDATES_TRUNCATED")
-                    break
-                candidates += 1
-                record, readable = _snapshot_status_record(
-                    paths, Path(entry.path), scope, processing=processing, thread_id=thread_id,
-                )
-                if not readable:
-                    complete = False
-                    _note_status_gap(f"STATUS_{source}_RECORD_UNREADABLE")
-                if record is None:
-                    continue
-                count += 1
-                if selected is None or _request_timestamp(record.payload) < _request_timestamp(selected.payload):
-                    selected = record
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError, DataCorruptionError):
-        complete = False
-        _note_status_gap(f"STATUS_{source}_DIRECTORY_UNREADABLE")
-    if processing and count > 1:
-        _note_status_gap("STATUS_PROCESSING_MULTIPLE_ACTIVE")
-    return (selected if not processing or count == 1 else None), count, complete
+
+# LLM: S5-1：判空只读 owner 分片——先在一次只读快照里确认覆盖（表齐全、本进程启动核对完成、提交前沿==已应用前沿），
+#   再逐个核读本 owner 自己的原文件，最后复读提交前沿；前沿变了就重来，仍在变按缺口处理。未覆盖一律只给缺口码并唤醒
+#   后台分页重建，绝不判空闲；索引缺失或本进程启动核对未完成时先协助一步有界重建（至多约一页未登记正文）。
+#   单个会话的候选仍受 _STATUS_VIEW_MAX_QUEUE_ENTRIES 约束，超出按 STATUS_ACTIVE_INDEX_SHARD_TRUNCATED 处理。
+# 函数用途: 用活动请求索引核出本会话的运行中/排队记录，返回 (运行中, 计数, 完整, 排队, 计数, 完整)。
+def _snapshot_status_index(paths, scope, *, thread_id=""):
+    import sqlite3
+
+    from . import request_active_index as active_index
+
+    unknown = (None, 0, False, None, 0, False)
+    if not paths.inbox.exists() and not paths.processing.exists():
+        return None, 0, True, None, 0, True  # 两个热目录都还不存在：没有任何在途请求。
+    shards = active_index.status_scope_shards(scope)
+    if shards is None:
+        _note_status_gap("STATUS_ACTIVE_INDEX_SCOPE_UNKEYED")
+        return unknown
+    view = active_index.read_active_shards(paths.inbox, shards, limit=_STATUS_VIEW_MAX_QUEUE_ENTRIES)
+    if view.gap in active_index.ACTIVE_INDEX_ASSISTABLE_GAPS:
+        try:
+            active_index.reconcile_active_slice(paths.inbox)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            pass
+        view = active_index.read_active_shards(paths.inbox, shards, limit=_STATUS_VIEW_MAX_QUEUE_ENTRIES)
+    for attempt in range(_STATUS_ACTIVE_INDEX_READ_ATTEMPTS_COUNT):
+        if attempt:
+            view = active_index.read_active_shards(paths.inbox, shards, limit=_STATUS_VIEW_MAX_QUEUE_ENTRIES)
+        if view.gap:
+            _note_status_gap(view.gap)
+            active_index.wake_active_index(paths.inbox)
+            return unknown
+        if len(view.names) > _STATUS_VIEW_MAX_QUEUE_ENTRIES:
+            _note_status_gap("STATUS_ACTIVE_INDEX_SHARD_TRUNCATED")
+            return unknown
+        result, gaps, stale = _verify_status_members(paths, scope, view.names, thread_id)
+        if active_index.read_active_frontiers(paths.inbox, shards) == view.committed:
+            for code in gaps:
+                _note_status_gap(code)
+            if stale:
+                active_index.wake_active_index(paths.inbox)
+            return result
+    _note_status_gap("STATUS_ACTIVE_INDEX_FRONTIER_MOVED")
+    return unknown
+
+
+# LLM: 每个名字先看 pending 再看 processing：认领搬运（pending→processing）夹在两次 lstat 之间也必在后一处看到；
+#   反向的重排队搬运先推进分片提交前沿，由调用方的前后比对兜住。消失的文件不算候选；仍在却读不出的记原缺口码。
+# 函数用途: 逐个核读分片成员名对应的本 owner 原文件，返回 (六元组, 缺口码列表, 无热文件的成员数)。
+def _verify_status_members(paths, scope, names, thread_id):
+    from .recovery_pending_index import projection_file_stamp
+
+    found = {False: [None, 0, True], True: [None, 0, True]}
+    gaps, stale = [], 0
+    for name in names:
+        hot = False
+        for processing, folder in ((False, paths.inbox), (True, paths.processing)):
+            path = folder / name
+            if projection_file_stamp(path) == "missing":
+                continue
+            hot = True
+            entry = found[processing]
+            record, readable = _snapshot_status_record(paths, path, scope, processing=processing, thread_id=thread_id)
+            if not readable and projection_file_stamp(path) != "missing":
+                entry[2] = False
+                gaps.append(f"STATUS_{'PROCESSING' if processing else 'QUEUE'}_RECORD_UNREADABLE")
+            if record is None:
+                continue
+            entry[1] += 1
+            if entry[0] is None or _request_timestamp(record.payload) < _request_timestamp(entry[0].payload):
+                entry[0] = record
+        stale += not hot
+    (active, active_count, active_complete), (queued, queued_count, queued_complete) = found[True], found[False]
+    if active_count > 1:
+        gaps.append("STATUS_PROCESSING_MULTIPLE_ACTIVE")
+    return ((active if active_count == 1 else None), active_count, active_complete,
+            queued, queued_count, queued_complete), gaps, stale
 
 
 def _status_view_exact_active(paths, scope, thread, claim, confirmed_request_ids):
@@ -3805,11 +3848,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
 
     if active is None:
         thread_id = thread.thread_id if thread is not None else ""
-        active, active_count, active_complete = _snapshot_status_queue(
-            paths, paths.processing, scoped, processing=True, thread_id=thread_id,
-        )
-        queued, queued_count, queued_complete = _snapshot_status_queue(
-            paths, paths.inbox, scoped, processing=False, thread_id=thread_id,
+        active, active_count, active_complete, queued, queued_count, queued_complete = _snapshot_status_index(
+            paths, scoped, thread_id=thread_id,
         )
     else:
         active_count, active_complete = 1, False

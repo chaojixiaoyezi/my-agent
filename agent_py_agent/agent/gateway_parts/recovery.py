@@ -2055,6 +2055,7 @@ def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool
 
 # LLM: A Gateway request has exactly one canonical terminal file named by request id. Replays may
 # retire an identical processing copy, but conflicting terminal outcomes fail closed without suffixes.
+#   S5-1：移除热文件后尽力把请求名移出活动索引的 owner 成员（失败留给后台清理，不影响终态提交）。
 # 函数用途: 原子提交唯一终态归档，并修复 done/failed 展示投影。
 def _commit_gateway_terminal_request(
     paths: GatewayPaths,
@@ -2064,6 +2065,7 @@ def _commit_gateway_terminal_request(
     terminal_payload: dict,
 ) -> Path:
     from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .request_active_index import forget_finished_active_request
     from .response_renderer import project_gateway_terminal_display
 
     display_source = terminal_payload
@@ -2099,6 +2101,7 @@ def _commit_gateway_terminal_request(
                     f"gateway hot request conflicts with canonical terminal: {request_id}"
                 )
             path.unlink()
+            forget_finished_active_request(paths.inbox, path.name)
             if path.parent == paths.inbox:
                 release_gateway_inbox(paths, request_id)
             release_moved_lock_sidecar(path)
@@ -2114,6 +2117,7 @@ def _commit_gateway_terminal_request(
         _confirm_terminal_durability(canonical, display_source, synced=True)
         if path.exists() and path != canonical:
             path.unlink()
+            forget_finished_active_request(paths.inbox, path.name)
             if path.parent == paths.inbox:
                 release_gateway_inbox(paths, request_id)
             release_moved_lock_sidecar(path)

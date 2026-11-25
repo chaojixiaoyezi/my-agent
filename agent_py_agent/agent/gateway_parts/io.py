@@ -159,9 +159,11 @@ def write_json_file(path: Path, payload: dict) -> None:
 # 函数用途: 原子替换本人JSON；可选deadline与try锁到同一末writer，原默认行为保留。
 # LLM: R1在原private JSON锁内核原header和输入，不能在检查与replace间让迁移写者插入；deadline不授予权限。
 #   canonical终态/输入回执先登记可重放变更，再沿同一writer发布；索引不决定业务状态或确认结算。
+#   S5-1：直接新建 processing 记录的写入同样先登记活动索引意图再写（登记失败原写入不进行）。
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
 @contextmanager
 def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None, after_ready):
+    from .request_active_index import processing_active_change
     from .request_ready_index import pending_ready_change
 
     armed = _armed_request_deadline()
@@ -169,7 +171,8 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
     if armed is not None:
         effective = armed.deadline if deadline is None else min(deadline, armed.deadline)
     try:
-        with pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready):
+        with (pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready),
+              processing_active_change(path, payload, blocking=blocking, deadline=effective)):
             yield
     except BlockingIOError as exc:
         if armed is None or not armed.http or isinstance(exc, GatewayLockDeadlineExpired):

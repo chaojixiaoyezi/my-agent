@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1857,
+  "count": 1860,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7034,6 +7034,30 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "远端主代理推送接口单次允许接收的最大请求体字节数上限（64KB）。"
+    },
+    {
+      "name": "_ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 3600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "无热文件、无终态、无未决意图的孤儿成员（写入失败或终态已封存的遗留）保留多久才清理（秒）；远长于写者的锁内窗口。"
+    },
+    {
+      "name": "_ACTIVE_INDEX_PAGE_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "后台重建每步最多转换的未决意图、清理核对的成员、以及触发停页的未登记正文读数（个）；与就绪索引分页一致。"
+    },
+    {
+      "name": "_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "重建每步每轮最多翻的目录名字页数（页）；名字遍历不读正文，已是成员的 .json 也不读。"
     },
     {
       "name": "_SCAN_LIMIT_COUNT",

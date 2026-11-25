@@ -22,6 +22,12 @@ from .recovery_pending_index import (
     projection_file_stamp,
     projection_key,
 )
+from .request_active_index import (
+    adopt_active_request,
+    register_active_intent,
+    resolve_active_intent,
+    wake_active_index,
+)
 
 _log = logging.getLogger(__name__)
 _PAGE = 128
@@ -162,6 +168,9 @@ def _history_dependency_waiting(payload: dict) -> bool:
     return payload.get("cancel_requested") is not True and history_preparation_waiting(payload)
 
 
+# LLM: S5-1：发布成功（行转为对派发可见）时同事务把请求名并入活动索引的 owner 分片，派发方看得见的待派发
+#   请求一定在某个 owner 分片里；其余就绪字段与 CAS 语义不变。
+# 函数用途: 按原正文计算就绪字段并按代次 CAS 发布一行，返回其到期时刻（CAS 失败返回 None）。
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> float | None:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
@@ -216,6 +225,7 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                 worker, work_due, owner, history_wait, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
+        adopt_active_request(db, path, payload)
         return due
     return None
 
@@ -240,6 +250,8 @@ def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
 
 # LLM: S4-5d：确认失败时脏行对派发不可见，除原持久脏登记补偿外立即唤醒本进程就绪索引维护车道；其余语义不变。
 #   T4-01：原写入本身抛错时脏行同样已提交、同样不可见，也立即唤醒，再原样上抛。
+#   S5-1：带正文的 pending 写在同一登记事务里推进 owner 分片的规范提交前沿（登记失败原写入不进行），
+#   在同一确认事务里应用（并入成员、推进已应用前沿）；确认失败时意图留下，另唤醒活动索引后台重建。
 # 函数用途: 先登记变更，再执行原写入，写入后确认就绪索引并在转为就绪时通知派发。
 @contextmanager
 def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
@@ -264,6 +276,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             previous_readiness = _register_pending_change(
                 db, path, revision, observe_readiness=observe_readiness,
             )
+            intent = register_active_intent(db, path, payload) if payload is not None else None
     except _RETRYABLE:
         if not terminal:
             raise
@@ -279,6 +292,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     try:
         published_due = None
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
+            if intent is not None:
+                resolve_active_intent(db, path, intent, payload)
             stamp = projection_file_stamp(path)
             if stamp == "missing":
                 _forget(db, path.name, revision)
@@ -289,6 +304,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
         # S4-5d：脏行对派发不可见，只有维护车道能补；立即唤醒（空载退避中也是）。
         _wake_ready_dirty(path.parent)
+        if intent is not None:
+            wake_active_index(path.parent)
     else:
         now = time.time()
         previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
