@@ -367,11 +367,11 @@ def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
         # 仅线程编排替身：显式提供原公开runtime.agent协议；无claim/RuntimeDB，不构造产品Agent。
         runtime = SimpleNamespace(agent=SimpleNamespace(subagents=None))
 
-        def prepare_tick(self, *, now=None, include_orphan_supervision=True):
+        def prepare_tick(self, *, now=None, include_orphan_supervision=True, deadline=None):
             preparation_modes.append(include_orphan_supervision)
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
             return ("thread-base",)
 
         def tick_thread(self, thread_id, *, now=None):
@@ -383,11 +383,11 @@ def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
         # 仅线程编排替身：显式提供原公开runtime.agent协议；无claim/RuntimeDB，不构造产品Agent。
         runtime = SimpleNamespace(agent=SimpleNamespace(subagents=None))
 
-        def prepare_tick(self, *, now=None, include_orphan_supervision=True):
+        def prepare_tick(self, *, now=None, include_orphan_supervision=True, deadline=None):
             preparation_modes.append(include_orphan_supervision)
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
             return ("thread-owner",)
 
         def tick_thread(self, thread_id, *, now=None):
@@ -446,11 +446,11 @@ def test_blocked_thread_does_not_starve_sibling_thread_for_same_owner() -> None:
         # 仅线程编排替身：显式提供原公开runtime.agent协议；无claim/RuntimeDB，不构造产品Agent。
         runtime = SimpleNamespace(agent=SimpleNamespace(subagents=None))
 
-        def prepare_tick(self, *, now=None, include_orphan_supervision=True):
+        def prepare_tick(self, *, now=None, include_orphan_supervision=True, deadline=None):
             assert include_orphan_supervision is False
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
             return ("thread-long", "thread-child-finished")
 
         def tick_thread(self, thread_id, *, now=None):
@@ -915,7 +915,7 @@ def test_thread_tick_planning_reuses_sqlite_and_releases_scope(tmp_path, failure
 
         # LLM: 模拟 prepare_tick 阶段的十一次数据库查询并按 failure_stage 抛出异常。
         # 函数用途: 验证 prepare_tick 处于连接复用作用域且异常不泄漏作用域。
-        def prepare_tick(self, *, now, include_orphan_supervision):
+        def prepare_tick(self, *, now, include_orphan_supervision, deadline=None):
             assert include_orphan_supervision is False
             queries()
             if self.fail and failure_stage == 'prepare':

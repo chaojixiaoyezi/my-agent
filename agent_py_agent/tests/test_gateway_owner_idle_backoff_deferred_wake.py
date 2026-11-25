@@ -145,8 +145,9 @@ def _assert_exponential_backoff_ticks(case) -> None:
     supervisor = case.supervisor
     base_key = loops._BASE_SCHEDULER_KEY
 
-    # 首次规划打开 WAL 或同步初始签名后进入稳态退避（最多 2 次预热拍后即应开始 1.0s 退避）。
-    for _ in range(3):
+    # 首次规划打开 WAL 或同步初始签名后进入稳态退避。RF-W3 起唤醒对账的发现跑在执行器上、下一拍才应用（等输入场景
+    # 在第二拍补排一次输入期限，写库后再同步一次签名），所以最多 3 次预热拍后即应开始 1.0s 退避。
+    for _ in range(4):
         supervisor._submit_ready_thread_ticks()
         assert case.submitted == []
         next_at = getattr(supervisor, "_owner_next_check_at", {}).get(base_key, 0.0)
@@ -387,11 +388,11 @@ def test_runnable_wake_still_returns_zero_delay_even_behind_deferred_wake(
         original_ready = case.scheduler.ready_thread_ids
         calls = {"count": 0}
 
-        def partial_then_limited(*, now=None, limit=0):
+        def partial_then_limited(*, now=None, limit=0, deadline=None):
             calls["count"] += 1
             if calls["count"] == 1:
                 raise ObservationIndexIncomplete("sync in progress")
-            return original_ready(now=now, limit=limit)
+            return original_ready(now=now, limit=limit, deadline=deadline)
 
         monkeypatch.setattr(case.scheduler, "ready_thread_ids", partial_then_limited)
         case.supervisor._submit_ready_thread_ticks()

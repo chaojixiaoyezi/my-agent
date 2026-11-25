@@ -2679,8 +2679,13 @@ class _BackgroundOwnerPlannerMixin:
             )
             if complete and not has_signals:
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
+            if complete and paged:
+                # S4-5h：分页路径只在本拍就绪分页已扫完（调用方已核 gateway_ready_planning_incomplete 为假）且冷却外
+                #   没有可运行线程时才走到这里：待处理唤醒都已按同一套准入门（延后、毒丸、供应退避、恢复阻断、等输入）
+                #   判过，此刻都不可运行，保持封顶指数退避；退避到期（不超过 cap）后的下一次规划重新判定。
+                return min(delay, max(0.0, due - planned_at)) if due is not None else delay
         if paged:
-            # 不为计算空闲节拍再次全读旧 Wake/Pending；有提示或未知覆盖按原快节拍重试。
+            # 不为计算空闲节拍再次全读旧 Wake/Pending；日程覆盖未知或有冷却车道（未查日程）时按原快节拍重试。
             return 0.0
         wakes = getattr(store, "wakes", None)
         pending = getattr(wakes, "pending", None)
