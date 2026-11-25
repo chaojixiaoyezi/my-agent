@@ -231,7 +231,7 @@ def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch):
     before = _wakes()
     box_a.value += 1
     started = time.monotonic()
-    hub.publish(("owner", "owner-a"), "chunk", "req-1", {})
+    hub.publish(("notice", "owner-a"), "message", "", {})
     assert server.resume_event.wait(_WAIT_SECONDS)
     latency = server.resumed.snapshot()[0][0] - started
     assert latency < 0.1, f"提示到恢复 {latency * 1000:.1f} ms"
@@ -242,7 +242,7 @@ def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch):
     assert _delta(before).get("change") == 1
     # 另一个 owner 的提示只复核它自己的来源，没有变化就留在停泊。
     reads_a = calls.count(lambda row: row[0] == "src-ta")
-    hub.publish(("owner", "owner-b"), "chunk", "req-2", {})
+    hub.publish(("notice", "owner-b"), "message", "", {})
     _until(lambda: calls.count(lambda row: row[0] == "src-tb") == reads_b + 1)
     assert calls.count(lambda row: row[0] == "src-ta") == reads_a
     assert deferred.parked_count() == 1 and server.resumed.count() == 1

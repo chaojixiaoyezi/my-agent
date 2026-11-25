@@ -1222,7 +1222,37 @@ def _drop_display_event(rows, state):
 # identities. Payloads are deep-copied because tool display dictionaries remain
 # mutable in the executing thread; no event can affect task or transcript state.
 # 函数用途: 追加有界会话展示事件；可选宿主请求号只用于客户端能力过滤和原页去重，不授权执行。
+# LLM: S5-4b：事件进环（含因超限只记截断的情况）后序号变化，通知水位随之变化；已放开展示锁再发提示。
+# 函数用途: 追加一条后台过程事件，并提示停泊在本会话上的通知长轮询。
 def append_background_transcript_event(
+    agent: object,
+    *,
+    source: TranscriptSource,
+    kind: str,
+    phase: str,
+    block_id: str,
+    payload: Mapping[str, object] | None = None,
+) -> int:
+    seq = _append_background_transcript_event(agent, source=source, kind=kind, phase=phase, block_id=block_id,
+                                              payload=payload)
+    if seq:
+        _publish_transcript_notice_hint(agent)
+    return seq
+
+
+# LLM: 键取本 Agent 会话存储根，与通知水位同一来源；Agent 没有会话存储时不发。只发可丢的唤醒提示。
+# 函数用途: 告诉停泊在本 Agent 会话上的通知长轮询：有新的过程事件。
+def _publish_transcript_notice_hint(agent: object) -> None:
+    storage = getattr(getattr(agent, "conversation_store", None), "storage", None)
+    root = getattr(storage, "root", None)
+    if root is not None:
+        from ..gateway_parts.request_event_hub import publish_notice_hint
+
+        publish_notice_hint(root, "transcript")
+
+
+# 函数用途: 在展示锁内把一条后台过程事件放进本线程事件环，返回其序号（参数不合法时为 0）。
+def _append_background_transcript_event(
     agent: object,
     *,
     source: TranscriptSource,

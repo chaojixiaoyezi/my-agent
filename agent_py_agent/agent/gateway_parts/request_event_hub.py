@@ -524,6 +524,43 @@ def unbind_hub(paths, hub: RequestEventHub) -> None:
                 del _registry[key]
 
 
+# S5-4b：通知提示目标登记的上限（个）。按会话存储根登记停泊过通知长轮询的 owner，满了淘汰最早登记的；淘汰只少发提示，分桶补查兜底。
+NOTICE_HINT_TARGETS_MAX_COUNT = 4096
+# 会话存储根（str）-> (事件中心弱引用, owner_id)。只在锁内写；读不加锁（dict 单次取值线程安全），读到旧值只影响一次提示。
+_notice_targets: dict[str, tuple[weakref.ReferenceType, str]] = {}
+_notice_targets_lock = threading.Lock()
+
+
+# LLM: S5-4b：通知长轮询停泊前调用。键与 _NoticeWatch.source_key[0] 相同，都是 str(会话存储根)；同一个根重复登记时移到最新；只保存事件中心弱引用。
+#   登记早于 reactor 订阅 ("notice", owner_id)。两者之间发生的写入，由停泊准入时“先订阅、再复核”兜住。
+# 函数用途: 登记一个会话存储根对应的通知提示目标（事件中心与 owner）。
+def bind_notice_target(storage_root, hub: RequestEventHub | None, owner_id: str) -> None:
+    if hub is None or type(owner_id) is not str or not owner_id:
+        return
+    key = str(storage_root)
+    target = (weakref.ref(hub), owner_id)
+    with _notice_targets_lock:
+        _notice_targets.pop(key, None)
+        _notice_targets[key] = target
+        while len(_notice_targets) > NOTICE_HINT_TARGETS_MAX_COUNT:
+            del _notice_targets[next(iter(_notice_targets))]
+
+
+# LLM: S5-4b：进程内写者要在写入对读者可见、并且已经放开写锁之后再调用。如果在锁内发提示，reactor 的非阻塞水位读会撞上这把锁，这次提示就白白读空。
+#   以下情况都静默返回：未登记、事件中心已被回收、事件中心已关闭。提示本身可丢，由分桶补查兜底；本函数不做 I/O，也不抛错。
+# 函数用途: 按会话存储根，向 ("notice", owner_id) 发一条通知提示。
+def publish_notice_hint(storage_root, kind: str) -> None:
+    try:
+        target = _notice_targets.get(str(storage_root))
+        if target is None:
+            return
+        hub = target[0]()
+        if hub is not None:
+            hub.publish(("notice", target[1]), kind, "", {})
+    except Exception:
+        return
+
+
 # 只登记活跃的等待者。事件回放环关闭时，本地单次唤醒仍可工作。
 _request_wakes = tuple({} for _ in range(_SCOPE_LOCK_COUNT))
 _request_wake_locks = tuple(threading.Lock() for _ in _request_wakes)

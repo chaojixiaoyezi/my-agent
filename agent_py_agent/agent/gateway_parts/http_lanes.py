@@ -990,7 +990,8 @@ class _DeferredHTTPResponses:
         self._recheck.add(key)
         self._compact_heaps()
 
-    # LLM: 每个 owner 只订阅一次 ("owner", owner_id)，所有订阅共用桥线程等待的 Event；失效订阅按间隔重试。
+    # LLM: 每个 owner 只订阅一次 ("notice", owner_id)，所有订阅共用桥线程等待的 Event；失效订阅按间隔重试。
+    #   S5-4b：订阅通知写者的提示主题，不订阅请求生命周期的 ("owner", owner_id)：后者每个流式分块都发，却不改通知水位。
     # 函数用途: 增加 owner 订阅的停泊引用，必要时建立或重建订阅。
     def _attach_hub(self, hub, owner_id, key, now):
         hub_key = (id(hub), owner_id)
@@ -1007,10 +1008,10 @@ class _DeferredHTTPResponses:
         return hub_key
 
     # LLM: 订阅本身可能立刻带回缺口（容量、关闭）；该缺口经共享事件进入下一次提示收集再判定失效。
-    # 函数用途: 以共享唤醒事件订阅 owner 主题，失败时返回 None。
+    # 函数用途: 以共享唤醒事件订阅 owner 的通知提示主题，失败时返回 None。
     def _subscribe(self, hub, owner_id):
         try:
-            return hub.subscribe(('owner', owner_id), wake_event=self._hub_wake)
+            return hub.subscribe(('notice', owner_id), wake_event=self._hub_wake)
         except Exception:
             return None
 
