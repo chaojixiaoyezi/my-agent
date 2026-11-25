@@ -112,6 +112,8 @@ _CURRENT_PIN_BUILDS = OrderedDict()
 # 为别的owner让出槽位而停放的构建器（LRU，容量同槽位数）；同owner带同一令牌回来时原样续跑。
 _PARKED_PIN_BUILDS = OrderedDict()
 _EXECUTION_CURSOR_KEY = "execution:pending"
+# T4-04：执行端复核共享投影的推进位置（阶段、推进步数），与规划端的投影键分开存，规划端弹出或换掉投影键都不影响它。
+_EXECUTION_PIN_PROGRESS_KEY = "execution:pin_progress"
 _EXECUTION_PLANS = OrderedDict()
 _CANDIDATE_NODES_CURSOR_KEY = "candidate:immutable_nodes"
 _CANDIDATE_NODE_MARKS = OrderedDict()
@@ -988,11 +990,16 @@ def retain_execution_actions(home, plan, results, *, roots=(), config=None):
         previous = _EXECUTION_PLANS.pop(owner, None)
         # S2-3i：待办续办期间规划端只交回规划时存下的游标，执行端复核共享投影的推进不在其中，维护进度摘要连续相同
         #   就判停滞、每 300 秒才续一次。把同一投影的实时阶段与推进步数写回游标：复核推进了摘要随之变化，没推进则不变。
-        shared = _CURRENT_PIN_BUILDS.get(owner)
-        pins = cursor.get(_PIN_CURSOR_KEY)
-        if (pending and shared is not None and not shared.closed and isinstance(pins, dict)
-                and pins.get("token") == shared.token):
-            cursor[_PIN_CURSOR_KEY] = {**pins, "phase": shared.phase, "steps": shared.progress_steps}
+        #   T4-04：规划端在单片/末片发现完成后已弹出投影键、执行端换了投影（token 不同）时，回写投影键落空，复核推进了
+        #   摘要也不变；推进位置因此另写进独立的执行端进度键。该键不带 token：执行端反复重建、每次停在同一处时摘要
+        #   不变，停滞门照旧降频。锁忙或投影已关时两处都保留上次写下的值（本次拿不到推进证据）。
+        progress = _shared_pin_progress(_CURRENT_PIN_BUILDS.get(owner)) if pending else None
+        if progress is not None:
+            shared_token, phase, steps = progress
+            pins = cursor.get(_PIN_CURSOR_KEY)
+            if isinstance(pins, dict) and pins.get("token") == shared_token:
+                cursor[_PIN_CURSOR_KEY] = {**pins, "phase": phase, "steps": steps}
+            cursor[_EXECUTION_PIN_PROGRESS_KEY] = {"phase": phase, "steps": steps}
         if pending:
             token = previous[0] if previous is not None else secrets.token_hex(16)
             cursor[_EXECUTION_CURSOR_KEY] = token
@@ -1004,7 +1011,20 @@ def retain_execution_actions(home, plan, results, *, roots=(), config=None):
                 _EXECUTION_PLANS.popitem(last=False)
         else:
             cursor.pop(_EXECUTION_CURSOR_KEY, None)
+            cursor.pop(_EXECUTION_PIN_PROGRESS_KEY, None)
     return cursor, bool(pending)
+
+
+# LLM: T4-04（Neon P2-6）：阶段与推进步数在投影锁下成对读取。锁被别的切片占着时不排队等（维护线程不持锁等待别的扫描
+#   切片；调用方此时持 _PIN_BUILDS_LOCK，而投影锁在前的既有顺序是先投影锁、后表锁，只能试锁），返回 None。
+# 函数用途: 非阻塞地读出共享投影的 (token, 阶段, 推进步数)；没有投影、投影已关闭或锁忙时返回 None。
+def _shared_pin_progress(shared):
+    if shared is None or not shared.lock.acquire(blocking=False):
+        return None
+    try:
+        return None if shared.closed else (shared.token, shared.phase, shared.progress_steps)
+    finally:
+        shared.lock.release()
 
 
 def _reference_action_allowed(protection, action):
