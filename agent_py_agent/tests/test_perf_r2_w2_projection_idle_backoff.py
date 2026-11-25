@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
-from agent_py_agent.cli import gateway_loops
+from agent_py_agent.cli import gateway_loop_backoff, gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
 
 
@@ -61,12 +61,15 @@ def test_unsettleable_page_backs_off_while_terminal_directory_is_unchanged(tmp_p
 
 
 def test_new_terminal_file_or_full_page_restores_fast_cadence(tmp_path, monkeypatch):
+    # 空载退避的随机抖动钉在最长等待（系数 1）：目录一变档位复位，之后第 1、2 步各隔 0.75 秒，第 2 步后再等 1.5 秒，
+    # 3.2 秒内恰好 3 步。不钉时第 3 步能否落进 3 秒取决于抖动（第二次空载等待 1.5×[0.8,1] 秒须 ≤1.4 秒，约三成跑不到）。
+    monkeypatch.setattr(gateway_loop_backoff, "random", SimpleNamespace(random=lambda: 0.0))
     report = [(2, [])]
     dispatcher, terminal, clock, calls = _setup(tmp_path, monkeypatch, report)
     _run(dispatcher, clock, 120.0, calls)
     (terminal / "gwreq-msg-new.json").write_text("{}", encoding="utf-8")
     clock[0] += 31.0  # 越过当前退避窗口，下一拍看到目录变化
     dispatcher.tick()
-    assert _run(dispatcher, clock, 3.0, calls) >= 3
+    assert _run(dispatcher, clock, 3.2, calls) >= 3
     report[0] = (16, [])  # 满页 = 积压追平中，不得退避
     assert _run(dispatcher, clock, 15.0, calls) >= 15

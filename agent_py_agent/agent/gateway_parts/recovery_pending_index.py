@@ -503,6 +503,26 @@ class RecoveryPendingIndex:
         with self._read_connection() as db:
             return self._caught_up(db, kind) and self._get(db, f"directory_{kind}") == stamp
 
+    # LLM: S4-5f：只读快照，不登记、不改游标。签名 = 全局变更序号 + 本类全部非零 pending 行（键、版本、pending 值）的摘要：
+    #   任何写前登记/审计发现（序号变）、确认（行离开）、唤醒或隔离（pending 值变）都会改变签名；审计轮转位置不算进展。
+    #   读失败（库缺失、忙、版本不符）原样抛出，由调用方按“有活”处理。
+    # 函数用途: 返回本类恢复投影的进展签名，供维护车道判断一步是否有任何持久进展。
+    def progress_signature(self, kind: str) -> tuple[str, int, str]:
+        if kind not in {"terminal", "receipt"}:
+            raise ValueError("invalid recovery projection kind")
+        import hashlib
+
+        digest = hashlib.blake2b(digest_size=16)
+        count = 0
+        with self._read_connection() as db:
+            sequence = self._get(db, "sequence", "0")
+            for key, version, pending in db.execute(
+                    "SELECT request_id,version,pending FROM entries WHERE kind=? AND pending!=0 ORDER BY request_id",
+                    (kind,)):
+                digest.update(f"{key}\0{version}\0{pending}\n".encode("utf-8", "surrogatepass"))
+                count += 1
+        return sequence, count, digest.hexdigest()
+
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:

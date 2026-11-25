@@ -1738,6 +1738,9 @@ class _RequestDispatcher:
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
     #   倍增空转间隔，封顶 30 秒；目录一变、满页（积压追平中）或本拍抛错立即回到 0.75 秒节奏。
+    #   S4-5f：满页也可能是同一批永远确认不了的待核行（如能力收口未确认的终态，每拍重投影 16 条、标记照旧不匹配）。
+    #   只有连续两拍目录未变、满页、且恢复投影的进展签名（变更序号 + 全部待核行及其版本）完全相同——即这一拍没有任何
+    #   确认、新登记、唤醒或隔离——才按空载退避；签名读不到一律按有活。真有积压时每拍都会确认或登记，签名必变，节奏不变。
     #   不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。
     def _projection_idle_delay(self) -> float:
@@ -1745,14 +1748,26 @@ class _RequestDispatcher:
 
         idle = self.__dict__.setdefault("_projection_idle_backoff", IdleBackoff())
         stamp = _terminal_directory_stamp(self.paths.terminal)
-        unchanged = (stamp is not None and stamp == self.__dict__.get("_projection_stamp")
-                     and not self.__dict__.get("_projection_page_full", True))
-        self._projection_stamp = stamp
-        if unchanged:
+        same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
+        page_full = self.__dict__.get("_projection_page_full", True)
+        progress = self._projection_progress_signature() if same_directory and page_full else None
+        stalled = progress is not None and progress == self.__dict__.get("_projection_progress")
+        self._projection_stamp, self._projection_progress = stamp, progress
+        if same_directory and (not page_full or stalled):
             # 节拍与下方 max(0.75, …) 的终态投影平常节拍一致。
             return idle.next_wait(LaneIdle(0.75))
         idle.reset()
         return 0.0
+
+    # LLM: S4-5f：只读恢复投影库一次（非阻塞），不登记、不改游标；库缺失、忙或任何读错误返回 None（调用方按有活处理）。
+    # 函数用途: 取终态恢复投影的进展签名，供终态投影段判断满页的一拍是否毫无持久进展。
+    def _projection_progress_signature(self) -> tuple | None:
+        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+        try:
+            return RecoveryPendingIndex(self.paths.root, blocking=False).progress_signature("terminal")
+        except Exception:
+            return None
 
     # LLM: T4-18：投影车道被 hub 终态提示提前唤醒时由车道调用；只复位终态投影段自己的空载档位，下一拍按平常节拍复查
     #   目录（粗粒度 mtime 的文件系统上目录戳可能没变，档位不能靠戳复位）。不做 IO。
