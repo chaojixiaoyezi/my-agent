@@ -347,7 +347,7 @@ def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, r
             except BaseException as exc:
                 _retire_coordinator_connection(conn, exc)
                 raise
-        with scoped_connection(path, True, read_connection) as conn:
+        with scoped_connection(path, True, read_connection, admission_wait_seconds=0.0) as conn:
             needed = _local_events_alignment_needed(conn)
             job = _fts_job(conn)
             retired = conn.execute("SELECT 1 FROM sqlite_master WHERE name='maintenance_fts_retired'").fetchone() is not None

@@ -105,7 +105,7 @@ class GatewayHistoryLedger:
                     conn.close()
                     raise
 
-            with scoped_connection(self.path, False, connect) as conn:
+            with scoped_connection(self.path, False, connect, admission_wait_seconds=sqlite_timeout) as conn:
                 try:
                     current = self.path.lstat()
                     if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):

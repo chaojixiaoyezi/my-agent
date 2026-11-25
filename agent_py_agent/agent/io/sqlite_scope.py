@@ -478,10 +478,12 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
 
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                      *, rebuild_projection=False) -> Iterator[sqlite3.Connection]:
+                      *, rebuild_projection=False, admission_wait_seconds=None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
+    S3 复审 D-P1-6：admission_wait_seconds 是新开连接时容量准入的等待上限，调用方按自己给 SQLite 的忙等上限传
+    （timeout=0 的非阻塞打开传 0）；不传时沿用 guarded_runtime_connect 的默认上限。
     """
     if (not read_only and runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
             and not runtime_db_exclusive_owned(path)):
@@ -494,7 +496,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
             raise error
     def guarded_connect():
         try:
-            return guarded_runtime_connect(path, connect)
+            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
         except BaseException as error:
             # 只重试打开前的可重建定位投影；yield后的业务事务从不自动重放。
             if read_only or not rebuild_projection or sqlite_error_details(error).get("category") != "structural":
@@ -506,7 +508,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
                 deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
                 deferred.sqlite_recovery = report
                 raise deferred from error
-            return guarded_runtime_connect(path, connect)
+            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
     with scoped_guarded_connection(path, read_only, guarded_connect) as conn:
         yield conn
 

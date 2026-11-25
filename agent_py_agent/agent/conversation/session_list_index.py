@@ -103,11 +103,12 @@ class SessionListIndex:
             if projection_page:
                 # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
                 connect = partial(self._open_projection, timeout=0, projection_page=True)
-                guarded = partial(guarded_runtime_connect, self.path, connect)
+                guarded = partial(guarded_runtime_connect, self.path, connect, admission_wait_seconds=0.0)
                 scope = scoped_guarded_connection(self.path, False, guarded)
             else:
                 connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
-                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof)
+                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
+                                          admission_wait_seconds=None if blocking else 0.0)
             with scope as conn:
                 try:
                     yield conn

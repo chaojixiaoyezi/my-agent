@@ -275,7 +275,7 @@ class ObservationIndex:
                     _close_failed_factory(raw, error)
                     raise
             try:
-                conn = stack.enter_context(scoped_connection(self.path, True, connect))
+                conn = stack.enter_context(scoped_connection(self.path, True, connect, admission_wait_seconds=seconds))
                 current = _identity(self.path)
                 if current is None or current[:2] != identity[:2]:
                     stack.close()

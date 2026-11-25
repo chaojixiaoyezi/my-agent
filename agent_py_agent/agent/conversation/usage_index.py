@@ -346,7 +346,7 @@ class UsageIndex(ObservationIndex):
                     object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
                     object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
                 raise
-        with scoped_connection(self.path, True, connect) as conn:
+        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0) as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')

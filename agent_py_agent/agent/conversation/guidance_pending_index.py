@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -34,6 +35,14 @@ from .observation_index import (
     _reader,
 )
 from .store_guidance_records import _guidance_queue_entry_matches_receipt
+
+
+# 函数用途: 有界打开的 SQLite 忙等上限：阻塞 5 秒、非阻塞 0，且不超过调用方期限的剩余时间；容量准入沿用同一上限。
+def _bounded_seconds(blocking, deadline):
+    seconds = 5 if blocking else 0
+    if deadline is not None:
+        seconds = min(seconds, max(0, deadline - time.monotonic()))
+    return seconds
 
 
 # LLM: 无coverage字段的旧列表入口不能把未知退休状态当pending；重试推进同一持久游标。
@@ -73,7 +82,8 @@ class GuidancePendingIndex(ObservationIndex):
                 _identity(Path(str(self.path) + suffix))
             try:
                 with scoped_connection(self.path, False, lambda: self._open_bounded(blocking, deadline),
-                                       rebuild_projection=self._projection_rebuild_proof) as conn:
+                                       rebuild_projection=self._projection_rebuild_proof,
+                                       admission_wait_seconds=_bounded_seconds(blocking, deadline)) as conn:
                     try:
                         conn.execute('BEGIN IMMEDIATE')
                         yield conn
@@ -96,10 +106,7 @@ class GuidancePendingIndex(ObservationIndex):
     # LLM: target/status/sequence匹配实际查询；generation不符只丢投影，独立退休日志继续可恢复。
     # 函数用途: 初始化有界等待的WAL数据库。首次安装时一次性删掉旧版本遗留的缺失来源 'null' 行。
     def _open_bounded(self, blocking, deadline):
-        import time
-        seconds = 5 if blocking else 0
-        if deadline is not None:
-            seconds = min(seconds, max(0, deadline - time.monotonic()))
+        seconds = _bounded_seconds(blocking, deadline)
         identity = _identity(self.path)
         key = (str(self.path), *identity[:2])
         conn = connect_projection_sqlite(self.path, timeout=seconds)
