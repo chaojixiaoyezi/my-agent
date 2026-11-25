@@ -13,8 +13,9 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import closing, contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.json_io import locked_json_path
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
     CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION,
@@ -80,6 +82,11 @@ _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
 _HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
 _HISTORY_REPAIR_PARALLELISM = 4
+# S4-1：历史修复的并行轮次改用常驻守护池（工位数等于并行上限），不再每轮新建线程池再全部退出；空闲工位按池的空闲超时退役。
+_HISTORY_REPAIR_WORKERS = DurableDaemonThreadPoolExecutor(max_workers=_HISTORY_REPAIR_PARALLELISM,
+                                                          thread_name_prefix="history-repair")
+# 当前线程是否正在池工位上跑修复作业：池内作业不能再等同一个池（池满时会互等死锁）。
+_HISTORY_REPAIR_IN_POOL = threading.local()
 _HISTORY_LEGACY_VERIFIED: OrderedDict[str, tuple] = OrderedDict()
 _HISTORY_REPAIR_IDLE = threading.Condition(_HISTORY_REPAIR_LOCK)
 
@@ -739,6 +746,9 @@ def gateway_history_repairs_due() -> bool:
 
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     """按线程独占消费有界通知。SQLite 串行短写，原文读取可重叠。"""
+    if getattr(_HISTORY_REPAIR_IN_POOL, "active", False):
+        # 修复作业里不能再发起一轮（池满时会在自己的池上互等）；在取作业之前拒绝，不留下占着运行位的作业。
+        raise RuntimeError("history repair must not wait on its own worker pool")
     now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
         maximum = min(max(0, limit), _HISTORY_REPAIR_PARALLELISM - len(_HISTORY_REPAIR_RUNNING))
@@ -754,10 +764,21 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     if len(jobs) == 1:
         _maintain_history_repair(jobs[0])
     elif jobs:
-        # 同一轮只借固定数量的线程，全部退出后归还维护槽。
-        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix=threading.current_thread().name) as workers:
-            list(workers.map(_maintain_history_repair, jobs))
+        # 同一轮至多并行上限个作业，全部完成后归还维护槽；作业在调用方上下文的副本里运行（与 3.14t 上新建线程继承上下文一致）。
+        futures = [_HISTORY_REPAIR_WORKERS.submit(copy_context().run, _maintain_pooled_history_repair, job) for job in jobs]
+        wait_futures(futures)
+        for future in futures:
+            future.result()
     return len(jobs)
+
+
+# 函数用途: 在池工位上跑一个修复作业，期间标记本线程在修复池内。
+def _maintain_pooled_history_repair(job):
+    _HISTORY_REPAIR_IN_POOL.active = True
+    try:
+        _maintain_history_repair(job)
+    finally:
+        _HISTORY_REPAIR_IN_POOL.active = False
 
 
 def _maintain_history_repair(job):
