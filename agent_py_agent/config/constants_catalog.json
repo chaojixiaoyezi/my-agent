@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1857,
+  "count": 1856,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10730,14 +10730,6 @@
       "unit": "个",
       "category": "其它",
       "description": "每个库最多停放的空闲受守护连接条数（各开启方合计）。"
-    },
-    {
-      "name": "SQLITE_PARKED_PER_PROCESS_COUNT",
-      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
-      "value": 48,
-      "unit": "个",
-      "category": "其它",
-      "description": "本进程最多停放的空闲受守护连接条数；另受连接账本的缓存上限约束（停放即计入 sqlite_cached）。"
     },
     {
       "name": "RUN_CLOSEOUT_BACKFILL_GRACE_SECONDS",

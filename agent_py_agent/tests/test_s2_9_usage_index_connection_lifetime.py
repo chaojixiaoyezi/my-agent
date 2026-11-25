@@ -66,7 +66,7 @@ def test_usage_connections_close_after_each_call(threads):
     for number, thread_id in enumerate(ids):
         store.model_usage.append_once(_request(thread_id, number))
         assert store.model_usage.summary(thread_id)["event_count"] == 1
-        assert len(_open_usage_databases(store)) <= recovery_guard.SQLITE_PARKED_PER_PROCESS_COUNT
+        assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
     _retire_after_idle_period()
     assert _open_usage_databases(store) == set()
 
@@ -79,7 +79,7 @@ def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
             store.model_usage.append_once(_request(thread_id, number))
             assert store.model_usage.summary(thread_id)["event_count"] == 1
             widest = max(widest, len(_open_usage_databases(store)))
-        assert widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.SQLITE_PARKED_PER_PROCESS_COUNT
-    assert len(_open_usage_databases(store)) <= recovery_guard.SQLITE_PARKED_PER_PROCESS_COUNT
+        assert widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.parked_process_capacity()
+    assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
     _retire_after_idle_period()
     assert _open_usage_databases(store) == set()

@@ -32,8 +32,6 @@ _UNCLOSED_PARKED = []
 _INHERITED_PARKED = []
 # 每个库最多停放的空闲受守护连接条数（各开启方合计）。
 SQLITE_PARKED_PER_DB_COUNT = 3
-# 本进程最多停放的空闲受守护连接条数；另受连接账本的缓存上限约束（停放即计入 sqlite_cached）。
-SQLITE_PARKED_PER_PROCESS_COUNT = 48
 
 
 # LLM: fork 回调里不调 SQLite C 接口、不关任何 FD；继承的停放栈只留引用（S3-11a）。
@@ -555,6 +553,7 @@ def _parkable(record) -> bool:
 #   同样直接关闭，所以调用方可以把它当作 close_runtime_connection 的替代。
 # 函数用途: 把用完的可停放连接复位、核对后放回跨线程停放栈；不能停放就物理关闭。返回是否已停放。
 def park_runtime_connection(conn) -> bool:
+    capacity = parked_process_capacity()
     by_id, by_path = _records()
     record = by_id.get(id(conn))
     if (record is None or record.get("shared") is None or record["pid"] != os.getpid()
@@ -583,12 +582,22 @@ def park_runtime_connection(conn) -> bool:
         same_db = sum(len(stack) for key, stack in _PARKED.items() if key[0] == path)
         total = sum(len(stack) for stack in _PARKED.values())
         parked = (_PARKED_EPOCHS.get(path, 0) == record["epoch"] and same_db < SQLITE_PARKED_PER_DB_COUNT
-                  and total < SQLITE_PARKED_PER_PROCESS_COUNT)
+                  and total < capacity)
         if parked:
             _PARKED.setdefault(record["shared"], []).append(record)
     if not parked:
         _close_parked(record)
     return parked
+
+
+# LLM: S3-11b：停放即计入连接账本的缓存（sqlite_cached），所以全进程停放总数的上限就取账本当前生效的进程缓存上限
+#   （常数与 S3-6 容量画像取大），不再另设更紧的固定值；停放是作用域缓存的跨线程版本，两者共用这份额度，FD 受压时
+#   账本最先回收停放连接。每库上限 SQLITE_PARKED_PER_DB_COUNT 不变。在停放锁外调用。
+# 函数用途: 返回本进程停放连接总数的上限。
+def parked_process_capacity() -> int:
+    from ..io.sqlite_pool import sqlite_capacity_limits
+
+    return int(sqlite_capacity_limits()["cache_per_process"])
 
 
 # LLM: S3-11a：后进先出取一条停放记录，在停放锁外核对：同进程、停放代次未变、未超空闲期限、无恢复意图、库与代次锁身份

@@ -302,7 +302,8 @@ def test_parked_connections_are_bounded_visible_and_reclaimed_first(tmp_path, mo
     assert health["ledger"]["sqlite_cached"] >= recovery_guard.SQLITE_PARKED_PER_DB_COUNT
     assert sqlite_pool._evict_for_refusal(Path(os.path.abspath(path)), "sqlite_connection_capacity_database")
     assert len(_parked(path)) == recovery_guard.SQLITE_PARKED_PER_DB_COUNT - 1
-    monkeypatch.setattr(recovery_guard, "SQLITE_PARKED_PER_PROCESS_COUNT", len(_parked(path)))
+    limit = len(_parked(path))
+    monkeypatch.setattr(recovery_guard, "parked_process_capacity", lambda: limit)
     _in_thread(lambda: _use(other))
     assert _parked(other) == []
     before = _held(path)

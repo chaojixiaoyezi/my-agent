@@ -10,6 +10,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.store_guidance_records import _guidance_entry_from_request
+from agent_py_agent.agent.runtime_db import recovery_guard
 
 
 # LLM: 固定切片迁移真实队列，热路只计实际解析与返回结果。
@@ -46,10 +47,14 @@ def test_guidance_pending_and_recent_cost_does_not_grow_with_history(tmp_path, m
         return value
 
     monkeypatch.setattr(json, "loads", observe)
+    # S3-11b：插话投影的快路与写路径连接归还后停放复用（每库有界）；比较 FD 前后都先退役该库停放的连接，只查停放之外的泄漏。
+    index_path = store.guidance.ledger.pending_index().path
+    recovery_guard.retire_parked_runtime_connections(index_path)
     before = len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else None
     found = store.guidance.pending("thread", "target", limit=20)
     recent, errors = store.guidance.recent_report("thread", "target", limit=20)
     if before is not None:
+        recovery_guard.retire_parked_runtime_connections(index_path)
         assert len(os.listdir("/dev/fd")) == before
     assert not errors
     assert {entry.guidance_id for entry in found} == {row["guidance_id"] for row in rows[history:]}
@@ -394,6 +399,9 @@ def test_guidance_retirement_and_pending_sql_use_exact_indexes(tmp_path, monkeyp
     store = ConversationStore(tmp_path / 'conversations')
     entry = store.guidance.append({'target_type': 'thread', 'target_id': 'target', 'message': 'one'})
     index = store.guidance.ledger.pending_index()
+    # S3-11b：写路径与快路的连接归还后停放复用，停放时 trace 被清掉；每次借用前先退役已停放的，借用才各开一条装了
+    #   trace 的新连接（与原先每次新开一致）。
+    recovery_guard.retire_parked_runtime_connections(index.path)
     statements = []
     connect = sqlite3.connect
 
@@ -406,6 +414,7 @@ def test_guidance_retirement_and_pending_sql_use_exact_indexes(tmp_path, monkeyp
 
     monkeypatch.setattr(sqlite3, 'connect', observed)
     store.guidance.ledger.mark_delivered([entry.guidance_id], now=1)
+    recovery_guard.retire_parked_runtime_connections(index.path)
     assert store.guidance.pending('thread', 'target') == []
     retire_sql = next(sql for sql in statements if sql.startswith('DELETE FROM pending WHERE id='))
     page_sql = next(sql for sql in statements if sql.startswith('SELECT e.* FROM pending p JOIN entries'))

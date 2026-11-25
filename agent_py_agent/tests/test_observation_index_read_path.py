@@ -319,8 +319,11 @@ def test_read_deadline_still_applies_and_closes_connection(tmp_path, monkeypatch
                 assert conn is not None
                 conn.execute('SELECT 1 FROM meta').fetchone()
                 read_finished.set()
-        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+        with pytest.raises(sqlite3.ProgrammingError):
             conn.execute('SELECT 1')
+        # S3-11b：无作用域的快路借用拿到租期访问层；期限异常结束的借用不停放，背后的物理连接已关闭。
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            getattr(conn, '_target', conn).execute('SELECT 1')
 
 
 def test_unchanged_receipt_publication_does_not_grow_wal(tmp_path):

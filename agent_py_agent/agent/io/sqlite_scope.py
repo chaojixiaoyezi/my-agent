@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -494,6 +494,7 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     S3-10h：reusable=True 声明这条连接可留在自有作用域里复用。作用域缓存命中时不再调用开启方的工厂，所以只有
     工厂里的设置固定不变、每次借用的事务与 PRAGMA 都在借用处执行的开启方才能声明；工厂里做逐次借用工作的
     （BEGIN、按期限的 busy_timeout、按调用切换日志模式）不声明，仍用标准库连接，归还即丢弃。
+    S3-11b：逐次借用的工作可以移进 scoped_connection 的 prepare（每次借用都在 yield 之前执行），开启方随后即可声明。
     """
     from .sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
 
@@ -540,11 +541,13 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
 
 
 # LLM: 结构错误只对可重建写投影在 yield 之前恢复重试一次；shared（S3-11a）只改变物理连接的去向（停放复用），
-#   不改变准入、代次门与错误分型。
+#   不改变准入、代次门与错误分型。S3-11b：prepare 算作打开的一部分，每次借用（新开、作用域命中、停放借出）都在
+#   yield 之前执行；它的结构错误与工厂里的一样先恢复再重借一次，工厂这次已恢复过的不再恢复。
 # 函数用途: 在代次门与作用域缓存之下借用一条投影/运行库连接。
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                      *, rebuild_projection=False, admission_wait_seconds=None, shared=None) -> Iterator[sqlite3.Connection]:
+                      *, rebuild_projection=False, admission_wait_seconds=None, shared=None,
+                      prepare=None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
@@ -552,6 +555,8 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     （timeout=0 的非阻塞打开传 0）；不传时沿用 guarded_runtime_connect 的默认上限。
     S3-11a：shared 是开启方标签（常量）。给出时物理连接归还后停放到跨线程停放栈，按 (库, 只读与否, 标签) 复用；
     只给每次借用的事务/PRAGMA 都在借用处设置、且工厂超时固定的开启方使用。
+    S3-11b：prepare(conn) 放每次借用的工作（按本次期限的 busy_timeout、读事务、按次的安装核对）。工厂只做固定设置，
+    复用的连接也照样经过 prepare，等价于每次新开；prepare 失败时这条连接按借用失败退役，不会被缓存或停放。
     """
     if (not read_only and runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
             and not runtime_db_exclusive_owned(path)):
@@ -562,22 +567,45 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
             error = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
             error.sqlite_recovery = report
             raise error
+    rebuilt = False
+
+    def rebuildable(error):
+        return not read_only and rebuild_projection and sqlite_error_details(error).get("category") == "structural"
+
+    def rebuild(error):
+        nonlocal rebuilt
+        request_runtime_db_recovery(path, reason="sqlite_structural_error")
+        from .sqlite_recovery import recover_sqlite_database
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
+        if report['status'] not in {'healthy', 'recovered', 'superseded'}:
+            deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
+            deferred.sqlite_recovery = report
+            raise deferred from error
+        rebuilt = True
+
     def guarded_connect():
         try:
             return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
         except BaseException as error:
             # 只重试打开前的可重建定位投影；yield后的业务事务从不自动重放。
-            if read_only or not rebuild_projection or sqlite_error_details(error).get("category") != "structural":
+            if not rebuildable(error):
                 raise
-            request_runtime_db_recovery(path, reason="sqlite_structural_error")
-            from .sqlite_recovery import recover_sqlite_database
-            report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
-            if report['status'] not in {'healthy', 'recovered', 'superseded'}:
-                deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
-                deferred.sqlite_recovery = report
-                raise deferred from error
+            rebuild(error)
             return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
-    with scoped_guarded_connection(path, read_only, guarded_connect, shared=shared) as conn:
+    if prepare is None:
+        with scoped_guarded_connection(path, read_only, guarded_connect, shared=shared) as conn:
+            yield conn
+        return
+    with ExitStack() as stack:
+        try:
+            conn = stack.enter_context(scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,
+                                                                 prepare=prepare))
+        except BaseException as error:
+            if rebuilt or not rebuildable(error):
+                raise
+            rebuild(error)
+            conn = stack.enter_context(scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,
+                                                                 prepare=prepare))
         yield conn
 
 
@@ -643,12 +671,13 @@ def scoped_projection_read(path, connect, *, generation):
 
 
 # LLM: 恢复意图优先：有意图时先退役本线程闲置连接与该库全部停放连接再拒绝；shared 给出时作用域未命中与无作用域
-#   借用都先查停放栈（S3-11a）。结构错误照旧登记恢复意图。
+#   借用都先查停放栈（S3-11a）。S3-11b：shared 给出时作用域键也带上开启方标签（与停放键一致），连接在作用域里也只回到
+#   建它的开启方手里；prepare 在 yield 之前、同一错误区里对每次借用执行。结构错误照旧登记恢复意图。
 # 函数用途: 为已有代次门的工厂选择作用域缓存、停放复用或短连接。
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                              *, shared=None) -> Iterator[sqlite3.Connection]:
-    """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 见 scoped_connection（S3-11a）。"""
+                              *, shared=None, prepare=None) -> Iterator[sqlite3.Connection]:
+    """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
     if runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")
@@ -658,14 +687,22 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
             connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect)
         if scope is not None and _scope_owned(scope):
             key = scope.pid, scope.thread_id, Path(os.path.abspath(path)), read_only
+            if shared is not None:
+                key += (shared,)
             with _scope_connection(scope, key, connect) as conn:
+                if prepare is not None:
+                    prepare(conn)
                 yield conn
             return
         if shared is not None:
             with _shared_short_connection(connect) as conn:
+                if prepare is not None:
+                    prepare(conn)
                 yield conn
             return
         with _short_connection(connect) as conn:
+            if prepare is not None:
+                prepare(conn)
             yield conn
     except BaseException as error:
         if sqlite_error_details(error).get("category") == "structural":

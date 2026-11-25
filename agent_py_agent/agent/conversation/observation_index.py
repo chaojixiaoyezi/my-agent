@@ -215,8 +215,8 @@ class ObservationIndex:
     def _open(self):
         identity = _identity(self.path)
         key = (str(self.path), *identity[:2])
-        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 _connection 的借用处执行，可在作用域里复用。只读快路的工厂里
-        #   有 BEGIN、按期限的 busy_timeout 与 meta 探测，不声明复用（见 _read_connection）。
+        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 _connection 的借用处执行，可在作用域里复用。只读快路的
+        #   BEGIN、按期限的 busy_timeout 与 meta 探测在它的 prepare 里按次执行（S3-11b，见 _read_connection）。
         conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
         conn.row_factory = sqlite3.Row
         try:
@@ -243,6 +243,10 @@ class ObservationIndex:
             _close_failed_factory(conn, error)
             raise
 
+    # LLM: S3-11b：工厂只开连接、设行工厂（固定设置）；busy_timeout（按本次 blocking 与期限）、读事务与 meta 探测都在
+    #   prepare 里按次执行，作用域命中或停放借出的连接因此与新开等价。prepare 的异常与原先工厂里的同路：CORRUPT/NOTADB
+    #   退回写路径、损坏意图下的推迟让给写路径、其它照旧上抛。按类区分开启方（观测、插话、用量各一个标签）。
+    # 函数用途: 借出一条已安装投影的只读快照连接；不满足快路前提时给 None。
     @contextmanager
     def _read_connection(self, *, blocking=True, deadline=None):
         """已安装且 WAL 设施齐备时只读；返回 None 由调用方在退出后进入原写路径。"""
@@ -267,18 +271,22 @@ class ObservationIndex:
         conn = None
         with ExitStack() as stack:
             def connect():
-                raw = connect_projection_sqlite(self.path, read_only=True, timeout=seconds)
+                raw = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
                 try:
                     raw.row_factory = sqlite3.Row
-                    raw.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
-                    raw.execute("BEGIN")
-                    raw.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
                     return raw
                 except BaseException as error:
                     _close_failed_factory(raw, error)
                     raise
+
+            def begin(conn):
+                conn.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
+                conn.execute("BEGIN")
+                conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
             try:
-                conn = stack.enter_context(scoped_connection(self.path, True, connect, admission_wait_seconds=seconds))
+                conn = stack.enter_context(scoped_connection(
+                    self.path, True, connect, admission_wait_seconds=seconds,
+                    shared=(type(self).__qualname__, "read"), prepare=begin))
                 current = _identity(self.path)
                 if current is None or current[:2] != identity[:2]:
                     stack.close()

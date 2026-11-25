@@ -11,6 +11,7 @@ S3-10e 让自有作用域里的投影连接改用可跟踪游标的连接类，�
 锁定：
 - 未声明的开启方在自有作用域里每次借用都调用工厂：快路每次借用都在自己的读事务里，busy_timeout 按本次的 blocking；
   插话写路径的 busy_timeout 按本次的 blocking；列表投影每次借用都执行打开；
+  （S3-11b 起快路与插话写路径的逐次工作移进 prepare 并已声明，这两条照样成立，复用见 test_s3_11b_prepared_projection_reuse。）
 - 声明了的开启方（观测写路径）仍在自有作用域里只用一条物理连接（S3-11a 起可能是先前停放的那条）。
 """
 from __future__ import annotations

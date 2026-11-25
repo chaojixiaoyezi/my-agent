@@ -27,7 +27,6 @@ from .observation_index import (
     _INSTALLED,
     _INSTALLED_LOCK,
     ObservationIndex,
-    _close_failed_factory,
     _directory_stamp,
     _identity,
     _legacy_slice,
@@ -65,7 +64,8 @@ class GuidancePendingIndex(ObservationIndex):
         self.last_work = {}
         self._quiet = None
 
-    # LLM: 所有新增等待共享原blocking/deadline；busy不是损坏，不得截断；每个出口关闭连接。
+    # LLM: 所有新增等待共享原blocking/deadline；busy不是损坏，不得截断；每个出口结束借用。S3-11b：工厂只做固定设置，
+    #   busy_timeout 与安装核对在 prepare 里按次执行，物理连接在作用域里复用、可跨线程停放（按类区分开启方）。
     # 函数用途: 打开一次私有SQLite事务，必要时仅重建损坏投影。
     @contextmanager
     def _connection(self, *, blocking=True, deadline=None):
@@ -81,9 +81,11 @@ class GuidancePendingIndex(ObservationIndex):
             for suffix in ('-wal', '-shm', '-journal'):
                 _identity(Path(str(self.path) + suffix))
             try:
-                with scoped_connection(self.path, False, lambda: self._open_bounded(blocking, deadline),
+                with scoped_connection(self.path, False, self._open_bounded,
                                        rebuild_projection=self._projection_rebuild_proof,
-                                       admission_wait_seconds=_bounded_seconds(blocking, deadline)) as conn:
+                                       admission_wait_seconds=_bounded_seconds(blocking, deadline),
+                                       shared=(type(self).__qualname__, 'write'),
+                                       prepare=lambda conn: self._prepare_bounded(conn, blocking, deadline)) as conn:
                     try:
                         conn.execute('BEGIN IMMEDIATE')
                         yield conn
@@ -103,43 +105,46 @@ class GuidancePendingIndex(ObservationIndex):
         directory = _directory_stamp(self.storage.root)
         return (journal, legacy, directory[:2]) if directory and (journal or legacy) else None
 
-    # LLM: target/status/sequence匹配实际查询；generation不符只丢投影，独立退休日志继续可恢复。
-    # 函数用途: 初始化有界等待的WAL数据库。首次安装时一次性删掉旧版本遗留的缺失来源 'null' 行。
-    def _open_bounded(self, blocking, deadline):
+    # LLM: S3-11b：工厂只开连接、设行工厂（固定设置），不执行 SQL，作用域命中或停放借出时不调用它也不缺任何借用状态；
+    #   每次借用的 busy_timeout、synchronous 与安装核对都在 _prepare_bounded。
+    # 函数用途: 打开插话投影库的一条物理连接。
+    def _open_bounded(self):
+        conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # LLM: target/status/sequence匹配实际查询；generation不符只丢投影，独立退休日志继续可恢复。S3-11b：每次借用（新开、作用域
+    #   命中、停放借出）都在 yield 之前执行，与原工厂同序：先按本次 blocking/期限设 busy_timeout，安装 DDL 照旧沿用它；
+    #   generation 每次借用都复核，安装仍由 _INSTALLED 只做一次。结构错误由 scoped_connection 与工厂里的一样恢复重试。
+    # 函数用途: 为本次借用设置忙等上限并核对、必要时安装 WAL 投影表结构。首次安装时一次性删掉旧版本遗留的缺失来源 'null' 行。
+    def _prepare_bounded(self, conn, blocking, deadline):
         seconds = _bounded_seconds(blocking, deadline)
         identity = _identity(self.path)
         key = (str(self.path), *identity[:2])
-        conn = connect_projection_sqlite(self.path, timeout=seconds)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute(f'PRAGMA busy_timeout={int(seconds * 1000)}')
-            conn.execute('PRAGMA synchronous=FULL')
-            with _INSTALLED_LOCK:
-                if key in _INSTALLED and identity[2] and self._get(conn, 'generation', '') != 'guidance_pending.v1':
-                    _INSTALLED.discard(key)
-                if key not in _INSTALLED or not identity[2]:
-                    conn.execute('PRAGMA journal_mode=WAL')
-                    conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)')
-                    generation = self._get(conn, 'generation', '')
-                    if generation != 'guidance_pending.v1':
-                        for table in ('acks', 'entries', 'pending', 'sources', 'errors'):
-                            conn.execute(f'DROP TABLE IF EXISTS {table}')
-                        conn.execute('DELETE FROM meta')
-                        self._put(conn, 'generation', 'guidance_pending.v1')
-                    conn.execute('CREATE TABLE IF NOT EXISTS acks(id TEXT PRIMARY KEY,at REAL NOT NULL)')
-                    conn.execute('CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,sequence INTEGER,length INTEGER,dedupe TEXT)')
-                    conn.execute('CREATE INDEX IF NOT EXISTS entries_recent ON entries(target_type,target_id,sequence DESC)')
-                    conn.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,status TEXT,sequence INTEGER)')
-                    conn.execute('CREATE INDEX IF NOT EXISTS pending_target ON pending(target_type,target_id,status,sequence DESC)')
-                    conn.execute('CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY,stamp TEXT,offset INTEGER)')
-                    conn.execute('CREATE TABLE IF NOT EXISTS errors(path TEXT,offset INTEGER,error TEXT,PRIMARY KEY(path,offset))')
-                    conn.execute("DELETE FROM sources WHERE stamp='null'")
-                    conn.commit()
-                    _INSTALLED.add(key)
-            return conn
-        except BaseException as error:
-            _close_failed_factory(conn, error)
-            raise
+        conn.execute(f'PRAGMA busy_timeout={int(seconds * 1000)}')
+        conn.execute('PRAGMA synchronous=FULL')
+        with _INSTALLED_LOCK:
+            if key in _INSTALLED and identity[2] and self._get(conn, 'generation', '') != 'guidance_pending.v1':
+                _INSTALLED.discard(key)
+            if key not in _INSTALLED or not identity[2]:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)')
+                generation = self._get(conn, 'generation', '')
+                if generation != 'guidance_pending.v1':
+                    for table in ('acks', 'entries', 'pending', 'sources', 'errors'):
+                        conn.execute(f'DROP TABLE IF EXISTS {table}')
+                    conn.execute('DELETE FROM meta')
+                    self._put(conn, 'generation', 'guidance_pending.v1')
+                conn.execute('CREATE TABLE IF NOT EXISTS acks(id TEXT PRIMARY KEY,at REAL NOT NULL)')
+                conn.execute('CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,sequence INTEGER,length INTEGER,dedupe TEXT)')
+                conn.execute('CREATE INDEX IF NOT EXISTS entries_recent ON entries(target_type,target_id,sequence DESC)')
+                conn.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,target_type TEXT,target_id TEXT,status TEXT,sequence INTEGER)')
+                conn.execute('CREATE INDEX IF NOT EXISTS pending_target ON pending(target_type,target_id,status,sequence DESC)')
+                conn.execute('CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY,stamp TEXT,offset INTEGER)')
+                conn.execute('CREATE TABLE IF NOT EXISTS errors(path TEXT,offset INTEGER,error TEXT,PRIMARY KEY(path,offset))')
+                conn.execute("DELETE FROM sources WHERE stamp='null'")
+                conn.commit()
+                _INSTALLED.add(key)
 
     # LLM: 内部无dedupe消息的正退休事实只追加；不能代替幂等回执的provider确认。
     # 函数用途: 安装从日志恢复的精确送达事实并清理内部pending候选。
