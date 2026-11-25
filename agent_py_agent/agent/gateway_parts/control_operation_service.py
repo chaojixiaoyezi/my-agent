@@ -95,6 +95,14 @@ _CONTROL_RETENTION_MAX_CURSORS = 32
 _CONTROL_RETENTION_SCANS = OrderedDict()
 # 各根一份代次引用续扫视图，与回执续扫句柄共用上限与锁。
 _CONTROL_REFERENCE_VIEWS = OrderedDict()
+# S4-5g：各根一份退役整轮证明（目录戳、整轮所见最早的未到龄终态回执时刻），与续扫句柄共用上限与锁。
+_CONTROL_RETENTION_PROOFS = OrderedDict()
+# S4-5g：各根跨片累计的本轮证据（起始目录戳、最早未到龄终态时刻、是否有阻断条目），随续扫句柄一起续用。
+_CONTROL_RETENTION_PASSES = {}
+# S4-5g：目录 mtime 距本轮开始不足这么多秒时不发整轮证明（粗粒度时间戳下同一时钟格内的新增可能不改 mtime）。
+_CONTROL_RETENTION_RACY_STAMP_SECONDS = 2.0
+# S4-5g：「目录过新」判定读真实墙钟与文件 mtime 比较，导入时单独绑定，替换本模块 time 属性（只控单调时钟）的调用方不受影响。
+_retention_wall_clock = time.time
 _CONTROL_RETENTION_SCAN_LOCK = threading.Lock()
 _CONTROL_RESULT_PROJECTION_FIELDS = {
     "kind",
@@ -524,6 +532,9 @@ def _control_receipt_stat(directory, name):
     return os.lstat(directory / name)
 
 
+# LLM: S4-5g：只有「终态且未到保留期」这一种保留返回该回执的 updated_at，供整轮证明取最早到期；非终态、被引用、
+#   读不出、锁被拒、超预算、已删除一律返回 None，整轮证明因此失效（宁可多扫，不可漏退）。
+# 函数用途: 核验并按原事务退役一条超龄终态回执，返回仅因未到龄而保留时的更新时刻。
 def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, refs, deadline, result, fence):
     name = entry.name
     operation_id = name.removesuffix('.json')
@@ -549,7 +560,7 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
                 restore_stop_obligation(paths, operation_id, noted_at=float(receipt.stop_manifest["frozen_at"]))
             return
         if receipt.updated_at >= cutoff:
-            return
+            return float(receipt.updated_at)
         if refs is None or name in refs:
             result["kept_referenced"] += 1
             return
@@ -583,15 +594,29 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
         return
 
 
+# LLM: S4-5g：目录戳取设备、inode、大小、mtime、ctime；回执写口都是同目录原子替换，新增、替换、删除都会改它。
+# 函数用途: 把回执目录的 stat 结果压成可比较的目录戳。
+def _control_directory_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+# LLM: S4-5g：整轮证明=一轮从头扫到尾、每条回执都是「终态且仅因未到龄保留」、且整轮起止目录戳相同；任何阻断条目、
+#   中途目录变化或续扫中断都不发证明。证明只让后续片跳过（不删除任何东西），到最早到期时刻或目录一变即失效。
+# 函数用途: 续读一片回执并累计本轮证据，干净扫完整轮时登记该根的退役证明。
 def _scan_control_receipts(paths, directory, *, cutoff, refs, max_entries, deadline, result, fence):
     key = paths.root
     info = os.fstat(directory) if fence.native else directory.lstat()
     identity = info.st_dev, info.st_ino
     with _CONTROL_RETENTION_SCAN_LOCK:
         cached = _CONTROL_RETENTION_SCANS.pop(key, None)
+        tally = _CONTROL_RETENTION_PASSES.pop(key, None)
+        _CONTROL_RETENTION_PROOFS.pop(key, None)
     if cached is not None and cached[0] != identity:
         cached[1].close()
         cached = None
+    if cached is None or tally is None:
+        tally = {"stamp": _control_directory_stamp(info), "oldest": math.inf, "blocked": False,
+                 "racy": info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS}
     entries = cached[1] if cached is not None else os.scandir(directory)
     try:
         for _ in range(max_entries):
@@ -599,21 +624,73 @@ def _scan_control_receipts(paths, directory, *, cutoff, refs, max_entries, deadl
                 break
             entry = next(entries, None)
             if entry is None:
+                _publish_control_retention_proof(key, directory, tally, fence)
                 return
             if entry.name.endswith(".json") and _CONTROL_OPERATION_ID.fullmatch(entry.name[:-5]):
-                _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff, refs=refs,
-                                        deadline=deadline, result=result, fence=fence)
+                young = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff, refs=refs,
+                                                deadline=deadline, result=result, fence=fence)
+                if young is None:
+                    tally["blocked"] = True
+                else:
+                    tally["oldest"] = min(tally["oldest"], young)
         result["budget_exhausted"] = True
         with _CONTROL_RETENTION_SCAN_LOCK:
             _CONTROL_RETENTION_SCANS[key] = (identity, entries)
+            _CONTROL_RETENTION_PASSES[key] = tally
             while len(_CONTROL_RETENTION_SCANS) > _CONTROL_RETENTION_MAX_CURSORS:
-                _CONTROL_RETENTION_SCANS.popitem(last=False)[1][1].close()
+                dropped, cursor = _CONTROL_RETENTION_SCANS.popitem(last=False)
+                _CONTROL_RETENTION_PASSES.pop(dropped, None)
+                cursor[1].close()
         entries = None
     finally:
         if entries is not None:
             entries.close()
 
 
+# LLM: S4-5g：扫到目录尾后再取一次目录戳，与本轮起始戳相同才说明本轮没有漏看新条目；阻断、戳变，或本轮开始时
+#   目录 mtime 还在「过新」窗口内（同一时钟格内的新增可能不改 mtime）时都不登记，等下一轮目录静下来再证明。
+# 函数用途: 干净整轮结束时登记（目录戳，最早未到龄终态时刻）作为该根的退役证明。
+def _publish_control_retention_proof(key, directory, tally, fence):
+    if tally["blocked"] or tally["racy"]:
+        return
+    try:
+        info = os.fstat(directory) if fence.native else directory.lstat()
+    except OSError:
+        return
+    if _control_directory_stamp(info) != tally["stamp"]:
+        return
+    with _CONTROL_RETENTION_SCAN_LOCK:
+        _CONTROL_RETENTION_PROOFS[key] = (tally["stamp"], tally["oldest"])
+        while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:
+            _CONTROL_RETENTION_PROOFS.popitem(last=False)
+
+
+# LLM: S4-5g：只在（目录戳不变）且（本次截止线仍不晚于证明里最早的未到龄终态时刻，即还没有任何回执到龄）时放行跳过；
+#   一次 lstat，不开目录链、不取栅栏、不清点代次。读不到、戳变或已到期都撤销证明并走原整片扫描。
+# 函数用途: 判断该根本片能否凭上一轮整轮证明跳过退役扫描。
+def _control_retention_proven(paths, *, cutoff):
+    key = paths.root
+    with _CONTROL_RETENTION_SCAN_LOCK:
+        proof = _CONTROL_RETENTION_PROOFS.get(key)
+    if proof is None:
+        return False
+    stamp, oldest = proof
+    try:
+        info = os.lstat(Path(paths.root) / "control_operations")
+        current = _control_directory_stamp(info) if stat.S_ISDIR(info.st_mode) else None
+    except OSError:
+        current = None
+    if current == stamp and cutoff <= oldest:
+        return True
+    with _CONTROL_RETENTION_SCAN_LOCK:
+        if _CONTROL_RETENTION_PROOFS.get(key) == proof:
+            _CONTROL_RETENTION_PROOFS.pop(key, None)
+    return False
+
+
+# LLM: S4-5g：整轮证明成立时直接返回空结果（budget_exhausted=False），车道据此进入空载退避；证明不成立走原整片逻辑，
+#   退役条件、栅栏、引用核验与续扫游标全部不变。
+# 函数用途: 按原操作事务退役一片超龄终态回执，目录未变且无回执到龄时免扫。
 def prune_terminal_control_operations(
     paths: GatewayPaths, *, now: float, retention_days: int, max_entries: int = 128, max_ms: int = 25,
 ) -> dict:
@@ -623,6 +700,9 @@ def prune_terminal_control_operations(
         return result
     if max_entries <= 0 or max_ms <= 0:
         result["budget_exhausted"] = True
+        return result
+    # S4-5g：上一轮干净整轮证明仍成立（目录未变、还没有回执到龄）时本片无事可做，不重扫全部回执。
+    if _control_retention_proven(paths, cutoff=now - retention_days * 86400):
         return result
     deadline = time.monotonic() + max_ms / 1000
     # 缺少 dir_fd/no-follow 目录能力的宿主（如 Windows）走已校验路径链的可移植分支，其余保持原描述符链。

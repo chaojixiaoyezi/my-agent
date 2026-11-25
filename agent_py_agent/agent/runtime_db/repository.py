@@ -1127,6 +1127,9 @@ class RuntimeRepository(
                    "after_task_run_id": items[-1]["task_run_id"]} if items and partial else None)
         return {"items": items, "next_cursor": cursor, "partial": partial}
 
+    # LLM: S4-5g：游标值没变（空载时每轮都是 {} → {}）就不开写事务，免得每次发现都推进 runtime.db WAL、
+    #   让后台规划器误以为 owner 有新写入；值变了照旧写，进度语义与并发覆盖规则不变。
+    # 函数用途: 读一页未收口的任务运行并保存轮转游标，游标不变时不写库。
     def next_open_task_runs_reconcile_page(self) -> list[sqlite3.Row]:
         """发现轮转游标只保存进度；受保护对象下一轮绕回重试，不扫描终态历史。"""
         key = "task_run_closeout.cursor"
@@ -1137,9 +1140,11 @@ class RuntimeRepository(
         except (ValueError, TypeError):
             cursor = {}
         page = self.open_task_runs_page(**cursor)
-        with self.transaction() as conn:
-            conn.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
-                         "SET value=excluded.value", (key, json.dumps(page["next_cursor"] or {})))
+        value = json.dumps(page["next_cursor"] or {})
+        if (row["value"] if row else json.dumps({})) != value:
+            with self.transaction() as conn:
+                conn.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
+                             "SET value=excluded.value", (key, value))
         return page["items"]
 
     def settle_empty_task_run(self, *, task_run_id: str, task_id: str,

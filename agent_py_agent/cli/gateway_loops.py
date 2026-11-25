@@ -94,7 +94,7 @@ from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, res
 from ..agent.ingestion.continuous_monitor import recover_active_audit_harvesters
 from ..agent.observability.concurrency_metrics import background_tick_inflight
 from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
-from ..agent.owner_scoped_pool import shared_active_owner_registry
+from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
 from ..agent.owner_wake_discovery import (
     OwnerWakeCursor,
     bind_owner_activity_index,
@@ -2598,6 +2598,8 @@ def _memory_curator_workers(agent: object) -> int:
 # 类用途: 为单 Gateway 按 owner 公平提交独立的 thread 后台车道。
 class _BackgroundOwnerPlannerMixin:
     # LLM: 只读取原store/数据库已声明路径的stat和登记本活动代次；未知或拒读时禁用退避，不扫描正文或创建新权威。
+    #   S4-5g：活动代次取登记表的活动时刻（真实入站、到期调度认领），Gateway 自己的周期发现补登记不算新活动；
+    #   没有活动时刻表的旧登记表替身沿用登记时刻。新唤醒落在 wake_queue/urgent|normal 子目录，两者的 stat 也进签名。
     # 函数用途: 发现新唤醒、请求、策略与数据库写入，使空闲owner在下一拍立即恢复规划。
     def _owner_planner_signature(self, scheduler: object) -> tuple | None:
         store = getattr(scheduler, "store", None)
@@ -2612,6 +2614,10 @@ class _BackgroundOwnerPlannerMixin:
             getattr(store, "session_tasks_dir", None),
             getattr(store, "background_claims_dir", None),
         ]
+        wake_queue = getattr(store, "wake_queue_dir", None)
+        if wake_queue is not None:
+            # S4-5g：唤醒文件写在 urgent/normal 子目录里，父目录 stat 看不到；后台发现补登记不再算活动后由这两个 stat 兜住。
+            paths.extend(Path(wake_queue) / lane for lane in ("urgent", "normal"))
         for repo in (getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "store", None)):
             db_path = getattr(repo, "db_path", None)
             if db_path is not None:
@@ -2638,7 +2644,8 @@ class _BackgroundOwnerPlannerMixin:
         if registry is not None and hasattr(registry, "_recorded_at"):
             owner = owner_identity_from_config(agent.config)
             with registry._lock:
-                activity = registry._recorded_at.get((owner.provider, owner.owner_kind, owner.owner_id), 0.0)
+                stamps = getattr(registry, "_activity_at", registry._recorded_at)
+                activity = stamps.get((owner.provider, owner.owner_kind, owner.owner_id), 0.0)
         return tuple(signatures), activity
 
     # LLM: 0/非法配置或未知来源维持每拍规划；活动、新代次、已到点或条件型重试才清零，普通冷却及表内旧身份不算新活动。
@@ -3476,7 +3483,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._wake_discovery_retry_at = time.monotonic() + min(interval, _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS)
             return
         self._wake_discovery_retry_at = 0.0
-        seeded, next_cursor = record_discovery_page(self._registry, page), page.next_cursor
+        with discovery_record_scope():
+            seeded = record_discovery_page(self._registry, page)
+        next_cursor = page.next_cursor
         self._wake_discovery_cursor = next_cursor
         self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
         if seeded:
@@ -5128,12 +5137,13 @@ class _GatewayOrphanReconciler:
             self._discovery_cursor = None
             return
         limit = _positive_int_config(self._base_agent, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT)
-        page = seed_registry_page_from_disk(
-            self._registry,
-            owners_dir,
-            limit=limit,
-            after_cursor=self._discovery_cursor,
-        )
+        with discovery_record_scope():
+            page = seed_registry_page_from_disk(
+                self._registry,
+                owners_dir,
+                limit=limit,
+                after_cursor=self._discovery_cursor,
+            )
         self._discovery_cursor = page.next_cursor
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。

@@ -11,6 +11,7 @@ HTTP、请求 worker 与后台调度共用同一池；只读状态使用 peek，
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import logging
 import os
@@ -798,6 +799,22 @@ class OwnerScopedAgentPool:
         return True
 
 
+# S4-5g：后台磁盘发现补登记的作用域标记。作用域内的 record 仍刷新登记时刻（退休重检以它为准），但不推进 owner 活动时刻。
+_DISCOVERY_RECORD_SCOPE = contextvars.ContextVar("owner_registry_discovery_record", default=False)
+
+
+# LLM: S4-5g：Gateway 自己的周期发现（后台主循环发现页、孤儿收敛播种）只是重复确认表内身份，不是新入站；
+#   作用域只影响活动时刻，硬/软分层、LRU 次序、容量与退休重检完全不变。
+# 函数用途: 在作用域内把登记表 record 标为后台发现补登记，不推进规划器看到的 owner 活动时刻。
+@contextmanager
+def discovery_record_scope():
+    token = _DISCOVERY_RECORD_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _DISCOVERY_RECORD_SCOPE.reset(token)
+
+
 # LLM: 登记本只投影近期身份，实例与执行租用由共享 owner 池管理，持久工作另有事实源。
 # 类用途: 让真实入站和后台发现交换有界的活跃身份，不长期持有历史用户的完整实例。
 class ActiveOwnerRegistry:
@@ -820,8 +837,11 @@ class ActiveOwnerRegistry:
         self._soft: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
         self._recorded_at: dict[tuple, float] = {}
+        # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
+        self._activity_at: dict[tuple, float] = {}
 
-    # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。
+    # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。S4-5g：发现补登记作用域内只刷新
+    #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。
     # 函数用途: 记录用户的近期活动身份，按既有硬/软优先级维护容量。
     def record(self, owner: Any, *, hard: bool = True) -> bool:
         """登记 owner;返回是否在表内(软满拒入时 False)。硬:满时优先逐软再逐硬;软:满则拒。"""
@@ -829,6 +849,10 @@ class ActiveOwnerRegistry:
         with self._lock:
             self._recorded_at = {key: value for key, value in self._recorded_at.items() if key in self._hard or key in self._soft}
             self._recorded_at[key] = time.monotonic()
+            self._activity_at = {item: value for item, value in self._activity_at.items()
+                                 if item in self._hard or item in self._soft}
+            if not _DISCOVERY_RECORD_SCOPE.get():
+                self._activity_at[key] = self._recorded_at[key]
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -866,6 +890,7 @@ class ActiveOwnerRegistry:
             self._hard.pop(key, None)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
+            self._activity_at.pop(key, None)
             return True
 
     def snapshot(self) -> list[Any]:
