@@ -1081,6 +1081,25 @@ def _gateway_context_process_identity(context: GatewayRunContext) -> dict[str, o
     return identity or build_process_identity()
 
 
+# S4-6：启动那次 gc.freeze() 冻不到其后几分钟里陆续建成的缓存、索引与懒加载模块；服务循环运行满这么久后
+#   先回收一次、再冻结一次，之后自由线程的全量回收不再反复扫描这批长寿对象。只做一次。
+GATEWAY_GC_REFREEZE_AFTER_SECONDS = 600.0
+
+
+# LLM: 只由服务主循环调用一次。先 gc.collect()，此刻已不可达的环不会被冻进永久代；再 gc.freeze()。
+#   冻结只影响循环回收，引用计数照常释放对象；冻结之后才成为垃圾的环永不回收（一次性、规模以此刻存活对象为界）。
+#   退出时原 finally 的 gc.unfreeze() 照样释放整个永久代。失败只记异常类型，不中断服务循环。
+# 函数用途: 预热之后把长寿对象移入永久代，并打印冻结前后的对象数。
+def _refreeze_gateway_heap() -> None:
+    try:
+        before = gc.get_freeze_count()
+        gc.collect()
+        gc.freeze()
+        print(f"[gateway-gc-refreeze] frozen_before={before} frozen_after={gc.get_freeze_count()}", flush=True)
+    except Exception as exc:
+        _print_gateway_loop_error("gateway.gc.refreeze", "gateway", RuntimeError(type(exc).__name__))
+
+
 # LLM: Service wait accepts only a stop marker matching this exact process generation. Stale or
 # malformed files remain observable on disk but cannot terminate a freshly started Gateway.
 # A safe-restart request targeting this pid is drained here (stop requests win over restarts).
@@ -1097,8 +1116,13 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
     memory_refresh_error = None
     # 启动阶段的常驻对象移入永久代，第 2 代回收不再反复扫描它们；引用计数照常释放对象。
     gc.freeze()
+    # S4-6：预热之后再冻结一次（见 GATEWAY_GC_REFREEZE_AFTER_SECONDS），只做一次。
+    refreeze_at = time.monotonic() + GATEWAY_GC_REFREEZE_AFTER_SECONDS
     try:
         while True:
+            if refreeze_at is not None and time.monotonic() >= refreeze_at:
+                refreeze_at = None
+                _refreeze_gateway_heap()
             if memory_tracing is not None:
                 from ..agent.settings.live_switches import refresh_live_switches
 
