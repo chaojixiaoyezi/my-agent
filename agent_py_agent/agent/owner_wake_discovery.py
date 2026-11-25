@@ -66,6 +66,7 @@ from .io.sqlite_probe import (
     lowest_free_descriptor,
     sqlite_readonly_probe_uri,
 )
+from .io.verified_read_cache import resolve_directory_cached
 from .local_storage.owner_read_index import (
     OwnerReadIndex,
     acknowledge_pending_projection_changes,
@@ -2525,6 +2526,8 @@ def _store_roots(owner_home: Path):
 # LLM: Passive clients and wake discovery must share the same finite set of existing conversation
 # layouts. This helper never creates paths, follows no recursive glob, and receives an already
 # authenticated exact owner home from its caller.
+#   S4-5n2：去重键经 resolve_directory_cached 取规范路径（与 resolve(strict=False) 同值，可证明未变时复用），
+#   冷通知轮询不再对每个会话库逐级 lstat。
 # 函数用途: 列出某个 owner 家目录中已存在的会话库，供重启恢复和冷通知重放共用。
 def existing_conversation_store_roots(owner_home: str | Path) -> tuple[Path, ...]:
     resolved_home = Path(owner_home)
@@ -2532,7 +2535,7 @@ def existing_conversation_store_roots(owner_home: str | Path) -> tuple[Path, ...
     for store_root in _store_roots(resolved_home):
         if not store_root.is_dir():
             continue
-        unique.setdefault(str(store_root.resolve(strict=False)), store_root)
+        unique.setdefault(str(resolve_directory_cached(store_root)), store_root)
     return tuple(unique[key] for key in sorted(unique))
 
 

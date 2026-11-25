@@ -124,8 +124,13 @@ class OwnerHomeLocation:
     owner_home_dir: Path
 
 
+# LLM: S4-5n2：宿主根经 resolve_directory_cached 规范化——输入仍解析到同一目录、缓存的规范路径（末级不跟随）打开后仍是
+#   同一目录且内核真实路径不变才复用，否则照原样 Path.expanduser().resolve()；结果相同，每次 owner 解析不再逐级 lstat。
+# 函数用途: 把宿主根解析为规范路径并定位指定 owner 的家目录，不创建目录、不认证 owner。
 def resolve_owner_home_location(root: str | Path, identity: OwnerIdentity | None = None) -> OwnerHomeLocation:
-    home = Path(root).expanduser().resolve()
+    from ..io.verified_read_cache import resolve_directory_cached
+
+    home = resolve_directory_cached(root)
     resolved = identity or OwnerIdentity.local_main()
     return OwnerHomeLocation(home, resolved, _owner_home_dir(home, resolved))
 
