@@ -23,6 +23,7 @@ from ..runtime_db.recovery_guard import (
     mark_runtime_connection_shareable,
     offer_runtime_connection_cache,
     park_runtime_connection,
+    parked_runtime_facts,
     request_runtime_db_recovery,
     retire_idle_runtime_connections,
     runtime_db_corruption_recovery_pending,
@@ -508,6 +509,8 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     factory = (TrackedSQLiteConnection if shareable
                else sqlite_connection_factory() if reusable else sqlite3.Connection)
     options = {'check_same_thread': False} if shareable else {}
+    # T4-10：可停放打开在原生打开之前（外层代次门已持 SH）取一次库与代次锁身份，标记可停放时与那一刻比对。
+    birth = parked_runtime_facts(path) if shareable else None
     near = lowest_free_descriptor()
     conn = (sqlite_pool.open_budgeted_sqlite(path, address, uri=True, timeout=timeout, factory=factory) if budgeted
             else sqlite3.connect(address, uri=True, timeout=timeout, factory=factory, **options))
@@ -530,6 +533,7 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
                 raise error
         if shareable:
             conn._cross_thread_shareable = True
+            conn._shareable_facts = birth
         return conn
     except BaseException as error:
         try:
@@ -611,6 +615,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 
 # LLM: S3-11a：先借停放栈里同键的连接（借出时已核身份与代次，不再探库头）；没有才在 shareable 标记下调用原工厂新开，
 #   开好后绑定可停放事实。工厂不经 connect_projection_sqlite（连接不是 shareable）时，连接照旧线程私有、归还即关闭。
+#   T4-10：绑定时与原生打开之前取的身份比对（connect_projection_sqlite 记在连接上），不同就不标可停放。
 # 函数用途: 返回"先复用、后新开"的连接工厂，作用域与短连接路径共用。
 def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection]) -> Callable[[], sqlite3.Connection]:
     key = (path, read_only, tag)
@@ -625,10 +630,38 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
         finally:
             _SHAREABLE_OPEN.reset(token)
         if getattr(conn, "_cross_thread_shareable", False):
-            mark_runtime_connection_shareable(conn, key)
+            mark_runtime_connection_shareable(conn, key, opened_facts=getattr(conn, "_shareable_facts", None))
         return conn
 
     return shared_connect
+
+
+# LLM: T4-10/T4-11：借用方判定本次借用失败（prepare 失败、借用后发现库已被替换）时调用。可跟踪连接记一次租期错误：
+#   作用域归还时丢弃，停放前复位核对不过而物理关闭；标准库连接本来归还即关闭。经访问层执行的语句错误访问层已记过，
+#   这里不重复记（结构错误只登记一次损坏）。租期访问层不暴露方法，记录落在它背后的物理连接上。不做 IO，自身不抛异常。
+# 函数用途: 把一次借用标为失败，使归还路径退役这条物理连接。
+def retire_borrowed_connection(conn, error: BaseException) -> None:
+    if isinstance(error, sqlite3.Error):
+        return
+    physical = getattr(conn, "_target", conn)
+    recorder = getattr(physical, "record_lease_error", None)
+    if callable(recorder):
+        try:
+            recorder(error)
+        except Exception:  # noqa: BLE001 记录失败不能盖住借用方的原异常
+            return
+
+
+# LLM: S3-11b 契约：prepare 失败的这次借用按借用失败退役（不缓存、不停放），与异常类型无关。T4-11：作用域键第 4 项是
+#   bool，非 sqlite3.Error 的普通异常（如插话索引的 ObservationIndexError）原先被当成业务异常，回滚后留在作用域里，
+#   作用域结束时还会停放。
+# 函数用途: 执行一次借用的 prepare，失败时把这条物理连接标为不可再用后原样上抛。
+def _prepare_borrow(conn, prepare) -> None:
+    try:
+        prepare(conn)
+    except BaseException as error:
+        retire_borrowed_connection(conn, error)
+        raise
 
 
 # LLM: S3-11a：无作用域时的可停放借用。借用者只拿到租期访问层，归还后旧引用立即失效（异线程、异进程也拒绝）；
@@ -691,7 +724,7 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
                 key += (shared,)
             with _scope_connection(scope, key, connect) as conn:
                 if prepare is not None:
-                    prepare(conn)
+                    _prepare_borrow(conn, prepare)
                 yield conn
             return
         if shared is not None:

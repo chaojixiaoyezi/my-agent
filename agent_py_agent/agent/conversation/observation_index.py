@@ -17,7 +17,11 @@ from pathlib import Path
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
-from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    retire_borrowed_connection,
+    scoped_connection,
+)
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
@@ -289,6 +293,8 @@ class ObservationIndex:
                     shared=(type(self).__qualname__, "read"), prepare=begin))
                 current = _identity(self.path)
                 if current is None or current[:2] != identity[:2]:
+                    # T4-10：借用前后库身份不同，这条连接可能拿着旧库：标为借用失败再退出，归还路径关闭它而不是停放。
+                    retire_borrowed_connection(conn, ObservationIndexError("observation index replaced while borrowing"))
                     stack.close()
                     conn = None
             except RuntimeDatabaseDeferred:

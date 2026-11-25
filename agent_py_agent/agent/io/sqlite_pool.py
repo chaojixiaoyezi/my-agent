@@ -714,6 +714,13 @@ class _ConnectionTicket:
 _CAPACITY = _CapacityLedger()
 
 
+# LLM: T4-03：仍占着额度票据的连接进入可回收处（跨线程停放栈）时由停放方调用，与池把连接放回空闲栈同型（S3 复审
+#   D-P1-2）：推进进展序号并唤醒等该库与等任意库的准入者，它们醒来先回收闲置连接再重试。只取账本锁，不做 IO。
+# 函数用途: 通知容量账本有一条可回收的闲置连接。
+def note_sqlite_capacity_progress(path) -> None:
+    _CAPACITY.note_progress(path)
+
+
 def reserve_connection(backend, database, *, db_limit, process_limit, fds, source=None, source_limit=None):
     """在真实打开前计入待开和保留责任；调用者必须在确认物理关闭后归还。"""
     drain_collected_releases()
