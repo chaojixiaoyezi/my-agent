@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import queue
 import sqlite3
 import stat
 import threading
@@ -12,6 +14,7 @@ from collections.abc import Callable, Hashable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
@@ -237,7 +240,7 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 
 def _after_fork() -> None:
     global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
-    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
+    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET, _COLLECTED_RELEASES
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
@@ -247,6 +250,7 @@ def _after_fork() -> None:
     _ACTIVE_EXTERNAL_POOLS = set()
     _EXTERNAL_IDLE_CLOCK = None
     _EXTERNAL_IDLE_TICKET = None
+    _COLLECTED_RELEASES = queue.SimpleQueue()
 
 
 if hasattr(os, "register_at_fork"):
@@ -272,6 +276,7 @@ def invalidate(path: Path) -> None:
 
 def retire_idle_connections(*, now: float | None = None) -> int:
     """回收达到空闲期限的物理连接，返回实际关闭数。"""
+    drain_collected_releases()
     cutoff = _now() if now is None else now
     return _REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
 
@@ -578,6 +583,7 @@ _CAPACITY = _CapacityLedger()
 
 def reserve_connection(backend, database, *, db_limit, process_limit, fds, source=None, source_limit=None):
     """在真实打开前计入待开和保留责任；调用者必须在确认物理关闭后归还。"""
+    drain_collected_releases()
     ticket = _ConnectionTicket(_CAPACITY, backend, database, capacity_class(), fds, source)
     refusal = _CAPACITY.reserve(ticket, db_limit, process_limit, source_limit)
     if refusal:
@@ -817,10 +823,40 @@ def _budgeted_factory(factory):
     return concrete
 
 
+# LLM: S3 复审 D-P1-1：回收兜底（weakref.finalize、weakref 回调）在释放最后一个引用的线程上、任意求值检查点同步运行
+#   （循环 GC；3.14t 偏置引用计数在属主线程合并时也会就地析构），那一刻该线程可能正持有账本锁或指标登记锁，
+#   两者都不可重入。所以回收现场只把归还动作放进 SimpleQueue（C 实现，可在析构与弱引用回调里重入），不取锁、
+#   不记指标；下一次预约、闲置回收或预算快照在锁外执行。
+_COLLECTED_RELEASES: queue.SimpleQueue = queue.SimpleQueue()
+
+
+# 函数用途: 回收现场登记一个锁外执行的归还动作：只入队，不取锁、不记指标。
+def defer_collected_release(release: Callable[[], object]) -> None:
+    _COLLECTED_RELEASES.put(release)
+
+
+# 函数用途: 执行回收兜底排队的归还动作。调用方不得持账本锁、登记锁或指标锁；单个动作失败只记日志。
+def drain_collected_releases() -> None:
+    while not _COLLECTED_RELEASES.empty():
+        try:
+            release = _COLLECTED_RELEASES.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            release()
+        except Exception:
+            logging.getLogger(__name__).warning("SQLITE_COLLECTED_RELEASE_FAILED", exc_info=True)
+
+
 # LLM: S3-4b：预算连接没有 close 就被回收时（调用方异常路径漏关），由回收兜底归还额度并计数，额度不会永久泄漏；
-#   正常关闭已归还时什么也不做。
-# 函数用途: 回收时归还仍未归还的预算连接额度。
+#   正常关闭已归还时什么也不做。回收现场只排队（见上），归还与计数在锁外进行。
+# 函数用途: 回收时把仍未归还的预算连接额度交给锁外归还。
 def _release_collected(ticket) -> None:
+    _COLLECTED_RELEASES.put(partial(_release_collected_ticket, ticket))
+
+
+# 函数用途: 锁外归还回收兜底交来的预算额度；仍未归还的才计数。
+def _release_collected_ticket(ticket) -> None:
     if ticket.state in {"pending", "open"}:
         health_metrics.SQLITE_ADMISSION.add("budgeted_collected_unclosed")
     ticket.release()
@@ -1013,6 +1049,7 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
 #   只读，不回收也不新开连接；成本与 FD 数成正比，调用方须限频。
 # 函数用途: 返回本进程 SQLite/PG 连接、FD 与管道的预算快照，供 Gateway 定期日志与排空探针使用。
 def connection_budget_snapshot() -> dict[str, object]:
+    drain_collected_releases()
     by_db = held_connections_by_db()
     pools: dict[str, dict] = {}
     for pool in _external_pools():

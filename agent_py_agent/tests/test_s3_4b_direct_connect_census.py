@@ -152,6 +152,8 @@ def test_an_unclosed_budgeted_connection_returns_its_capacity_when_collected(tmp
     assert _booked(ledger, path) == 1
     del conn
     gc.collect()
+    # S3 复审 D-P1-1：回收现场只排队，额度由下一次预约、闲置退役或快照在账本锁外归还。
+    sqlite_pool.drain_collected_releases()
     assert _booked(ledger, path) == 0
     assert health_metrics.SQLITE_ADMISSION.snapshot().get("budgeted_collected_unclosed", 0) - before == 1
     sqlite_pool.open_budgeted_sqlite(path).close()  # 正常关闭不计数

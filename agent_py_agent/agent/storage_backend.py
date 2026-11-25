@@ -25,7 +25,7 @@ import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -159,7 +159,7 @@ class _SqlAlchemyCapacity:
         )
 
     def open(self, dialect, owner, args, kwargs):
-        from .io.sqlite_pool import retain_connection_pool
+        from .io.sqlite_pool import defer_collected_release, retain_connection_pool
 
         if self.pid != os.getpid():
             from .runtime_db.recovery_guard import RuntimeDatabaseDeferred
@@ -174,7 +174,8 @@ class _SqlAlchemyCapacity:
         capacity.opened()
         identity = id(connection)
         record = _PhysicalConnection(connection, capacity)
-        record.owner = weakref.ref(owner, lambda _ref: self._close_unowned(identity))
+        # S3 复审 D-P1-1：属主被回收时的回调可能落在正持账本锁的线程里；只排队，由下一次预约在锁外关闭并归还额度。
+        record.owner = weakref.ref(owner, lambda _ref: defer_collected_release(partial(self._close_unowned, identity)))
         with self.lock:
             self.records[identity] = record
             retain_connection_pool(self, active=True)
