@@ -1667,6 +1667,9 @@ def _generate_through_wall_guard_steps(
                 fence_output=force_park,
             )
             try:
+                # S3 复审 D-P1-5：模型请求在 MODEL_CALL_POOL 的工作线程上发出，那里的归还看不到本线程的作用域；
+                #   等待（或停泊）在本线程，所以交出等待之前就在本线程归还闲置的作用域连接。
+                release_idle_scope_connections()
                 if not force_park:
                     parked.start()
                 result = yield parked
