@@ -39,6 +39,8 @@ _ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT = 16
 _ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS = 3600.0
 # 读路径可以协助推进一步重建的缺口（索引缺失、本进程启动核对未完成）；前沿缺口与不可读只交后台。
 ACTIVE_INDEX_ASSISTABLE_GAPS = frozenset({"STATUS_ACTIVE_INDEX_MISSING", "STATUS_ACTIVE_INDEX_REBUILDING"})
+# 状态读撞上写者提交或检查点占锁时，有界阻塞重读一次的等待上限（秒）；无竞争时仍只走一次非阻塞读。
+_ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS = 0.2
 _STATE_LOCK = threading.Lock()
 # 本进程各库的启动全量核对进度与后台线程；进程重启必须重新核对一轮，读者才认覆盖。
 _PASSES: dict[str, _Pass] = {}
@@ -273,14 +275,28 @@ def forget_finished_active_request(inbox: Path, name: str) -> None:
         _log.debug("Gateway active index cleanup deferred for %s", name, exc_info=True)
 
 
-# LLM: 一次只读快照内依次核：表齐全、覆盖完成且该代次已被本进程启动核对过、每个分片提交前沿等于已应用前沿，
-#   才返回成员名；否则只给缺口码。只读这些分片的索引行，不读任何请求正文。
+# LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按
+#   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
 def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int) -> ActiveShardRead:
+    view = _read_active_shards(inbox, shards, limit=limit, deadline=None)
+    if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
+        return view
+    return _read_active_shards(inbox, shards, limit=limit,
+                               deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
+
+
+# LLM: 一次只读快照内依次核：表齐全、覆盖完成且该代次已被本进程启动核对过、每个分片提交前沿等于已应用前沿，
+#   才返回成员名；否则只给缺口码。只读这些分片的索引行，不读任何请求正文。deadline 为 None 时非阻塞，
+#   否则阻塞到该绝对截止（锁等待与 SQLite 忙等共用）。
+# 函数用途: 按给定截止做一次活动索引分片快照读。
+def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
+                        deadline: float | None) -> ActiveShardRead:
     placeholders = ",".join("?" for _ in shards)
     db_path = _database(inbox)
     try:
-        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+        with private_projection_connection(db_path, blocking=deadline is not None, deadline=deadline,
+                                           read_only=True) as db:
             if len(_present_tables(db)) != len(_TABLES):
                 return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
             complete, generation = db.execute(
@@ -311,12 +327,23 @@ def _database_missing(error: BaseException, db_path: Path) -> bool:
             or projection_file_stamp(db_path) == "missing")
 
 
-# LLM: 只读、非阻塞；返回 None 时调用方必须当作前沿已变（不能当作未变）。
+# LLM: 只读；先非阻塞读，读不到时按 _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 有界阻塞重读一次（S5-1b）。
+#   返回 None 时调用方必须当作前沿已变（不能当作未变）。
 # 函数用途: 复读若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
 def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[int, ...] | None:
+    frontiers = _read_active_frontiers(inbox, shards, deadline=None)
+    if frontiers is not None:
+        return frontiers
+    return _read_active_frontiers(inbox, shards, deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
+
+
+# LLM: deadline 为 None 时非阻塞，否则阻塞到该绝对截止；任何读失败都返回 None。
+# 函数用途: 按给定截止做一次分片提交前沿读。
+def _read_active_frontiers(inbox: Path, shards: tuple[str, ...], *, deadline: float | None) -> tuple[int, ...] | None:
     placeholders = ",".join("?" for _ in shards)
     try:
-        with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+        with private_projection_connection(_database(inbox), blocking=deadline is not None, deadline=deadline,
+                                           read_only=True) as db:
             frontiers = dict(db.execute(
                 f"SELECT shard, committed FROM active_frontiers WHERE shard IN ({placeholders})", shards).fetchall())
     except _READ_FAILURES:

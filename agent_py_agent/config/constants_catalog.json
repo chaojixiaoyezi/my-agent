@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1861,
+  "count": 1862,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7034,6 +7034,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "远端主代理推送接口单次允许接收的最大请求体字节数上限（64KB）。"
+    },
+    {
+      "name": "_ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 0.2,
+      "unit": "秒",
+      "category": "其它",
+      "description": "状态读撞上写者提交或检查点占锁时，有界阻塞重读一次的等待上限（秒）；无竞争时仍只走一次非阻塞读。"
     },
     {
       "name": "_ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS",

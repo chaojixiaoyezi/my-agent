@@ -4,7 +4,8 @@
 清除；修好后会 XPASS，strict 让它失败，提醒移除标记。设置 MY_AGENT_S06_BASELINE_DIR 时，每个样例把观测值写成
 JSON，作为前后对照的基线。
 
-① 状态页遇到混合目录：非 JSON 杂项文件不应让状态退化为 unknown（S1-1）；>128 个真实候选时保持 fail-closed。
+① 状态页遇到混合目录：非 JSON 杂项文件不应让状态退化为 unknown（S1-1）；别的 owner 的 >128 个真实候选不影响
+   本 owner 的精确答案（S5-1），自己的 >128 个候选仍 fail-closed、绝不判空闲。
 ② stop 同 ID 重试且中间插入 GET：GET 只读，同 ID 重试不得把执行中的 stop 永久写成 terminal_unknown（S1-4）；
    之后才出现的独立任务不被旧 stop 纳入（守护）。
 ③ local.db 普通车道容量拒绝：工具前的账本求值被拒应分型为 RUNTIME_DB_RECOVERY_DEFERRED / not_started /
@@ -204,6 +205,17 @@ def _status_state(body):
     return (body.get("task_status") or {}).get("state") if body.get("ok") else body.get("error_code")
 
 
+# 函数用途: 轮询 /status 直到得到确定答案（不是覆盖未知）或超时，返回最后一次的正文。
+def _settled_status(g, headers, conversation, tag, since):
+    deadline, attempt = time.monotonic() + _WAIT, 0
+    while True:
+        attempt += 1
+        body = _fresh_status(g, headers, conversation, f"{tag}-{attempt}", since)
+        if _status_state(body) != "CONVERSATION_STATUS_COVERAGE_UNKNOWN" or time.monotonic() > deadline:
+            return body
+        time.sleep(0.2)
+
+
 def test_sample1_status_survives_non_json_entries(sample_gateway):
     g = sample_gateway
     headers = g.web("s06-status")
@@ -233,14 +245,17 @@ def test_sample1_many_real_candidates_stay_fail_closed(sample_gateway):
     queued = len(list(g.paths.inbox.glob("*.json")))
     since = time.time()
     try:
-        body = _fresh_status(g, observer, "s06-observer-a", "s1b", since)
+        # S5-1 之后：旁观 owner 只读自己的分片，别人的候选不再让它“未知”；写者占锁等瞬时缺口只容许轮询中出现。
+        body = _settled_status(g, observer, "s06-observer-a", "s1b", since)
+        busy_body = _fresh_status(g, busy, "s06-busy-a", "s1b-busy", since)
     finally:
         g.provider.release_phase("s1b")
     observation = _baseline("1-real-candidates", {
-        "pending_json": queued, "observed": _status_state(body),
-        "target": "never idle while coverage is incomplete (exact answer arrives with S5-1)"})
+        "pending_json": queued, "observed": _status_state(body), "busy_observed": _status_state(busy_body),
+        "target": "another owner's >128 candidates leave this owner exactly idle (S5-1); "
+                  "the busy owner with >128 of its own is never idle"})
     assert queued > 128, observation
-    assert observation["observed"] != "idle", observation
+    assert observation["observed"] == "idle" and observation["busy_observed"] != "idle", observation
 
 
 def _receipt_path(g, operation):
