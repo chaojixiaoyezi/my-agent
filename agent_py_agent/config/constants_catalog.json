@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1858,
+  "count": 1857,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14730,14 +14730,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。"
-    },
-    {
-      "name": "GATEWAY_GC_REFREEZE_AFTER_SECONDS",
-      "file": "agent_py_agent/cli/gateway_process.py",
-      "value": 600.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "先回收一次、再冻结一次，之后自由线程的全量回收不再反复扫描这批长寿对象。只做一次。"
     },
     {
       "name": "_NONBLOCKING_DRAIN_SECONDS",
