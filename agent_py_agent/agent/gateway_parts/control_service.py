@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 from ..common.fast_dataclass import fast_replace
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import (
     interrupt_by_name,
     is_interrupted,
@@ -3572,22 +3573,39 @@ def _interrupt_task_registry_record(owner_agent: object, task_id: str) -> None:
         return
 
 
+# 同时进行的停止整树清理上限（个）：清理可在重做窗口里跑到 90 s，池按需长到此数，满了才排队。
+_STOP_CLEANUP_WORKERS_COUNT = 128
+# S4-1：停止清理改由常驻守护池执行，不再每次停止新建线程（负载下约占全部线程创建的 8%）；空闲工位按池的
+#   空闲超时退役。清理是否结束仍由 run_tracked_cleanup 在作业里登记，与线程何时退出无关。
+_STOP_CLEANUPS = DurableDaemonThreadPoolExecutor(max_workers=_STOP_CLEANUP_WORKERS_COUNT, thread_name_prefix="stop-cleanup")
+
+
+# 函数用途: 在池工位上跑一次整树清理；期间把工位线程名改成 cancel-<请求>，栈转储里仍认得出是哪个停止。
+def _run_named_cleanup(request_id: str, cleanup) -> None:
+    worker = threading.current_thread()
+    pooled_name = worker.name
+    worker.name = f"cancel-{request_id}"
+    try:
+        run_tracked_cleanup(request_id, cleanup)
+    finally:
+        worker.name = pooled_name
+
+
 # LLM: 异步 worker 不再接收 agent 或任何查询选择器；只能消费在原控制锁内准备好的整树资源。
 #   唯一例外：批次自带的重做入口只重做可重试准入拒绝的原冻结步骤（窗口 STOP_CHILD_REDO_WINDOW_SECONDS）。
-#   worker 在空 Context 里启动：3.14t 的线程默认继承调用方 Context，会把控制面容量车道与停止目标作用域
-#   带进长时间运行的清理；3.12 本来就从空 Context 开始，两种解释器由此一致。
+#   清理在空 Context 里运行：3.14t 的线程默认继承调用方 Context，会把控制面容量车道与停止目标作用域
+#   带进长时间运行的清理；3.12 本来就从空 Context 开始，两种解释器由此一致。改用池后每次作业各用一个新的空 Context，
+#   前一次清理设置的上下文变量也不会留给下一次。
 # 函数用途: 锁外清理原主任务及其原孩子，恢复后新建的任务不会被旧停止请求纳入。
 def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     from ..conversation.task_resources import cleanup_task_resources
 
     # S1-4：本进程发起的整树清理登记结束与否，停止回执的“进程已物理退出”证明据此等待。
     note_cleanup_started(request_id)
-    worker = threading.Thread(
-        target=run_tracked_cleanup,
-        args=(request_id, lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS)),
-        name=f"cancel-{request_id}", daemon=True,
+    _STOP_CLEANUPS.submit(
+        Context().run, _run_named_cleanup, request_id,
+        lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS),
     )
-    Context().run(worker.start)
 
 
 # 每个会话视图每个目录最多核读这么多份候选记录（常规 .json 文件）；超出后必须标部分覆盖，不能把未知当成空闲。

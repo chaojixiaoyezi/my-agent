@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1846,
+  "count": 1847,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6146,6 +6146,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "S1-4：首次 POST 等待收敛时给回执落盘与 HTTP 应答留出的余量（秒）。"
+    },
+    {
+      "name": "_STOP_CLEANUP_WORKERS_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/control_service.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "同时进行的停止整树清理上限（个）：清理可在重做窗口里跑到 90 s，池按需长到此数，满了才排队。"
     },
     {
       "name": "_VIEW_INTERVAL_SECONDS",
