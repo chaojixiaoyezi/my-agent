@@ -7,7 +7,9 @@ import logging
 import os
 import sqlite3
 import stat
+import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,6 +28,30 @@ from ..io.sqlite_pool import open_budgeted_sqlite
 _logger = logging.getLogger(__name__)
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
+# S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
+_CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
+_CHANGE_WAKERS_LOCK = threading.Lock()
+
+
+# LLM: 钩子只能做常数时间、不抛异常的事（如 Event.set）：它在 JSON 写者的写前登记之后、canonical 写入之前同步调用。
+#   根目录按调用方给的路径字面比较，与写者从 canonical 路径反推的根不同拼写时不唤醒，由车道的空载封顶兜底。
+# 函数用途: 登记一个本进程恢复投影变更的唤醒钩子，返回注销函数（可重复调用）。
+def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], None]) -> Callable[[], None]:
+    if kind not in {"terminal", "receipt"}:
+        raise ValueError("invalid recovery projection kind")
+    key = (str(Path(root)), kind)
+    with _CHANGE_WAKERS_LOCK:
+        _CHANGE_WAKERS[key] = (*_CHANGE_WAKERS.get(key, ()), waker)
+
+    def unregister() -> None:
+        with _CHANGE_WAKERS_LOCK:
+            remaining = tuple(item for item in _CHANGE_WAKERS.get(key, ()) if item is not waker)
+            if remaining:
+                _CHANGE_WAKERS[key] = remaining
+            else:
+                _CHANGE_WAKERS.pop(key, None)
+
+    return unregister
 
 
 # LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
@@ -461,6 +487,22 @@ class RecoveryPendingIndex:
             ).fetchall()
             return tuple((projection_key(key), version) for key, version in rows)
 
+    # LLM: S4-5 空载证明：追平（发现页已到 EOF、无待核行）且目录当前戳与最近一次完整发现扫描起点的戳相同，即其后目录
+    #   没有增删改名；隔离行等文件指纹变化才会被唤醒，不算到期。任一条件不满足都不是空载；只读快照，不登记、不改游标。
+    # 函数用途: 判断本类恢复投影此刻是否无脏、无到期。
+    def settled(self, kind: str, directory: Path) -> bool:
+        if kind not in {"terminal", "receipt"}:
+            raise ValueError("invalid recovery projection kind")
+        try:
+            info = Path(directory).lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        stamp = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        with self._read_connection() as db:
+            return self._caught_up(db, kind) and self._get(db, f"directory_{kind}") == stamp
+
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:
@@ -485,3 +527,6 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
     else:
         return
     RecoveryPendingIndex(root, blocking=blocking, deadline=deadline, _initial_change=(kind, path.stem))
+    # S4-5：登记已提交，唤醒本进程对应维护车道（空载退避中也立即醒来）。
+    for waker in _CHANGE_WAKERS.get((str(root), kind), ()):
+        waker()

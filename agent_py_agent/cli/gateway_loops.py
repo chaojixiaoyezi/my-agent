@@ -884,6 +884,8 @@ class _DispatcherMaintenanceLanes:
         self._history_wake = threading.Event()
         self._ready_wake = threading.Event()
         self._recovery_wake = threading.Event()
+        # S4-5：事件中心未开启时，输入对账车道靠本进程回执写前登记唤醒（空载退避中也立即醒来）。
+        self._reconcile_wake = threading.Event()
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
@@ -963,8 +965,14 @@ class _DispatcherMaintenanceLanes:
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
+        if site is _RECONCILE_SITE and signal is None:
+            from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
+
+            unregister = register_recovery_change_waker(self._dispatcher.paths.root, "receipt",
+                                                         self._reconcile_wake.set)
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
-                else self._recovery_wake if recovery else None)
+                else self._recovery_wake if recovery
+                else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
         backoff = LoopErrorBackoff()
         idle = IdleBackoff()
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
@@ -1009,6 +1017,7 @@ class _DispatcherMaintenanceLanes:
         self._history_wake.set()
         self._ready_wake.set()
         self._recovery_wake.set()
+        self._reconcile_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -1369,11 +1378,37 @@ class _RequestDispatcher:
         delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once, lane=True)
         return max(0.75, delay, self._projection_idle_delay())
 
-    # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完。
+    # LLM: S4-5：本片没有任何待核回执（一条没看、无错、无忙、未让路），且恢复投影证明回执域已追平、目录自最近一次完整
+    #   发现扫描后没有变化时声明空载。本进程写回执会经写前登记唤醒本车道；其它进程的写入由空载封顶兜底发现。
+    #   协调（MP）路径、拿不到摘要、证明读取失败都按有活处理，回到 0.75 秒节奏。
+    # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完，回执域追平时进入空载退避。
     def _reconcile_lane_step(self) -> float:
-        delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff,
-                                  lambda: self._reconcile_inputs_once(yield_to_dispatch=False), lane=True)
+        observed: list[object] = [None]
+
+        def reconcile() -> None:
+            observed[0] = self._reconcile_inputs_once(yield_to_dispatch=False)
+
+        delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff, reconcile, lane=True)
+        summary = observed[0]
+        if (not delay and isinstance(summary, dict) and not summary.get("yielded")
+                and not any(summary.get(key) for key in ("checked", "errors", "terminal_unknown_errors",
+                                                         "deferred_busy"))
+                and self._receipt_domain_settled()):
+            return LaneIdle(0.75)
         return max(0.75, delay)
+
+    # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执目录不存在时域为空。
+    # 函数用途: 判断输入回执域此刻是否无待核、无未发现的目录变化。
+    def _receipt_domain_settled(self) -> bool:
+        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+        receipt_dir = self.paths.root / "input_receipts"
+        try:
+            if not receipt_dir.is_dir():
+                return True
+            return RecoveryPendingIndex(self.paths.root).settled("receipt", receipt_dir)
+        except Exception:
+            return False
 
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
@@ -1553,8 +1588,8 @@ class _RequestDispatcher:
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
     #   正C只把当前context/Root/gate交queued消费者，bound明确延期；Count0仍原完整对账，不读新角色或库。
-    # 函数用途: 输入调和段沿本代实际来源执行，失败或未支持状态参与原独立退避。
-    def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> None:
+    # 函数用途: 输入调和段沿本代实际来源执行，失败或未支持状态参与原独立退避；Count0 返回对账摘要（车道据此判断空载）。
+    def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> dict | None:
         gate, context = getattr(self, '_admission_gate', None), getattr(self, 'context', None)
         if (gate is not None or getattr(context, 'control_plane', None) is not None
                 or getattr(context, 'drain_runtime', None) is not None
@@ -1568,14 +1603,14 @@ class _RequestDispatcher:
                 reconcile_coordinator_queued_inputs(context, self.paths, gate)
             )
             return
-        raise_if_input_reconcile_unsettled(
-            reconcile_gateway_input_receipts(
-                self.paths,
-                self.bootstrap_agent,
-                limit=64,
-                should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
-            )
+        summary = reconcile_gateway_input_receipts(
+            self.paths,
+            self.bootstrap_agent,
+            limit=64,
+            should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
         )
+        raise_if_input_reconcile_unsettled(summary)
+        return summary
 
     # LLM: 控制操作回执退役段：每个维护轮跑一片 prune（天数、条数、毫秒预算都取自已加载配置），并回收一次空闲 SQLite 连接。
     #   prune 抛错时 retire 仍在 finally 里照跑；异常交给段守卫记账、限流打印并按本段退避推迟（两步都失败时以 retire 的为准，prune 的挂在 __context__）。
