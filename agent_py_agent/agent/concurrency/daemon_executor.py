@@ -37,6 +37,8 @@ def gateway_worker_idle_timeout(config) -> float:
     return threading.TIMEOUT_MAX if seconds == 0 else seconds
 
 
+# LLM: 持久池工位循环：取项执行，空闲到期时在 _shutdown_lock 内判定退役（不超过核心数不退；S4-1i 常驻核心池的弹性工位按节拍逐个退役），关停时走标准哨兵退场。
+# 函数用途: 运行持久守护池的一个工位线程直到退役或关停。
 def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout, startup_credit=None):
     try:
         if worker_context is not None:
@@ -88,7 +90,9 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
                             # 标准哨兵退场路径，保持该集合稳定，供调用者 join。
                             # S4-1g：线程数不超过核心工位时不退役，回到等待；判定与摘除同在本锁内，
                             #   同时到期的空闲线程依次判定，留下的恰好是核心数。
-                            if not executor._shutdown and len(executor._threads) > executor._core_worker_count():
+                            # S4-1i：常驻核心池的弹性工位按节拍逐个退役（_retire_paced），负载的突发间隙里不整批退役、下一波再整批新建。
+                            if (not executor._shutdown and len(executor._threads) > executor._core_worker_count()
+                                    and executor._retire_paced(_monotonic())):
                                 executor._threads.discard(threading.current_thread())
                                 return
                             continue
@@ -167,6 +171,8 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self._account_worker_start = account_worker_start and initializer is None
         # T4-05：本线程正在本池 submit 里扩容时，扩容失败先记在这里，由 submit 决定撤回作业还是按已提交返回。
         self._submit_expansion = threading.local()
+        # S4-1i：上次放行弹性工位退役的单调时刻，只在 _shutdown_lock 内读写（见 _retire_paced）。
+        self._last_retire = float("-inf")
 
     # LLM: T4-05：标准库 submit 先把作业放进队列、再扩容；扩容抛错（起线程失败）时作业已在队列里，调用方却按“没交出去”
     #   回滚登记、归还额度，作业之后仍会被已有工位执行（额度重复归还、单飞被打破）。这里让提交原子化：扩容失败时取消
@@ -193,6 +199,19 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     # 函数用途: 返回本池常驻不退役的核心工位数：声明 resident_core 时为 min(池上限, 进程默认)，否则为 0。
     def _core_worker_count(self) -> int:
         return min(_core_resident_threads, self._max_workers) if self._resident_core else 0
+
+    # LLM: S4-1i：只在空闲到期判定时调用（持 _shutdown_lock）。无常驻核心的池照旧放行（空闲到期即退役）；常驻核心池每个节拍最多
+    #   放行一个：节拍 = 空闲时长 × 核心数 / max(核心数, 弹性数)，弹性数不超过核心数时每个空闲时长退一个，突增后的大批弹性按比例
+    #   更快退。线程数仍不超过池上限，负载结束后弹性部分至多约 弹性数 × 空闲时长 内退回核心数；被拒的工位回去再等一个空闲时长。
+    # 函数用途: 判定本次空闲到期的弹性工位在 now（单调时刻）能否退役，放行时记下退役时刻。
+    def _retire_paced(self, now: float) -> bool:
+        core = self._core_worker_count()
+        if core <= 0:
+            return True
+        if now - self._last_retire < self._idle_timeout * core / max(core, len(self._threads) - core):
+            return False
+        self._last_retire = now
+        return True
 
     # LLM: T4-05：在本池 submit 里调用时把扩容失败交给 submit（见上）；工位线程里的补扩容照旧上抛给调用方处理。
     # 函数用途: 按需为本池补一个工位线程。

@@ -4,10 +4,12 @@ from __future__ import annotations
 # 模块用途: 为子代理续租、传递精确停止和观察长等待，复用原心跳，不叠加后台计时器。
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import Context, copy_context
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,10 +50,13 @@ def runner_session_lease(lease: RunnerSessionPoolLease) -> Iterator[dict[str, ob
     stop_event = threading.Event()
     if not _record_runner_session(lease, session, status="running", require_persisted=True):
         raise RuntimeConflictError("执行轮会话发布已失效")
-    heartbeat = threading.Thread(target=_heartbeat_loop, args=(lease, session, stop_event),
-        name=f"runner-session-{lease.run_id}", daemon=True)
-    origin = (_capture_runner_thread(heartbeat, "child_runner_heartbeat_stop", lease.run_id, lease.attempt_id)
-              if lease.request_transport is not None else None)
+    # S4-1i：进程内租约不再每租约起一条心跳线程，改由共享到期堆定时、常驻心跳池执行；child 运输路径保留原线程与出处证明。
+    if lease.request_transport is None:
+        heartbeat, origin = _HeartbeatTicker(lease, session), None
+    else:
+        heartbeat = threading.Thread(target=_heartbeat_loop, args=(lease, session, stop_event),
+            name=f"runner-session-{lease.run_id}", daemon=True)
+        origin = _capture_runner_thread(heartbeat, "child_runner_heartbeat_stop", lease.run_id, lease.attempt_id)
     if origin is None:
         heartbeat.start()
     primary = None
@@ -62,16 +67,20 @@ def runner_session_lease(lease: RunnerSessionPoolLease) -> Iterator[dict[str, ob
     except BaseException as exc:
         primary = exc
         if origin is None:
+            # S4-1i：进程内路径先停心跳（在途一拍最多等原 1 秒预算）再写终态：终态写入在负载下可能慢过一个间隔，
+            #   原先“先写终态、后停心跳”时这期间到期或在途的一拍会把 running 存在终态之后。
+            heartbeat.stop(1.0)
             _raise_transport_unknown(exc)
             _record_runner_session(lease, session, status="failed", error=runtime_error_report(exc, context="runner_session.failed"))
         raise
     else:
         if origin is None:
+            heartbeat.stop(1.0)
             _record_runner_session(lease, session, status="completed")
     finally:
         if origin is None:
-            stop_event.set()
-            heartbeat.join(timeout=1.0)
+            # 上面已停；这里只兜底（终态写入抛错等），已停时立即返回，不再追加等待。
+            heartbeat.stop(0.0)
         else:
             _finish_original_runner_thread(origin, stop_event.set, primary)
             if primary is None:
@@ -123,16 +132,145 @@ def _new_runner_session(lease: RunnerSessionPoolLease) -> dict[str, object]:
 def _heartbeat_loop(lease: RunnerSessionPoolLease, session: dict[str, object], stop_event: threading.Event) -> None:
     interval = max(0.2, float(lease.interval_seconds or 5.0))
     while not stop_event.wait(interval):
-        if _relay_runner_stop(lease):
+        if _heartbeat_tick(lease, session):
             return
-        if not _record_runner_session(lease, session, status="running"):
-            # 控制可能在上次读取与本次窄写之间关闭权限；拒绝心跳不能让跨进程取消传递一起退出。
-            continue
-        if lease.activity_observer is not None:
-            try:
-                lease.activity_observer()
-            except Exception:
-                logging.getLogger(__name__).warning("runner activity observation failed (run_id=%s)", lease.run_id, exc_info=True)
+
+
+# LLM: S4-1i 从原循环体原样抽出，child 线程循环与进程内节拍共用：持久停止已中转则心跳就此结束；窄写被拒跳过本拍观察
+#   （控制可能在上次读取与本次窄写之间关闭权限，拒绝心跳不能让跨进程取消传递一起退出）；观察失败只记日志。
+# 函数用途: 执行一拍心跳，返回 True 表示该租约的心跳到此结束。
+def _heartbeat_tick(lease: RunnerSessionPoolLease, session: dict[str, object]) -> bool:
+    if _relay_runner_stop(lease):
+        return True
+    if not _record_runner_session(lease, session, status="running"):
+        return False
+    if lease.activity_observer is not None:
+        try:
+            lease.activity_observer()
+        except Exception:
+            logging.getLogger(__name__).warning("runner activity observation failed (run_id=%s)", lease.run_id, exc_info=True)
+    return False
+
+
+# 进程内 runner 心跳池的工位上限（个）：每拍只做短 store 读写，慢 store 各占一个工位，池按需长到此数后排队。
+_RUNNER_HEARTBEAT_WORKERS_COUNT = 64
+_HEARTBEAT_POOL = None
+_HEARTBEAT_POOL_LOCK = threading.Lock()
+
+
+# LLM: 进程级常驻池（resident_core），首次有进程内租约时才建；不与到期堆共线程，慢的一拍不拖住别的租约或别的期限。
+# 函数用途: 返回进程内 runner 心跳拍的共享执行池。
+def _heartbeat_pool():
+    global _HEARTBEAT_POOL
+    pool = _HEARTBEAT_POOL
+    if pool is None:
+        from ...concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+
+        with _HEARTBEAT_POOL_LOCK:
+            if _HEARTBEAT_POOL is None:
+                _HEARTBEAT_POOL = DurableDaemonThreadPoolExecutor(
+                    max_workers=_RUNNER_HEARTBEAT_WORKERS_COUNT, thread_name_prefix="runner-heartbeat",
+                    resident_core=True)
+            pool = _HEARTBEAT_POOL
+    return pool
+
+
+# LLM: fork 出的子进程没有父进程的池线程；丢掉池引用让子进程首次用到时新建。
+# 函数用途: fork 后在子进程里重置心跳池。
+def _reset_heartbeat_pool_after_fork() -> None:
+    global _HEARTBEAT_POOL
+    _HEARTBEAT_POOL = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_heartbeat_pool_after_fork)
+
+
+# LLM: S4-1i 进程内租约的心跳：周期、每拍内容、停止语义与原心跳线程相同——上一拍结束后再过一个间隔到期；到期回调只在共享
+#   到期堆线程上把一拍交给心跳池；同一租约的拍串行；停止后不再开始新拍，在途一拍最多等 timeout（原 join 的 1 秒预算）；
+#   租约收尾先停心跳再写终态（见 runner_session_lease）；
+#   意外异常记日志后心跳结束（同原线程因异常退出）。每拍在原线程出生时会得到的上下文里运行（3.14t 为租约开始时调用方上下文的副本，
+#   3.12 为空上下文），按拍向前复制，同一 Context 对象不会被两个线程同时进入。
+# 类用途: 不占专属线程地为一个进程内 runner 租约续租、中转持久停止并观察长等待。
+class _HeartbeatTicker:
+    # LLM: 构造无副作用；出生上下文在租约开始的调用线程里取，与原 Thread.start 的取法一致。
+    # 函数用途: 记下租约、会话与出生上下文；不起线程、不排期。
+    def __init__(self, lease: RunnerSessionPoolLease, session: dict[str, object]) -> None:
+        self._lease, self._session = lease, session
+        self._interval = max(0.2, float(lease.interval_seconds or 5.0))
+        self._context = copy_context() if getattr(sys.flags, "thread_inherit_context", False) else Context()
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._running = False
+        self._idle = threading.Event()
+        self._idle.set()
+        self._call = None
+
+    # LLM: 只排期不执行；原线程启动后先等一个间隔才跑第一拍，这里同样一个间隔后才到期。
+    # 函数用途: 排第一拍。
+    def start(self) -> None:
+        self._arm()
+
+    # LLM: 定时对象在空上下文里建，到期堆线程不带调用方变量；已停止则不排期，停止与排期竞态由 DeferredCall 的取消兜住。
+    # 函数用途: 把下一拍放进共享到期堆。
+    def _arm(self) -> None:
+        from ...concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
+
+        call = Context().run(DeferredCall, self._due)
+        with self._lock:
+            if self._stopped:
+                return
+            self._call = call
+        RUNTIME_DEADLINES.start(call, self._interval)
+
+    # LLM: 运行在共享到期堆线程上，只做提交不做 I/O；提交失败（起不了工位）记日志并按下一个间隔重排，不在到期堆线程上同步跑拍。
+    # 函数用途: 到期时把一拍交给心跳池。
+    def _due(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._call = None
+            self._running = True
+            self._idle.clear()
+        try:
+            _heartbeat_pool().submit(self._tick)
+        except Exception:
+            with self._lock:
+                self._running = False
+                self._idle.set()
+            logging.getLogger(__name__).warning("runner heartbeat submit failed (run_id=%s)", self._lease.run_id, exc_info=True)
+            self._arm()
+
+    # LLM: 池内执行一拍；开始前已停止则跳过；结束后先放行停止等待，再按需排下一拍（停止会挡住排期）。
+    # 函数用途: 在租约的出生上下文里执行一拍心跳并排下一拍。
+    def _tick(self) -> None:
+        finished = True
+        try:
+            with self._lock:
+                if self._stopped:
+                    return
+                context = self._context = self._context.copy()
+            finished = context.run(_heartbeat_tick, self._lease, self._session)
+        except BaseException:
+            logging.getLogger(__name__).warning("runner heartbeat tick failed (run_id=%s)", self._lease.run_id, exc_info=True)
+        finally:
+            with self._lock:
+                self._running = False
+                self._idle.set()
+        if not finished:
+            self._arm()
+
+    # LLM: 先撤下未到期的一拍，再最多等 timeout 让已交池或在跑的一拍结束；不 join 线程、不抛错，与原 stop+join(1.0) 等价。
+    # 函数用途: 停止本租约的心跳。
+    def stop(self, timeout: float) -> None:
+        with self._lock:
+            self._stopped = True
+            call, self._call = self._call, None
+            running = self._running
+        if call is not None:
+            call.cancel()
+        if running:
+            self._idle.wait(timeout)
 
 
 # LLM: 持久权威已关闭才中断同进程命名 token；不会向共享 PID 发信号，缺 token 留给注册后的同一状态复核。

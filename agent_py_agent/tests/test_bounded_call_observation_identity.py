@@ -65,40 +65,48 @@ def test_worker_observation_replacement_is_unknown_after_result(variant, monkeyp
             bounded._reap_calls_locked()
 
 
-@pytest.mark.parametrize('variant', ['missing', 'copy', 'new-same-thread'])
-def test_cleanup_observation_replacement_keeps_original_thread(variant, monkeypatch):
+# LLM: S4-1i 起清理身份是首次绑定的清理记录：None、复制、新建同回执记录都只改可见字段，不能成为等待权威。
+# 函数用途: 生成三种清理记录漂移输入，替身回执被等待即判失败。
+def _run_replacement(run, variant, forbidden):
+    if variant == 'missing':
+        return None
+    replacement = copy.copy(run) if variant == 'copy' else type(run)(run.context)
+    replacement.returned = forbidden
+    return replacement
+
+
+# LLM: S4-1i 起作业帧仍在栈上（执行器未落定 Future）时替换可见清理记录，必须保持占用，且不等待替身。
+# 函数用途: 锁定清理记录替换不能洗掉原清理责任。
+@pytest.mark.parametrize('variant', ['missing', 'copy', 'new-same-context'])
+def test_cleanup_record_replacement_keeps_original_record(variant, monkeypatch):
     handle = InterruptHandle()
     tail, release = threading.Event(), threading.Event()
-    original_run = threading.Thread.run
+    original_job = InterruptHandle._run_cleanup_job
 
-    def run(worker):
-        result = original_run(worker)
-        if worker.name == 'interrupt-handle-cleanup':
+    def held_job(self, run):
+        original_job(self, run)
+        if self is handle:
             tail.set()
             assert release.wait(3)
-        return result
 
-    monkeypatch.setattr(threading.Thread, 'run', run)
+    monkeypatch.setattr(InterruptHandle, '_run_cleanup_job', held_job)
     original = None
     try:
         with register_interruptible('cleanup-observer', handle=handle), register_interrupt_callback(lambda: None):
             handle.cancel()
         assert tail.wait(1) and handle._cleanup_done.is_set()
-        original = handle._cleanup_observation
-        replacement = _replacement(original, variant)
-        forbidden = Mock(side_effect=AssertionError('替换观察对象不能成为等待权威'))
-        if replacement is not None:
-            replacement.wait_until = forbidden
-        handle._cleanup_observation = replacement
+        original = handle._cleanup_run
+        forbidden = Mock(side_effect=AssertionError('替换清理记录不能成为等待权威'))
+        forbidden.is_set = forbidden.wait = forbidden
+        handle._cleanup_run = _run_replacement(original, variant, forbidden)
         assert handle.cleanup_pending
         assert not handle.wait_cleanup_until(time.monotonic() + .03)
         forbidden.assert_not_called()
     finally:
         if original is not None:
-            handle._cleanup_observation = original
+            handle._cleanup_run = original
         release.set()
-        if handle._cleanup_thread is not None:
-            handle._cleanup_thread.join(1)
+    assert handle.wait_cleanup_until(time.monotonic() + 1)
     assert not handle.cleanup_pending
 
 

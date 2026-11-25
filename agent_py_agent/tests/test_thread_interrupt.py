@@ -88,14 +88,19 @@ def test_precancelled_handle_preserves_fact_after_bind_and_ordinary_clear():
         with register_interrupt_callback(closed.set):
             assert closed.wait(1)
     assert not is_interrupted()
-    handle._cleanup_thread.join(1)
+    assert handle.wait_cleanup_until(time.monotonic() + 1)
     assert not handle.cleanup_pending
 
 
+# LLM: S4-1i 起清理作业走共享池；换一个尚无工位的新池，让本次清理真要构造工位线程，构造失败仍须保持未知且不重试。
+# 函数用途: 锁定清理工位构造失败时回调不执行、只尝试一次、责任保留。
 def test_cleanup_construction_failure_keeps_unknown_and_does_not_retry(monkeypatch):
+    from agent_py_agent.agent.concurrency import interrupt as interrupt_module
+
     handle = InterruptHandle()
     callback = Mock()
     constructor = Mock(side_effect=RuntimeError("cannot create cleanup thread"))
+    monkeypatch.setattr(interrupt_module, "_HANDLE_CLEANUPS", None)
     monkeypatch.setattr(threading, "Thread", constructor)
     with register_interruptible("cleanup-construction-failed", handle=handle):
         with register_interrupt_callback(callback):
@@ -124,8 +129,7 @@ def test_handle_late_callback_does_not_wait_for_slow_close():
             assert handle.cleanup_pending
     finally:
         release.set()
-        if handle._cleanup_thread is not None:
-            handle._cleanup_thread.join(1)
+    assert handle.wait_cleanup_until(time.monotonic() + 1)
     assert not handle.cleanup_pending
 
 

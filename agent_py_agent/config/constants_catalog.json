@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1869,
+  "count": 1870,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -762,6 +762,14 @@
       "unit": "个",
       "category": "其它",
       "description": "runner_concurrency 为 auto（或留空）时的并发上限，与单个根会话 8 个子代理槽位一致。"
+    },
+    {
+      "name": "_RUNNER_HEARTBEAT_WORKERS_COUNT",
+      "file": "agent_py_agent/agent/agent_core/runner/session_pool.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "进程内 runner 心跳池的工位上限（个）：每拍只做短 store 读写，慢 store 各占一个工位，池按需长到此数后排队。"
     },
     {
       "name": "_RUNNER_SESSION_HEARTBEAT_SECONDS",

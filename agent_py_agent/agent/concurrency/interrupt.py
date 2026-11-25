@@ -14,6 +14,7 @@ from __future__ import annotations
 import _thread
 import dis
 import math
+import os
 import sys
 import threading
 import time
@@ -21,8 +22,8 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass, field
 from typing import Protocol
 
 _lock = threading.Lock()
@@ -101,8 +102,9 @@ class WorkObservation(Protocol):
     def wait_until(self, deadline: float) -> bool: ...
 
 
-# LLM: 此对象只保存同一原 Thread 的出生/内核引用，不另建登记表；worker 与 cleanup 共用观察算法，通知不是退出证明。
-# 类用途: 区分从未尝试启动、出生未知和原物理线程已退出，供有界调用及取消句柄收尾。
+# LLM: 此对象只保存同一原 Thread 的出生/内核引用，不另建登记表；有界调用 worker 用它核物理退出，通知不是退出证明。
+#   S4-1i 起取消句柄清理改走共享池，以池级返回回执代替本观察。
+# 类用途: 区分从未尝试启动、出生未知和原物理线程已退出，供有界调用核实原 worker。
 class _ThreadExitObservation:
     # LLM: 原身份一经构造不能换新，已尝试不能改回未尝试；仅保护同一观察对象的事实，不创建生命周期或登记。
     # 函数用途: 拒绝普通字段写入替换原引用或倒退启动事实，保留可见字段供身份核验。
@@ -269,22 +271,41 @@ class _InterruptCallback:
     scheduled: bool = False
 
 
-# LLM: 句柄独占一次执行，绑定/取消沿原锁；最多一个原清理线程，观察不另建表，有界等待不能洗掉出生未知或控制父线程。
-# 类用途: 准备准确取消身份，停止请求立即返回；宿主可在原期限内核实同一清理线程退出。
+# LLM: S4-1i：每个句柄最多一份，首次清理前绑定一次，字段只在 _lock 下改。active=已交共享池、作业尚未在锁内决定返回；
+#   unreturned=已提交但执行器尚未落定其 Future 的作业数（作业可调用对象返回后由完成回调扣减，作业代码不碰它），
+#   returned 在其归零时置位：取代原“清理线程物理退出”，作为“本句柄的作业帧已全部离开线程栈”的证明——前一作业的收尾帧
+#   与后一作业重叠时也要等两者都返回。start_failed=提交失败，永不重试、回调不跑。
+# 类用途: 记录一个取消句柄的清理作业状态：出生上下文、在途标志、提交失败与池级返回回执。
+@dataclass(eq=False)
+class _CleanupRun:
+    context: Context
+    active: bool = False
+    start_failed: bool = False
+    unreturned: int = 0
+    returned: threading.Event = field(default_factory=threading.Event)
+
+
+# LLM: 与原 Thread.start 给新线程的上下文一致：3.14t（thread_inherit_context）为调用方上下文的副本，3.12 为空上下文。
+# 函数用途: 生成清理作业的出生上下文，保持换成共享池后回调看到的 ContextVar 与原清理线程相同。
+def _thread_birth_context() -> Context:
+    return copy_context() if getattr(sys.flags, "thread_inherit_context", False) else Context()
+
+
+# LLM: 句柄独占一次执行，绑定/取消沿原锁；清理作业交进程级常驻池按句柄串行执行，句柄不再独占线程；有界等待只认池级返回回执。
+# 类用途: 准备准确取消身份，停止请求立即返回；宿主可在原期限内核实本句柄的清理已结束且回调已全部返回。
 class InterruptHandle:
-    # LLM: cleanup出生前原观察只可由构造阶段绑定一次，不能以当前观察字段覆盖已持有的原物理责任。
-    # 函数用途: 封住原清理观察引用的替换，原有取消/线程字段写入保持原语义。
+    # LLM: 清理记录首次清理前只绑定一次，不能以当前可见字段覆盖已持有的原清理责任。
+    # 函数用途: 封住原清理记录引用的替换，原有取消/线程字段写入保持原语义。
     def __setattr__(self, name, value):
-        if (name == "_cleanup_observation_origin" and self.__dict__.get(name) is not None
+        if (name == "_cleanup_run_origin" and self.__dict__.get(name) is not None
                 and value is not self.__dict__[name]):
-            raise AttributeError("原清理观察身份不能替换")
+            raise AttributeError("原清理记录身份不能替换")
         object.__setattr__(self, name, value)
 
-    # LLM: 构造无线程副作用；原清理观察只在出生前绑定一次，可见字段丢失/替换仍持原对象，不另建登记。
+    # LLM: 构造无线程副作用；清理记录只在首次清理时绑定一次，可见字段丢失/替换仍持原对象，不另建登记。
     # 函数用途: 建立尚未认领的取消句柄及清理状态。
     def __init__(self) -> None:
         self._cancelled = threading.Event()
-        self._cleanup_wake = threading.Event()
         self._cleanup_done = threading.Event()
         self._cleanup_done.set()
         self._claimed = False
@@ -294,10 +315,9 @@ class InterruptHandle:
         self._pending: deque[_InterruptCallback] = deque()
         self._waiters: set[threading.Event] = set()
         self._continuation_callbacks: list[_InterruptCallback] = []
-        self._cleanup_thread: threading.Thread | None = None
         self._cleanup_attempted = False
-        self._cleanup_observation: _ThreadExitObservation | None = None
-        self._cleanup_observation_origin: _ThreadExitObservation | None = None
+        self._cleanup_run: _CleanupRun | None = None
+        self._cleanup_run_origin: _CleanupRun | None = None
 
     # LLM: 认领必须在 worker 启动前，已取消或已用句柄不能成为另一次调用的身份；不清理已有取消事实。
     # 函数用途: 为通用有界调用保留一次性取消身份。
@@ -332,24 +352,23 @@ class InterruptHandle:
     def cancelled(self) -> bool:
         return self._cancelled.is_set()
 
-    # LLM: completed Event 不能单独证明线程退出；原 Thread 被替换、待处理或启动未知的清理都继续占用。
+    # LLM: 完成 Event 只是作业内的终态通知，不能单独证明回调已返回；可见记录被替换、提交失败或池级回执未到都继续占用。
     # 函数用途: 告诉资源登记表当前是否仍需持有原清理责任，不进行等待或回收。
     @property
     def cleanup_pending(self) -> bool:
         with _lock:
             return self._cleanup_pending_locked()
 
-    # LLM: 锁下只读原队列/通知与出生前原观察；当前观察缺失/副本/替换或内部身份漂移均不得认定退出。
+    # LLM: 锁下只读原队列/终态通知与首次绑定的清理记录；可见记录缺失/替换、作业在途或仍有作业未经执行器落定均不得认定结束。
     # 函数用途: 共用清理责任判定，让无等待查询和有界等待保持同一口径。
     def _cleanup_pending_locked(self) -> bool:
-        observation = self._cleanup_observation_origin
-        return (bool(self._pending) or not self._cleanup_done.is_set()
-                or self._cleanup_observation is not observation
-                or (observation is None and self._cleanup_thread is not None)
-                or (observation is not None and (self._cleanup_thread is not observation.original_thread or not observation.exited())))
+        run = self._cleanup_run_origin
+        if self._pending or not self._cleanup_done.is_set() or self._cleanup_run is not run:
+            return True
+        return run is not None and (run.active or run.unreturned > 0)
 
-    # LLM: 锁外只等出生前原 cleanup 观察；可见观察缺失/副本不成为权威，原期限到期或身份未知为 False，不建线程或表。
-    # 函数用途: 为宿主 drain 有界等待准确清理物理退出，不把完成 Event 当成退出证明。
+    # LLM: 锁外先等终态通知、再等本句柄全部作业的池级返回回执，共用同一绝对期限；可见记录替换或提交失败立即 False，不建线程或表。
+    # 函数用途: 为宿主 drain 有界等待本句柄清理真正结束，不把作业内的完成 Event 当成回调已返回的证明。
     def wait_cleanup_until(self, deadline: float) -> bool:
         try:
             valid = type(deadline) in (int, float) and math.isfinite(deadline)
@@ -360,11 +379,15 @@ class InterruptHandle:
         with _lock:
             if not self._cleanup_pending_locked():
                 return True
-            observation = self._cleanup_observation_origin
-            if (observation is None or self._cleanup_observation is not observation
-                    or self._cleanup_thread is not observation.original_thread):
+            run = self._cleanup_run_origin
+            if run is None or self._cleanup_run is not run or run.start_failed:
                 return False
-        if not observation.wait_until(deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._cleanup_done.wait(min(remaining, threading.TIMEOUT_MAX)):
+            return False
+        remaining = deadline - time.monotonic()
+        if not run.returned.is_set() and (
+                remaining <= 0 or not run.returned.wait(min(remaining, threading.TIMEOUT_MAX))):
             return False
         with _lock:
             return not self._cleanup_pending_locked()
@@ -374,52 +397,85 @@ class InterruptHandle:
     def close_unstarted(self) -> None:
         with _lock:
             if not self._bound:
-                self._closed = True
-                self._cleanup_wake.set()
+                self._mark_closed_locked()
 
-    # LLM: 调用方持本模块锁；每个注册只入队一次，通知现有清理线程，不在锁内执行用户回调。
+    # LLM: 调用方持本模块锁。关闭后不再有新注册；无在途作业且队列已空时由这里直接收为终态，否则由在途或随后提交的作业收尾。
+    # 函数用途: 记下句柄已关闭，必要时置清理终态通知。
+    def _mark_closed_locked(self) -> None:
+        self._closed = True
+        run = self._cleanup_run_origin
+        if run is not None and not run.active and not run.start_failed and not self._pending:
+            self._cleanup_done.set()
+
+    # LLM: 调用方持本模块锁；每个注册只入队一次，由随后的 _start_cleanup 交给共享池，不在锁内执行用户回调。
     # 函数用途: 把一个当前连接的关闭动作加入准确句柄的清理队列。
     def _enqueue_locked(self, item: _InterruptCallback) -> None:
         if not item.scheduled:
             item.scheduled = True
             self._pending.append(item)
-            self._cleanup_wake.set()
 
-    # LLM: 每个句柄最多一次清理；出生前同批固定原观察与可见投影，构造/ACK 失败保留责任，不重试或同步跑回调。
-    # 函数用途: 有清理动作时启动受跟踪线程，重复取消沿原队列处理。
+    # LLM: 同一句柄任一时刻至多一个在途作业，回执在提交前于锁内建好；终态后或提交失败后不再续派，提交失败不重试、不同步跑回调。
+    # 函数用途: 有待处理关闭动作且没有在途作业时，把本句柄的一次清理作业交给共享常驻池。
     def _start_cleanup(self) -> None:
-        try:
-            with _lock:
-                if self._cleanup_attempted or not self._pending:
-                    return
+        with _lock:
+            run = self._cleanup_run_origin
+            if not self._pending or (run is not None and (
+                    run.active or run.start_failed or self._cleanup_done.is_set())):
+                return
+            if run is None:
+                run = _CleanupRun(_thread_birth_context())
                 self._cleanup_attempted = True
                 self._cleanup_done.clear()
-                worker = threading.Thread(target=self._clean, name="interrupt-handle-cleanup", daemon=True)
-                self._cleanup_thread = worker
-                observation = _ThreadExitObservation(worker)
-                self._cleanup_observation = self._cleanup_observation_origin = observation
-            observation.start()
-        except Exception:
+                self._cleanup_run = self._cleanup_run_origin = run
+            run.active = True
+            run.unreturned += 1
+            run.returned.clear()
+        try:
+            future = _handle_cleanups().submit(self._run_cleanup_job, run)
+        except BaseException as error:
+            with _lock:
+                run.active = False
+                run.start_failed = True
+            if not isinstance(error, Exception):
+                raise
             return
+        future.add_done_callback(lambda _future: self._note_job_returned(run))
 
-    # LLM: 实际出生锁只写出生前原观察，可见投影被替换不改记录归属；finally Event 只是通知，物理退出另核。
-    # 函数用途: 串行执行本调用的关闭动作，直到调用注册结束并完成已排清理。
-    def _clean(self) -> None:
-        if self._cleanup_observation_origin is not None:
-            self._cleanup_observation_origin.note_running()
+    # LLM: 只由执行器在作业 Future 落定后回调（或提交线程在已落定时就地回调），此时作业帧已返回；不在锁内跑用户代码。
+    # 函数用途: 记下一个清理作业已返回，全部返回时置池级返回回执。
+    def _note_job_returned(self, run: _CleanupRun) -> None:
+        with _lock:
+            run.unreturned -= 1
+            if run.unreturned == 0:
+                run.returned.set()
+
+    # LLM: 池内入口；上下文沿上一作业的副本往前复制，同一 Context 对象不会被两个线程同时进入。返回后由执行器落定 Future 再置回执。
+    # 函数用途: 在原清理线程等价的上下文里执行一次本句柄的清理作业。
+    def _run_cleanup_job(self, run: _CleanupRun) -> None:
+        with _lock:
+            context = run.context = run.context.copy()
+        context.run(self._drain_cleanup, run)
+
+    # LLM: 按入队顺序串行执行，回调在锁外运行；队列空时在锁内决定返回（已关闭则置终态通知）。异常退出同原清理线程死亡：置终态、不再续派。
+    # 函数用途: 执行本句柄当前排队的关闭动作直到队列为空。
+    def _drain_cleanup(self, run: _CleanupRun) -> None:
+        settled = False
         try:
             while True:
                 with _lock:
                     item = self._pending.popleft() if self._pending else None
-                    if item is None and self._closed:
+                    if item is None:
+                        run.active = False
+                        if self._closed:
+                            self._cleanup_done.set()
+                        settled = True
                         return
-                    self._cleanup_wake.clear()
-                if item is None:
-                    self._cleanup_wake.wait()
-                else:
-                    _run_interrupt_callbacks((item.callback,))
+                _run_interrupt_callbacks((item.callback,))
         finally:
-            self._cleanup_done.set()
+            if not settled:
+                with _lock:
+                    run.active = False
+                    self._cleanup_done.set()
 
 
 @contextmanager
@@ -432,10 +488,11 @@ def continuation_interrupt_scope(handle: InterruptHandle | None) -> Iterator[Non
         _CONTINUATION_INTERRUPT.reset(token)
 
 
+# LLM: 续接片结束时关闭句柄；无在途清理作业且队列已空时直接收为清理终态，否则由作业收尾，不等待。
+# 函数用途: 关闭续接片的取消句柄。
 def close_continuation_interrupt(handle: InterruptHandle) -> None:
     with _lock:
-        handle._closed = True
-        handle._cleanup_wake.set()
+        handle._mark_closed_locked()
 
 
 # LLM: S1-3 收尾取消域。只隔离业务取消，不改任何真实中断状态：立旗、句柄取消与命名登记照常记账，退出后 is_interrupted()
@@ -525,7 +582,7 @@ def wait_interruptibly(timeout_seconds: float) -> None:
             raise InterruptedError("当前任务已被用户停止")
 
 
-# LLM: 命名控制仍覆盖全部匹配线程，精确句柄仅转交自身；锁外调度关闭，重复控制不新增句柄清理线程。
+# LLM: 命名控制仍覆盖全部匹配线程，精确句柄仅转交自身；锁外调度关闭，重复控制不新增句柄清理作业。
 # 函数用途: 按任务名停止所有匹配的执行线程，并收回它们正在等待的模型连接。
 def interrupt_by_name(name: str) -> bool:
     callbacks: list[Callable[[], object]] = []
@@ -679,6 +736,36 @@ def _run_interrupt_callbacks(callbacks: tuple[Callable[[], object], ...]) -> Non
 # S4-1：停止回调改由常驻守护池执行，不再每次停止新建线程（负载下约占全部线程创建的 9.5%）；空闲工位按池的空闲超时退役。
 _INTERRUPT_CLEANUPS = None
 _INTERRUPT_CLEANUPS_LOCK = threading.Lock()
+# S4-1i：取消句柄的清理作业池（与上面的回调批池分开，作业永不等待自己所在的池）；原每个被取消句柄一条清理线程。
+_HANDLE_CLEANUPS = None
+
+
+# LLM: 进程级常驻池（resident_core），首次真有句柄清理时才建；慢关闭各占一个工位，池按需长到上限后排队，句柄仍保持待清理。
+# 函数用途: 返回取消句柄清理作业的共享执行池。
+def _handle_cleanups():
+    global _HANDLE_CLEANUPS
+    pool = _HANDLE_CLEANUPS
+    if pool is None:
+        from .daemon_executor import DurableDaemonThreadPoolExecutor
+
+        with _INTERRUPT_CLEANUPS_LOCK:
+            if _HANDLE_CLEANUPS is None:
+                _HANDLE_CLEANUPS = DurableDaemonThreadPoolExecutor(
+                    max_workers=_INTERRUPT_CLEANUP_WORKERS_COUNT, thread_name_prefix="interrupt-handle-cleanup",
+                    resident_core=True)
+            pool = _HANDLE_CLEANUPS
+    return pool
+
+
+# LLM: fork 出的子进程没有父进程的池线程；丢掉池引用让子进程首次用到时新建，不碰父进程对象的锁或线程。
+# 函数用途: fork 后在子进程里重置取消句柄清理池。
+def _reset_handle_cleanups_after_fork() -> None:
+    global _HANDLE_CLEANUPS
+    _HANDLE_CLEANUPS = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_handle_cleanups_after_fork)
 
 
 # 函数用途: 首次用到时建停止回调池（本模块在进程早期就被导入，池延后到真有停止时才建）。
@@ -732,7 +819,7 @@ def _register_named(name: str, tid: int | None, handle: InterruptHandle | None =
 
 
 # LLM: 精确句柄在 worker 注册结束时关闭，清理队列和句柄仍保留；线程投影与普通嵌套名称按原规则清理。
-# 函数用途: 注销当前执行，通知其清理线程退出，避免线程 ID 重用导致误取消。
+# 函数用途: 注销当前执行并关闭其句柄让清理收尾，避免线程 ID 重用导致误取消。
 def _unregister_named(name: str, tid: int | None, handle: InterruptHandle | None = None) -> None:
     if tid is None:
         return
@@ -740,8 +827,7 @@ def _unregister_named(name: str, tid: int | None, handle: InterruptHandle | None
         if handle is not None and _thread_handles.get(tid) is handle:
             _thread_handles.pop(tid, None)
             handle._tid = None
-            handle._closed = True
-            handle._cleanup_wake.set()
+            handle._mark_closed_locked()
         tids = _named_threads.get(name)
         if tids is not None:
             tids.discard(tid)

@@ -29,9 +29,7 @@ def releases():
         call.interrupt.cancel()
         if call.worker is not None:
             call.worker.join(3)
-        cleanup = call.interrupt._cleanup_thread
-        if cleanup is not None and cleanup.ident is not None:
-            cleanup.join(3)
+        call.interrupt.wait_cleanup_until(time.monotonic() + 3)
         assert not call.retained()
     with bounded._CALL_LOCK:
         bounded._reap_calls_locked()
@@ -192,14 +190,14 @@ def test_cleanup_keeps_reservation_after_worker_exits_and_cancel_is_deduplicated
     call = bounded._CALLS["cleanup"]
     call.worker.join(1)
     assert not call.worker.is_alive() and handle.cleanup_pending
-    cleanup_thread = handle._cleanup_thread
+    cleanup_run = handle._cleanup_run
     for _ in range(20):
         handle.cancel()
-    assert handle._cleanup_thread is cleanup_thread and calls == [1]
+    assert handle._cleanup_run is cleanup_run and calls == [1]
     with pytest.raises(bounded.BoundedCallBusyError):
         bounded.call_with_deadline(lambda: None, deadline=time.monotonic() + 2, resource_key="cleanup")
     cleanup_release.set()
-    cleanup_thread.join(1)
+    assert handle.wait_cleanup_until(time.monotonic() + 1)
     assert bounded.call_with_deadline(lambda: "new", deadline=time.monotonic() + 2, resource_key="cleanup") == "new"
 
 

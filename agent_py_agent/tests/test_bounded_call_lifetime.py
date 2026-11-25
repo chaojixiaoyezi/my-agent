@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import threading
 import time
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent_py_agent.agent.backends import bounded_call as bounded
+from agent_py_agent.agent.concurrency import interrupt as interrupt_module
 from agent_py_agent.agent.concurrency.interrupt import (
     InterruptHandle,
     register_interrupt_callback,
@@ -30,11 +32,7 @@ def tracked():
             assert worker._started.wait(2)
             worker.join(2)
             assert not worker.is_alive()
-        cleanup = call.interrupt._cleanup_thread
-        if cleanup is not None:
-            assert cleanup._started.wait(2)
-            cleanup.join(2)
-            assert not cleanup.is_alive()
+        assert call.interrupt.wait_cleanup_until(time.monotonic() + 2)
         assert not call.retained()
     with bounded._CALL_LOCK:
         bounded._reap_calls_locked()
@@ -264,19 +262,21 @@ def test_wait_for_exit_accepts_only_actual_bool_before_claim(value):
     operation.assert_not_called()
 
 
+# LLM: S4-1i 起清理作业在共享池执行；作业已置终态通知、但执行器尚未落定 Future（作业帧仍在栈上）时，等价于原“完成 Event
+#   已置而清理线程尚未物理退出”，不能结清。
+# 函数用途: 锁定作业内完成 Event 不是回调已返回的证明。
 def test_cleanup_done_event_is_not_physical_exit(monkeypatch):
     handle = InterruptHandle()
     tail, release = threading.Event(), threading.Event()
-    original_run = threading.Thread.run
+    original_job = InterruptHandle._run_cleanup_job
 
-    def run(worker):
-        result = original_run(worker)
-        if worker.name == 'interrupt-handle-cleanup':
+    def held_job(self, run):
+        original_job(self, run)
+        if self is handle:
             tail.set()
             assert release.wait(3)
-        return result
 
-    monkeypatch.setattr(threading.Thread, 'run', run)
+    monkeypatch.setattr(InterruptHandle, '_run_cleanup_job', held_job)
     try:
         with register_interruptible('cleanup-tail', handle=handle), register_interrupt_callback(lambda: None):
             handle.cancel()
@@ -287,17 +287,18 @@ def test_cleanup_done_event_is_not_physical_exit(monkeypatch):
         assert time.monotonic() - before < .25
     finally:
         release.set()
-        if handle._cleanup_thread is not None:
-            handle._cleanup_thread.join(1)
     assert handle.wait_cleanup_until(time.monotonic() + 1)
     assert not handle.cleanup_pending
 
 
+# LLM: S4-1i 起换一个尚无工位的新清理池，让本次清理真要启动工位线程；启动失败仍保持未知、只尝试一次、回调不执行。
+# 函数用途: 锁定清理工位启动失败的未知保留语义。
 def test_cleanup_start_failure_stays_unknown_and_is_not_retried(monkeypatch):
     handle = InterruptHandle()
     callback = Mock()
     start = Mock(side_effect=RuntimeError('controlled-cleanup-no-birth'))
     with monkeypatch.context() as patch:
+        patch.setattr(interrupt_module, '_HANDLE_CLEANUPS', None)
         patch.setattr(threading.Thread, 'start', start)
         with register_interruptible('cleanup-start-failure', handle=handle), register_interrupt_callback(callback):
             handle.cancel()
@@ -310,18 +311,20 @@ def test_cleanup_start_failure_stays_unknown_and_is_not_retried(monkeypatch):
     callback.assert_not_called()
 
 
+# LLM: S4-1i 起可见清理记录被换成同内容副本也不能结清；换回首次绑定的原记录后才按原状态判定。
+# 函数用途: 锁定清理记录引用替换不能伪造完成。
 def test_cleanup_reference_replacement_cannot_fake_done():
     handle = InterruptHandle()
     with register_interruptible('cleanup-replace', handle=handle), register_interrupt_callback(lambda: None):
         handle.cancel()
-    original = handle._cleanup_thread
-    original.join(1)
+    assert handle.wait_cleanup_until(time.monotonic() + 1)
+    original = handle._cleanup_run
     try:
-        handle._cleanup_thread = threading.Thread()
+        handle._cleanup_run = copy.copy(original)
         assert handle.cleanup_pending
         assert not handle.wait_cleanup_until(time.monotonic() + .04)
     finally:
-        handle._cleanup_thread = original
+        handle._cleanup_run = original
     assert not handle.cleanup_pending
 
 
@@ -369,6 +372,7 @@ def test_mp_cleanup_constructor_failure_returns_unknown_without_retry(monkeypatc
     assert ready.wait(1)
     constructor = Mock(side_effect=RuntimeError('controlled-cleanup-construction-failure'))
     with monkeypatch.context() as patch:
+        patch.setattr(interrupt_module, '_HANDLE_CLEANUPS', None)
         patch.setattr(threading, 'Thread', constructor)
         handle.cancel()
         release.set()
@@ -454,7 +458,7 @@ def test_cleanup_wait_rejects_bad_deadline_without_start(deadline):
     handle = InterruptHandle()
     with pytest.raises(ValueError):
         handle.wait_cleanup_until(deadline)
-    assert not handle.cancelled and handle._cleanup_thread is None
+    assert not handle.cancelled and handle._cleanup_run is None
 
 
 def test_original_started_and_tstate_reference_replacement_keeps_reservation(tracked):
