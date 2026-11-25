@@ -86,10 +86,16 @@ class AuthMiddleware:
         self._observation_lock = threading.Lock()
         self._uncredentialed_loopback_by_endpoint: dict[str, dict[str, int | float]] = {}
 
-    # LLM: 仅宿主启动绑定严读凭据，不写盘/日志/env，不替模型提供读取入口。
-    # 函数用途: 让鉴权入口识别本机客户端持久凭据。
+    # LLM: 仅宿主启动绑定严读凭据，不写盘/日志/env，不替模型提供读取入口。S5-3：凭据变化（轮换、清空）是进程内撤权路径，
+    #   先替换、后递增撤销代次，已建流的 SSE 下一帧按新凭据重做完整授权。
+    # 函数用途: 让鉴权入口识别本机客户端持久凭据，变化时通知长连接复核。
     def set_local_client_credential(self, credential: str) -> None:
+        changed = credential != self._local_client_credential
         self._local_client_credential = credential
+        if changed:
+            from .epoch import bump_auth_epoch
+
+            bump_auth_epoch()
 
     # LLM: 冲突头沿原拒绝规则；常量时间比较两种凭据，空配置不接受空头。
     # 函数用途: 检查请求是否已携带本机或配置的Gateway凭据。

@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
+from ..auth.epoch import auth_epoch
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
 from . import http_lanes
@@ -119,10 +120,12 @@ class RequestReplayReader:
         return DurableCursor(self.request_id, self.attempt_id, self.line, self.offset).encode()
 
     # LLM: A changed attempt or truncation resets byte/line identity; filtered rows still advance internal disk position.
+    #   S5-3：recheck_attempt=False 时沿用已知尝试号、不读原队列/终态记录（最多 5 份 JSON），只用于上一页读满后的
+    #   连续读取；读到 EOF 后、或被提示唤醒后的第一页由调用方要求复核。截断仍按文件大小当场发现。
     # 函数用途: 最多读一页原始字节，返回完整行及各自游标，半行留待后续写完。
-    def read_page(self):
+    def read_page(self, *, recheck_attempt=True):
         from .progress_reader import _MAX_LINE_BYTES, _oversize_marker
-        attempt = self._attempt()
+        attempt = self._attempt() if recheck_attempt else self.attempt_id
         if attempt != self.attempt_id:
             self._snapshot = SealedProgressSnapshot()
         with open_request_progress(self.paths, self.request_id, snapshot=self._snapshot) as handle:
@@ -176,6 +179,45 @@ def _require_access(handler, server, request_id):
     return permission
 
 
+# LLM: S5-3：建流时做一次完整授权（原 _require_access：认证身份 + 原请求记录归属），之后每帧只比对进程级撤销代次；
+#   代次变化（进程内撤权、热配置内容或失败状态变化）立即重做完整授权，代次不变时满一个心跳周期也重做一次，带外变化
+#   因此最多延迟一个心跳周期。请求受理后归属不可变，所以代次不变、周期未满时缓存的权限仍然成立。完整授权失败照旧抛
+#   PermissionError 立即停流（D-5）。先取代次、后做授权：授权期间发生的递增会让下一帧再复核一次，不会被吞掉。
+#   同一时刻只有一个线程推进同一条流（处理线程或流池写者），不需要锁。
+# 类用途: 一条请求事件流的授权缓存与复核时机。
+class _StreamAccess:
+    __slots__ = ("_handler", "_server", "_request_id", "_recheck_seconds", "_epoch", "_checked_at", "permission")
+
+    # LLM: 构造即完整授权一次，拒绝时抛 PermissionError，由调用方决定 404/403。
+    # 函数用途: 绑定原请求身份与复核周期，并做首次完整授权。
+    def __init__(self, handler, server, request_id, *, recheck_seconds):
+        self._handler, self._server, self._request_id = handler, server, request_id
+        self._recheck_seconds = float(recheck_seconds)
+        self.permission = self._full()
+
+    # LLM: 先记代次再授权；成功后才更新复核时刻与权限。
+    # 函数用途: 重做完整授权并刷新缓存。
+    def _full(self):
+        epoch = auth_epoch()
+        permission = _require_access(self._handler, self._server, self._request_id)
+        self._epoch, self._checked_at, self.permission = epoch, time.monotonic(), permission
+        return permission
+
+    # LLM: 热路径只读一个整数和单调时钟；任一条件触发即完整复核，复核失败抛 PermissionError。
+    # 函数用途: 每帧发送前确认访问仍然有效，返回当前权限对象。
+    def check(self, _frame=None):
+        if auth_epoch() != self._epoch or time.monotonic() - self._checked_at >= self._recheck_seconds:
+            return self._full()
+        return self.permission
+
+
+# LLM: 与帧生成器的等待节拍一致：没有事件中心时退回最长的轮询步长，有事件中心时取它的兜底补查周期。
+# 函数用途: 返回请求事件流的心跳（也是完整复核）周期。
+def _heartbeat_seconds(hub):
+    from .request_worker import _WAIT_POLL_STEPS_SECONDS
+    return _WAIT_POLL_STEPS_SECONDS[-1] if hub is None or hub.fallback_poll_seconds <= 0 else hub.fallback_poll_seconds
+
+
 # LLM: Proxy only captures the existing result HTTP projection; it cannot send another response or bypass ownership.
 # 类用途: 复用/result的完整公开终态投影，不另造终态过滤规则。
 class _ResultView:
@@ -207,21 +249,26 @@ def encode_sse(frame):
 
 
 # LLM: Subscribe precedes the first durable read. Wakes merely trigger rereads; missing/overflowed hints do not decide state.
+#   S5-3：access 为建流时已完整授权的 _StreamAccess（未给时在此建立）；每帧只比对撤销代次，满心跳周期才完整复核。
+#   尝试号只在读到 EOF 后的等待（提示或心跳）之后、以及终态前的尾部读取时复核，读满的连续页沿用已知尝试号。
 # 函数用途: 按原公开白名单顺序重放事件，尾部读完才发送原终态，否则等待提示或有界兜底。
-def request_event_frames(handler, server, request_id, *, cursor="", include=frozenset(), ticket=None):
-    from .request_worker import _WAIT_POLL_STEPS_SECONDS
+def request_event_frames(handler, server, request_id, *, cursor="", include=frozenset(), ticket=None, access=None):
     hub = hub_for_paths(server.paths)
     signal = hub.signal(("request", request_id)) if hub is not None else None
-    heartbeat = _WAIT_POLL_STEPS_SECONDS[-1] if hub is None or hub.fallback_poll_seconds <= 0 else hub.fallback_poll_seconds
+    heartbeat = _heartbeat_seconds(hub)
     try:
+        if access is None:
+            access = _StreamAccess(handler, server, request_id, recheck_seconds=heartbeat)
         reader = RequestReplayReader(server.paths, request_id, cursor)
+        recheck_attempt = False
         yield "heartbeat", {"request_id": request_id}, ""
         while True:
             if ticket is not None:
                 ticket.wait(0)
-            permission = _require_access(handler, server, request_id)
+            permission = access.check()
             try:
-                rows, more = reader.read_page()
+                rows, more = reader.read_page(recheck_attempt=recheck_attempt)
+                recheck_attempt = False
                 if reader.reset_required:
                     yield "reset", {"request_id": request_id, "reset_required": True}, ""
                     reader.reset_required = False
@@ -231,7 +278,7 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                 for text, row_cursor in rows:
                     events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
                     for event in events:
-                        _require_access(handler, server, request_id)
+                        access.check()
                         yield "progress", {"request_id": request_id, "event": event}, row_cursor
                 if more:
                     continue
@@ -245,11 +292,11 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                         for text, row_cursor in tail:
                             events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
                             for event in events:
-                                _require_access(handler, server, request_id)
+                                access.check()
                                 yield "progress", {"request_id": request_id, "event": event}, row_cursor
                         if more_tail:
                             continue
-                    _require_access(handler, server, request_id)
+                    access.check()
                     yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()
                     return
             except (GatewayLockDeadlineExpired, ProgressArchiveUnavailable):
@@ -261,6 +308,8 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                 ticket.wait(heartbeat)
             else:
                 time.sleep(heartbeat)
+            # 走到这里说明上一页已到 EOF（或读取失败），等过提示或心跳：下一页复核尝试号。
+            recheck_attempt = True
             yield "heartbeat", {"request_id": request_id}, ""
     finally:
         if signal is not None:
@@ -281,7 +330,7 @@ def handle_request_events(handler, server):
         handler._send_json(400, {"error": "invalid request id"})
         return
     try:
-        _require_access(handler, server, request_id)
+        access = _StreamAccess(handler, server, request_id, recheck_seconds=_heartbeat_seconds(hub_for_paths(server.paths)))
     except PermissionError:
         state = _can_read_finished_request(server.paths, _ResultAccessContext(request_id, *_request_identity(handler)))
         handler._send_json(404 if state is _FinishedRequestAccess.NOT_FOUND else 403,
@@ -316,7 +365,8 @@ def handle_request_events(handler, server):
                 handler.end_headers()
                 handler.wfile.write(body)
                 return
-        iterator = request_event_frames(handler, server, request_id, cursor=cursor, include=include, ticket=ticket)
+        iterator = request_event_frames(handler, server, request_id, cursor=cursor, include=include, ticket=ticket,
+                                        access=access)
         first = next(iterator)
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -333,11 +383,11 @@ def handle_request_events(handler, server):
             detached_fd = None
             sock.settimeout(pool.write_timeout_seconds)
             ticket.attach(sock)
-            pool.submit(ticket, sock, iterator, encode_sse, lambda _: _require_access(handler, server, request_id))
+            pool.submit(ticket, sock, iterator, encode_sse, access.check)
             handed_off = True
         else:
             for frame in iterator:
-                _require_access(handler, server, request_id)
+                access.check()
                 handler.wfile.write(encode_sse(frame))
                 handler.wfile.flush()
     except GatewayLockDeadlineExpired:

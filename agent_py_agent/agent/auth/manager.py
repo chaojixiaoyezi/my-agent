@@ -30,7 +30,7 @@ class AuthManager:
 
         self.admin_user_id = admin_user_id
         self.config = config
-        self.auth_enabled = auth_enabled
+        self._auth_enabled = bool(auth_enabled)
         note_auth_pipeline_present()
 
     # LLM: 有显式配置时读当前值；setter 仅维护旧接口默认，不反写文件或覆盖注入配置。
@@ -39,9 +39,16 @@ class AuthManager:
     def auth_enabled(self) -> bool:
         return bool(getattr(self.config, "auth_enabled", self._auth_enabled)) if self.config is not None else self._auth_enabled
 
+    # LLM: S5-3：旧接口在运行中改开关也是一条进程内撤权路径；值真的变化时先写入、后递增撤销代次，已建流的 SSE 下一帧复核。
+    # 函数用途: 设置旧接口的认证开关默认值，变化时通知长连接复核。
     @auth_enabled.setter
     def auth_enabled(self, value: bool) -> None:
-        self._auth_enabled = bool(value)
+        value = bool(value)
+        if value != self._auth_enabled:
+            from .epoch import bump_auth_epoch
+
+            self._auth_enabled = value
+            bump_auth_epoch()
 
     def authenticate(self, channel: str, user_id: str) -> Permission:
         """根据通道和用户 ID 进行认证，返回权限对象。

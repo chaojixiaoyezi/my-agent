@@ -401,11 +401,19 @@ def _read_sources(path: Path, previous: _LiveSnapshot | None, policies: dict, gu
     )
 
 
-# LLM: 唯一发布点：一次引用赋值替换整份快照，读者无需加锁。S5-3 钩子：新快照代次前进且认证相关内容（认证开关、凭据）
-#   有变时，应在此递增进程级撤销代次 auth_epoch，让已建流的 SSE 立即复核；本切片不实现。
-# 函数用途: 原子发布某来源的新快照。
+# LLM: 唯一发布点：一次引用赋值替换整份快照，读者无需加锁。S5-3：快照代次前进（YAML 或守卫内容有变）或失败状态翻转
+#   （读失败出现或恢复，配置绑定的认证据此失败关闭或恢复）时，先发布、后递增进程级撤销代次，让已建流的 SSE 下一帧就
+#   重做完整授权。不区分哪些键与认证相关：内容变更很少，多一次复核比漏掉一次撤权便宜。仅刷新检查时刻的重发布
+#   （代次与失败状态都不变）不递增。
+# 函数用途: 原子发布某来源的新快照，内容或失败状态变化时递增撤销代次。
 def _publish(source: _FileConfigs, snapshot: _LiveSnapshot) -> None:
+    previous = source.snapshot
     source.snapshot = snapshot
+    if (previous is None or snapshot.generation != previous.generation
+            or (snapshot.failure is None) != (previous.failure is None)):
+        from ..auth.epoch import bump_auth_epoch
+
+        bump_auth_epoch()
 
 
 # LLM: 调用方持有 _LOCK（遍历弱集合需要与登记互斥）；只读配置对象上的守卫来源路径，不做 IO。

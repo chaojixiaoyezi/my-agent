@@ -226,14 +226,19 @@ def test_only_new_routes_normalize_query():
     assert match_gateway_http_route("GET", "/status?cursor=bad") is None
 
 
-# LLM: The existing access gate is rechecked while streaming, not only during admission.
-# 函数用途: 流建立后撤销归属权限，确认没有继续吐出公开正文。
+# LLM: The existing access gate is rechecked while streaming, not only during admission. S5-3: an in-process revocation
+#   bumps the process auth epoch and the very next frame re-runs the full gate; an out-of-band change without a bump is
+#   picked up within one heartbeat period (test_s5_3_sse_auth_epoch).
+# 函数用途: 流建立后撤销归属权限并递增撤销代次，确认没有继续吐出公开正文。
 def test_access_revocation_stops_stream(request_files, monkeypatch):
+    from agent_py_agent.agent.auth.epoch import bump_auth_epoch
+
     server = SimpleNamespace(paths=request_files)
     handler = SimpleNamespace(headers={}, _auth_middleware=None)
     stream = routes.request_event_frames(handler, server, "r")
     assert next(stream)[0] == "heartbeat"
     monkeypatch.setattr(routes, "_can_read_finished_request", lambda *a: routes._FinishedRequestAccess.DENIED)
+    bump_auth_epoch()
     with pytest.raises(PermissionError):
         next(stream)
     stream.close()
