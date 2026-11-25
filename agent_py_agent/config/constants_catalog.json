@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1849,
+  "count": 1851,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14426,6 +14426,22 @@
       "unit": "个",
       "category": "重试",
       "description": "后台 headless (thread-bg-*) 车道连续失败自动重试上限（达到后暂停等待新输入/新任务派发）"
+    },
+    {
+      "name": "GATEWAY_IDLE_BACKOFF_CAP_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loop_backoff.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "SQLite 池空闲期限（60 秒）的一半：控制回执退役车道兼做池内空闲连接回收。"
+    },
+    {
+      "name": "GATEWAY_IDLE_BACKOFF_JITTER_PERCENT",
+      "file": "agent_py_agent/cli/gateway_loop_backoff.py",
+      "value": 20,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "S4-5：空载等待在 [100% − 本值, 100%] 内随机取，错开各车道同一时刻醒来。"
     },
     {
       "name": "LOOP_ERROR_BACKOFF_BASE_SECONDS",

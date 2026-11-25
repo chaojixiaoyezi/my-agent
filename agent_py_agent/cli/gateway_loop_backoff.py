@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 
 # 连续出错的退避：0.2 秒起步翻倍，封顶 30 秒；打印限流：同种错误第 1 次打，之后每 10 次打 1 次。
 LOOP_ERROR_BACKOFF_BASE_SECONDS = 0.2
@@ -14,6 +15,11 @@ LOOP_ERROR_BACKOFF_BASE_SECONDS = 0.2
 LOOP_ERROR_BACKOFF_CAP_SECONDS = 30.0
 # 同种错误第 1 次打印，之后每 10 次打 1 次，限流刷屏
 LOOP_ERROR_PRINT_EVERY_COUNT = 10
+# S4-5：维护域给出“无脏、无到期”证明后的空载退避封顶 30 秒（方案 S4-5 兜底：有上限、可被事件唤醒）。须不超过
+#   SQLite 池空闲期限（60 秒）的一半：控制回执退役车道兼做池内空闲连接回收。
+GATEWAY_IDLE_BACKOFF_CAP_SECONDS = 30.0
+# S4-5：空载等待在 [100% − 本值, 100%] 内随机取，错开各车道同一时刻醒来。
+GATEWAY_IDLE_BACKOFF_JITTER_PERCENT = 20
 
 
 # LLM: 单线程使用（每个循环线程自己一份），不加锁；delay() 只读当前连续次数，record_failure/record_success 改状态。
@@ -79,3 +85,62 @@ class LoopErrorBackoff:
     @property
     def consecutive_failures(self) -> int:
         return self._consecutive
+
+
+# LLM: S4-5：维护段证明本域“无脏、无到期”时返回本类（float 子类，值是该段平常的节拍），车道据此进入空载退避；
+#   返回普通 float 表示有活或证明不了，车道回到平常节拍。证明不了一律按有活处理，不能从“扫到 0 条”推断无债。
+#   due_seconds 是本域已知的下一笔到期距今秒数（未知为 None），空载等待不会越过它。值语义同 float，旧调用方照常比较。
+# 类用途: 维护段对车道的空载声明，携带平常节拍与下一笔到期时刻。
+class LaneIdle(float):
+    __slots__ = ("due_seconds",)
+
+    # 函数用途: 以平常节拍为值构造空载声明，可附带下一笔到期的秒数。
+    def __new__(cls, cadence_seconds: float, due_seconds: float | None = None) -> LaneIdle:
+        idle = super().__new__(cls, cadence_seconds)
+        idle.due_seconds = due_seconds
+        return idle
+
+
+# LLM: S4-5：分片续扫的维护域在一轮扫描的中途返回本类（float 子类，值是续扫节拍）：本轮没扫完，按节拍尽快续扫，
+#   但没有发现新活，车道不清空空载档位——否则一轮要好几片的域永远退不下来。本轮到尾时再按结果返回 LaneIdle 或普通秒数。
+# 类用途: 维护段对车道的“本轮续扫中”声明。
+class LaneContinue(float):
+    __slots__ = ()
+
+
+# LLM: 与 LoopErrorBackoff 完全独立：不计失败、不进 loop_health、不影响错误打印限流。单线程使用（每条车道一份），不加锁。
+#   第 k 次连续空载等 min(节拍·2^(k-1), 封顶)，再乘 [1-抖动, 1] 的随机系数，最后不越过域给出的下一笔到期；
+#   有活、被事件唤醒时由车道调 reset 回到平常节拍。
+# 类用途: 车道的空载退避档位。
+class IdleBackoff:
+    __slots__ = ("_cap", "_streak")
+
+    # 函数用途: 建一份空档位；封顶只在测试里改。
+    def __init__(self, *, cap_seconds: float = GATEWAY_IDLE_BACKOFF_CAP_SECONDS) -> None:
+        self._cap = max(0.0, float(cap_seconds))
+        self._streak = 0
+
+    # LLM: 节拍取空载声明自身的值；节拍不小于封顶时不再倍增。用 ldexp 避免长时间空载后整数幂溢出。
+    # 函数用途: 记一次空载，返回这次应等的秒数。
+    def next_wait(self, idle: LaneIdle) -> float:
+        cadence = max(0.0, float(idle))
+        try:
+            wait = min(self._cap, math.ldexp(cadence, self._streak)) if cadence < self._cap else cadence
+        except OverflowError:
+            wait = self._cap
+        self._streak += 1
+        if wait > cadence:
+            wait = max(cadence, wait * (1.0 - random.random() * GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100.0))
+        due = getattr(idle, "due_seconds", None)
+        if due is not None and math.isfinite(due):
+            wait = min(wait, max(0.0, float(due)))
+        return wait
+
+    # 函数用途: 有活或被唤醒时回到平常节拍。
+    def reset(self) -> None:
+        self._streak = 0
+
+    # 函数用途: 当前连续空载次数（测试与诊断用）。
+    @property
+    def idle_streak(self) -> int:
+        return self._streak

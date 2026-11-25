@@ -123,7 +123,7 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from .gateway_lane_retry import BackgroundLaneRetry
-from .gateway_loop_backoff import LoopErrorBackoff
+from .gateway_loop_backoff import IdleBackoff, LaneContinue, LaneIdle, LoopErrorBackoff
 from .models import GatewayRunContext
 
 if TYPE_CHECKING:
@@ -936,6 +936,9 @@ class _DispatcherMaintenanceLanes:
 
     # LLM: 段内失败已由 _run_segment 记账并折算成本段推迟秒数；这里只兜段外代码（到期判断等）逃逸的异常与后台提交被拒，
     #   两步之间至少隔一个派发轮询间隔，绝不空转。
+    #   S4-5：步返回 LaneIdle（本域证明无脏、无到期）时按本车道的空载退避倍增等待，封顶且不越过域给的下一笔到期；
+    #   返回 LaneContinue（分片续扫的一轮还没扫完、也没发现新活）时按其节拍续扫且保留空载档位；
+    #   返回普通秒数（有活或证明不了）、段失败、后台提交被拒、或等待被事件提前唤醒，都回到平常节拍。
     # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
     def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths
@@ -963,6 +966,7 @@ class _DispatcherMaintenanceLanes:
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._recovery_wake if recovery else None)
         backoff = LoopErrorBackoff()
+        idle = IdleBackoff()
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
@@ -978,13 +982,19 @@ class _DispatcherMaintenanceLanes:
                     wait = _wait_after_loop_error(backoff, poll)
                 else:
                     backoff.record_success()
+                if isinstance(wait, LaneIdle):
+                    wait = idle.next_wait(wait)
+                elif not isinstance(wait, LaneContinue):
+                    idle.reset()
                 wait = max(poll, float(wait))
                 if wake is not None:
-                    wake.wait(wait)
+                    woken = wake.wait(wait)
                 elif signal is not None:
-                    signal.wait(wait, self._stop)
+                    woken = signal.wait(wait, self._stop)
                 else:
-                    self._stop.wait(wait)
+                    woken = self._stop.wait(wait)
+                if woken:
+                    idle.reset()
                 # 通知可提前于周期对账。持续通知仍须给前台留出最小片间隙。
                 self._stop.wait(max(0.0, earliest - time.monotonic()))
         finally:
@@ -1260,16 +1270,51 @@ class _RequestDispatcher:
 
     # LLM: 车道版维护步与上面的内联版用同一段函数、同一退避与站点；返回本段距下次执行应等的秒数（从本段实际结束时刻起算）。
     #   车道上的段起止记在 loop_health 的车道账上，不改写派发 tick 的在途段名。
-    # 函数用途: closing 催收车道的一步，按派发轮询节奏推进。
+    # LLM: S4-5：processing 扫描跨片续读（游标跨步保留），单片“看了 0 条且到尾”不能证明目录为空，所以按整轮累计：
+    #   从上一轮到尾之后起算的各片看过的条数与读错之和都为 0、本片到尾，才声明空载；本轮未到尾且尚未看到条目时声明续扫
+    #   （保留空载档位）。催收债务只来自在途请求，新请求出现到硬期限（120 秒起）之间远长于空载封顶，退避不会让催收迟到。
+    #   段失败或拿不到摘要时扫描器已丢弃游标，累计清零。
+    # 函数用途: closing 催收车道的一步，按派发轮询节奏推进，整轮无在途请求时进入空载退避。
     def _closing_lane_step(self) -> float:
         closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
-        return self._run_segment(_CLOSING_SITE, closing_backoff, self._closing_deadline_once, lane=True)
+        observed: list[object] = [None]
 
-    # 函数用途: 控制回执退役车道的一步；上一片没退完时下一步按轮询节奏沿原游标续扫。
+        def evaluate() -> None:
+            observed[0] = self._closing_deadline_once()
+
+        delay = self._run_segment(_CLOSING_SITE, closing_backoff, evaluate, lane=True)
+        summary = observed[0]
+        if delay or not isinstance(summary, dict):
+            self._closing_pass_seen = 0
+            return delay
+        seen = self.__dict__.get("_closing_pass_seen", 0) + int(summary.get("checked") or 0) + int(
+            summary.get("errors") or 0)
+        if summary.get("complete") is not True:
+            self._closing_pass_seen = seen
+            return LaneContinue(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS) if seen == 0 else delay
+        self._closing_pass_seen = 0
+        return LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS) if seen == 0 else delay
+
+    # LLM: S4-5：本片未耗尽预算即扫到了目录尾（扫描游标跨片续读，到尾说明本轮每条都已看过一次，可退的已退），声明空载——
+    #   新债只随回执变老（按天计）产生，空载封顶 30 秒不影响退役时效。退役栅栏暂不可得（MP 排空、交接中）时同样空载：
+    #   此时本就不许退役，栅栏恢复后最多晚一个封顶。本车道兼做池内空闲连接回收与连接预算日志，封顶不超过池空闲期限的
+    #   一半，回收最多晚半个期限。预算耗尽（含代次来源清点）时本轮未扫完，按轮询节奏续扫并保留空载档位（一轮要多片的
+    #   目录才退得下来）；段失败或拿不到结果按有活处理。
+    # 函数用途: 控制回执退役车道的一步；上一片没退完时下一步按轮询节奏沿原游标续扫，扫完无事可做时进入空载退避。
     def _retention_lane_step(self) -> float:
         retention_backoff = self.__dict__.setdefault("_control_retention_backoff", LoopErrorBackoff())
-        return self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, self._retain_control_operations_once,
-                                 lane=True)
+        observed: list[object] = [None]
+
+        def retain() -> None:
+            observed[0] = self._retain_control_operations_once()
+
+        delay = self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, retain, lane=True)
+        result = observed[0]
+        if delay or not isinstance(result, dict):
+            return delay
+        if result.get("budget_exhausted") is True:
+            return LaneContinue(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
+        return LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
 
     # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），S1-4 再推进一页到期的停止义务，然后按原节流跑全量
     #   恢复扫描；两本账里还有记录时按各自下一条到期时刻醒来，取与全量扫描剩余时间的最小者。全量扫描节流与退避不变。
@@ -1430,11 +1475,11 @@ class _RequestDispatcher:
                     )
 
     # LLM: closing催收有界且独立于恢复退避，每拍检查硬期限；不代执行器结算，不释放claim。
-    # 函数用途: 撤销超时回合的原审批等待并重发协作中断。
-    def _closing_deadline_once(self) -> None:
+    # 函数用途: 撤销超时回合的原审批等待并重发协作中断，返回本片扫描摘要（车道据此判断空载）。
+    def _closing_deadline_once(self) -> dict:
         from ..agent.gateway_parts.closing_deadline import evaluate_closing_deadlines
 
-        evaluate_closing_deadlines(self.paths, self.bootstrap_agent, now=time.time())
+        return evaluate_closing_deadlines(self.paths, self.bootstrap_agent, now=time.time())
 
     # LLM: 正MP只传本dispatcher原P3门；实际P2长观察由恢复链在T外核，旧域/Runtime未知不由TTL授恢复权。
     # 函数用途: 用本代真实准入源扫描恢复旧processing；Count0仍不创建gate或新执行账。
@@ -1487,21 +1532,23 @@ class _RequestDispatcher:
         self._projection_page_full = projected + len(errors) >= limit
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
-    #   仍无法结算的同一批（如前台恢复交接未完成），按原 LoopErrorBackoff 倍增空转间隔（封顶同错误退避）；
-    #   目录一变、满页（积压追平中）或本拍抛错立即回到 0.75 秒节奏。不改结算、确认、游标与小时级全量复核合同。
+    #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
+    #   倍增空转间隔，封顶 30 秒；目录一变、满页（积压追平中）或本拍抛错立即回到 0.75 秒节奏。
+    #   不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。
     def _projection_idle_delay(self) -> float:
         from ..agent.gateway_parts.recovery import _terminal_directory_stamp
 
-        idle = self.__dict__.setdefault("_projection_idle", LoopErrorBackoff())
+        idle = self.__dict__.setdefault("_projection_idle_backoff", IdleBackoff())
         stamp = _terminal_directory_stamp(self.paths.terminal)
-        if (stamp is not None and stamp == self.__dict__.get("_projection_stamp")
-                and not self.__dict__.get("_projection_page_full", True)):
-            idle.record_failure("terminal_projection_idle")
-        else:
-            idle.record_success()
+        unchanged = (stamp is not None and stamp == self.__dict__.get("_projection_stamp")
+                     and not self.__dict__.get("_projection_page_full", True))
         self._projection_stamp = stamp
-        return idle.delay()
+        if unchanged:
+            # 节拍与下方 max(0.75, …) 的终态投影平常节拍一致。
+            return idle.next_wait(LaneIdle(0.75))
+        idle.reset()
+        return 0.0
 
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
@@ -1532,8 +1579,8 @@ class _RequestDispatcher:
 
     # LLM: 控制操作回执退役段：每个维护轮跑一片 prune（天数、条数、毫秒预算都取自已加载配置），并回收一次空闲 SQLite 连接。
     #   prune 抛错时 retire 仍在 finally 里照跑；异常交给段守卫记账、限流打印并按本段退避推迟（两步都失败时以 retire 的为准，prune 的挂在 __context__）。
-    # 函数用途: 按配置预算退役一片超龄终态控制回执，并回收空闲 SQLite 连接。
-    def _retain_control_operations_once(self) -> None:
+    # 函数用途: 按配置预算退役一片超龄终态控制回执，并回收空闲 SQLite 连接；返回本片退役结果（车道据此判断空载）。
+    def _retain_control_operations_once(self) -> dict:
         from ..agent.gateway_parts.control_operation_service import (
             prune_terminal_control_operations,
         )
@@ -1541,7 +1588,7 @@ class _RequestDispatcher:
 
         config = getattr(self.bootstrap_agent, "config", None)
         try:
-            prune_terminal_control_operations(
+            return prune_terminal_control_operations(
                 self.paths,
                 now=time.time(),
                 retention_days=getattr(
