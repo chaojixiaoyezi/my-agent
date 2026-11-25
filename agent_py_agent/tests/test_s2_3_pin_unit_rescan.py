@@ -240,7 +240,10 @@ def test_hot_unit_drops_pending_pin_actions_so_replanning_continues(tmp_path, mo
     else:
         pytest.fail("pending pin actions kept blocking replanning while a unit was hot")
     assert progress["hot"] == 1 and _unit_state(home, ("thread", churning)) == "hot"
-    assert churn.opens[churning] == 3 and all(path.exists() for path in expired)
+    # S2-3h：执行端复核的是规划端共享的同一投影，首次失效可由stat代次检出（不打开正文）也计一次尝试；
+    #   转热后不再打开它，打开次数不超过转热所需尝试数。
+    assert 1 <= churn.opens[churning] <= scan._PIN_UNIT_HOT_ATTEMPT_COUNT
+    assert all(path.exists() for path in expired)
 
 
 # 共用场景：静默期留下一份删除两条过期线程的旧计划；随后t000改为引用old-1并持续改写，转热后再追加old-2。

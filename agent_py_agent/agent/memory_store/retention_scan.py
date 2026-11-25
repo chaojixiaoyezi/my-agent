@@ -2752,7 +2752,12 @@ def _budgeted_pin_projection(context):
             snapshot.slices += 1
             snapshot.budget = context.scan_budget
             snapshot.context = context
-            protection = snapshot.current(context.errors)
+            try:
+                protection = snapshot.current(context.errors)
+            finally:
+                # S2-3h：已发布投影同时登记给执行端；发现只随规划切片推进，本片结束即解除对本规划上下文的绑定，
+                #   执行端借用同一投影完成复核时不会在已返回的规划上下文上续发现、改写其游标。
+                context.discovery_context = None
             with _PIN_BUILDS_LOCK:
                 retained = _PIN_BUILDS.get(owner) is snapshot
             if not retained:
@@ -2773,8 +2778,7 @@ def _budgeted_pin_projection(context):
             }
     except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
-            if _PIN_BUILDS.get(owner) is snapshot:
-                _PIN_BUILDS.pop(owner)
+            _unregister_pin_build(owner, snapshot)
         snapshot.close()
         context.scan_cursor.pop(_PIN_CURSOR_KEY, None)
         if isinstance(exc, _PinReadChanged):
@@ -2798,8 +2802,7 @@ def _budgeted_pin_projection(context):
         # 双轨审查 B-P2-5：其余异常（如超深嵌套 JSON 的 RecursionError）同样退休本次构建，与 current_retention_pins
         #   同口径，不把已死的生成器留在 _PIN_BUILDS 里让该 owner 一直拿不到发布。
         with _PIN_BUILDS_LOCK:
-            if _PIN_BUILDS.get(owner) is snapshot:
-                _PIN_BUILDS.pop(owner)
+            _unregister_pin_build(owner, snapshot)
         snapshot.close()
         raise
     if protection is None:
@@ -2822,17 +2825,17 @@ def _admit_pin_projection(context, owner, token):
                 if victim == owner:
                     _PIN_BUILDS.move_to_end(victim)
                     victim = next(iter(_PIN_BUILDS))
-                retired.append(_PIN_BUILDS.pop(victim))
+                _retire_pin_build(_PIN_BUILDS.pop(victim), retired)
             snapshot = _PIN_BUILDS.get(owner)
-            if snapshot is not None and (snapshot.token != token or snapshot.requested_roots != roots
+            if snapshot is not None and (snapshot.closed or snapshot.token != token or snapshot.requested_roots != roots
                                          or snapshot.contents["chunk_bytes"] != chunk):
-                retired.append(_PIN_BUILDS.pop(owner))
+                _retire_pin_build(_PIN_BUILDS.pop(owner), retired)
                 snapshot = None
             # 停放的同owner构建器只在同令牌、同根、同块大小时续跑；否则其进度已不可信，直接退休。
             parked = _PARKED_PIN_BUILDS.pop(owner, None) if snapshot is None else None
             if parked is not None and (parked.closed or parked.token != token or parked.requested_roots != roots
                                        or parked.contents["chunk_bytes"] != chunk):
-                retired.append(parked)
+                _retire_pin_build(parked, retired)
                 parked = None
             available = len(_PIN_BUILDS) < capacity
             if snapshot is None and not available and attempt == 0:
@@ -2878,13 +2881,13 @@ def _admit_pin_projection(context, owner, token):
                       or policy.legal_hold or not policy.maintenance_enabled or policy.maintenance_interval_seconds == 0)
         except (OSError, ValueError, TypeError):
             retire = True
-        removed = None
+        removed = []
         if retire:
             with _PIN_BUILDS_LOCK:
                 if _PIN_BUILDS.get(probe_owner) is resident:
-                    removed = _PIN_BUILDS.pop(probe_owner)
-        if removed is not None:
-            removed.close()
+                    _retire_pin_build(_PIN_BUILDS.pop(probe_owner), removed)
+        for old in removed:
+            old.close()
     return None
 
 
@@ -2903,7 +2906,7 @@ def _park_pin_build(capacity, retired):
             reference_pins._close_source_descriptors(build.contents["fds"])
             _PARKED_PIN_BUILDS[key] = build
             while len(_PARKED_PIN_BUILDS) > capacity:
-                retired.append(_PARKED_PIN_BUILDS.popitem(last=False)[1])
+                _retire_pin_build(_PARKED_PIN_BUILDS.popitem(last=False)[1], retired)
         finally:
             build.lock.release()
         return True
@@ -2950,6 +2953,9 @@ def _finish_pin_cycle(context):
             _PIN_BUILDS.pop(owner)
     if pending:
         context.scan_partial = True
+        # S2-3h：发现跨片未完时，已发现的动作当片就交给执行器；投影一发布就登记给执行端（仍留在规划表续发现），
+        #   执行端复核这份刚核验过的投影，不在执行表里另建第二份全量投影。
+        _hand_over_pin_projection(owner, snapshot, planning=True)
         return True
     context.scan_cursor.pop(_PIN_CURSOR_KEY, None)
     stale, hot = snapshot._unresolved()
@@ -2959,6 +2965,15 @@ def _finish_pin_cycle(context):
         context.scan_cursor[_PIN_CURSOR_KEY] = {"phase": "hot", "units": len(snapshot.units), "stale": stale,
                                                 "hot": hot, "changed": snapshot.last_change}
     # 将已完整核验的规范投影交给执行端；执行前仍走有界代次复核，避免重复解析整份候选库。
+    _hand_over_pin_projection(owner, snapshot, planning=False)
+    return True
+
+
+# LLM: planning=True 时投影仍在规划表续发现，执行表只多登记同一对象；整轮结束（planning=False）才只归执行端。
+#   执行前的分片复核可能长于一轮规划：旧投影正在核验且根/策略/块大小一致时保留旧投影，新规划不得抹掉其已核进度；
+#   旧投影仍须自行通过完整来源代次门，不能以新规划为其补签complete。
+# 函数用途: 把规划端已发布的引用投影交给执行端。
+def _hand_over_pin_projection(owner, snapshot, *, planning):
     retired = []
     with _PIN_BUILDS_LOCK:
         old = _CURRENT_PIN_BUILDS.pop(owner, None)
@@ -2967,19 +2982,34 @@ def _finish_pin_cycle(context):
                 and old.requested_roots == snapshot.requested_roots
                 and old.context.policy == snapshot.context.policy
                 and old.contents["chunk_bytes"] == snapshot.contents["chunk_bytes"]):
-            # 执行前的分片复核可能长于一轮规划；新规划不得抹掉其已核进度。
-            # 旧投影仍须自行通过完整来源代次门，不能以新规划为其补签complete。
-            retired.append(snapshot)
+            if not planning:
+                _retire_pin_build(snapshot, retired)
             snapshot = old
         elif old is not None and old is not snapshot:
-            retired.append(old)
+            _retire_pin_build(old, retired)
         while len(_CURRENT_PIN_BUILDS) >= _pin_capacity():
             _, old = _CURRENT_PIN_BUILDS.popitem(last=False)
-            retired.append(old)
+            _retire_pin_build(old, retired)
         _CURRENT_PIN_BUILDS[owner] = snapshot
     for old in retired:
         old.close()
-    return True
+
+
+# LLM: 规划与执行共享同一已发布投影后，一个对象可同时登记在规划/执行/停放表；调用方持_PIN_BUILDS_LOCK并已把它
+#   移出所在表，其他表仍登记着就只摘引用，最后一个移除者才关闭，任何表里都不留已关闭的投影。
+# 函数用途: 把已摘下的引用投影加入待关闭表（仍被其他表登记的除外）。
+def _retire_pin_build(build, retired):
+    owner = Path(build.home.owner_home_dir)
+    if all(registry.get(owner) is not build for registry in (_PIN_BUILDS, _CURRENT_PIN_BUILDS, _PARKED_PIN_BUILDS)):
+        retired.append(build)
+
+
+# LLM: 生成器异常后同一投影已不可续：规划、执行、停放表里一并摘除，另一端不再借用已断的生成器；调用方持锁后关闭。
+# 函数用途: 从全部登记表摘除一个出错的引用投影。
+def _unregister_pin_build(owner, build):
+    for registry in (_PIN_BUILDS, _CURRENT_PIN_BUILDS, _PARKED_PIN_BUILDS):
+        if registry.get(owner) is build:
+            registry.pop(owner)
 
 
 # LLM: 共用法律保留和终态输入；仅会话扫描消费共享预算，不以mtime预筛线程权威。
@@ -5446,14 +5476,16 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
     retired = []
     with _PIN_BUILDS_LOCK:
         snapshot = _CURRENT_PIN_BUILDS.get(owner)
-        if snapshot is not None and (snapshot.requested_roots != roots or snapshot.context.policy != policy
+        # 已关闭的投影（异常退休路径漏摘）同失配处理：丢掉重建，不在关闭的投影上永久返回不完整。
+        if snapshot is not None and (snapshot.closed or snapshot.requested_roots != roots
+                or snapshot.context.policy != policy
                 or snapshot.contents["chunk_bytes"] != getattr(config, "memory_reference_pin_chunk_bytes",
                                                                reference_pins._PIN_SOURCE_CHUNK_BYTES)):
-            retired.append(_CURRENT_PIN_BUILDS.pop(owner))
+            _retire_pin_build(_CURRENT_PIN_BUILDS.pop(owner), retired)
             snapshot = None
         while len(_CURRENT_PIN_BUILDS) >= _pin_capacity() and snapshot is None:
             _, old = _CURRENT_PIN_BUILDS.popitem(last=False)
-            retired.append(old)
+            _retire_pin_build(old, retired)
         if snapshot is None:
             context = _RetentionScanContext(home, SimpleNamespace(path=Path(home.owner_memory_candidates_jsonl)), policy, roots, now,
                                             scan_budget=budget, config=config)
@@ -5495,23 +5527,23 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         return result
     except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
-            if _CURRENT_PIN_BUILDS.get(owner) is snapshot:
-                _CURRENT_PIN_BUILDS.pop(owner)
+            _unregister_pin_build(owner, snapshot)
         if not isinstance(exc, _PinReadChanged):
             errors.append(_pin_source_error(exc))
         return _RetentionPins(owner, complete=False), False
     except Exception:
         # 其余异常（如超深嵌套 JSON 的 RecursionError）同样退休本次构建，不把已死的生成器留给下一次调用。
         with _PIN_BUILDS_LOCK:
-            if _CURRENT_PIN_BUILDS.get(owner) is snapshot:
-                _CURRENT_PIN_BUILDS.pop(owner)
+            _unregister_pin_build(owner, snapshot)
         raise
     finally:
         snapshot.lock.release()
+        retired = []
         with _PIN_BUILDS_LOCK:
-            retained = _CURRENT_PIN_BUILDS.get(owner) is snapshot
-        if not retained:
-            snapshot.close()
+            if _CURRENT_PIN_BUILDS.get(owner) is not snapshot:
+                _retire_pin_build(snapshot, retired)
+        for old in retired:
+            old.close()
 
 
 # LLM: 时间只用于保留期 cutoff，不参与长期事实冲突或真伪判定。
