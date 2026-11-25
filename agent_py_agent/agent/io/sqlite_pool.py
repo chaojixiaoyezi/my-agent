@@ -645,11 +645,7 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
     except RuntimeDatabaseDeferred as initial:
         if initial.reason not in SQLITE_READ_CAPACITY_REASONS:
             raise
-        from .sqlite_scope import evict_idle_scope_connection
-
-        pressured_path = path if initial.reason == "sqlite_connection_capacity_database" else None
-        if not evict_idle_scope_connection(pressured_path):
-            _REGISTRY.evict_idle(lane=capacity_class(), path=pressured_path)
+        _evict_for_refusal(path, initial.reason)
         if _CAPACITY.progress() != sequence:
             try:
                 return reserve()
@@ -666,6 +662,16 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
         return ticket
     finally:
         health_metrics.SQLITE_ADMISSION.add("waited_admitted" if admitted else "waited_refused")
+
+
+# LLM: S3 复审 D-P1-2：排队期间别人归还的池连接留在共享空闲栈里，仍占着额度；所以 FIFO 里每次被拒都先回收一条
+#   闲置连接，回收到了就立即重试，回收不到才睡。每库上限只回收该库的闲置项，进程级与 FD 原因回收任意库的。
+# 函数用途: 按被拒原因回收一条闲置连接（本线程作用域项优先，其次本车道池内闲置）；返回是否回收了。
+def _evict_for_refusal(path, reason) -> bool:
+    from .sqlite_scope import evict_idle_scope_connection
+
+    pressured = path if reason == "sqlite_connection_capacity_database" else None
+    return evict_idle_scope_connection(pressured) or _REGISTRY.evict_idle(lane=capacity_class(), path=pressured)
 
 
 # 函数用途: 被拒原因对应的等待范围（S3-5）：每库上限只等同库的归还，进程级与 FD 原因等任意归还。
@@ -693,6 +699,8 @@ def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
                 remaining = deadline - _now()
                 if error.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
                     raise
+                if _evict_for_refusal(path, error.reason):
+                    continue
                 ready = ledger.wait_for_progress((_progress_scope(path, error.reason), sequence), remaining)
                 check(error)
                 if not ready:
@@ -1302,6 +1310,8 @@ class PooledSqlite:
                     remaining = deadline - _now()
                     if error.reason not in SQLITE_CONNECTION_CAPACITY_REASONS or remaining <= 0:
                         raise
+                    if _evict_for_refusal(self.path, error.reason):
+                        continue
                     if not _CAPACITY.wait_for_progress((_progress_scope(self.path, error.reason), sequence), remaining):
                         raise
 
