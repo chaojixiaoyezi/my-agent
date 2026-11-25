@@ -596,23 +596,28 @@ class _LocalStoreRecordLogger:
             event_payload=event_payload,
         )
         metadata = params.metadata or {}
-        record = self.upsert_record(
-            LocalRecordInput(
-                source_type=params.source_type,
-                source_id=params.source_id,
-                title=params.title,
-                content=params.content,
-                metadata=metadata,
-                visibility=params.visibility,
-                record_id=params.record_id,
+        from ..io.sqlite_scope import sqlite_connection_reuse
+
+        # S3-10g：写记录、读回结果与记事件在没有作用域的线程上（子代理派工、停止处理）各开一条本库连接；
+        #   三步共用一条（已有自有作用域时并入），返回前作用域关闭。
+        with sqlite_connection_reuse():
+            record = self.upsert_record(
+                LocalRecordInput(
+                    source_type=params.source_type,
+                    source_id=params.source_id,
+                    title=params.title,
+                    content=params.content,
+                    metadata=metadata,
+                    visibility=params.visibility,
+                    record_id=params.record_id,
+                )
             )
-        )
-        # S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
-        payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
-                   if params.event_payload is not None else
-                   {"source_type": params.source_type, "source_id": params.source_id, "title": params.title,
-                    **metadata})
-        self.record_event(str(params.event_type), record_id=record.id, payload=payload)
+            # S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
+            payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
+                       if params.event_payload is not None else
+                       {"source_type": params.source_type, "source_id": params.source_id, "title": params.title,
+                        **metadata})
+            self.record_event(str(params.event_type), record_id=record.id, payload=payload)
         return record
 
     def get_record(self, record_id: str) -> LocalSearchResult | None:
