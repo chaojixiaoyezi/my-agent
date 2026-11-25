@@ -7,8 +7,10 @@ import logging
 import math
 import sqlite3
 import stat
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,34 @@ from .recovery_pending_index import (
 _log = logging.getLogger(__name__)
 _PAGE = 128
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
+# S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时的唤醒钩子，按待派发目录登记；维护车道空载退避时靠它立即醒来。
+_DIRTY_WAKERS: dict[str, tuple[Callable[[], None], ...]] = {}
+_DIRTY_WAKERS_LOCK = threading.Lock()
+
+
+# LLM: 钩子只能做常数时间、不抛异常的事（如 Event.set）；目录按调用方给的路径字面比较，与写者拼写不同时不唤醒，
+#   由派发侧目录戳唤醒与车道空载封顶兜底。
+# 函数用途: 登记一个本进程就绪索引脏行的唤醒钩子，返回注销函数（可重复调用）。
+def register_ready_dirty_waker(inbox: Path, waker: Callable[[], None]) -> Callable[[], None]:
+    key = str(Path(inbox))
+    with _DIRTY_WAKERS_LOCK:
+        _DIRTY_WAKERS[key] = (*_DIRTY_WAKERS.get(key, ()), waker)
+
+    def unregister() -> None:
+        with _DIRTY_WAKERS_LOCK:
+            remaining = tuple(item for item in _DIRTY_WAKERS.get(key, ()) if item is not waker)
+            if remaining:
+                _DIRTY_WAKERS[key] = remaining
+            else:
+                _DIRTY_WAKERS.pop(key, None)
+
+    return unregister
+
+
+# 函数用途: 唤醒登记在该待派发目录上的就绪索引维护车道（没有登记时什么也不做）。
+def _wake_ready_dirty(inbox: Path) -> None:
+    for waker in _DIRTY_WAKERS.get(str(inbox), ()):
+        waker()
 
 
 def _database(inbox: Path) -> Path:
@@ -208,6 +238,8 @@ def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
     return previous_readiness
 
 
+# LLM: S4-5d：确认失败时脏行对派发不可见，除原持久脏登记补偿外立即唤醒本进程就绪索引维护车道；其余语义不变。
+# 函数用途: 先登记变更，再执行原写入，写入后确认就绪索引并在转为就绪时通知派发。
 @contextmanager
 def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
                          deadline: float | None = None, after_ready=None):
@@ -250,6 +282,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
                 published_due = _publish(db, path, payload, revision, stamp)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
+        # S4-5d：脏行对派发不可见，只有维护车道能补；立即唤醒（空载退避中也是）。
+        _wake_ready_dirty(path.parent)
     else:
         now = time.time()
         previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
@@ -259,6 +293,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             after_ready(notify_dispatch_ready, path.parents[2])
 
 
+# LLM: S4-5d：登记失败时原样搬运，随后唤醒就绪索引维护车道补偿；登记已提交而搬运失败仍上抛，不重试搬运。
+# 函数用途: 认领搬运 pending→processing：先提交脏行，再在投影写锁内 rename。
 def _move_claimed_pending_request(source: Path, target: Path) -> None:
     """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。"""
     committed = False
@@ -273,8 +309,11 @@ def _move_claimed_pending_request(source: Path, target: Path) -> None:
             raise  # 规范 rename 失败沿原调用方恢复，不能重试搬运。
         _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
         source.replace(target)
+        _wake_ready_dirty(source.parent)
 
 
+# LLM: S4-5d：登记失败时搬运照常进行，搬运后唤醒就绪索引维护车道补偿；认领搬运走专用路径。
+# 函数用途: 搬运一个待派发请求并登记就绪索引变化，重排队时记公平性。
 def move_pending_request(source: Path, target: Path, payload: dict | None = None) -> None:
     if (source.suffix == ".json" and source.parent.name == "pending"
             and source.parent.parent.name == "requests"
@@ -282,13 +321,17 @@ def move_pending_request(source: Path, target: Path, payload: dict | None = None
         _move_claimed_pending_request(source, target)
         return
     path = target if target.parent.name == "pending" else source
+    deferred = False
     with ExitStack() as recorded:
         try:
             recorded.enter_context(pending_ready_change(path, payload if path == target else None, blocking=False))
         except _RETRYABLE:
+            deferred = True
             _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
         # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
         source.replace(target)
+    if deferred:
+        _wake_ready_dirty(path.parent)
     if (payload is not None and payload.get("id") == target.stem
             and target.parent.name == "pending" and target.parent.parent.name == "requests"
             and source.parent == target.parent.with_name("processing")):
@@ -318,19 +361,29 @@ def _valid_leaf(name: str) -> bool:
     return True
 
 
+# LLM: S4-5d：on_settled(下一次审计的墙钟时刻) 只在两处调用，都是“本域无脏、无到期”的证明：只读快路径（本目录戳的发现
+#   已完成、审计未到期、无脏行、无陈旧提示、schema 当前），以及慢路径到尾（已覆盖当前目录戳、无脏行、无审计页、本片
+#   没有任何改动、没有发布与延期发现）。返回值语义不变（True 表示还有剩余工作）。
+# 函数用途: 维护方每轮最多发现一页、补偿一页，返回本域是否还有剩余工作。
 def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
-                          discovered_future=None, on_change=None, on_ready=None) -> bool:
+                          discovered_future=None, on_change=None, on_ready=None, on_settled=None) -> bool:
     """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
     db_path = _database(inbox)
     current = _inbox_stamp(inbox)
     now = time.time()
     if db_path.exists():
+        settled_at = None
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
-            audit_due = db.execute("SELECT next_at<=? FROM audit WHERE id=1", (now,)).fetchone()
+            audit_row = db.execute("SELECT next_at<=?, next_at FROM audit WHERE id=1", (now,)).fetchone()
+            audit_due = audit_row[:1] if audit_row is not None else None
             current_schema = db.execute("PRAGMA user_version").fetchone() == (3,)
             if current_schema and not stale_names and done and audit_due == (0,) and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
-                return False
+                settled_at = float(audit_row[1])
+        if settled_at is not None:
+            if on_settled is not None:
+                on_settled(settled_at)
+            return False
     with private_projection_connection(db_path, blocking=False) as db:
         _initialize(db)
         sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
@@ -393,10 +446,12 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         covered = eof and latest == stamp
         if eof and not covered:
             stamp, next_cookie = latest, ""
+        next_audit_at = audit[1]
         if audit[1] <= now:
             next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
+            next_audit_at = now if next_name else now + 30
             db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
-                       (next_name, now if next_name else now + 30, *audit[:2]))
+                       (next_name, next_audit_at, *audit[:2]))
             if covered and not next_name:
                 db.execute("PRAGMA incremental_vacuum(8)")
         if dirty_remain:
@@ -411,7 +466,11 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         on_ready()
     for path, payload in deferred:
         discovered_future(path, payload)
-    return not covered or dirty_remain or bool(audit_names)
+    remaining = not covered or dirty_remain or bool(audit_names)
+    if (on_settled is not None and not remaining and not changed and not ready_published and not deferred
+            and not stale_names and not observations):
+        on_settled(float(next_audit_at))
+    return remaining
 
 
 @dataclass(frozen=True)

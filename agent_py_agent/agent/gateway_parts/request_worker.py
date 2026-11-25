@@ -293,6 +293,8 @@ class GatewayInboxScanGate:
         self._next_due: float | None = None
         self.ready_reconcile_in_background = False
         self.note_ready_stale: Callable[[tuple[str, ...]], None] | None = None
+        # S4-5d：待派发目录有增删时的提示（后台就绪索引车道空载退避中才会被它唤醒）。
+        self.note_inbox_changed: Callable[[], None] | None = None
         self._ready_index_changed = threading.Event()
 
     def mark_ready_index_changed(self) -> None:
@@ -300,10 +302,16 @@ class GatewayInboxScanGate:
 
     # LLM: 每次调用都先取样并保存（哪怕这轮不扫），record_scan 只认这份样本；返回 True 的三种情况按顺序：上轮要求重扫、
     #   目录不可读、mtime 变了；都不满足才看粗粒度保护窗口。取样不能挪到 glob 之后。
+    #   S4-5d：样本与“已见过”基线不同且就绪索引在后台车道维护时，先发目录变化提示（只置事件，不读投影）。
     # 函数用途: 判断这一轮要不要 glob；总是先把当前 mtime 记为"本轮扫描前的样本"。
     def should_scan(self, inbox: Path) -> bool:
         mtime_ns = self._inbox_mtime_ns(inbox)
         self._scan_started_mtime_ns = mtime_ns
+        notify = self.note_inbox_changed
+        if mtime_ns != self._last_mtime_ns and self.ready_reconcile_in_background and notify is not None:
+            # S4-5d：待派发目录有增删（外部写者、未登记的放入或搬运）就提示就绪索引车道（它只在空载退避中才据此醒来）；
+            #   这个样本派发每拍本来就取，不增加系统调用。须在下面的提前返回之前，否则与发布通知同拍到达的变化会被吞掉。
+            notify()
         if self._ready_index_changed.is_set():
             # 只在读取投影前消费，扫描期间后到的发布由下一轮处理。
             self._ready_index_changed.clear()

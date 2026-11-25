@@ -973,6 +973,8 @@ class _DispatcherMaintenanceLanes:
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
+        # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
+        self._ready_backed_off = False
         self.running = False
 
     # 函数用途: 为每个维护段启动一个车道线程；任一线程起不来就撤回已起的车道并上抛，维护段留在 tick 内联执行。
@@ -1004,7 +1006,15 @@ class _DispatcherMaintenanceLanes:
             raise
         self._threads = tuple(started)
         dispatcher._scan_gate.note_ready_stale = self._note_ready_stale
+        dispatcher._scan_gate.note_inbox_changed = self._note_inbox_changed
         dispatcher._scan_gate.ready_reconcile_in_background = True
+
+    # LLM: S4-5d：派发侧看到待派发目录有增删时调用；只在就绪索引车道空载退避（等待超过平常节拍）时唤醒它，平常节拍下
+    #   不加步，负载下就绪索引库的写锁争用与原来一致。读写标志不加锁：错过一次唤醒最多等到退避到期（≤封顶）。
+    # 函数用途: 把待派发目录变化转成就绪索引车道的唤醒（仅退避中）。
+    def _note_inbox_changed(self) -> None:
+        if self._ready_backed_off:
+            self._ready_wake.set()
 
     def _note_ready_stale(self, names: tuple[str, ...]) -> None:
         with self._ready_hint_gate:
@@ -1025,6 +1035,8 @@ class _DispatcherMaintenanceLanes:
     #   S4-5：步返回 LaneIdle（本域证明无脏、无到期）时按本车道的空载退避倍增等待，封顶且不越过域给的下一笔到期；
     #   返回 LaneContinue（分片续扫的一轮还没扫完、也没发现新活）时按其节拍续扫且保留空载档位；
     #   返回普通秒数（有活或证明不了）、段失败、后台提交被拒、或等待被事件提前唤醒，都回到平常节拍。
+    #   S4-5d：就绪索引车道另登记本进程脏行唤醒钩子（register_ready_dirty_waker），退出时注销；等待超过平常节拍时
+    #   置 _ready_backed_off，让派发侧的目录变化提示只在退避中唤醒它。
     # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
     def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths
@@ -1046,6 +1058,11 @@ class _DispatcherMaintenanceLanes:
             def unregister() -> None:
                 unregister_closeout()
                 unregister_stop()
+        elif site is _READY_INDEX_SITE and getattr(self._dispatcher.paths, "inbox", None) is not None:
+            # S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时立即唤醒本车道。
+            from ..agent.gateway_parts.request_ready_index import register_ready_dirty_waker
+
+            unregister = register_ready_dirty_waker(self._dispatcher.paths.inbox, self._ready_wake.set)
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
@@ -1074,11 +1091,14 @@ class _DispatcherMaintenanceLanes:
                     wait = _wait_after_loop_error(backoff, poll)
                 else:
                     backoff.record_success()
+                cadence = float(wait)
                 if isinstance(wait, LaneIdle):
                     wait = idle.next_wait(wait)
                 elif not isinstance(wait, LaneContinue):
                     idle.reset()
                 wait = max(poll, float(wait))
+                if site is _READY_INDEX_SITE:
+                    self._ready_backed_off = wait > max(poll, cadence)
                 if wake is not None:
                     woken = wake.wait(wait)
                 elif signal is not None:
@@ -1087,6 +1107,8 @@ class _DispatcherMaintenanceLanes:
                     woken = self._stop.wait(wait)
                 if woken:
                     idle.reset()
+                if site is _READY_INDEX_SITE:
+                    self._ready_backed_off = False
                 # 通知可提前于周期对账。持续通知仍须给前台留出最小片间隙。
                 self._stop.wait(max(0.0, earliest - time.monotonic()))
         finally:
@@ -1109,6 +1131,7 @@ class _DispatcherMaintenanceLanes:
             scan_gate = self._dispatcher._scan_gate
             scan_gate.ready_reconcile_in_background = False
             scan_gate.note_ready_stale = None
+            scan_gate.note_inbox_changed = None
 
 
 # LLM: 只有真实构造器建好的派发者带车道；替身没有 maintenance_lanes 属性，维护段继续内联。车道起不来只打印，派发照常。
@@ -1494,6 +1517,10 @@ class _RequestDispatcher:
         except Exception:
             return False
 
+    # LLM: S4-5d：本片由 reconcile_ready_slice 的 on_settled 证明“无脏、无陈旧提示、发现已覆盖当前目录戳、审计未到期”且段没
+    #   失败时声明空载，下一笔到期取审计时刻（30 s 审计从不推迟）。写入来源：本进程确认失败/搬运未登记经脏行钩子、派发侧
+    #   目录戳变化与陈旧提示经 _note_ready_stale 唤醒本车道；其它进程写入的脏行由空载封顶兜底。协调（MP）路径不声明空载。
+    # 函数用途: 就绪索引车道的一步：补偿一片就绪索引，证明本域无事时进入空载退避。
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
         from ..agent.gateway_parts.request_ready_index import reconcile_ready_slice
@@ -1501,6 +1528,7 @@ class _RequestDispatcher:
 
         backoff = self.__dict__.setdefault("_ready_index_backoff", LoopErrorBackoff())
         incomplete = False
+        settled: list[float] = []
 
         def mark_published() -> None:
             self._scan_gate.mark_ready_index_changed()
@@ -1518,6 +1546,7 @@ class _RequestDispatcher:
                         discovered_future=lambda path, payload: record_discovered_ready_retry(
                             self.paths, path, payload, admission_gate=self._admission_gate,
                         ),
+                        on_settled=settled.append,
                     )
                 except Exception as exc:
                     # S1-6（V2-W8a）：与历史修复段同样挂上脱敏的存储类、阶段与连续失败次数；分类与退避不变。
@@ -1527,6 +1556,13 @@ class _RequestDispatcher:
 
         delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
         cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
+        context = getattr(self, "context", None)
+        coordinated = (getattr(self, "_admission_gate", None) is not None
+                       or getattr(context, "control_plane", None) is not None
+                       or getattr(context, "drain_runtime", None) is not None
+                       or int(getattr(context, "coordinator_worker_count", 0) or 0) > 0)
+        if not delay and settled and not incomplete and not stale_names and not coordinated:
+            return LaneIdle(cadence, max(0.0, settled[-1] - time.time()))
         return max(cadence, delay)
 
     # LLM: R28：本段异常（含 SQLITE_BUSY）在上抛给段守卫前挂上脱敏的存储类、阶段与第几次连续失败，随原循环错误打印输出。
