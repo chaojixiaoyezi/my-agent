@@ -86,7 +86,9 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
                         except Empty:
                             # shutdown(wait=True) 随后会遍历线程集合。关停后只走
                             # 标准哨兵退场路径，保持该集合稳定，供调用者 join。
-                            if not executor._shutdown:
+                            # S4-1g：线程数不超过核心工位时不退役，回到等待；判定与摘除同在本锁内，
+                            #   同时到期的空闲线程依次判定，留下的恰好是核心数。
+                            if not executor._shutdown and len(executor._threads) > executor._core_worker_count():
                                 executor._threads.discard(threading.current_thread())
                                 return
                             continue
@@ -127,6 +129,20 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
             worker_context.finalize()
 
 
+# S4-1g：声明 resident_core 的持久池常驻 min(池上限, 本值) 个核心工位。Gateway 启动时按容量画像设为 C
+#   （画像的 core_resident_threads）；其它进程保持 0，空闲工位全部按时退役，与原行为一致。
+_core_resident_threads = 0
+
+
+# LLM: 只在 Gateway 启动、建池用工之前调用一次；只影响之后的空闲到期判定，已退役的线程不补建，也不预先起线程。
+# 函数用途: 设定本进程持久池默认的核心常驻线程数。
+def apply_core_resident_threads(count: int) -> None:
+    global _core_resident_threads
+    if type(count) is not int or count < 0:
+        raise ValueError("core resident thread count must be a non-negative int")
+    _core_resident_threads = count
+
+
 class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     """让已排空的线程退休，且进程退出时不等待卡住的持久租约工作。"""
 
@@ -134,8 +150,12 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self, max_workers=None, thread_name_prefix="", initializer=None, initargs=(), *,
         idle_timeout_seconds: float | None = None,
         account_worker_start: bool = False,
+        resident_core: bool = False,
     ):
         super().__init__(max_workers, thread_name_prefix, initializer, initargs)
+        # S4-1g：进程级常驻池（每个 Gateway 只建一次）声明 resident_core：核心工位空闲到期也不退役，超出核心数的
+        #   弹性工位仍按空闲时长退役。按对象新建的池不要声明，否则对象被回收之前核心工位一直留着。
+        self._resident_core = resident_core
         # 短执行片和长期同步运输有不同的复用窗口，由构造该池的宿主决定。
         timeout = DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS if idle_timeout_seconds is None else idle_timeout_seconds
         if not math.isfinite(timeout) or timeout < 0:
@@ -145,6 +165,12 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self._waiting_workers = 0
         # 用户 initializer 可能长时间持有启动阶段，不能把它计为即将可用的队列工位。
         self._account_worker_start = account_worker_start and initializer is None
+
+    # LLM: 只在空闲线程到期判定时读取（持 _shutdown_lock），只读整数，不取别的锁；进程默认在到期时才读，
+    #   模块导入时就建好的池也能用上 Gateway 启动后设定的值。
+    # 函数用途: 返回本池常驻不退役的核心工位数：声明 resident_core 时为 min(池上限, 进程默认)，否则为 0。
+    def _core_worker_count(self) -> int:
+        return min(_core_resident_threads, self._max_workers) if self._resident_core else 0
 
     def _adjust_thread_count(self) -> None:
         if len(self._threads) >= self._max_workers:
@@ -308,5 +334,5 @@ if hasattr(os, "register_at_fork"):
 
 __all__ = [
     "DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls",
-    "gateway_worker_idle_timeout",
+    "apply_core_resident_threads", "gateway_worker_idle_timeout",
 ]

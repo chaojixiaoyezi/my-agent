@@ -3292,7 +3292,7 @@ def _wake_reconcile_discovery_executor():
             from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 
             _WAKE_RECONCILE_DISCOVERY_EXECUTOR = DurableDaemonThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="wake-reconcile-discovery")
+                max_workers=1, thread_name_prefix="wake-reconcile-discovery", resident_core=True)
         return _WAKE_RECONCILE_DISCOVERY_EXECUTOR
 
 

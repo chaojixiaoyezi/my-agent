@@ -204,6 +204,16 @@ def _apply_sqlite_capacity_limits() -> None:
           "reasons=%s" % facts, flush=True)
 
 
+# LLM: S4-1g：容量画像就绪之后、建池用工之前设一次；画像缺这一项时保持 0（原行为：空闲工位全部按时退役）。
+# 函数用途: 按容量画像设定持久线程池默认的核心常驻线程数（min(池上限, C) 中的 C）。
+def _apply_core_resident_threads() -> None:
+    from ..agent.common.capacity_profile import capacity_profile_status
+    from ..agent.concurrency.daemon_executor import apply_core_resident_threads
+
+    derived = (capacity_profile_status() or {}).get("derived") or {}
+    apply_core_resident_threads(int((derived.get("core_resident_threads") or {}).get("value") or 0))
+
+
 # LLM: S0-5 常开计量只在 Gateway 进程安装：GC 停顿回调与线程出生计数；两者都幂等，只计量不改行为。
 # 函数用途: 安装 /status health 段依赖的进程级计量。
 def _install_health_meters() -> None:
@@ -1665,6 +1675,7 @@ def _cmd_gateway_run_timed(args) -> int:
     mark_hosting_gateway_process()
     _initialize_capacity_profile()
     _apply_sqlite_capacity_limits()
+    _apply_core_resident_threads()
     _install_health_meters()
 
     install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))

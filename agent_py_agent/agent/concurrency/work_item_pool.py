@@ -310,9 +310,10 @@ class WorkItemPool:
         self.name = name
         self.max_threads = max_threads
         self._queue = CancellableWorkQueue()
+        # S4-1g：两个实例（模型调用、工具等待）都是进程级常驻池，核心工位不随空闲退役。
         self._executor = DurableDaemonThreadPoolExecutor(
             max_workers=max_threads, thread_name_prefix=name, idle_timeout_seconds=idle_timeout_seconds,
-            account_worker_start=True,
+            account_worker_start=True, resident_core=True,
         )
         self._executor._work_queue = self._queue
         self._lock = threading.Lock()

@@ -181,6 +181,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
                 initializer=request_worker_initializer,
                 account_worker_start=drain_runtime is None,
                 idle_timeout_seconds=worker_idle_timeout,
+                resident_core=True,
             )
             if drain_runtime is not None:
                 self._request_executor_origin = self._request_executor

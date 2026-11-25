@@ -435,6 +435,7 @@ class HTTPLaneRouter:
                     thread_name_prefix=f'gateway-http-{lane}',
                     idle_timeout_seconds=worker_idle_timeout,
                     account_worker_start=True,
+                    resident_core=True,
                 )
                 executor._work_queue = _CancellableWorkQueue()
                 self._lane_executors[lane] = executor

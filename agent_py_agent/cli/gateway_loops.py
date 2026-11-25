@@ -164,7 +164,7 @@ def _owner_discovery_executor():
     with _OWNER_DISCOVERY_EXECUTOR_LOCK:
         if _OWNER_DISCOVERY_EXECUTOR is None:
             _OWNER_DISCOVERY_EXECUTOR = DurableDaemonThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="gateway-owner-discovery")
+                max_workers=1, thread_name_prefix="gateway-owner-discovery", resident_core=True)
         return _OWNER_DISCOVERY_EXECUTOR
 
 
@@ -1085,14 +1085,15 @@ class _RequestDispatcher:
 
             running, owner_running = _runnable_gateway_worker_limits(self.limits)
             ready_running = min(running, 4)
+            # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
             self._executor = DurableDaemonThreadPoolExecutor(
                 max_workers=running, thread_name_prefix="gw-exec",
-                idle_timeout_seconds=idle_timeout,
+                idle_timeout_seconds=idle_timeout, resident_core=True,
             )
             # 探针检查原领取、启动模型并确认物理退出，不占业务执行位。
             self._ready_executor = DurableDaemonThreadPoolExecutor(
                 max_workers=ready_running, thread_name_prefix="gw-ready",
-                idle_timeout_seconds=idle_timeout,
+                idle_timeout_seconds=idle_timeout, resident_core=True,
             )
             self._continuations = GatewayRequestContinuations(
                 self._executor, max_running=running, max_owner_running=owner_running,
@@ -1103,7 +1104,7 @@ class _RequestDispatcher:
             self._executor = DurableDaemonThreadPoolExecutor(
                 max_workers=self.limits.global_inflight, thread_name_prefix="gw-exec",
                 initializer=self._drain_group.remember_current_thread if self._drain_group is not None else None,
-                idle_timeout_seconds=idle_timeout,
+                idle_timeout_seconds=idle_timeout, resident_core=True,
             )
             if self._drain_group is not None:
                 self._drain_group.bind_executor(self._executor)
@@ -4628,14 +4629,17 @@ class _GatewayOrphanReconciler:
         # dead-runner recovery for another owner.  Each lane remains
         # single-flight and all mutations still pass through the same
         # workspace lock, lifecycle gate and durable attempt fencing.
+        # S4-1g：两条孤儿回收车道每个控制器只建一次，核心工位常驻。
         self._base_executor = DurableDaemonThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="orphan-base",
+            resident_core=True,
         )
         self._owner_executor = DurableDaemonThreadPoolExecutor(
             max_workers=self._owner_worker_limit,
             thread_name_prefix="orphan-owner",
             idle_timeout_seconds=None if self._coordinator_requests else _OWNER_WORKER_IDLE_SECONDS,
+            resident_core=True,
         )
         poll_interval = min(1.0, max(0.1, self.interval / 10.0))
         try:
