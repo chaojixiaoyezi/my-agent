@@ -133,10 +133,27 @@ def _sqlite_summary() -> dict:
         "ledger": {key: value for key, value in light["ledger"].items() if key != "sqlite_cached_by_db"},
         "admission_wait": health_metrics.SQLITE_WAIT.snapshot(),
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
+        # S5-10：按物理库的最近窗口写等待与写持有，写等待 p95 最高的前几个库。
+        "write_wait_by_db": _write_by_db(),
         "admission": health_metrics.SQLITE_ADMISSION.snapshot(),
         "ledger_hold": health_metrics.SQLITE_LEDGER_HOLD.snapshot(),
         "ledger_hold_cpu": health_metrics.SQLITE_LEDGER_HOLD_CPU.snapshot(),
         "limits": light["limits"],
+    }
+
+
+# LLM: S5-10：读两张窗口直方图各一次（O(库 × 槽 × 桶)，库数有上限），按窗口写等待 p95、再按次数排序取前几个；
+#   库名只给文件名加 8 位摘要（other 为超出跟踪上限的合并行）。hold 只在提交点能廉价界定的写路径上有值，否则为 null。
+# 函数用途: 返回写等待最重的前几个物理库的最近窗口写等待与写持有分布。
+def _write_by_db() -> dict:
+    waits = health_metrics.SQLITE_DB_WRITE_WAIT.snapshot()
+    holds = health_metrics.SQLITE_DB_WRITE_HOLD.snapshot()
+    ranked = sorted(waits.items(), key=lambda item: (-(item[1]["p95_ms"] or 0.0), -item[1]["count"], item[0]))
+    return {
+        "window_seconds": health_metrics.SQLITE_DB_WRITE_WAIT.window_seconds,
+        "tracked": len(waits),
+        "top": {(path if path == health_metrics.OVERFLOW_LABEL else _label(path)): {"wait": wait, "hold": holds.get(path)}
+                for path, wait in ranked[:HEALTH_SQLITE_TOP_COUNT]},
     }
 
 

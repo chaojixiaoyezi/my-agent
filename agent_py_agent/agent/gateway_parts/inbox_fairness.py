@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from ..common.heartbeat import process_start_time, windows_process_alive
+from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
 from ..storage_backend import ensure_sqlite_wal
 from .request_owner_binding import frozen_request_owner
@@ -290,6 +291,8 @@ def _forbidden(policy, conn, owner, size):
     return None
 
 
+# LLM: 准入在入站账本的 IMMEDIATE 写事务内原子判定与登记；S5-10：BEGIN IMMEDIATE 的忙等（含失败）按库记入写等待窗口。
+# 函数用途: 为一次入站请求在共享账本里预留额度并返回票据。
 def _admit(paths, policy, request_id, owner, size, source):
     pid = os.getpid()
     with _PROCESS_IDENTITY_LOCK:
@@ -297,7 +300,11 @@ def _admit(paths, policy, request_id, owner, size, source):
     ticket = uuid.uuid4().hex
     stale = None
     with _connect(paths, create=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        asked = health_metrics.monotonic()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        finally:
+            health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(_ledger(paths)))
         prior = conn.execute("SELECT owner, size, source, ticket FROM inbox_reservations WHERE request_id=?",
                              (request_id,)).fetchone()
         if prior is not None:

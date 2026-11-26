@@ -288,6 +288,17 @@ def db_kind(path: object) -> str:
 SQLITE_WAIT = ShardedHistogram("sqlite_wait")
 # SQLite 写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），标签为库文件名。
 SQLITE_WRITE_WAIT = ShardedHistogram("sqlite_write_wait")
+# 每库写等待最近窗口的秒数（S5-10）：/status 按物理库给出这段时间内的写等待与写持有分布。
+SQLITE_DB_WRITE_WINDOW_SECONDS = 60.0
+# 每库写窗口最多同时跟踪的物理库数；表满时替换整个窗口内没有写入的库，没有才并入 other。
+SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT = 64
+# SQLite 写等待（S5-10）：每个物理库（键为绝对路径；/status 只给文件名加摘要）从请求写权到拿到写权的时长，最近窗口。
+#   运行库为 BEGIN IMMEDIATE（含失败）；私有投影库为跨进程投影锁加打开（BEGIN 在锁内）；入站账本为准入的 BEGIN IMMEDIATE。
+SQLITE_DB_WRITE_WAIT = WindowedHistogram("sqlite_db_write_wait", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
+                                         max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
+# SQLite 写持有（S5-10）：同一物理库从拿到写权到提交结束的时长，最近窗口；只在提交点能廉价界定的写路径上记（私有投影库）。
+SQLITE_DB_WRITE_HOLD = WindowedHistogram("sqlite_db_write_hold", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
+                                         max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
 # SQLite 连接准入（S3-4）：attempt_refused:<原因> 按次计；排队后 waited_admitted / waited_refused；
 #   事务内跳过等待 skipped_in_transaction；事务内仍进入等待 wait_in_transaction（断言，应恒为 0）。
 SQLITE_ADMISSION = ShardedCounter("sqlite_admission")

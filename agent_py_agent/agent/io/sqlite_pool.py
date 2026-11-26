@@ -1510,6 +1510,8 @@ class PooledSqlite:
         except sqlite3.Error:
             return False
 
+    # LLM: 写借用的等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败）按库种类累计，S5-10 起再按物理库记最近窗口。
+    # 函数用途: 借出一条池化连接；write=True 时在进程内写锁下开启 IMMEDIATE 写事务。
     @contextmanager
     def checkout(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         registry, state = self._state()
@@ -1534,8 +1536,10 @@ class PooledSqlite:
                             db.execute("BEGIN IMMEDIATE").close()
                         finally:
                             # S0-5：写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），按库文件名分组。
-                            health_metrics.SQLITE_WRITE_WAIT.observe(health_metrics.monotonic() - write_from,
-                                                                     health_metrics.db_kind(self.path))
+                            waited = health_metrics.monotonic() - write_from
+                            health_metrics.SQLITE_WRITE_WAIT.observe(waited, health_metrics.db_kind(self.path))
+                            # S5-10：同一写等待再按物理库记入最近窗口。
+                            health_metrics.SQLITE_DB_WRITE_WAIT.observe(waited, str(self.path))
                         _POOLED_WRITE_DEPTH.depth = getattr(_POOLED_WRITE_DEPTH, "depth", 0) + 1
                         try:
                             yield db

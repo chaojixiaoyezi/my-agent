@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1880,
+  "count": 1882,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9962,6 +9962,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "维护域 oldest_due 取这段时间内报告过的最大值（秒），过期后由新报告覆盖。"
+    },
+    {
+      "name": "SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每库写窗口最多同时跟踪的物理库数；表满时替换整个窗口内没有写入的库，没有才并入 other。"
+    },
+    {
+      "name": "SQLITE_DB_WRITE_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "每库写等待最近窗口的秒数（S5-10）：/status 按物理库给出这段时间内的写等待与写持有分布。"
     },
     {
       "name": "WINDOWED_HISTOGRAM_SLOT_COUNT",

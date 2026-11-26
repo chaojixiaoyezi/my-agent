@@ -24,6 +24,7 @@ from ..io.readonly_sqlite import (
     readonly_sqlite_connection,
 )
 from ..io.sqlite_pool import open_budgeted_sqlite
+from ..observability import health_metrics
 
 _logger = logging.getLogger(__name__)
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
@@ -55,6 +56,8 @@ def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], No
 
 
 # LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
+#   S5-10：写者在投影锁上排队，锁内 SQLite 不再争写权；从请求到连接就绪记为该库的写等待，
+#   从就绪到事务提交记为写持有（异常路径不记持有）。
 # 函数用途: 在原路径跨进程锁内安全连接私有SQLite并原子提交单次投影事务。
 @contextmanager
 def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None, read_only: bool = False):
@@ -64,6 +67,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         with readonly_sqlite_connection(path, blocking=blocking, deadline=deadline) as db:
             yield db
         return
+    asked = health_metrics.monotonic()
     # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
     lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
     with _projection_directory(path) as (parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
@@ -94,9 +98,12 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                 db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute(f"PRAGMA journal_size_limit={_PROJECTION_JOURNAL_LIMIT}")
             db.execute("PRAGMA cache_size=-256")
+            granted = health_metrics.monotonic()
+            health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
             with db:
                 yield db
                 check_io_deadline(deadline)
+            health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                 raise BlockingIOError(errno.EBUSY, "projection is busy", str(path)) from exc

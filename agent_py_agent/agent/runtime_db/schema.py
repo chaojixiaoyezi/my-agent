@@ -38,6 +38,7 @@ from ..io.sqlite_scope import (
     scoped_guarded_connection,
     sqlite_connection_factory,
 )
+from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
 from .maintenance import execute_runtime_statement
 from .recovery_guard import (
@@ -630,12 +631,14 @@ def require_runtime_schema_generation(conn: sqlite3.Connection, *, metadata_pres
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
 # 类用途: 让所有原Runtime写者在首写前原子核验代际，纯查询不占写锁。
 class RuntimeWriteFence:
-    # LLM: 生命周期由原connection上下文负责，不在构造阶段抢写锁。
-    # 函数用途: 为当前借用绑定原始连接。
-    def __init__(self, connection):
+    # LLM: 生命周期由原connection上下文负责，不在构造阶段抢写锁。db_path 只作 S5-10 每库写等待的键，不参与任何判定。
+    # 函数用途: 为当前借用绑定原始连接与库路径。
+    def __init__(self, connection, db_path=None):
         self._connection = connection
+        self._write_key = None if db_path is None else str(db_path)
 
     # LLM: SQL分类只放行明确只读入口，其余保守获取写锁；不支持任意脚本拆分或迁移重解释。
+    #   S5-10：BEGIN IMMEDIATE 的耗时（SQLite 忙等写锁，含失败）按库记入写等待窗口。
     # 函数用途: 在任何可能写入的SQL之前，用同一写事务重核代际。
     def _prepare(self, sql):
         statement = re.sub(r'\A(?:\s+|;+|--[^\n]*(?:\n|$)|/\*.*?\*/)*', '', sql, flags=re.S)
@@ -655,7 +658,12 @@ class RuntimeWriteFence:
             return None
         if not self._connection.in_transaction:
             self._apply_commit_durability()
-            cursor = self._connection.execute('BEGIN IMMEDIATE')
+            asked = health_metrics.monotonic()
+            try:
+                cursor = self._connection.execute('BEGIN IMMEDIATE')
+            finally:
+                if self._write_key is not None:
+                    health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)
             try:
                 require_runtime_schema_generation(self._connection)
             except BaseException:
@@ -1014,7 +1022,7 @@ class RuntimeSchemaMixin:
             conn = self._runtime_connect()
             original = None
             try:
-                yield conn if getattr(self, 'read_only', False) else RuntimeWriteFence(conn)
+                yield conn if getattr(self, 'read_only', False) else RuntimeWriteFence(conn, self.db_path)
             except BaseException as error:
                 original = error
                 raise
@@ -1039,7 +1047,7 @@ class RuntimeSchemaMixin:
                 try:
                     if not self.read_only and not fresh:
                         require_runtime_schema_generation(conn)
-                    yield conn if self.read_only else RuntimeWriteFence(conn)
+                    yield conn if self.read_only else RuntimeWriteFence(conn, self.db_path)
                 except sqlite3.Error as error:
                     if self.read_only:
                         raise _RuntimeReadError(error) from None
