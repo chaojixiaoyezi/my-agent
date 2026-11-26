@@ -209,6 +209,7 @@ def _evaluate_darwin(
     samples: list[dict[str, Any]],
     tail: list[dict[str, Any]],
     post_drain: dict[str, Any] | None,
+    baseline: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     reasons: list[str] = []
     checks: dict[str, Any] = {
@@ -218,6 +219,8 @@ def _evaluate_darwin(
         "tail_waves": [item["wave"] for item in tail],
         "note": "macOS phys_footprint does not drop on MADV_FREE; authoritative leak verdicts must run on Linux.",
     }
+    if len(tail) < 2:
+        reasons.append("insufficient_tail_waves")
     tail_values = [item["footprint_bytes"] for item in tail]
     if not tail_values or any(value is None or value <= 0 for value in tail_values):
         reasons.append("missing_footprint_bytes")
@@ -256,10 +259,13 @@ def _evaluate_darwin(
             }
         )
 
-    swapout_series = [item["swapouts"] for item in samples if item["swapouts"] is not None]
+    # T6-07：swapouts 是全机计数（别的进程换出也计入）；基线与排空样本都算进序列，至少两点才能说"没有增量"。
+    checks["swapouts_scope"] = "host"
+    swapout_series = [baseline["swapouts"]] if baseline is not None and baseline["swapouts"] is not None else []
+    swapout_series.extend(item["swapouts"] for item in samples if item["swapouts"] is not None)
     if post_drain is not None and post_drain["swapouts"] is not None:
         swapout_series.append(post_drain["swapouts"])
-    if not swapout_series:
+    if len(swapout_series) < 2:
         checks["swapouts_delta"] = None
         checks["swapouts_ok"] = False
         reasons.append("darwin_swapouts_unavailable")
@@ -278,15 +284,20 @@ def _evaluate_darwin(
 
 
 # LLM: Linux 权威判据优先使用 PSS（全尾波及 post_drain 齐备时），否则一致回退 RSS，绝不混用口径；
-#   同时检查尾波 ±5% 平台期、排空后低于峰值回落，以及时间斜率接近零。
+#   同时检查尾波 ±5% 平台期、排空后低于峰值回落，以及时间斜率接近零。T6-06：权威 PASS 必须证据齐备——尾波至少
+#   两点、有排空样本、斜率可算；缺任何一项都判失败并写明原因，不能把"证据不足"当成"没有泄漏"。T6-13：基线优先
+#   取带类型的基线样本里与本次口径相同的值，口径缺失就不用基线（退回尾波中位数），不拿 PSS 去比 RSS。
 # 函数用途: 按 Linux 权威判据评估尾波平台期、排空回落与每小时漂移斜率。
 def _evaluate_linux(
     samples: list[dict[str, Any]],
     tail: list[dict[str, Any]],
     post_drain: dict[str, Any] | None,
     baseline_bytes: int | None,
+    baseline: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     reasons: list[str] = []
+    if len(tail) < 2:
+        reasons.append("insufficient_tail_waves")
     pss_ready = all(item["pss_bytes"] is not None and item["pss_bytes"] > 0 for item in tail) and (
         post_drain is None or (post_drain["pss_bytes"] is not None and post_drain["pss_bytes"] > 0)
     )
@@ -302,6 +313,12 @@ def _evaluate_linux(
         reasons.append("missing_linux_memory_metric")
         checks["plateau_ok"] = False
         return False, checks, reasons
+    if baseline is not None:
+        typed = baseline[metric]
+        baseline_bytes = typed if typed is not None and typed > 0 else None
+        checks["baseline_metric"] = metric if baseline_bytes is not None else None
+    elif baseline_bytes is not None:
+        checks["baseline_metric"] = "untyped"
 
     ints = [int(value) for value in tail_values if value is not None]
     all_ints = [int(item[metric]) for item in samples if item[metric] is not None and item[metric] > 0]
@@ -349,7 +366,8 @@ def _evaluate_linux(
                 reasons.append("linux_post_drain_did_not_drop")
     else:
         checks["post_drain_checked"] = False
-        checks["post_drain_ok"] = None
+        checks["post_drain_ok"] = False
+        reasons.append("missing_post_drain_sample")
 
     timed_points = [
         (item["timestamp"], int(item[metric]))
@@ -365,7 +383,8 @@ def _evaluate_linux(
     if slope_per_sec is None:
         checks["slope_bytes_per_hour"] = None
         checks["slope_span_seconds"] = round(span_seconds, 6)
-        checks["slope_ok"] = True
+        checks["slope_ok"] = False
+        reasons.append("linux_slope_unavailable")
     else:
         bytes_per_hour = slope_per_sec * MEMORY_LONGEVITY_SLOPE_WINDOW_SECONDS
         predicted_window_delta = slope_per_sec * span_seconds
@@ -399,6 +418,7 @@ def evaluate_memory_longevity(
     post_drain_sample: Mapping[str, Any] | MemoryWaveSample | None = None,
     platform: str | None = None,
     baseline_bytes: int | None = None,
+    baseline_sample: Mapping[str, Any] | MemoryWaveSample | None = None,
 ) -> dict[str, Any]:
     target_platform = str(platform or sys.platform).strip().lower()
     criteria_mode, authoritative = platform_criteria_mode(target_platform)
@@ -421,12 +441,17 @@ def evaluate_memory_longevity(
         if post_drain_sample is not None
         else None
     )
+    baseline = _coerce_sample(baseline_sample, fallback_wave=0) if baseline_sample is not None else None
     tail = _select_tail_waves(normalized)
 
     if target_platform == "darwin":
-        passed, checks, reasons = _evaluate_darwin(normalized, tail, post_drain)
+        passed, checks, reasons = _evaluate_darwin(normalized, tail, post_drain, baseline)
     elif target_platform.startswith("linux"):
-        passed, checks, reasons = _evaluate_linux(normalized, tail, post_drain, baseline_bytes)
+        passed, checks, reasons = _evaluate_linux(normalized, tail, post_drain, baseline_bytes, baseline)
+        # T6-06：观测窗短于外推下限时斜率只按窗内总漂移校验，不足以给出"没有泄漏"的权威结论。
+        if checks.get("slope_window_short"):
+            authoritative = False
+            checks["authoritative_downgrade"] = "slope_window_short"
     else:
         passed = False
         checks = {

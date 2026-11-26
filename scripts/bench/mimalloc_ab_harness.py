@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -56,8 +57,11 @@ DEFAULT_WAVES_COUNT = 6
 DEFAULT_OBJECTS_PER_WAVE_COUNT = 2000
 DEFAULT_OBJECT_BYTES = 4096
 DEFAULT_THREADS_COUNT = 4
-DEFAULT_DRAIN_SLEEP_SECONDS = 0.05
+# 排空后的默认静置秒数：必须长于候选里最大的 MIMALLOC_PURGE_DELAY（purge_delay_100 为 0.1 秒），否则测不到归还（T6-08b）。
+DEFAULT_DRAIN_SLEEP_SECONDS = 0.5
 DEFAULT_CHILD_TIMEOUT_SECONDS = 120.0
+# 设置了 purge delay 的候选，排空静置至少取该延迟的这么多倍，留出 mimalloc 真正归还页的时间。
+PURGE_DELAY_DRAIN_MULTIPLIER_COUNT = 3
 
 
 # LLM: 按主计划 C15/S6-3 强制拒绝 MIMALLOC_PURGE_DELAY=-1（关闭页归还会导致多波次常驻单调滞留）。
@@ -69,6 +73,9 @@ def validate_candidate_env(env_overrides: Mapping[str, str]) -> dict[str, str]:
         value = str(raw_value).strip()
         if not key:
             raise ValueError("候选环境变量名不能为空")
+        # mimalloc 在 POSIX 上按不区分大小写读取 MIMALLOC_* 选项，校验也按大写归一（T6-08c）。
+        if key.upper().startswith("MIMALLOC_"):
+            key = key.upper()
         if key == "MIMALLOC_PURGE_DELAY":
             try:
                 parsed = int(value)
@@ -97,12 +104,13 @@ def build_isolated_child_env(
         value = source.get(key)
         if value is not None:
             child_env[key] = value
+    for key, value in validated.items():
+        child_env[key] = value
+    # 隔离键最后写，候选覆盖不能把子进程指回宿主 HOME（T6-08c）。
     child_env["HOME"] = str(temp_home)
     child_env["MY_AGENT_HOME"] = str(temp_home / ".my-agent")
     child_env["PYTHONPATH"] = str(REPO_ROOT)
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    for key, value in validated.items():
-        child_env[key] = value
     return child_env
 
 
@@ -122,6 +130,8 @@ def parse_extra_profile(spec: str) -> tuple[str, dict[str, str]]:
         if "=" not in item:
             raise ValueError(f"--extra-profile 环境变量项缺少 '='：{item!r}")
         key, value = item.split("=", 1)
+        if not key.strip().upper().startswith("MIMALLOC_"):
+            raise ValueError(f"--extra-profile 只接受 MIMALLOC_* 候选变量，拒绝 {key.strip()!r}")
         overrides[key.strip()] = value.strip()
     return profile_name, validate_candidate_env(overrides)
 
@@ -176,15 +186,25 @@ def _read_rusage_stats() -> dict[str, Any]:
 
 
 # LLM: 每个工作线程通过独立 Context().run() 启动，遵循 G5 3.14t 自由线程安全规则，不复制调用方上下文。
-# 函数用途: 在当前进程内运行一轮多线程合成内存分配与释放负载。
-def _run_synthetic_wave(objects_per_wave: int, object_bytes: int, thread_count: int) -> None:
+#   对象数按 divmod 精确分给各线程（对象少于线程时多出的线程不起，T6-24）。全部线程分配完、对象仍存活时在
+#   屏障处停住，主线程此刻取活峰值样本，再放行释放（T6-08a：释放后再采只能看到残留，排空回落比不出来）。
+# 函数用途: 在当前进程内运行一轮多线程合成内存分配与释放负载，返回对象存活时的采样结果。
+def _run_synthetic_wave(
+    objects_per_wave: int,
+    object_bytes: int,
+    thread_count: int,
+    sample_live: Any = None,
+) -> Any:
     workers = max(1, int(thread_count))
-    per_thread = max(1, int(objects_per_wave) // workers)
-    remainder = max(0, int(objects_per_wave) - per_thread * workers)
+    base, extra = divmod(max(0, int(objects_per_wave)), workers)
+    counts = [count for count in (base + (1 if index < extra else 0) for index in range(workers)) if count > 0]
     errors: list[BaseException] = []
     errors_lock = threading.Lock()
+    allocated = threading.Barrier(len(counts) + 1)
+    release = threading.Event()
 
     def allocate_batch(count: int, seed: int) -> None:
+        payloads: list[dict[str, Any]] = []
         try:
             payloads = [
                 {
@@ -200,14 +220,19 @@ def _run_synthetic_wave(objects_per_wave: int, object_bytes: int, thread_count: 
                 if buf:
                     buf[0] = seed & 0xFF
                     buf[-1] = (seed + item["idx"]) & 0xFF
-            payloads.clear()
+            allocated.wait()
+            release.wait()
+        except threading.BrokenBarrierError:
+            pass
         except BaseException as exc:  # noqa: BLE001 - 捕获所有线程异常供主线程上报
             with errors_lock:
                 errors.append(exc)
+            allocated.abort()
+        finally:
+            payloads.clear()
 
     threads: list[threading.Thread] = []
-    for index in range(workers):
-        count = per_thread + (1 if index < remainder else 0)
+    for index, count in enumerate(counts):
         thread = threading.Thread(
             target=Context().run,
             args=(allocate_batch, count, index),
@@ -215,10 +240,38 @@ def _run_synthetic_wave(objects_per_wave: int, object_bytes: int, thread_count: 
         )
         thread.start()
         threads.append(thread)
-    for thread in threads:
-        thread.join()
+    live = None
+    try:
+        allocated.wait()
+        if sample_live is not None:
+            live = sample_live()
+    except threading.BrokenBarrierError:
+        pass
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join()
     if errors:
         raise errors[0]
+    return live
+
+
+# LLM: 自由线程构建（Py_GIL_DISABLED）始终用 mimalloc；GIL 构建只有 PYTHONMALLOC=mimalloc 才用，否则 MIMALLOC_*
+#   变量全部无效，A/B 结果没有意义（T6-08e）。
+# 函数用途: 判断当前解释器的对象分配器是否为 mimalloc。
+def _mimalloc_active() -> bool:
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return True
+    return os.environ.get("PYTHONMALLOC", "").startswith("mimalloc")
+
+
+# 函数用途: 按候选的 purge delay 拉长排空静置，保证静置长于 mimalloc 的归还延迟（T6-08b）。
+def _effective_drain_sleep(drain_sleep: float, env_overrides: Mapping[str, str]) -> float:
+    try:
+        delay_ms = int(env_overrides.get("MIMALLOC_PURGE_DELAY", "0"))
+    except ValueError:
+        delay_ms = 0
+    return max(float(drain_sleep), delay_ms / 1000.0 * PURGE_DELAY_DRAIN_MULTIPLIER_COUNT)
 
 
 # 函数用途: 在隔离子进程内执行完整多波次负载、采集跨平台内存与 rusage 并返回结构化结果。
@@ -237,10 +290,17 @@ def _run_worker(
     started = time.monotonic()
 
     wave_samples: list[dict[str, Any]] = []
+    residual_samples: list[dict[str, Any]] = []
     for wave_idx in range(1, waves + 1):
-        _run_synthetic_wave(objects_per_wave, object_bytes, threads)
+        live = _run_synthetic_wave(
+            objects_per_wave,
+            object_bytes,
+            threads,
+            sample_live=lambda index=wave_idx: collect_platform_memory_snapshot(wave=index),
+        )
         gc.collect()
-        wave_samples.append(collect_platform_memory_snapshot(wave=wave_idx))
+        wave_samples.append(live)
+        residual_samples.append(collect_platform_memory_snapshot(wave=wave_idx))
 
     if drain_sleep_seconds > 0:
         time.sleep(drain_sleep_seconds)
@@ -260,23 +320,21 @@ def _run_worker(
             rusage_delta[key] = None
     rusage_delta["max_rss_bytes"] = rusage_after.get("max_rss_bytes")
 
-    baseline_bytes = (
-        baseline_snapshot.get("pss_bytes")
-        or baseline_snapshot.get("rss_bytes")
-        or baseline_snapshot.get("footprint_bytes")
-    )
+    # T6-13：基线按带类型的样本传入，由判定按本次口径（PSS/RSS）取同口径的值。
     evaluation = evaluate_memory_longevity(
         wave_samples,
         post_drain_sample=post_drain_snapshot,
-        baseline_bytes=baseline_bytes if isinstance(baseline_bytes, int) else None,
+        baseline_sample=baseline_snapshot,
     )
     return {
         "profile": profile,
         "python_version": sys.version.split()[0],
         "gil_enabled": getattr(sys, "_is_gil_enabled", lambda: True)(),
+        "mimalloc_active": _mimalloc_active(),
         "elapsed_seconds": elapsed_seconds,
         "baseline": baseline_snapshot,
         "waves": wave_samples,
+        "residual_waves": residual_samples,
         "post_drain": post_drain_snapshot,
         "rusage": rusage_delta,
         "evaluation": evaluation,
@@ -292,8 +350,11 @@ def _execute_profile_subprocess(
     temp_home = Path(tempfile.mkdtemp(prefix=f"mimalloc-ab-{profile}-"))
     try:
         child_env = build_isolated_child_env(temp_home, env_overrides)
+        # 父进程以 -X gil=... 运行时子进程同样设置，A/B 两边的 GIL 状态一致（T6-08e）。
+        gil_option = getattr(sys, "_xoptions", {}).get("gil")
         cmd = [
             sys.executable,
+            *(["-X", f"gil={gil_option}"] if gil_option not in (None, True) else []),
             str(Path(__file__).resolve()),
             "--worker",
             "--worker-profile",
@@ -307,17 +368,28 @@ def _execute_profile_subprocess(
             "--threads",
             str(args.threads),
             "--drain-sleep",
-            str(args.drain_sleep),
+            str(_effective_drain_sleep(args.drain_sleep, env_overrides)),
         ]
-        completed = subprocess.run(
-            cmd,
-            cwd=str(REPO_ROOT),
-            env=child_env,
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            # T6-08d：单个候选超时只记一行失败，已完成的候选照常写进报告。POSIX 上超时异常带的是未解码字节。
+            partial = exc.stderr or b""
+            return {
+                "profile": profile,
+                "env_overrides": dict(env_overrides),
+                "ok": False,
+                "error": "worker_timeout",
+                "stderr_tail": (partial.decode("utf-8", "replace") if isinstance(partial, bytes) else partial)[-500:],
+            }
         if completed.returncode != 0:
             return {
                 "profile": profile,
@@ -326,7 +398,16 @@ def _execute_profile_subprocess(
                 "error": f"worker_exit_{completed.returncode}",
                 "stderr_tail": (completed.stderr or "")[-500:],
             }
-        payload = json.loads(completed.stdout)
+        try:
+            payload = json.loads(completed.stdout)
+        except ValueError:
+            return {
+                "profile": profile,
+                "env_overrides": dict(env_overrides),
+                "ok": False,
+                "error": "worker_output_invalid",
+                "stderr_tail": (completed.stderr or "")[-500:],
+            }
         payload["env_overrides"] = dict(env_overrides)
         payload["ok"] = True
         return payload
@@ -370,6 +451,14 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         lines.append("")
         return "\n".join(lines)
 
+    inactive = [str(item["profile"]) for item in report.get("results", [])
+                if item.get("ok") and item.get("mimalloc_active") is False]
+    if inactive:
+        lines.extend([
+            f"- WARNING: mimalloc is not the active allocator for {', '.join(inactive)}; "
+            "MIMALLOC_* overrides have no effect there (use a free-threaded build or PYTHONMALLOC=mimalloc).",
+            "",
+        ])
     lines.extend(
         [
             "| Profile | Env Overrides | Verdict | Criteria Mode | Authoritative | Peak Mem | Post-Drain | User CPU (s) | Sys CPU (s) | Min/Maj Faults | Reasons |",
@@ -521,6 +610,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.markdown_output.write_text(markdown, encoding="utf-8")
     if args.output is None and args.markdown_output is None:
         print(markdown)
+    # T6-08d：有候选失败（非零退出、超时、输出无效）时整体以非零退出，不能报成功。
+    if not report["dry_run"] and not all(row.get("ok") for row in report["results"]):
+        return 1
     return 0
 
 
