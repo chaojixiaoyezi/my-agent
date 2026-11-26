@@ -242,10 +242,13 @@ def migrate_and_retire_legacy_thread_usage_db(
                 old.execute("BEGIN")
                 matches = _legacy_covers(conn, old, owner_index, count)
             after = _legacy_facts(legacy)
-            # 只读检查可能创建再收回自己的 WAL 侧车；主文件和已存在的日志必须保持原代次。
-            if (not matches or before.get("") != after.get("")
-                    or any(after.get(suffix) != stamp for suffix, stamp in before.items()
-                           if suffix != "-shm")
+            # 只读检查可能新建自己的 -shm 与空 -wal（file_stamp 第三项是字节数）；主文件与原有侧车必须保持原代次。
+            #   核对期间新出现的非空 -wal 或 -journal 装着并发旧连接写入的未核数据，同样算来源变化（T8-14），
+            #   不能随主库当成已证明数据删掉。
+            appeared = {suffix: stamp for suffix, stamp in after.items() if suffix not in before and suffix != "-shm"}
+            if (not matches
+                    or any(after.get(suffix) != stamp for suffix, stamp in before.items() if suffix != "-shm")
+                    or any(suffix != "-wal" or stamp[2] for suffix, stamp in appeared.items())
                     or owner_index._projection_rebuild_proof() != proof):
                 return {"status": "disputed", "reason": "coverage_mismatch_or_source_changed"}
             phase = "retirement"
