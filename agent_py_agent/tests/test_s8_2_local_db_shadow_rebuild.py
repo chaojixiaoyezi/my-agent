@@ -1,0 +1,430 @@
+"""本地库显式切换、并发写入和各阶段恢复的真实 SQLite 回归。"""
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from contextvars import Context
+from datetime import timedelta
+from pathlib import Path
+from threading import Event, Thread, current_thread
+
+import pytest
+
+from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+from agent_py_agent.agent.local_storage import shadow_rebuild as rebuild
+from agent_py_agent.agent.local_storage.schema import (
+    FTS_ROWID_ALIGNED_KEY,
+    LOCAL_DB_EPOCH_KEY,
+)
+from agent_py_agent.agent.local_storage.store import LocalStore
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    runtime_db_recovery_pending,
+)
+
+
+# 函数用途: 提供足够的预检空间，真实文件仍写入测试隔离目录。
+def _enough_space(_):
+    return 128 * rebuild.SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES
+
+
+# 函数用途: 读取相同关键表的复制指纹，关闭临时连接。
+def _facts(path):
+    with closing(sqlite3.connect(path)) as conn:
+        return rebuild._fingerprint(conn)
+
+
+# 函数用途: 建立含 FTS、正文、旧预览和非连续 rowid 的存量 NONE 库。
+@pytest.fixture
+def legacy_store(tmp_path):
+    db = tmp_path / "local" / "local.db"
+    store = LocalStore(db)
+    if not store.fts_available:
+        pytest.skip("SQLite installation does not support the LocalStore FTS tokenizer")
+    for record_id, content in (("first", "first stable payload"),
+                               ("removed", "removed historical content"),
+                               ("last", "空闲页重建 stable payload"),
+                               ("preview", "preview retained when the body is absent")):
+        store.upsert_record(source_type="fixture", source_id=record_id, title=record_id,
+                            content=content, record_id=record_id)
+    store._resolve_content_path(store._content_file("preview").as_posix()).unlink()
+    with closing(sqlite3.connect(db)) as conn:
+        with conn:
+            conn.execute("DELETE FROM records WHERE id='removed'")
+            conn.execute("DELETE FROM records_fts WHERE id='removed'")
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA auto_vacuum=NONE")
+        conn.execute("VACUUM")
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+        conn.execute("PRAGMA journal_mode=WAL")
+    return store
+
+
+# 函数用途: 通过显式入口重建库，同时禁用本用例无关的在线裁剪。
+def _run(store, **kwargs):
+    return store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=_enough_space, **kwargs)
+
+
+# 函数用途: 查验临时库及恢复意图全部退役。
+def _assert_clean(store):
+    db = store.db_path
+    assert not list(db.parent.glob(db.name + ".shadow-*"))
+    assert not runtime_db_recovery_pending(db)
+
+
+# 函数用途: 端到端核对新库、旧代备份以及同一个被动读接口的换代行为。
+def test_offline_switch_preserves_keys_and_rebuilds_aligned_fts(legacy_store):
+    store = legacy_store
+    db = store.db_path
+    with readonly_sqlite_connection(db, stable_wal_snapshot=True) as observer:
+        epoch = observer.execute("SELECT value FROM metadata WHERE key=?", (LOCAL_DB_EPOCH_KEY,)).fetchone()[0]
+    old = db.stat()
+    expected = _facts(db)
+    result = _run(store, now=1000.0)
+    assert result["status"] == "switched", result
+    assert (result["old_epoch"], result["new_epoch"]) == (1, 2)
+    assert result["backup_retain_until"] == 1000.0 + timedelta(days=7).total_seconds()
+    backup = Path(result["backup_path"])
+    assert backup.stat().st_ino == old.st_ino and db.stat().st_ino != old.st_ino
+    assert _facts(db) == _facts(backup) == expected
+    with readonly_sqlite_connection(db, stable_wal_snapshot=True) as observer:
+        assert observer.execute("SELECT value FROM metadata WHERE key=?", (LOCAL_DB_EPOCH_KEY,)).fetchone()[0] == str(int(epoch) + 1)
+        assert observer.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert observer.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert observer.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert observer.execute("SELECT value FROM metadata WHERE key=?", (FTS_ROWID_ALIGNED_KEY,)).fetchone() == ("true",)
+        assert observer.execute("SELECT r.id FROM records r LEFT JOIN records_fts f ON r.rowid=f.rowid "
+                                "WHERE f.id IS NULL OR f.id<>r.id").fetchall() == []
+        assert observer.execute("SELECT id FROM records_fts WHERE records_fts MATCH '空闲页'").fetchall() == [("last",)]
+    # 冷 WAL 被动读取可能通过 immutable 打开；检查物理日志模式须走原生 SQLite 连接。
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert [result.id for result in store.search("preview retained")] == ["preview"]
+    assert _run(store)["status"] == "already_incremental"
+    _assert_clean(store)
+
+
+# 函数用途: 预检拒绝不会产生影子数据库或改变原库。
+def test_space_precheck_keeps_original_inode_and_bytes(legacy_store):
+    db = legacy_store.db_path
+    original = db.stat().st_ino, db.read_bytes()
+    result = legacy_store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=lambda _: 0)
+    assert (result["status"], result["reason"], result["performed"]) == ("not_started", "insufficient_disk", False)
+    assert result["required_bytes"] > rebuild.SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES
+    assert (db.stat().st_ino, db.read_bytes()) == original
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 用 SQLite 自身的语句入口断言 VACUUM INTO 首次创建候选路径。
+def test_vacuum_into_target_was_never_precreated(legacy_store, monkeypatch):
+    opened = rebuild._open
+    observed = []
+
+    # 类用途: 只截取测试中的实际 VACUUM INTO 参数。
+    class Monitor:
+        # 函数用途: 透传原连接操作。
+        def __init__(self, connection):
+            self.connection = connection
+
+        # 函数用途: 在语句执行前核对参数指向尚未出现的候选。
+        def execute(self, statement, params=()):
+            if statement == "VACUUM INTO ?":
+                [target] = params
+                observed.append(Path(target))
+                assert not observed[-1].exists()
+            return self.connection.execute(statement, params)
+
+        # 函数用途: 释放测试包装的原连接。
+        def close(self):
+            self.connection.close()
+
+    # 函数用途: 仅包装实际读取原库的连接，影子库仍由 SQLite 原样打开。
+    def monitor(path, *, writable=False):
+        conn = opened(path, writable=writable)
+        return Monitor(conn) if path == legacy_store.db_path and not writable else conn
+
+    monkeypatch.setattr(rebuild, "_open", monitor)
+    assert _run(legacy_store)["status"] == "switched"
+    assert len(observed) == 1
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 即使文件签名与关键键集合均无变化，也必须用同一 watcher 拒绝已有行上的提交。
+def test_committed_update_during_build_is_detected_by_data_version(legacy_store, monkeypatch):
+    db = legacy_store.db_path
+    old_inode, old_facts = db.stat().st_ino, _facts(db)
+    fixed = rebuild._source_signature(db)
+    signature = rebuild._source_signature
+    monkeypatch.setattr(rebuild, "_source_signature", lambda path: fixed if path == db else signature(path))
+
+    # 函数用途: 在校验结束后提交只改变非键值的写入。
+    def update(phase):
+        if phase == "after_verify":
+            with closing(sqlite3.connect(db)) as writer, writer:
+                writer.execute("UPDATE records SET title='new committed title' WHERE id='last'")
+
+    result = _run(legacy_store, phase_hook=update)
+    assert (result["status"], result["reason"], result["performed"]) == ("not_started", "source_changed", False)
+    assert db.stat().st_ino == old_inode and _facts(db) == old_facts
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("new committed title",)
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    _assert_clean(legacy_store)
+
+
+# 类用途: 测试进程退出语义，保留已落盘阶段且释放当前测试句柄。
+class SimulatedCrash(BaseException):
+    pass
+
+
+# 函数用途: 每个公开阶段中断后原样接续，并保留全部已提交数据。
+@pytest.mark.parametrize("boundary", [
+    "after_vacuum_into", "after_convert", "after_verify", "inside_fence_before_rename",
+    "after_backup_before_replace", "after_replace",
+])
+def test_recovery_at_every_phase_boundary(legacy_store, boundary):
+    db = legacy_store.db_path
+    original, expected = db.stat().st_ino, _facts(db)
+
+    # 函数用途: 在指定的阶段模拟中断。
+    def interrupt(phase):
+        if phase == boundary:
+            raise SimulatedCrash(phase)
+
+    with pytest.raises(SimulatedCrash, match=boundary):
+        _run(legacy_store, phase_hook=interrupt)
+    assert not runtime_db_recovery_pending(db)
+    if boundary == "after_backup_before_replace":
+        assert not db.exists()
+        with pytest.raises(RuntimeDatabaseDeferred, match="local_store_shadow_switch_pending"):
+            LocalStore(db)
+        assert not db.exists()
+    recovered = rebuild.recover_interrupted_shadow_rebuild(db)
+    switched = boundary in {"after_backup_before_replace", "after_replace"}
+    assert recovered == {"recovered": True, "outcome": "switch_completed" if switched else "not_started_cleaned"}
+    assert _facts(db) == expected
+    assert (db.stat().st_ino != original) is switched
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "no_pending_rebuild"
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 验证双门严格等待活动连接且有限超时不会触碰现存原库。
+def test_live_generation_lease_prevents_switch(legacy_store):
+    db = legacy_store.db_path
+    with legacy_store._connection() as active:
+        inode = db.stat().st_ino
+        result = _run(legacy_store, fence_window_seconds=0.05)
+        assert (result["status"], result["reason"]) == ("not_started", "fence_window_exceeded"), result
+        assert db.stat().st_ino == inode
+        assert active.execute("SELECT count(*) FROM records").fetchone()[0] == 3
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 在围栏内到达的新写者和被动读者均等待，发表后复用原调用。
+def test_new_local_connections_wait_for_fence_and_observe_published_epoch(legacy_store):
+    from agent_py_agent.agent.local_storage import schema
+
+    store = legacy_store
+    waiting = {"writer": Event(), "reader": Event()}
+    completed = {}
+    threads = []
+
+    # 类用途: 观察真实等待点，让测试不依赖休眠或线程调度顺序。
+    class ObservedFence:
+        # 函数用途: 绑定实际围栏释放事件。
+        def __init__(self, released):
+            self.released = released
+
+        # 函数用途: 等待者已读取围栏后再通知测试并等待同一个事件。
+        def wait(self, timeout):
+            waiting[current_thread().name].set()
+            return self.released.wait(timeout)
+
+    # 函数用途: 通过同一个实例继续提交原有事件 API。
+    def write():
+        store.upsert_record(source_type="fixture", source_id="after", title="after", content="after the fence")
+        completed["writer"] = True
+
+    # 函数用途: 通过真实被动读取口观察新库的代号。
+    def read():
+        with store._passive_connection() as conn:
+            completed["reader"] = conn.execute("SELECT value FROM metadata WHERE key=?",
+                                               (LOCAL_DB_EPOCH_KEY,)).fetchone()[0]
+
+    # 函数用途: 双门取得后启动显式独立上下文中的测试线程。
+    def at_fence(phase):
+        if phase != "inside_fence_before_rename":
+            return
+        released, deadline = schema._shadow_fences[store.db_path]
+        schema._shadow_fences[store.db_path] = (ObservedFence(released), deadline)
+        for name, operation in (("writer", write), ("reader", read)):
+            thread = Thread(target=Context().run, args=(operation,), name=name)
+            thread.start()
+            threads.append(thread)
+        assert all(event.wait(5) for event in waiting.values())
+        assert not completed
+
+    try:
+        assert _run(store, phase_hook=at_fence)["status"] == "switched"
+    finally:
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+    assert completed == {"reader": "2", "writer": True}
+    _assert_clean(store)
+
+
+# 函数用途: 主文件移动后一并恢复原 WAL 族，确保未 checkpoint 的已提交更新也保存在备份中。
+def test_recovery_after_only_moving_main_preserves_original_wal(legacy_store, monkeypatch):
+    db = legacy_store.db_path
+    script = ("import os,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+              "c.execute('UPDATE records SET title=? WHERE id=?', ('WAL committed', 'last')); "
+              "c.commit(); os._exit(0)")
+    subprocess.run([sys.executable, "-c", script, str(db)], check=True, timeout=15)
+    assert Path(str(db) + "-wal").stat().st_size > 0
+    old_inode = db.stat().st_ino
+    original = rebuild.os.replace
+
+    # 函数用途: 在第一笔不可逆换名前的 journal 已提交后，模拟只移动了主文件。
+    def interrupt(source, target):
+        original(source, target)
+        if source == db and ".bak-" in Path(target).name:
+            raise SimulatedCrash("main moved")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rebuild.os, "replace", interrupt)
+        with pytest.raises(SimulatedCrash, match="main moved"):
+            _run(legacy_store)
+    assert not db.exists()
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "switch_completed"
+    [backup] = [path for path in db.parent.glob(db.name + ".bak-*") if path.stat().st_ino == old_inode]
+    for path in (db, backup):
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("WAL committed",)
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 保留期按切换而不是旧库修改时间计算；正在借用的旧代从清理中延期。
+def test_backup_expiry_respects_age_and_active_readers(legacy_store):
+    db = legacy_store.db_path
+    result = _run(legacy_store, now=1000.0)
+    backup, expires = Path(result["backup_path"]), result["backup_retain_until"]
+    assert rebuild.prune_expired_shadow_backups(db, now=expires - 1)["removed"] == 0
+    with closing(sqlite3.connect(backup)) as active:
+        assert active.execute("SELECT count(*) FROM records").fetchone() == (3,)
+        assert rebuild.prune_expired_shadow_backups(db, now=expires + 1) == {"removed": 0, "deferred": 1}
+        assert backup.exists()
+    assert rebuild.prune_expired_shadow_backups(db, now=expires + 1) == {"removed": 1, "deferred": 0}
+    assert not list(db.parent.glob(db.name + ".bak-*"))
+    assert db.exists()
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 已移动原库但影子明确缺失时，恢复原库而不是新建空库。
+def test_missing_candidate_restores_original_backup(legacy_store):
+    db = legacy_store.db_path
+    original, expected = db.stat().st_ino, _facts(db)
+
+    # 函数用途: 在主库和 sidecar 全部备份后保留原阶段日志。
+    def interrupt(phase):
+        if phase == "after_backup_before_replace":
+            raise SimulatedCrash(phase)
+
+    with pytest.raises(SimulatedCrash):
+        _run(legacy_store, phase_hook=interrupt)
+    shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+    shadow.unlink()
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "backup_restored"
+    assert db.stat().st_ino == original and _facts(db) == expected
+    assert not list(db.parent.glob(db.name + ".bak-*"))
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 外层核对之后、原库连接排空之前落地的原始提交，必须由排空后的二次核对拦下，不能随影子发表而丢失。
+def test_commit_landing_before_connection_lockout_defers_switch(legacy_store, monkeypatch):
+    db = legacy_store.db_path
+    old_inode = db.stat().st_ino
+    locked_out = rebuild.sqlite_connections_locked_out
+    written = []
+
+    # 函数用途: 第一次排空原库连接之前，模拟一个非托管连接刚好提交并关闭。
+    def commit_then_lock_out(path):
+        if path == db and not written:
+            with closing(sqlite3.connect(db)) as writer, writer:
+                writer.execute("UPDATE records SET title='committed before lockout' WHERE id='last'")
+            written.append(path)
+        return locked_out(path)
+
+    monkeypatch.setattr(rebuild, "sqlite_connections_locked_out", commit_then_lock_out)
+    result = _run(legacy_store)
+    assert written == [db]
+    assert result["status"] == "not_started", result
+    assert (result["reason"], result["performed"]) == ("source_changed", False)
+    assert db.stat().st_ino == old_inode
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("committed before lockout",)
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 影子在校验之后被改写时，即使源库未变也不得发表，原库及其数据保持原样。
+def test_shadow_changed_after_verification_is_never_published(legacy_store):
+    db = legacy_store.db_path
+    old_inode, old_facts = db.stat().st_ino, _facts(db)
+
+    # 函数用途: 校验完成后对影子写入一笔外来修改。
+    def tamper(phase):
+        if phase == "after_verify":
+            shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+            with closing(sqlite3.connect(shadow)) as writer, writer:
+                writer.execute("UPDATE records SET title='tampered after verify' WHERE id='first'")
+
+    result = _run(legacy_store, phase_hook=tamper)
+    assert (result["status"], result["performed"]) == ("not_started", False), result
+    assert (result["phase"], result["detail"]) == ("fenced_sync", "shadow_candidate_changed_after_verification")
+    assert db.stat().st_ino == old_inode and _facts(db) == old_facts
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT title FROM records WHERE id='first'").fetchone() == ("first",)
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 影子全文索引缺一行时核验失败且不发表；integrity_check 与关键表指纹都看不出这种缺口。
+def test_shadow_fts_missing_a_row_fails_verification(legacy_store):
+    db = legacy_store.db_path
+    old_inode = db.stat().st_ino
+
+    # 函数用途: 转换完成后从影子全文索引删掉一行，模拟重建漏行。
+    def drop_fts_row(phase):
+        if phase == "after_convert":
+            shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+            with closing(sqlite3.connect(shadow)) as writer, writer:
+                writer.execute("DELETE FROM records_fts WHERE id='first'")
+
+    result = _run(legacy_store, phase_hook=drop_fts_row)
+    assert result["status"] == "not_started", result
+    assert (result["reason"], result["performed"]) == ("verification_failed", False)
+    assert result["detail"] == "shadow_fts_coverage_mismatch"
+    assert db.stat().st_ino == old_inode
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM records_fts WHERE id='first'").fetchone() == (1,)
+    _assert_clean(legacy_store)
+
+
+# 函数用途: 空间预检按 250% 活页加保留余量计算：差一字节拒绝，恰好够时照常切换。
+def test_space_precheck_requires_live_data_percent_plus_reserve(legacy_store):
+    db = legacy_store.db_path
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        pages = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+        live = pages * conn.execute("PRAGMA page_size").fetchone()[0]
+    reserve = rebuild.SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES
+    required = rebuild.SHADOW_REBUILD_LIVE_DATA_PERCENT * live // 100 + reserve
+    assert required > live + reserve
+    short = legacy_store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=lambda _: required - 1)
+    assert short["status"] == "not_started", short
+    assert short["reason"] == "insufficient_disk"
+    assert (short["required_bytes"], short["free_bytes"]) == (required, required - 1)
+    exact = legacy_store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=lambda _: required)
+    assert exact["status"] == "switched", exact
+    _assert_clean(legacy_store)

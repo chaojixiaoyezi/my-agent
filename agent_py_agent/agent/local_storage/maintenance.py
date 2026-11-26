@@ -158,6 +158,12 @@ class LocalStoreMaintenanceMixin:
                 return {"performed": False, "deferred_reason": "busy"}
             raise
 
+    # 函数用途: 由显式维护入口重建当前库，传递本实例的原正文和事件路径。
+    def shadow_rebuild_to_incremental(self, **kwargs) -> dict:
+        from .shadow_rebuild import shadow_rebuild_local_store
+
+        return shadow_rebuild_local_store(self.db_path, _store=self, **kwargs)
+
     # LLM: SQL每事务至多五千行；只按封存段尾事件检查过期，活动文件及其追加者互不干涉。
     # 函数用途: 后台推进一拍事件及段级维护，消化旧游标，不执行VACUUM。
     def prune_events_step(self, *, before: float, keep_last: int = 1000, max_delete: int = 256,

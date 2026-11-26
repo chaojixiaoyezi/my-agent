@@ -14,9 +14,11 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 
 from ..common.global_write_commit import execute_global_write
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
@@ -30,6 +32,7 @@ from ..io.sqlite_scope import (
     scoped_connection,
     sqlite_connection_factory,
 )
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     EVENTS_DB_IDENTITY_KEY,
@@ -68,6 +71,7 @@ _FTS_SCHEMA_VERSION = "2"
 _FTS_SCHEMA_VERSION_KEY = "records_fts_schema_version"
 _FTS_ACTIVE_COMPLETE_KEY = "records_fts_active_complete"
 FTS_ROWID_ALIGNED_KEY = "records_fts_rowid_aligned"
+LOCAL_DB_EPOCH_KEY = "local_db_epoch"
 # trigram:子串级中文检索的关键。代价:① 查询 token 需 >=3 字符才可能命中
 # (1-2 字查询由 search() 的 LIKE 兜底,已有逻辑);② 索引体积略增。
 _FTS_TOKENIZE = "trigram"
@@ -121,6 +125,7 @@ _BASE_SCHEMA_SQL = (
 # LLM: S2-1：本库事件身份只在缺行时生成一次随机值，之后不变；随结构摘要变化，存量库下次打开时补一次，不需要迁移。
 #   任何不带走全部事件行的重建都必须换新身份，否则封存段会被"同一身份下已不在表中"误证明为可删。
 _EVENTS_IDENTITY_SQL = (
+    f"INSERT OR IGNORE INTO metadata(key, value) VALUES ('{LOCAL_DB_EPOCH_KEY}', '1')",
     f"INSERT OR IGNORE INTO metadata(key, value) VALUES ('{EVENTS_DB_IDENTITY_KEY}', lower(hex(randomblob(16))))",
 )
 
@@ -266,6 +271,61 @@ _TOOL_OPERATION_COLUMN_SQL = (
 )
 
 
+# 围栏存在时才登记库路径；平时读取空字典，不访问磁盘或获取领域锁。
+_shadow_fences: dict[Path, tuple[threading.Event, float]] = {}
+
+# 跨进程代次锁繁忙时的有界轮询间隔。
+SHADOW_FENCE_RETRY_SECONDS = 0.05
+
+
+# LLM: 已租出的连接照常归还；这里只延迟新租约，避免围栏等待已持租约的调用者。
+# 函数用途: 等待本进程针对该库的显式切换围栏。
+def _wait_for_local_shadow_fence(db_path):
+    fence = _shadow_fences.get(Path(os.path.abspath(db_path))) if _shadow_fences else None
+    if fence is None:
+        return
+    released, deadline = fence
+    if not released.wait(max(0.0, deadline - time.monotonic())):
+        raise RuntimeDatabaseDeferred("local_store_shadow_fence_timeout", effect_outcome="not_started")
+    return deadline
+
+
+# LLM: 只重试取得连接之前的明确延期；进入业务体后原样传播错误，绝不重放事务。
+# 函数用途: 将本进程等待与跨进程代次冲突后的窄重试接入原连接入口。
+@contextmanager
+def _shadow_aware_connection(path, open_connection):
+    retry_deadline = None
+    with ExitStack() as stack:
+        while True:
+            waited_until = _wait_for_local_shadow_fence(path)
+            if waited_until is not None:
+                retry_deadline = waited_until
+            try:
+                lease = stack.enter_context(open_connection())
+            except (RuntimeDatabaseDeferred, ProjectionReadUnavailableError, FileNotFoundError) as error:
+                reason = getattr(error, "reason", "")
+                if isinstance(error, FileNotFoundError) or reason in {
+                    "generation_busy", "local_store_shadow_switch_pending", "projection_file_missing",
+                }:
+                    from .shadow_rebuild import _active_fence_seconds
+
+                    remaining = _active_fence_seconds(path)
+                    if remaining <= 0:
+                        raise
+                    limit = time.monotonic() + remaining
+                    retry_deadline = limit if retry_deadline is None else min(limit, retry_deadline)
+                elif retry_deadline is None or reason not in {"projection_generation_changed", "sqlite_read_busy"}:
+                    raise
+                # 回到连接入口时，首批等待者可能同时创建新代 WAL；只在原围栏预算内重试。
+                remaining = retry_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, SHADOW_FENCE_RETRY_SECONDS))
+            else:
+                break
+        yield lease
+
+
 # LLM: 缺失主库在进程锁内双查并以 0600 出生；只收紧现存 sidecar，不开关活文件 FD、不改 umask、不删库。
 # 函数用途: 保证本地数据库及 WAL/SHM 私有，缺失附属文件不创建。
 def _private_sqlite_files(path, *, create=False):
@@ -273,6 +333,11 @@ def _private_sqlite_files(path, *, create=False):
     if create and not os.path.lexists(path):
         with _SQLITE_BIRTH_LOCK:
             if not os.path.lexists(path):
+                # 主库只在切换中途可能暂缺；此时不能把暂缺解释为首次建库。
+                from .shadow_rebuild import _shadow_switch_unsettled
+
+                if _shadow_switch_unsettled(path):
+                    raise RuntimeDatabaseDeferred("local_store_shadow_switch_pending", effect_outcome="not_started")
                 _create_private_sqlite_file(path)
     for suffix in ("", "-wal", "-shm"):
         target = path.with_name(path.name + suffix)
@@ -582,17 +647,16 @@ class LocalStoreSchemaMixin:
             return
         with LocalStoreConnectionTimingStack() as resources:
             with local_store_stage("local_store_connection_acquire_ms"):
-                conn = resources.enter_context(scoped_connection(
-                    self.db_path, False, self._connect, admission_wait_seconds=_LOCAL_CONNECTION_TIMEOUT.get()))
+                conn = resources.enter_context(_shadow_aware_connection(self.db_path, lambda: scoped_connection(
+                    self.db_path, False, self._connect, admission_wait_seconds=_LOCAL_CONNECTION_TIMEOUT.get())))
             yield conn
 
 
     @contextmanager
     def _passive_connection(self) -> Iterator[sqlite3.Connection]:
         """只读现存投影，冷 WAL 不创建侧车，活跃 WAL 固定同一提交视图。"""
-        require_plain_sqlite_files(self.db_path, beneath=self.root)
         try:
-            with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
+            with _shadow_aware_connection(self.db_path, self._open_passive_connection) as conn:
                 conn.row_factory = sqlite3.Row
                 require_plain_sqlite_files(self.db_path, beneath=self.root)
                 conn.execute("BEGIN")
@@ -607,6 +671,17 @@ class LocalStoreSchemaMixin:
         raise original
 
 
+    # 函数用途: 保留被动连接的原路径核验并把等待放在首次打开之前。
+    @contextmanager
+    def _open_passive_connection(self):
+        require_plain_sqlite_files(self.db_path, beneath=self.root)
+        with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
+            yield conn
+
+    # 函数用途: 为协调器的非作用域物理连接持有共享代次门，等待发生在原全局写门之外。
+    def _coordinator_shadow_guard(self):
+        return _shadow_aware_connection(self.db_path, lambda: runtime_db_generation_guard(self.db_path))
+
     # LLM: 只消费原global scope/window；不保存callback，不给普通W/Count0无条件增加global guard。
     # 函数用途: 将C的固定本地末writer交给当次真实来源，缺源沿原typed拒绝。
     def _local_write(self, operation):
@@ -618,7 +693,8 @@ class LocalStoreSchemaMixin:
         self._local_write(self._prepare_coordinator_directories)
         self._fts_needs_rebuild = False
         fingerprint = _local_schema_fingerprint(self.enable_fts)
-        self._local_write(lambda: self._initialize_coordinator_schema(fingerprint))
+        with self._coordinator_shadow_guard():
+            self._local_write(lambda: self._initialize_coordinator_schema(fingerprint))
         # 与普通构造一致：这里只恢复结构事实，不同步回填历史正文。
 
     # LLM: 只准备原root/files/events父目录，路径来自同Store；不接任意目录或做扫描。
@@ -678,15 +754,16 @@ class LocalStoreSchemaMixin:
     # 函数用途: 为C门外查询或快照准备取得短读取连接。
     @contextmanager
     def _coordinator_read_connection(self):
-        conn = self._connect()
-        primary = None
-        try:
-            yield conn
-        except BaseException as exc:
-            primary = exc
-            raise
-        finally:
-            _retire_coordinator_connection(conn, primary)
+        with self._coordinator_shadow_guard():
+            conn = self._connect()
+            primary = None
+            try:
+                yield conn
+            except BaseException as exc:
+                primary = exc
+                raise
+            finally:
+                _retire_coordinator_connection(conn, primary)
 
     # LLM: operation是固定原SQL算法，所有参数/正文已准备；BEGIN/DML/event/commit/cleanup同末门，不能提交门外DML。
     # 函数用途: 对C执行完整原单库本地事务，SQLite锁忙零等待并保真实partial。
@@ -708,7 +785,8 @@ class LocalStoreSchemaMixin:
                 raise
             finally:
                 _retire_coordinator_connection(conn, primary)
-        return self._local_write(commit)
+        with self._coordinator_shadow_guard():
+            return self._local_write(commit)
 
     # LLM: 原events锁先在门外取得；仅其FD准确出生入末门，flock/身份重试/close仍门外。
     # 函数用途: 为原SQL事件追加预先持有相同JSONL双层锁。

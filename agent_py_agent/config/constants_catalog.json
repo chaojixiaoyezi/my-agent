@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1941,
+  "count": 1947,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9146,6 +9146,54 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "每次派生文件清理最多检查的文件数量。"
+    },
+    {
+      "name": "SHADOW_FENCE_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/schema.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "重试",
+      "description": "跨进程代次锁繁忙时的有界轮询间隔。"
+    },
+    {
+      "name": "SHADOW_REBUILD_BACKUP_RETENTION_DAYS",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 7.0,
+      "unit": "天",
+      "category": "其它",
+      "description": "切换完成后保留旧库的默认天数。"
+    },
+    {
+      "name": "SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "两个连接门以及最终切换共同使用的最长围栏时间。"
+    },
+    {
+      "name": "SHADOW_REBUILD_FTS_SAMPLE_COUNT",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "核验全文查询的最大记录样本数。"
+    },
+    {
+      "name": "SHADOW_REBUILD_LIVE_DATA_PERCENT",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 250,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "活页估算占用在空间预检中的百分比倍数（250% 即 2.5 倍）。"
+    },
+    {
+      "name": "SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 1073741824,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "重建所需空间之外保留的磁盘余量。"
     },
     {
       "name": "ARTIFACT_OFFSET_APPEND_WITNESS_BYTES",
