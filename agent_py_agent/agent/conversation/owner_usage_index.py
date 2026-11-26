@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
@@ -236,7 +237,8 @@ def migrate_and_retire_legacy_thread_usage_db(
                     or int(owner_index._get(conn, "offset")) != (proof["active"][2] if proof["active"] else 0)):
                 return {"status": "deferred", "reason": "coverage_incomplete"}
             count = _canonical_event_count(conn, owner_index)
-            with closing(sqlite3.connect(legacy.absolute().as_uri() + "?mode=ro", uri=True)) as old:
+            # T8-06：旧库只读核对也经统一连接额度（S3-4b），不另开直连。
+            with closing(open_budgeted_sqlite(legacy, legacy.absolute().as_uri() + "?mode=ro", uri=True)) as old:
                 old.execute("BEGIN")
                 matches = _legacy_covers(conn, old, owner_index, count)
             after = _legacy_facts(legacy)

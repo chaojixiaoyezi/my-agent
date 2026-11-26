@@ -23,12 +23,15 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import read_bytes_beneath
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
 from ..runtime_db.salvage import _source_signature
 from . import schema
 from .maintenance import (
     _FTS_TABLES,
+    STEADY_STATE_EVENTS_KEEP_LAST,
+    STEADY_STATE_EVENTS_MAX_DELETE,
     _fts_capture_sql,
     _fts_directory,
     _fts_managed_path,
@@ -153,11 +156,13 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
+# LLM: T8-06：经 open_budgeted_sqlite 计入统一连接额度（S3-4b），不另开直连；timeout=0 时额度不足立即拒绝
+#   （RuntimeDatabaseDeferred，入口按 not_started 结算），不排队等待。
 # 函数用途: 打开已经存在的普通库，调用者负责持有所需的代次门。
 def _open(path, *, writable=False):
     require_plain_sqlite_files(path, beneath=path.parent)
     mode = "rw" if writable else "ro"
-    return sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=0)
+    return open_budgeted_sqlite(path, path.as_uri() + f"?mode={mode}", uri=True, timeout=0)
 
 
 # 函数用途: 读取单值 PRAGMA。
@@ -544,8 +549,8 @@ def recover_interrupted_shadow_rebuild(db_path: Path) -> dict:
 
 
 # 函数用途: 为未切换结果保留原因、阶段和明确的正式换代事实。
-def _not_started(reason, **facts):
-    return {"status": "not_started", "performed": False, "reason": reason, **facts}
+def _not_started(reason, facts=None):
+    return {"status": "not_started", "performed": False, "reason": reason, **(facts or {})}
 
 
 # 函数用途: 测量源库活页、日志格式和磁盘预算。
@@ -561,7 +566,7 @@ def _space_check(db, disk_free_fn):
     required += SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES
     free = shutil.disk_usage(db.parent).free if disk_free_fn is None else disk_free_fn(db.parent)
     if free < required:
-        return _not_started("insufficient_disk", required_bytes=required, free_bytes=free)
+        return _not_started("insufficient_disk", {"required_bytes": required, "free_bytes": free})
     return None
 
 
@@ -608,14 +613,17 @@ def _build_failure(db, shadow, state, error):
     reason = ("fence_window_exceeded" if phase == "fenced_sync" and isinstance(error, TimeoutError)
               else "verification_failed" if phase == "verifying"
               else getattr(error, "reason", "shadow_build_failed"))
-    return _not_started(reason, phase=phase, error_type=type(error).__name__, detail=str(error))
+    return _not_started(reason, {"phase": phase, "error_type": type(error).__name__, "detail": str(error)})
 
 
-# LLM: 显式在线裁剪先于快照，唯一源连接作为变更观察者；正式切换依赖可恢复日志。
+# LLM: 唯一源连接作为变更观察者；正式切换依赖可恢复日志。T8-02：在线裁剪改为显式选择（prune_first 默认关），
+#   且排在"已是增量库"与磁盘预检之后——不切换就不动原库；只经所属 LocalStore（它的 FTS、正文与事件路径、协调写门）
+#   按常态上限裁剪，没有所属库就拒绝，不再用默认参数另建 LocalStore（会给无 FTS 的库建 records_fts）。
+#   owner 保留策略的否决（法律保留、按任务保留、策略损坏）由调用方算好后经 legal_hold 传入，与维护车道同一口径。
 # 函数用途: 显式重建 local.db 为增量回收库并保留完整旧代备份。
 def shadow_rebuild_local_store(
     db_path: Path, *, fence_window_seconds: float = SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS,
-    backup_retention_days: float = SHADOW_REBUILD_BACKUP_RETENTION_DAYS, prune_first: bool = True,
+    backup_retention_days: float = SHADOW_REBUILD_BACKUP_RETENTION_DAYS, prune_first: bool = False,
     age_before: float | None = None, legal_hold: bool = False, now: float | None = None,
     disk_free_fn=None, phase_hook=None, _store=None,
 ) -> dict:
@@ -634,15 +642,15 @@ def shadow_rebuild_local_store(
                         "error_type": type(error).__name__, "detail": str(error),
                         "next_action": "检查原重建日志并调用 recover_interrupted_shadow_rebuild。"}
             require_plain_sqlite_files(db, beneath=db.parent)
-            if prune_first and not legal_hold:
-                if _store is None:
-                    from .store import LocalStore
-
-                    _store = LocalStore(db)
-                _store.prune_events_step(before=time.time() if now is None else now, age_before=age_before)
             result = _space_check(db, disk_free_fn)
             if result is not None:
                 return result
+            if prune_first and not legal_hold:
+                if _store is None:
+                    return _not_started("prune_requires_owning_store")
+                _store.prune_events_step(before=time.time() if now is None else now, age_before=age_before,
+                                         keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
+                                         max_delete=STEADY_STATE_EVENTS_MAX_DELETE)
             records = _OfflineRecords(db.parent, _store.files_dir if _store is not None else db.parent / "files")
             state = {"schema": _JOURNAL_SCHEMA, "token": uuid.uuid4().hex}
             shadow, _ = _artifacts(db, state)
@@ -671,7 +679,7 @@ def shadow_rebuild_local_store(
                     "fence_elapsed_seconds": fence_elapsed}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
         return _not_started(getattr(error, "reason", "shadow_rebuild_unavailable"),
-                            error_type=type(error).__name__, detail=str(error))
+                            {"error_type": type(error).__name__, "detail": str(error)})
 
 
 # LLM: 先串行化恢复与清理，只删除索引命名合同内已过期且无活动连接的完整备份族。

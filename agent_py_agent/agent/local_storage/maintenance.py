@@ -158,11 +158,29 @@ class LocalStoreMaintenanceMixin:
                 return {"performed": False, "deferred_reason": "busy"}
             raise
 
+    # LLM: T8-30：参数逐个列出（架构守卫禁止 **kwargs 服务接口）；两个时长默认值取影子重建模块的常数，
+    #   None 表示用它们（模块互相引用，定义时不能直接拿那边的常数做默认值）。
     # 函数用途: 由显式维护入口重建当前库，传递本实例的原正文和事件路径。
-    def shadow_rebuild_to_incremental(self, **kwargs) -> dict:
-        from .shadow_rebuild import shadow_rebuild_local_store
+    def shadow_rebuild_to_incremental(
+        self, *, fence_window_seconds: float | None = None, backup_retention_days: float | None = None,
+        prune_first: bool = False, age_before: float | None = None, legal_hold: bool = False,
+        now: float | None = None, disk_free_fn=None, phase_hook=None,
+    ) -> dict:
+        from .shadow_rebuild import (
+            SHADOW_REBUILD_BACKUP_RETENTION_DAYS,
+            SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS,
+            shadow_rebuild_local_store,
+        )
 
-        return shadow_rebuild_local_store(self.db_path, _store=self, **kwargs)
+        return shadow_rebuild_local_store(
+            self.db_path,
+            fence_window_seconds=(SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS if fence_window_seconds is None
+                                  else fence_window_seconds),
+            backup_retention_days=(SHADOW_REBUILD_BACKUP_RETENTION_DAYS if backup_retention_days is None
+                                   else backup_retention_days),
+            prune_first=prune_first, age_before=age_before, legal_hold=legal_hold, now=now,
+            disk_free_fn=disk_free_fn, phase_hook=phase_hook, _store=self,
+        )
 
     # LLM: SQL每事务至多五千行；只按封存段尾事件检查过期，活动文件及其追加者互不干涉。
     # 函数用途: 后台推进一拍事件及段级维护，消化旧游标，不执行VACUUM。
