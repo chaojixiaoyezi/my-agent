@@ -133,12 +133,14 @@ def run_sandbox_process(argv: list[str], options: SandboxProcessOptions) -> subp
 #   取消前后都检查；二进制管道仅由通用采集器读取，不能再 communicate；DEVNULL、独立会话及 143 合同保持不变。
 #   环境沿主线统一擦洗，宿主 SecretRef 来源不进入命令；不增加新的启动或登记入口。
 #   S7-3: 在最底层单次 spawn+wait 处接入全局前台子进程准入闸门（Gateway 托管生效、同线程可重入），
-#   仅在物理退出确认（proc.poll() is not None）后释放名额；准入超时复用原 143 超时结果。
+#   仅在物理退出确认（proc.poll() is not None）后释放名额，未见退出时留探针交闸门后台确证（T7-02）；
+#   准入超时复用原 143 超时结果。
 # 函数用途: 启动一次非交互命令，受前台子进程准入约束，注册取消回收并等待终态；取消抛共用 ToolCancelled，超时仍返回 143。
 def _run_sandbox_process_once(argv: list[str], options: SandboxProcessOptions) -> subprocess.CompletedProcess:
     from ..common.subprocess_admission import (
         SubprocessAdmissionTimeout,
         global_subprocess_admission,
+        record_lease_process_exit,
     )
     from ..tooling._subprocess_env_scrub import scrub_subprocess_env
 
@@ -189,11 +191,7 @@ def _run_sandbox_process_once(argv: list[str], options: SandboxProcessOptions) -
                         state.capture.finish(0)
                     _close_process_pipes(proc)
             finally:
-                if proc is not None:
-                    poll = getattr(proc, "poll", None)
-                    lease.exit_confirmed = (poll() is not None) if callable(poll) else True
-                else:
-                    lease.exit_confirmed = True
+                record_lease_process_exit(lease, proc)
     except SubprocessAdmissionTimeout as exc:
         return _admission_timeout_result(argv, options, detail=str(exc))
 

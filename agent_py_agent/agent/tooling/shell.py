@@ -57,6 +57,7 @@ from ..common.process_spawn import SpawnPopen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
+    record_lease_process_exit,
 )
 from .background_process_launch import (
     BACKGROUND_START_SETTLE_SECONDS,
@@ -236,14 +237,18 @@ def _is_dangerous_command(command: str) -> bool:
 
 
 class CommandInterruptedError(RuntimeError):
-    """保留原命令的物理清理证据；取消不代表外部业务效果已回滚。"""
+    """保留原命令的物理清理证据；取消不代表外部业务效果已回滚。
+
+    not_started=True 只给前台子进程准入排队中的取消用：命令没有启动，没有进程需要清理（T7-09）。
+    """
 
     def __init__(self, command: str, *, termination: ProcessTerminationReceipt | None = None,
-                 pid: int = 0, birth_token: str = "") -> None:
+                 pid: int = 0, birth_token: str = "", not_started: bool = False) -> None:
         super().__init__(command)
         self.termination = termination
         self.pid = pid
         self.birth_token = birth_token
+        self.not_started = not_started
 
 
 # LLM: 仅本地进程执行器构造该异常；普通 TimeoutExpired 不含终止证明，不能降级 UNKNOWN。
@@ -2339,6 +2344,13 @@ def _run_shell_process_text(
                        '\nsearch_backoff=' + json.dumps(search_backoff, ensure_ascii=False))
         return output, False, "TOOL_TIMEOUT", facts
     except CommandInterruptedError as exc:
+        if getattr(exc, "not_started", False):
+            return (
+                "CANCELLED: 当前任务已停止；命令没有启动，无需清理。",
+                False,
+                "CANCELLED",
+                {"status": "cancelled", "cleanup_confirmed": True, "reason": "cancelled_before_launch"},
+            )
         termination = exc.termination
         confirmed = termination is not None and termination.confirmed
         return (
@@ -2356,6 +2368,14 @@ def _run_shell_process_text(
             False,
             "SANDBOX_UNAVAILABLE",
             {"status": "not_started", "reason": "sandbox_unavailable"},
+        )
+    except SubprocessAdmissionTimeout as exc:
+        # T7-09：准入排队耗尽期限时命令没有启动，不能按"可能改了文件、不要重放"的超时上报。
+        return (
+            f"TOOL_TIMEOUT: 等前台子进程名额超时（{timeout}s），命令没有启动，可稍后重试。\n{exc}",
+            False,
+            "TOOL_TIMEOUT",
+            {"status": "not_started", "reason": "admission_timeout", "timeout_seconds": timeout},
         )
     except OSError as exc:
         if getattr(tool, "executor", None) is not None:
@@ -2494,18 +2514,16 @@ def _background_session_hint(*, running: bool) -> str:
     )
 
 
+# LLM: 未见退出时留下退出探针，准入槽归还后由闸门的后台确证线程在子进程物理退出时归还名额（T7-02）。
 # 函数用途: 在前台子进程准入槽释放前根据物理回收结果记录 exit_confirmed；未启动或无 poll 替身视为已确认。
 def _record_foreground_lease_exit(lease: object, proc: object | None) -> None:
-    if proc is None:
-        lease.exit_confirmed = True
-        return
-    poll = getattr(proc, "poll", None)
-    lease.exit_confirmed = (poll() is not None) if callable(poll) else True
+    record_lease_process_exit(lease, proc)
 
 
 # LLM: 前台不继承宿主输入；两平台环境擦除准确宿主来源，权限不变；旧 tool 缺降权字段时保持原等待调用形状。
 #   S7-3: Windows 宿主流也在最底层 Popen+wait 处接入前台子进程准入闸门（仅 Gateway 托管生效），
-#   准入超时转换为既有的 subprocess.TimeoutExpired，退出前按 proc.poll() is not None 标记租约退出确证。
+#   准入超时原样抛 SubprocessAdmissionTimeout、排队中取消标 not_started，由结果层按未启动上报（T7-09）；
+#   退出前按 proc.poll() 标记租约退出确证，未见退出时留探针交闸门后台确证。
 # 函数用途: 选择平台执行路径并等待命令完成；管道和重定向由命令自身提供输入，人工交互使用 PTY 会话。
 def _run_shell_command(
     tool: ShellTool,
@@ -2547,54 +2565,47 @@ def _run_shell_command(
 
         def _check_win_cancelled() -> None:
             if is_interrupted() or cancellation_requested():
-                raise CommandInterruptedError(command)
+                raise CommandInterruptedError(command, not_started=True)
 
-        try:
-            with global_subprocess_admission().slot(
-                owner_key=owner_key,
-                kind="shell",
-                timeout_seconds=timeout,
-                check_cancelled=_check_win_cancelled,
-            ) as lease:
-                proc = None
-                try:
-                    run_timeout = timeout if lease.state != "active" else max(0.0, deadline - time.monotonic())
-                    if lease.state == "active" and timeout > 0 and run_timeout <= 0:
-                        raise subprocess.TimeoutExpired(
-                            command,
-                            timeout,
-                            output="",
-                            stderr="Subprocess admission deadline exhausted before launch",
-                        )
-                    proc = subprocess.Popen(
-                        ["powershell.exe", "-NoProfile", "-Command", command],
-                        cwd=str(target),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=_subprocess_text_env(tool.path_access_policy.owner_scope_root,
-                                                 host_credential_env_names=tool.host_credential_env_names,
-                                                     foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access),
-                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                    )
-                    return _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
-                        "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
-                    } if getattr(tool, "demote_after_seconds", 0) else {}))
-                finally:
-                    _record_foreground_lease_exit(lease, proc)
-        except SubprocessAdmissionTimeout as exc:
-            raise subprocess.TimeoutExpired(command, timeout, output="", stderr=str(exc)) from exc
+        with global_subprocess_admission().slot(
+            owner_key=owner_key,
+            kind="shell",
+            timeout_seconds=timeout,
+            check_cancelled=_check_win_cancelled,
+        ) as lease:
+            proc = None
+            try:
+                run_timeout = timeout if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                if lease.state == "active" and timeout > 0 and run_timeout <= 0:
+                    raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-Command", command],
+                    cwd=str(target),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=_subprocess_text_env(tool.path_access_policy.owner_scope_root,
+                                             host_credential_env_names=tool.host_credential_env_names,
+                                                 foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access),
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+                return _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
+                    "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
+                } if getattr(tool, "demote_after_seconds", 0) else {}))
+            finally:
+                _record_foreground_lease_exit(lease, proc)
     raise SandboxUnavailable(
         "SANDBOX_UNAVAILABLE: 当前平台无 attempt 沙箱实现（POSIX 之外仅支持 Windows 单租户宿主路径）"
     )
 
 
 # LLM: 前台只吃attempt argv；瞬时侧车失败最多裁剪重试三次，无独立pre-exec证据不重放持久挂载；缺降权字段默认禁用，共用原期限/取消/回收，不回退宿主shell。
-#   S7-3: 仅在每次单次 spawn+wait 外层申请前台子进程准入名额（不包重试循环），使用剩余期限作为准入超时，
-#   准入超时转换为既有的 subprocess.TimeoutExpired；退出前按 proc.poll() is not None 设置 exit_confirmed。
+#   S7-3: 仅在每次单次 spawn+wait 外层申请前台子进程准入名额（不包重试循环），使用剩余期限作为准入超时；
+#   准入超时原样抛 SubprocessAdmissionTimeout、排队中取消标 not_started，由结果层按未启动上报（T7-09）；
+#   退出前按 proc.poll() 设置 exit_confirmed，未见退出时留探针交闸门后台确证。
 # 函数用途: 在 attempt 沙箱内运行非交互命令并等待完成；无显式输入时得到 EOF，而不是白等宿主终端四分钟。
 def _run_attempt_sandboxed_shell_command(
     tool: ShellTool,
@@ -2629,11 +2640,12 @@ def _run_attempt_sandboxed_shell_command(
 
     def _check_shell_cancelled() -> None:
         if is_interrupted() or cancellation_requested():
-            raise CommandInterruptedError(command)
+            raise CommandInterruptedError(command, not_started=True)
 
     for attempt in range(4):
+        # 重试只发生在 bwrap 挂载准备失败（命令本身没跑、该次进程已正常退出）之后，所以这里取消时命令都没启动。
         if is_interrupted() or cancellation_requested():
-            raise CommandInterruptedError(command)
+            raise CommandInterruptedError(command, not_started=True)
         if attempt > 0 and cred_runtime is not None:
             cred_runtime.reverify()
             cred_runtime.cred_file.rewind()
@@ -2648,31 +2660,23 @@ def _run_attempt_sandboxed_shell_command(
                                      host_credential_env_names=tool.host_credential_env_names,
                                          foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access), use_shell))
         else:
-            try:
-                with global_subprocess_admission().slot(
-                    owner_key=owner_key,
-                    kind="shell",
-                    timeout_seconds=remaining,
-                    check_cancelled=_check_shell_cancelled,
-                ) as lease:
-                    proc = None
-                    try:
-                        run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
-                        if lease.state == "active" and remaining > 0 and run_timeout <= 0:
-                            raise subprocess.TimeoutExpired(
-                                command,
-                                timeout,
-                                output="",
-                                stderr="Subprocess admission deadline exhausted before launch",
-                            )
-                        proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
-                        completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
-                            "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
-                        } if getattr(tool, "demote_after_seconds", 0) else {}))
-                    finally:
-                        _record_foreground_lease_exit(lease, proc)
-            except SubprocessAdmissionTimeout as exc:
-                raise subprocess.TimeoutExpired(command, timeout, output="", stderr=str(exc)) from exc
+            with global_subprocess_admission().slot(
+                owner_key=owner_key,
+                kind="shell",
+                timeout_seconds=remaining,
+                check_cancelled=_check_shell_cancelled,
+            ) as lease:
+                proc = None
+                try:
+                    run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                    if lease.state == "active" and remaining > 0 and run_timeout <= 0:
+                        raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                    proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
+                    completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
+                        "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
+                    } if getattr(tool, "demote_after_seconds", 0) else {}))
+                finally:
+                    _record_foreground_lease_exit(lease, proc)
         if not use_shell and isinstance(exec_arg, list) and completed.returncode != 0 and not completed.stdout and attempt < 3:
             pruned = prune_transient_bwrap_sidecar_mounts(exec_arg, completed.stderr or '')
             if pruned is not None:

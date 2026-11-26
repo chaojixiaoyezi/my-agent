@@ -603,7 +603,7 @@ def test_shell_and_process_run_convert_admission_timeout_and_retain_unconfirmed_
         blocker = _start_context_thread(hold_sole_slot)
         assert holder_acquired.wait(timeout=2.0)
         try:
-            # 1) shell 前台准入超时 -> 转换为既有 TOOL_TIMEOUT 回执（无新错误码）。
+            # 1) shell 前台准入超时 -> 既有 TOOL_TIMEOUT 错误码，但按未启动上报（T7-09：命令没跑，不能报"可能改了文件"）。
             monkeypatch.setattr(
                 shell_module, "_sandbox_exec", lambda *_a, **_kw: ([sys.executable, "-c", "pass"], False)
             )
@@ -612,8 +612,9 @@ def test_shell_and_process_run_convert_admission_timeout_and_retain_unconfirmed_
             )
             assert ok is False
             assert error_code == "TOOL_TIMEOUT"
-            assert facts["status"] == "timed_out"
-            assert "TOOL_TIMEOUT" in output
+            assert facts["status"] == "not_started" and facts["reason"] == "admission_timeout"
+            assert "TOOL_TIMEOUT" in output and "不自动重放" not in output
+            assert shell_module._shell_failure_effect_outcome("echo blocked", ok, error_code, output, facts) == "not_started"
 
             # 2) shell 排队期间取消 -> 抛出 CommandInterruptedError -> CANCELLED。
             token = CancellationToken()
@@ -624,6 +625,7 @@ def test_shell_and_process_run_convert_admission_timeout_and_retain_unconfirmed_
                 )
             assert ok_cancel is False and code_cancel == "CANCELLED"
             assert facts_cancel["status"] == "cancelled"
+            assert facts_cancel["cleanup_confirmed"] is True and facts_cancel["reason"] == "cancelled_before_launch"
 
             # 3) attempt/process_run 准入超时 -> 转换为既有 returncode=143 超时 CompletedProcess。
             sandbox_res = process_run._run_sandbox_process_once(
@@ -671,7 +673,7 @@ def test_shell_and_process_run_convert_admission_timeout_and_retain_unconfirmed_
         assert gate_sbx.snapshot()["active"] == 0
         assert gate_sbx.snapshot()["unconfirmed"] == 1
 
-        # 6) Windows 前台 Popen 路径同样接入准入闸门，超时转为 subprocess.TimeoutExpired。
+        # 6) Windows 前台 Popen 路径同样接入准入闸门，准入超时原样抛 SubprocessAdmissionTimeout（结果层按未启动上报）。
         gate_win = reset_global_subprocess_admission_for_tests(capacity=1)
         win_held = threading.Event()
         win_release = threading.Event()
@@ -686,7 +688,7 @@ def test_shell_and_process_run_convert_admission_timeout_and_retain_unconfirmed_
         assert win_held.wait(timeout=2.0)
         try:
             monkeypatch.setattr(shell_module.os, "name", "nt")
-            with pytest.raises(subprocess.TimeoutExpired):
+            with pytest.raises(SubprocessAdmissionTimeout):
                 shell_module._run_shell_command(tool, "echo win", workspace, 0, None, None, None)
         finally:
             win_release.set()

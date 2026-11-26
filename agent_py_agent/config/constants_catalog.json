@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1952,
+  "count": 1953,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3930,6 +3930,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "子进程准入排队时单次条件变量等待的时间片上限（秒），用于定期轮询取消回调并刷新公平份额饥饿登记。"
+    },
+    {
+      "name": "SUBPROCESS_LATE_EXIT_POLL_SECONDS",
+      "file": "agent_py_agent/agent/common/subprocess_admission.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "未确认退出的保留名额由后台确证线程按此间隔（秒）逐个探测子进程是否已物理退出，探到即归还名额。"
     },
     {
       "name": "_CHUNK_BYTES",

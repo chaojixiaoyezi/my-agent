@@ -48,6 +48,12 @@ class ContentionFairShare:
             del starved[next(iter(starved))]
         starved[owner] = now + OWNER_STARVED_HOLD_SECONDS
 
+    # LLM: 只在调用方确知该 owner 已没有在等的请求时调用（前台子进程准入的最后一个等待者超时或取消离开）；
+    #   饥饿记录只为"还会回来领名额"的 owner 保留，人走了还留着会在保留期内白白挡住空闲名额。
+    # 函数用途: 撤销一个 owner 的饥饿登记。
+    def forget(self, owner: object) -> None:
+        self._starved.pop(owner, None)
+
     # LLM: 工作保守：有其他饥饿 owner、本 owner 已达保障份额、且空闲名额不多于其他饥饿 owner 数时才拒绝；
     #   空闲足够时照常借用，低于保障份额的 owner 从不因此被拒。放行的 owner 移出饥饿表。
     # 函数用途: 判定一次未超容量的新准入能否放行。

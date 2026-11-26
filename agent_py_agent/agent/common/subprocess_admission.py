@@ -2,11 +2,15 @@ from __future__ import annotations
 
 # LLM: S7-3 前台工具子进程准入闸门：只在 Gateway 托管作用域（capacity_profile.is_gateway_hosted()）内生效，
 #   纯 CLI 进程立即放行返回未记账租约（<kind>:unhosted），不改变 CLI 行为。同线程已持跟踪租约时二次申请返回
-#   嵌套空操作租约（<kind>:nested），避免 shell -> sandbox 自死锁。排队使用 threading.Condition 配合有界时间片，
+#   嵌套租约（<kind>:nested），借用外层名额，避免 shell -> sandbox 自死锁；嵌套只按线程身份判定，所以只能在
+#   同步、不让出线程的单线程区段内持有租约（T6-22）。排队使用 threading.Condition 配合有界时间片，
 #   轮询取消回调并每次唤醒刷新 ContentionFairShare 饥饿登记（防止 30 秒过期）；释放仅在确认子进程已物理退出后
-#   才归还名额，未确认退出保留名额直到 confirm_late_exit() 归还。不导入 gateway_parts。
+#   才归还名额。未确认退出时保留名额：调用方留下退出探针的，由后台确证线程在子进程物理退出后归还（T7-02）；
+#   确证先于释放到达也不丢（T6-01）；嵌套租约未确认退出时单独保留一个名额（T6-12）。不导入 gateway_parts。
 # 模块用途: 提供按容量画像派生的前台子进程并发准入、owner 公平排队与退出确证名额管理。
+import contextvars
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -20,6 +24,8 @@ from .owner_fair_share import ContentionFairShare
 SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS = 0.1
 # 子进程准入健康快照按活跃占用排序最多展示的 owner 数量上限。
 SUBPROCESS_ADMISSION_SNAPSHOT_TOP_OWNERS_COUNT = 8
+# 未确认退出的保留名额由后台确证线程按此间隔（秒）逐个探测子进程是否已物理退出，探到即归还名额。
+SUBPROCESS_LATE_EXIT_POLL_SECONDS = 1.0
 
 # 模块日志记录器，仅用于未确认退出名额保留告警。
 _logger = logging.getLogger(__name__)
@@ -34,8 +40,9 @@ class SubprocessAdmissionTimeout(TimeoutError):
     pass
 
 
-# LLM: 轻量 slots 凭据，仅保存 owner/类别/状态与退出确证标志，绝不持有 Popen、Agent 或请求对象引用。
-# 类用途: 表示一次子进程准入租约（已跟踪、未托管旁路或同线程嵌套空操作）。
+# LLM: 轻量 slots 凭据，只保存 owner/类别/状态与退出确证事实，不持有 Agent 或请求对象引用。exit_probe 只在子进程
+#   退出未确认时由调用方留下（通常是绑定 Popen.poll 的闭包），名额归还时清空，不会长期钉住 Popen。
+# 类用途: 表示一次子进程准入租约（已跟踪、未托管旁路或同线程嵌套）。
 class SubprocessLease:
     __slots__ = (
         "owner_key",
@@ -43,6 +50,8 @@ class SubprocessLease:
         "acquired_at",
         "state",
         "exit_confirmed",
+        "exit_probe",
+        "_exit_seen",
         "_tracked",
         "_thread_id",
         "_gate_id",
@@ -65,6 +74,8 @@ class SubprocessLease:
         self.acquired_at = acquired_at
         self.state = state
         self.exit_confirmed = True
+        self.exit_probe: Callable[[], bool] | None = None
+        self._exit_seen = False
         self._tracked = tracked
         self._thread_id = thread_id
         self._gate_id = gate_id
@@ -74,6 +85,19 @@ class SubprocessLease:
 def _normalize_kind(kind: str) -> str:
     text = str(kind or "tool").strip()
     return text or "tool"
+
+
+# LLM: 前台调用方在 slot 退出前调用：没有启动子进程（proc 为空）或替身没有 poll 视为已确认；poll 未见退出时留下
+#   退出探针，slot 归还时交给后台确证线程，子进程物理退出后自动归还名额，不再永久占着（T7-02）。
+# 函数用途: 按子进程物理回收结果标记租约的退出确证事实与后续探针。
+def record_lease_process_exit(lease: SubprocessLease, proc: object | None) -> None:
+    poll = getattr(proc, "poll", None) if proc is not None else None
+    if not callable(poll):
+        lease.exit_confirmed = True
+        lease.exit_probe = None
+        return
+    lease.exit_confirmed = poll() is not None
+    lease.exit_probe = None if lease.exit_confirmed else (lambda: poll() is not None)
 
 
 # LLM: 容量解析顺序：显式 capacity > capacity_provider() > 活跃容量画像 derived_subprocess_concurrency() >
@@ -98,7 +122,10 @@ class SubprocessAdmissionGate:
         self._unconfirmed = 0
         self._by_owner_active: dict[str, int] = {}
         self._by_owner_occupied: dict[str, int] = {}
+        self._by_owner_waiting: dict[str, int] = {}
         self._thread_active: dict[int, int] = {}
+        self._late_exit: dict[int, SubprocessLease] = {}
+        self._reaper_running = False
 
     # 函数用途: 按优先级解析当前生效的子进程并发容量上限（至少为 1）。
     def _resolve_capacity(self) -> int:
@@ -122,8 +149,10 @@ class SubprocessAdmissionGate:
         else:
             mapping.pop(key, None)
 
-    # LLM: 未托管直接返回未跟踪租约；同线程已持跟踪租约时返回嵌套空操作租约；排队时按有界时间片等待，
-    #   锁外轮询 check_cancelled，每次醒来刷新 ContentionFairShare.note_full，超时抛 SubprocessAdmissionTimeout。
+    # LLM: 未托管直接返回未跟踪租约；同线程已持跟踪租约时返回嵌套租约；排队时按有界时间片等待，
+    #   锁外轮询 check_cancelled，每次被挡刷新 ContentionFairShare.note_full，超时抛 SubprocessAdmissionTimeout。
+    #   T6-16：排队后每轮先核期限，过期的请求不再领取刚空出的名额；T6-11：期限已到不再登记饥饿，owner 最后一个
+    #   等待者未获准入就离开（超时或取消）时撤掉它的饥饿登记并唤醒其他等待者，不让幽灵饥饿记录挡住空闲名额。
     # 函数用途: 为指定 owner 申请一个子进程准入租约，受容量与公平份额约束。
     def acquire(
         self,
@@ -180,6 +209,9 @@ class SubprocessAdmissionGate:
                 try:
                     while True:
                         now = time.monotonic()
+                        if queued and deadline is not None and now >= deadline:
+                            timed_out_info = (self._active, self._unconfirmed, self._waiting)
+                            break
                         total = self._active + self._unconfirmed
                         owner_occupied = self._by_owner_occupied.get(owner, 0)
                         holders = len(self._by_owner_occupied)
@@ -199,9 +231,6 @@ class SubprocessAdmissionGate:
                             )
                             break
 
-                        # 每次被挡或唤醒都刷新饥饿登记，防止等待超过 30 秒后公平保护过期。
-                        self._fair.note_full(owner, owner_occupied, holders, now)
-
                         if deadline is not None:
                             remaining = deadline - now
                             if remaining <= 0:
@@ -211,9 +240,13 @@ class SubprocessAdmissionGate:
                         else:
                             wait_slice = SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS
 
+                        # 每次被挡都刷新饥饿登记，防止等待超过 30 秒后公平保护过期。
+                        self._fair.note_full(owner, owner_occupied, holders, now)
+
                         if not queued:
                             queued = True
                             self._waiting += 1
+                            self._by_owner_waiting[owner] = self._by_owner_waiting.get(owner, 0) + 1
                             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:queued")
 
                         self._cond.wait(timeout=wait_slice)
@@ -234,6 +267,10 @@ class SubprocessAdmissionGate:
                 finally:
                     if queued:
                         self._waiting = max(0, self._waiting - 1)
+                        self._decrement_map_locked(self._by_owner_waiting, owner)
+                        if admitted_lease is None and owner not in self._by_owner_waiting:
+                            self._fair.forget(owner)
+                            self._cond.notify_all()
 
         if nested_lease is not None:
             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:nested")
@@ -254,31 +291,57 @@ class SubprocessAdmissionGate:
         health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(max(0.0, admitted_lease.acquired_at - started), kind_label)
         return admitted_lease
 
-    # LLM: 幂等释放；仅当 exit_confirmed=True 才归还名额并唤醒等待者；exit_confirmed=False 时转为
-    #   unconfirmed_retained 保留名额但解除线程嵌套占位，计一次 <kind>:exit_unconfirmed 并记一次告警。
+    # LLM: 幂等释放。已确认退出（参数或先到的 confirm_late_exit 事实）才归还名额并唤醒等待者；未确认时转为
+    #   unconfirmed_retained 保留名额但解除线程嵌套占位，计一次 <kind>:exit_unconfirmed 并记一次告警，留了探针的
+    #   交给后台确证线程。嵌套租约本不占名额：确认退出即结束；未确认时为它的子进程单独保留一个名额（可暂超容量，
+    #   只会让新准入多等），不让外层归还时把仍活着的内层子进程一并放掉（T6-12）。
     # 函数用途: 归还子进程准入租约；未确认子进程物理退出时保留名额直到后续确证。
-    def release(self, lease: SubprocessLease, *, exit_confirmed: bool = True) -> None:
-        if not isinstance(lease, SubprocessLease) or not lease._tracked:
+    def release(
+        self,
+        lease: SubprocessLease,
+        *,
+        exit_confirmed: bool = True,
+        exit_probe: Callable[[], bool] | None = None,
+    ) -> None:
+        if not isinstance(lease, SubprocessLease) or lease.state not in ("active", "nested"):
             return
         if lease._gate_id != id(self):
             raise ValueError("lease does not belong to this SubprocessAdmissionGate")
         warn_counts: tuple[int, int] | None = None
+        start_reaper = False
         with self._cond:
-            if lease.state != "active":
-                return
-            self._decrement_map_locked(self._thread_active, lease._thread_id)
-            self._active = max(0, self._active - 1)
-            self._decrement_map_locked(self._by_owner_active, lease.owner_key)
-            if exit_confirmed:
-                lease.exit_confirmed = True
-                lease.state = "released"
-                self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
-                self._cond.notify_all()
+            if lease.state == "active":
+                self._decrement_map_locked(self._thread_active, lease._thread_id)
+                self._active = max(0, self._active - 1)
+                self._decrement_map_locked(self._by_owner_active, lease.owner_key)
+                if exit_confirmed or lease._exit_seen:
+                    lease.exit_confirmed = True
+                    lease.exit_probe = None
+                    lease.state = "released"
+                    self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
+                    self._cond.notify_all()
+                    return
+            elif lease.state == "nested":
+                if exit_confirmed or lease._exit_seen:
+                    lease.exit_confirmed = True
+                    lease.exit_probe = None
+                    lease.state = "released"
+                    return
+                self._by_owner_occupied[lease.owner_key] = self._by_owner_occupied.get(lease.owner_key, 0) + 1
+                lease._tracked = True
             else:
-                lease.exit_confirmed = False
-                lease.state = "unconfirmed_retained"
-                self._unconfirmed += 1
-                warn_counts = (self._active, self._unconfirmed)
+                return
+            lease.exit_confirmed = False
+            lease.state = "unconfirmed_retained"
+            self._unconfirmed += 1
+            warn_counts = (self._active, self._unconfirmed)
+            lease.exit_probe = exit_probe
+            if exit_probe is not None:
+                self._late_exit[id(lease)] = lease
+                if not self._reaper_running:
+                    self._reaper_running = start_reaper = True
+        if start_reaper:
+            self._start_late_exit_reaper()
         if warn_counts is not None:
             active_now, unconfirmed_now = warn_counts
             health_metrics.SUBPROCESS_ADMISSION.add(f"{lease.kind}:exit_unconfirmed")
@@ -290,22 +353,62 @@ class SubprocessAdmissionGate:
                 unconfirmed_now,
             )
 
-    # 函数用途: 在事后确认原未确认退出的子进程已物理结束时，归还被保留的准入名额（幂等）。
+    # LLM: 幂等。保留中的租约归还名额并移出确证清单；仍在用的租约（active / nested）只记下"已退出"这一单调事实，
+    #   随后的 release 据此直接归还，确证先于释放到达也不会让名额永久保留（T6-01）。
+    # 函数用途: 在事后确认子进程已物理结束时，归还被保留的准入名额。
     def confirm_late_exit(self, lease: SubprocessLease) -> None:
-        if not isinstance(lease, SubprocessLease) or not lease._tracked:
+        if not isinstance(lease, SubprocessLease) or lease.state == "unhosted":
             return
         if lease._gate_id != id(self):
             raise ValueError("lease does not belong to this SubprocessAdmissionGate")
         with self._cond:
+            if lease.state in ("active", "nested"):
+                lease._exit_seen = True
+                return
             if lease.state != "unconfirmed_retained":
                 return
             lease.exit_confirmed = True
+            lease.exit_probe = None
             lease.state = "released"
+            self._late_exit.pop(id(lease), None)
             self._unconfirmed = max(0, self._unconfirmed - 1)
             self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
             self._cond.notify_all()
+        health_metrics.SUBPROCESS_ADMISSION.add(f"{lease.kind}:late_exit_confirmed")
 
-    # 函数用途: 作为上下文管理器申请并在退出时按 lease.exit_confirmed 归还子进程准入租约。
+    # LLM: 确证线程在空白 contextvars 上下文里启动（不继承调用方的凭据/脱敏绑定）。起不来时撤回运行标记，下次登记
+    #   再试；名额照旧保留（宁可少放，不能放掉仍活着的子进程），不让 release 在 finally 里抛出盖住原异常。
+    # 函数用途: 启动未确认退出租约的后台确证线程。
+    def _start_late_exit_reaper(self) -> None:
+        thread = threading.Thread(target=self._late_exit_reaper, name="subprocess-late-exit", daemon=True)
+        try:
+            contextvars.Context().run(thread.start)
+        except Exception as error:  # noqa: BLE001 线程起不来只影响及时归还，不影响正确性
+            with self._cond:
+                self._reaper_running = False
+            _logger.warning("subprocess late-exit reaper did not start: %s", error)
+
+    # LLM: 每轮锁内复制清单、锁外逐个探测（Popen.poll 会做 waitpid），探到退出即 confirm_late_exit；清单为空时在锁内
+    #   撤掉运行标记后退出，与新登记不会错过。探针抛异常按"仍未确认"处理，名额继续保留。清单不超过保留名额数。
+    # 函数用途: 轮询未确认退出的保留租约，子进程物理退出后归还名额。
+    def _late_exit_reaper(self) -> None:
+        while True:
+            with self._cond:
+                leases = list(self._late_exit.values())
+                if not leases:
+                    self._reaper_running = False
+                    return
+            for lease in leases:
+                probe = lease.exit_probe
+                try:
+                    exited = probe is not None and bool(probe())
+                except Exception:  # noqa: BLE001 探不到不等于已退出
+                    exited = False
+                if exited:
+                    self.confirm_late_exit(lease)
+            time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS)
+
+    # 函数用途: 作为上下文管理器申请并在退出时按 lease.exit_confirmed / exit_probe 归还子进程准入租约。
     @contextmanager
     def slot(
         self,
@@ -324,7 +427,7 @@ class SubprocessAdmissionGate:
         try:
             yield lease
         finally:
-            self.release(lease, exit_confirmed=bool(lease.exit_confirmed))
+            self.release(lease, exit_confirmed=bool(lease.exit_confirmed), exit_probe=lease.exit_probe)
 
     # LLM: 供 /status health 提供者读取；短锁内只复制计数与活跃映射，排序和截断 Top-N 在锁外完成，无 I/O。
     # 函数用途: 返回准入闸门当前容量、活跃数、排队数、未确认退出保留数及有界 Top-N owner 占用快照。
@@ -371,3 +474,16 @@ def reset_global_subprocess_admission_for_tests(*, capacity: int | None = None) 
         _global_gate = gate
         health_metrics.register_health_provider("subprocess_admission", "gate", gate.snapshot)
     return gate
+
+
+# LLM: fork 出的子进程不继承父进程的计数、等待者与确证线程（线程在子进程里不存在）；单例锁可能正被父进程别的线程
+#   持有，一并换新（T7-08）。子进程第一次用闸门时重新创建并重新登记健康提供者。
+# 函数用途: 在 fork 出的子进程里丢弃继承的全局闸门与其初始化锁。
+def _reset_global_gate_after_fork() -> None:
+    global _global_gate, _global_gate_lock
+    _global_gate = None
+    _global_gate_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_global_gate_after_fork)
