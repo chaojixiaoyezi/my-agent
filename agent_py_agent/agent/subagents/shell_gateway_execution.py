@@ -20,6 +20,12 @@ from pathlib import Path
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
+from ..common.managed_owner_generation import current_managed_owner_generation
+from ..common.subprocess_admission import (
+    SubprocessAdmissionTimeout,
+    global_subprocess_admission,
+    record_lease_process_exit,
+)
 from ..tooling.process_pipe_pump import ProcessPipePump
 from ..tooling.process_registry import (
     capture_owned_process_birth,
@@ -101,7 +107,31 @@ def execute_shell_command(
     return _execution_result_from_capture(result, capture, output_dir, start)
 
 
+# 类用途: 受控命令排队等准入名额期间收到取消（命令尚未启动）。
+class _AdmissionCancelled(Exception):
+    pass
+
+
+# 函数用途: 排队等准入名额时轮询取消；已请求取消就抛出，命令不再启动。
+def _raise_if_admission_cancelled() -> None:
+    if cancellation_requested():
+        raise _AdmissionCancelled()
+
+
+# 函数用途: 取受控命令准入的 owner 公平份额键：优先受管用户，其次本次工作区根，再次工作目录。
+def _admission_owner_key(decision: ShellGatewayDecision) -> str:
+    generation = current_managed_owner_generation()
+    if generation is not None and generation.user_id:
+        return str(generation.user_id)
+    audit = getattr(decision, "audit", None)
+    workspace = audit.get("workspace_root") if isinstance(audit, dict) else None
+    return str(workspace or decision.cwd or "local/main")
+
+
 # LLM: stdin 显式关闭且环境走唯一凭据擦洗；宿主来源不能从 decision.audit 或模型 params 反推。
+#   T7-03: spawn+采集+回收整段持有前台子进程准入名额（仅 Gateway 托管生效，CLI 立即放行且期限不变），
+#   排队时间计入同一墙钟期限；准入超时原样抛 SubprocessAdmissionTimeout，由调用方按未启动的异常记录，
+#   排队中取消交回未启动的 cancelled；回收后按 process.poll() 确认退出再归还名额。
 # 函数用途: 启动一个非交互受控进程，收集限额输出并在取消或超时时回收，避免读取宿主键盘输入。
 def _run_subprocess_with_budget(
     decision: ShellGatewayDecision,
@@ -113,22 +143,37 @@ def _run_subprocess_with_budget(
     from ..tooling._subprocess_env_scrub import scrub_subprocess_env
 
     deadline = time.monotonic() + max(0, timeout_seconds)
-    process = subprocess.Popen(
-        decision.argv,
-        cwd=decision.cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=False,
-        env=scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names),
-        start_new_session=os.name != "nt",
-        creationflags=(
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if os.name == "nt"
-            else 0
-        ),
-    )
-    return capture_process_until(process, stdout_limit, stderr_limit, deadline=deadline)
+    try:
+        with global_subprocess_admission().slot(
+            owner_key=_admission_owner_key(decision),
+            kind="controlled_exec",
+            timeout_seconds=max(0, timeout_seconds),
+            check_cancelled=_raise_if_admission_cancelled,
+        ) as lease:
+            process = None
+            try:
+                if lease.state == "active" and timeout_seconds > 0 and deadline <= time.monotonic():
+                    raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                process = subprocess.Popen(
+                    decision.argv,
+                    cwd=decision.cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=False,
+                    env=scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names),
+                    start_new_session=os.name != "nt",
+                    creationflags=(
+                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        if os.name == "nt"
+                        else 0
+                    ),
+                )
+                return capture_process_until(process, stdout_limit, stderr_limit, deadline=deadline)
+            finally:
+                record_lease_process_exit(lease, process)
+    except _AdmissionCancelled:
+        return _ExecutionCapture(exit_code=None, cancelled=True, started=False)
 
 
 def capture_process_until(

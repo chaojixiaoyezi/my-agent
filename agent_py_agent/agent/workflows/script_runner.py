@@ -57,6 +57,11 @@ from ..common.nofollow_fs import (
     read_text_beneath,
     write_text_atomic_beneath,
 )
+from ..common.subprocess_admission import (
+    SubprocessAdmissionTimeout,
+    global_subprocess_admission,
+    record_lease_process_exit,
+)
 from ..path_access_policy import (
     HostSandboxPaths,
     owner_home_containing,
@@ -835,7 +840,16 @@ def _cleanup_process(process):
     return {}
 
 
+# 函数用途: 取脚本进程准入的 owner 公平份额键：用 run_script 记下的 owner 根，直接调用时退回脚本目录。
+def _script_admission_owner_key(capture, folder) -> str:
+    owner = capture.get('admission_owner') if isinstance(capture, dict) else None
+    return str(owner or folder)
+
+
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
+#   T7-03: spawn+轮询+进程组回收整段持有前台子进程准入名额（仅 Gateway 托管生效，CLI 立即放行且期限不变），
+#   排队时间计入脚本期限；排队耗尽期限按未启动的 SCRIPT_TIMEOUT 交回，排队中取消照常抛 ToolCancelled（未启动）；
+#   回收后按 process.poll() 确认退出再归还名额。
 # 函数用途: 真正启动脚本并返回退出码、输出及超时或输出超限标记。
 def _execute(command, folder, environment, input_json, timeout, capture, *, cred_file=None, cred_redaction=None):
     # 连同数据源/守卫/继承环境与 argv 一起检查；不能截断环境或误报进程已启动。
@@ -856,37 +870,56 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
         stdin.write(input_json.encode('utf-8'))
         stdin.seek(0)
         raise_if_cancelled()
-        launching = time.monotonic()
-        process = subprocess.Popen(
-            spawn_cmd,
-            cwd=folder,
-            env=environment,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=os.name == 'posix',
-            **({'pass_fds': pass_fds} if pass_fds else {}),
-        )
-        running = time.monotonic()
-        capture['started'] = True
-        capture['phase'] = 'started'
-        capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
-        deadline, error = time.monotonic() + timeout, ''
+        admission_deadline = time.monotonic() + timeout
         try:
-            while process.poll() is None:
-                raise_if_cancelled()
-                if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
-                    error = 'SCRIPT_OUTPUT_LIMIT'
-                    break
-                if time.monotonic() >= deadline:
-                    error = 'SCRIPT_TIMEOUT'
-                    break
-                time.sleep(0.01)
-        finally:
-            capture['error_code'] = error
-            cleanup = _cleanup_process(process)
-            capture.update(cleanup_error=cleanup, exit_code=process.returncode)
-            capture['timings']['execution_ms'] += (time.monotonic() - running) * 1000
+            with global_subprocess_admission().slot(
+                owner_key=_script_admission_owner_key(capture, folder),
+                kind='script',
+                timeout_seconds=timeout,
+                check_cancelled=raise_if_cancelled,
+            ) as lease:
+                process = None
+                try:
+                    run_timeout = timeout if lease.state != 'active' else max(0.0, admission_deadline - time.monotonic())
+                    if lease.state == 'active' and timeout > 0 and run_timeout <= 0:
+                        raise SubprocessAdmissionTimeout('Subprocess admission deadline exhausted before launch')
+                    launching = time.monotonic()
+                    process = subprocess.Popen(
+                        spawn_cmd,
+                        cwd=folder,
+                        env=environment,
+                        stdin=stdin,
+                        stdout=stdout,
+                        stderr=stderr,
+                        start_new_session=os.name == 'posix',
+                        **({'pass_fds': pass_fds} if pass_fds else {}),
+                    )
+                    running = time.monotonic()
+                    capture['started'] = True
+                    capture['phase'] = 'started'
+                    capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
+                    deadline, error = time.monotonic() + run_timeout, ''
+                    try:
+                        while process.poll() is None:
+                            raise_if_cancelled()
+                            if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
+                                error = 'SCRIPT_OUTPUT_LIMIT'
+                                break
+                            if time.monotonic() >= deadline:
+                                error = 'SCRIPT_TIMEOUT'
+                                break
+                            time.sleep(0.01)
+                    finally:
+                        capture['error_code'] = error
+                        cleanup = _cleanup_process(process)
+                        capture.update(cleanup_error=cleanup, exit_code=process.returncode)
+                        capture['timings']['execution_ms'] += (time.monotonic() - running) * 1000
+                finally:
+                    record_lease_process_exit(lease, process)
+        except SubprocessAdmissionTimeout as exc:
+            # 排队等名额就耗尽了期限：进程没有启动，按未启动的超时交回（started 保持未置位）。
+            capture['error_code'] = 'SCRIPT_TIMEOUT'
+            return None, '', f'timeout waiting for subprocess admission ({exc})', 'SCRIPT_TIMEOUT', {}
         if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
@@ -1501,6 +1534,8 @@ class ScriptRunner:
         started_at, timer = time.time(), time.monotonic()
         metadata, sources, output, stdout, stderr, error, exit_code = {}, {}, {}, '', '', '', None
         cleanup, capture, execution_error = {}, {'phase': 'preflight', 'timings': dict.fromkeys(_TIMING_FIELDS, 0.0)}, {}
+        # 脚本进程与同一 owner 的 shell 命令按同一 owner 根分享准入名额。
+        capture['admission_owner'] = str(self.owner_scope_root or self.owner_home)
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
         cancelled: ToolCancelled | None = None

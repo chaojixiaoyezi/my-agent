@@ -927,23 +927,35 @@ def _macos_credential_fd_rules(spec: AttemptSandboxSpec) -> list[str]:
     ]
 
 
+# LLM: 携卡沙箱与普通沙箱同口径接入前台子进程准入（T7-03）：每次单次 spawn+wait 外层申请名额（不包重试循环），
+#   owner 键与准入超时的 143 结果都复用 process_run 的同一实现；排队耗掉的时间计入同一总期限，
+#   仅在物理退出确认后归还名额，未见退出时留探针交闸门后台确证。
+# 函数用途: 在携卡沙箱内运行非交互命令，受前台子进程准入约束；可识别的侧车竞态在同一期限内重试。
 def _run_credentialed_sandbox_process(
     argv: list[str],
     options: SandboxProcessOptions,
     credential_file: ChildCredentialFile,
 ) -> subprocess.CompletedProcess:
     from ..common.cancellation import register_cancellation_callback
+    from ..common.subprocess_admission import (
+        SubprocessAdmissionTimeout,
+        global_subprocess_admission,
+        record_lease_process_exit,
+    )
     from ..tooling._subprocess_env_scrub import scrub_subprocess_env
     from ..tooling.process_output_capture import ProcessOutputCapture
     from ..tooling.sandbox import prune_transient_bwrap_sidecar_mounts
     from .process_run import (
+        _admission_timeout_result,
         _close_process_pipes,
         _drain_stopped_process,
         _ProcessRun,
+        _sandbox_admission_owner_key,
         _wait_for_process,
     )
 
     deadline = time.monotonic() + max(0.0, options.timeout)
+    owner_key = _sandbox_admission_owner_key(options)
     current_argv = argv
     result = None
     for attempt in range(4):
@@ -953,38 +965,54 @@ def _run_credentialed_sandbox_process(
             return result
         if attempt > 0:
             credential_file.rewind()
-        spawn_argv, landlock_fds = adopt_prebuilt_landlock_ruleset(current_argv)
-        child_env = scrub_subprocess_env(
-            dict(os.environ),
-            host_credential_env_names=options.host_credential_env_names,
-        )
-        child_env["MY_AGENT_CREDENTIAL_FILE"] = str(credential_file.env_path)
-        pass_fds = tuple(dict.fromkeys((*landlock_fds, int(credential_file.read_fd))))
-        proc = subprocess.Popen(
-            spawn_argv,
-            cwd=options.cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if options.capture_output else None,
-            stderr=subprocess.PIPE if options.capture_output else None,
-            start_new_session=True,
-            env=child_env,
-            pass_fds=pass_fds,
-        )
-        state = _ProcessRun(proc, options.grace_seconds)
         try:
-            if options.capture_output:
-                state.capture = ProcessOutputCapture(proc)
-            with register_cancellation_callback(state.stop):
-                result = _wait_for_process(state, argv, remaining)
-        except BaseException:
-            state.stop()
-            _drain_stopped_process(state)
-            raise
-        finally:
-            state.close()
-            if state.capture is not None:
-                state.capture.finish(0)
-            _close_process_pipes(proc)
+            with global_subprocess_admission().slot(
+                owner_key=owner_key,
+                kind="sandbox",
+                timeout_seconds=remaining,
+                check_cancelled=raise_if_cancelled,
+            ) as lease:
+                proc: subprocess.Popen | None = None
+                try:
+                    run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                    if lease.state == "active" and remaining > 0 and run_timeout <= 0:
+                        return _admission_timeout_result(argv, options)
+                    spawn_argv, landlock_fds = adopt_prebuilt_landlock_ruleset(current_argv)
+                    child_env = scrub_subprocess_env(
+                        dict(os.environ),
+                        host_credential_env_names=options.host_credential_env_names,
+                    )
+                    child_env["MY_AGENT_CREDENTIAL_FILE"] = str(credential_file.env_path)
+                    pass_fds = tuple(dict.fromkeys((*landlock_fds, int(credential_file.read_fd))))
+                    proc = subprocess.Popen(
+                        spawn_argv,
+                        cwd=options.cwd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE if options.capture_output else None,
+                        stderr=subprocess.PIPE if options.capture_output else None,
+                        start_new_session=True,
+                        env=child_env,
+                        pass_fds=pass_fds,
+                    )
+                    state = _ProcessRun(proc, options.grace_seconds)
+                    try:
+                        if options.capture_output:
+                            state.capture = ProcessOutputCapture(proc)
+                        with register_cancellation_callback(state.stop):
+                            result = _wait_for_process(state, argv, run_timeout)
+                    except BaseException:
+                        state.stop()
+                        _drain_stopped_process(state)
+                        raise
+                    finally:
+                        state.close()
+                        if state.capture is not None:
+                            state.capture.finish(0)
+                        _close_process_pipes(proc)
+                finally:
+                    record_lease_process_exit(lease, proc)
+        except SubprocessAdmissionTimeout as exc:
+            return _admission_timeout_result(argv, options, detail=str(exc))
         result.args = argv
         if options.capture_output and result.returncode not in (0, 143) and not result.stdout and attempt < 3:
             pruned = prune_transient_bwrap_sidecar_mounts(current_argv, result.stderr or "")
