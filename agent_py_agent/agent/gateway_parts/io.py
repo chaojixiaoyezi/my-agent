@@ -94,6 +94,8 @@ class GatewayJsonReadReport:
     #   按“可重试的锁失败”处理；不读它、只看 load_error 的调用方行为保持原样。
     lock_busy: bool = False
     durability_pending: bool = False
+    # LLM: B5A：读取因暂时性故障失败（见 _transient_read_failure）时置位，稍后重读可能成功；load_error 照常给出。
+    transient: bool = False
 
 
 # LLM: Gateway 指纹包含 owner、会话、提示、任务及不可变媒体引用等执行选项，不含可变租约/状态/投影；以调用方文件名 ID 覆盖正文别名，修改须联查幂等入队。
@@ -306,6 +308,18 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     )
 
 
+# 读原件时可视为暂时故障、下次重读可能成功的 errno：I/O 抖动、被打断、忙、内存或描述符耗尽、超时；其余读错误按确定失败处理。
+_TRANSIENT_READ_ERRNOS = frozenset({errno.EIO, errno.EINTR, errno.EAGAIN, errno.EBUSY, errno.ENOMEM,
+                                    errno.ENFILE, errno.EMFILE, errno.ETIMEDOUT, errno.ENOBUFS})
+
+
+# LLM: B5A：暂时性只认上面的 errno 与无跟随读取的原子替换竞争（写者正在替换这份原件）；正文损坏、权限、路径校验失败都不是。
+# 函数用途: 判断一次原件读取失败是否为暂时性（稍后重读可能成功）。
+def _transient_read_failure(exc: BaseException) -> bool:
+    return (getattr(exc, "errno", None) in _TRANSIENT_READ_ERRNOS
+            or (isinstance(exc, nofollow_fs.NoFollowPathError) and exc.transient_open_race))
+
+
 # LLM: 展示/刷新专用无锁读：一次二进制读完再解析，不取锁、不建 .lock 旁车、热文件缺失时归档只读查询（no_repair），
 #   不回填、不重建。只用于写者一律原子替换的记录（读到旧版或新版，不会半截）；解析失败带 load_error 返回，
 #   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
@@ -325,14 +339,16 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
     except FileNotFoundError:
         raw = None
     except (OSError, ValueError) as exc:
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                     transient=_transient_read_failure(exc))
     if raw is None:
         try:
             raw = lookup_gateway_receipt_bytes(path, no_repair=True)
         except BlockingIOError as exc:
             return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
         except (OSError, ValueError, DataCorruptionError) as exc:
-            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                         transient=_transient_read_failure(exc))
         if raw is None:
             return GatewayJsonReadReport({})
     try:

@@ -387,6 +387,7 @@ def test_sealed_stop_expiry_recovers_before_new_turn(steer_dispatch, monkeypatch
         assert state.dispatch() == 0
     assert read_gateway_terminal_envelope_report(path).payload == committed
     assert not (state.paths.inbox / path.name).exists()
+    assert not _active_member(state.paths, path.name)
     assert inputs.read_gateway_input_receipt(state.paths, queued.request_id).state == 'terminal_unknown'
     next_turn = _prepared_input(state.paths, 'new-turn')
     assert state.dispatch() == 1
@@ -395,3 +396,20 @@ def test_sealed_stop_expiry_recovers_before_new_turn(steer_dispatch, monkeypatch
     assert read_gateway_terminal_envelope_report(path).payload == committed
     assert read_gateway_terminal_envelope_report(state.paths.terminal / f'{target.request_id}.json',
                                                 include_sealed=True).payload == canonical
+
+
+# LLM: B5A：只读活动索引成员表；库或表不存在都算“不是成员”（从未登记过）。
+# 函数用途: 判断请求名是否仍是活动索引里某个 owner 分片的成员。
+def _active_member(paths, name):
+    import sqlite3
+
+    database = paths.root / "request-ready.sqlite3"
+    if not database.exists():
+        return False
+    connection = sqlite3.connect(database)
+    try:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='active_members'").fetchone():
+            return False
+        return connection.execute("SELECT 1 FROM active_members WHERE name=?", (name,)).fetchone() is not None
+    finally:
+        connection.close()

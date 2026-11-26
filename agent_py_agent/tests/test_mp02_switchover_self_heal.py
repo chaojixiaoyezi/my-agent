@@ -672,6 +672,7 @@ def test_try_close_unroutable_pending_precedes_owner_check_and_projects_outside_
     assert read_json_file(gate.paths.responses / path.name) == decision["response"]
     assert inputs.read_gateway_input_receipt(gate.paths, path.stem).state == "terminal_unknown"
     assert not path.exists() and not reservation_file(gate.paths, path.stem).exists()
+    assert not _active_member(gate.paths, path.name)
 
 
 # LLM: legacy输入没有route或完整印记，新入口不依赖caller的owner校验，也不创建执行预留。
@@ -685,6 +686,7 @@ def test_try_close_unroutable_pending_closes_legacy_input(context, abv):
     assert decision["response"]["route_retirement_reason"] == ("legacy_unstamped_request" if abv else "legacy_count0_request")
     assert read_json_file(gate.paths.responses / path.name) == decision["response"]
     assert not path.exists() and not reservation_file(gate.paths, path.stem).exists()
+    assert not _active_member(gate.paths, path.name)
 
 
 # LLM: 快照只是扫描线索；原门内必须重读当前文件，正常请求不能被旧快照误收口或获得新P3。
@@ -757,3 +759,20 @@ def test_try_close_unroutable_pending_rejects_closed_coordinator(context):
     decision = gate.try_close_unroutable_pending(path, snapshot=payload)
     assert decision["status"] == "blocked"
     assert path.read_bytes() == before and not (gate.paths.terminal / path.name).exists()
+
+
+# LLM: B5A：只读活动索引成员表；库或表不存在都算“不是成员”（从未登记过）。
+# 函数用途: 判断请求名是否仍是活动索引里某个 owner 分片的成员。
+def _active_member(paths, name):
+    import sqlite3
+
+    database = paths.root / "request-ready.sqlite3"
+    if not database.exists():
+        return False
+    connection = sqlite3.connect(database)
+    try:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='active_members'").fetchone():
+            return False
+        return connection.execute("SELECT 1 FROM active_members WHERE name=?", (name,)).fetchone() is not None
+    finally:
+        connection.close()

@@ -350,6 +350,7 @@ def _project_unroutable_closeout(paths, request_id, *, admission_gate=None):
     from .input_delivery_service import require_gateway_prepared_identity
     from .multiprocess_admission import _read_reservation, reservation_file
     from .recovery import _commit_gateway_terminal_request, _settle_recovered_guidance
+    from .request_active_index import forget_finished_active_request
 
     path = paths.inbox / (request_id + ".json")
     terminal = read_gateway_terminal_envelope_report(paths.terminal / path.name, request_id=request_id)
@@ -382,6 +383,7 @@ def _project_unroutable_closeout(paths, request_id, *, admission_gate=None):
                 raise DataCorruptionError("unroutable_terminal_conflict")
             if settled and fresh.payload:
                 path.unlink()
+                forget_finished_active_request(paths.inbox, path.name)  # B5A：与终态提交路径一样摘掉已结束成员。
         return settled
 
 

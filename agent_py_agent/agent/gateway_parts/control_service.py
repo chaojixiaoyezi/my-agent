@@ -16,6 +16,7 @@ from ..conversation.verbose import effective_verbose_level, initial_verbose_sett
 """
 
 import json
+import os
 import threading
 import time
 from collections import Counter
@@ -3665,10 +3666,24 @@ def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
 _STATUS_ACTIVE_INDEX_READ_ATTEMPTS_COUNT = 2
 
 
+# LLM: B5A：只有 lstat 明确给出“不存在”（ENOENT/ENOTDIR）才算缺失；权限、I/O 等错误返回 None 交调用方按未知处理。
+#   Python 3.14 的 Path.exists() 把这类错误也当成不存在，不能用来证明“没有在途请求”。
+# 函数用途: 判断一个热目录是否确定不存在：True 不存在、False 存在、None 无法判定。
+def _spool_folder_absent(path) -> bool | None:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return None
+    return False
+
+
 # LLM: S5-1：判空只读 owner 分片——先在一次只读快照里确认覆盖（表齐全、本进程启动核对完成、提交前沿==已应用前沿），
-#   再逐个核读本 owner 自己的原文件，最后复读提交前沿；前沿变了就重来，仍在变按缺口处理。未覆盖一律只给缺口码并唤醒
+#   再逐个核读本 owner 自己的原文件，最后复读代次与提交前沿；变了就重来，仍在变按缺口处理。未覆盖一律只给缺口码并唤醒
 #   后台分页重建，绝不判空闲；索引缺失或本进程启动核对未完成时先协助一步有界重建（至多约一页未登记正文）。
-#   单个会话的候选仍受 _STATUS_VIEW_MAX_QUEUE_ENTRIES 约束，超出按 STATUS_ACTIVE_INDEX_SHARD_TRUNCATED 处理。
+#   单个会话的候选仍受 _STATUS_VIEW_MAX_QUEUE_ENTRIES 约束，超出按 STATUS_ACTIVE_INDEX_SHARD_TRUNCATED 处理并唤醒后台
+#   清理已结束成员（B5A：否则无人清理时该 owner 的状态会一直未知）。
 # 函数用途: 用活动请求索引核出本会话的运行中/排队记录，返回 (运行中, 计数, 完整, 排队, 计数, 完整)。
 def _snapshot_status_index(paths, scope, *, thread_id=""):
     import sqlite3
@@ -3676,7 +3691,11 @@ def _snapshot_status_index(paths, scope, *, thread_id=""):
     from . import request_active_index as active_index
 
     unknown = (None, 0, False, None, 0, False)
-    if not paths.inbox.exists() and not paths.processing.exists():
+    absent = (_spool_folder_absent(paths.inbox), _spool_folder_absent(paths.processing))
+    if None in absent:
+        _note_status_gap("STATUS_SPOOL_UNREADABLE")
+        return unknown
+    if all(absent):
         return None, 0, True, None, 0, True  # 两个热目录都还不存在：没有任何在途请求。
     shards = active_index.status_scope_shards(scope)
     if shards is None:
@@ -3698,9 +3717,10 @@ def _snapshot_status_index(paths, scope, *, thread_id=""):
             return unknown
         if len(view.names) > _STATUS_VIEW_MAX_QUEUE_ENTRIES:
             _note_status_gap("STATUS_ACTIVE_INDEX_SHARD_TRUNCATED")
+            active_index.wake_active_index(paths.inbox)
             return unknown
         result, gaps, stale = _verify_status_members(paths, scope, view.names, thread_id)
-        if active_index.read_active_frontiers(paths.inbox, shards) == view.committed:
+        if active_index.read_active_frontiers(paths.inbox, shards) == (view.generation, view.committed):
             for code in gaps:
                 _note_status_gap(code)
             if stale:
@@ -3710,8 +3730,10 @@ def _snapshot_status_index(paths, scope, *, thread_id=""):
     return unknown
 
 
-# LLM: 每个名字先看 pending 再看 processing：认领搬运（pending→processing）夹在两次 lstat 之间也必在后一处看到；
-#   反向的重排队搬运先推进分片提交前沿，由调用方的前后比对兜住。消失的文件不算候选；仍在却读不出的记原缺口码。
+# LLM: 每个名字先看 pending 再看 processing：认领搬运（pending→processing）夹在两次 lstat 之间也必在后一处看到。
+#   B5A：两处都缺失时再看一次 pending——反向的重排队搬运夹在前两次之间必在第三次看到；不再依赖它推进提交前沿
+#   （登记撞锁没登记上、或意图被后台提前转换时都不推进）。只有前两次都缺失才多一次 lstat。
+#   消失的文件不算候选；仍在却读不出的记原缺口码。
 # 函数用途: 逐个核读分片成员名对应的本 owner 原文件，返回 (六元组, 缺口码列表, 无热文件的成员数)。
 def _verify_status_members(paths, scope, names, thread_id):
     from .recovery_pending_index import projection_file_stamp
@@ -3720,7 +3742,10 @@ def _verify_status_members(paths, scope, names, thread_id):
     gaps, stale = [], 0
     for name in names:
         hot = False
-        for processing, folder in ((False, paths.inbox), (True, paths.processing)):
+        for probe, (processing, folder) in enumerate(((False, paths.inbox), (True, paths.processing),
+                                                      (False, paths.inbox))):
+            if probe == 2 and hot:
+                break
             path = folder / name
             if projection_file_stamp(path) == "missing":
                 continue

@@ -112,6 +112,7 @@ def expire_queued_steer_locked(
 def project_expired_steer(paths: GatewayPaths, request_id: str, *, admission_gate: object = None) -> bool:
     from . import input_delivery_service as inputs
     from .recovery import _commit_gateway_terminal_request, _project_recovered_terminal_response
+    from .request_active_index import forget_finished_active_request
 
     controller = getattr(admission_gate, "_runtime_takeover", None)
     lease = getattr(controller, "_lease", None)
@@ -147,6 +148,7 @@ def project_expired_steer(paths: GatewayPaths, request_id: str, *, admission_gat
         _project_recovered_terminal_response(paths, request_id, settled)
         if settled and current.payload:
             path.unlink()
+            forget_finished_active_request(paths.inbox, path.name)  # B5A：与终态提交路径一样摘掉已结束成员。
         return settled
 
 

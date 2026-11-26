@@ -119,7 +119,7 @@ def test_frontier_reread_waits_out_a_short_lock(spool, monkeypatch):
     database = _running_mine(paths)
     shards = ("user:alice",)
     expected = request_active_index.read_active_frontiers(paths.inbox, shards)
-    assert expected and expected[0] > 0
+    assert expected and expected[1] and expected[1][0] > 0
 
     hold = _ExclusiveHold(database)
     _spy_reads(monkeypatch, hold)

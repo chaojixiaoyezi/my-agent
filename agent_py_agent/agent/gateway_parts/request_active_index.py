@@ -31,6 +31,9 @@ _RETRYABLE = (OSError, ValueError, sqlite3.Error)
 _READ_FAILURES = (OSError, ValueError, RuntimeError, sqlite3.Error, ProjectionReadUnavailableError)
 _TABLES = ("active_members", "active_frontiers", "active_intents", "active_coverage")
 _FOLDERS = ("pending", "processing")
+# B5A：判断一个名字是否还有热文件时的探测顺序。认领（pending→processing）夹在前两次之间必在 processing 看到；
+#   重排队（processing→pending）夹在前两次之间必在第三次看到；只有前两次都缺失才走到第三次。
+_HOT_PROBE_FOLDERS = ("pending", "processing", "pending")
 # 后台重建每步最多转换的未决意图、清理核对的成员、以及触发停页的未登记正文读数（个）；与就绪索引分页一致。
 _ACTIVE_INDEX_PAGE_ENTRIES_COUNT = 128
 # 重建每步每轮最多翻的目录名字页数（页）；名字遍历不读正文，已是成员的 .json 也不读。
@@ -50,19 +53,23 @@ _LANES_AGAIN: set[str] = set()
 
 # 类用途: 记录本进程对一个库的启动核对游标（代次、目录序号、目录游标）与成员清理游标。
 class _Pass:
-    __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock")
+    __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock", "covered")
 
     def __init__(self) -> None:
         self.generation, self.folder, self.cookie, self.done, self.clean_after = "", 0, "", False, ""
+        # B5A：读者只看这一项——本进程已完成启动核对的代次（空串为未完成）。单次赋值发布、读者单次读取，
+        #   3.14t 下也不会读到“新代次 + 旧完成标记”的半更新；其余游标只由持步锁的维护方读写。
+        self.covered = ""
         self.step_lock = threading.Lock()
 
 
-# 类用途: 一次只读快照得到的分片成员名、各分片提交前沿与缺口诊断码（空串表示已覆盖）。
+# 类用途: 一次只读快照得到的分片成员名、各分片提交前沿、缺口诊断码（空串表示已覆盖）与索引代次。
 @dataclass(frozen=True)
 class ActiveShardRead:
     names: tuple[str, ...]
     committed: tuple[int, ...]
     gap: str = ""
+    generation: str = ""
 
 
 # LLM: 只拼路径，不建库；与就绪索引共用同一个文件，库锁与提交也共用。
@@ -195,22 +202,25 @@ def _adopt(db: sqlite3.Connection, name: str, shard: str) -> None:
 
 # LLM: 必须在 canonical 写入之前、与就绪索引脏登记同一写事务提交；提交失败时原写入不得进行（调用方原样上抛）。
 #   意图行即“规范提交前沿已推进、投影尚未应用”的持久证据：写者崩溃或确认失败时它留下来，读者见缺口不判空闲。
-# 函数用途: 为一次可能让请求名加入 owner 分片的写入登记意图，返回 (分片, 序号)。
-def register_active_intent(db: sqlite3.Connection, path: Path, payload: dict) -> tuple[str, int]:
-    _active_schema(db)
+#   B5A：票据带登记时的索引代次，确认时据此认出“表已重建、本意图已随旧表消失”。
+# 函数用途: 为一次可能让请求名加入 owner 分片的写入登记意图，返回 (分片, 序号, 代次)。
+def register_active_intent(db: sqlite3.Connection, path: Path, payload: dict) -> tuple[str, int, str]:
+    generation = _active_schema(db)
     shard = active_request_shard(payload)
     seq = _next_seq(db, shard)
     db.execute("INSERT INTO active_intents VALUES(?,?,?)", (shard, seq, path.name))
-    return shard, seq
+    return shard, seq, generation
 
 
 # LLM: 原写入之后调用；只删本写者自己的意图（别的写者的意图保留），并无条件并入成员（超集安全，读者逐个核原文件）。
-#   表若在两次事务之间丢失则按新代次重建，成员照常写入，覆盖由重建决定。
+#   表若在两次事务之间丢失则按新代次重建，成员照常写入，覆盖由重建决定。B5A：代次变了说明本意图已随旧表消失，
+#   新表里同分片同序号的是别的写者的意图，不能删。
 # 函数用途: 应用一次已登记的写入：删除本意图、并入成员、推进已应用前沿。
-def resolve_active_intent(db: sqlite3.Connection, path: Path, intent: tuple[str, int], payload: dict) -> None:
-    _active_schema(db)
-    shard, seq = intent
-    db.execute("DELETE FROM active_intents WHERE shard=? AND seq=?", (shard, seq))
+def resolve_active_intent(db: sqlite3.Connection, path: Path, intent: tuple[str, int, str], payload: dict) -> None:
+    generation = _active_schema(db)
+    shard, seq, registered = intent
+    if registered == generation:
+        db.execute("DELETE FROM active_intents WHERE shard=? AND seq=?", (shard, seq))
     _adopt(db, path.name, active_request_shard(payload))
     _advance(db, shard)
 
@@ -247,12 +257,13 @@ def processing_active_change(path: Path, payload: dict, *, blocking: bool = True
 
 # LLM: 在写事务内调用；删除前复核热文件都不在、无未决意图，且（终态在 或 成员已超孤儿时限）。
 #   写者的意图先于 canonical 写入提交，所以“无未决意图”保证没有已登记写者正要重新建出这个名字。
+#   B5A：热文件按 pending→processing→pending 探测；登记没成功的重排队搬运夹在前两次之间也不会被当成已结束。
 # 函数用途: 已结束请求移出 owner 成员，返回是否删除。
 def _forget_finished(db: sqlite3.Connection, inbox: Path, name: str, *, now: float) -> bool:
     row = db.execute("SELECT added_at FROM active_members WHERE name=?", (name,)).fetchone()
     if row is None:
         return False
-    if any(projection_file_stamp(inbox.parent / folder / name) != "missing" for folder in _FOLDERS):
+    if any(projection_file_stamp(inbox.parent / folder / name) != "missing" for folder in _HOT_PROBE_FOLDERS):
         return False
     finished = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
     if not finished and now - float(row[0]) < _ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS:
@@ -261,18 +272,20 @@ def _forget_finished(db: sqlite3.Connection, inbox: Path, name: str, *, now: flo
         AND NOT EXISTS (SELECT 1 FROM active_intents WHERE name=?)""", (name, name)).rowcount)
 
 
-# LLM: 尽力而为：库不存在就不建库；非阻塞取写锁，忙或出错留给后台清理。
+# LLM: 尽力而为：库不存在就不建库；非阻塞取写锁，忙或出错留给后台清理。B5A：留给后台时立即唤醒它——没有常驻的
+#   周期清理，已结束成员若一直无人清理，会把该 owner 的分片撑过读上限而让状态永远未知。
 # 函数用途: 终态提交移除热文件后，把已结束请求从 owner 成员里摘掉，保持读路径 O(在途条目)。
 def forget_finished_active_request(inbox: Path, name: str) -> None:
     db_path = _database(inbox)
     try:
-        if not db_path.exists():
+        if projection_file_stamp(db_path) == "missing":
             return
         with private_projection_connection(db_path, blocking=False) as db:
             if len(_present_tables(db)) == len(_TABLES):
                 _forget_finished(db, inbox, name, now=time.time())
     except _RETRYABLE:
         _log.debug("Gateway active index cleanup deferred for %s", name, exc_info=True)
+        wake_active_index_after_failure(inbox)
 
 
 # LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按
@@ -301,8 +314,7 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
             complete, generation = db.execute(
                 "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
-            state = _pass_state(db_path)
-            if not complete or not state.done or state.generation != generation:
+            if not complete or _pass_state(db_path).covered != generation:
                 return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
             frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
                 f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
@@ -315,7 +327,7 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
     except _READ_FAILURES as error:
         return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING" if _database_missing(error, db_path)
                                else "STATUS_ACTIVE_INDEX_UNREADABLE")
-    return ActiveShardRead(names, committed)
+    return ActiveShardRead(names, committed, generation=generation)
 
 
 # LLM: 只有“库不存在”才算缺失（可协助重建）；其余打开失败一律按不可读处理，绝不判空闲。
@@ -328,27 +340,29 @@ def _database_missing(error: BaseException, db_path: Path) -> bool:
 
 
 # LLM: 只读；先非阻塞读，读不到时按 _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 有界阻塞重读一次（S5-1b）。
-#   返回 None 时调用方必须当作前沿已变（不能当作未变）。
-# 函数用途: 复读若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
-def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[int, ...] | None:
+#   返回 None 时调用方必须当作前沿已变（不能当作未变）。B5A：连同索引代次一起返回，重建后数值碰巧相等也不算未变。
+# 函数用途: 复读索引代次与若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
+def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]] | None:
     frontiers = _read_active_frontiers(inbox, shards, deadline=None)
     if frontiers is not None:
         return frontiers
     return _read_active_frontiers(inbox, shards, deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
 
 
-# LLM: deadline 为 None 时非阻塞，否则阻塞到该绝对截止；任何读失败都返回 None。
-# 函数用途: 按给定截止做一次分片提交前沿读。
-def _read_active_frontiers(inbox: Path, shards: tuple[str, ...], *, deadline: float | None) -> tuple[int, ...] | None:
+# LLM: deadline 为 None 时非阻塞，否则阻塞到该绝对截止；任何读失败都返回 None。代次与前沿在同一只读快照里读。
+# 函数用途: 按给定截止做一次代次与分片提交前沿读。
+def _read_active_frontiers(inbox: Path, shards: tuple[str, ...], *,
+                           deadline: float | None) -> tuple[str, tuple[int, ...]] | None:
     placeholders = ",".join("?" for _ in shards)
     try:
         with private_projection_connection(_database(inbox), blocking=deadline is not None, deadline=deadline,
                                            read_only=True) as db:
+            generation, = db.execute("SELECT generation FROM active_coverage WHERE id=1").fetchone() or ("",)
             frontiers = dict(db.execute(
                 f"SELECT shard, committed FROM active_frontiers WHERE shard IN ({placeholders})", shards).fetchall())
     except _READ_FAILURES:
         return None
-    return tuple(frontiers.get(shard, 0) for shard in shards)
+    return generation, tuple(frontiers.get(shard, 0) for shard in shards)
 
 
 # LLM: 只认能作投影键的 .json 名；锁、分块、临时文件与子目录名一律不是候选。
@@ -363,6 +377,8 @@ def _valid_leaf(name: str) -> bool:
 
 # LLM: 读阶段不持库写锁：按目录游标翻名字页，已是成员的不读正文，未登记的 .json 读正文求分片；锁忙的正文本步不推进
 #   游标（下一步重读）。单步最多 _ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT 页，未登记读数到一页即停在页尾。
+#   B5A：暂时性读错误（EIO、描述符耗尽等）与锁忙同样处理——不把一份可能有效的原件记成不可读分片而在覆盖完成后漏掉；
+#   正文损坏、权限与路径校验失败仍按原样记为不可读。
 # 函数用途: 推进本进程启动核对的一段，返回 (新目录序号, 新游标, 是否到尾, {名字: 分片})。
 def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, str, bool, dict[str, str]]:
     from .io import read_json_snapshot
@@ -388,7 +404,7 @@ def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, s
                     continue
                 report = read_json_snapshot(directory / name, context="gateway.active_index.rebuild",
                                             trusted_root=inbox.parent.parent)
-                if report.lock_busy:
+                if report.lock_busy or report.transient:
                     return folder, cookie, False, observed
                 if report.load_error is None and not report.payload:
                     continue  # 已被移走或删除
@@ -423,6 +439,7 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
                 "SELECT name FROM active_members WHERE name>? ORDER BY name LIMIT ?",
                 (state.clean_after, _ACTIVE_INDEX_PAGE_ENTRIES_COUNT))]
         if state.generation != generation:
+            state.covered = ""
             state.generation, state.folder, state.cookie, state.done = generation, 0, "", False
         folder, cookie, eof, observed = (state.folder, state.cookie, True, {}) if state.done else (
             _scan_unregistered(inbox, db_path, state))
@@ -443,6 +460,8 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
                           or (eof and not state.done))
         state.folder, state.cookie = folder, cookie
         state.done = state.done or eof
+        if state.done:
+            state.covered = generation
         state.clean_after = cleanup[-1] if len(cleanup) == _ACTIVE_INDEX_PAGE_ENTRIES_COUNT else ""
         more = len(intents) == _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or not state.done or bool(state.clean_after)
         return more and progressed
@@ -451,19 +470,35 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
 
 
 # LLM: 每个库本进程至多一条后台线程；线程在空 Context 中运行、做完即退出，不常驻空转；唤醒只置标记或起线程。
-#   出错（库忙、损坏）时线程退出，下一次缺口读再唤醒；读者在此期间一律得到缺口码。
+#   出错（库忙、损坏）时线程退出，下一次缺口读再唤醒；读者在此期间一律得到缺口码。B5A：已登记但还没 start 的线程
+#   （ident 为 None）同样算占位，并发唤醒只合并；start 失败只撤销自己的登记再上抛。
 # 函数用途: 唤醒（必要时启动）该待派发目录对应的活动索引后台分页重建。
 def wake_active_index(inbox: Path) -> None:
     key = str(inbox)
     with _STATE_LOCK:
         running = _LANES.get(key)
-        if running is not None and running.is_alive():
+        if running is not None and (running.ident is None or running.is_alive()):
             _LANES_AGAIN.add(key)
             return
         thread = threading.Thread(target=Context().run, args=(_run_lane, Path(inbox)),
                                   name="gateway-active-index", daemon=True)
         _LANES[key] = thread
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        with _STATE_LOCK:
+            if _LANES.get(key) is thread:
+                _LANES.pop(key, None)
+        raise
+
+
+# LLM: 只用于清理延期这类收尾路径：起线程失败不能盖住原结果，读者撞上缺口或截断时还会再唤醒。
+# 函数用途: 尽力唤醒活动索引后台重建，起线程失败只记调试日志。
+def wake_active_index_after_failure(inbox: Path) -> None:
+    try:
+        wake_active_index(inbox)
+    except RuntimeError:
+        _log.debug("Gateway active index wake deferred for %s", inbox, exc_info=True)
 
 
 # LLM: 出错即退出，不重试、不睡眠；退出前在锁内复核是否有新唤醒，避免丢唤醒。
