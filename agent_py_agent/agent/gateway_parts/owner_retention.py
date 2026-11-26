@@ -24,6 +24,7 @@ from pathlib import Path
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import locked_json_path
+from ..common.memory_headroom import memory_admission_gate
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -38,6 +39,10 @@ from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError
 from .request_client import supports_sealed_chunk_replay
 
+# S5-7 内存软闸：余量低于放行水位时，空闲至少这么久的非 pinned owner 可以提前按 LRU 逐出（秒）。
+OWNER_MEMORY_PRESSURE_IDLE_SECONDS = 15.0
+# S5-7 内存软闸：每个保留拍（约 5 秒）最多复核这么多个最冷的空闲 owner（复核含一次持久事实读）。
+OWNER_MEMORY_PRESSURE_SCAN_COUNT = 8
 # 终态回执归档单个源文件允许读取的最大字节数。
 _RECEIPT_MAX_FILE_BYTES = 1_048_576
 # 终态回执单个不可变归档段允许累积的最大字节数。
@@ -61,6 +66,9 @@ def _receipt_scan_entries(directory):
 
 
 # LLM: 按候选版本复核在途及磁盘硬事实，异常保留实例；登记与池均重检时刻，不能擦除并发新消息。
+#   S5-7 内存软闸：共用内存信号（S5-9）显示余量低于放行水位时，再从最冷的空闲非 pinned owner 起按 LRU 提前逐出，
+#   空闲下限 OWNER_MEMORY_PRESSURE_IDLE_SECONDS，每拍至多复核 OWNER_MEMORY_PRESSURE_SCAN_COUNT 个，走同一复核与逐出路径；
+#   闸门未武装或信号未知时不提前逐出。owner_agent_idle_seconds ≤ 0（关闭回收）时两种回收都不做。
 # 函数用途: 回收一批已空闲的用户缓存，保留会话、身份、记忆、工具进程和任务文件。
 def release_idle_owner_agents(supervisor) -> int:
     from ..owner_wake_discovery import _owner_has_hard_facts
@@ -70,29 +78,57 @@ def release_idle_owner_agents(supervisor) -> int:
     seconds = float(getattr(config, "owner_agent_idle_seconds", 60.0))
     if pool is None or seconds <= 0:
         return 0
-    released = 0
-    for key, agent, touched in pool.idle_candidates(seconds):
-        observed_at = time.monotonic()
-        if supervisor._active_threads_for_owner(id(agent)):
-            continue
-        future = supervisor._curator_inflight.get(id(agent))
-        if future is not None and not future.done():
-            continue
-        home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
-        if not home:
-            continue
-        try:
-            if _owner_has_hard_facts(Path(home)):
-                continue
-        except Exception:  # noqa: BLE001 无法确认事实时保留，不得误当空闲
-            continue
-        if (supervisor._registry.discard_idle(key, observed_at)
-                and pool.evict_idle(key, agent, touched)):
-            supervisor._owner_schedulers.pop(id(agent), None)
-            released += 1
+    candidates = pool.idle_candidates(seconds)
+    released = sum(_release_idle_owner(supervisor, pool, candidate, _owner_has_hard_facts) for candidate in candidates)
+    gate = memory_admission_gate()
+    examined = {key for key, _agent, _touched in candidates}
+    early = sum(_release_idle_owner(supervisor, pool, candidate, _owner_has_hard_facts)
+                for candidate in _memory_pressure_candidates(gate, pool, seconds, examined))
+    if early:
+        gate.note_owner_pressure_evictions(early)
+    released += early
     if released:
         _trim_heap_after_release(supervisor, seconds)
     return released
+
+
+# LLM: 原逐条复核原样保留：在途线程、未完成策展、无家目录、持久硬事实为真或读不准都保留实例；登记与池按观察时刻 CAS。
+# 函数用途: 复核一个空闲候选并在确认空闲时逐出，返回逐出数（0 或 1）。
+def _release_idle_owner(supervisor, pool, candidate, has_hard_facts) -> int:
+    key, agent, touched = candidate
+    observed_at = time.monotonic()
+    if supervisor._active_threads_for_owner(id(agent)):
+        return 0
+    future = supervisor._curator_inflight.get(id(agent))
+    if future is not None and not future.done():
+        return 0
+    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+    if not home:
+        return 0
+    try:
+        if has_hard_facts(Path(home)):
+            return 0
+    except Exception:  # noqa: BLE001 无法确认事实时保留，不得误当空闲
+        return 0
+    if supervisor._registry.discard_idle(key, observed_at) and pool.evict_idle(key, agent, touched):
+        supervisor._owner_schedulers.pop(id(agent), None)
+        return 1
+    return 0
+
+
+# LLM: 只在共用内存信号确认逼近预算（under_memory_pressure）时给候选；未武装、未知或余量充足都返回空表。
+#   候选来自 idle_candidates（只含无人租用的硬实例），按最近使用时刻升序取最冷的若干个，跳过本拍已复核过的；
+#   没有可逐出的空闲 owner 时返回空表，压力持续也不会在一拍内反复扫描。
+# 函数用途: 返回内存压力下本拍可提前复核的最冷空闲 owner（有上限）。
+def _memory_pressure_candidates(gate, pool, seconds: float, examined: set) -> list:
+    if gate is None:
+        return []
+    gate.refresh()
+    if not gate.under_memory_pressure():
+        return []
+    idle = pool.idle_candidates(min(seconds, OWNER_MEMORY_PRESSURE_IDLE_SECONDS))
+    coldest = sorted((candidate for candidate in idle if candidate[0] not in examined), key=lambda item: item[2])
+    return coldest[:OWNER_MEMORY_PRESSURE_SCAN_COUNT]
 
 
 # LLM: 只在本轮确实逐出空闲实例后执行，同一 supervisor 每个 owner_agent_idle_seconds 周期最多一次；

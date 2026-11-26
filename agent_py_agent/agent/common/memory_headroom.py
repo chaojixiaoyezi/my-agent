@@ -201,6 +201,7 @@ class MemoryAdmissionGate:
         self._left = 0
         self._held_new_work = 0
         self._transitions = {"held": 0, "released": 0}
+        self._owner_pressure_evictions = 0
 
     # LLM: 到期判定与改期在锁内一次完成，并发调用者只有一个去读；读样本在锁外（系统调用不进锁）。
     # 函数用途: 采样间隔已到时读一次样本并推进状态，否则什么都不做。
@@ -267,6 +268,19 @@ class MemoryAdmissionGate:
                 return MEMORY_RAMP_REASON
             return ""
 
+    # LLM: S5-7 owner 池软闸用：只读最近一份样本、不采样；可用余量低于放行水位（暂停水位 + 滞回带）即算逼近预算，
+    #   先于新工作被暂停开始收缩空闲 owner。样本不可用不算压力（不提前逐出）。
+    # 函数用途: 判断内存余量是否已逼近新工作的暂停水位。
+    def under_memory_pressure(self) -> bool:
+        with self._lock:
+            available = self._sample.get("available_bytes")
+            return type(available) is int and available < self._watermarks_locked(self._sample.get("total_bytes"))[1]
+
+    # 函数用途: 累计内存压力下提前逐出的空闲 owner 数，供 /status。
+    def note_owner_pressure_evictions(self, count: int) -> None:
+        with self._lock:
+            self._owner_pressure_evictions += max(0, int(count))
+
     # LLM: effective = 本周期还允许开始的新工作上限：open / unknown 等于 requested（不另加限制），held 为 0，
     #   ramp 为本周期额度。样本年龄用单调时钟算。
     # 函数用途: 返回闸门快照（状态、requested / effective / reason、余量、水位、足迹与计数）。
@@ -282,6 +296,8 @@ class MemoryAdmissionGate:
                     "source": sample.get("source") or None, "hold_below_bytes": hold, "release_at_bytes": release,
                     "ramp_left": self._left if state == "ramp" else None,
                     "held_new_work_count": self._held_new_work, "transitions": dict(self._transitions),
+                    "under_pressure": type(sample.get("available_bytes")) is int and sample["available_bytes"] < release,
+                    "owner_pressure_evictions": self._owner_pressure_evictions,
                     "sample_age_seconds": age, "sample_interval_seconds": MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS}
 
 
