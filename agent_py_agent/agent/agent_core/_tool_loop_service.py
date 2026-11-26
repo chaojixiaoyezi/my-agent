@@ -2256,7 +2256,6 @@ def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult
 
 def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool = True):
     from ..conversation.task_rejected_actions import sync_task_rejected_actions
-    sync_task_rejected_actions(agent, params)
     initial_params = params
     final_prompt, final_response = "", None
     tool_rounds = params.tool_rounds
@@ -2264,6 +2263,8 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
     repair_counters, provider_response_repairs = ToolLoopRepairCounters(), 0
 
     try:
+        # T6-18：入口同步拒绝记录也放在 try 里，入口中断或坏账上抛同样走下面的收尾与 memo 释放。
+        sync_task_rejected_actions(agent, params)
         while True:
             if is_interrupted():
                 final_response = _interrupted_conversation_response(agent)
@@ -2384,24 +2385,27 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
         _finalize_assistant_delivery(params, final_response)
         return ToolLoopRunResult(final_prompt, final_response, tool_rounds, params)
     finally:
-        from .tool_loop.response_decision import _discard_output_limit_segments
+        try:
+            from .tool_loop.response_decision import _discard_output_limit_segments
 
-        _discard_output_limit_segments(params, final_response)
-        from ..subagents.capability_updates import release_capability_updates
-        release_capability_updates(params._capability_update_source)
-        params.live_archive_state.pop("_defer_assistant_delivery_confirmation", None)
-        _clear_first_turn_empty_repair(params)
-        # S6-2：循环退出时版本栅栏释放瞬时上下文估算与投影缓存，不影响恢复/归档权威状态。
-        memo = getattr(params, "_context_estimate_memo", None)
-        if memo is not None and callable(getattr(memo, "release_for_terminal", None)):
-            memo.release_for_terminal()
-        initial_memo = getattr(initial_params, "_context_estimate_memo", None)
-        if (
-            initial_memo is not None
-            and initial_memo is not memo
-            and callable(getattr(initial_memo, "release_for_terminal", None))
-        ):
-            initial_memo.release_for_terminal()
+            _discard_output_limit_segments(params, final_response)
+            from ..subagents.capability_updates import release_capability_updates
+            release_capability_updates(params._capability_update_source)
+            params.live_archive_state.pop("_defer_assistant_delivery_confirmation", None)
+            _clear_first_turn_empty_repair(params)
+        finally:
+            # S6-2：循环退出时版本栅栏释放瞬时上下文估算与投影缓存，不影响恢复/归档权威状态。
+            #   T6-18：放在内层 finally，前面的收尾抛错也照样释放；释放本身不抛错，不会盖掉原异常。
+            memo = getattr(params, "_context_estimate_memo", None)
+            if memo is not None and callable(getattr(memo, "release_for_terminal", None)):
+                memo.release_for_terminal()
+            initial_memo = getattr(initial_params, "_context_estimate_memo", None)
+            if (
+                initial_memo is not None
+                and initial_memo is not memo
+                and callable(getattr(initial_memo, "release_for_terminal", None))
+            ):
+                initial_memo.release_for_terminal()
 
 
 # LLM: 兼容原服务模块的取消入口；真实构造只在response_decision，不新增正文、状态或模型调用。
