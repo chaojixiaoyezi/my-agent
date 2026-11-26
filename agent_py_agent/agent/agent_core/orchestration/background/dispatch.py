@@ -770,7 +770,9 @@ def _background_dispatch_worker(request: _BackgroundDispatchRequest) -> None:
         _background_dispatch_worker_inner(request)
 
 
-# LLM: 运行标记失败时不得派工；显式后端注入在 finally 恢复，收尾只修改原启动记录。
+# LLM: 运行标记失败的 run 不得派工；显式后端注入在 finally 恢复，收尾只修改原启动记录。
+#   T7-15：每个 run 的 running 标记各是一次归属核对。排队到开工之间，同批某个 run 可能已被取消、暂停或被新启动接管，
+#   只把标记成功的成员送去派工；标记失败的成员按原口径记 failed（已关闭或已被接管的会照常拒绝这次写入），全部失败才整批放弃。
 # 函数用途: 执行已接纳的后台派工并保存该次真实结果。
 def _background_dispatch_worker_inner(request: _BackgroundDispatchRequest) -> None:
     previous_backend_override = getattr(request.agent, "_subagent_worker_backend_override", None)
@@ -778,8 +780,12 @@ def _background_dispatch_worker_inner(request: _BackgroundDispatchRequest) -> No
     if request.backend_override is not None:
         request.agent._subagent_worker_backend_override = request.backend_override
     try:
-        if mark_background_start(request, status="running"):
-            raise RuntimeError("后台启动身份未确认，未进入派工")
+        mark_errors = mark_background_start(request, status="running")
+        if mark_errors:
+            request, unmarked = _split_unmarked_runs(request, {str(error.get("run_id")) for error in mark_errors})
+            mark_background_start(unmarked, status="failed", error="后台启动身份未确认，未进入派工")
+            if not request.run_ids:
+                raise RuntimeError("后台启动身份未确认，未进入派工")
         report = request.agent.dispatch_subagents(request.router, request.cfg, params=request.params)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -790,6 +796,24 @@ def _background_dispatch_worker_inner(request: _BackgroundDispatchRequest) -> No
         _restore_background_backend_override(request, previous_present, previous_backend_override)
     mark_background_start(request, status="finished")
     _remember_background_result(request.agent, request.launch_id, _auto_start_report(request.run_ids, report))
+
+
+# LLM: 只收窄本次派工的成员、派工过滤和预期执行轮，启动身份与执行计划不变；原请求不被修改。
+# 函数用途: 把启动请求拆成"标记成功、继续派工"与"标记失败、不派工"两份。
+def _split_unmarked_runs(
+    request: _BackgroundDispatchRequest, unmarked: set[str],
+) -> tuple[_BackgroundDispatchRequest, _BackgroundDispatchRequest]:
+    kept = [run_id for run_id in request.run_ids if run_id not in unmarked]
+    params = request.params
+    narrowed = replace(
+        params,
+        include_run_ids=None if params.include_run_ids is None
+        else [run_id for run_id in params.include_run_ids if run_id in kept],
+        expected_attempt_ids=None if params.expected_attempt_ids is None
+        else {run_id: attempt for run_id, attempt in params.expected_attempt_ids.items() if run_id in kept},
+    )
+    return (replace(request, run_ids=kept, params=narrowed),
+            replace(request, run_ids=[run_id for run_id in request.run_ids if run_id in unmarked]))
 
 
 def _restore_background_backend_override(
