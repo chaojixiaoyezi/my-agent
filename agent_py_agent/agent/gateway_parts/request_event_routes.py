@@ -263,6 +263,7 @@ def encode_sse(frame):
 # LLM: Subscribe precedes the first durable read. Wakes merely trigger rereads; missing/overflowed hints do not decide state.
 #   S5-3：access 为建流时已完整授权的 _StreamAccess（未给时在此建立）；每帧只比对撤销代次，满心跳周期才完整复核。
 #   尝试号只在读到 EOF 后的等待（提示或心跳）之后、以及终态前的尾部读取时复核，读满的连续页沿用已知尝试号。
+#   B5B：终态只按发送前最终复核确认的权限投影；投影之后权限变了就重新投影。
 # 函数用途: 按原公开白名单顺序重放事件，尾部读完才发送原终态，否则等待提示或有界兜底。
 def request_event_frames(handler, server, request_id, *, cursor="", include=frozenset(), ticket=None, access=None):
     hub = hub_for_paths(server.paths)
@@ -298,6 +299,10 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                 if more:
                     continue
                 view = _ResultView(handler, request_id)
+                # B5B：记下投影终态时的权限；尾读之后的最终复核若给出不同的权限（期间降权或撤权后重做了完整授权），
+                #   回到循环开头按新权限重新投影，不发旧投影。按值比较：周期复核每次都返回新的同值对象，按身份比
+                #   会在每个心跳周期白白重投影一次，单次投影慢过复核周期时还会一直重投影。
+                projected = access.check()
                 with gateway_request_deadline_scope(http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True):
                     handle_result(view, server, terminal_only=True)
                 if view.result is not None:
@@ -318,7 +323,8 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                                 yield "progress", {"request_id": request_id, "event": event}, row_cursor
                         if more_tail:
                             continue
-                    access.check()
+                    if access.check() != projected:
+                        continue
                     yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()
                     return
             except (GatewayLockDeadlineExpired, ProgressArchiveUnavailable):

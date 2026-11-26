@@ -1360,7 +1360,8 @@ def _with_control_conversation_thread(
 
 
 # LLM: 只读解析：按回执冻结的 (channel, conversation_id, user_id) 查渠道绑定；多 owner 时先物化
-#   scope 指向的 owner agent（与控制命令执行同一解析），失败退回传入的 agent；任何异常都按解析不到处理。
+#   scope 指向的 owner agent（与控制命令执行同一解析）。B5B：显式 owner 物化失败时留空，不退回传入的 base agent
+#   （base 的旧渠道绑定会给出别人的线程 id）；任何异常都按解析不到处理。
 # LLM: S5-7：冷 owner 先只读打开原 canonical 会话库取线程身份，不为回执构造 Agent；base/已驻留/受管仍走原物化。
 # 函数用途: 解析一条控制命令对应的会话线程 id，失败返回空串。
 def _control_operation_thread_id(agent: object, scope: GatewayControlScope) -> str:
@@ -1383,7 +1384,7 @@ def _control_operation_thread_id(agent: object, scope: GatewayControlScope) -> s
         return ""
 
 
-# 函数用途: 取 scope 指向 owner 的 agent；没有 owner 信息或物化失败时退回 base agent。
+# 函数用途: 取 scope 指向 owner 的 agent；没有 owner 信息时用 base agent，显式 owner 物化失败时返回 None（B5B：不退回 base）。
 def _control_operation_agent(agent: object, scope: GatewayControlScope):
     owner = getattr(scope, "resolved_owner", None)
     if owner is None:
@@ -1392,8 +1393,8 @@ def _control_operation_agent(agent: object, scope: GatewayControlScope):
         from .request_worker import _resolve_request_agent_for_owner
 
         return _resolve_request_agent_for_owner(agent, owner)
-    except Exception:  # noqa: BLE001 退回 base agent，解析线程失败时同样留空
-        return agent
+    except Exception:  # noqa: BLE001 显式 owner 被拒或不可用：线程 id 留空，不借 base 的绑定
+        return None
 
 
 # LLM: 查询不重放控制副作用；正count原local来源仅包住现有回执对账写，Count0仍原链，源失效返回原观察。
