@@ -35,6 +35,7 @@ from ..runtime_errors import DataCorruptionError
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import ConversationThread, ThreadModelUsageEvent
 from .observation_index import _reader
+from .owner_usage_index import LEGACY_USAGE_RETIREMENT_SLICE_COUNT, retire_legacy_usage_dbs_slice
 from .store_io import json_row, jsonl_error, now, safe_file_stem
 from .thread_ledger_segments import (
     archive_dir_for,
@@ -513,6 +514,15 @@ class ModelUsageStore:
         # 本进程已返回的追加可能仍在池上排空：读者至多等一个原重试窗口，提交者仍不等投影。
         self.wait_window_sources()
         return self._source_index().plan(since=since, until=until)
+
+    # LLM: 旧库退役只接受显式维护调用，正常追加与查询不枚举旧库。
+    # 函数用途: 推进本用量目录的一片旧投影退役。
+    def migrate_legacy_usage_dbs(self, *, max_dbs=LEGACY_USAGE_RETIREMENT_SLICE_COUNT, legal_hold=False,
+                                 disputed_thread_ids=(), unsettled_checker=None, cursor=None):
+        return retire_legacy_usage_dbs_slice(
+            self._directory, max_dbs=max_dbs, legal_hold=legal_hold, disputed_thread_ids=disputed_thread_ids,
+            unsettled_checker=unsettled_checker, cursor=cursor,
+        )
 
     def _index(self, thread_id):
         from .usage_index import UsageIndex

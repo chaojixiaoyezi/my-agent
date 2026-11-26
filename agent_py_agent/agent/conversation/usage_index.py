@@ -1,14 +1,36 @@
-"""单线程用量账的可重建定位与数字投影；JSONL 始终是费用事实来源。"""
+"""所有者库中的线程用量定位与数字投影；JSONL 始终是费用事实来源。"""
 from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from contextlib import contextmanager
+from pathlib import Path
 
-from ..io.sqlite_scope import connect_projection_sqlite
+from ..common.json_io import locked_json_path
+from ..common.nofollow_fs import ensure_private_dir
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_sqlite_birth,
+    scoped_connection,
+)
 from ..runtime_errors import DataCorruptionError
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import ThreadModelUsageEvent
-from .observation_index import ObservationIndex, _identity, _reader
+from .observation_index import (
+    ObservationIndex,
+    ObservationIndexError,
+    _close_failed_factory,
+    _identity,
+    _reader,
+)
+from .owner_usage_index import (
+    THREAD_PROJECTION_TABLES,
+    ensure_owner_usage_schema,
+    legacy_thread_usage_db_path,
+    owner_usage_db_path,
+    usage_write_transaction,
+)
 from .store_usage import (
     _PURPOSES,
     _UNKNOWN_PURPOSE_KEY_MAX_COUNT,
@@ -24,6 +46,13 @@ from .store_usage import (
 from .thread_ledger_segments import archive_dir_for, archive_stamp, read_manifest
 
 
+# LLM: 关闭 GIL 时共享库的 SQLite 句柄在跨线程停放后可能仍持有底层 FD。
+# 函数用途: 保留请求作用域内复用，仅在已启用 GIL 时允许跨线程停放。
+def _usage_connection_sharing(label):
+    gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    return label if gil_enabled is None or gil_enabled() else None
+
+
 # LLM: 仅复用已审计的私有连接生命周期；不使用观察领域的ack、pending或journal协议。
 # 类用途: 为一个会话提供幂等事件查询、范围累计和精确数字汇总。
 class UsageIndex(ObservationIndex):
@@ -32,7 +61,9 @@ class UsageIndex(ObservationIndex):
     def __init__(self, path, thread_id):
         self.source = path
         self.thread_id = thread_id
-        self.path = path.parent / f".{path.stem}-usage.sqlite3"
+        self.path = owner_usage_db_path(path)
+        self._schema_lock = self.path.with_suffix(".schema")
+        self.legacy_path = legacy_thread_usage_db_path(path)
         self.last_work = {}
 
     def _projection_rebuild_proof(self):
@@ -42,46 +73,61 @@ class UsageIndex(ObservationIndex):
             return None
         return {'active': active, 'archive': archived}
 
-    # LLM: 事件表只保存身份/位置；范围和总量为增量数字投影，可从原账重建。
-    # 函数用途: 初始化私有数据库及主键索引。
+    # LLM: 文件读取与 SQL 写事务分开。SQLite 代次门仍保护所有物理连接。
+    # 函数用途: 借用所有者投影连接，延迟建库并支持跨线程停放。
+    @contextmanager
+    def _connection(self):
+        try:
+            identity = _identity(self.path)
+        except ObservationIndexError:
+            # 并行首次发布时可能看到临时双链接；仅慢路借建库锁，退出后再核验。
+            with locked_json_path(self._schema_lock):
+                identity = _identity(self.path)
+        if identity is None:
+            ensure_private_dir(self.path.parent)
+            with locked_json_path(self._schema_lock):
+                ensure_private_sqlite_birth(self.path)
+                _identity(self.path)
+        for suffix in ("-wal", "-shm", "-journal"):
+            _identity(Path(str(self.path) + suffix))
+        with scoped_connection(self.path, False, self._open, rebuild_projection=self._projection_rebuild_proof,
+                               shared=_usage_connection_sharing((type(self).__qualname__, "write"))) as conn:
+            yield conn
+
+    # 函数用途: 初始化物理连接与共用表结构，失败时归还物理连接。
     def _open(self):
-        # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 ObservationIndex._connection 的借用处执行，可在作用域里复用。
         conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA cache_size=-1024")
-            conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)")
-            conn.execute("CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,offset INTEGER,length INTEGER,digest TEXT)")
-            conn.execute("CREATE TABLE IF NOT EXISTS totals(scope TEXT PRIMARY KEY,calls TEXT,count INTEGER,known INTEGER)")
-            conn.execute("CREATE TABLE IF NOT EXISTS diagnostics(key TEXT PRIMARY KEY,count INTEGER)")
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
-            if "file" not in columns:
-                conn.execute("ALTER TABLE events ADD COLUMN file TEXT NOT NULL DEFAULT ''")
-                self._put(conn, "source", "null")
-                self._put(conn, "offset", 0)
-            conn.execute("CREATE INDEX IF NOT EXISTS events_source ON events(file)")
-            if 'created_at' not in columns:
-                conn.execute('ALTER TABLE events ADD COLUMN created_at REAL')
-            conn.execute('CREATE INDEX IF NOT EXISTS events_time_window ON events(created_at,id)')
-            conn.execute('CREATE INDEX IF NOT EXISTS events_time_missing ON events(id) WHERE created_at IS NULL')
-            for table in ("active_totals", "carried_totals"):
-                conn.execute(f"CREATE TABLE IF NOT EXISTS {table}(scope TEXT PRIMARY KEY,calls TEXT,count INTEGER,known INTEGER)")
-            for table in ("active_diagnostics", "carried_diagnostics"):
-                conn.execute(f"CREATE TABLE IF NOT EXISTS {table}(key TEXT PRIMARY KEY,count INTEGER)")
-            conn.execute("CREATE TABLE IF NOT EXISTS archives(file TEXT PRIMARY KEY,offset INTEGER,size INTEGER,complete INTEGER)")
-            conn.execute("CREATE INDEX IF NOT EXISTS archives_work ON archives(complete,file)")
-            conn.commit()
+            conn.isolation_level = None
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                ensure_owner_usage_schema(conn)
+            else:
+                # 仅建库或恢复时串行切换 journal_mode；热路径交给 SQLite 的短事务。
+                with locked_json_path(self._schema_lock):
+                    ensure_owner_usage_schema(conn)
             return conn
         except BaseException as error:
-            try:
-                conn.close()
-            except BaseException as cleanup:
-                object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
-                object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
+            _close_failed_factory(conn, error)
             raise
+
+    # 函数用途: 从当前线程的投影读取一个游标字段。
+    def _get(self, conn, key, default="0"):
+        row = conn.execute("SELECT value FROM thread_meta WHERE thread_id=? AND key=?", (self.thread_id, key)).fetchone()
+        return row[0] if row else default
+
+    # 函数用途: 在调用者的事务内更新当前线程的游标字段。
+    def _put(self, conn, key, value):
+        conn.execute("INSERT INTO thread_meta VALUES (?,?,?) ON CONFLICT(thread_id,key) "
+                     "DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+                     (self.thread_id, key, str(value)))
+
+    # LLM: 规范账本由调用者处理；清空当前线程的派生行后仍可从原账重建。
+    # 函数用途: 原子丢弃单个线程的用量投影。
+    def drop_thread_projection(self, conn):
+        with usage_write_transaction(conn):
+            for table in THREAD_PROJECTION_TABLES:
+                conn.execute(f"DELETE FROM {table} WHERE thread_id=?", (self.thread_id,))
 
     # LLM: 不把created_at当重放身份；首次原账时间仍由精确行返回。
     # 函数用途: 生成与原幂等检查等价的稳定载荷。
@@ -97,10 +143,16 @@ class UsageIndex(ObservationIndex):
         finally:
             self.last_work['events_read'] = 128 - self._prepare_remaining
 
+    # LLM: 持原线程账本锁读取快照，每条事件的数字与字节游标分别原子提交。
+    # 函数用途: 续跑活动账本与封存段的派生位置。
     def _prepare_locations(self, conn, *, with_events=True):
-        stamp = json.dumps(archive_stamp(self.source))
-        if self._get(conn, "archive_stamp", "") != stamp:
-            self._seed_archives(conn)
+        archived = json.dumps(archive_stamp(self.source))
+        if self._get(conn, "archive_stamp", "") != archived:
+            manifest = read_manifest(archive_dir_for(self.source))
+            if json.dumps(archive_stamp(self.source)) != archived:
+                raise DataCorruptionError("model usage archive changed during indexing")
+            with usage_write_transaction(conn):
+                self._seed_archives(conn, manifest, archived)
         identity = _identity(self.source)
         stamp = json.dumps(identity)
         old = self._get(conn, "source", "null")
@@ -109,75 +161,102 @@ class UsageIndex(ObservationIndex):
         if old != stamp and not (identity and previous and list(identity[:2]) == previous[:2]
                                 and identity[2] > previous[2] and offset <= identity[2]):
             if previous is not None or offset:
-                self._reset_active(conn)
+                with usage_write_transaction(conn):
+                    self._reset_active(conn)
+                    self._put(conn, "source", stamp)
+                    self._put(conn, "offset", 0)
             offset = 0
-        if identity is None:
-            self._put(conn, "source", stamp)
-            self._put(conn, "offset", 0)
-            return self._prepare_event_locations(conn) if with_events else True
-        if offset == identity[2]:
-            return self._prepare_event_locations(conn) if with_events else True
-        consumed = 0
-        with _reader(self.source) as handle:
-            handle.seek(offset)
-            for _ in range(self._prepare_remaining):
-                start = handle.tell()
-                raw = handle.readline(1048577)
-                if not raw:
-                    break
-                consumed += len(raw)
-                self._prepare_remaining -= 1
-                if len(raw) > 1048576:
-                    raise DataCorruptionError("model usage row exceeds bounded read limit")
-                if raw.strip():
-                    try:
-                        event = ThreadModelUsageEvent.from_dict(json.loads(raw))
-                        if event.thread_id != self.thread_id:
-                            raise ValueError("thread model usage scope mismatch")
-                        self.install(conn, event, start, len(raw))
-                    except (ValueError, TypeError, KeyError) as exc:
-                        raise DataCorruptionError("conversation model usage ledger is unreadable") from exc
-                offset = handle.tell()
-        if _identity(self.source) != identity:
-            raise DataCorruptionError("model usage source changed during indexing")
-        self._put(conn, "source", stamp)
-        self._put(conn, "offset", offset)
-        self.last_work = {"bytes_read": consumed}
-        return offset == identity[2] and (not with_events or self._prepare_event_locations(conn))
+        if identity is not None and offset != identity[2]:
+            rows, consumed = self._read_page(self.source, offset)
+            if _identity(self.source) != identity:
+                raise DataCorruptionError("model usage source changed during indexing")
+            for event, start, length in rows:
+                offset = start + length
+                with usage_write_transaction(conn):
+                    if event is not None:
+                        self.install(conn, event, start, length)
+                    self._put(conn, "source", stamp)
+                    self._put(conn, "offset", offset)
+            self.last_work = {"bytes_read": consumed}
+        if identity is not None and offset != identity[2]:
+            return False
+        return not with_events or self._prepare_event_locations(conn)
 
+    # LLM: 解析和身份核验先完成，再允许调用者持有写事务。
+    # 函数用途: 物化一个原账有界页，空行仍消费字节游标。
+    def _read_page(self, path, offset):
+        rows, consumed = [], 0
+        try:
+            with _reader(path) as handle:
+                handle.seek(offset)
+                for _ in range(self._prepare_remaining):
+                    start = handle.tell()
+                    raw = handle.readline(1048577)
+                    if not raw:
+                        break
+                    if len(raw) > 1048576:
+                        raise DataCorruptionError("model usage row exceeds bounded read limit")
+                    event = self._decode_event(raw) if raw.strip() else None
+                    rows.append((event, start, len(raw)))
+                    self._prepare_remaining -= 1
+                    consumed += len(raw)
+                    if consumed >= STORAGE_LANE_SLICE_BYTES:
+                        break
+        except (ValueError, TypeError, KeyError) as exc:
+            raise DataCorruptionError("conversation model usage ledger is unreadable") from exc
+        return rows, consumed
+
+    # 函数用途: 解码原账事件并核验其线程归属。
+    def _decode_event(self, raw):
+        event = ThreadModelUsageEvent.from_dict(json.loads(raw))
+        if event.thread_id != self.thread_id:
+            raise ValueError("thread model usage scope mismatch")
+        return event
+
+    # 函数用途: 有界补齐封存段位置与丢失的事件时间索引。
     def _prepare_event_locations(self, conn):
         if not self._prepare_archived_events(conn):
             return False
-        # 旧数据库的时间定位逐128条从canonical精确行补齐，不在观察读口迁移。
-        missing = conn.execute('SELECT id FROM events WHERE created_at IS NULL ORDER BY id LIMIT ?',
-                               (self._prepare_remaining,)).fetchall()
+        missing = conn.execute("SELECT id FROM events WHERE thread_id=? AND created_at IS NULL ORDER BY id LIMIT ?",
+                               (self.thread_id, self._prepare_remaining)).fetchall()
         for row in missing:
             self._prepare_remaining -= 1
-            event = self.event(conn, row['id'])
+            event = self.event(conn, row["id"])
             if event is None:
-                raise DataCorruptionError('model usage time index source missing; coverage=partial')
-            conn.execute('UPDATE events SET created_at=? WHERE id=?', (event.created_at, event.event_id))
-        return conn.execute('SELECT 1 FROM events WHERE created_at IS NULL LIMIT 1').fetchone() is None
+                raise DataCorruptionError("model usage time index source missing; coverage=partial")
+            with usage_write_transaction(conn):
+                conn.execute("UPDATE events SET created_at=? WHERE thread_id=? AND id=?",
+                             (event.created_at, self.thread_id, event.event_id))
+        return not self._has_missing_times(conn)
+
+    # 函数用途: 判断当前线程是否仍有不完整的事件时间位置。
+    def _has_missing_times(self, conn):
+        return conn.execute("SELECT 1 FROM events WHERE thread_id=? AND created_at IS NULL LIMIT 1",
+                            (self.thread_id,)).fetchone() is not None
+
+    # 函数用途: 判断当前线程是否仍有待回填的封存段。
+    def _has_incomplete_archives(self, conn):
+        return conn.execute("SELECT 1 FROM archives WHERE thread_id=? AND complete=0 LIMIT 1",
+                            (self.thread_id,)).fetchone() is not None
 
     def _reset_active(self, conn):
         """活动身份被替换时重放活动段；已结转数字不能被清零。"""
-        conn.execute("DELETE FROM events WHERE file=''")
+        conn.execute("DELETE FROM events WHERE thread_id=? AND file=''", (self.thread_id,))
         for table in ("active_totals", "active_diagnostics", "totals", "diagnostics"):
-            conn.execute(f"DELETE FROM {table}")
-        conn.execute("INSERT INTO totals SELECT * FROM carried_totals")
-        conn.execute("INSERT INTO diagnostics SELECT * FROM carried_diagnostics")
+            conn.execute(f"DELETE FROM {table} WHERE thread_id=?", (self.thread_id,))
+        conn.execute("INSERT INTO totals SELECT * FROM carried_totals WHERE thread_id=?", (self.thread_id,))
+        conn.execute("INSERT INTO diagnostics SELECT * FROM carried_diagnostics WHERE thread_id=?", (self.thread_id,))
 
     def _add_total(self, conn, table, scope, calls, count, known):
-        row = conn.execute(f"SELECT * FROM {table} WHERE scope=?", (scope,)).fetchone()
+        row = conn.execute(f"SELECT * FROM {table} WHERE thread_id=? AND scope=?", (self.thread_id, scope)).fetchone()
         prior = json.loads(row["calls"]) if row else {}
         total = _sum_model_call_summaries([prior, calls], count_unknown=False)
-        conn.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?)",
-                     (scope, json.dumps(total), count + (row["count"] if row else 0),
+        conn.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?)",
+                     (self.thread_id, scope, json.dumps(total), count + (row["count"] if row else 0),
                       int(known and (row["known"] if row else True))))
 
-    def _seed_archives(self, conn):
+    def _seed_archives(self, conn, manifest, stamp):
         """仅冷恢复/布局异常时由 Σcarry 播种；普通封段用 sealed 增量结转。"""
-        manifest = read_manifest(archive_dir_for(self.source))
         entries = manifest["segments"]
         complete = manifest["coverage"] == "complete"
         if not entries and int(self._get(conn, "segment_count")):
@@ -185,7 +264,7 @@ class UsageIndex(ObservationIndex):
         old_source = json.loads(self._get(conn, "source", "null"))
         old_offset = int(self._get(conn, "offset"))
         for table in ("carried_totals", "carried_diagnostics"):
-            conn.execute(f"DELETE FROM {table}")
+            conn.execute(f"DELETE FROM {table} WHERE thread_id=?", (self.thread_id,))
         for entry in entries:
             carry = entry.get("carry")
             if not isinstance(carry, dict) or not isinstance(carry.get("totals"), list):
@@ -194,87 +273,84 @@ class UsageIndex(ObservationIndex):
                 for row in carry["totals"]:
                     self._add_total(conn, "carried_totals", row["scope"], row["calls"], row["count"], row["known"])
                 for purpose, count in carry.get("diagnostics", {}).items():
-                    conn.execute("INSERT INTO carried_diagnostics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET count=count+excluded.count",
-                                 (purpose, count))
+                    conn.execute("INSERT INTO carried_diagnostics VALUES (?,?,?) ON CONFLICT(thread_id,key) DO UPDATE SET count=count+excluded.count",
+                                 (self.thread_id, purpose, count))
             # 原事务在 rename 后回滚：已有定位随原 inode 迁入封存，尚未索引的后缀继续有界回填。
             source = entry.get("source_identity")
             offset = 0
             if source and old_source and source[:2] == old_source[:2]:
-                conn.execute("UPDATE events SET file=? WHERE file=''", (entry["file"],))
+                conn.execute("UPDATE events SET file=? WHERE thread_id=? AND file=''", (entry["file"], self.thread_id))
                 offset = old_offset
-            conn.execute("INSERT OR IGNORE INTO archives VALUES (?,?,?,?)",
-                         (entry["file"], offset, entry["bytes"], int(offset == entry["bytes"])))
+            conn.execute("INSERT OR IGNORE INTO archives VALUES (?,?,?,?,?)",
+                         (self.thread_id, entry["file"], offset, entry["bytes"], int(offset == entry["bytes"])))
         self._reset_active(conn)
         self._put(conn, "source", "null")
         self._put(conn, "offset", 0)
         self._put(conn, "coverage", "complete" if complete else "partial")
         self._put(conn, "segment_count", len(entries))
-        self._put(conn, "archive_stamp", json.dumps(archive_stamp(self.source)))
+        self._put(conn, "archive_stamp", stamp)
 
     def carry(self, conn):
         """只读当前有界活动段的数字，不把先前结转再计进新段。"""
         return {"totals": [{"scope": row["scope"], "calls": json.loads(row["calls"]),
                             "count": row["count"], "known": bool(row["known"])}
-                           for row in conn.execute("SELECT * FROM active_totals")],
-                "diagnostics": dict(conn.execute("SELECT key,count FROM active_diagnostics"))}
+                           for row in conn.execute("SELECT * FROM active_totals WHERE thread_id=?", (self.thread_id,))],
+                "diagnostics": dict(conn.execute("SELECT key,count FROM active_diagnostics WHERE thread_id=?", (self.thread_id,)))}
 
     def sealed(self, conn, entry):
         """原锁内完成 canonical 封段后，增量搬移定位并结转本段数字。"""
-        for row in entry["carry"]["totals"]:
-            self._add_total(conn, "carried_totals", row["scope"], row["calls"], row["count"], row["known"])
-        for purpose, count in entry["carry"]["diagnostics"].items():
-            conn.execute("INSERT INTO carried_diagnostics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET count=count+excluded.count",
-                         (purpose, count))
-        conn.execute("UPDATE events SET file=? WHERE file=''", (entry["file"],))
-        conn.execute("DELETE FROM active_totals")
-        conn.execute("DELETE FROM active_diagnostics")
-        conn.execute("INSERT OR REPLACE INTO archives VALUES (?,?,?,1)", (entry["file"], entry["bytes"], entry["bytes"]))
-        self._put(conn, "source", "null")
-        self._put(conn, "offset", 0)
-        self._put(conn, "segment_count", int(self._get(conn, "segment_count")) + 1)
-        self._put(conn, "archive_stamp", json.dumps(archive_stamp(self.source)))
+        stamp = json.dumps(archive_stamp(self.source))
+        with usage_write_transaction(conn):
+            for row in entry["carry"]["totals"]:
+                self._add_total(conn, "carried_totals", row["scope"], row["calls"], row["count"], row["known"])
+            for purpose, count in entry["carry"]["diagnostics"].items():
+                conn.execute("INSERT INTO carried_diagnostics VALUES (?,?,?) ON CONFLICT(thread_id,key) DO UPDATE SET count=count+excluded.count",
+                             (self.thread_id, purpose, count))
+            conn.execute("UPDATE events SET file=? WHERE thread_id=? AND file=''", (entry["file"], self.thread_id))
+            conn.execute("DELETE FROM active_totals WHERE thread_id=?", (self.thread_id,))
+            conn.execute("DELETE FROM active_diagnostics WHERE thread_id=?", (self.thread_id,))
+            conn.execute("INSERT OR REPLACE INTO archives VALUES (?,?,?,?,1)", (self.thread_id, entry["file"], entry["bytes"], entry["bytes"]))
+            self._put(conn, "source", "null")
+            self._put(conn, "offset", 0)
+            self._put(conn, "segment_count", int(self._get(conn, "segment_count")) + 1)
+            self._put(conn, "archive_stamp", stamp)
 
+    # LLM: 原账只读在事务外，事件去重键与该封存段的位置同提交。
+    # 函数用途: 按字节游标有界回填当前线程的封存位置。
     def _prepare_archived_events(self, conn):
-        """投影丢失时每次最多补 128 条定位；summary 不需要回读封存正文。"""
-        remaining = self._prepare_remaining
-        while remaining:
-            row = conn.execute("SELECT * FROM archives WHERE complete=0 ORDER BY file LIMIT 1").fetchone()
+        while self._prepare_remaining:
+            row = conn.execute("SELECT * FROM archives WHERE thread_id=? AND complete=0 ORDER BY file LIMIT 1",
+                               (self.thread_id,)).fetchone()
             if row is None:
                 return True
-            # 缺叶和空段也消耗预算；否则损坏来源会在同一 EOF 位置永久空转。
-            remaining -= 1
-            self._prepare_remaining = remaining
+            self._prepare_remaining -= 1
             path = archive_dir_for(self.source) / row["file"]
-            eof = False
-            try:
-                with _reader(path) as handle:
-                    handle.seek(row["offset"])
-                    while remaining:
-                        offset = handle.tell()
-                        raw = handle.readline(1048577)
-                        if not raw:
-                            eof = True
-                            break
-                        if len(raw) > 1048576:
-                            raise DataCorruptionError("model usage row exceeds bounded read limit")
-                        if raw.strip():
-                            event = ThreadModelUsageEvent.from_dict(json.loads(raw))
-                            if event.thread_id != self.thread_id:
-                                raise ValueError("thread model usage scope mismatch")
-                            self._install_event(conn, event, offset, len(raw), row["file"])
-                        remaining -= 1
-                        self._prepare_remaining = remaining
-                    offset = handle.tell()
-            except FileNotFoundError:
-                self._put(conn, "coverage", "partial")
-                offset = row["size"]
-            except (ValueError, TypeError, KeyError) as exc:
-                raise DataCorruptionError("conversation model usage ledger is unreadable") from exc
-            if (eof or offset > row["size"]) and offset != row["size"]:
-                self._put(conn, "coverage", "partial")
-            conn.execute("UPDATE archives SET offset=?,complete=? WHERE file=?",
-                         (offset, int(eof or offset >= row["size"]), row["file"]))
-        return conn.execute("SELECT 1 FROM archives WHERE complete=0 LIMIT 1").fetchone() is None
+            identity = _identity(path)
+            if identity is None or identity[2] != row["size"]:
+                with usage_write_transaction(conn):
+                    self._put(conn, "coverage", "partial")
+                    self._advance_archive(conn, row["file"], row["offset"], True)
+                continue
+            rows, consumed = self._read_page(path, row["offset"])
+            if _identity(path) != identity:
+                raise DataCorruptionError("model usage archive changed during indexing")
+            for event, start, length in rows:
+                offset = start + length
+                with usage_write_transaction(conn):
+                    if event is not None:
+                        self._install_event(conn, event, start, length, row["file"])
+                    self._advance_archive(conn, row["file"], offset, offset == row["size"])
+            if not consumed and self._prepare_remaining:
+                with usage_write_transaction(conn):
+                    if row["offset"] != row["size"]:
+                        self._put(conn, "coverage", "partial")
+                    self._advance_archive(conn, row["file"], row["offset"], True)
+        return not self._has_incomplete_archives(conn)
+
+    # 函数用途: 保存本线程一个封存段的下一字节位置。
+    def _advance_archive(self, conn, file, offset, complete):
+        conn.execute("UPDATE archives SET offset=?,complete=? WHERE thread_id=? AND file=?",
+                     (offset, int(complete), self.thread_id, file))
 
     # LLM: 用量原账先追加，定位和数字后在同一个投影事务提交；重放主键不能重复加费。
     # 函数用途: 安装一个规范事件并累计范围与线程数字。
@@ -284,30 +360,30 @@ class UsageIndex(ObservationIndex):
         for purpose in _purpose_rows(event.model_calls):
             if purpose not in _PURPOSES:
                 for table in ("diagnostics", "active_diagnostics"):
-                    conn.execute(f"INSERT INTO {table} VALUES (?,1) ON CONFLICT(key) DO UPDATE SET count=count+1", (purpose,))
+                    conn.execute(f"INSERT INTO {table} VALUES (?,?,1) ON CONFLICT(thread_id,key) DO UPDATE SET count=count+1", (self.thread_id, purpose))
         for scope in ("", json.dumps(_model_usage_scope(event.to_dict()))):
             for table in ("totals", "active_totals"):
                 self._add_total(conn, table, scope, event.model_calls, 1, "purpose_breakdown" in event.model_calls)
 
     def _install_event(self, conn, event, offset, length, file):
         digest = self._digest(event)
-        existing = conn.execute("SELECT digest,offset,file FROM events WHERE id=?", (event.event_id,)).fetchone()
+        existing = conn.execute("SELECT digest,offset,file FROM events WHERE thread_id=? AND id=?", (self.thread_id, event.event_id)).fetchone()
         if existing:
             if existing[0] != digest:
                 raise DataCorruptionError("model usage event id reused with different input")
             if existing['offset'] != offset or existing['file'] != file:
                 self._put(conn, 'coverage', 'partial')
-            conn.execute('UPDATE events SET created_at=? WHERE id=? AND created_at IS NULL',
-                         (event.created_at, event.event_id))
+            conn.execute('UPDATE events SET created_at=? WHERE thread_id=? AND id=? AND created_at IS NULL',
+                         (event.created_at, self.thread_id, event.event_id))
             return False
-        conn.execute("INSERT INTO events(id,offset,length,digest,file,created_at) VALUES (?,?,?,?,?,?)",
-                     (event.event_id, offset, length, digest, file, event.created_at))
+        conn.execute("INSERT INTO events(thread_id,id,offset,length,digest,file,created_at) VALUES (?,?,?,?,?,?,?)",
+                     (self.thread_id, event.event_id, offset, length, digest, file, event.created_at))
         return True
 
     # LLM: 只对当前事件ID读取原账精确行，不返回索引缓存的业务记录。
     # 函数用途: 查询已提交事件以校验重放。
     def event(self, conn, event_id):
-        row = conn.execute("SELECT offset,length,file,digest,created_at FROM events WHERE id=?", (event_id,)).fetchone()
+        row = conn.execute("SELECT offset,length,file,digest,created_at FROM events WHERE thread_id=? AND id=?", (self.thread_id, event_id)).fetchone()
         if row is None:
             return None
         path = archive_dir_for(self.source) / row["file"] if row["file"] else self.source
@@ -326,19 +402,17 @@ class UsageIndex(ObservationIndex):
             raise DataCorruptionError("model usage indexed row identity mismatch")
         return event
 
-    # LLM: query_only、temp_store 与读事务都在借用处设置，工厂超时固定为 0；S3-11a 停放复用的只读连接与新开等价。
+    # LLM: 只读事务与 PRAGMA 每次借用时设置，作用域缓存命中也核对来源。
     # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
     @contextmanager
     def _range_connection(self):
         """只读时间索引定位后核原行；坏/未完成投影明确unknown，绝不读全历史兜底。"""
-        from ..io.sqlite_scope import scoped_connection
-
         before, archive = _identity(self.source), archive_stamp(self.source)
         database = _identity(self.path)
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
         def connect():
-            # S3-10h：工厂只设行工厂；query_only 与 BEGIN 在借用处执行，可在作用域里复用。
+            # 工厂只设行工厂，query_only 与 BEGIN 在每次借用处执行。
             conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0, reusable=True)
             try:
                 conn.row_factory = sqlite3.Row
@@ -350,7 +424,8 @@ class UsageIndex(ObservationIndex):
                     object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
                     object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
                 raise
-        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0, shared="usage_index.read") as conn:
+        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0,
+                               shared=_usage_connection_sharing("usage_index.read")) as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')
@@ -362,8 +437,7 @@ class UsageIndex(ObservationIndex):
                 if (not source_matches or offset != (before[2] if before else 0)
                         or self._get(conn, 'archive_stamp', '') != json.dumps(archive)
                         or self._get(conn, 'coverage', 'complete') != 'complete'
-                        or conn.execute('SELECT 1 FROM archives WHERE complete=0 LIMIT 1').fetchone() is not None
-                        or conn.execute('SELECT 1 FROM events WHERE created_at IS NULL LIMIT 1').fetchone() is not None):
+                        or self._has_incomplete_archives(conn) or self._has_missing_times(conn)):
                     raise DataCorruptionError('model usage time index incomplete; coverage=unknown')
                 yield conn
                 current = _identity(self.path)
@@ -376,8 +450,8 @@ class UsageIndex(ObservationIndex):
     def source_bounds(self):
         """两次有序定位取得来源时间界，不对全部历史重新MIN/MAX扫描。"""
         with self._range_connection() as conn:
-            first = conn.execute('SELECT created_at FROM events ORDER BY created_at,id LIMIT 1').fetchone()
-            last = conn.execute('SELECT created_at FROM events ORDER BY created_at DESC,id DESC LIMIT 1').fetchone()
+            first = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at,id LIMIT 1', (self.thread_id,)).fetchone()
+            last = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at DESC,id DESC LIMIT 1', (self.thread_id,)).fetchone()
             return (first[0] if first else None, last[0] if last else None)
 
     def window_events(self, *, since, until, limit=128):
@@ -385,8 +459,8 @@ class UsageIndex(ObservationIndex):
         if type(limit) is not int or not 0 < limit <= 128 or until < since:
             raise ValueError('invalid model usage window')
         with self._range_connection() as conn:
-            cursor = conn.execute('SELECT id FROM events WHERE created_at>=? AND created_at<? '
-                                  'ORDER BY created_at,id', (since, until))
+            cursor = conn.execute('SELECT id FROM events WHERE thread_id=? AND created_at>=? AND created_at<? '
+                                  'ORDER BY created_at,id', (self.thread_id, since, until))
             while True:
                 positions = cursor.fetchmany(limit)
                 if not positions:
@@ -400,16 +474,17 @@ class UsageIndex(ObservationIndex):
     # LLM: 原累计delta算法仍使用同一范围数字，不扫描该范围的历史行。
     # 函数用途: 取得一个范围的累计数字。
     def prior(self, conn, event):
-        row = conn.execute("SELECT calls FROM totals WHERE scope=?", (json.dumps(_model_usage_scope(event.to_dict())),)).fetchone()
+        row = conn.execute("SELECT calls FROM totals WHERE thread_id=? AND scope=?", (self.thread_id, json.dumps(_model_usage_scope(event.to_dict())),)).fetchone()
         return [json.loads(row[0])] if row else []
 
     # LLM: 调用方仍持有原append-once锁，JSONL追加成功后才调用此方法。
     # 函数用途: 发布新事件与账本字节位置，崩溃窗口由prepare重放。
     def committed(self, conn, event, offset):
         identity = _identity(self.source)
-        self.install(conn, event, offset, identity[2] - offset)
-        self._put(conn, "source", json.dumps(identity))
-        self._put(conn, "offset", identity[2])
+        with usage_write_transaction(conn):
+            self.install(conn, event, offset, identity[2] - offset)
+            self._put(conn, "source", json.dumps(identity))
+            self._put(conn, "offset", identity[2])
 
     # LLM: 只有prepare完整时可调用；用途缺失不反推为零，保留原summary字段合同。
     # 函数用途: 从完整数字投影返回一个会话汇总。
@@ -419,13 +494,13 @@ class UsageIndex(ObservationIndex):
         # 旧口径是每次summary对每个未知用途的原始行次计数，不计投影维护和写入。
         with _UNKNOWN_PURPOSE_KEYS_LOCK:
             keys = _UNKNOWN_PURPOSE_KEYS["keys"]
-            for purpose, count in conn.execute("SELECT key,count FROM diagnostics ORDER BY rowid"):
+            for purpose, count in conn.execute("SELECT key,count FROM diagnostics WHERE thread_id=? ORDER BY rowid", (self.thread_id,)):
                 key = _display_purpose_key(purpose)
                 if key not in keys and len(keys) >= _UNKNOWN_PURPOSE_KEY_MAX_COUNT:
                     _UNKNOWN_PURPOSE_KEYS["overflow_count"] += count
                 else:
                     keys[key] = keys.get(key, 0) + count
-        row = conn.execute("SELECT * FROM totals WHERE scope='' ").fetchone()
+        row = conn.execute("SELECT * FROM totals WHERE thread_id=? AND scope=''", (self.thread_id,)).fetchone()
         calls = json.loads(row["calls"]) if row else {}
         provider = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "call_count"), 0)
         estimated = dict.fromkeys(("input_tokens", "output_tokens", "call_count", "unfinished_input_tokens", "unfinished_call_count"), 0)

@@ -37,6 +37,8 @@ from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.usage_index import UsageIndex
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
+from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
+from ..runtime_db.recovery_guard import runtime_db_generation_guard
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .candidate_models import MemoryCandidate
 from .candidates import (
@@ -829,6 +831,22 @@ def _restore_conversation_index(path, removed):
     update_json_file_atomic(path, restore)
 
 
+# LLM: 规范账本原锁保护线程；共享库只修改当前线程的行，旧文件须另证无活跃 SQLite 句柄。
+# 函数用途: 按固定顺序锁定用量投影，并保护仍需搬移的旧数据库家族。
+def _lock_usage_projections(locks, index, *, payload=None):
+    legacy = index.legacy_path
+    archived = payload / "model_usage" / legacy.name if payload is not None else legacy
+    present = {path for path in (legacy, archived) if path.exists() or path.is_symlink()}
+    for path in sorted((index.path, legacy) if present else (index.path,)):
+        locks.enter_context(locked_json_path(path))
+    if present:
+        # 代次沿规范路径；回收容器中不创建新的锁侧车或改变成员清单。
+        locks.enter_context(runtime_db_generation_guard(legacy, exclusive=True, create_intent=False))
+    for path in sorted(present):
+        require_plain_sqlite_files(path)
+        locks.enter_context(sqlite_connections_locked_out(path))
+
+
 # LLM: 与消息writer同锁序；锁内重验摘要、绑定、active task、cutoff及快路投影，提交后才追加退休证明。
 #   并重新枚举热/清单/暂存/冷段/索引完整成员；集合或指纹与规划不一致就放弃本轮，绝不搬半套或漏下冷段。
 #   保持消息 -> 线程次序，再依原用量 append-once -> JSON -> SQLite 投影锁取锁，最后取观察 JSON 锁；
@@ -882,8 +900,8 @@ def _trash_conversation(
             return replace(action, status="state_changed")
         locks.enter_context(locked_file_transition(usage.with_name(f".{usage.name}.append-once")))
         locks.enter_context(locked_json_path(usage))
-        # 原用量连接也持该投影锁；仅借原锁，不打开 SQLite，所有连接结束后才能搬库/WAL。
-        locks.enter_context(locked_json_path(UsageIndex(usage, thread.thread_id).path))
+        usage_index = UsageIndex(usage, thread.thread_id)
+        _lock_usage_projections(locks, usage_index)
         locks.enter_context(locked_json_path(observation))
         members, member_errors = _conversation_related_paths(root, thread)
         if thread.thread_id.startswith("thread-subagent-"):
@@ -930,6 +948,9 @@ def _trash_conversation(
                     or not conversation_extraction_proof_current(home, config, action, root, thread,
                                                                   budget=scan_budget, pins=pins)):
                 raise _ConversationProofChanged
+            if usage_index.path.exists() or usage_index.path.is_symlink():
+                with usage_index._connection() as connection:
+                    usage_index.drop_thread_projection(connection)
             for source in action.related_paths:
                 relative = source.relative_to(root)
                 target = payload_root / relative
@@ -1010,7 +1031,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
                 raise _restore_unresolved(f"ledger path is redirected at {active.relative_to(root)}")
         locks.enter_context(locked_file_transition(usage.with_name(f".{usage.name}.append-once")))
         locks.enter_context(locked_json_path(usage))
-        locks.enter_context(locked_json_path(UsageIndex(usage, action.record_id).path))
+        _lock_usage_projections(locks, UsageIndex(usage, action.record_id), payload=payload)
         locks.enter_context(locked_json_path(observation))
         if intent is None and "members" not in meta:
             members = _legacy_restore_members(payload, root, thread, started)

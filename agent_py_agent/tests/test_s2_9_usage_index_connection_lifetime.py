@@ -18,6 +18,7 @@ import time
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation.owner_usage_index import OWNER_USAGE_DB_NAME
 from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
 
@@ -41,8 +42,10 @@ def _open_usage_databases(store):
     paths = set()
     for name in os.listdir(directory):
         path = sqlite_pool._fd_path(int(name))
-        if "-usage.sqlite3" in path:
-            paths.add(path.split("-usage.sqlite3", 1)[0])
+        for name in (OWNER_USAGE_DB_NAME, "-usage.sqlite3"):
+            if name in path:
+                paths.add(path.split(name, 1)[0] + name)
+                break
     return paths
 
 
@@ -61,12 +64,14 @@ def threads(tmp_path):
     return store, ids
 
 
+# 函数用途: 验证请求外的共享投影连接可以退役。
 def test_usage_connections_close_after_each_call(threads):
     store, ids = threads
     for number, thread_id in enumerate(ids):
         store.model_usage.append_once(_request(thread_id, number))
         assert store.model_usage.summary(thread_id)["event_count"] == 1
         assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
+    assert (store.model_usage._directory / OWNER_USAGE_DB_NAME).is_file()
     _retire_after_idle_period()
     assert _open_usage_databases(store) == set()
 
@@ -79,7 +84,7 @@ def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
             store.model_usage.append_once(_request(thread_id, number))
             assert store.model_usage.summary(thread_id)["event_count"] == 1
             widest = max(widest, len(_open_usage_databases(store)))
-        assert widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.parked_process_capacity()
+        assert 0 < widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.parked_process_capacity()
     assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
     _retire_after_idle_period()
     assert _open_usage_databases(store) == set()
