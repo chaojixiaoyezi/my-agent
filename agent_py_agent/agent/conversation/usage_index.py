@@ -294,6 +294,13 @@ class UsageIndex(ObservationIndex):
         old_offset = int(self._get(conn, "offset"))
         for table in ("carried_totals", "carried_diagnostics"):
             conn.execute(f"DELETE FROM {table} WHERE thread_id=?", (self.thread_id,))
+        # T8-15：恢复到较旧快照后，清单里已没有、或同名但长度不同的段属于另一代；连同它们的事件定位一并撤下，
+        #   同名段从头重放，不留指向已消失或已替换段的明细（同长内容变化仍只靠长度核对，未覆盖）。
+        sizes = {entry["file"]: entry["bytes"] for entry in entries}
+        for file, size in conn.execute("SELECT file,size FROM archives WHERE thread_id=?", (self.thread_id,)).fetchall():
+            if sizes.get(file) != size:
+                conn.execute("DELETE FROM archives WHERE thread_id=? AND file=?", (self.thread_id, file))
+                conn.execute("DELETE FROM events WHERE thread_id=? AND file=?", (self.thread_id, file))
         for entry in entries:
             carry = entry.get("carry")
             if not isinstance(carry, dict) or not isinstance(carry.get("totals"), list):
