@@ -55,9 +55,23 @@ def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], No
     return unregister
 
 
+# LLM: B5B：写等待“含失败”。with 体在拿到写权之前抛出（锁等待截止、忙、连接前核验失败）时，按请求到失败的时长
+#   补记一次写等待；拿到写权之后的异常不在这里记（等待在拿到时已记，持有按原合同异常路径不记）。
+# 函数用途: 包住投影写连接的建立过程，没拿到写权就失败时补记写等待。
+@contextmanager
+def _wait_observed_on_failure(path: Path, asked: float, granted):
+    try:
+        yield
+    except BaseException:
+        if not granted():
+            health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(path))
+        raise
+
+
 # LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
 #   S5-10：写者在投影锁上排队，锁内 SQLite 不再争写权；从请求到连接就绪记为该库的写等待，
-#   从就绪到事务提交记为写持有（异常路径不记持有）。
+#   从就绪到事务提交记为写持有（异常路径不记持有）。B5B：与其它写等待点同一口径“含失败”——没等到写权就失败
+#   （锁等待截止、忙、连接前核验失败）也按请求到失败的时长记一次写等待。
 # 函数用途: 在原路径跨进程锁内安全连接私有SQLite并原子提交单次投影事务。
 @contextmanager
 def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None, read_only: bool = False):
@@ -68,9 +82,11 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             yield db
         return
     asked = health_metrics.monotonic()
+    granted = None
     # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
     lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
-    with _projection_directory(path) as (parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
+    with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(path) as (
+            parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
         check_io_deadline(deadline)
         verify()
         identity = _regular_identity(path)

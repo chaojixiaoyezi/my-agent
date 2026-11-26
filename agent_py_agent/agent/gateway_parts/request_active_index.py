@@ -44,6 +44,8 @@ _ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS = 3600.0
 ACTIVE_INDEX_ASSISTABLE_GAPS = frozenset({"STATUS_ACTIVE_INDEX_MISSING", "STATUS_ACTIVE_INDEX_REBUILDING"})
 # 状态读撞上写者提交或检查点占锁时，有界阻塞重读一次的等待上限（秒）；无竞争时仍只走一次非阻塞读。
 _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS = 0.2
+# 终态摘成员撞上写者提交或后台步占锁时，有界阻塞重试一次的等待上限（秒，B5B）；仍忙才交后台清理并唤醒它。
+_ACTIVE_INDEX_FORGET_WAIT_SECONDS = 0.05
 _STATE_LOCK = threading.Lock()
 # 本进程各库的启动全量核对进度与后台线程；进程重启必须重新核对一轮，读者才认覆盖。
 _PASSES: dict[str, _Pass] = {}
@@ -274,18 +276,29 @@ def _forget_finished(db: sqlite3.Connection, inbox: Path, name: str, *, now: flo
 
 # LLM: 尽力而为：库不存在就不建库；非阻塞取写锁，忙或出错留给后台清理。B5A：留给后台时立即唤醒它——没有常驻的
 #   周期清理，已结束成员若一直无人清理，会把该 owner 的分片撑过读上限而让状态永远未知。
+#   B5B：非阻塞一次撞上忙（别的写者提交、后台一步占锁）时，按 _ACTIVE_INDEX_FORGET_WAIT_SECONDS 的绝对截止阻塞重试
+#   一次，仍忙或出错才交后台并唤醒——普通提交冲突不再每次起一条后台线程或重排一轮全表清理。调用方都不持有本库的锁。
 # 函数用途: 终态提交移除热文件后，把已结束请求从 owner 成员里摘掉，保持读路径 O(在途条目)。
 def forget_finished_active_request(inbox: Path, name: str) -> None:
     db_path = _database(inbox)
     try:
         if projection_file_stamp(db_path) == "missing":
             return
-        with private_projection_connection(db_path, blocking=False) as db:
-            if len(_present_tables(db)) == len(_TABLES):
-                _forget_finished(db, inbox, name, now=time.time())
+        try:
+            _forget_finished_once(db_path, inbox, name, deadline=None)
+        except BlockingIOError:
+            _forget_finished_once(db_path, inbox, name,
+                                  deadline=time.monotonic() + _ACTIVE_INDEX_FORGET_WAIT_SECONDS)
     except _RETRYABLE:
         _log.debug("Gateway active index cleanup deferred for %s", name, exc_info=True)
         wake_active_index_after_failure(inbox)
+
+
+# 函数用途: 在一次写事务里摘掉一个已结束成员；deadline 为 None 时非阻塞取锁，否则阻塞到该绝对截止。
+def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: float | None) -> None:
+    with private_projection_connection(db_path, blocking=deadline is not None, deadline=deadline) as db:
+        if len(_present_tables(db)) == len(_TABLES):
+            _forget_finished(db, inbox, name, now=time.time())
 
 
 # LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按

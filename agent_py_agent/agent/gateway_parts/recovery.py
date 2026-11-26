@@ -1295,6 +1295,7 @@ def _terminal_marker_audit_stamps(paths, canonical: Path) -> tuple | None:
 # LLM: S5-1c P4：已知键审计对已确认行的marker核对是可重建投影的新鲜度检查。派生文件stat指纹都没变、距上次完整读核不到一小时
 #   （停放中的行不超过停放到期）就沿用上次“一致”的结论，省掉nofollow逐级打开读marker；任一指纹变化、淘汰或到期都回到完整核对，
 #   每行至少每小时完整复核一次。缓存只记“已核且一致”，不确认、不唤醒、不授结算或owner权限；进程重启即清空。
+#   B5B：指纹在完整核对之前取；核对期间有并发写入时，核完再取一次，两次一致才缓存，不把旧指纹记成“一致”。
 # 函数用途: 按stat指纹节流已确认终态的marker重读，同时保住每小时完整复核。
 def _terminal_marker_audit_matches(paths, canonical: Path, now: float) -> bool:
     key, stamps = str(canonical), _terminal_marker_audit_stamps(paths, canonical)
@@ -1311,6 +1312,10 @@ def _terminal_marker_audit_matches(paths, canonical: Path, now: float) -> bool:
                 _TERMINAL_MARKER_AUDIT_CACHE.pop(key, None)
             return False
         valid_until = min(valid_until, parked_until)
+    if stamps is not None and _terminal_marker_audit_stamps(paths, canonical) != stamps:
+        with _TERMINAL_MARKER_AUDIT_LOCK:
+            _TERMINAL_MARKER_AUDIT_CACHE.pop(key, None)
+        return True
     if stamps is not None:
         with _TERMINAL_MARKER_AUDIT_LOCK:
             if key not in _TERMINAL_MARKER_AUDIT_CACHE and len(_TERMINAL_MARKER_AUDIT_CACHE) >= _TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT:

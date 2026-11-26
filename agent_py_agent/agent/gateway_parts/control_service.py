@@ -3734,6 +3734,9 @@ def _snapshot_status_index(paths, scope, *, thread_id=""):
 #   B5A：两处都缺失时再看一次 pending——反向的重排队搬运夹在前两次之间必在第三次看到；不再依赖它推进提交前沿
 #   （登记撞锁没登记上、或意图被后台提前转换时都不推进）。只有前两次都缺失才多一次 lstat。
 #   消失的文件不算候选；仍在却读不出的记原缺口码。
+#   B5B：一个名字在第一处“读时仍在”的位置定论（计入候选、记缺口或不属本作用域）后不再探后面几处，认领夹在中间
+#   也不会一条请求在 pending 与 processing 各算一次；lstat 见到、读正文前就被搬走的文件当作这一处没见到，接着探下一处，
+#   反向重排队夹在 lstat 与读正文之间同样在第三次看到。
 # 函数用途: 逐个核读分片成员名对应的本 owner 原文件，返回 (六元组, 缺口码列表, 无热文件的成员数)。
 def _verify_status_members(paths, scope, names, thread_id):
     from .recovery_pending_index import projection_file_stamp
@@ -3742,24 +3745,23 @@ def _verify_status_members(paths, scope, names, thread_id):
     gaps, stale = [], 0
     for name in names:
         hot = False
-        for probe, (processing, folder) in enumerate(((False, paths.inbox), (True, paths.processing),
-                                                      (False, paths.inbox))):
-            if probe == 2 and hot:
-                break
+        for processing, folder in ((False, paths.inbox), (True, paths.processing), (False, paths.inbox)):
             path = folder / name
             if projection_file_stamp(path) == "missing":
                 continue
-            hot = True
             entry = found[processing]
             record, readable = _snapshot_status_record(paths, path, scope, processing=processing, thread_id=thread_id)
-            if not readable and projection_file_stamp(path) != "missing":
+            if record is None and projection_file_stamp(path) == "missing":
+                continue
+            hot = True
+            if not readable:
                 entry[2] = False
                 gaps.append(f"STATUS_{'PROCESSING' if processing else 'QUEUE'}_RECORD_UNREADABLE")
-            if record is None:
-                continue
-            entry[1] += 1
-            if entry[0] is None or _request_timestamp(record.payload) < _request_timestamp(entry[0].payload):
-                entry[0] = record
+            if record is not None:
+                entry[1] += 1
+                if entry[0] is None or _request_timestamp(record.payload) < _request_timestamp(entry[0].payload):
+                    entry[0] = record
+            break
         stale += not hot
     (active, active_count, active_complete), (queued, queued_count, queued_complete) = found[True], found[False]
     if active_count > 1:

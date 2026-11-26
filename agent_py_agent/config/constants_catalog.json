@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1898,
+  "count": 1899,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7258,6 +7258,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "状态读撞上写者提交或检查点占锁时，有界阻塞重读一次的等待上限（秒）；无竞争时仍只走一次非阻塞读。"
+    },
+    {
+      "name": "_ACTIVE_INDEX_FORGET_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": "终态摘成员撞上写者提交或后台步占锁时，有界阻塞重试一次的等待上限（秒，B5B）；仍忙才交后台清理并唤醒它。"
     },
     {
       "name": "_ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS",
