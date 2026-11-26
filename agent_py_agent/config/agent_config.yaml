@@ -1348,12 +1348,11 @@ gateway_http_listen_backlog: auto
 gateway_http_max_request_workers: auto
 # HTTP已接纳的排队和执行请求总量（也是停泊长轮询容量），默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值256；派生 max(256, min(FD预算/4, 64×CPU))），至少等于请求线程数，显式值超过 FD 预算时截断；不等同业务inflight，重启加载。
 gateway_http_max_outstanding_requests: auto
-# 控制请求的VIP快速车道，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值10；派生 clamp(CPU/2, 10, 64)），范围0..128；0关闭独立车道。
 # Gateway 的 HTTP、模型、工具及请求执行线程空闲达到此秒数后自然退出，范围 0..86400。
 # 设为 0 关闭空闲退出，已有工作仍会完成，关闭服务时仍会回收线程；由宿主管理员修改，重启 Gateway 加载。
 gateway_worker_idle_retire_seconds: 30.0
-# /stop、/cancel、健康检查和控制轮询不与繁忙的普通请求争抢工作线程，避免排在长请求后面。
-# 车道本身仍有容量上限，业务认证和权限不变；默认 auto（Gateway 内派生 clamp(CPU/2, 10, 64)，现值10为下限，无画像取10），0关闭独立车道；保存后重启Gateway生效。
+# 控制请求的VIP快速车道：/stop、/cancel、健康检查和控制轮询不与繁忙的普通请求争抢工作线程，避免排在长请求后面。
+# 车道本身仍有容量上限，业务认证和权限不变；默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值10；派生 clamp(CPU/2, 10, 64)），范围0..128；0关闭独立车道；保存后重启Gateway生效。
 gateway_http_control_lane_workers: auto
 # Web/SSE/NDJSON长连接的独立流池，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 clamp(min(FD预算/8, 16×内存GiB), 128, 16384)），范围0..16384，显式值超过 FD 预算时截断；0关闭独立池。
 # 正在输出token的连接移交给流池，尽快归还普通HTTP请求线程；飞书消息不占用此池。

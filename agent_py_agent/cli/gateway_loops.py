@@ -343,7 +343,8 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
             if signal is not None:
                 interval = hub.fallback_poll_seconds or wait_seconds
                 if dispatcher.backoff.consecutive_failures:
-                    stop_event.wait(interval)
+                    # T5A-30：出错时仍按退避等待，兜底间隔只作下限；否则持续故障（如磁盘满）每个兜底间隔就重试一次。
+                    stop_event.wait(max(interval, wait_seconds))
                 else:
                     signal.wait(interval, stop_event)
             elif ready is not None and not dispatcher.backoff.consecutive_failures:
@@ -981,6 +982,8 @@ class _DispatcherMaintenanceLanes:
         self._recovery_wake = threading.Event()
         # S4-5：事件中心未开启时，输入对账车道靠本进程回执写前登记唤醒（空载退避中也立即醒来）。
         self._reconcile_wake = threading.Event()
+        # T5A-11：同理，事件中心未开启时，终态投影车道靠本进程终态写前登记唤醒。
+        self._projection_wake = threading.Event()
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
@@ -1098,15 +1101,21 @@ class _DispatcherMaintenanceLanes:
         topic = "terminal" if site is _PROJECTION_SITE else "input" if site is _RECONCILE_SITE else None
         hub = hub_for_paths(self._dispatcher.paths) if topic is not None else None
         signal = hub.signal((topic,)) if hub is not None else None
-        if site is _RECONCILE_SITE:
+        if site is _PROJECTION_SITE or site is _RECONCILE_SITE:
             from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
 
             # T4-15：回执写入（pending/queued/terminal_unknown/consumed）只经写前登记唤醒，不发布 hub("input")；
             #   有事件中心时同样登记，回调改为唤醒信号等待（SignalView.wake 只置事件，不发布、不调消费方）。
-            unregister = register_recovery_change_waker(self._dispatcher.paths.root, "receipt",
-                                                         signal.wake if signal is not None else self._reconcile_wake.set)
+            # T5A-11：终态投影车道对称登记终态写前唤醒：事件中心关闭（ring=0）时不再盲等空载封顶（最长 30 秒），
+            #   开启时没有另发 hub("terminal") 的本进程终态写入也能唤醒。
+            projection = site is _PROJECTION_SITE
+            fallback = self._projection_wake if projection else self._reconcile_wake
+            unregister = register_recovery_change_waker(self._dispatcher.paths.root,
+                                                         "terminal" if projection else "receipt",
+                                                         signal.wake if signal is not None else fallback.set)
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._recovery_wake if recovery
+                else self._projection_wake if site is _PROJECTION_SITE and signal is None
                 else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
         backoff = LoopErrorBackoff()
         idle = IdleBackoff()
@@ -1167,6 +1176,7 @@ class _DispatcherMaintenanceLanes:
         self._ready_wake.set()
         self._recovery_wake.set()
         self._reconcile_wake.set()
+        self._projection_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
