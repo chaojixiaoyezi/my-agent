@@ -53,6 +53,21 @@ def _plain_message_source_stamp(store, thread_id):
         os.close(descriptor)
 
 
+# LLM: T5A-25：只给停泊唤醒用，不进空页缓存、不做游标重置。分段布局（有 manifest）取 manifest 与 hot 文件身份对：
+#   追加改 hot 文件，换段改 manifest。不是原生读口、没有 manifest、叶子不安全或读不到时返回 None（未知，正式读口兜底）。
+# 函数用途: 返回分段消息布局的唤醒观测。
+def _segmented_message_stamp(store, thread_id):
+    if type(store) is not ConversationStore or type(store.messages) is not MessageStore or store.messages.storage is not store.storage:
+        return None
+    from ..conversation.store_messages import _transcript_revision
+
+    try:
+        revision = _transcript_revision(store.storage.message_path(thread_id))
+    except Exception:
+        return None
+    return revision if revision[0] is not None else None
+
+
 # LLM: 同一次读取里游标重置判定与等待水位都是“读前”观测，背靠背各做一次 nofollow 目录遍历；这里只让它们共用第一次
 #   的结果。备忘随上下文结束丢弃，不跨请求、不跨线程；读后复核（空页缓存的 after）与停泊探针始终重新观测。
 #   异常不进备忘，下一调用方照原样重新观测。3.14t 上本段内启动的线程（及本段内复制的 Context）会继承这份绑定：备忘
@@ -174,6 +189,9 @@ class _NoticeWatch:
             if source is not None:
                 # 空线程的等待只看自己的文件。另一线程新建共用父目录不构成本线程变化。
                 source = source[-1] or ()
+            else:
+                # T5A-25：分段布局没有单文件观测；不再按“未变”处理，否则只有追加消息时要等到长轮询截止。
+                source = _segmented_message_stamp(self._store, self._thread_id)
         except FileNotFoundError:
             source = ()
         except (OSError, ValueError, TypeError, AttributeError):

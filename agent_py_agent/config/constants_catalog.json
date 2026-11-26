@@ -7382,10 +7382,10 @@
     {
       "name": "NOTICE_HINT_TARGETS_MAX_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/request_event_hub.py",
-      "value": 4096,
+      "value": 16384,
       "unit": "个",
       "category": "上限预算",
-      "description": "S5-4b：通知提示目标登记的上限（个）。按会话存储根登记停泊过通知长轮询的 owner，满了淘汰最早登记的；淘汰只少发提示，分桶补查兜底。"
+      "description": "T5A-04：与读视图 owner 标记表一样取 16384，容得下 5,000 owner 的目标规模。"
     },
     {
       "name": "_SCOPE_LOCK_COUNT",

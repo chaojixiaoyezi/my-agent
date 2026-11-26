@@ -408,6 +408,16 @@ class RequestEventHub:
             subscription._event.set()
         return subscription
 
+    # LLM: T5A-04：只读查主题是否存在且有订阅者；不建主题、不动到期队列。读到的是瞬时值，调用方只拿它省掉无人等待的发布。
+    # 函数用途: 返回主题当前是否有订阅者。
+    def has_subscribers(self, topic) -> bool:
+        key = _topic_key(topic)
+        if key is None:
+            return False
+        with self._lock:
+            state = self._topics.get(key)
+            return not self._closed and state is not None and bool(state.subscribers)
+
     def topic_mark(self, topic) -> tuple[object | None, int]:
         """只读主题代次和提交序号，用于发现驱逐后重建。"""
         key = _topic_key(topic)
@@ -462,9 +472,12 @@ def hub_from_config(config) -> RequestEventHub | None:
         return None
     return RequestEventHub(
         ring_events=ring,
+        # T5A-04：停泊通知长轮询每个 owner 订阅一个 ("notice", owner) 主题，停泊容量一并计入主题预算，
+        #   不挤占请求与 owner 主题。
         topic_capacity=(
             _integer(getattr(config, "gateway_global_inflight_limit", 0))
             + 3 * _integer(getattr(config, "owner_agent_pool_max_agents", 0))
+            + _integer(getattr(config, "gateway_http_max_outstanding_requests", 0))
         ),
         subscribers_per_topic=_integer(getattr(config, "gateway_user_inflight_limit", 0)),
         idle_seconds=getattr(config, "owner_agent_idle_seconds", 0),
@@ -525,7 +538,8 @@ def unbind_hub(paths, hub: RequestEventHub) -> None:
 
 
 # S5-4b：通知提示目标登记的上限（个）。按会话存储根登记停泊过通知长轮询的 owner，满了淘汰最早登记的；淘汰只少发提示，分桶补查兜底。
-NOTICE_HINT_TARGETS_MAX_COUNT = 4096
+#   T5A-04：与读视图 owner 标记表一样取 16384，容得下 5,000 owner 的目标规模。
+NOTICE_HINT_TARGETS_MAX_COUNT = 16384
 # 会话存储根（str）-> (事件中心弱引用, owner_id)。只在锁内写；读不加锁（dict 单次取值线程安全），读到旧值只影响一次提示。
 _notice_targets: dict[str, tuple[weakref.ReferenceType, str]] = {}
 _notice_targets_lock = threading.Lock()
@@ -548,6 +562,8 @@ def bind_notice_target(storage_root, hub: RequestEventHub | None, owner_id: str)
 
 # LLM: S5-4b：进程内写者要在写入对读者可见、并且已经放开写锁之后再调用。如果在锁内发提示，reactor 的非阻塞水位读会撞上这把锁，这次提示就白白读空。
 #   以下情况都静默返回：未登记、事件中心已被回收、事件中心已关闭。提示本身可丢，由分桶补查兜底；本函数不做 I/O，也不抛错。
+#   T5A-04：没有订阅者（此刻没人停泊）时不发：发布会新建主题并让它闲置保留一段时间，白占共享主题预算。
+#   停泊准入“先订阅、再复核”兜住订阅之前的写入。
 # 函数用途: 按会话存储根，向 ("notice", owner_id) 发一条通知提示。
 def publish_notice_hint(storage_root, kind: str) -> None:
     try:
@@ -555,7 +571,7 @@ def publish_notice_hint(storage_root, kind: str) -> None:
         if target is None:
             return
         hub = target[0]()
-        if hub is not None:
+        if hub is not None and hub.has_subscribers(("notice", target[1])):
             hub.publish(("notice", target[1]), kind, "", {})
     except Exception:
         return

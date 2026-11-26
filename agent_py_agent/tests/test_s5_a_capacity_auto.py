@@ -227,7 +227,8 @@ def test_http_service_uses_effective_values(host, tmp_path, monkeypatch):
         assert service.business_stream_pool.max_streams == 2048
         hub = service.request_event_hub
         assert hub is not None and hub.ring_events == 128 and hub.fallback_poll_seconds == 2.0
-        assert hub.topic_capacity == 512 + 3 * 307 and hub.subscribers_per_topic == 128
+        # 主题预算 = 在途上限 + 3 × owner 池 + 停泊容量（T5A-04）。
+        assert hub.topic_capacity == 512 + 3 * 307 + 2048 and hub.subscribers_per_topic == 128
     finally:
         service.stop()
 
