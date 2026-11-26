@@ -424,23 +424,23 @@ def test_store_tasks_cache_lock_pop_clone_and_oversize(tmp_path, monkeypatch):
 def test_store_threads_cache_migrated_and_legacy_ordereddict_seam(tmp_path, monkeypatch):
     assert isinstance(store_threads._THREAD_RECORD_CACHE, ShardedByteBudgetCache)
     store_threads._clear_cached_threads()
-    assert store_threads._THREAD_RECORD_CACHE_TOTAL_BYTES == 0
+    assert store_threads._THREAD_RECORD_CACHE.total_bytes == 0
 
     row = ConversationThread(thread_id="t-1", canonical_user_id="owner", metadata={"nested": [1]})
     p1 = tmp_path / "t-1.json"
     p2 = tmp_path / "t-2.json"
     store_threads._store_cached_thread(p1, (1, 120, 2, 3), row)
     store_threads._store_cached_thread(p2, (2, 180, 2, 3), replace(row, thread_id="t-2"))
-    assert store_threads._THREAD_RECORD_CACHE_TOTAL_BYTES == 300
+    assert store_threads._THREAD_RECORD_CACHE.total_bytes == 300
     assert str(p1) in store_threads._THREAD_RECORD_CACHE
     assert all(type(k) is str for k in store_threads._THREAD_RECORD_CACHE.keys())
     with pytest.raises(TypeError):
         _ = p1 in store_threads._THREAD_RECORD_CACHE
 
     store_threads._drop_cached_thread(p1)
-    assert store_threads._THREAD_RECORD_CACHE_TOTAL_BYTES == 180
+    assert store_threads._THREAD_RECORD_CACHE.total_bytes == 180
     store_threads._clear_cached_threads()
-    assert store_threads._THREAD_RECORD_CACHE_TOTAL_BYTES == 0
+    assert store_threads._THREAD_RECORD_CACHE.total_bytes == 0
 
     # 猴补丁为普通 OrderedDict 时完整走既有回退路径与精确全局 LRU 顺序。
     monkeypatch.setattr(store_threads, "_THREAD_RECORD_CACHE", OrderedDict())

@@ -109,7 +109,8 @@ _THREAD_RECORD_CACHE: ShardedByteBudgetCache = ShardedByteBudgetCache(
     ),
     max_entry_bytes=lambda: _THREAD_RECORD_CACHE_MAX_RECORD_BYTES,
 )
-# 线程记录只读缓存当前累计估算字节数，随缓存增删维护。
+# T6-04：分片缓存直接读 _THREAD_RECORD_CACHE.total_bytes，热路径不再为同步这个值逐片取 16 把锁。
+# 线程记录只读缓存当前累计估算字节数，只在测试替换成普通 OrderedDict 的回退路径上维护。
 _THREAD_RECORD_CACHE_TOTAL_BYTES: int = 0
 
 # 精确绑定热读只保存请求过的键；不把整个历史绑定表常驻内存。
@@ -162,9 +163,11 @@ def _store_cached_thread(
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
     cache = _THREAD_RECORD_CACHE
     if fingerprint is None or fingerprint[1] > _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
-        if isinstance(cache, ShardedByteBudgetCache) and fingerprint is not None:
+        # 超单条上限：经 put 按超限拒收（计 oversize_reject）并移走旧条目；上限 <= 0 时分片缓存的单条上限视为不限，
+        #   put 会真的存进 None，所以直接移除（T6-14）。
+        if (isinstance(cache, ShardedByteBudgetCache) and fingerprint is not None
+                and _THREAD_RECORD_CACHE_MAX_RECORD_BYTES > 0):
             cache.put(str(path), None, size_bytes=fingerprint[1])
-            _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
         else:
             _drop_cached_thread(path)
         return
@@ -172,7 +175,6 @@ def _store_cached_thread(
     key = str(path)
     if isinstance(cache, ShardedByteBudgetCache):
         cache.put(key, _CachedThread(fingerprint, snapshot, fingerprint[1]), size_bytes=fingerprint[1])
-        _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
         return
     with _THREAD_RECORD_CACHE_LOCK:
         if not cache:
@@ -196,9 +198,7 @@ def _drop_cached_thread(path: Path) -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
-        removed = cache.pop(str(path), None)
-        if removed is not None:
-            _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
+        cache.pop(str(path), None)
         return
     with _THREAD_RECORD_CACHE_LOCK:
         previous = cache.pop(str(path), None)

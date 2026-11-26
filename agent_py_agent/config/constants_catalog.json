@@ -5865,7 +5865,7 @@
       "value": 0,
       "unit": "字节",
       "category": "其它",
-      "description": "线程记录只读缓存当前累计估算字节数，随缓存增删维护。"
+      "description": "线程记录只读缓存当前累计估算字节数，只在测试替换成普通 OrderedDict 的回退路径上维护。"
     },
     {
       "name": "USAGE_SOURCE_DRAIN_IDLE_SECONDS",

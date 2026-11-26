@@ -109,6 +109,9 @@ class ShardedByteBudgetCache:
         # 仅在首次写入或上限变化时更新，稳态 put 只读不写，避免 3.14t 跨核缓存行抖动。
         self._last_max_entries: int = -1
         self._last_max_bytes: int = -1
+        # T6-03：有分片超出自己的份额（超大单条、预算收紧、从小上限放大后的遗留）时为真，此后写入一律走全局淘汰，
+        #   直到全局淘汰确认每个分片都回到份额内。只在持有全部分片锁时写；put 无锁读，偶尔读到旧值只多做一次全局淘汰。
+        self._over_share = False
         self._registered_health = False
         if register_health:
             health_metrics.register_health_provider("caches", self._name, self.stats)
@@ -213,11 +216,12 @@ class ShardedByteBudgetCache:
                     shard.bytes_used -= evicted.size_bytes
                     shard.evictions += 1
 
-        if tiny_cap or shrunk:
+        if tiny_cap or shrunk or self._over_share:
             self._evict_global(total_max_entries, total_max_bytes)
         return True
 
-    # LLM: 仅在小上限测试或动态缩容时进入；按 0..shard_count-1 升序持锁，淘汰各分片队头中访问时刻最早的条目。
+    # LLM: 小上限、动态缩容或有分片超出份额时进入；按 0..shard_count-1 升序持锁，淘汰各分片队头中访问时刻最早的条目。
+    #   淘汰完仍持全部锁时重算"是否有分片超出份额"，供之后的常规写入决定是否继续走全局淘汰（T6-03）。
     # 函数用途: 跨分片执行全局精确条目与字节预算淘汰，保证总条目与总字节严格不超限。
     def _evict_global(self, total_max_entries: int, total_max_bytes: int) -> None:
         acquired: list[_CacheShard] = []
@@ -244,9 +248,21 @@ class ShardedByteBudgetCache:
                 oldest_shard.evictions += 1
                 total_entries -= 1
                 total_bytes -= evicted.size_bytes
+            self._over_share = self._any_shard_over_share_locked(total_max_entries, total_max_bytes)
         finally:
             for shard in reversed(acquired):
                 shard.lock.release()
+
+    # LLM: 调用方须已持全部分片锁；份额按 divmod 分摊，与 put 的单分片上限同一算法。
+    # 函数用途: 判断是否有分片的条目数或字节数超出它在当前总上限下的份额。
+    def _any_shard_over_share_locked(self, total_max_entries: int, total_max_bytes: int) -> bool:
+        e_base, e_rem = divmod(total_max_entries, self._shard_count)
+        b_base, b_rem = divmod(total_max_bytes, self._shard_count)
+        for index, shard in enumerate(self._shards):
+            if (len(shard.entries) > e_base + (1 if index < e_rem else 0)
+                    or shard.bytes_used > b_base + (1 if index < b_rem else 0)):
+                return True
+        return False
 
     # 函数用途: 移除指定精确 str 键并归还其估算字节计数；未命中时返回 default 或抛出 KeyError。
     def pop(self, key: str, *default: Any) -> Any:
