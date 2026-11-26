@@ -138,7 +138,9 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
     """按原代次非阻塞恢复；无法完整读取时永久保留源/四文件备份和操作说明。"""
     db, state = Path(path).absolute(), {}
     try:
-        with runtime_db_generation_guard(db, exclusive=True, create_intent=not automatic):
+        # 自动恢复不签发意图，但成功完成（healthy/recovered/superseded）时消费它已核对过的结构异常意图，
+        # 否则意图永远留着，之后每次打开都 recovery_pending。
+        with runtime_db_generation_guard(db, exclusive=True, create_intent=not automatic, consume_intent=automatic):
             if automatic:
                 # 锁外selector不是消费权；原控制者可能已完成，或又签发了人工排空意图。
                 if not runtime_db_recovery_pending(db):

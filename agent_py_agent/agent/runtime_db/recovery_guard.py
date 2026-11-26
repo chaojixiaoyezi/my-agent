@@ -225,10 +225,12 @@ def _lock_windows_generation(descriptor, *, exclusive, blocking):
         raise ctypes.WinError(error)
 
 
+# LLM: consume_intent 只给自动恢复用：它不签发意图，却消费结构异常签发的那份；EX 内成功完成才在仍持锁时删除，
+#   失败、延期或抛出时意图原样保留，交原控制者或下次自动恢复。
 @contextmanager
 def runtime_db_generation_guard(
     path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
-    readonly_parent_fd: int | None = None, readonly_existing: bool = False,
+    readonly_parent_fd: int | None = None, readonly_existing: bool = False, consume_intent: bool = False,
 ) -> ContextManager[None]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
@@ -297,7 +299,7 @@ def runtime_db_generation_guard(
             state[3] = False
             _EXCLUSIVE.reset(token)
         try:
-            if exclusive and completed and create_intent:
+            if exclusive and completed and (create_intent or consume_intent):
                 intent = _intent_path(path)
                 with json_io.locked_json_path(intent, blocking=False):
                     intent.unlink(missing_ok=True)
