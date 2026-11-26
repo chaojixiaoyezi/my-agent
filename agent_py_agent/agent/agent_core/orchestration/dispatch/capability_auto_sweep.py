@@ -997,7 +997,7 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
     pending_siblings = (not running_errors and not recovery_errors and isinstance(manager, SubAgentManager)
                         and manager.persistence.run_index.readiness()["pending"])
     fully_stalled_host_pids = (
-        set()
+        {}
         if (running_errors or recovery_errors or pending_siblings)
         else _fully_stalled_source_host_pids(all_tasks)
     )
@@ -1062,7 +1062,7 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
 def _dead_running_reclaim_facts(
     task: Any,
     decision: Any,
-    fully_stalled_host_pids: set[int],
+    fully_stalled_host_pids: dict[int, str],
     stalled_host_cleanup: dict[int, dict[str, object]],
 ) -> dict[str, object] | None:
     from ....common.audit_activation import (
@@ -1195,8 +1195,10 @@ def _session_worker_pid(session: dict[str, object]) -> int:
 # but only when every still-running session on the PID is an Audit source
 # worker and every one has stale heartbeat.  A healthy sibling or an in-process
 # gateway runner vetoes host termination.
-# 函数用途: 找出“整个独立来源工作者宿主都已假死”的 PID；不靠进程名或 Prompt 判断。
-def _fully_stalled_source_host_pids(tasks: list[object]) -> set[int]:
+# LLM: T7-07：同时带出会话记下的宿主出生标识，终止时据此核对仍是同一进程；同一 PID 上的会话标识不一致
+#   （PID 曾被别的宿主用过）时无法确认身份，不列入。
+# 函数用途: 找出“整个独立来源工作者宿主都已假死”的 PID 及其出生标识；不靠进程名或 Prompt 判断。
+def _fully_stalled_source_host_pids(tasks: list[object]) -> dict[int, str]:
     import os
 
     from ....common.audit_activation import (
@@ -1221,7 +1223,7 @@ def _fully_stalled_source_host_pids(tasks: list[object]) -> set[int]:
             continue
         sessions_by_pid.setdefault(pid, []).append((task, session))
 
-    stalled: set[int] = set()
+    stalled: dict[int, str] = {}
     for pid, rows in sessions_by_pid.items():
         if pid == os.getpid() or not is_pid_alive(pid):
             continue
@@ -1239,15 +1241,19 @@ def _fully_stalled_source_host_pids(tasks: list[object]) -> set[int]:
             continue
         if any(has_fresh_runner_session(task) for task, _session in rows):
             continue
-        stalled.add(pid)
+        tokens = {str(session.get("worker_birth_token") or "") for _task, session in rows}
+        if len(tokens) != 1:
+            continue
+        stalled[pid] = tokens.pop()
     return stalled
 
 
 # 函数用途: 回收已由上面全宿主判据确认的假死进程；只有终止事实明确后才允许重派。
+#   T7-07：按会话记下的出生标识终止；PID 已换主返回 identity_changed、标识为空返回 identity_unavailable，都不发信号。
 # LLM: 原MP只读真实原进程/claim来源，typed未知原样越过普通catch；保main Count0及原恢复顺序，不以TTL/PID猜退出或补权限。
 # 函数用途: 继续原子代理监督或收口，来源未核实时保留责任而不自动重跑。
 def _terminate_fully_stalled_source_hosts(
-    host_pids: set[int],
+    host_pids: dict[int, str],
 ) -> dict[int, dict[str, object]]:
     if not host_pids:
         return {}
@@ -1261,7 +1267,8 @@ def _terminate_fully_stalled_source_hosts(
                 for pid in sorted(host_pids)}
     from ....subagents.process_control import terminate_pid_with_escalation
 
-    return {pid: dict(terminate_pid_with_escalation(pid) or {}) for pid in sorted(host_pids)}
+    return {pid: dict(terminate_pid_with_escalation(pid, expected_birth_token=host_pids[pid]) or {})
+            for pid in sorted(host_pids)}
 
 
 # LLM: 创建锁内复核原 attempt/session；自然终态走原 finalizer，安全封存的崩溃轮才重排，DB 事务结束后再写 canonical。

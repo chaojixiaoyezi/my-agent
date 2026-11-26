@@ -830,6 +830,10 @@ def test_supervision_kills_fully_stalled_source_worker_host(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         start_new_session=True,
     )
+    from agent_py_agent.agent.subagents.process_control import capture_process_birth_token
+
+    # T7-07：会话记下宿主出生标识，回收按它核对仍是同一进程才终止。
+    birth_token = capture_process_birth_token(process.pid)
     tasks = []
     try:
         for index in range(2):
@@ -840,6 +844,7 @@ def test_supervision_kills_fully_stalled_source_worker_host(
                 session={
                     **_session(age_seconds=120.0),
                     "worker_pid": process.pid,
+                    "worker_birth_token": birth_token,
                     "process_epoch": "frozen-host",
                     "in_process": False,
                 },
@@ -868,9 +873,10 @@ def test_supervision_kills_fully_stalled_source_worker_host(
         real_terminate = process_control.terminate_pid_with_escalation
         real_requeue = capability_auto_sweep._requeue_dead_running
 
-        def _terminate_first(pid: int):
+        def _terminate_first(pid: int, **options):
             events.append(f"terminate:{pid}")
-            return real_terminate(pid)
+            assert options == {"expected_birth_token": birth_token}
+            return real_terminate(pid, **options)
 
         def _requeue_after_terminate(*args, **kwargs):
             assert events and events[0] == f"terminate:{process.pid}"
