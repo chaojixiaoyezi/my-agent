@@ -98,6 +98,8 @@ LIVE_CONFIG_MAX_STALENESS_SECONDS = 1.0
 LIVE_CONFIG_CONSISTENT_READ_ATTEMPTS_COUNT = 3
 # 单调时钟接缝：生产恒为 time.monotonic，测试可替换以验证时效界而不真实等待。
 _monotonic = time.monotonic
+# T5A-14：进程内写入代次：可变状态，不是常数；只增不减，每个写入作用域退出时在 _LOCK 下递增一次。
+_write_epoch = 0
 
 
 def _same_live_value(left: object, right: object) -> bool:
@@ -210,6 +212,9 @@ def register_live_config(config) -> None:
 
 # LLM: 不持 _LOCK 调用；已有绑定直接复用其来源（不 resolve、不 stat）；否则 resolve 路径，仅在本进程首次遇到该路径时
 #   做一次一致读。返回强引用，调用方持有到登记完成，弱值表才不会立即回收新来源；首次读失败直接抛出。
+#   T5A-14：首次读在 _LOCK 之外，读完到登记之间可能有写入作用域整段结束（它只遍历已登记的来源，看不到这一份）。
+#   读前在 _LOCK 下记下写入代次，登记时（同一把 _LOCK 下）代次已变就把新来源的快照标为立即过期：首次使用时阻塞
+#   一致重读，拿到写后（回滚时恢复后）的字节，不再在半个时效界内沿用读前的旧值。代次未变时照旧直接沿用。
 # 函数用途: 在锁外取得配置所属的文件来源，必要时完成首次加载。
 def _preload(config) -> _FileConfigs | None:
     raw_path = getattr(config, "config_path", "")
@@ -221,16 +226,19 @@ def _preload(config) -> _FileConfigs | None:
     path = Path(raw_path).expanduser().resolve()
     with _LOCK:
         source = _FILES.get(path)
+        epoch = _write_epoch
     if source is not None:
         return source
     policy = config.runtime_guard_policy
     guards = {Path(policy.source_path)} if isinstance(policy, RuntimeGuardPolicy) and policy.source_path else set()
     policies: dict = {}
-    loaded = _FileConfigs(path, _read_sources(path, None, policies, guards, force=True), policies=policies)
+    snapshot = _read_sources(path, None, policies, guards, force=True)
     with _LOCK:
         source = _FILES.get(path)
         if source is None:
-            _FILES[path] = source = loaded
+            if _write_epoch != epoch:
+                snapshot = replace(snapshot, checked_at=float("-inf"))
+            _FILES[path] = source = _FileConfigs(path, snapshot, policies=policies)
     return source
 
 
@@ -784,6 +792,14 @@ def _write_scope_sources(targets, held=()) -> list:
         key=lambda source: str(source.path))
 
 
+# LLM: T5A-14：写入作用域退出时调用，此时写入（含回滚）已落盘；在 _LOCK 下递增，与首次加载的读前记录、登记时复核互斥。
+# 函数用途: 递增进程内写入代次。
+def _bump_write_epoch() -> None:
+    global _write_epoch
+    with _LOCK:
+        _write_epoch += 1
+
+
 # LLM: 调用方已持有该来源的刷新锁（写入作用域退出时）；IO 在 _LOCK 之外，_LOCK 只用于读取活守卫路径。强制一致重读并发布；
 #   任何失败（含 KeyboardInterrupt 等非 Exception）都只把快照标为立即过期，不改变写入结果。刷新锁无论如何都释放；
 #   非 Exception 的失败返回给调用方，由它在全部刷新锁释放之后重抛。
@@ -807,7 +823,8 @@ def _republish_and_release(source: _FileConfigs) -> BaseException | None:
 #   因此写入口返回前新值已对本进程热路径可见；发布出错只把快照标为立即过期，不改变写入结果。每把刷新锁无论如何都释放，
 #   KeyboardInterrupt 等非 Exception 失败也先兜底发布，全部锁释放之后才重抛其中第一个。持有的来源发布完毕后按入口同一
 #   规则重新收集：作用域期间才首次加载（另一线程 _preload 可能读到旧字节或随后回滚的候选字节）或才变为受影响的来源，
-#   逐个阻塞取刷新锁、强制重读发布、释放，从不同时持两把刷新锁。刷新器与热路径从不拿文件锁，锁序恒为
+#   逐个阻塞取刷新锁、强制重读发布、释放，从不同时持两把刷新锁。重新收集之前先递增写入代次（T5A-14）：读得更早、
+#   登记晚于这次收集的首次加载据此把自己的快照标为立即过期。刷新器与热路径从不拿文件锁，锁序恒为
 #   文件锁 → 刷新锁 → _LOCK。不直接改配置对象：各副本在下一次热路径调用时应用并得到变化键。
 # 函数用途: 让配置或守卫文件的进程内写入在写入口返回前就发布为新快照。
 @contextmanager
@@ -822,6 +839,7 @@ def live_config_write_scope(*paths):
         yield
     finally:
         interrupts = [_republish_and_release(source) for source in held]
+        _bump_write_epoch()
         for source in _write_scope_sources(targets, held):
             source.refresh_lock.acquire()
             interrupts.append(_republish_and_release(source))
