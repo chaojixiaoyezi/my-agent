@@ -1879,9 +1879,8 @@ def _directory_record(path: Path, mode: str) -> tuple[Any, ...]:
     fp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     if mode == "flat":
         return fp, None
-    fields = _read_cached_task_status_fields(path, stat_result=st)
-    cached = _TASK_STATUS_CACHE.get(str(path))
-    if cached is None or cached[0] != fp or cached[1:] != fields:
+    fields, verified = _read_task_status_fields_verified(path, stat_result=st)
+    if not verified:
         return None, fields
     return fp, fields
 
@@ -1973,27 +1972,36 @@ def _ledger_directory_scans(root: Path) -> tuple[_DirectoryProjection, ...]:
 # LLM: 仅缓存物理指纹未变文件的字符串投影；扫描器可传已读stat，失败不缓存。
 # 函数用途: 读取任务链接或运行状态文件的 task_id 与 status，未变化文件复用内存指纹快照。
 def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[str, str] | None:
+    return _read_task_status_fields_verified(path, stat_result=stat_result)[0]
+
+
+# LLM: 第二个返回值表示字段与入参 stat 的指纹一致（同指纹缓存命中，或读前读后指纹未变）；读期间文件变了就是
+#   False，扫描器据此不把它当稳定终态。T6-20：扫描器不再为确认这一点再查一次缓存（每次读两次 get 会让冷读也
+#   计成 50% 命中，并且 LRU 多挪一次）。
+# 函数用途: 读取任务状态字段，并说明这份字段是否对应入参 stat 的物理指纹。
+def _read_task_status_fields_verified(path: Path, *, stat_result=None) -> tuple[tuple[str, str] | None, bool]:
     try:
         before_st = path.stat() if stat_result is None else stat_result
     except OSError:
-        return None
+        return None, False
     before_fp = (before_st.st_ino, before_st.st_size, before_st.st_mtime_ns, before_st.st_ctime_ns)
     key = str(path)
     cached = _TASK_STATUS_CACHE.get(key)
     if cached is not None and cached[0] == before_fp:
-        return cached[1], cached[2]
+        return (cached[1], cached[2]), True
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
-        return None
+        return None, False
     if not isinstance(payload, dict):
-        return None
+        return None, False
     task_id = str(payload.get("task_id") or "").strip()
     status = str(payload.get("status") or "").strip()
     try:
         after_st = path.stat()
     except OSError:
         after_st = None
+    verified = False
     if after_st is not None:
         after_fp = (after_st.st_ino, after_st.st_size, after_st.st_mtime_ns, after_st.st_ctime_ns)
         if after_fp == before_fp:
@@ -2004,7 +2012,8 @@ def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[st
                 + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES
             )
             _TASK_STATUS_CACHE.put(key, (after_fp, task_id, status), size_bytes=entry_bytes)
-    return task_id, status
+            verified = True
+    return (task_id, status), verified
 
 
 # LLM: 链接生命周期、账本交集与runtime权威不变；扫描投影只复用历史项，活跃项每轮检查。
