@@ -9,6 +9,7 @@ import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..io.verified_read_cache import resolve_directory_cached
 from .models import ThreadGoal
 
 
@@ -100,9 +101,12 @@ _CLOCK_GROUPS_LOCK = threading.Lock()
 
 
 # LLM: resolved root 和 PID 是共享边界；同名 goal ID 不能跨 owner 共用，fork 后的新 store 不继承父进程基线。
+#   S4-5p：绝对根的规范路径经 resolve_directory_cached 取得（与 resolve(strict=False) 同值，可证明未变时复用），冷 owner
+#   每次通知读取新建 ConversationStore 时不再对存储根逐级 lstat；相对根照原样解析。
 # 函数用途: 为不同 Store 实例取得持有同一把锁和计时操作的共享对象，不写磁盘、不启动后台任务。
 def shared_goal_clocks(root: Path) -> GoalClockGroup:
-    key = (os.getpid(), str(root.resolve(strict=False)))
+    resolved = resolve_directory_cached(root) if root.is_absolute() else root.resolve(strict=False)
+    key = (os.getpid(), str(resolved))
     with _CLOCK_GROUPS_LOCK:
         group = _CLOCK_GROUPS.get(key)
         if group is None:
