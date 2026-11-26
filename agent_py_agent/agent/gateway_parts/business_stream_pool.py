@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 from collections import Counter
 from collections.abc import Mapping
 
 from ..common.fd_wait import fd_ready
+from ..common.owner_fair_share import ContentionFairShare
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.wake_event import WakeableEvent
 from ..conversation.business_access import BusinessError
@@ -95,6 +97,9 @@ class BusinessStreamPool:
             raise ValueError('stream_capacity_required')
         self.max_streams = max_streams
         self.per_owner_max = per_owner_max
+        # S5-8（D-9）：无竞争时单 owner 至多借到 75%（向上取整，2~3 条的小池不变），仍受 per_owner_max 约束。
+        self._owner_borrow_max = min(per_owner_max, -(-max_streams * 3 // 4))
+        self._fair = ContentionFairShare(max_streams)
         self.write_timeout_seconds = write_timeout_seconds
         self._lock = threading.Lock()
         self._tickets = set()
@@ -117,11 +122,19 @@ class BusinessStreamPool:
             raise RuntimeError('stream_pool_already_started_or_closed')
 
     # LLM: owner键只接受调用方已鉴权的home身份，流生产和首帧都必须晚于成功预留。
+    #   S5-8（D-9）：池满拒绝把低于保障份额的 owner 记为饥饿；之后已达保障份额的 owner 在空闲额度不多于其他饥饿 owner
+    #   数时新流被拒（同一 503 GATEWAY_STREAM_BUSY），已在输出的流从不被停。
     # 函数用途: 原子领取全局和owner两层额度。
     def reserve(self, owner_key: tuple[str, str]) -> StreamTicket | None:
+        now = time.monotonic()
         with self._lock:
+            count = self._owners[owner_key]
             if (self._closed or self._executor is None or len(self._tickets) >= self.max_streams
-                    or self._owners[owner_key] >= self.per_owner_max):
+                    or count >= self._owner_borrow_max):
+                if not self._closed and self._executor is not None and len(self._tickets) >= self.max_streams:
+                    self._fair.note_full(owner_key, count, len(self._owners), now)
+                return None
+            if not self._fair.admit(owner_key, count, len(self._tickets), len(self._owners), now):
                 return None
             ticket = StreamTicket(self, owner_key)
             self._tickets.add(ticket)
