@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..auth.epoch import auth_epoch
 from ..common import hot_json
+from ..common.capacity_profile import EVENT_FALLBACK_POLL_MAX_SECONDS
 from ..common.fast_dataclass import fast_frozen
 from . import http_lanes
 from .http_handlers import (
@@ -212,10 +213,21 @@ class _StreamAccess:
 
 
 # LLM: 与帧生成器的等待节拍一致：没有事件中心时退回最长的轮询步长，有事件中心时取它的兜底补查周期。
+#   B5A：心跳也是带外撤权的完整复核周期，D-5 把它封顶在 EVENT_FALLBACK_POLL_MAX_SECONDS；显式配置更长的补查周期
+#   （上界 60 s）只放宽其它轮询，不放宽 SSE 的复核与等待。
 # 函数用途: 返回请求事件流的心跳（也是完整复核）周期。
 def _heartbeat_seconds(hub):
     from .request_worker import _WAIT_POLL_STEPS_SECONDS
-    return _WAIT_POLL_STEPS_SECONDS[-1] if hub is None or hub.fallback_poll_seconds <= 0 else hub.fallback_poll_seconds
+    if hub is None or hub.fallback_poll_seconds <= 0:
+        return _WAIT_POLL_STEPS_SECONDS[-1]
+    return min(hub.fallback_poll_seconds, EVENT_FALLBACK_POLL_MAX_SECONDS)
+
+
+# LLM: 路径可见性只由本次（可能刚复核过的）权限、渠道与群聊类型决定；权限对象不变时调用方沿用上一次结果。
+# 函数用途: 判定本行进度能否原样显示宿主绝对路径。
+def _preserve_host_paths(handler, channel, permission):
+    return host_paths_visible_to_viewer(channel, can_access_all_users=permission is None or permission.can_access_all_users,
+        chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", ""))
 
 
 # LLM: Proxy only captures the existing result HTTP projection; it cannot send another response or bypass ownership.
@@ -273,9 +285,12 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                     yield "reset", {"request_id": request_id, "reset_required": True}, ""
                     reader.reset_required = False
                 channel = _request_channel(handler)[1]
-                preserve = host_paths_visible_to_viewer(channel, can_access_all_users=permission is None or permission.can_access_all_users,
-                    chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", ""))
+                # B5A：路径可见性按每行投影前的权限重算（页内复核可能已降权），不沿用页首的判定。
+                shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
                 for text, row_cursor in rows:
+                    permission = access.check()
+                    if permission is not shown:
+                        shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
                     events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
                     for event in events:
                         access.check()
@@ -288,8 +303,15 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                 if view.result is not None:
                     # 终态可能在本页读取之后提交：最后再读一遍尾部，不能先发终态而漏掉最后一批。
                     tail, more_tail = reader.read_page()
+                    if reader.reset_required:
+                        # B5A：尾读复核尝试号发现换了尝试（或文件被截短）时，先发 reset 再发新尝试的行与终态。
+                        yield "reset", {"request_id": request_id, "reset_required": True}, ""
+                        reader.reset_required = False
                     if tail or more_tail:
                         for text, row_cursor in tail:
+                            permission = access.check()
+                            if permission is not shown:
+                                shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
                             events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
                             for event in events:
                                 access.check()
