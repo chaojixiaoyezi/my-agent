@@ -108,21 +108,45 @@ def _read_launch_spec(
     if "listen_scope" not in spec or type(spec.get("listen_scope_enforce")) is not bool:
         raise ValueError("managed background listen scope declaration missing")
     spec["listen_scope"] = normalize_listen_scope(spec["listen_scope"])
+    if "spawn_nonce" in spec and spec["spawn_nonce"] is not None and not isinstance(spec["spawn_nonce"], str):
+        raise ValueError("managed background spawn nonce invalid")
     return spec
 
 
 # LLM: 绑定只能发生一次；启动者消失、停止或未知阶段不得创建 child，不能用进程名恢复授权。
-# 函数用途: 在原预留中登记当前 host，确认仍有可交接的启动者。
-def _bind_host(store: ProcessSessionStore, session_id: str) -> dict[str, object]:
+#   双方都携带 spawn_nonce 时必须精确一致，单边缺失按旧记录兼容放行；绑定原子写入出生交接时间戳。
+# 函数用途: 在原预留中登记当前 host，核验可选交接随机数并确认仍有可交接的启动者。
+def _bind_host(
+    store: ProcessSessionStore,
+    session_id: str,
+    *,
+    expected_spawn_nonce: str = "",
+) -> dict[str, object]:
     pid, birth = os.getpid(), capture_process_birth_token(os.getpid())
     if not birth:
         raise OSError("managed host identity unavailable")
+    spec_nonce = str(expected_spawn_nonce or "").strip()
     with store.transaction() as transaction:
         record = transaction.load(session_id)
         _require_reservation(record)
         if record["pid"]:
             raise RuntimeError("managed host already bound")
-        return transaction.write({**record, "pid": pid, "pid_birth_token": birth})
+        raw_record_nonce = record.get("spawn_nonce")
+        if raw_record_nonce is not None and not isinstance(raw_record_nonce, str):
+            raise ValueError("managed background spawn nonce invalid")
+        record_nonce = (raw_record_nonce or "").strip()
+        if spec_nonce and record_nonce and spec_nonce != record_nonce:
+            raise RuntimeError("managed background spawn nonce conflict")
+        effective_nonce = spec_nonce or record_nonce
+        updated: dict[str, object] = {
+            **record,
+            "pid": pid,
+            "pid_birth_token": birth,
+            "birth_handshake_at": time.time(),
+        }
+        if effective_nonce:
+            updated["spawn_nonce"] = effective_nonce
+        return transaction.write(updated)
 
 
 # LLM: 持锁检查 v2/v3 原启动事实和 launcher 实例；不能替代启动端的任务/插件权威复查，不迁移旧记录。
@@ -149,7 +173,7 @@ def run_background_process_host(
     try:
         spec = _read_launch_spec(store, session_id, spec_path)
         spec_path.unlink()
-        _bind_host(store, session_id)
+        _bind_host(store, session_id, expected_spawn_nonce=str(spec.get("spawn_nonce") or ""))
         with store.transaction() as transaction:
             record = transaction.load(session_id)
             _require_reservation(record)

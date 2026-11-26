@@ -86,14 +86,26 @@ def _linux_process_is_zombie(pid: int) -> bool:
     return state in {"Z", "X"}
 
 
+# LLM: 为 cli.dispatch_background 提供跨层安全的进程出生令牌采集薄包装，避免 cli 直接导入 agent.tooling。
+# 函数用途: 采集指定 PID 的当前出生身份令牌，无法采集时返回空串。
+def capture_process_birth_token(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    from ..tooling.process_registry import capture_process_birth_token as _capture_birth_token
+
+    return _capture_birth_token(pid)
+
+
 # LLM: 调用方须先证明该独立宿主没有应保留的活动兄弟；本入口会终止整棵后代树。
 #   只将公共终止回执映射为既有取消/回收状态，未确认必须为 kill_sent，禁止因此重派。
+#   传入 expected_birth_token 时透传给 terminate_process_tree，身份已变/不可核验时拒绝发信号并如实回报。
 #   无进程句柄不虚构退出码；OS 强制终止也不证明 native 历史已落盘。
 # 函数用途: 停止已获准回收的子代理宿主及其命令，返回全树核对证据供上层收口。
 def terminate_pid_with_escalation(
     pid: int,
     *,
     grace_seconds: float = DEFAULT_TERMINATE_GRACE_SECONDS,
+    expected_birth_token: str | None = None,
 ) -> dict[str, object]:
     if pid <= 0:
         return {"status": "no_pid"}
@@ -101,7 +113,23 @@ def terminate_pid_with_escalation(
         return {"status": "not_alive", "pid": pid}
     from ..tooling.process_registry import terminate_process_tree
 
-    receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds)
+    if expected_birth_token is not None:
+        receipt = terminate_process_tree(
+            pid,
+            None,
+            grace_seconds=grace_seconds,
+            expected_birth_token=expected_birth_token,
+        )
+    else:
+        receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds)
+    if receipt.method in {"identity_changed", "identity_unavailable"}:
+        return {
+            "status": receipt.method,
+            "pid": pid,
+            "escalated": False,
+            "exited": False,
+            "termination": asdict(receipt),
+        }
     escalated = receipt.method in {"SIGTERM->SIGKILL", "taskkill/T/F", "popen.kill"}
     status = "killed" if escalated else "terminated"
     return {
@@ -114,7 +142,7 @@ def terminate_pid_with_escalation(
 
 
 # LLM: attempt_id 由宿主接纳时固定；后续 marker 与 CLI 只能消费原非空 ID，不能重新领取或更换。
-# 类用途: 描述一次启动记录的条件更新，进程号为零时保留原进程号。
+# 类用途: 描述一次启动记录的条件更新，进程号为零时保留原进程号，并向后兼容保留出生身份与交接随机数。
 @dataclass(frozen=True)
 class BackgroundStartUpdate:
     """background_start 状态更新的入参包(pid=0 表示沿用已落盘 pid)。"""
@@ -125,6 +153,8 @@ class BackgroundStartUpdate:
     pid: int = 0
     replace_launch: bool = False
     attempt_id: str = ""
+    pid_birth_token: str = ""
+    spawn_nonce: str = ""
 
 
 # LLM: background_start 记录构造的唯一权威(R7a 实锤:agent 侧 mark 与 CLI 侧
@@ -133,9 +163,9 @@ class BackgroundStartUpdate:
 #   里已落盘的 pid——pid 是孤儿回收/cancel 的定位事实,任何状态更新不得抹掉。
 #   两个调用方:orchestration/background/dispatch.mark_background_start、
 #   cli/dispatch_background.mark_background_launch;改字段时同步两边测试。
-#   同 launch/attempt 的文件激活事实必须跨状态标记保留，新身份才能清零。
+#   同 launch/attempt 的文件激活事实以及同实例的 pid_birth_token/spawn_nonce 必须跨状态标记保留，新身份才能清零。
 # 函数用途: 所有想往任务上写 background_start 状态的人都从这里拿记录,保证
-#   谁也不会顺手把 pid 弄丢。
+#   谁也不会顺手把 pid、出生令牌或交接随机数弄丢。
 def build_background_start_record(previous: object, update: BackgroundStartUpdate) -> dict[str, object]:
     import time as _time
 
@@ -161,11 +191,22 @@ def build_background_start_record(previous: object, update: BackgroundStartUpdat
     }
     if same_launch and record["attempt_id"] == previous_record.get("attempt_id") and "activated_at" in previous_record:
         record["activated_at"] = previous_record["activated_at"]
+    previous_pid = _safe_pid(previous_record.get("pid"))
     effective_pid = _safe_pid(update.pid)
     if effective_pid <= 0 and same_launch:
-        effective_pid = _safe_pid(previous_record.get("pid"))
+        effective_pid = previous_pid
     if effective_pid > 0:
         record["pid"] = effective_pid
+    effective_birth = str(update.pid_birth_token or "").strip()
+    if not effective_birth and same_launch and (previous_pid <= 0 or effective_pid == previous_pid):
+        effective_birth = str(previous_record.get("pid_birth_token") or "").strip()
+    if effective_birth:
+        record["pid_birth_token"] = effective_birth
+    effective_nonce = str(update.spawn_nonce or "").strip()
+    if not effective_nonce and same_launch:
+        effective_nonce = str(previous_record.get("spawn_nonce") or "").strip()
+    if effective_nonce:
+        record["spawn_nonce"] = effective_nonce
     return record
 
 
@@ -175,11 +216,10 @@ BACKGROUND_START_STALE_SECONDS = 180.0
 
 # LLM: 后台启动记录“宿主是否已死”的唯一权威判定，派工候选（agent_core.runner.dispatch._background_start_active）与
 #   重复投递复用（runner_start.existing_runner_launch）都直接调这里，不得另写一份。判据全结构化，按证据强度取用：
-#   pid 存活 > runner 会话心跳 > 记录时效（BACKGROUND_START_STALE_SECONDS）。误判“在启”最多延迟一个窗；误判“已死”
+#   pid+出生令牌存活 > pid 存活 > runner 会话心跳 > 记录时效（BACKGROUND_START_STALE_SECONDS）。误判“在启”最多延迟一个窗；误判“已死”
 #   由候选判定的 fresh-session 闸与 RuntimeDB 原子激活兜住双跑。只读，不改记录。改动同步 test_dispatch_liveness_and_revive
 #   与 test_subagent_reserved_start_restart_pickup。
-# 函数用途: 判断一条 launching/running 的后台启动记录是不是宿主已死留下的残留（P2 真机实锤：网关被杀时状态冻住，
-#   重启后被当成“正在启动”永久挡住续派）。
+# 函数用途: 判断一条 launching/running 的后台启动记录是不是宿主已死留下的残留（含 PID 复用识别，防止把复用 PID 误判为原宿主存活）。
 def background_start_record_stale(task: object, record: dict) -> bool:
     from .runner_session_liveness import has_fresh_runner_session
 
@@ -188,6 +228,12 @@ def background_start_record_stale(task: object, record: dict) -> bool:
     except (TypeError, ValueError):
         pid = 0
     if pid > 0:
+        birth_token = str(record.get("pid_birth_token") or "").strip()
+        if birth_token:
+            from ..tooling.process_registry import _process_instance_terminated
+
+            if _process_instance_terminated(pid, birth_token):
+                return True
         return not is_pid_alive(pid)
     if has_fresh_runner_session(task):
         return False
@@ -237,6 +283,7 @@ __all__ = [
     "DEFAULT_TERMINATE_GRACE_SECONDS",
     "BackgroundStartUpdate",
     "build_background_start_record",
+    "capture_process_birth_token",
     "is_pid_alive",
     "reclaim_background_start",
     "terminate_pid_with_escalation",

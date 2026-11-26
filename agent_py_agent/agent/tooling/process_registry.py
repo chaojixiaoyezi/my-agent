@@ -26,6 +26,7 @@ from weakref import WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
 from ..common.json_io import read_json_object
+from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
     LEGACY_PROCESS_SESSION_SCHEMA,
@@ -1934,7 +1935,24 @@ def _same_process(pid: int, birth_token: str) -> bool:
     return _pid_alive(pid)
 
 
+# LLM: 专供 Linux pidfd 校验发信号使用：在 pidfd 已打开钉住实例后复核当前出生令牌，
+#   明确匹配返回 True，明确不匹配返回 False，采集不到或观察错误返回 None（拒绝发信号）。
+# 函数用途: 核验目标 PID 当前出生令牌是否仍与预期令牌属于同一进程实例。
+def _verify_birth_token_for_signal(pid: int, expected_birth_token: str) -> bool | None:
+    if pid <= 0 or not expected_birth_token:
+        return None
+    current = capture_process_birth_token(pid)
+    if not current:
+        return None
+    try:
+        return _birth_token_matches(pid, expected_birth_token, current)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
 # LLM: 仅同出生活进程可授组信号范围，跳过僵尸避免虚报sent及空等宽限；调用者自身及原组边界不变。
+#   Linux 支持 pidfd 时对带出生令牌的成员优先走 pidfd_open -> 出生核验 -> pidfd_send_signal -> close，
+#   身份不匹配或不可核验绝不发信号也不回退 os.kill；macOS/Windows 与旧核保持既有已核验路径。
 # 函数用途: 向仍存活的快照后代发送组和单PID信号，不给已退出的僵尸进程发信号。
 def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
     """先信号各独立进程组，再逐个信号后代；绝不碰调用者自己的进程组。"""
@@ -1960,7 +1978,20 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
             sent = True
         except (ProcessLookupError, PermissionError, OSError):
             continue
+    use_pidfd = pidfd_supported()
     for pid, token in reversed(live):
+        if use_pidfd and token:
+            outcome = pidfd_signal_verified(
+                pid,
+                signum,
+                expected_birth_token=token,
+                birth_token_verifier=_verify_birth_token_for_signal,
+            )
+            if outcome == "signalled":
+                sent = True
+                continue
+            if outcome != "unsupported":
+                continue
         if not _same_process(pid, token):
             continue
         try:

@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING, Protocol
 from ..common.cancellation import raise_if_cancelled
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.process_spawn import SpawnPopen
+from ..common.subprocess_supervision import (
+    SubprocessBirthIdentity,
+    new_spawn_nonce,
+    verify_birth_handshake,
+)
 from .listen_scope import DEFAULT_LISTEN_SCOPE, normalize_listen_scope
 from .process_registry import (
     _process_instance_terminated,
@@ -184,6 +189,7 @@ def start_background_process(
     store = ProcessSessionStore(request.store_root)
     session_id = f"bg-{int(time.time())}-{uuid.uuid4().hex[:16]}"
     record = _reservation(request, session_id)
+    spawn_nonce = str(record.get("spawn_nonce") or "")
     process, birth = None, ""
     redaction_read = redaction_write = None
     if request.host_output_redaction is not None and request.io_mode == "log" and os.name == "posix":
@@ -209,6 +215,7 @@ def start_background_process(
                     "listen_scope": request.listen_scope,
                     "listen_scope_enforce": request.listen_scope_enforce,
                     "activation": request.activation.to_payload() if request.activation is not None else None,
+                    "spawn_nonce": spawn_nonce,
                 },
             )
         with store.transaction() as transaction:
@@ -263,7 +270,12 @@ def start_background_process(
                 or (current["status"] not in {"running", "exited"} and not _host_settled_terminal(current))
             ):
                 raise RuntimeError("managed background handoff unavailable")
-            if current["pid"] != process.pid or current["pid_birth_token"] != birth:
+            expected_identity = SubprocessBirthIdentity(
+                pid=process.pid,
+                birth_token=birth,
+                spawn_nonce=spawn_nonce,
+            )
+            if not verify_birth_handshake(expected_identity, current, require_nonce=False):
                 raise RuntimeError("managed background host identity conflict")
             if current["status"] == "running" and _process_instance_terminated(process.pid, birth):
                 raise RuntimeError("managed background host disappeared before handoff")
@@ -322,6 +334,7 @@ def _reservation(request: BackgroundLaunchRequest, session_id: str) -> dict[str,
         "exact_read_scope": request.exact_read_scope,
         "launcher_pid": launcher_pid,
         "launcher_birth_token": birth,
+        "spawn_nonce": new_spawn_nonce(),
         "pid": 0,
         "pid_birth_token": "",
         "child_pid": 0,

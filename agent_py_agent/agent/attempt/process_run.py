@@ -68,6 +68,44 @@ class SandboxProcessOptions:
     capture_output: bool
     cwd: Path | None
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
+    owner_key: str = ""
+
+
+# 函数用途: 为同步沙箱子进程准入解析稳定的 owner 公平份额键，优先显式 owner_key 或受管用户代次。
+def _sandbox_admission_owner_key(options: SandboxProcessOptions) -> str:
+    if options.owner_key:
+        return str(options.owner_key)
+    try:
+        from ..common.managed_owner_generation import _BOUND
+
+        bound = _BOUND.get()
+        if bound is not None and bound.user_id:
+            return str(bound.user_id)
+    except Exception:
+        pass
+    if options.cwd is not None:
+        return str(options.cwd)
+    return "local/main"
+
+
+# LLM: 准入排队耗尽剩余期限时构造与既有同步沙箱超时一致的 143 CompletedProcess，不引入新错误形态。
+# 函数用途: 将子进程准入超时转换为既有的 143 超时结果，取消时仍优先抛 ToolCancelled。
+def _admission_timeout_result(
+    argv: list[str],
+    options: SandboxProcessOptions,
+    *,
+    detail: str = "",
+) -> subprocess.CompletedProcess:
+    raise_if_cancelled()
+    stdout = "" if options.capture_output else None
+    stderr = (
+        f"timeout waiting for subprocess admission ({detail})"
+        if detail
+        else "timeout waiting for subprocess admission"
+    )
+    completed = subprocess.CompletedProcess(argv, 143, stdout, stderr)
+    completed.capture = {}
+    return completed
 
 
 # LLM: 仅捕获输出且无stdout的瞬时侧车启动失败最多重试三次；无独立pre-exec证据时不重放持久挂载；每轮取消检查优先预算返回，单次回收不变，总期限/原args保留。
@@ -94,31 +132,70 @@ def run_sandbox_process(argv: list[str], options: SandboxProcessOptions) -> subp
 # LLM: argv/cwd已由唯一沙箱入口校验，每次Popen显式传cwd；不裁决权限，退出前完成本次取消与管道清理再供重试。
 #   取消前后都检查；二进制管道仅由通用采集器读取，不能再 communicate；DEVNULL、独立会话及 143 合同保持不变。
 #   环境沿主线统一擦洗，宿主 SecretRef 来源不进入命令；不增加新的启动或登记入口。
-# 函数用途: 启动一次非交互命令，注册取消回收并等待终态；取消抛共用 ToolCancelled，超时仍返回 143。
+#   S7-3: 在最底层单次 spawn+wait 处接入全局前台子进程准入闸门（Gateway 托管生效、同线程可重入），
+#   仅在物理退出确认（proc.poll() is not None）后释放名额；准入超时复用原 143 超时结果。
+# 函数用途: 启动一次非交互命令，受前台子进程准入约束，注册取消回收并等待终态；取消抛共用 ToolCancelled，超时仍返回 143。
 def _run_sandbox_process_once(argv: list[str], options: SandboxProcessOptions) -> subprocess.CompletedProcess:
+    from ..common.subprocess_admission import (
+        SubprocessAdmissionTimeout,
+        global_subprocess_admission,
+    )
     from ..tooling._subprocess_env_scrub import scrub_subprocess_env
 
     raise_if_cancelled()
-    proc = subprocess.Popen(argv, cwd=options.cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE if options.capture_output else None,
-                            stderr=subprocess.PIPE if options.capture_output else None,
-                            start_new_session=True,
-                            env=scrub_subprocess_env(dict(os.environ), host_credential_env_names=options.host_credential_env_names))
-    state = _ProcessRun(proc, options.grace_seconds)
+    deadline = time.monotonic() + max(0.0, float(options.timeout))
+    owner_key = _sandbox_admission_owner_key(options)
     try:
-        if options.capture_output:
-            state.capture = ProcessOutputCapture(proc)
-        with register_cancellation_callback(state.stop):
-            return _wait_for_process(state, argv, options.timeout)
-    except BaseException:
-        state.stop()
-        _drain_stopped_process(state)
-        raise
-    finally:
-        state.close()
-        if state.capture is not None:
-            state.capture.finish(0)
-        _close_process_pipes(proc)
+        with global_subprocess_admission().slot(
+            owner_key=owner_key,
+            kind="sandbox",
+            timeout_seconds=options.timeout,
+            check_cancelled=raise_if_cancelled,
+        ) as lease:
+            proc: subprocess.Popen | None = None
+            try:
+                run_timeout = (
+                    options.timeout
+                    if lease.state != "active"
+                    else max(0.0, deadline - time.monotonic())
+                )
+                if lease.state == "active" and options.timeout > 0 and run_timeout <= 0:
+                    return _admission_timeout_result(argv, options)
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=options.cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if options.capture_output else None,
+                    stderr=subprocess.PIPE if options.capture_output else None,
+                    start_new_session=True,
+                    env=scrub_subprocess_env(
+                        dict(os.environ),
+                        host_credential_env_names=options.host_credential_env_names,
+                    ),
+                )
+                state = _ProcessRun(proc, options.grace_seconds)
+                try:
+                    if options.capture_output:
+                        state.capture = ProcessOutputCapture(proc)
+                    with register_cancellation_callback(state.stop):
+                        return _wait_for_process(state, argv, run_timeout)
+                except BaseException:
+                    state.stop()
+                    _drain_stopped_process(state)
+                    raise
+                finally:
+                    state.close()
+                    if state.capture is not None:
+                        state.capture.finish(0)
+                    _close_process_pipes(proc)
+            finally:
+                if proc is not None:
+                    poll = getattr(proc, "poll", None)
+                    lease.exit_confirmed = (poll() is not None) if callable(poll) else True
+                else:
+                    lease.exit_confirmed = True
+    except SubprocessAdmissionTimeout as exc:
+        return _admission_timeout_result(argv, options, detail=str(exc))
 
 
 # LLM: 每次短 wait 不改变总 timeout；输出线程同时排空。只有组长退出且管道结束才返回，取消仍优先于结果。

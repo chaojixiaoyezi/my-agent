@@ -39,6 +39,7 @@ def mark_background_launch(
 ) -> BackgroundLaunchReport:
     from ..agent.subagents.process_control import (
         BackgroundStartUpdate,
+        capture_process_birth_token,
     )
 
     launch_id = str(options.background_launch_id or "").strip()
@@ -47,11 +48,14 @@ def mark_background_launch(
     manager = getattr(agent, "subagents", None)
     load_errors: list[dict[str, object]] = []
     save_errors: list[dict[str, object]] = []
+    pid = os.getpid()
+    birth = capture_process_birth_token(pid)
     for run_id in options.run_ids:
         try:
             manager.lifecycle.update_background_start(run_id, BackgroundStartUpdate(
-                launch_id=launch_id, status=update.status, error=update.error, pid=os.getpid(),
+                launch_id=launch_id, status=update.status, error=update.error, pid=pid,
                 attempt_id=options.expected_attempt_ids[run_id],
+                pid_birth_token=birth,
             ))
         except FileNotFoundError as exc:
             load_errors.append(_background_launch_error(exc, "background_launch.task.load", run_id))
