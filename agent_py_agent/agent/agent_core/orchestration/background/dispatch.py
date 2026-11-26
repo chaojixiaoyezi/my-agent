@@ -11,6 +11,7 @@ import time
 from collections import OrderedDict
 from contextvars import Context
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from ....backends.provider_headers import provider_agent_owner_scope
@@ -391,6 +392,12 @@ def _mark_inprocess_start_rejected(request: _BackgroundDispatchRequest, exc: Bas
     mark_background_start(request, status="failed", error=f"{type(exc).__name__}: {exc}")
 
 
+# 函数用途: 排队的进程内派工之后交接执行器失败时落定：内存记 failed，持久 background_start 标 failed（T7-04）。
+def _settle_queued_dispatch_rejection(agent, request: _BackgroundDispatchRequest, exc: BaseException) -> None:
+    _remember_background_completion(agent, request.launch_id, {"status": "failed"})
+    _mark_inprocess_start_rejected(request, exc)
+
+
 # LLM: 进程内派工默认经受管有界 owner 公平池执行，按实返回 started 或 queued 回执；
 #   队列满或前台内存余量低时沿原“线程创建失败”路径记内存 failed、把持久 background_start 标 failed 并上抛异常。
 #   若旧单测显式替换了 dispatch.threading.Thread / Thread.start，则保持原线程接缝以确保回归兼容。
@@ -431,6 +438,7 @@ def _start_inprocess_dispatch(
             fn=_background_dispatch_worker,
             args=(request,),
             thread_name=thread_name,
+            on_rejected=partial(_settle_queued_dispatch_rejection, agent, request),
         )
     except RuntimeError as exc:
         _remember_background_completion(agent, request.launch_id, {"status": "failed"})

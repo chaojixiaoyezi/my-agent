@@ -15,10 +15,12 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextvars import Context
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ....common import capacity_profile, memory_headroom
 from ....common.owner_fair_share import ContentionFairShare
+from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
 from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.interrupt import register_interruptible
 from ....observability import health_metrics
@@ -63,7 +65,7 @@ class BackgroundDispatchSubmission:
 
 # 类用途: 保存排队中后台派工条目的最小负载；开工或停机丢弃时立即清空全部可调用与参数引用。
 class _PendingDispatchJob:
-    __slots__ = ("owner_key", "launch_id", "thread_name", "fn", "args", "kwargs")
+    __slots__ = ("owner_key", "launch_id", "thread_name", "fn", "args", "kwargs", "on_rejected")
 
     # 函数用途: 构造单条待执行的后台派工队列条目。
     def __init__(
@@ -75,6 +77,7 @@ class _PendingDispatchJob:
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        on_rejected: Callable[[BaseException], None] | None = None,
     ) -> None:
         self.owner_key = owner_key
         self.launch_id = launch_id
@@ -82,12 +85,14 @@ class _PendingDispatchJob:
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
+        self.on_rejected = on_rejected
 
     # 函数用途: 清空队列条目持有的函数与参数引用，防止请求或 Agent 对象滞留内存。
     def clear(self) -> None:
         self.fn = None
         self.args = ()
         self.kwargs = {}
+        self.on_rejected = None
 
 
 # LLM: 排队作业留在池内按 owner 分桶的 OrderedDict[str, deque]，只有空闲工位时才提交给底层
@@ -171,8 +176,10 @@ class ManagedBackgroundDispatchPool:
         else:
             self._by_owner_active.pop(owner_key, None)
 
-    # LLM: 提交前在锁外检查内存余量（避免与内存闸锁嵌套）；锁内优先在有空闲工位且队列为空且通过公平份额时直接开工，
-    #   否则进入 owner 公平队列；队列满或内存余量低时抛带 reason_code 的 BackgroundDispatchRejectedError。
+    # LLM: 提交前在锁外检查内存余量（避免与内存闸锁嵌套）；锁内有空闲工位且队列为空时直接开工，否则进入 owner 公平队列；
+    #   队列满或内存余量低时抛带 reason_code 的 BackgroundDispatchRejectedError。T7-04：池是工作保守的——公平份额只决定排队
+    #   作业的出队顺序，不让空闲工位闲着；只有真进了队列的 owner 才登记饥饿（池满被拒的 owner 不在等）。
+    #   on_rejected：排队作业之后交接执行器失败时的落定回调（由调用方把持久启动记录标 failed）；立即开工的交接失败照旧上抛。
     # 函数用途: 提交一条后台派工作业，返回如实反映 started 或 queued 的接纳回执。
     def submit(
         self,
@@ -183,6 +190,7 @@ class ManagedBackgroundDispatchPool:
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] | None = None,
         thread_name: str = "",
+        on_rejected: Callable[[BaseException], None] | None = None,
     ) -> BackgroundDispatchSubmission:
         owner = str(owner_key or "local/main").strip() or "local/main"
         normalized_launch = str(launch_id or "").strip()
@@ -211,9 +219,11 @@ class ManagedBackgroundDispatchPool:
             fn=fn,
             args=tuple(args),
             kwargs=dict(kwargs or {}),
+            on_rejected=on_rejected,
         )
         start_now = False
         queued_depth = 0
+        launch: list[_PendingDispatchJob] = []
         with self._cond:
             if self._shutdown or self._draining:
                 job.clear()
@@ -224,19 +234,15 @@ class ManagedBackgroundDispatchPool:
             now = time.monotonic()
             owner_active = self._by_owner_active.get(owner, 0)
             holders = len(self._by_owner_active)
-            can_start = (
-                self._active < self._max_workers
-                and not self._queues
-                and self._fair.admit(owner, owner_active, self._active, holders, now)
-            )
-            if can_start:
+            if self._active < self._max_workers and not self._queues:
+                # 没有人在排队：本 owner 若还留着饥饿记录（此前排过队）也已作废。
+                self._fair.forget(owner)
                 self._active += 1
                 self._by_owner_active[owner] = owner_active + 1
                 self._submitted_total += 1
                 self._started_immediately_total += 1
                 start_now = True
             else:
-                self._fair.note_full(owner, owner_active, holders, now)
                 if self._queued >= self._max_queued:
                     self._rejected_pool_full += 1
                     job.clear()
@@ -244,14 +250,18 @@ class ManagedBackgroundDispatchPool:
                         f"background dispatch pool queue is full (max_queued={self._max_queued})",
                         reason_code=DISPATCH_POOL_FULL_REASON,
                     )
+                self._fair.note_full(owner, owner_active, holders, now)
                 queue = self._queues.get(owner)
                 if queue is None:
                     queue = self._queues[owner] = deque()
                 queue.append(job)
+                hold_queued_launch(normalized_launch)
                 self._queued += 1
                 self._submitted_total += 1
                 self._queued_total += 1
                 queued_depth = self._queued
+                launch = self._drain_launchable_locked(now)
+        self._launch_queued_jobs(launch)
 
         if start_now:
             self._submit_to_executor_or_rollback(job, rethrow=True, undo_submit_counts=True)
@@ -271,18 +281,21 @@ class ManagedBackgroundDispatchPool:
         )
 
     # LLM: 把单条已获批作业交底层守护执行器；若起线程或停机竞态导致提交失败，回滚活跃账本并立即清空作业引用。
-    # 函数用途: 向底层守护线程池提交单条作业，失败时保证计数与引用零泄漏。
+    #   T7-04：排队作业（rethrow=False）交接失败时调用它的 on_rejected 落定，不让作业悄悄消失；执行器停机取消了还没开跑的
+    #   Future 时同样归还工位（_forget_cancelled_job），否则 active 永远多算一个。
+    # 函数用途: 向底层守护线程池提交单条作业，失败时保证计数与引用零泄漏；返回是否交接成功。
     def _submit_to_executor_or_rollback(
         self,
         job: _PendingDispatchJob,
         *,
         rethrow: bool,
         undo_submit_counts: bool,
-    ) -> None:
+    ) -> bool:
         try:
-            self._executor.submit(self._run_job, job)
+            future = self._executor.submit(self._run_job, job)
         except BaseException as exc:
             owner = job.owner_key
+            on_rejected = job.on_rejected
             job.clear()
             with self._cond:
                 self._active = max(0, self._active - 1)
@@ -303,6 +316,38 @@ class ManagedBackgroundDispatchPool:
                 owner,
                 type(exc).__name__,
             )
+            if on_rejected is not None:
+                try:
+                    on_rejected(exc)
+                except Exception:  # noqa: BLE001 - 落定回调失败只记日志，不能打断后续出队
+                    _logger.warning("background dispatch rejection settlement failed owner=%s", owner, exc_info=True)
+            return False
+        future.add_done_callback(partial(self._forget_cancelled_job, job))
+        return True
+
+    # 函数用途: 执行器停机取消了还没开跑的作业时归还它占的工位（作业本身交给重启恢复，不在这里落定）。
+    def _forget_cancelled_job(self, job: _PendingDispatchJob, future: Any) -> None:
+        if not future.cancelled():
+            return
+        owner = job.owner_key
+        job.clear()
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._decrement_owner_locked(owner)
+            self._dropped_on_shutdown += 1
+            if self._active == 0 and self._queued == 0:
+                self._cond.notify_all()
+
+    # LLM: 交接失败的作业已经落定、工位已归还；接着把队列里能开的继续开出去，不留 active=0、queued>0 的永久停摆。
+    #   执行器持续起不了线程时，每轮都会落定一条排队作业，队列有限，循环必然结束。
+    # 函数用途: 在锁外把已出队的作业交给执行器，交接失败时继续出队补上空出的工位。
+    def _launch_queued_jobs(self, jobs: list[_PendingDispatchJob]) -> None:
+        pending = deque(jobs)
+        while pending:
+            if self._submit_to_executor_or_rollback(pending.popleft(), rethrow=False, undo_submit_counts=False):
+                continue
+            with self._cond:
+                pending.extend(self._drain_launchable_locked(time.monotonic()))
 
     # 函数用途: 在当前作业独立空 Context 内登记协作中断名并调用目标函数。
     @staticmethod
@@ -344,10 +389,9 @@ class ManagedBackgroundDispatchPool:
             self._finish_job(owner_key, failed=failed)
 
     # LLM: 持锁回收已完成工位，先将刚完成的 owner 移至轮转队尾（保障 max_workers=1 也不饿死轻 owner），
-    #   再按 owner 公平策略取出下一条作业并在锁外提交执行器。
-    # 函数用途: 完成一条作业后更新计数并按公平策略续派队列中的下一条作业。
+    #   再按 owner 公平策略把空闲工位全部补满（T7-04：不只补一个），在锁外提交执行器。
+    # 函数用途: 完成一条作业后更新计数并按公平策略续派队列中的作业。
     def _finish_job(self, owner_key: str, *, failed: bool) -> None:
-        next_job: _PendingDispatchJob | None = None
         with self._cond:
             self._active = max(0, self._active - 1)
             self._decrement_owner_locked(owner_key)
@@ -357,17 +401,22 @@ class ManagedBackgroundDispatchPool:
                 self._completed_total += 1
             if owner_key in self._queues:
                 self._queues.move_to_end(owner_key)
-            if not self._shutdown and self._queues and self._active < self._max_workers:
-                next_job = self._pop_next_fair_job_locked(time.monotonic())
-                if next_job is not None:
-                    self._active += 1
-                    self._by_owner_active[next_job.owner_key] = (
-                        self._by_owner_active.get(next_job.owner_key, 0) + 1
-                    )
+            launch = self._drain_launchable_locked(time.monotonic())
             if self._active == 0 and self._queued == 0:
                 self._cond.notify_all()
-        if next_job is not None:
-            self._submit_to_executor_or_rollback(next_job, rethrow=False, undo_submit_counts=False)
+        self._launch_queued_jobs(launch)
+
+    # 函数用途: 在持锁状态下按公平顺序出队，直到工位占满或队列为空，返回要在锁外交给执行器的作业。
+    def _drain_launchable_locked(self, now: float) -> list[_PendingDispatchJob]:
+        jobs: list[_PendingDispatchJob] = []
+        while not self._shutdown and self._queues and self._active < self._max_workers:
+            job = self._pop_next_fair_job_locked(now)
+            if job is None:
+                break
+            self._active += 1
+            self._by_owner_active[job.owner_key] = self._by_owner_active.get(job.owner_key, 0) + 1
+            jobs.append(job)
+        return jobs
 
     # LLM: 优先选择当前活跃工位最少的排队 owner（同活跃数按队列轮转顺序，Timsort 稳定保序），
     #   先经 ContentionFairShare.admit 裁决；若全员暂被历史非排队饥饿者拦住，仍选活跃最少者保持工作保守。
@@ -392,6 +441,7 @@ class ManagedBackgroundDispatchPool:
             chosen_owner = ranked_owners[0]
         queue = self._queues[chosen_owner]
         job = queue.popleft()
+        release_queued_launch(job.launch_id)
         self._queued = max(0, self._queued - 1)
         if queue:
             self._queues.move_to_end(chosen_owner)
@@ -437,6 +487,7 @@ class ManagedBackgroundDispatchPool:
                 for queue in self._queues.values():
                     while queue:
                         entry = queue.popleft()
+                        release_queued_launch(entry.launch_id)
                         entry.clear()
                         dropped += 1
                 self._queues.clear()

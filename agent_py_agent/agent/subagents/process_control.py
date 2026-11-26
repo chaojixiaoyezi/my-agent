@@ -235,6 +235,11 @@ def background_start_record_stale(task: object, record: dict) -> bool:
             if _process_instance_terminated(pid, birth_token):
                 return True
         return not is_pid_alive(pid)
+    from ..common.queued_launch_registry import queued_launch_held
+
+    # T7-05：本进程受管派工池里还在排队的启动不是残留（排队时既没有 pid 也没有 runner 心跳）。
+    if queued_launch_held(str(record.get("launch_id") or "").strip()):
+        return False
     if has_fresh_runner_session(task):
         return False
     try:
