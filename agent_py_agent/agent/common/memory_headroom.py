@@ -25,6 +25,12 @@ MEMORY_HEADROOM_HOLD_MIN_BYTES = 256 * 1024 * 1024
 MEMORY_HEADROOM_HYSTERESIS_RATIO = 0.03
 # 滞回带的下限（字节）。
 MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES = 128 * 1024 * 1024
+# 暂停水位占有效内存的最大百分比（B5B）：小内存宿主上两个下限不能把暂停水位抬到这一比例以上，否则闸门停下后可能永远放不开。
+MEMORY_HEADROOM_HOLD_MAX_PERCENT = 25.0
+# 放行水位占有效内存的最大百分比（B5B）：放行水位在小内存宿主上仍须可达，且始终高于暂停水位。
+MEMORY_HEADROOM_RELEASE_MAX_PERCENT = 37.5
+# 已判定的 held / ramp 遇到采样短暂失败时保持原状态的最长秒数（B5B），从最后一份有效样本算起；超过后照旧按未知打开。
+MEMORY_HEADROOM_STALE_HOLD_SECONDS = 3.0
 # 恢复后第一个采样周期最多放行的新工作数；之后余量充足的每个周期翻倍，不低于全局在途上限后完全打开。
 MEMORY_HEADROOM_RAMP_INITIAL_COUNT = 4
 # 读 /proc 与 cgroup 小文件的字节上限（memory.stat 约 1.5 KiB）。
@@ -77,7 +83,9 @@ def _cgroup_chain(read: Callable[[str], str | None]) -> list[str]:
     return ["/".join(["/sys/fs/cgroup", *parts[:depth]]) for depth in range(len(parts), -1, -1)]
 
 
-# LLM: 读不到 MemAvailable（极老内核或受限容器）时整份样本记不可用，闸门按未知打开；某层 cgroup 读不全就跳过该层。
+# LLM: 读不到 MemAvailable（极老内核或受限容器）时整份样本记不可用，闸门按未知打开；没有有限上限的层级跳过。
+#   B5B：有有限上限（memory.max）却读不到用量（memory.current）的层级，容器真实余量未知，整份样本记不可用并写明原因，
+#   不再只用宿主余量冒充健康（已判定的 held / ramp 由闸门按有界时效保持）。
 # 函数用途: 由 /proc 与 cgroup v2 文件算出 Linux 的可用内存、有效总量与本进程足迹。
 def _linux_sample(read: Callable[[str], str | None]) -> dict:
     meminfo = _field_values(read("/proc/meminfo") or "", scale=1024)
@@ -87,9 +95,11 @@ def _linux_sample(read: Callable[[str], str | None]) -> dict:
     source = "meminfo"
     for directory in _cgroup_chain(read):
         limit = _parse_int(read(f"{directory}/memory.max"))
-        current = _parse_int(read(f"{directory}/memory.current")) if limit is not None else None
-        if limit is None or current is None:
+        if limit is None:
             continue
+        current = _parse_int(read(f"{directory}/memory.current"))
+        if current is None:
+            return _unavailable("cgroup_unreadable")
         inactive = _field_values(read(f"{directory}/memory.stat") or "").get("inactive_file", 0)
         available = min(available, max(0, limit - max(0, current - inactive)))
         total, source = min(total, limit), "meminfo+cgroup"
@@ -179,7 +189,8 @@ def read_memory_sample() -> dict:
 
 # LLM: 状态只在采样时推进（最多每 MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS 一次）：
 #   open --可用 < 暂停水位--> held --可用 ≥ 放行水位--> ramp --每个充足周期额度翻倍，额度达全局在途上限--> open；
-#   ramp 中跌破暂停水位回 held；落在滞回带里额度不扩张、只按周期补满。样本不可用 = unknown，闸门打开。
+#   ramp 中跌破暂停水位回 held；落在滞回带里额度不扩张、只按周期补满。样本不可用 = unknown，闸门打开
+#   （B5B：已判定的 held / ramp 在最后一份有效样本后的有界时效内保持，不在余量最低时整批放行）。
 #   只管未来的准入：在途工作不取消、不回收，用量可暂时高于预算（§2.2 规则 5）。admit_new_work 不采样、O(1)，
 #   可在 GatewayAdmission 锁内调用：本锁是叶子锁，持有期间不取别的锁。
 # 类用途: 新工作内存准入闸，/status 公布 requested / effective / reason。
@@ -202,6 +213,8 @@ class MemoryAdmissionGate:
         self._held_new_work = 0
         self._transitions = {"held": 0, "released": 0}
         self._owner_pressure_evictions = 0
+        # B5B：held / ramp 因采样持续失败落到 unknown 后为 True；下一份有效样本先回到 held，再按滞回与渐进放行推进。
+        self._resume_held = False
 
     # LLM: 到期判定与改期在锁内一次完成，并发调用者只有一个去读；读样本在锁外（系统调用不进锁）。
     # 函数用途: 采样间隔已到时读一次样本并推进状态，否则什么都不做。
@@ -219,19 +232,40 @@ class MemoryAdmissionGate:
             self._advance_locked(sample if isinstance(sample, dict) else _unavailable("reader_error"), now)
 
     # LLM: 有效内存优先用容量画像（启动时测得，cgroup 已计入）；画像缺席时用样本里的有效总量。
+    #   B5B：样本里的有效总量更小（运行中缩小的 cgroup 上限）时取它；两个字节下限之后再按有效内存的最大比例封顶，
+    #   1 GiB 以上的宿主结果不变，小内存宿主上暂停水位 < 放行水位且放行水位可达（不会停下后永远放不开）。
     # 函数用途: 返回 (暂停水位, 放行水位) 字节数。
     def _watermarks_locked(self, total: object) -> tuple[int, int]:
         memory = self._memory_bytes or (total if type(total) is int else 0)
+        if type(total) is int and 0 < total < memory:
+            memory = total
         hold = max(int(memory * MEMORY_HEADROOM_HOLD_RATIO), MEMORY_HEADROOM_HOLD_MIN_BYTES)
-        return hold, hold + max(int(memory * MEMORY_HEADROOM_HYSTERESIS_RATIO), MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES)
+        release = hold + max(int(memory * MEMORY_HEADROOM_HYSTERESIS_RATIO), MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES)
+        if memory > 0:
+            hold = min(hold, int(memory * MEMORY_HEADROOM_HOLD_MAX_PERCENT / 100))
+            release = min(release, int(memory * MEMORY_HEADROOM_RELEASE_MAX_PERCENT / 100))
+        return hold, release
 
+    # LLM: B5B：样本按采样开始时刻排序，比已采纳样本更早开始的迟到样本直接丢弃（锁外读样本可能比采样间隔还慢）。
+    #   已判定的 held / ramp 遇到不可用样本时，在最后一份有效样本之后 MEMORY_HEADROOM_STALE_HOLD_SECONDS 内保持原状态与
+    #   原样本；超过后照旧落到 unknown（打开），之后第一份有效样本先回到 held，再按滞回带与渐进放行推进。
     # 函数用途: 按一份新样本推进 unknown / open / held / ramp 状态机（调用方持锁）。
     def _advance_locked(self, sample: dict, now: float) -> None:
-        self._sample, self._sampled_at = sample, now
+        if self._sampled_at is not None and now < self._sampled_at:
+            return
         available = sample.get("available_bytes")
         if type(available) is not int:
+            if self._state in ("held", "ramp"):
+                if self._sampled_at is not None and now - self._sampled_at <= MEMORY_HEADROOM_STALE_HOLD_SECONDS:
+                    return
+                self._resume_held = True
+            self._sample, self._sampled_at = sample, now
             self._state, self._reason = "unknown", f"signal_unavailable:{sample.get('error') or 'unknown'}"
             return
+        self._sample, self._sampled_at = sample, now
+        if self._resume_held:
+            self._resume_held = False
+            self._state, self._reason, self._left = "held", "memory_headroom_low", 0
         hold, release = self._watermarks_locked(sample.get("total_bytes"))
         if self._state == "held":
             if available >= release:

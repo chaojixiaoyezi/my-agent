@@ -201,6 +201,8 @@ class WindowedHistogram:
         self._max_labels = max_labels
         self._lock = threading.Lock()
         self._rows: dict[str, _WindowRow] = {}
+        # B5B：表满且扫不到空闲行时记下的时段号；同一时段内各行时段号只增不减，不会出现新的空闲行，新标签直接并入 other。
+        self._full_epoch: int | None = None
 
     # LLM: 热路径：一次字典读、一次取时钟、一把本标签短锁；now 只给测试注入。比当前槽更新的时段已占用该槽时
     #   （跨槽边界的迟到样本），样本只计入累计数，不覆盖新时段。
@@ -227,9 +229,14 @@ class WindowedHistogram:
                 slot[_HISTOGRAM_BUCKET_COUNT] = micros
 
     # LLM: 只在第一次见到标签时取登记锁（慢路径）；表满时扫一遍找窗口内已无样本的行替换，读其时段号不取行锁
-    #   （最坏只丢一个恰好同时写入的样本）。
+    #   （最坏只丢一个恰好同时写入的样本）。B5B：本时段已确认表满且无空闲行时，新标签不取锁、不扫表，直接并入 other；
+    #   新行建好就把当前槽记为本时段，并发的另一个新标签不会在它第一次写入前把它当空闲行换掉。
     # 函数用途: 为新标签建行；表满时替换空闲行，否则并入 other。
     def _new_row(self, label: str, epoch: int) -> _WindowRow:
+        if self._full_epoch == epoch:
+            row = self._rows.get(OVERFLOW_LABEL)
+            if row is not None:
+                return row
         with self._lock:
             row = self._rows.get(label)
             if row is not None:
@@ -241,11 +248,13 @@ class WindowedHistogram:
                 if idle is not None:
                     del self._rows[idle]
                 else:
+                    self._full_epoch = epoch
                     label = OVERFLOW_LABEL
                     row = self._rows.get(label)
                     if row is not None:
                         return row
             row = self._rows[label] = _WindowRow(self._slot_count)
+            row.epochs[epoch % self._slot_count] = epoch
             return row
 
     # LLM: labels 里未出现过的标签给空行，方便固定集合（车道）总是成套展示；now 只给测试注入。

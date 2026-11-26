@@ -399,8 +399,10 @@ def _resolve_key(key: str, requested: object, values: dict, profile: dict | None
 #   生效整数写回配置，事件中心两项最后解析以读取其它键的生效值。auto 的停泊容量至少等于请求线程数（原联合约束）；
 #   FD 预算把它截到请求线程数以下时，请求线程数也随之截断并记 fd_budget。返回逐键 requested/effective/source/reason。
 #   B5A：显式停泊容量本身不小于请求线程数、只是被 FD 预算截到其下时，请求线程数同样随之截断（不在启动时报错）；
-#   显式值本身违反联合约束的配置仍交严格校验报错。replace() 带进来的原解析记录（_capacity_resolution）里 auto
-#   来源的键，若传回的值与原生效值相同，沿用原记录：值不变，/status 的 auto 来源、理由与 first_saturated 不被冲成显式。
+#   显式值本身违反联合约束的配置仍交严格校验报错。
+#   B5B：replace() 带进来的原解析记录（_capacity_resolution）里，值与原生效值相同的键视为没被改：用原请求值（auto，或被
+#   物理上限截断前的显式值）重新解析，与参数中心预览 effective_capacity_value 同一口径。来源、理由与 first_saturated
+#   随之保留；被改的键带动的联合截断与事件中心派生照常重算，不再把未改的 auto 键冻在旧值。
 # 函数用途: 把配置里的 auto 与显式容量值归一为已截断的整数，返回解析记录。
 def resolve_config_capacity(config: object) -> dict[str, dict]:
     profile = _active_profile()
@@ -411,12 +413,11 @@ def resolve_config_capacity(config: object) -> dict[str, dict]:
     for key in AUTO_CAPACITY_KEYS:
         raw = getattr(config, key)
         prior = carried.get(key)
-        if (isinstance(prior, dict) and prior.get("source") == "auto" and type(raw) in (int, float)
+        if (isinstance(prior, dict) and "requested" in prior and type(raw) in (int, float)
                 and type(prior.get("effective")) is type(raw) and prior.get("effective") == raw):
-            values[key] = raw
-            resolution[key] = dict(prior)
-            continue
-        requested = CAPACITY_AUTO if is_capacity_auto(raw) else raw
+            requested = prior["requested"]
+        else:
+            requested = CAPACITY_AUTO if is_capacity_auto(raw) else raw
         effective, source, reason = _resolve_key(key, requested, values, profile)
         if key == "gateway_http_max_outstanding_requests":
             workers = values.get("gateway_http_max_request_workers")

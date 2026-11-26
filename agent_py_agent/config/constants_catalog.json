@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1895,
+  "count": 1898,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3716,6 +3716,14 @@
       "description": "结构遍历最多64层；超过时只遮蔽该子树，防止循环或内嵌JSON耗尽解释器栈。"
     },
     {
+      "name": "MEMORY_HEADROOM_HOLD_MAX_PERCENT",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 25.0,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "暂停水位占有效内存的最大百分比（B5B）：小内存宿主上两个下限不能把暂停水位抬到这一比例以上，否则闸门停下后可能永远放不开。"
+    },
+    {
       "name": "MEMORY_HEADROOM_HOLD_MIN_BYTES",
       "file": "agent_py_agent/agent/common/memory_headroom.py",
       "value": 268435456,
@@ -3756,12 +3764,28 @@
       "description": "恢复后第一个采样周期最多放行的新工作数；之后余量充足的每个周期翻倍，不低于全局在途上限后完全打开。"
     },
     {
+      "name": "MEMORY_HEADROOM_RELEASE_MAX_PERCENT",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 37.5,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "放行水位占有效内存的最大百分比（B5B）：放行水位在小内存宿主上仍须可达，且始终高于暂停水位。"
+    },
+    {
       "name": "MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS",
       "file": "agent_py_agent/agent/common/memory_headroom.py",
       "value": 1.0,
       "unit": "秒",
       "category": "其它",
       "description": "两次内存余量采样之间的最短间隔（秒）：全进程共用一份样本，派发扫描与 /status 都不会读得更频繁。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_STALE_HOLD_SECONDS",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已判定的 held / ramp 遇到采样短暂失败时保持原状态的最长秒数（B5B），从最后一份有效样本算起；超过后照旧按未知打开。"
     },
     {
       "name": "MEMORY_SAMPLE_FILE_MAX_BYTES",
