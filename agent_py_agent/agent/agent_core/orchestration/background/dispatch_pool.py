@@ -2,7 +2,9 @@ from __future__ import annotations
 
 # LLM: S7-1（决策 D-3 方案 A）Gateway 托管后台派工受管池：取代每次派工裸起 threading.Thread，
 #   使用独立的 DurableDaemonThreadPoolExecutor（resident_core=True）与有界 owner 公平队列，
-#   容量派生自 capacity_profile.derived_subprocess_concurrency(floor=4)，绝不占用前台 HTTP 请求车道。
+#   工位数按 I/O 型在途上限 gateway_global_inflight_limit 的生效值（T7-10：工位只是等子代理的协调线程，整批占到收尾，
+#   长期值守批次不能按进程 RSS 公式的十几个工位把全 Gateway 派工堵死；子代理真并发另由 runner 准入闸门统一限住），
+#   无容量画像（CLI、单测）时仍取下限 4，绝不占用前台 HTTP 请求车道。
 #   提交时先检查 S5-9 foreground_memory_headroom_low()，余量吃紧或队列满时抛出携带 reason_code 的
 #   BackgroundDispatchRejectedError（RuntimeError 子类），由调用方按线程创建失败路径记 failed 并保留可回收预留；
 #   所有作业在独立 Context().run(...) 与 register_interruptible(f"my-agent-{launch_id}") 内执行并在 finally 清空引用。
@@ -115,8 +117,12 @@ class ManagedBackgroundDispatchPool:
         resolved_workers = (
             max(1, int(max_workers))
             if max_workers is not None
-            else capacity_profile.derived_subprocess_concurrency(
-                floor=BACKGROUND_DISPATCH_MIN_WORKERS_COUNT,
+            else max(
+                BACKGROUND_DISPATCH_MIN_WORKERS_COUNT,
+                capacity_profile.recorded_capacity_value(
+                    "gateway_global_inflight_limit",
+                    default=BACKGROUND_DISPATCH_MIN_WORKERS_COUNT,
+                ),
             )
         )
         resolved_queued = (

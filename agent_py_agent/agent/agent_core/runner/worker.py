@@ -63,17 +63,61 @@ class RunSubagentWorkerParams:
     worker_agent_type: type[SimpleAgent] | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
+# 类用途: 子代理 runner 排队等准入名额期间宿主关门（runner 尚未启动）。
+class _RunnerAdmissionClosed(Exception):
+    pass
+
+
+# 函数用途: 排队等 runner 名额时轮询宿主模型调用准入；已关门就抛出，runner 不再启动。
+def _raise_if_runner_admission_closed() -> None:
+    from ...contracts.model_call_ledger import model_call_admission_closure
+
+    if model_call_admission_closure() is not None:
+        raise _RunnerAdmissionClosed()
+
+
+# 函数用途: 取 runner 准入的 owner 公平份额键：与后台派工池同口径的 provider/kind/owner_id，缺省时退回 runner 根目录。
+def _runner_admission_owner_key(params: RunSubagentWorkerParams) -> str:
+    config = params.config
+    provider = str(getattr(config, "my_agent_owner_provider", "") or "").strip()
+    if provider:
+        kind = str(getattr(config, "my_agent_owner_kind", "") or "").strip() or "main"
+        owner_id = str(getattr(config, "my_agent_owner_id", "") or "").strip() or "main"
+        return "/".join((provider, kind, owner_id))
+    return str(params.root)
+
+
 # LLM: worker 先精确激活再发布 session，退出后把原 attempt 传给待续跑核对；拒绝接纳不写 runner 结果或租约，不能覆盖后来轮次。
 #   入口先问准入关门（_admission_closed_refusal）：这是顺序批次（gate.run_single_runner）与并行批次（gate._counted_worker）
 #   共同的启动边界，关门时不建 worker、不激活、不续派也不唤醒父级。
+#   T7-10/T7-17: Gateway 托管时，真启动（非预览）先在这条边界领进程级 runner 准入名额，跑完归还；所有批次、各层子代理
+#   合计受同一上限约束，超出的在本线程排队（不建 worker、不激活）。排队中宿主关门按同一拒绝结果返回。CLI 与预览不领名额。
 #   worker退出确定性关闭独立MCP工具；清理异常不覆盖业务结果，也不关闭父agent共享工具。
 # 函数用途: 运行子代理工作片并收尾独立MCP客户端，保留原attempt及待续跑合同。
 def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
-    from ...common.managed_owner_generation import bind_managed_owner_generation
-    from ...core import SimpleAgent
+    from ...common.capacity_profile import is_gateway_hosted
+    from ...common.subprocess_admission import global_runner_admission
 
     if (refusal := _admission_closed_refusal(params)) is not None:
         return refusal
+    if params.dry_run or not is_gateway_hosted():
+        return _run_admitted_subagent_worker(params)
+    try:
+        with global_runner_admission().slot(
+            _runner_admission_owner_key(params),
+            kind="runner",
+            check_cancelled=_raise_if_runner_admission_closed,
+        ):
+            return _run_admitted_subagent_worker(params)
+    except _RunnerAdmissionClosed:
+        return _admission_closed_refusal(params)
+
+
+# 函数用途: 已获准入（或无需准入）后建 worker 并运行子代理工作片，收尾独立MCP客户端。
+def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
+    from ...common.managed_owner_generation import bind_managed_owner_generation
+    from ...core import SimpleAgent
+
     generation = params.managed_owner_generation or getattr(
         getattr(getattr(getattr(params.request_transport, "scope", None), "execution", None), "agent", None),
         "_managed_owner_generation", None)

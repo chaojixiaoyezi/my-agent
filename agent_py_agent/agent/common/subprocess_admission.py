@@ -7,6 +7,7 @@ from __future__ import annotations
 #   轮询取消回调并每次唤醒刷新 ContentionFairShare 饥饿登记（防止 30 秒过期）；释放仅在确认子进程已物理退出后
 #   才归还名额。未确认退出时保留名额：调用方留下退出探针的，由后台确证线程在子进程物理退出后归还（T7-02）；
 #   确证先于释放到达也不丢（T6-01）；嵌套租约未确认退出时单独保留一个名额（T6-12）。不导入 gateway_parts。
+#   同一实现另建一个进程内子代理 runner 准入单例（global_runner_admission，T7-10/T7-17），与前台子进程分开计数。
 # 模块用途: 提供按容量画像派生的前台子进程并发准入、owner 公平排队与退出确证名额管理。
 import contextvars
 import logging
@@ -33,6 +34,8 @@ _logger = logging.getLogger(__name__)
 _global_gate_lock = threading.Lock()
 # 进程级子进程准入闸门单例（懒创建）。
 _global_gate: SubprocessAdmissionGate | None = None
+# 进程级子代理 runner 准入闸门单例（懒创建），与前台子进程闸门分开计数。
+_runner_gate: SubprocessAdmissionGate | None = None
 
 
 # 类用途: 表示等待子进程准入名额超过调用方截止时间的超时异常。
@@ -476,12 +479,51 @@ def reset_global_subprocess_admission_for_tests(*, capacity: int | None = None) 
     return gate
 
 
+# 函数用途: runner 准入容量：gateway_global_inflight_limit 在本进程的生效值（显式配置优先，其次画像派生值）。
+def _runner_admission_capacity() -> int:
+    return capacity_profile.recorded_capacity_value(
+        "gateway_global_inflight_limit",
+        default=int(capacity_profile.capacity_floor("gateway_global_inflight_limit")),
+    )
+
+
+# LLM: S7（T7-10/T7-17）Gateway 进程内子代理 runner 的统一准入：沿用同一套 owner 公平排队、取消轮询与未托管旁路，
+#   但与前台子进程闸门分开计数，同线程嵌套也只在本闸门内判定。子代理大部分时间在等模型回复，容量按 I/O 型在途上限
+#   gateway_global_inflight_limit 取，不按进程 RSS 公式；所有批次、各层子代理合计不超过它，长期值守的子代理只占一个名额。
+# 函数用途: 获取进程级共享的子代理 runner 准入闸门单例。
+def global_runner_admission() -> SubprocessAdmissionGate:
+    global _runner_gate
+    gate = _runner_gate
+    if gate is not None:
+        return gate
+    with _global_gate_lock:
+        if _runner_gate is None:
+            gate = SubprocessAdmissionGate(capacity_provider=_runner_admission_capacity)
+            health_metrics.register_health_provider("subprocess_admission", "runner_gate", gate.snapshot)
+            _runner_gate = gate
+        return _runner_gate
+
+
+# 函数用途: 仅限测试使用：用新的 runner 准入闸门替换单例（不给容量时按生效配置取），同步替换健康快照提供者。
+def reset_global_runner_admission_for_tests(*, capacity: int | None = None) -> SubprocessAdmissionGate:
+    global _runner_gate
+    gate = SubprocessAdmissionGate(
+        capacity=capacity,
+        capacity_provider=None if capacity is not None else _runner_admission_capacity,
+    )
+    with _global_gate_lock:
+        _runner_gate = gate
+        health_metrics.register_health_provider("subprocess_admission", "runner_gate", gate.snapshot)
+    return gate
+
+
 # LLM: fork 出的子进程不继承父进程的计数、等待者与确证线程（线程在子进程里不存在）；单例锁可能正被父进程别的线程
 #   持有，一并换新（T7-08）。子进程第一次用闸门时重新创建并重新登记健康提供者。
-# 函数用途: 在 fork 出的子进程里丢弃继承的全局闸门与其初始化锁。
+# 函数用途: 在 fork 出的子进程里丢弃继承的全局闸门、runner 闸门与其初始化锁。
 def _reset_global_gate_after_fork() -> None:
-    global _global_gate, _global_gate_lock
+    global _global_gate, _runner_gate, _global_gate_lock
     _global_gate = None
+    _runner_gate = None
     _global_gate_lock = threading.Lock()
 
 

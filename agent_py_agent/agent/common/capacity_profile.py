@@ -564,6 +564,24 @@ def derived_subprocess_concurrency(*, floor: int = 1) -> int:
     return max(floor_value, derived)
 
 
+# LLM: 热路径无锁只读，不取 _LOCK。先取 Gateway 启动时 record_config_capacity 记下的该键生效值（显式配置优先），
+#   没有记录时取同名派生值；没有活跃画像（CLI、单测）时返回调用方给的 default。
+# 函数用途: 返回某个容量键在本进程的生效整数值，供进程级池或闸门按与配置一致的口径定容量。
+def recorded_capacity_value(key: str, *, default: int) -> int:
+    profile = _active_profile()
+    if profile is None:
+        return int(default)
+    record = (profile.get("keys") or {}).get(key)
+    effective = record.get("effective") if isinstance(record, dict) else None
+    if type(effective) is int and effective > 0:
+        return effective
+    entry = (profile.get("derived") or {}).get(AUTO_CAPACITY_KEYS[key][0])
+    derived = entry.get("value") if isinstance(entry, dict) else None
+    if type(derived) is int and derived > 0:
+        return derived
+    return int(default)
+
+
 # 函数用途: 判断当前进程是否正处于 Gateway 服务托管作用域内（无锁只读）。
 def is_gateway_hosted() -> bool:
     return _hosted_depth > 0
