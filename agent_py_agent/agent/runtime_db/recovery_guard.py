@@ -443,6 +443,8 @@ def release_closed_runtime_connection(conn):
             capacity = record.get("capacity")
             if capacity is not None:
                 capacity.release()
+        # B5B：确认关闭后复核代次表项（退役时这条还借出着、归还走直接关闭的出口，原先不删表项）；不在任何锁内。
+        _prune_parked_epoch(record["path"])
         return True
     return False
 
@@ -686,6 +688,8 @@ def _close_parked(record) -> bool:
         record["guard"].__exit__(None, None, None)
     finally:
         record["capacity"].release()
+    # B5B：逐出、过期清理与借出核对关掉的停放记录同样复核代次表项；调用方都在停放锁外，这里也不持登记锁。
+    _prune_parked_epoch(record["path"])
     return True
 
 
@@ -716,8 +720,12 @@ def retire_parked_runtime_connections(path) -> int:
 #   先在 _HELD_LOCK 下看登记、再在 _PARKED_LOCK 下删，两把锁不嵌套。两步之间新开并标记的连接拿到的是删前的值，
 #   删后与缺省 0 不等，只会归还即关闭（保守）；之后再退役取到的是全局更大的新值，不会与任何旧连接的代次相等。
 #   退役时仍有借出中的连接，表项就留到下一次退役该库（恢复流程本就会在 EX 前再退役一次）。
+#   B5B：每次确认关闭（受守护连接与停放记录）都调用本函数；该库不在代次表里（从未退役或已删）时直接返回、不取锁，
+#   常态只是一次字典成员查找。不取锁读成员与并发退役交错时，那次退役收尾自己还会再调一次，表项不会漏删。
 # 函数用途: 删除已无活连接的库的停放代次表项。
 def _prune_parked_epoch(path) -> None:
+    if path not in _PARKED_EPOCHS:
+        return
     pid = os.getpid()
     with _HELD_LOCK:
         live = any(record["path"] == path and record["pid"] == pid for record in _HELD_CONNECTIONS.values())

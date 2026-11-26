@@ -43,6 +43,11 @@ from .request_client import supports_sealed_chunk_replay
 OWNER_MEMORY_PRESSURE_IDLE_SECONDS = 15.0
 # S5-7 内存软闸：每个保留拍（约 5 秒）最多复核这么多个最冷的空闲 owner（复核含一次持久事实读）。
 OWNER_MEMORY_PRESSURE_SCAN_COUNT = 8
+# S5-7 内存软闸（B5B）：提前复核后仍须保留的 owner（在途、有持久事实等）这么久之内不再占提前复核名额（秒），
+#   否则同一批最冷的保留者每拍都占满名额，后面可逐出的 owner 永远轮不到。
+OWNER_MEMORY_PRESSURE_RECHECK_SECONDS = 60.0
+# S5-7 内存软闸（B5B）：本拍有提前逐出时，距上次堆归还至少这么久就再归还一次（秒）；平时仍按 owner_agent_idle_seconds 限频。
+OWNER_MEMORY_PRESSURE_TRIM_SECONDS = 15.0
 # 终态回执归档单个源文件允许读取的最大字节数。
 _RECEIPT_MAX_FILE_BYTES = 1_048_576
 # 终态回执单个不可变归档段允许累积的最大字节数。
@@ -68,7 +73,9 @@ def _receipt_scan_entries(directory):
 # LLM: 按候选版本复核在途及磁盘硬事实，异常保留实例；登记与池均重检时刻，不能擦除并发新消息。
 #   S5-7 内存软闸：共用内存信号（S5-9）显示余量低于放行水位时，再从最冷的空闲非 pinned owner 起按 LRU 提前逐出，
 #   空闲下限 OWNER_MEMORY_PRESSURE_IDLE_SECONDS，每拍至多复核 OWNER_MEMORY_PRESSURE_SCAN_COUNT 个，走同一复核与逐出路径；
-#   闸门未武装或信号未知时不提前逐出。owner_agent_idle_seconds ≤ 0（关闭回收）时两种回收都不做。
+#   提前复核后保留的 owner 在 OWNER_MEMORY_PRESSURE_RECHECK_SECONDS 内不再占名额（B5B）；本拍有提前逐出时堆归还
+#   按更短的 OWNER_MEMORY_PRESSURE_TRIM_SECONDS 限频。闸门未武装或信号未知时不提前逐出。
+#   owner_agent_idle_seconds ≤ 0（关闭回收）时两种回收都不做。
 # 函数用途: 回收一批已空闲的用户缓存，保留会话、身份、记忆、工具进程和任务文件。
 def release_idle_owner_agents(supervisor) -> int:
     from ..owner_wake_discovery import _owner_has_hard_facts
@@ -82,14 +89,32 @@ def release_idle_owner_agents(supervisor) -> int:
     released = sum(_release_idle_owner(supervisor, pool, candidate, _owner_has_hard_facts) for candidate in candidates)
     gate = memory_admission_gate()
     examined = {key for key, _agent, _touched in candidates}
-    early = sum(_release_idle_owner(supervisor, pool, candidate, _owner_has_hard_facts)
-                for candidate in _memory_pressure_candidates(gate, pool, seconds, examined))
+    kept = _pressure_kept_owners(supervisor, time.monotonic())
+    early = 0
+    for candidate in _memory_pressure_candidates(gate, pool, seconds, examined.union(kept)):
+        if _release_idle_owner(supervisor, pool, candidate, _owner_has_hard_facts):
+            early += 1
+        else:
+            kept[candidate[0]] = time.monotonic()
     if early:
         gate.note_owner_pressure_evictions(early)
     released += early
     if released:
-        _trim_heap_after_release(supervisor, seconds)
+        _trim_heap_after_release(supervisor, min(seconds, OWNER_MEMORY_PRESSURE_TRIM_SECONDS) if early else seconds)
     return released
+
+
+# LLM: 每个 supervisor 一份，只由后台保留拍调用（单线程）：键为 owner 键，值为提前复核决定保留它的单调时刻。
+#   超过 OWNER_MEMORY_PRESSURE_RECHECK_SECONDS 的项每拍开头剔除；有效期内的键不再作为提前复核候选，
+#   所以每个键每个有效期至多登记一次，表长不超过有效期内出现过的空闲 owner 数。常规回收不读也不写这张表。
+# 函数用途: 返回剔除过期项后的提前复核保留表（不存在时建一张空表）。
+def _pressure_kept_owners(supervisor, now: float) -> dict:
+    kept = getattr(supervisor, "_owner_pressure_kept", None)
+    if kept is None:
+        kept = supervisor._owner_pressure_kept = {}
+    for key in [key for key, at in kept.items() if now - at >= OWNER_MEMORY_PRESSURE_RECHECK_SECONDS]:
+        del kept[key]
+    return kept
 
 
 # LLM: 原逐条复核原样保留：在途线程、未完成策展、无家目录、持久硬事实为真或读不准都保留实例；登记与池按观察时刻 CAS。
@@ -131,14 +156,17 @@ def _memory_pressure_candidates(gate, pool, seconds: float, examined: set) -> li
     return coldest[:OWNER_MEMORY_PRESSURE_SCAN_COUNT]
 
 
-# LLM: 只在本轮确实逐出空闲实例后执行，同一 supervisor 每个 owner_agent_idle_seconds 周期最多一次；
+# LLM: 只在本轮确实逐出空闲实例后执行；同一 supervisor 距上次归还不足 seconds 秒时跳过。按上次归还时刻判（B5B），
+#   不存“下次可归还时刻”：平时传 owner_agent_idle_seconds，内存压力下有提前逐出时传更短的
+#   OWNER_MEMORY_PRESSURE_TRIM_SECONDS，常规归还不会把压力下的归还再挡一整个空闲周期。
 #   非 Linux/glibc（无 malloc_trim）或调用失败时静默跳过，回收结果与返回值不变，不读写任何业务状态。
 # 函数用途: 先回收被逐出实例的循环引用，再让 glibc 把各 arena 中已释放的整页还给系统（实测 10 个长任务后约 20 MB）。
 def _trim_heap_after_release(supervisor, seconds: float) -> None:
     now = time.monotonic()
-    if now < float(getattr(supervisor, "_next_heap_trim_at", 0.0) or 0.0):
+    last = getattr(supervisor, "_last_heap_trim_at", None)
+    if last is not None and now - last < seconds:
         return
-    supervisor._next_heap_trim_at = now + seconds
+    supervisor._last_heap_trim_at = now
     gc.collect()
     trim = _glibc_malloc_trim()
     if trim is not None:

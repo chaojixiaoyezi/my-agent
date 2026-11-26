@@ -839,18 +839,24 @@ class ActiveOwnerRegistry:
         self._recorded_at: dict[tuple, float] = {}
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
+        # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
+        #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
+        self._unlisted: list[tuple] = []
 
     # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。S4-5g：发现补登记作用域内只刷新
-    #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。
+    #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。B5B：修剪只删上一次 record 记下的离表键
+    #   （逐出或软满被拒），与原先每次开头按在表身份整表重建的结果完全相同，成本从 O(在表数) 降到 O(1)。
     # 函数用途: 记录用户的近期活动身份，按既有硬/软优先级维护容量。
     def record(self, owner: Any, *, hard: bool = True) -> bool:
         """登记 owner;返回是否在表内(软满拒入时 False)。硬:满时优先逐软再逐硬;软:满则拒。"""
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         with self._lock:
-            self._recorded_at = {key: value for key, value in self._recorded_at.items() if key in self._hard or key in self._soft}
+            for item in self._unlisted:
+                if item not in self._hard and item not in self._soft:
+                    self._recorded_at.pop(item, None)
+                    self._activity_at.pop(item, None)
+            self._unlisted.clear()
             self._recorded_at[key] = time.monotonic()
-            self._activity_at = {item: value for item, value in self._activity_at.items()
-                                 if item in self._hard or item in self._soft}
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
             if hard:
@@ -864,9 +870,9 @@ class ActiveOwnerRegistry:
                 if len(self._hard) + len(self._soft) <= self._max_owners:
                     return True
                 if self._soft:
-                    self._soft.popitem(last=False)  # 逐出最久未活跃的软 owner
+                    self._unlisted.append(self._soft.popitem(last=False)[0])  # 逐出最久未活跃的软 owner
                 else:
-                    self._hard.popitem(last=False)  # 全是硬 → 逐硬最久(有界)
+                    self._unlisted.append(self._hard.popitem(last=False)[0])  # 全是硬 → 逐硬最久(有界)
                 return True
             existing = self._soft.get(key)
             if existing is not None:
@@ -876,6 +882,7 @@ class ActiveOwnerRegistry:
                 self._hard.move_to_end(key)  # 已硬不降级,只刷新活跃位置
                 return True
             if len(self._hard) + len(self._soft) >= self._max_owners:
+                self._unlisted.append(key)  # 未入表，时刻项留到下一次 record 开头删
                 return False  # 登记表满 → 软活等下一轮(绝不挤硬)
             self._soft[key] = owner
             self._soft.move_to_end(key)

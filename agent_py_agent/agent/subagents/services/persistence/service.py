@@ -1219,6 +1219,7 @@ def _merge_runner_session_payload(
 
 
 # LLM: 精确 attempt 和 canonical 终态共同约束心跳；正常结束只允许原 session 收尾，旧轮不能覆盖新轮。
+#   B5B：同一 session 已终态后再来的非终态写入一律作废（终态单调）。
 # 函数用途: 拒绝停止或换代后的旧会话更新，同时保留正常完成回执。
 def _runner_session_write_is_stale(
     payload: dict[str, Any],
@@ -1226,11 +1227,18 @@ def _runner_session_write_is_stale(
 ) -> bool:
     expected = str(session.get("attempt_id") or "")
     current = str(payload.get("runner_active_attempt_id") or "")
+    previous = (payload.get("attributes") or {}).get("runner_session") or {}
     if expected and expected != current:
-        previous = (payload.get("attributes") or {}).get("runner_session") or {}
         if (current or session.get("status") not in {"completed", "failed"}
                 or previous.get("session_id") != session.get("session_id")):
             return True
+    # B5B：同一会话（session_id 相同）已落 completed/failed 后，迟到的非终态写入（stop 超时后才提交的在途心跳）
+    #   不能把它改回 running、抹掉结束时刻；会话不会重启，同一 session_id 的终态就是它的最终态。
+    if (isinstance(previous, dict) and session.get("session_id")
+            and previous.get("session_id") == session.get("session_id")
+            and str(previous.get("status") or "").strip().lower() in {"completed", "failed"}
+            and str(session.get("status") or "").strip().lower() not in {"completed", "failed"}):
+        return True
     task_status = str(payload.get("status") or "").strip().upper()
     if task_status not in SUBAGENT_RECOVERY_CLOSED_STATUSES:
         return False
