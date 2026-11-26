@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -53,6 +55,30 @@ def _usage_connection_sharing(label):
     return label if gil_enabled is None or gil_enabled() else None
 
 
+# LLM: T8-01：只在投影恢复路径上调用。同目录其它线程的活动账本（普通单链接 *.jsonl）或封存清单
+#   （archive/<stem>/manifest.json）算原账；链接、特殊文件与其它名字都不算。找到第一份即停。
+# 函数用途: 判断用量目录里是否还有别的线程的规范原账。
+def _sibling_canonical_usage(source):
+    try:
+        with os.scandir(source.parent) as entries:
+            if any(entry.name != source.name and entry.name.endswith(".jsonl") and _plain_ledger_file(entry.path)
+                   for entry in entries):
+                return True
+        with os.scandir(source.parent / "archive") as entries:
+            return any(_plain_ledger_file(os.path.join(entry.path, "manifest.json")) for entry in entries)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+# 函数用途: 判断路径是普通单链接文件（与 file_stamp 对规范原账的要求一致），读不到按否。
+def _plain_ledger_file(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
 # LLM: 仅复用已审计的私有连接生命周期；不使用观察领域的ack、pending或journal协议。
 # 类用途: 为一个会话提供幂等事件查询、范围累计和精确数字汇总。
 class UsageIndex(ObservationIndex):
@@ -67,10 +93,13 @@ class UsageIndex(ObservationIndex):
         self.last_work = {}
 
     def _projection_rebuild_proof(self):
-        """活动叶被删后仍承认canonical冷清单；两者皆缺失时禁止重建为空完整索引。"""
+        """活动叶被删后仍承认canonical冷清单；两者皆缺失时禁止重建为空完整索引。
+
+        T8-01：属主库由同目录全部线程共用，本线程还没有原账（新线程）时看同目录其它线程的原账，不挡整库重建。
+        """
         active, archived = _identity(self.source), archive_stamp(self.source)
         if active is None and archived[1] is None:
-            return None
+            return {'siblings': True} if _sibling_canonical_usage(self.source) else None
         return {'active': active, 'archive': archived}
 
     # LLM: 文件读取与 SQL 写事务分开。SQLite 代次门仍保护所有物理连接。

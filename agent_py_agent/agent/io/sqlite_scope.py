@@ -26,9 +26,11 @@ from ..runtime_db.recovery_guard import (
     parked_runtime_facts,
     request_runtime_db_recovery,
     retire_idle_runtime_connections,
+    retire_parked_runtime_connections,
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
+    suppress_close_checkpoint,
 )
 from . import sqlite_pool
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
@@ -613,9 +615,13 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
         yield conn
 
 
-# LLM: S3-11a：先借停放栈里同键的连接（借出时已核身份与代次，不再探库头）；没有才在 shareable 标记下调用原工厂新开，
+# LLM: S3-11a：先借停放栈里同键的连接（借出时已核身份与代次）；没有才在 shareable 标记下调用原工厂新开，
 #   开好后绑定可停放事实。工厂不经 connect_projection_sqlite（连接不是 shareable）时，连接照旧线程私有、归还即关闭。
 #   T4-10：绑定时与原生打开之前取的身份比对（connect_projection_sqlite 记在连接上），不同就不标可停放。
+#   T8-01：原位覆写不换 inode，身份核对看不出来；停放连接的页缓存与 WAL 还在，SQL 要到 yield 之后读到未缓存页才报错，
+#   绕过可重建投影在 yield 之前的恢复重借。所以借出后先按 S3-2 再借读一次库头；不符就关掉它并退役该库全部停放连接，
+#   关闭都不做 checkpoint（否则最后一条连接关闭时会把 WAL 写进损坏的主文件、改掉坏库头，新开反而探不出来），
+#   然后改走下面的新开：新开再探库头，结构错误照旧进恢复，损坏字节与 WAL 原样进备份。
 # 函数用途: 返回"先复用、后新开"的连接工厂，作用域与短连接路径共用。
 def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection]) -> Callable[[], sqlite3.Connection]:
     key = (path, read_only, tag)
@@ -623,7 +629,11 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
     def shared_connect() -> sqlite3.Connection:
         conn = checkout_parked_runtime_connection(key)
         if conn is not None:
-            return conn
+            if _parked_header_intact(path):
+                return conn
+            suppress_close_checkpoint(conn)
+            close_runtime_connection(conn)
+            retire_parked_runtime_connections(path, damaged=True)
         token = _SHAREABLE_OPEN.set(path)
         try:
             conn = connect()
@@ -634,6 +644,29 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
         return conn
 
     return shared_connect
+
+
+# LLM: T8-01：与 connect_projection_sqlite 同一判定（S3-2）——普通单链接文件；非空时头 16 字节须是 SQLite 格式。
+#   POSIX 借已借出连接自己的库 FD 读（不能另开关库 FD，会释放同进程 SQLite 的记录锁），Windows 直接读。读不到头、
+#   文件不对都按不完好处理，调用方改走会重新探头的新开路径。
+# 函数用途: 判断一条刚借出的停放连接背后的库文件仍是 SQLite 格式。
+def _parked_header_intact(path: Path) -> bool:
+    from .sqlite_probe import _opened_sqlite_header
+
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        if not info.st_size:
+            return True
+        if os.name == 'nt':
+            with path.open('rb') as reader:
+                header = reader.read(16)
+        else:
+            header = _opened_sqlite_header(path)
+    except OSError:
+        return False
+    return header[:16] == b'SQLite format 3\0'
 
 
 # LLM: T4-10/T4-11：借用方判定本次借用失败（prepare 失败、借用后发现库已被替换）时调用。可跟踪连接记一次租期错误：

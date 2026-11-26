@@ -134,6 +134,18 @@ def _build_projection_candidate(candidate):
     return {'projection_rebuild': True, 'canonical_replay_required': True}
 
 
+# LLM: T8-01：与 connect_projection_sqlite 的 S3-2 判定一致——非空主文件的头 16 字节须是 SQLite 格式。只在恢复里、持 EX
+#   且本进程该库的 SQLite 连接都已关闭之后调用（与 _copy_backup 一样另开只读 FD，不会释放别的连接的记录锁）。
+# 函数用途: 判断库主文件的文件头是否仍是 SQLite 格式（空文件算是）。
+def _main_header_valid(db: Path) -> bool:
+    descriptor = os.open(db, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        header = os.read(descriptor, 16)
+    finally:
+        os.close(descriptor)
+    return not header or header == b'SQLite format 3\0'
+
+
 def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_projection=False) -> dict:
     """按原代次非阻塞恢复；无法完整读取时永久保留源/四文件备份和操作说明。"""
     db, state = Path(path).absolute(), {}
@@ -185,6 +197,10 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                     from .sqlite_connection import sqlite_error_details
                     if sqlite_error_details(error).get('sqlite_primary_code') not in (11, 26):
                         raise
+                    healthy = False
+                if healthy and rebuild_projection and not _main_header_valid(db):
+                    # T8-01：投影打开方按 S3-2 探主文件头。主文件被原位覆写、WAL 仍完整时 SQLite 视图（主文件+WAL）是好的，
+                    #   打开方却永远拒绝，判健康会让打开与恢复来回打转；投影按损坏重建（四文件已先备份）。
                     healthy = False
                 if healthy:
                     return salvage._complete_recovery(db, state, 'healthy',

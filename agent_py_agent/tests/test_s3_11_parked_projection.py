@@ -5,7 +5,8 @@
 作用域也是线程私有的：归还后要么丢弃，要么留在原线程直到作用域结束，别的线程只能新开、再探一次库头。
 
 锁定：
-- 线程 A 归还后线程 B 复用同一条物理连接：只 connect 一次、只探一次库头（有无作用域都如此）。
+- 线程 A 归还后线程 B 复用同一条物理连接：只 connect 一次（有无作用域都如此）；停放借出前再核一次库头（T8-01：
+  原位覆写不换 inode，停放连接的页缓存与 WAL 会掩盖坏库头）。
 - 归还复位：未结束事务回滚、本次游标关闭、行/文本工厂与授权、跟踪回调复位，脏状态不会带给下一个借用者；旧租期失效。
 - 复位失败（借用期间记过语句错误）即物理关闭退役，额度在物理关闭之后才归还。
 - 换库（库文件换 inode、代次锁侧车换 inode、停放代次变化）使停放连接失效，回到新开路径（重新探库头）。
@@ -125,7 +126,7 @@ def test_a_connection_opened_inside_an_exclusive_scope_is_never_parked(tmp_path)
     assert _use(path) == 0
     assert len(_parked(path)) == 1, "EX 之外打开的连接照常停放"
 
-# (1) 线程 A 归还后线程 B 复用同一条物理连接：一次 connect、一次库头探针；有无作用域都如此。
+# (1) 线程 A 归还后线程 B 复用同一条物理连接：一次 connect；新开与停放借出各探一次库头（T8-01）；有无作用域都如此。
 @pytest.mark.parametrize("scoped", [False, True], ids=["no-scope", "owned-scope"])
 def test_a_connection_returned_by_one_thread_is_reused_by_another(tmp_path, monkeypatch, scoped):
     path = tmp_path / "projection.sqlite3"
@@ -139,7 +140,7 @@ def test_a_connection_returned_by_one_thread_is_reused_by_another(tmp_path, monk
     first, second = _in_thread(use), _in_thread(use)
     assert first == second
     assert len(counter.connects) == 1
-    assert len(counter.probes) == 1
+    assert len(counter.probes) == 2, "新开一次 + 停放借出前再核一次（T8-01）"
     assert len(_parked(path)) == 1
 
 

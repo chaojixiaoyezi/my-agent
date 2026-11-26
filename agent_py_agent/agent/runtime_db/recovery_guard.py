@@ -451,7 +451,31 @@ def release_closed_runtime_connection(conn):
     return False
 
 
+# LLM: T8-01：SQLite 在一个库的最后一条连接关闭时做 checkpoint，把 WAL 写回主文件再删掉 WAL。库已判结构损坏时，这会把
+#   WAL 页写进损坏的主文件：毁掉恢复要原样备份的四文件证据，还可能拼出库头完好、其余页是坏的半新半旧库，骗过下次
+#   打开的库头探针。关闭这类连接前关掉关闭时 checkpoint，WAL 原样留给恢复备份；候选发布时旧 WAL 随旧库一起清掉。
+#   Python 3.11 没有 setconfig，照旧关闭。不抛异常。
+# 函数用途: 让这条连接关闭时不做 checkpoint。
+def suppress_close_checkpoint(conn) -> None:
+    flag = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+    setconfig = getattr(sqlite3.Connection, "setconfig", None)
+    if flag is None or setconfig is None:
+        return
+    try:
+        setconfig(conn, flag, True)
+    except sqlite3.Error:
+        pass
+
+
+# 函数用途: 判断该库是否有待处理的结构损坏恢复意图（关闭连接时据此不做 checkpoint）。
+def _corruption_recovery_pending(path) -> bool:
+    return runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
+
+
 def close_runtime_connection(conn):
+    record = _records()[0].get(id(conn))
+    if record is not None and _corruption_recovery_pending(record["path"]):
+        suppress_close_checkpoint(conn)
     try:
         conn.close()
     except BaseException:
@@ -667,9 +691,12 @@ def checkout_parked_runtime_connection(key):
 # LLM: 只用于已从停放栈摘下、不属于任何线程的记录；连接以 check_same_thread=False 打开，任一线程都能关。关闭确认之后才
 #   摘除 _HELD_CONNECTIONS、退出 SH 门、归还额度（I11）；未确认关闭则保留强引用，门与额度照旧占着，等下次退役重试。
 #   T4-02：未确认表的追加与退役里的扫描、摘除同在 _PARKED_LOCK 下（调用方都在停放锁外调用本函数）。
+#   T8-01：记录被判库已损坏（damaged）或该库有待处理的结构损坏意图时，关闭不做 checkpoint（见 suppress_close_checkpoint）。
 # 函数用途: 物理关闭一条停放记录；返回是否确认关闭。
 def _close_parked(record) -> bool:
     conn = record["conn"]
+    if record.get("damaged") or _corruption_recovery_pending(record["path"]):
+        suppress_close_checkpoint(conn)
     try:
         sqlite3.Connection.close(conn)
     except BaseException:
@@ -705,14 +732,18 @@ def _close_parked_quietly(record) -> bool:
 
 # LLM: S3-11a：恢复、换库与意图处理的入口。先给该库换一个新的停放代次（借出中的连接归还时就不再停放），再在锁外逐条
 #   物理关闭；之前关闭未确认的记录一并重试。返回确认关闭的条数。T4-02：关完之后该库已无活连接时删掉代次表项。
+#   T8-01：damaged 为真（借出时发现库头已坏）时这些连接关闭都不做 checkpoint，不把 WAL 写进损坏的主文件。
 # 函数用途: 退役该库在跨线程停放栈里的全部连接。
-def retire_parked_runtime_connections(path) -> int:
+def retire_parked_runtime_connections(path, *, damaged: bool = False) -> int:
     with _PARKED_LOCK:
         _PARKED_EPOCHS[path] = next(_PARKED_EPOCH_SEQUENCE)
         records = [record for key in [key for key in _PARKED if key[0] == path] for record in _PARKED.pop(key)]
         retry = [record for record in _UNCLOSED_PARKED if record["path"] == path and record["pid"] == os.getpid()]
         for record in retry:
             _UNCLOSED_PARKED.remove(record)
+    if damaged:
+        for record in (*records, *retry):
+            record["damaged"] = True
     closed = sum(_close_parked_quietly(record) for record in (*records, *retry))
     _prune_parked_epoch(path)
     return closed
