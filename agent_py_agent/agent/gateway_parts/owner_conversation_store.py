@@ -23,6 +23,35 @@ def owner_conversation_store(base_agent: object, scoped_home: object, *, initial
     )
 
 
+# LLM: S5-7 只读入口的冷判定。owner只经原scope裁决；base owner、已驻留实例、受管账号及任何裁决/核验异常一律返回None，
+#   交回调用方原解析路径（原错误包装、LRU与活跃登记不变）。只有原路径必然新建实例的冷owner才只读打开原canonical会话库：
+#   不构造Agent、不登记活跃owner、不建目录；与已驻留实例读同一份持久账本。
+# 函数用途: 为历史、原文分页与控制回执线程解析给出冷owner的只读会话库；返回None表示沿原路径取实例。
+def cold_owner_read_store(base_agent: object, scope: object):
+    from ..plugin_host.owner_context import require_unmanaged_pool_owner
+    from ..user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from .control_service import resolve_gateway_scope_owner
+    from .request_worker import _resolve_loaded_request_agent_for_owner
+
+    try:
+        config = getattr(base_agent, "config", None)
+        owner = resolve_gateway_scope_owner(base_agent, scope)
+        if owner == owner_identity_from_config(config):
+            return None
+        require_unmanaged_pool_owner(config, owner)
+        if _resolve_loaded_request_agent_for_owner(base_agent, owner) is not None:
+            return None
+        root = base_agent.home_paths.root
+    except Exception:  # noqa: BLE001 原路径自行失败关闭并给出原错误类别
+        return None
+    scoped_home = home_paths_with_owner(base_agent.home_paths, resolve_owner_home(root, owner))
+    return owner_conversation_store(base_agent, scoped_home, initialize=False)
+
+
 # LLM: config和home须由原owner裁决给出；调用方负责foreign覆盖清空。本叶子只复用唯一runtime_paths，不初始化Agent或推导第二目录。
 #   initialize=False保留原只读语义；model_default只沿原wrapper注入，历史读取不能创建线程或触发该回调。
 # 函数用途: 从显式配置与规范owner home打开原会话库，供无业务Agent的C读取已有历史。

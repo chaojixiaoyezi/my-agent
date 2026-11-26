@@ -146,6 +146,7 @@ def read_gateway_client_memory_from_path(path, *, limit: int = 5,
 
 
 # LLM: Count0保持原owner Agent解析及失败投影；之后复用同一Store叶子，不能把C或假宿主塞进Agent解析器。
+#   S5-7：冷owner改读原canonical只读库，不为读取构造Agent；base/已驻留/受管账号仍走原解析与原错误。
 # 函数用途: 为原业务Agent路径读取一页历史，保持原owner裁决与错误合同。
 def read_gateway_client_history(
     base_agent: object,
@@ -154,9 +155,13 @@ def read_gateway_client_history(
     max_turns: int,
     before_message_cursor: int | None = None,
 ) -> GatewayClientHistoryResult:
+    from .owner_conversation_store import cold_owner_read_store
+
     try:
-        owner_agent = resolve_gateway_scope_agent(base_agent, scope)
-        store = owner_agent.conversation_store
+        # S5-7：冷 owner 只读原 canonical 会话库，不为一次历史读取构造 Agent；其余情形沿原解析。
+        store = cold_owner_read_store(base_agent, scope)
+        if store is None:
+            store = resolve_gateway_scope_agent(base_agent, scope).conversation_store
     except Exception as exc:  # noqa: BLE001 读取失败必须成为显式 typed error
         return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
     return read_gateway_client_history_from_store(

@@ -1361,10 +1361,18 @@ def _with_control_conversation_thread(
 
 # LLM: 只读解析：按回执冻结的 (channel, conversation_id, user_id) 查渠道绑定；多 owner 时先物化
 #   scope 指向的 owner agent（与控制命令执行同一解析），失败退回传入的 agent；任何异常都按解析不到处理。
+# LLM: S5-7：冷 owner 先只读打开原 canonical 会话库取线程身份，不为回执构造 Agent；base/已驻留/受管仍走原物化。
 # 函数用途: 解析一条控制命令对应的会话线程 id，失败返回空串。
 def _control_operation_thread_id(agent: object, scope: GatewayControlScope) -> str:
     try:
-        store = getattr(_control_operation_agent(agent, scope), "conversation_store", None)
+        store = None
+        if getattr(scope, "resolved_owner", None) is not None:
+            from .owner_conversation_store import cold_owner_read_store
+
+            # S5-7：回执只需线程身份；冷 owner 只读原会话库，不为此构造 Agent（命令本身需要时仍由其原解析构造）。
+            store = cold_owner_read_store(agent, scope)
+        if store is None:
+            store = getattr(_control_operation_agent(agent, scope), "conversation_store", None)
         thread = store.threads.resolve(
             channel=str(scope.channel or "").strip(),
             channel_conversation_id=str(scope.conversation_id or "").strip(),

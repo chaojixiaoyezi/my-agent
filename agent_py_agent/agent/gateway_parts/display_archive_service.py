@@ -16,13 +16,18 @@ from .control_service import GatewayControlScope, resolve_gateway_scope_agent
 
 # LLM: Owner resolution precedes all file reads; thread metadata comes from the scoped canonical
 # store. Historical descendants remain readable after task completion, unrelated sessions do not.
+# LLM: S5-7 cold owners read the same canonical store read-only; no Agent is built for one page.
 # 函数用途: 核对当前用户和会话的原文读取权限，再取一页，不改变任务状态或上下文。
 def read_gateway_display_page(
     base_agent: object, *, scope: GatewayControlScope, reference: object, page_index: object,
 ) -> dict[str, object]:
     _archive_id, target_id = validate_display_archive_reference(reference)
-    owner_agent = resolve_gateway_scope_agent(base_agent, scope)
-    store = owner_agent.conversation_store
+    from .owner_conversation_store import cold_owner_read_store
+
+    # S5-7：冷 owner 只读原 canonical 会话库（归档根同属该库），不为分页构造 Agent；其余情形沿原解析。
+    store = cold_owner_read_store(base_agent, scope)
+    if store is None:
+        store = resolve_gateway_scope_agent(base_agent, scope).conversation_store
     thread, error = store.threads.resolve_report(
         channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
     )
