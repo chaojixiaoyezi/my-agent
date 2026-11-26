@@ -447,8 +447,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             return self._delete_orphan_content(clean_id)
 
         content_path = self._resolve_content_path(str(row["content_path"] or ""))
+        bodies = self._record_bodies(clean_id, content_path)
         # Wipe first. If unlink later fails, no plaintext remains in the file.
-        self._write_body_locked(content_path, "")
+        for path in bodies:
+            self._write_body_locked(path, "")
         with self._connection() as conn:
             conn.execute("PRAGMA secure_delete=ON")
             if self.fts_available:
@@ -466,10 +468,11 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 },
             )
             conn.commit()
-        try:
-            self._unlink_body(content_path)
-        except OSError:
-            pass
+        for path in bodies:
+            try:
+                self._unlink_body(path)
+            except OSError:
+                pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             checkpoint()
@@ -499,6 +502,18 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         except OSError:
             pass
         return True
+
+    # LLM: 迁移提交后旧平铺正文的 unlink 失败或进程中断时，旧明文只剩这份孤儿副本；路径由单组件记录 ID 推出，
+    #   删除记录时与当前正文一起先擦后删。新写者只写分桶路径，擦平铺路径碰不到尚未提交的新正文（T8-04）。
+    # 函数用途: 列出删除记录要擦除的正文：当前正文，加上仍在磁盘上、不是当前正文的旧版平铺副本。
+    def _record_bodies(self, record_id: str, content_path: Path) -> tuple[Path, ...]:
+        if record_id in {".", ".."} or any(char in record_id for char in ("/", "\\", "\x00")):
+            return (content_path,)
+        legacy = self._legacy_content_file(record_id)
+        if (os.path.abspath(legacy) == os.path.abspath(content_path)
+                or not (legacy.exists() or legacy.is_symlink())):
+            return (content_path,)
+        return (content_path, legacy)
 
 
     # LLM: 原返回查询/fallback只抽为共用叶，字段与get_record调用时点不变，不新建权威或写盘。
@@ -531,6 +546,9 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             prepared = self._prepare_record(params, conn, write_content=False)
         path = self._resolve_content_path(prepared.stored_path)
 
+        # T8-08：清单写在 files 目录里；目录在初始化后被删时与普通路径一样先按 0700 逐级补建（拒绝链接）再发表清单。
+        if not os.path.lexists(self.files_dir):
+            self._local_write(lambda: ensure_private_dir(self.files_dir))
         ensure_routing_manifest(self.files_dir, strategy="hash_prefix_2", commit=self._local_write)
         self._local_write(lambda: self._write_body_unlocked(path, prepared.content))
         if prepared.legacy_path is not None:
@@ -550,7 +568,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         with self._coordinator_events_lock():
             self._coordinator_transaction(operation)
         if prepared.legacy_path is not None:
-            self._local_write(lambda: self._unlink_body(prepared.legacy_path))
+            try:
+                self._local_write(lambda: self._unlink_body(prepared.legacy_path))
+            except OSError:
+                pass
         return self._prepared_record_result(prepared)
 
     # LLM: 原行读/先擦body/SQL删除/commit/unlink/checkpoint相序保持；每个本地末叶重用当次scope，不能新源补偿。
@@ -564,7 +585,9 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         if row is None:
             return self._delete_orphan_content(clean_id)
         content_path = self._resolve_content_path(str(row["content_path"] or ""))
-        self._write_coordinator_content(content_path, "")
+        bodies = self._record_bodies(clean_id, content_path)
+        for path in bodies:
+            self._write_coordinator_content(path, "")
 
         # LLM: 正文已经擦除；同一原本地事务内删FTS/record并记事件，异常回滚SQL且不伪恢复body。
         # 函数用途: 完成C删除的原SQL和无正文事件。
@@ -580,10 +603,11 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             }, append_records=self._append_coordinator_event_records)
         with self._coordinator_events_lock():
             self._coordinator_transaction(operation, secure_delete=True)
-        try:
-            self._local_write(lambda: self._unlink_body(content_path))
-        except OSError:
-            pass
+        for path in bodies:
+            try:
+                self._local_write(lambda path=path: self._unlink_body(path))
+            except OSError:
+                pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             self._local_write(checkpoint)
@@ -823,9 +847,13 @@ def _upsert_record_serialized(store, params):
             store._record_upsert_event(conn, prepared)
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
-        # 仅在 SQLite 已提交新的权威路径后清理旧副本，失败时保留可重扫的孤立文件。
+        # 仅在 SQLite 已提交新的权威路径后清理旧副本；记录已提交，清理失败不改报失败，
+        #   留下的孤立副本由删除记录时按 ID 一并擦除（T8-04）。
         if prepared.legacy_path is not None:
-            store._unlink_body(prepared.legacy_path)
+            try:
+                store._unlink_body(prepared.legacy_path)
+            except OSError:
+                pass
         return store._prepared_record_result(prepared)
 
 

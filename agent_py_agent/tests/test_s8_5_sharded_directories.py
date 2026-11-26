@@ -298,8 +298,8 @@ def test_local_store_failed_bucket_sync_keeps_flat_authority(tmp_path, monkeypat
     assert result.content == "committed old body"
 
 
-# LLM: 删除失败模拟进程在提交以后中断，旧副本仅是孤儿，读者按 SQLite 指向读取。
-# 函数用途: 验证提交后清理失败不恢复旧路径。
+# LLM: 删除失败模拟进程在提交以后中断，旧副本仅是孤儿，读者按 SQLite 指向读取；记录已提交，upsert 照常返回（T8-04）。
+# 函数用途: 验证提交后清理失败不恢复旧路径，也不把已提交的写入报成失败。
 def test_local_store_failure_after_commit_leaves_only_orphan(tmp_path, monkeypatch):
     store, record_id, flat, bucketed = _legacy_record(tmp_path)
 
@@ -310,8 +310,7 @@ def test_local_store_failure_after_commit_leaves_only_orphan(tmp_path, monkeypat
         raise OSError("interrupted after commit")
 
     monkeypatch.setattr(store, "_unlink_body", interrupted)
-    with pytest.raises(OSError, match="interrupted after commit"):
-        _upsert(store, record_id, "committed new body")
+    assert store.root / _upsert(store, record_id, "committed new body").content_path == bucketed
     assert flat.read_text() == "committed old body"
     assert store.get_record(record_id).content == "committed new body"
     bucketed.unlink()
