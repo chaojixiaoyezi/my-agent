@@ -846,7 +846,8 @@ def validate_central_parameters(config: object) -> None:
 
 
 # LLM: YAML沿既有coercion归一，非法值告警回默认；联合回落后仍必须满足请求容量关系，不接线消费者。
-#   S5-A：任一方是 auto 时联合约束留给构造期的 auto 解析（auto 的停泊容量自动不小于请求线程数），这里不回落也不告警。
+#   S5-A：任一方是 auto（B5A：含输入里省略、取 schema 默认 auto 的键）时联合约束留给构造期的 auto 解析
+#   （auto 的停泊容量自动不小于请求线程数），这里不回落也不告警。
 # 函数用途: 将集中参数的原始配置归一为可安全构造的有效值。
 def _normalize_central_parameters(data: dict[str, object], defaults: object,
                                   auto_keys: frozenset[str] = frozenset()) -> tuple[dict[str, object], list[str]]:
@@ -913,7 +914,9 @@ class AgentConfigNormalizer:
             out, service_warnings = service.normalize(out, defaults)
             warnings.extend(service_warnings)
 
-        out, central_warnings = _normalize_central_parameters(out, defaults, auto_keys)
+        # B5A：省略的容量键取 schema 默认（auto），联合约束同样留给构造期解析，不回落、不告警。
+        omitted = frozenset(AUTO_CAPACITY_KEYS) - frozenset(data)
+        out, central_warnings = _normalize_central_parameters(out, defaults, auto_keys | omitted)
         warnings.extend(central_warnings)
         out.update(dict.fromkeys(auto_keys, CAPACITY_AUTO))
         return out, warnings

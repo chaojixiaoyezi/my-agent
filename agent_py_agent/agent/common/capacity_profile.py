@@ -13,6 +13,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from types import SimpleNamespace
 
 # NOFILE 软限的目标上界：单进程 26 万个 FD 已远超 64C 的设计负载。
 NOFILE_TARGET_MAX_COUNT = 262144
@@ -397,21 +398,34 @@ def _resolve_key(key: str, requested: object, values: dict, profile: dict | None
 # LLM: 配置边界的唯一 auto 归一点（AgentConfig.__post_init__ 经 validate_central_parameters 调用）：按表序解析并把
 #   生效整数写回配置，事件中心两项最后解析以读取其它键的生效值。auto 的停泊容量至少等于请求线程数（原联合约束）；
 #   FD 预算把它截到请求线程数以下时，请求线程数也随之截断并记 fd_budget。返回逐键 requested/effective/source/reason。
+#   B5A：显式停泊容量本身不小于请求线程数、只是被 FD 预算截到其下时，请求线程数同样随之截断（不在启动时报错）；
+#   显式值本身违反联合约束的配置仍交严格校验报错。replace() 带进来的原解析记录（_capacity_resolution）里 auto
+#   来源的键，若传回的值与原生效值相同，沿用原记录：值不变，/status 的 auto 来源、理由与 first_saturated 不被冲成显式。
 # 函数用途: 把配置里的 auto 与显式容量值归一为已截断的整数，返回解析记录。
 def resolve_config_capacity(config: object) -> dict[str, dict]:
     profile = _active_profile()
+    carried = getattr(config, "_capacity_resolution", None)
+    carried = carried if isinstance(carried, dict) else {}
     values: dict[str, object] = {}
     resolution: dict[str, dict] = {}
     for key in AUTO_CAPACITY_KEYS:
         raw = getattr(config, key)
+        prior = carried.get(key)
+        if (isinstance(prior, dict) and prior.get("source") == "auto" and type(raw) in (int, float)
+                and type(prior.get("effective")) is type(raw) and prior.get("effective") == raw):
+            values[key] = raw
+            resolution[key] = dict(prior)
+            continue
         requested = CAPACITY_AUTO if is_capacity_auto(raw) else raw
         effective, source, reason = _resolve_key(key, requested, values, profile)
-        if key == "gateway_http_max_outstanding_requests" and source == "auto":
+        if key == "gateway_http_max_outstanding_requests":
             workers = values.get("gateway_http_max_request_workers")
-            if type(workers) is int and effective < workers:
-                cap = _physical_cap("fd_budget", profile)
-                effective, reason = (workers, "request_workers") if cap is None or workers <= cap else (cap, "fd_budget")
-                if workers > effective:
+            if type(workers) is int and type(effective) is int and effective < workers:
+                if source == "auto":
+                    cap = _physical_cap("fd_budget", profile)
+                    effective, reason = (workers, "request_workers") if cap is None or workers <= cap else (cap, "fd_budget")
+                fd_capped = source == "auto" or (reason == "fd_budget" and type(requested) is int and requested >= workers)
+                if fd_capped and workers > effective:
                     values["gateway_http_max_request_workers"] = effective
                     resolution["gateway_http_max_request_workers"].update(effective=effective, reason="fd_budget")
         values[key] = effective
@@ -421,16 +435,22 @@ def resolve_config_capacity(config: object) -> dict[str, dict]:
     return resolution
 
 
-# LLM: 供参数中心预览（_APPLIED_RULES / applied_value_with）：同一解析规则，只读，不写回配置；
-#   其它键取该配置上已解析的生效值。
+# LLM: 供参数中心预览（_APPLIED_RULES / applied_value_with）：B5A 起在只含容量键的命名空间上干跑同一个
+#   resolve_config_capacity（含请求线程数与停泊容量的联合截断、事件中心两项按其它键生效值的派生），与按同一组请求值
+#   启动时的结果一致。各键的请求值：视图改过的键（auto，或与解析记录的生效值不同）取视图给的值，其余取解析记录里的
+#   原请求（auto 仍按 auto 重解）。不拷贝、不写回原配置（视图对象的 __getattr__ 代理不能安全复制）。
+#   配置上缺的键（只带部分字段的替身）与原来一样按现值。
 # 函数用途: 返回某个容量键在给定配置（可能是“假设改成新值”的视图）下的生效值。
 def effective_capacity_value(config: object, key: str) -> object:
-    values = {name: getattr(config, name, AUTO_CAPACITY_KEYS[name][1]) for name in AUTO_CAPACITY_KEYS}
-    requested = CAPACITY_AUTO if is_capacity_auto(values[key]) else values[key]
-    for name, value in values.items():
-        if name != key and is_capacity_auto(value):
-            values[name] = AUTO_CAPACITY_KEYS[name][1]
-    return _resolve_key(key, requested, values, _active_profile())[0]
+    records = getattr(config, "_capacity_resolution", None)
+    records = records if isinstance(records, dict) else {}
+    requested = {}
+    for name in AUTO_CAPACITY_KEYS:
+        raw = getattr(config, name, AUTO_CAPACITY_KEYS[name][1])
+        record = records.get(name)
+        unchanged = isinstance(record, dict) and not is_capacity_auto(raw) and record.get("effective") == raw
+        requested[name] = record.get("requested", raw) if unchanged else raw
+    return resolve_config_capacity(SimpleNamespace(**requested))[key]["effective"]
 
 
 # 函数用途: 返回配置加载时记录的请求值（auto 或显式整数）；没有解析记录时退回当前属性值。

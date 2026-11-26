@@ -855,6 +855,10 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     acp_bridge_agents: dict[str, Any] = field(default_factory=dict, kw_only=True)
     # 浏览器终端默认关闭，仍沿原 PTY 生命周期及本人权限边界。
     web_terminal_enabled: bool = field(default=False, kw_only=True)
+    # 容量键解析记录（requested/effective/source/reason，供 /status 与参数中心）。宿主内部事实，不进 YAML 或参数中心；
+    #   做成字段是为了随 replace() 带进新实例（B5A），值未变的 auto 键沿用原记录，不被当成显式值重记。
+    _capacity_resolution: dict[str, dict] = field(
+        default_factory=dict, repr=False, compare=False, kw_only=True, metadata={"host_only": True})
 
     # LLM: 配置值/来源入口；公开值与内部诊断分离，日志设置副作用限原进程，联测配置加载。
     # 函数用途: 查询一个配置项的有效来源，不更改其当前值。
