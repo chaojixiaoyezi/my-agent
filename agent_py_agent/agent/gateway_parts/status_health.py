@@ -14,6 +14,7 @@ from collections import deque
 from ..io import sqlite_pool
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..observability import gc_pause_meter, health_metrics
+from .http_lanes import http_lane_status
 from .loop_health import loop_health
 from .read_views import ReadView
 from .stop_convergence import stop_watermark
@@ -147,6 +148,7 @@ def _wake_summary() -> dict:
             "ratio": {label: round(value / total, 4) for label, value in wakes.items()} if total else {}}
 
 
+# LLM: S5-5 起 http.lanes 给各车道的排队深度与最近窗口等待分布（读成本 O(车道 × 桶)）。
 # 函数用途: 汇总 /status 的 health 段。
 def status_health(server) -> dict:
     snapshot, meta = _sample_view().read("process", _sample, wait_first=False)
@@ -162,6 +164,8 @@ def status_health(server) -> dict:
             "parked": deferred.parked_count() if deferred is not None else None,
             "parked_wakes": _wake_summary(),
             "sse_active": stream_pool.active_count if stream_pool is not None else None,
+            # S5-5：各车道工作线程、当前排队数、最近窗口排队等待 p50/p95/max 与累计过期/拒绝数。
+            "lanes": http_lane_status(getattr(server, "server", None)),
         },
         "runtime": {"threads": health_metrics.thread_snapshot(), "gc": _gc_summary()},
         "maintenance": {"domains": health_metrics.MAINTENANCE.snapshot(),

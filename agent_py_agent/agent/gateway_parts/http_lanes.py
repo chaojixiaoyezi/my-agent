@@ -76,6 +76,49 @@ def http_ready_shard_count(max_workers: int) -> int:
     return derived_at_least("http_ready_shards", min(8, max(1, max_workers // 32)))
 
 
+# /status 车道观测的固定顺序（S5-5）；general 与 stream 共用普通执行器。
+_STATUS_LANES = ('control', 'status', 'stop', 'general', 'stream')
+
+
+# LLM: S5-5：每次出队只调用一次且不在任何锁内；开工与排队过期都算出队，过期另计 <车道>:expired，
+#   所以饱和时 p95/max 能看到排满期限的请求，而不是只看到幸运开工的那部分。
+# 函数用途: 把一次出队的排队时长记入车道等待窗口；过期时再记一次过期事件。
+def record_lane_dequeue(lane: str, waited_seconds: float, *, expired: bool = False) -> None:
+    health_metrics.HTTP_LANE_WAIT.observe(waited_seconds, lane)
+    if expired:
+        health_metrics.HTTP_LANE_EVENTS.add(f'{lane}:expired')
+
+
+# LLM: S5-5：/status 每次读一遍，成本 O(车道 × 桶)：执行器上限与存活线程数直接读，排队数各取一次队列互斥锁；
+#   等待分布取 HTTP_LANE_WAIT 的最近窗口，过期与拒绝取 HTTP_LANE_EVENTS 的累计。队列数可能含已过期待清的票。
+#   stream 是正文未收齐、在普通执行器上排队的请求：只给等待与事件，执行器数字看 general 行，不重复计。
+# 函数用途: 返回各 HTTP 车道的工作线程上限与存活数、当前排队数、最近窗口排队等待 p50/p95/max 与累计过期/拒绝数。
+def http_lane_status(http_server) -> dict:
+    router = getattr(http_server, '_lanes', None)
+    executors = dict(router._lane_executors) if router is not None else {}
+    general = getattr(http_server, '_request_executor', None)
+    if general is not None:
+        executors['general'] = general
+    shown = [lane for lane in _STATUS_LANES
+             if lane in executors or (lane == 'stream' and router is not None and router.body_readiness)]
+    waits = health_metrics.HTTP_LANE_WAIT.snapshot(labels=shown)
+    events = health_metrics.HTTP_LANE_EVENTS.snapshot()
+    lanes = {}
+    for lane in shown:
+        executor = executors.get(lane)
+        if executor is None:
+            row = {'pool': 'general'}
+        else:
+            queue = getattr(executor, '_work_queue', None)
+            row = {'workers': executor._max_workers, 'threads': len(executor._threads),
+                   'queued': queue.qsize() if queue is not None else None}
+        row['wait'] = waits[lane]
+        row['expired_total'] = events.get(f'{lane}:expired', 0)
+        row['rejected_total'] = events.get(f'{lane}:rejected', 0)
+        lanes[lane] = row
+    return {'window_seconds': health_metrics.HTTP_LANE_WAIT.window_seconds, 'lanes': lanes}
+
+
 # LLM: 只解析已窥视的首行；不认识或不在控制类的路由返回 None，不授予任何身份。
 # 函数用途: 取得控制类请求的 (方法, 路由模板)，供执行池细分。
 def _control_route_key(data) -> tuple[str, str] | None:
@@ -280,6 +323,8 @@ class _ReadinessShard:
         with self._lock:
             self.queued.pop(key, None)
 
+    # LLM: S5-5：排队票据到期时由选择器线程领取过期权，出队等待与过期事件只在领取成功时记一次。
+    # 函数用途: 处理到期的预读连接与排队票据，返回距下一个截止的秒数。
     def _expire_due(self, now):
         while self._deadlines:
             deadline, key, queued = self._deadlines[0]
@@ -296,6 +341,7 @@ class _ReadinessShard:
                 continue
             if queued:
                 if item.is_queued() and item.claim_expired():
+                    record_lane_dequeue(item.lane, now - item.enqueued_at, expired=True)
                     item.reject_once(self.router.server, reason="HTTP_QUEUE_EXPIRED")
                     item.future.cancel()
             else:
@@ -528,10 +574,13 @@ class HTTPLaneRouter:
         if shard is not None:
             shard.wake()
 
+    # LLM: S5-5：车道席位已满时未入队即拒绝，计入 <车道>:rejected；其余提交与出生门语义不变。
+    # 函数用途: 把已分类的连接作为票据提交到车道执行器，并登记排队期限。
     def _submit(self, lane, sock, addr, shard):
         executor = self._lane_executors.get(lane, self.server._request_executor)
         slots = self._lane_slots.get(lane, self.server._request_slots)
         if lane != 'stream' and not slots.acquire(blocking=False):
+            health_metrics.HTTP_LANE_EVENTS.add(f'{lane}:rejected')
             self.server._reject_without_wait(sock, reason="HTTP_REQUEST_CAPACITY")
             return
         if self._closing.is_set():
@@ -567,15 +616,19 @@ class HTTPLaneRouter:
         ticket.future.add_done_callback(partial(self._ticket_finished, ticket, slots, shard, key))
         ticket._ready.set()
 
+    # LLM: S5-5：出队即记排队时长（开工或过期各一次，过期另计事件），之后才进入原处理器。
+    # 函数用途: 在车道 worker 上领取票据运行权并执行原 HTTP 处理器。
     def _run_ticket(self, ticket):
         ticket._ready.wait()
         start = time.monotonic()
         if start >= ticket.enqueued_at + self.queue_timeout_seconds:
             if ticket.claim_expired():
+                record_lane_dequeue(ticket.lane, start - ticket.enqueued_at, expired=True)
                 ticket.reject_once(self.server, reason="HTTP_QUEUE_EXPIRED")
             return
         if not ticket.claim_running():
             return
+        record_lane_dequeue(ticket.lane, start - ticket.enqueued_at)
         token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
         # 本票已出队；探针只数同一执行器里仍在排队的其它票，供处理器内的可选等待让出 worker。
         queue = getattr(ticket.executor, '_work_queue', None)

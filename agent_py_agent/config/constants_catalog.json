@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1878,
+  "count": 1880,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9948,12 +9948,28 @@
       "description": "只保留最近这么多次回收的单调起止时刻，足够覆盖一次模型请求的准备窗口；更早的停顿只留在累计和直方图里。"
     },
     {
+      "name": "HTTP_LANE_WAIT_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "HTTP 车道排队等待的最近窗口秒数（S5-5）：/status 的 p50/p95/max 只看这段时间内出队的请求。"
+    },
+    {
       "name": "MAINTENANCE_DUE_WINDOW_SECONDS",
       "file": "agent_py_agent/agent/observability/health_metrics.py",
       "value": 900.0,
       "unit": "秒",
       "category": "其它",
       "description": "维护域 oldest_due 取这段时间内报告过的最大值（秒），过期后由新报告覆盖。"
+    },
+    {
+      "name": "WINDOWED_HISTOGRAM_SLOT_COUNT",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 6,
+      "unit": "个",
+      "category": "其它",
+      "description": "最近窗口直方图默认的时间槽数：窗口按槽轮转，读方只合并仍在窗口内的槽（实际覆盖 (槽数-1)/槽数 到 1 个窗口长）。"
     },
     {
       "name": "_HISTOGRAM_BUCKET_COUNT",

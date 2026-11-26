@@ -34,6 +34,7 @@ from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.daemon_executor import gateway_worker_idle_timeout
 from ..concurrency.lifo_work_queue import CancellableWorkQueue
+from ..observability import health_metrics
 from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
 from .http_lanes import (
@@ -42,6 +43,7 @@ from .http_lanes import (
     _DeferredHTTPResponses,
     http_enqueued_at,
     lane_queue_ms,
+    record_lane_dequeue,
 )
 from .multiprocess_http_transport import (
     HTTPBirthGateBusy,
@@ -249,6 +251,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
 
     # LLM: 在途数包含运行和排队；从提交时计排队时限，socket 超时只约束传输，不中止已接收的持久任务。
     # LLM: 懒submit可能创建Thread，须同原runtime的controller→lease→runtime有界末门；超时未submit只回503，不保未知出生；submit异常仍保原group责任。
+    # LLM: S5-5：普通池席位已满的拒绝计入 general:rejected（TLS 与无选择器路径；明文分片路径在车道路由里计）。
     # 函数用途: 接收有界连接，提交失败不丢原Thread责任或把中断误当繁忙重试。
     def process_request(
         self,
@@ -263,6 +266,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._reject_overloaded_request(request, reason="HTTP_LISTENER_CLOSING")
             return
         if not self._request_slots.acquire(blocking=False):
+            health_metrics.HTTP_LANE_EVENTS.add('general:rejected')
             self._reject_overloaded_request(request, reason="HTTP_REQUEST_CAPACITY")
             return
         try:
@@ -305,6 +309,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         )
 
     # LLM: 排队过期不进入handler；C只在原finish_request区间安装原pool工作寿命，异常/退出即失效，不持Root门跨handler，Count0原分支不建来源。
+    # LLM: S5-5：出队（开工或过期）记入 general 车道的等待窗口，与明文分片路径同一口径。
     # 函数用途: 处理原连接并限定本次C元数据来源寿命；保原异常策略与所有分支关闭socket。
     def _process_request_worker(
         self,
@@ -315,8 +320,10 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         # 与明文selector使用同一绝对截止，后备worker也不能放行恰到期的连接。
         start = time.monotonic()
         if start >= enqueued_at + self.request_queue_timeout:
+            record_lane_dequeue('general', start - enqueued_at, expired=True)
             self._reject_overloaded_request(request, reason="HTTP_QUEUE_EXPIRED")
             return
+        record_lane_dequeue('general', start - enqueued_at)
         token = lane_queue_ms.set(int((start - enqueued_at) * 1000))
         enqueue_token = http_enqueued_at.set(enqueued_at)
         handed_off = False

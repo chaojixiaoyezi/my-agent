@@ -308,7 +308,9 @@ def test_status_health_samples_fds_off_the_request_thread(monkeypatch, pool):
     assert all(name.startswith("read-view-") for name in sampled_on)
     fds = health["sampled"]["fds"]
     assert fds["total"] > 0 and fds["usage_percent"] is not None and fds["trend"]["samples"] >= 1
-    assert health["http"] == {"parked": 3, "parked_wakes": health["http"]["parked_wakes"], "sse_active": 2}
+    # S5-5：替身服务器没有车道路由与执行器，车道段为空表。
+    assert health["http"] == {"parked": 3, "parked_wakes": health["http"]["parked_wakes"], "sse_active": 2,
+                              "lanes": {"lanes": {}, "window_seconds": hm.HTTP_LANE_WAIT_WINDOW_SECONDS}}
     sqlite_part = health["sqlite"]
     assert sqlite_part["totals"]["databases"] >= 1 and "sqlite_cached_by_db" not in sqlite_part["ledger"]
     labels = [*sqlite_part["top"], *health["sampled"]["sqlite_connections"]["top"]]

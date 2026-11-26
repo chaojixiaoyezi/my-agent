@@ -166,6 +166,119 @@ def _summary(row: list[int]) -> dict:
             "max_ms": round(row[_HISTOGRAM_BUCKET_COUNT] / 1000.0, 3)}
 
 
+# 最近窗口直方图默认的时间槽数：窗口按槽轮转，读方只合并仍在窗口内的槽（实际覆盖 (槽数-1)/槽数 到 1 个窗口长）。
+WINDOWED_HISTOGRAM_SLOT_COUNT = 6
+_EMPTY_WINDOW_SLOT = (0,) * (_HISTOGRAM_BUCKET_COUNT + 1)
+
+
+# 类用途: 最近窗口直方图里一个标签的行：固定个数的时间槽（每槽 2 的幂微秒桶加最大值）、各槽所属时段号与累计次数。
+class _WindowRow:
+    __slots__ = ("lock", "epochs", "slots", "total")
+
+    # LLM: 所有槽一次建好，之后只就地清零复用，写路径不再分配对象。
+    # 函数用途: 建一行空的时间槽。
+    def __init__(self, slot_count: int):
+        self.lock = threading.Lock()
+        self.epochs = [-1] * slot_count
+        self.slots = [list(_EMPTY_WINDOW_SLOT) for _ in range(slot_count)]
+        self.total = 0
+
+
+# LLM: S5-5：每标签一把短锁（不同车道或不同库互不争锁），锁内只改当前槽的一个桶、最大值与累计数；
+#   槽号 = 单调秒 // 槽宽，写到旧时段的槽时就地清零复用，内存只随标签数增长，标签数有上限。
+#   读方先在各行锁内复制仍在窗口内的槽，合并与分位数在锁外算：成本 O(标签 × 槽 × 桶)，与线程数无关。
+#   表满时新标签替换一个窗口内已无样本的行（其累计数随之丢弃），没有空闲行才并入 other。
+#   与 ShardedHistogram（每线程格子、自启动累计）互补：这里给“最近窗口”的 p50/p95，读成本不随线程数增长。
+# 类用途: 按标签分组、按时间槽轮转的最近窗口延迟直方图（分位数取桶上界并以最大值封顶）与累计次数。
+class WindowedHistogram:
+    # 函数用途: 设定名称、窗口秒数、槽数与标签上限。
+    def __init__(self, name: str, *, window_seconds: float, slot_count: int = WINDOWED_HISTOGRAM_SLOT_COUNT,
+                 max_labels: int = _HISTOGRAM_LABEL_MAX_COUNT):
+        self.name = name
+        self.window_seconds = float(window_seconds)
+        self._slot_count = slot_count
+        self._slot_seconds = self.window_seconds / slot_count
+        self._max_labels = max_labels
+        self._lock = threading.Lock()
+        self._rows: dict[str, _WindowRow] = {}
+
+    # LLM: 热路径：一次字典读、一次取时钟、一把本标签短锁；now 只给测试注入。比当前槽更新的时段已占用该槽时
+    #   （跨槽边界的迟到样本），样本只计入累计数，不覆盖新时段。
+    # 函数用途: 把一次延迟样本记入该标签的当前时间槽。
+    def observe(self, seconds: float, label: str = "", *, now: float | None = None) -> None:
+        epoch = int((_monotonic() if now is None else now) // self._slot_seconds)
+        row = self._rows.get(label)
+        if row is None:
+            row = self._new_row(label, epoch)
+        index = epoch % self._slot_count
+        micros = int(seconds * 1_000_000) if seconds > 0 else 0
+        bucket = min(_HISTOGRAM_BUCKET_COUNT - 1, micros.bit_length())
+        with row.lock:
+            row.total += 1
+            stored = row.epochs[index]
+            if stored > epoch:
+                return
+            slot = row.slots[index]
+            if stored != epoch:
+                slot[:] = _EMPTY_WINDOW_SLOT
+                row.epochs[index] = epoch
+            slot[bucket] += 1
+            if micros > slot[_HISTOGRAM_BUCKET_COUNT]:
+                slot[_HISTOGRAM_BUCKET_COUNT] = micros
+
+    # LLM: 只在第一次见到标签时取登记锁（慢路径）；表满时扫一遍找窗口内已无样本的行替换，读其时段号不取行锁
+    #   （最坏只丢一个恰好同时写入的样本）。
+    # 函数用途: 为新标签建行；表满时替换空闲行，否则并入 other。
+    def _new_row(self, label: str, epoch: int) -> _WindowRow:
+        with self._lock:
+            row = self._rows.get(label)
+            if row is not None:
+                return row
+            if len(self._rows) >= self._max_labels:
+                oldest = epoch - self._slot_count + 1
+                idle = next((name for name, candidate in self._rows.items()
+                             if name != OVERFLOW_LABEL and max(candidate.epochs) < oldest), None)
+                if idle is not None:
+                    del self._rows[idle]
+                else:
+                    label = OVERFLOW_LABEL
+                    row = self._rows.get(label)
+                    if row is not None:
+                        return row
+            row = self._rows[label] = _WindowRow(self._slot_count)
+            return row
+
+    # LLM: labels 里未出现过的标签给空行，方便固定集合（车道）总是成套展示；now 只给测试注入。
+    # 函数用途: 返回 {标签: {total, count, p50_ms, p95_ms, max_ms}}；count 与分位数只含最近窗口内的样本，total 为累计。
+    def snapshot(self, *, labels=(), now: float | None = None) -> dict[str, dict]:
+        current = int((_monotonic() if now is None else now) // self._slot_seconds)
+        oldest = current - self._slot_count + 1
+        with self._lock:
+            rows = sorted(self._rows.items())
+        result = {label: {"total": 0, **_window_summary(list(_EMPTY_WINDOW_SLOT))} for label in labels}
+        for label, row in rows:
+            with row.lock:
+                total = row.total
+                live = [slot[:] for epoch, slot in zip(row.epochs, row.slots, strict=True) if oldest <= epoch <= current]
+            merged = list(_EMPTY_WINDOW_SLOT)
+            for slot in live:
+                for index in range(_HISTOGRAM_BUCKET_COUNT):
+                    merged[index] += slot[index]
+                merged[_HISTOGRAM_BUCKET_COUNT] = max(merged[_HISTOGRAM_BUCKET_COUNT], slot[_HISTOGRAM_BUCKET_COUNT])
+            result[label] = {"total": total, **_window_summary(merged)}
+        return result
+
+
+# 函数用途: 把一行合并后的窗口桶换成 {count, p50_ms, p95_ms, max_ms}；分位数取桶上界，但不超过窗口内最大值。
+def _window_summary(row: list[int]) -> dict:
+    count = sum(row[:_HISTOGRAM_BUCKET_COUNT])
+    if not count:
+        return {"count": 0, "p50_ms": None, "p95_ms": None, "max_ms": None}
+    top = round(row[_HISTOGRAM_BUCKET_COUNT] / 1000.0, 3)
+    return {"count": count, "p50_ms": min(_quantile_ms(row, count, 0.50), top),
+            "p95_ms": min(_quantile_ms(row, count, 0.95), top), "max_ms": top}
+
+
 # 函数用途: 返回库的种类标签（文件名，不含目录），供直方图按库分组；同名库（各 owner 的 local.db）合为一类。
 def db_kind(path: object) -> str:
     return os.path.basename(str(path)) or "unknown"
@@ -183,6 +296,12 @@ SQLITE_LEDGER_HOLD = ShardedHistogram("sqlite_ledger_hold")
 # 同一持锁窗口里本线程的 CPU 时长（S3-11e），标签同上，按 1/N 次持锁采样：墙钟远大于它说明持锁时被抢占或被
 #   别的线程的 STW 回收停住，两者相近说明是锁内工作本身。
 SQLITE_LEDGER_HOLD_CPU = ShardedHistogram("sqlite_ledger_hold_cpu")
+# HTTP 车道排队等待的最近窗口秒数（S5-5）：/status 的 p50/p95/max 只看这段时间内出队的请求。
+HTTP_LANE_WAIT_WINDOW_SECONDS = 60.0
+# HTTP 车道排队等待（S5-5）：从进入车道执行器队列到出队（开工或排队过期），按车道分组，最近窗口。
+HTTP_LANE_WAIT = WindowedHistogram("http_lane_wait", window_seconds=HTTP_LANE_WAIT_WINDOW_SECONDS)
+# HTTP 车道事件（S5-5）：<车道>:expired 排队超过期限回 503；<车道>:rejected 车道席位已满、未入队即回 503。
+HTTP_LANE_EVENTS = ShardedCounter("http_lane_events")
 # 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / data（停泊期间客户端又发来字节，提前恢复）/ idle（一批补查里没有任何连接就绪）。
 PARKED_WAKES = ShardedCounter("http_parked_wakes")
 # 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。
