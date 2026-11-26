@@ -1125,10 +1125,12 @@ def _resume_agent_for_guidance(
                 "released_child_wait_run_ids": list(released_child_ids),
             }
     from ..agent_core.orchestration.background.dispatch import auto_start_tasks
+    from ..agent_core.orchestration.dispatch.start_receipt import auto_start_accepted
 
     result = auto_start_tasks(agent, [refreshed], {}, expected_attempt_ids={run_id: expected_attempt_id})
     status = str(result.get("status") or "").strip()
-    if status != "started":
+    # T7-01：受管派工池满时回执是 queued（已接纳、空出工位后按序开跑），不能当成没启动报 503。
+    if not auto_start_accepted(result):
         raise AgentControlError(
             503,
             "AGENT_RESUME_UNAVAILABLE",

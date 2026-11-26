@@ -45,6 +45,7 @@ from .orchestration.decision_subagent import (
     decide_subagent_models,
     prepare_subagent_model_decision,
 )
+from .orchestration.dispatch.start_receipt import auto_start_accepted
 from .orchestration.dispatch.state_contract import dispatch_state_contract_payload
 from .orchestration.input_media_refs import SubagentInputMediaError
 from .orchestration.lifecycle import (
@@ -486,6 +487,7 @@ def _schedule_auto_start_payload(auto_start: dict[str, object] | None) -> dict[s
         return {"status": "not_attempted"}
     allowed = {
         "status",
+        "acceptance_status",
         "dispatch_mode",
         "run_ids",
         "deferred_run_ids",
@@ -507,7 +509,7 @@ def _pending_start_run_ids(
     deferred = string_list(auto_start.get("deferred_run_ids"), TOOL_TEXT_LIST_OPTIONS)
     if deferred:
         return deferred
-    if str(auto_start.get("status") or "") in {"started", "accepted", "not_needed"}:
+    if str(auto_start.get("status") or "") in {"accepted", "not_needed"} or auto_start_accepted(auto_start):
         return []
     return list(result.dispatch_run_ids)
 
@@ -525,7 +527,7 @@ def _start_lifecycle_payload(
     raw_status = str(auto_start.get("status") or "not_attempted")
     accepted = (
         string_list(auto_start.get("run_ids"), TOOL_TEXT_LIST_OPTIONS)
-        if raw_status in {"started", "accepted"}
+        if raw_status == "accepted" or auto_start_accepted(auto_start)
         else []
     )
     running = [

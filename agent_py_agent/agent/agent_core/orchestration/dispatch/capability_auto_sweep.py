@@ -47,6 +47,7 @@ from ....subagents.models import (
 )
 from ....subagents.services.runtime_closeout import recover_pending_closeouts
 from .conversation_lifecycle_gate import conversation_lifecycle_decisions
+from .start_receipt import auto_start_accepted
 
 _LOGGER = logging.getLogger(__name__)
 _SUPERVISION_TLS = threading.local()
@@ -605,7 +606,8 @@ def auto_start_orphan_run(agent: Any, run_id: str) -> dict[str, object]:
 #   改动同步 auto_start_stalled_orphans、auto_start_orphan_run 与 test_subagent_reserved_start_restart_pickup。
 # 函数用途: 把一次自动启动回执拆成“真派出去的 run”和“复用现存启动的 run”两组。
 def _split_auto_start_result(result: dict[str, object]) -> tuple[list[str], list[str]]:
-    if str(result.get("status") or "") != "started":
+    # T7-01：受管池排队（queued）同样是已派出、会按序开跑的启动，计入复活。
+    if not auto_start_accepted(result):
         return [], []
     reused = [str(item) for item in result.get("reused_run_ids") or []]
     return [str(item) for item in result.get("run_ids") or [] if str(item) not in reused], reused

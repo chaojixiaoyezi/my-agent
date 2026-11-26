@@ -23,6 +23,7 @@ from ..runner.ref_fields import (
 from .child_result_index import child_result_index
 from .coordinator_policy import coordinator_parent_execution_scope
 from .create_constraints import created_tasks, dispatchable_tasks, reused_tasks
+from .dispatch.start_receipt import auto_start_accepted
 from .dispatch.state_contract import dispatch_state_contract_payload
 from .finding_relation import finding_investigation_payload
 
@@ -90,6 +91,7 @@ def _auto_start_payload(auto_start: dict[str, object] | None) -> dict[str, objec
         return {"status": "not_attempted"}
     allowed = {
         "status",
+        "acceptance_status",
         "dispatch_mode",
         "run_ids",
         "deferred_run_ids",
@@ -106,7 +108,7 @@ def _auto_start_payload(auto_start: dict[str, object] | None) -> dict[str, objec
         "error",
     }
     payload = {key: auto_start[key] for key in allowed if key in auto_start}
-    if str(payload.get("status") or "") == "started":
+    if auto_start_accepted(auto_start):
         payload["start_status"] = "accepted"
     return payload or {"status": str(auto_start.get("status") or "unknown")}
 
@@ -122,7 +124,7 @@ def _schedule_lifecycle_payload(
     raw_status = str((auto_start or {}).get("status") or "not_attempted")
     accepted = (
         _string_items((auto_start or {}).get("run_ids"))
-        if raw_status in {"started", "accepted"}
+        if raw_status == "accepted" or auto_start_accepted(auto_start)
         else []
     )
     running = [
@@ -181,7 +183,7 @@ def _pending_start_tasks(
     deferred = set(_string_items((auto_start or {}).get("deferred_run_ids")))
     if deferred:
         return [task for task in tasks if _task_text(task, "id") in deferred]
-    if (auto_start or {}).get("status") in {"started", "not_needed"}:
+    if auto_start_accepted(auto_start) or (auto_start or {}).get("status") == "not_needed":
         return []
     started = set(_string_items((auto_start or {}).get("started_run_ids")))
     return [task for task in tasks if _task_text(task, "id") not in started]
@@ -232,13 +234,18 @@ def _next_action(
             "run_ids": run_ids,
             "reason": "部分子代理已自动启动；底层显式延迟的 run 会留在 pending_start_run_ids，等依赖满足后由系统启动。",
         }
-    if (auto_start or {}).get("status") == "started":
+    if auto_start_accepted(auto_start):
+        started_text = (
+            "本批子代理已被后台接纳，正在受管队列里排队，空出工位后按顺序自动开跑，不需要重新派发。"
+            if (auto_start or {}).get("status") == "queued"
+            else "本批子代理已在后台运行。"
+        )
         return {
             "action": "continue_independent_work",
             "run_ids": run_ids,
             "immediate_control_tools": ["send_guidance", "cancel_subagents"],
             "reason": (
-                "本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。"
+                f"{started_text}你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。"
                 "需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。"
                 "孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。"
             ),

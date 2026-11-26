@@ -870,9 +870,11 @@ def wake_audit_source_worker(agent: object, state: WatchState) -> bool:
     from ..agent_core.orchestration.dispatch.capability_auto_sweep import (
         auto_start_orphan_run,
     )
+    from ..agent_core.orchestration.dispatch.start_receipt import auto_start_accepted
 
     wake = auto_start_orphan_run(agent, run_id)
-    return str(wake.get("status") or "") in {"started", "not_needed"}
+    # T7-01：受管池排队（queued）的唤醒已被接纳，不算唤醒失败。
+    return auto_start_accepted(wake) or str(wake.get("status") or "") == "not_needed"
 
 
 # LLM: A committed collection boundary is a typed lifecycle event. It may
