@@ -2257,6 +2257,7 @@ def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult
 def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool = True):
     from ..conversation.task_rejected_actions import sync_task_rejected_actions
     sync_task_rejected_actions(agent, params)
+    initial_params = params
     final_prompt, final_response = "", None
     tool_rounds = params.tool_rounds
     params.live_archive_state["_defer_assistant_delivery_confirmation"] = True
@@ -2390,6 +2391,17 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
         release_capability_updates(params._capability_update_source)
         params.live_archive_state.pop("_defer_assistant_delivery_confirmation", None)
         _clear_first_turn_empty_repair(params)
+        # S6-2：循环退出时版本栅栏释放瞬时上下文估算与投影缓存，不影响恢复/归档权威状态。
+        memo = getattr(params, "_context_estimate_memo", None)
+        if memo is not None and callable(getattr(memo, "release_for_terminal", None)):
+            memo.release_for_terminal()
+        initial_memo = getattr(initial_params, "_context_estimate_memo", None)
+        if (
+            initial_memo is not None
+            and initial_memo is not memo
+            and callable(getattr(initial_memo, "release_for_terminal", None))
+        ):
+            initial_memo.release_for_terminal()
 
 
 # LLM: 兼容原服务模块的取消入口；真实构造只在response_decision，不新增正文、状态或模型调用。

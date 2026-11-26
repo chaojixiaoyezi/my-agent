@@ -13,6 +13,7 @@ class ContextEstimateMemo:
     # 函数用途: 初始化最近结果与在途计算。
     def __init__(self):
         self._lock = Lock()
+        self._closed = False
         self._last = None
         self._revision = 0
         self._prompt_revision = 0
@@ -21,6 +22,20 @@ class ContextEstimateMemo:
         self._inline_batch = None
         self._inline_pending = {}
         self._prompt_timings = None
+
+    # LLM: 请求终态（正常返回或异常退出）释放请求私有瞬时缓存；单调推进双代次并置 closed 栅栏，
+    #   确保晚到的单飞 producer 或延迟写回绝不重新填充缓存，但不干扰已登记等待者的 Future 结算。
+    # 函数用途: 终态释放本请求上下文计量与投影缓存，并开启版本栅栏阻止迟到写回。
+    def release_for_terminal(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._revision += 1
+            self._prompt_revision += 1
+            self._last = None
+            self._prompt_projection = None
+            self._inline_batch = None
+            self._inline_pending.clear()
+            self._prompt_timings = None
 
     def forget_context(self):
         """不可缓存的新输入释放旧投影；在途等待照常完成，但不重新发表过时代次。"""
@@ -46,6 +61,8 @@ class ContextEstimateMemo:
     # 函数用途: 为本线程记录一次真实prompt构建计时。
     def remember_prompt_timings(self, timings):
         with self._lock:
+            if self._closed:
+                return
             self._prompt_timings = get_ident(), dict(timings)
 
     # LLM: 锁只保护单项引用交换，内容指纹验证在锁外；缓存不是授权或IR权威。
@@ -63,13 +80,15 @@ class ContextEstimateMemo:
     # 函数用途: 原子发表一次通过内容核验的纯投影。
     def remember_prompt_projection(self, projection, *, revision):
         with self._lock:
-            if revision == self._prompt_revision:
+            if not self._closed and revision == self._prompt_revision:
                 self._prompt_projection = projection
 
     # LLM: 批次取原模型turn身份，预算变动不丢未提交预留；只按真实IR中已提交的call_id结算，同调用重试不重复扣。
     # 函数用途: 原子结算同批内联占用并预留本条结果，新批次显式重置。
     def reserve_inline_headroom(self, current, ceiling, tokens, *, batch_key=None, call_id=None, committed_ids=()):
         with self._lock:
+            if self._closed:
+                return max(0, ceiling - current)
             if self._inline_batch != batch_key:
                 self._inline_batch, self._inline_pending = batch_key, {}
             for committed in committed_ids:
@@ -80,19 +99,25 @@ class ContextEstimateMemo:
                 self._inline_pending[call_id if call_id is not None else object()] = tokens
             return remaining
 
-    # LLM: 同键只有producer计算，等待者异常原样传播；None键保守不缓存，不锁住昂贵工作。
+    # LLM: 同键只有producer计算，等待者异常原样传播；None键或已终态关闭时保守不缓存，不锁住昂贵工作。
     # 函数用途: 共享一次纯计量并为每个调用返回独立components副本。
     def evaluate(self, key, compute):
         if key is None:
             return _detached(_freeze(compute()))
         with self._lock:
-            if self._last is not None and self._last[0] == key:
-                return _detached(self._last[1])
-            flight = self._inflight.get(key)
-            producer = flight is None
-            if producer:
-                flight = (Future(), get_ident(), self._revision)
-                self._inflight[key] = flight
+            if self._closed:
+                closed = True
+            else:
+                closed = False
+                if self._last is not None and self._last[0] == key:
+                    return _detached(self._last[1])
+                flight = self._inflight.get(key)
+                producer = flight is None
+                if producer:
+                    flight = (Future(), get_ident(), self._revision)
+                    self._inflight[key] = flight
+        if closed:
+            return _detached(_freeze(compute()))
         future, owner, revision = flight
         if not producer:
             if owner == get_ident():
@@ -110,7 +135,7 @@ class ContextEstimateMemo:
             raise
         else:
             with self._lock:
-                if self._revision == revision:
+                if not self._closed and self._revision == revision:
                     self._last = key, result
             future.set_result(result)
             return _detached(result)

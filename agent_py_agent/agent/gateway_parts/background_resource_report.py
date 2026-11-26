@@ -160,10 +160,12 @@ def collect_runtime_memory_diagnostics(
         else bool(include_tracemalloc)
     )
     with _MEMORY_DIAGNOSTICS_LOCK:
+        platform_memory = _safe_platform_memory_snapshot()
         if _allocation_tracing_unavailable():
             # 不调用任何tracemalloc API；外部追踪仍由原启动者负责。
             return {"rss_peak_bytes": _rss_peak_bytes(), "rss_source": "resource.ru_maxrss (peak)",
                     "gc_counts": list(gc.get_count()), "owner_pool": _owner_pool_memory_gauges(owner_pool),
+                    "platform_memory": platform_memory,
                     **_unavailable_tracing_metadata()}
         already_tracing = tracemalloc.is_tracing()
         started_here = effective_include_tracemalloc and not already_tracing
@@ -175,6 +177,7 @@ def collect_runtime_memory_diagnostics(
                 "rss_source": "resource.ru_maxrss (peak)",
                 "gc_counts": list(gc.get_count()),
                 "owner_pool": _owner_pool_memory_gauges(owner_pool),
+                "platform_memory": platform_memory,
             }
             if effective_include_tracemalloc or already_tracing:
                 report["tracemalloc_scope"] = "existing_trace" if already_tracing else "snapshot_window"
@@ -192,6 +195,26 @@ def collect_runtime_memory_diagnostics(
         finally:
             if started_here:
                 tracemalloc.stop()
+
+
+# LLM: 仅在宿主显式诊断时按需采集平台内存快照；异常折成结构化错误字典，不中断原诊断报告，不触碰 tracemalloc。
+# 函数用途: 采集平台感知的内存足迹、RSS/PSS、换出次数与判据模式供内存诊断附带。
+def _safe_platform_memory_snapshot() -> dict[str, object]:
+    try:
+        from ..observability.memory_longevity import collect_platform_memory_snapshot
+
+        return collect_platform_memory_snapshot()
+    except Exception as exc:  # noqa: BLE001 - 按需诊断失败只返回结构化回退，不破坏既有报告字段
+        return {
+            "platform": sys.platform,
+            "footprint_bytes": None,
+            "rss_bytes": None,
+            "pss_bytes": None,
+            "swapouts": None,
+            "criteria_mode": "error",
+            "leak_verdict_authoritative": False,
+            "error": type(exc).__name__,
+        }
 
 
 # LLM: resource在Windows可能不可用；不可采样返回None而非伪造0，macOS字节与其余POSIX的KiB统一为字节。
