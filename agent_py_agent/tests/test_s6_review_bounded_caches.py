@@ -1,6 +1,7 @@
 """S6 三路评审裁决：分片字节预算缓存的总预算在超份额分片存在时仍严格成立（T6-03），线程缓存热路径（T6-04/T6-14）。"""
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import pytest
@@ -96,6 +97,21 @@ def test_non_positive_record_cap_does_not_cache_none(tmp_path, monkeypatch):
     store_threads._store_cached_thread(path, (1, 100, 2, 3), ConversationThread(thread_id="t-2", canonical_user_id="o"))
     assert str(path) not in store_threads._THREAD_RECORD_CACHE
     assert store_threads._THREAD_RECORD_CACHE.get(str(path), "missing") == "missing"
+
+
+# 函数用途: 架构守卫：pop 用哨兵默认值而不是 *args，行为与 dict.pop 一致（含显式 None 默认、多余参数报错）。
+def test_pop_has_no_var_positional_and_matches_dict_pop():
+    params = inspect.signature(ShardedByteBudgetCache.pop).parameters.values()
+    assert all(param.kind is not inspect.Parameter.VAR_POSITIONAL for param in params)
+    cache = _cache({"entries": 64, "bytes": 64 * KIB})
+    cache.put("k", "v", 10)
+    assert cache.pop("k") == "v" and cache.total_bytes == 0
+    assert cache.pop("k", None) is None
+    assert cache.pop("k", "d") == "d"
+    with pytest.raises(KeyError):
+        cache.pop("k")
+    with pytest.raises(TypeError):
+        cache.pop("k", 1, 2)
 
 
 @pytest.fixture(autouse=True)

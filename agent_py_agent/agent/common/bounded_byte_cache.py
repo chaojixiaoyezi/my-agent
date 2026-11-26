@@ -18,6 +18,8 @@ from ..observability import health_metrics
 
 # 分片字节预算缓存的默认分片数量（2 的幂，用于降低多核锁竞争）。
 BOUNDED_BYTE_CACHE_DEFAULT_SHARDS_COUNT = 16
+# pop 未给 default 的哨兵：未命中时抛 KeyError，与 dict.pop 一致。
+_POP_NO_DEFAULT = object()
 
 
 # 类用途: 单个缓存条目的轻量存储槽，记录估算字节数、值与单调访问时刻，命中刷新时不分配新元组。
@@ -265,18 +267,16 @@ class ShardedByteBudgetCache:
         return False
 
     # 函数用途: 移除指定精确 str 键并归还其估算字节计数；未命中时返回 default 或抛出 KeyError。
-    def pop(self, key: str, *default: Any) -> Any:
+    def pop(self, key: str, default: Any = _POP_NO_DEFAULT) -> Any:
         _require_str_key(key)
-        if len(default) > 1:
-            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(default)}")
         shard = self._shards[hash(key) & self._shard_mask]
         with shard.lock:
             entry = shard.entries.pop(key, None)
             if entry is not None:
                 shard.bytes_used -= entry.size_bytes
                 return entry.value
-        if default:
-            return default[0]
+        if default is not _POP_NO_DEFAULT:
+            return default
         raise KeyError(key)
 
     # 函数用途: 清空全部分片条目并将字节累计归零（保留累计统计计数器的单调性）。
