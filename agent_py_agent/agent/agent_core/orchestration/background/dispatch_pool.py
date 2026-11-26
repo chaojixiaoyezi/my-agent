@@ -289,6 +289,8 @@ class ManagedBackgroundDispatchPool:
     # LLM: 把单条已获批作业交底层守护执行器；若起线程或停机竞态导致提交失败，回滚活跃账本并立即清空作业引用。
     #   T7-04：排队作业（rethrow=False）交接失败时调用它的 on_rejected 落定，不让作业悄悄消失；执行器停机取消了还没开跑的
     #   Future 时同样归还工位（_forget_cancelled_job），否则 active 永远多算一个。
+    #   Q-10：立即开工（rethrow=True）的交接失败归还工位后，同一把锁内把交接期间进了队列的作业出队补位、锁外交接，
+    #   再上抛原异常；排队作业的补位由调用方 _launch_queued_jobs 负责。
     # 函数用途: 向底层守护线程池提交单条作业，失败时保证计数与引用零泄漏；返回是否交接成功。
     def _submit_to_executor_or_rollback(
         self,
@@ -303,6 +305,7 @@ class ManagedBackgroundDispatchPool:
             owner = job.owner_key
             on_rejected = job.on_rejected
             job.clear()
+            refill: list[_PendingDispatchJob] = []
             with self._cond:
                 self._active = max(0, self._active - 1)
                 self._decrement_owner_locked(owner)
@@ -313,9 +316,12 @@ class ManagedBackgroundDispatchPool:
                     self._dropped_on_shutdown += 1
                 else:
                     self._failed_total += 1
+                if rethrow:
+                    refill = self._drain_launchable_locked(time.monotonic())
                 if self._active == 0 and self._queued == 0:
                     self._cond.notify_all()
             if rethrow:
+                self._launch_queued_jobs(refill)
                 raise
             _logger.warning(
                 "background dispatch pool failed to launch queued job owner=%s error_type=%s",
@@ -567,6 +573,8 @@ if hasattr(os, "register_at_fork"):
 
 
 # LLM: 懒初始化进程级受管后台派工池，并登记有界停机钩子与 health_metrics 观测提供者（不反向导入 gateway_parts）。
+#   Q-18：最外层托管作用域正在执行停机回调时不新建常驻池：交出一个已停机的池，提交按 dispatch_pool_shutdown 拒绝，
+#   调用方沿原拒绝路径落定；回调跑完、托管深度归零后照旧懒建（CLI 与测试语义不变）。
 # 函数用途: 获取进程级共享的受管后台派工池单例。
 def managed_background_dispatch_pool() -> ManagedBackgroundDispatchPool:
     global _pool
@@ -574,6 +582,10 @@ def managed_background_dispatch_pool() -> ManagedBackgroundDispatchPool:
     if pool is not None and not pool.is_shutdown:
         return pool
     with _pool_lock:
+        if capacity_profile.gateway_shutdown_running() and (_pool is None or _pool.is_shutdown):
+            fenced = ManagedBackgroundDispatchPool(max_workers=1, max_queued=0, resident_core=False)
+            fenced.shutdown(wait=False, cancel_futures=True)
+            return fenced
         if _pool is None or _pool.is_shutdown:
             pool = ManagedBackgroundDispatchPool()
             capacity_profile.register_gateway_shutdown_hook(_shutdown_global_pool)

@@ -179,6 +179,7 @@ class SubprocessAdmissionGate:
                 gate_id=id(self),
             )
 
+        self._maybe_restart_late_exit_reaper()
         started = time.monotonic()
         if check_cancelled is not None:
             try:
@@ -310,6 +311,7 @@ class SubprocessAdmissionGate:
             return
         if lease._gate_id != id(self):
             raise ValueError("lease does not belong to this SubprocessAdmissionGate")
+        self._maybe_restart_late_exit_reaper()
         warn_counts: tuple[int, int] | None = None
         start_reaper = False
         with self._cond:
@@ -379,8 +381,8 @@ class SubprocessAdmissionGate:
             self._cond.notify_all()
         health_metrics.SUBPROCESS_ADMISSION.add(f"{lease.kind}:late_exit_confirmed")
 
-    # LLM: 确证线程在空白 contextvars 上下文里启动（不继承调用方的凭据/脱敏绑定）。起不来时撤回运行标记，下次登记
-    #   再试；名额照旧保留（宁可少放，不能放掉仍活着的子进程），不让 release 在 finally 里抛出盖住原异常。
+    # LLM: 确证线程在空白 contextvars 上下文里启动（不继承调用方的凭据/脱敏绑定）。起不来时撤回运行标记，下一次
+    #   acquire/release 再试（Q-11）；名额照旧保留（宁可少放，不能放掉仍活着的子进程），不让 release 在 finally 里抛出盖住原异常。
     # 函数用途: 启动未确认退出租约的后台确证线程。
     def _start_late_exit_reaper(self) -> None:
         thread = threading.Thread(target=self._late_exit_reaper, name="subprocess-late-exit", daemon=True)
@@ -390,6 +392,18 @@ class SubprocessAdmissionGate:
             with self._cond:
                 self._reaper_running = False
             _logger.warning("subprocess late-exit reaper did not start: %s", error)
+
+    # LLM: Q-11：起线程失败后只撤了运行标记，已登记的待确证名额没人再探。每次 acquire/release 先无锁快查，有待确证租约
+    #   而确证线程不在运行时进锁复核并重新拉起，不依赖再出现新的未确认租约。常见路径只是两次无锁读。
+    # 函数用途: 有待确证的保留名额而确证线程不在运行时重新启动它。
+    def _maybe_restart_late_exit_reaper(self) -> None:
+        if not self._late_exit or self._reaper_running:
+            return
+        with self._cond:
+            if not self._late_exit or self._reaper_running:
+                return
+            self._reaper_running = True
+        self._start_late_exit_reaper()
 
     # LLM: 每轮锁内复制清单、锁外逐个探测（Popen.poll 会做 waitpid），探到退出即 confirm_late_exit；清单为空时在锁内
     #   撤掉运行标记后退出，与新登记不会错过。探针抛异常按"仍未确认"处理，名额继续保留。清单不超过保留名额数。

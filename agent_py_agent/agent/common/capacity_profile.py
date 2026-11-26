@@ -42,6 +42,8 @@ _PROFILE_IGNORED: ContextVar[bool] = ContextVar("capacity_profile_ignored", defa
 _hosted_depth = 0
 # Gateway 服务退出最外层托管作用域时按后进先出顺序执行的有界停机回调列表。
 _shutdown_hooks: list[Callable[[], None]] = []
+# 最外层托管作用域正在执行停机回调（此时 depth 仍为 1）；进程级池据此不在停机途中新建常驻实例（Q-18）。
+_shutdown_running = False
 
 # S5-A：容量键接受的派生取值字面量（配置边界归一为已验证的整数）。
 CAPACITY_AUTO = "auto"
@@ -587,6 +589,11 @@ def is_gateway_hosted() -> bool:
     return _hosted_depth > 0
 
 
+# 函数用途: 判断最外层托管作用域是否正在执行停机回调（无锁只读）；回调跑完、深度归零后恢复为 False。
+def gateway_shutdown_running() -> bool:
+    return _shutdown_running
+
+
 # LLM: 仅在 _LOCK 内按对象身份去重登记；回调必须有界（不得无限等待后台线程），由最外层托管作用域退出时执行。
 # 函数用途: 注册一个在 Gateway 托管生命周期结束时执行的停机回调（按身份去重）。
 def register_gateway_shutdown_hook(hook: Callable[[], None]) -> None:
@@ -616,10 +623,11 @@ def run_gateway_shutdown_hooks() -> None:
 
 # LLM: 计数作用域而非布尔开关：支持进程内嵌套或并发测试 Gateway；仅在最外层（depth == 1）退出时，
 #   趁 depth 仍大于 0 执行停机回调，随后在 finally 里减回 0，避免直接调用 _apply_capacity_auto 污染测试。
+#   Q-18：执行回调期间置 _shutdown_running，回调跑完、深度减回后撤销，迟到的取池调用据此拿到已停机的池。
 # 函数用途: 标记一段 Gateway 服务托管生命周期，并在最外层退出时运行已登记的停机回调。
 @contextmanager
 def gateway_hosted_scope():
-    global _hosted_depth
+    global _hosted_depth, _shutdown_running
     with _LOCK:
         _hosted_depth += 1
     try:
@@ -628,7 +636,7 @@ def gateway_hosted_scope():
         run_hooks = False
         with _LOCK:
             if _hosted_depth == 1:
-                run_hooks = True
+                run_hooks = _shutdown_running = True
             elif _hosted_depth > 1:
                 _hosted_depth -= 1
         if run_hooks:
@@ -638,11 +646,13 @@ def gateway_hosted_scope():
                 with _LOCK:
                     if _hosted_depth > 0:
                         _hosted_depth -= 1
+                    _shutdown_running = False
 
 
-# 函数用途: 仅限测试清理使用：把 Gateway 托管计数归零并清空所有停机回调。
+# 函数用途: 仅限测试清理使用：把 Gateway 托管计数归零、撤销停机进行标记并清空所有停机回调。
 def reset_gateway_hosted_for_tests() -> None:
-    global _hosted_depth
+    global _hosted_depth, _shutdown_running
     with _LOCK:
         _hosted_depth = 0
+        _shutdown_running = False
         _shutdown_hooks.clear()
