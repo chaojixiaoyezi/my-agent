@@ -1360,7 +1360,7 @@ gateway_http_control_lane_workers: auto
 gateway_native_stream_max: auto
 # 请求事件中心每个主题保留的最近事件条数，0~65536。默认 auto：Gateway 内开启，派生 clamp(每用户在途上限, 64, 1024)；无画像（CLI）取现值 0。0 表示关闭事件中心（回到旧行为），仍由各运行路径处理本地通知和兜底轮询；大于 0 时写入后即时唤醒等待方，事件只是去重读一次的提示，缺口或溢出时按持久游标重读。改动需重启 Gateway。
 gateway_event_hub_ring_events: auto
-# 事件中心开启后的兜底轮询间隔（秒），0~60，覆盖派发、渠道投递和通知长轮询。默认 auto：派生 clamp((SSE流上限+停泊容量)÷2048, 2, 4)；事件中心关闭或无画像时取 0。0 表示保持各循环原有间隔；事件中心关闭时不生效。漏掉一次唤醒时最多多等这么久。改动需重启 Gateway。
+# 事件中心开启后的兜底轮询间隔（秒），0~60，覆盖派发、渠道投递和通知长轮询（停泊连接的补查周期）。默认 auto：事件中心开启时取 2 秒；事件中心关闭或无画像时取 0。0 表示保持各循环原有间隔；事件中心关闭时不生效。SSE 的授权复核与心跳等待另封顶 2 秒。漏掉一次唤醒时最多多等这么久。改动需重启 Gateway。
 gateway_event_fallback_poll_seconds: auto
 # HTTP socket 阶段超时，单位秒，0.1..300；宿主参数，与请求排队超时分开，重启加载。
 gateway_http_socket_timeout_seconds: 5.0

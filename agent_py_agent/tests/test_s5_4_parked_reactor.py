@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import resource
 import selectors
 import socket
 import struct
@@ -19,6 +18,11 @@ from agent_py_agent.agent.gateway_parts import http_lanes
 from agent_py_agent.agent.gateway_parts.http_lanes import _DeferredHTTPResponses
 from agent_py_agent.agent.gateway_parts.request_event_hub import RequestEventHub
 from agent_py_agent.agent.observability import health_metrics as hm
+
+try:
+    import resource
+except ImportError:  # 原生 Windows 没有 resource；只有千连接用例要调 RLIMIT_NOFILE，其余用例照常收集。
+    resource = None
 
 # 等待条件成立的上限秒数（只作失败兜底，正常路径由事件推进）。
 _WAIT_SECONDS = 5.0
@@ -384,6 +388,8 @@ class _CountingSelector(selectors.DefaultSelector):
 
 @pytest.fixture
 def fd_room():
+    if resource is None:
+        pytest.skip("没有 resource 模块（原生 Windows），无法调 RLIMIT_NOFILE")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     target = 2 * 1000 + 512
     if hard != resource.RLIM_INFINITY and hard < target:

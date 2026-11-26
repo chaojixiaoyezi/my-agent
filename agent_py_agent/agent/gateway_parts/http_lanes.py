@@ -676,6 +676,7 @@ class HTTPLaneRouter:
 # 停泊补查的节拍粒度：没有存活事件中心订阅的来源（中心关闭或订阅失败）每拍补查一次，即原 125 ms 节奏，ring=0 时唤醒延迟不劣化。
 PARKED_RECHECK_TICK_SECONDS = 0.125
 # 有存活事件中心订阅的来源只为外部写者兜底：每个来源约每 2 秒补查一次，按来源哈希分散到 周期/节拍 个桶。
+#   事件中心给了兜底轮询间隔（gateway_event_fallback_poll_seconds > 0）时按它；0 表示保持这个原周期。
 PARKED_RECHECK_PERIOD_SECONDS = 2.0
 # 每轮 reactor 循环最多按计划补查的来源数；其余留到紧接着的下一轮，不让一次补查拖住断连检测与派发。
 PARKED_RECHECK_BATCH_MAX_COUNT = 64
@@ -685,6 +686,13 @@ PARKED_HINT_COALESCE_SECONDS = 0.05
 PARKED_HUB_LINGER_SECONDS = 2.0
 # close() 等 reactor 与提示桥线程退出的上限秒数；超时后由线程自己的收尾关闭 FD 与订阅。
 PARKED_CLOSE_JOIN_SECONDS = 2.0
+# select 出错（如内核资源暂时不足）时连续重试的上限次数；再出错就上抛，按原路径关闭停泊表。
+PARKED_SELECT_RETRY_MAX_COUNT = 8
+# select 出错后第 n 次重试前等 n 倍此秒数（有界退避，全部重试合计不到 2 秒）。
+PARKED_SELECT_RETRY_SECONDS = 0.05
+# select 后端（原生 Windows）一次 select 最多等 512 个套接字（CPython 的 FD_SETSIZE）；用它时停泊容量封顶于此，
+#   留出自唤醒端与余量，超出的新停泊得到同一 503 GATEWAY_HTTP_PARK_LIMIT 前置拒绝。
+PARKED_SELECT_BACKEND_MAX_COUNT = 500
 # 订阅回执里表示订阅已失效（不会再收到提示）的缺口原因；其余缺口只表示提示丢失，按变化处理。
 _PARKED_HUB_DEAD_REASONS = frozenset({"closed", "invalid", "topic_capacity", "subscriber_capacity"})
 
@@ -717,17 +725,25 @@ class _ParkedSource:
 
 # 类用途: 某个 owner 在事件中心上的唯一订阅及其停泊引用计数；只由 reactor 线程读写。
 class _ParkedHubOwner:
-    __slots__ = ("subscription", "sources", "refs", "idle_since", "dead", "retry_at")
+    __slots__ = ("subscription", "sources", "refs", "idle_since", "dead", "retry_at", "period")
 
-    # LLM: 订阅只是唤醒提示，失效时退回原节拍补查，不影响停泊连接本身。
-    # 函数用途: 保存订阅、来源集合与订阅失效后的重试时刻。
-    def __init__(self, subscription, now):
+    # LLM: 订阅只是唤醒提示，失效时退回原节拍补查，不影响停泊连接本身。period 是该事件中心的兜底轮询间隔，0 表示原周期。
+    # 函数用途: 保存订阅、来源集合、订阅失效后的重试时刻与有订阅时的补查周期。
+    def __init__(self, subscription, now, period=0.0):
         self.subscription = subscription
         self.sources = set()
         self.refs = 0
         self.idle_since = 0.0
         self.dead = subscription is None
         self.retry_at = now + PARKED_HUB_LINGER_SECONDS
+        self.period = period
+
+
+# LLM: T5A-02：停泊补查遵从事件中心的 gateway_event_fallback_poll_seconds；替身或读不到时按 0（保持原周期）。
+# 函数用途: 返回事件中心给停泊补查的周期秒数，0 表示用 PARKED_RECHECK_PERIOD_SECONDS。
+def _hub_fallback_seconds(hub):
+    seconds = getattr(hub, "fallback_poll_seconds", 0)
+    return float(seconds) if type(seconds) in (int, float) and seconds > 0 else 0.0
 
 
 class _DeferredHTTPResponses:
@@ -742,6 +758,9 @@ class _DeferredHTTPResponses:
     def __init__(self, server):
         self.server = server
         self.capacity = server.max_outstanding_requests
+        if issubclass(selectors.DefaultSelector, selectors.SelectSelector):
+            # T5A-18：select 后端一次能等的套接字有上限；超出时 select 会抛错，宁可预留时就前置拒绝。
+            self.capacity = min(self.capacity, PARKED_SELECT_BACKEND_MAX_COUNT)
         self.owner_capacity = max(1, self.capacity * 3 // 4)
         # S5-8：无竞争时 owner 可借到 owner_capacity（75%）；有饥饿 owner 时已达保障份额的 owner 不再新增停泊。
         self._fair = ContentionFairShare(self.capacity)
@@ -963,14 +982,25 @@ class _DeferredHTTPResponses:
         with self._lock:
             return len(self._waiting)
 
-    # LLM: 阻塞在 selector.select；超时取截止堆、补查计划、就绪队首过期与提示合并时刻的最小值，没有停泊时无限等待。
+    # LLM: 阻塞在 selector.select；超时取截止堆、补查计划、就绪队首过期、订阅保留期满与提示合并时刻的最小值，
+    #   都没有时无限等待。
     #   每轮先处理读就绪（断开/新字节），再登记新连接，最后只评估被唤醒或到期的连接。异常与停止都经 close() 收尾。
+    #   T5A-18：select 偶发出错有界退避重试，一次错误不再永久关闭停泊表；连续出错超过上限才上抛（线程异常照常上报）。
     # 函数用途: 停泊连接的 reactor 主循环。
     def _run(self):
         ready = {}
+        failures = 0
         try:
             while not self.server._closing.is_set() and not self._closing:
-                events = self._selector.select(self._select_timeout(ready, time.monotonic()))
+                try:
+                    events = self._selector.select(self._select_timeout(ready, time.monotonic()))
+                except (OSError, ValueError):
+                    failures += 1
+                    if failures > PARKED_SELECT_RETRY_MAX_COUNT:
+                        raise
+                    self.server._closing.wait(PARKED_SELECT_RETRY_SECONDS * failures)
+                    continue
+                failures = 0
                 now = time.monotonic()
                 for key, _mask in events:
                     if key.data is None:
@@ -1014,6 +1044,10 @@ class _DeferredHTTPResponses:
             head = ready[next(iter(ready))][0]
             expiry = head.deadline + self.server.request_queue_timeout
             expiry = expiry if expiry > now else now + PARKED_RECHECK_TICK_SECONDS
+            due = expiry if due is None else min(due, expiry)
+        if self._hub_idle:
+            # T5A-24：最后一条停泊连接离开后，订阅保留期满的时刻也是到期点，不靠之后别的唤醒才关闭订阅。
+            expiry = self._hub_idle[0][0] + PARKED_HUB_LINGER_SECONDS
             due = expiry if due is None else min(due, expiry)
         if self._hint_pending:
             due = self._hint_after if due is None else min(due, self._hint_after)
@@ -1060,7 +1094,8 @@ class _DeferredHTTPResponses:
         hub_key = (id(hub), owner_id)
         owner = self._hub_owners.get(hub_key)
         if owner is None:
-            owner = self._hub_owners[hub_key] = _ParkedHubOwner(self._subscribe(hub, owner_id), now)
+            owner = self._hub_owners[hub_key] = _ParkedHubOwner(self._subscribe(hub, owner_id), now,
+                                                                _hub_fallback_seconds(hub))
         elif owner.dead and now >= owner.retry_at:
             self._close_subscription(owner)
             owner.subscription = self._subscribe(hub, owner_id)
@@ -1088,13 +1123,14 @@ class _DeferredHTTPResponses:
             except Exception:
                 pass
 
-    # LLM: 有存活订阅的来源只为外部写者兜底，用长周期；其余按节拍补查。相位按来源哈希分桶，不在同一拍集中补查。
+    # LLM: 有存活订阅的来源只为外部写者兜底，用长周期（事件中心的兜底轮询间隔，0 则原周期）；其余按节拍补查。
+    #   相位按来源哈希分桶，不在同一拍集中补查。
     # 函数用途: 为来源排下一次补查（严格晚于 now 的下一个对齐时刻）。
     def _reschedule(self, source, now):
         owner = self._hub_owners.get(source.hub_key) if source.hub_key is not None else None
         hinted = owner is not None and not owner.dead
         tick = PARKED_RECHECK_TICK_SECONDS
-        period = PARKED_RECHECK_PERIOD_SECONDS if hinted else tick
+        period = (owner.period or PARKED_RECHECK_PERIOD_SECONDS) if hinted else tick
         buckets = max(1, round(period / tick))
         phase = (hash(source.key) % buckets) * tick
         due = ((now - phase) // period + 1) * period + phase
@@ -1208,7 +1244,7 @@ class _DeferredHTTPResponses:
         if consumed:
             self._hub_wake.set()
 
-    # LLM: 保留期只在下一次 reactor 醒来时检查，不为它单独定时；关闭订阅只会多一次空提示。
+    # LLM: 保留期满的时刻计入 select 超时（_select_timeout），到期即醒来检查；关闭订阅只会多一次空提示。
     # 函数用途: 关闭已无停泊连接且超过保留期的 owner 订阅。
     def _expire_hub_owners(self, now):
         idle = self._hub_idle
@@ -1288,6 +1324,8 @@ class _DeferredHTTPResponses:
 
     # LLM: 先在锁内领取全部停泊连接并归还名额，再唤醒并等待 reactor 与桥线程退出（有界）；selector、自唤醒 FD 与订阅
     #   只在 reactor 不再运行时关闭（本线程即 reactor、从未启动或已退出），否则由 reactor 自己的收尾关闭。
+    #   T5A-10：领到的客户端连接等 reactor 退出（或等满上限）之后才关闭：reactor 还在对它 recv(MSG_PEEK) 或注销时
+    #   关掉 FD，号可能已被别的线程复用。
     # 函数用途: 关闭停泊表，释放全部连接、线程、FD 与事件中心订阅。
     def close(self):
         with self._lock:
@@ -1299,14 +1337,14 @@ class _DeferredHTTPResponses:
         self._bridge_stop = True
         self._hub_wake.set()
         self._poke()
-        for response in waiting:
-            response.prefix.clear()
-            self.server.shutdown_request(response.connection)
         current = threading.current_thread()
         for thread in (self._thread, self._bridge):
             if thread is not None and thread is not current and thread.ident is not None:
                 thread.join(PARKED_CLOSE_JOIN_SECONDS)
         self._release_reactor_resources()
+        for response in waiting:
+            response.prefix.clear()
+            self.server.shutdown_request(response.connection)
 
     # LLM: 只在 reactor 不再运行时调用；写端在 _lock 内关闭，与 _poke 的发送互斥。selector.close 不关闭已登记的连接。
     # 函数用途: 幂等关闭 selector、自唤醒 socketpair 与全部 owner 订阅，清空 reactor 私有登记。

@@ -649,7 +649,7 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
     "gateway_event_fallback_poll_seconds": (
         lambda config: effective_capacity_value(config, "gateway_event_fallback_poll_seconds")
         if effective_capacity_value(config, "gateway_event_hub_ring_events") > 0 else 0,
-        "只在事件中心开启时生效；auto 派生 clamp((SSE流上限+停泊容量)÷2048, 2, 4) 秒，无画像取 0（各循环原间隔）",
+        "只在事件中心开启时生效；auto 取 2 秒，无画像取 0（各循环原间隔）；SSE 的授权复核与心跳等待另封顶 2 秒",
     ),
     "gateway_worker_process_count": (
         lambda config: 0,

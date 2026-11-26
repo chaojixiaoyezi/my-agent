@@ -130,7 +130,7 @@ def test_only_epoch_fence_can_be_written_in_cli_deployment_scope(tmp_path, key):
 
 def test_applied_rules_report_disabled_hub_and_retired_worker_topology():
     assert applied_value("gateway_event_fallback_poll_seconds", SimpleNamespace()) == (
-        0, "只在事件中心开启时生效；auto 派生 clamp((SSE流上限+停泊容量)÷2048, 2, 4) 秒，无画像取 0（各循环原间隔）")
+        0, "只在事件中心开启时生效；auto 取 2 秒，无画像取 0（各循环原间隔）；SSE 的授权复核与心跳等待另封顶 2 秒")
     for ring, expected in ((0, 0), (1024, 2.0)):
         config = SimpleNamespace(gateway_event_hub_ring_events=ring, gateway_event_fallback_poll_seconds=2.0)
         assert applied_value("gateway_event_fallback_poll_seconds", config)[0] == expected
