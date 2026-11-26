@@ -310,12 +310,13 @@ def _legacy_segment_stamp(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-# LLM: 不推断 SQL 事实，只有段名和本段尾窗共同证明过期才删除。
+# LLM: 不推断 SQL 事实，只有段名和本段尾窗共同证明过期才删除。T8-05：删除到期段或到期隔离段失败（含写门内发现段已换）
+#   时 ok 为假，与有库分支删除失败报错一致；读不出、已隔离或隔离失败的段沿有库分支口径只记错误，ok 不变。
 # 函数用途: 在原写门里独立清理无库工作区的过期段及已有隔离段。
 def expire_legacy_event_segments_without_db(
     segment_dir: Path, *, age_before: float | None, max_bytes: int, write=None,
 ) -> dict:
-    result = {"removed_segments": 0, "removed_bytes": 0, "expired_by_age": 0,
+    result = {"ok": True, "removed_segments": 0, "removed_bytes": 0, "expired_by_age": 0,
               "quarantined_segments": 0, "scanned_bytes": 0, "complete": True, "errors": []}
     if age_before is None:
         return result
@@ -345,6 +346,7 @@ def expire_legacy_event_segments_without_db(
         result.update(removed_segments=removed, removed_bytes=size, expired_by_age=removed,
                       complete=removed < STORAGE_LANE_SLICE_ENTRIES)
     except OSError as error:
+        result["ok"] = False
         _record_legacy_segment_error(result, "event_quarantine_expiration_failed",
                                      EVENT_SEGMENT_QUARANTINE_DIRNAME, error)
     with _event_directory_entries(segment_dir) as entries:
@@ -392,6 +394,7 @@ def expire_legacy_event_segments_without_db(
         try:
             commit(remove)
         except OSError as error:
+            result["ok"] = False
             _record_legacy_segment_error(result, "event_segment_expiration_failed", name, error)
         else:
             result["removed_segments"] += 1

@@ -975,7 +975,7 @@ def _maintain_event_store(
                 progress = expire_legacy_event_segments_without_db(
                     segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES, write=write,
                 )
-                return {"executed": True, "ok": True, "selected": 0, "deleted_db": 0,
+                return {"executed": True, "ok": progress["ok"], "selected": 0, "deleted_db": 0,
                         "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"], **progress}
 
             store = LocalStore(target_db, **({"coordinator_io": True} if coordinator else {}))
