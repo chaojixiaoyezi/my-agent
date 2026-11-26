@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1901,
+  "count": 1909,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3652,6 +3652,30 @@
       "description": "可能发生原子替换（inode 复用、时间戳同片）。窗口内读到的结果只返回、不放进缓存。"
     },
     {
+      "name": "CACHE_MEMORY_BUDGET_PERCENT",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 2,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "进程内受限字节缓存总预算占有效内存的百分比。"
+    },
+    {
+      "name": "CACHE_TOTAL_BUDGET_MAX_BYTES",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 2147483648,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "进程内受限字节缓存总预算的上限（字节）：大内存宿主上封顶 2 GiB。"
+    },
+    {
+      "name": "CACHE_TOTAL_BUDGET_MIN_BYTES",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "进程内受限字节缓存总预算的下限（字节）：小内存宿主或内存不可读时的兜底预算。"
+    },
+    {
       "name": "NOFILE_TARGET_MAX_COUNT",
       "file": "agent_py_agent/agent/common/capacity_profile.py",
       "value": 262144,
@@ -3666,6 +3690,22 @@
       "unit": "字节",
       "category": "其它",
       "description": "owner 常驻内存 p95 的初值（字节），需在 Linux 扫参后校准。"
+    },
+    {
+      "name": "PROCESS_RSS_P95_INITIAL_BYTES",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 268435456,
+      "unit": "字节",
+      "category": "其它",
+      "description": "工具或运行器子进程常驻内存 p95 的初值（字节），用于推导子进程并发上限。"
+    },
+    {
+      "name": "SUBPROCESS_MEMORY_SHARE_PERCENT",
+      "file": "agent_py_agent/agent/common/capacity_profile.py",
+      "value": 40,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "子进程并发估算可占有效内存的百分比上限（对应公式 min(C, floor(40% × M / rss_p95))）。"
     },
     {
       "name": "_DARWIN_KINFO_BUFFER_BYTES",
@@ -3818,6 +3858,22 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。"
+    },
+    {
+      "name": "SUBPROCESS_ADMISSION_SNAPSHOT_TOP_OWNERS_COUNT",
+      "file": "agent_py_agent/agent/common/subprocess_admission.py",
+      "value": 8,
+      "unit": "个",
+      "category": "其它",
+      "description": "子进程准入健康快照按活跃占用排序最多展示的 owner 数量上限。"
+    },
+    {
+      "name": "SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS",
+      "file": "agent_py_agent/agent/common/subprocess_admission.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": "子进程准入排队时单次条件变量等待的时间片上限（秒），用于定期轮询取消回调并刷新公平份额饥饿登记。"
     },
     {
       "name": "_CHUNK_BYTES",
@@ -10130,6 +10186,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "每库写等待最近窗口的秒数（S5-10）：/status 按物理库给出这段时间内的写等待与写持有分布。"
+    },
+    {
+      "name": "SUBPROCESS_ADMISSION_WAIT_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "子进程准入排队等待最近窗口的秒数（S7-3）：/status 仅统计这段窗口内的排队分布。"
     },
     {
       "name": "WINDOWED_HISTOGRAM_SLOT_COUNT",

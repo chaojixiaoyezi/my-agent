@@ -346,7 +346,7 @@ def test_status_page_carries_health_and_survives_its_failure(monkeypatch, tmp_pa
     handle_status(handler, server)
     status, body = sent[-1]
     assert status == 200 and set(body["health"]) == {
-        "sampled", "sqlite", "http", "runtime", "maintenance", "closeout", "stop"}
+        "sampled", "sqlite", "http", "runtime", "maintenance", "closeout", "stop", "caches", "subprocess_admission"}
     json.dumps(body)
 
     def broken(_server):

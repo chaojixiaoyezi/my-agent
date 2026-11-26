@@ -7,10 +7,12 @@ from __future__ import annotations
 #   无画像的进程（CLI、单测）auto 取现值。内部常数（状态/停止车道、读就绪分片、gw-ready、构造槽）经 derived_at_least 按需读取。
 #   必须在 select.select 清零（S0-2）之后才能抬高 NOFILE，否则 FD ≥1024 会让 select 抛 ValueError。
 # 模块用途: 宿主容量画像与 NOFILE 提升（S0-3），结果供 /status 与启动日志展示。
+import logging
 import math
 import os
 import sys
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import SimpleNamespace
@@ -19,6 +21,16 @@ from types import SimpleNamespace
 NOFILE_TARGET_MAX_COUNT = 262144
 # owner 常驻内存 p95 的初值（字节），需在 Linux 扫参后校准。
 OWNER_RSS_P95_INITIAL_BYTES = 64 * 1024 * 1024
+# 工具或运行器子进程常驻内存 p95 的初值（字节），用于推导子进程并发上限。
+PROCESS_RSS_P95_INITIAL_BYTES = 256 * 1024 * 1024
+# 子进程并发估算可占有效内存的百分比上限（对应公式 min(C, floor(40% × M / rss_p95))）。
+SUBPROCESS_MEMORY_SHARE_PERCENT = 40
+# 进程内受限字节缓存总预算占有效内存的百分比。
+CACHE_MEMORY_BUDGET_PERCENT = 2
+# 进程内受限字节缓存总预算的下限（字节）：小内存宿主或内存不可读时的兜底预算。
+CACHE_TOTAL_BUDGET_MIN_BYTES = 64 * 1024 * 1024
+# 进程内受限字节缓存总预算的上限（字节）：大内存宿主上封顶 2 GiB。
+CACHE_TOTAL_BUDGET_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # Linux cgroup v2 的挂载点。
 _CGROUP_ROOT = "/sys/fs/cgroup"
 
@@ -26,6 +38,10 @@ _LOCK = threading.Lock()
 _PROFILE: dict | None = None
 # 置位时本上下文把容量画像当作不存在（auto 取现值）；进程级默认配置缓存靠它不随画像漂移。
 _PROFILE_IGNORED: ContextVar[bool] = ContextVar("capacity_profile_ignored", default=False)
+# Gateway 服务生命周期托管作用域的嵌套深度（大于 0 表示当前处于 Gateway 托管模式）。
+_hosted_depth = 0
+# Gateway 服务退出最外层托管作用域时按后进先出顺序执行的有界停机回调列表。
+_shutdown_hooks: list[Callable[[], None]] = []
 
 # S5-A：容量键接受的派生取值字面量（配置边界归一为已验证的整数）。
 CAPACITY_AUTO = "auto"
@@ -263,6 +279,28 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
     pool = put("owner_pool_max", *_clamp(int(0.15 * memory_bytes) // OWNER_RSS_P95_INITIAL_BYTES, 128, 2048))
     put("owner_construction_slots", *_clamp(cpus // 4, 4, 16))
     put("core_resident_threads", min(pool, cpus))
+    memory_total = max(0, int(memory_bytes))
+    if memory_total > 0:
+        subprocess_mem_cap = max(
+            1,
+            memory_total * SUBPROCESS_MEMORY_SHARE_PERCENT // 100 // PROCESS_RSS_P95_INITIAL_BYTES,
+        )
+        put(
+            "subprocess_concurrency",
+            min(cpus, subprocess_mem_cap),
+            "memory" if subprocess_mem_cap < cpus else "cpu",
+        )
+        put(
+            "cache_total_budget_bytes",
+            *_clamp(
+                memory_total * CACHE_MEMORY_BUDGET_PERCENT // 100,
+                CACHE_TOTAL_BUDGET_MIN_BYTES,
+                CACHE_TOTAL_BUDGET_MAX_BYTES,
+            ),
+        )
+    else:
+        put("subprocess_concurrency", cpus, "cpu")
+        put("cache_total_budget_bytes", CACHE_TOTAL_BUDGET_MIN_BYTES, "floor")
     return derived
 
 
@@ -493,3 +531,100 @@ def derived_at_least(name: str, floor: int) -> int:
                              name: {"effective": value, "floor": int(floor), "reason": reason}}
                 _PROFILE = {**_PROFILE, "constants": constants}
     return value
+
+
+# LLM: 热路径无锁只读：直接读 _active_profile() 与普通字典键，绝不取 _LOCK、不调 derived_at_least。
+#   无画像或缺失派生行时返回 floor_bytes，CLI 与单测保持保守下限。
+# 函数用途: 按份额比例返回某受限字节缓存的派生预算字节数，夹在 [floor_bytes, max(floor_bytes, ceiling_bytes)] 内。
+def derived_cache_budget_bytes(share: float, *, floor_bytes: int, ceiling_bytes: int) -> int:
+    floor_value = int(floor_bytes)
+    profile = _active_profile()
+    if profile is None:
+        return floor_value
+    entry = (profile.get("derived") or {}).get("cache_total_budget_bytes")
+    total = entry.get("value") if isinstance(entry, dict) else None
+    if type(total) is not int or total <= 0:
+        return floor_value
+    ceiling_value = max(floor_value, int(ceiling_bytes))
+    budget = int(total * float(share))
+    return min(ceiling_value, max(floor_value, budget))
+
+
+# LLM: 热路径无锁只读：直接读 _active_profile() 与普通字典键，绝不取 _LOCK、不调 derived_at_least。
+# 函数用途: 返回容量画像派生的子进程并发上限（无画像或缺失派生行时取 max(1, floor)）。
+def derived_subprocess_concurrency(*, floor: int = 1) -> int:
+    floor_value = max(1, int(floor))
+    profile = _active_profile()
+    if profile is None:
+        return floor_value
+    entry = (profile.get("derived") or {}).get("subprocess_concurrency")
+    derived = entry.get("value") if isinstance(entry, dict) else None
+    if type(derived) is not int:
+        return floor_value
+    return max(floor_value, derived)
+
+
+# 函数用途: 判断当前进程是否正处于 Gateway 服务托管作用域内（无锁只读）。
+def is_gateway_hosted() -> bool:
+    return _hosted_depth > 0
+
+
+# LLM: 仅在 _LOCK 内按对象身份去重登记；回调必须有界（不得无限等待后台线程），由最外层托管作用域退出时执行。
+# 函数用途: 注册一个在 Gateway 托管生命周期结束时执行的停机回调（按身份去重）。
+def register_gateway_shutdown_hook(hook: Callable[[], None]) -> None:
+    if not callable(hook):
+        raise TypeError("gateway shutdown hook must be callable")
+    with _LOCK:
+        if not any(existing is hook for existing in _shutdown_hooks):
+            _shutdown_hooks.append(hook)
+
+
+# LLM: 先在 _LOCK 内拷贝快照并倒序，再在锁外逐个执行（LIFO），隔离并记录单条回调异常，避免锁重入或拖垮停机。
+# 函数用途: 按后进先出顺序执行所有已登记的 Gateway 停机回调。
+def run_gateway_shutdown_hooks() -> None:
+    with _LOCK:
+        hooks = tuple(reversed(_shutdown_hooks))
+    logger = logging.getLogger(__name__)
+    for hook in hooks:
+        try:
+            hook()
+        except Exception as exc:  # noqa: BLE001 - 单条停机回调失败不能阻断其余回调与作用域退出
+            logger.warning(
+                "gateway shutdown hook failed hook=%s error_type=%s",
+                getattr(hook, "__name__", type(hook).__name__),
+                type(exc).__name__,
+            )
+
+
+# LLM: 计数作用域而非布尔开关：支持进程内嵌套或并发测试 Gateway；仅在最外层（depth == 1）退出时，
+#   趁 depth 仍大于 0 执行停机回调，随后在 finally 里减回 0，避免直接调用 _apply_capacity_auto 污染测试。
+# 函数用途: 标记一段 Gateway 服务托管生命周期，并在最外层退出时运行已登记的停机回调。
+@contextmanager
+def gateway_hosted_scope():
+    global _hosted_depth
+    with _LOCK:
+        _hosted_depth += 1
+    try:
+        yield
+    finally:
+        run_hooks = False
+        with _LOCK:
+            if _hosted_depth == 1:
+                run_hooks = True
+            elif _hosted_depth > 1:
+                _hosted_depth -= 1
+        if run_hooks:
+            try:
+                run_gateway_shutdown_hooks()
+            finally:
+                with _LOCK:
+                    if _hosted_depth > 0:
+                        _hosted_depth -= 1
+
+
+# 函数用途: 仅限测试清理使用：把 Gateway 托管计数归零并清空所有停机回调。
+def reset_gateway_hosted_for_tests() -> None:
+    global _hosted_depth
+    with _LOCK:
+        _hosted_depth = 0
+        _shutdown_hooks.clear()

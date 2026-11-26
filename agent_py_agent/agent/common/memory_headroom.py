@@ -47,7 +47,14 @@ _GATE: MemoryAdmissionGate | None = None
 
 
 def _unavailable(error: str) -> dict:
-    return {"available_bytes": None, "total_bytes": None, "footprint_bytes": None, "source": "", "error": error}
+    return {
+        "available_bytes": None,
+        "total_bytes": None,
+        "footprint_bytes": None,
+        "swapouts": None,
+        "source": "",
+        "error": error,
+    }
 
 
 def _read_small(path: str) -> str | None:
@@ -107,8 +114,14 @@ def _linux_sample(read: Callable[[str], str | None]) -> dict:
     footprint = None
     if len(statm) >= 3 and statm[1].isdigit() and statm[2].isdigit():
         footprint = max(0, int(statm[1]) - int(statm[2])) * os.sysconf("SC_PAGE_SIZE")
-    return {"available_bytes": available, "total_bytes": total, "footprint_bytes": footprint,
-            "source": source, "error": ""}
+    return {
+        "available_bytes": available,
+        "total_bytes": total,
+        "footprint_bytes": footprint,
+        "swapouts": None,
+        "source": source,
+        "error": "",
+    }
 
 
 # LLM: 活动监视器的“已用内存” = App 内存（匿名页 − 可清除页）+ 联动 + 压缩器占用；文件缓存与空闲页都算可用。
@@ -160,7 +173,7 @@ def _darwin_footprint(libc) -> int | None:
     return int(ctypes.c_uint64.from_buffer(buffer, 144).value)
 
 
-# 函数用途: 一次 host_statistics64(HOST_VM_INFO64=4) 加一次 task_info，给出 macOS 的可用内存与本进程足迹。
+# 函数用途: 一次 host_statistics64(HOST_VM_INFO64=4) 加一次 task_info，给出 macOS 的可用内存、换出页与本进程足迹。
 def _darwin_sample() -> dict:
     import ctypes
 
@@ -170,12 +183,18 @@ def _darwin_sample() -> dict:
     if not memsize or libc.host_statistics64(host, 4, ctypes.byref(stats), ctypes.byref(count)) != 0:
         return _unavailable("host_statistics64_failed")
     used = _darwin_used_pages(stats.internal, stats.purgeable, stats.wired, stats.compressor) * page
-    return {"available_bytes": max(0, memsize - used), "total_bytes": memsize,
-            "footprint_bytes": _darwin_footprint(libc), "source": "host_statistics64", "error": ""}
+    return {
+        "available_bytes": max(0, memsize - used),
+        "total_bytes": memsize,
+        "footprint_bytes": _darwin_footprint(libc),
+        "swapouts": int(stats.swapouts),
+        "source": "host_statistics64",
+        "error": "",
+    }
 
 
-# LLM: 任何异常都折成“不可用”，调用方据此让闸门按未知打开；不起子进程，不读大文件。
-# 函数用途: 读一次本机内存余量样本：available_bytes / total_bytes / footprint_bytes / source / error。
+# LLM: 任何异常都折成“不可用”，调用方据此让闸门按未知打开；不起子进程，不读大文件，也不读 smaps_rollup。
+# 函数用途: 读一次本机内存余量样本：available_bytes / total_bytes / footprint_bytes / swapouts / source / error。
 def read_memory_sample() -> dict:
     try:
         if sys.platform == "darwin":
@@ -185,6 +204,90 @@ def read_memory_sample() -> dict:
     except Exception as exc:  # noqa: BLE001 - 采样失败只让闸门按未知打开
         return _unavailable(f"reader_error:{type(exc).__name__}")
     return _unavailable("unsupported_platform")
+
+
+# LLM: 仅按需诊断使用（W2 长稳判定与压测探针），绝不进入 1 Hz 采样或请求热路径；
+#   优先读 /proc/self/smaps_rollup 的 Rss/Pss（kB -> 字节），读不到时退回 /proc/self/statm 常驻页估算 rss。
+# 函数用途: 由 Linux /proc 文件解析本进程详细内存（rss_bytes / pss_bytes / footprint_bytes）。
+def _linux_process_memory_detail(read: Callable[[str], str | None]) -> dict:
+    rollup = read("/proc/self/smaps_rollup")
+    if rollup:
+        fields = _field_values(rollup, scale=1024)
+        rss = fields.get("Rss")
+        pss = fields.get("Pss")
+        if rss is not None or pss is not None:
+            return {
+                "rss_bytes": rss,
+                "pss_bytes": pss,
+                "footprint_bytes": None,
+                "source": "smaps_rollup",
+                "error": "",
+            }
+    statm = (read("/proc/self/statm") or "").split()
+    if len(statm) >= 2 and statm[1].isdigit():
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        rss = int(statm[1]) * page_size
+        footprint = (
+            max(0, int(statm[1]) - int(statm[2])) * page_size
+            if len(statm) >= 3 and statm[2].isdigit()
+            else None
+        )
+        return {
+            "rss_bytes": rss,
+            "pss_bytes": None,
+            "footprint_bytes": footprint,
+            "source": "statm",
+            "error": "",
+        }
+    return {
+        "rss_bytes": None,
+        "pss_bytes": None,
+        "footprint_bytes": None,
+        "source": "",
+        "error": "process_memory_unreadable",
+    }
+
+
+# LLM: 诊断专用接口（按需调用，不进入 1 Hz 准入采样或热路径）：Linux 读 smaps_rollup（回退 statm），
+#   Darwin 只取 phys_footprint，任何异常统一折入 error 字段。
+# 函数用途: 按需读取本进程详细内存指标：rss_bytes / pss_bytes / footprint_bytes / source / error。
+def read_process_memory_detail() -> dict:
+    try:
+        if sys.platform.startswith("linux"):
+            return _linux_process_memory_detail(_read_small)
+        if sys.platform == "darwin":
+            libc, _host, _page, _memsize, _stats_type = _darwin_handles()
+            footprint = _darwin_footprint(libc)
+            if footprint is None:
+                return {
+                    "rss_bytes": None,
+                    "pss_bytes": None,
+                    "footprint_bytes": None,
+                    "source": "",
+                    "error": "task_info_failed",
+                }
+            return {
+                "rss_bytes": None,
+                "pss_bytes": None,
+                "footprint_bytes": footprint,
+                "source": "task_info",
+                "error": "",
+            }
+    except Exception as exc:  # noqa: BLE001 - 按需诊断失败只返回结构化错误，不抛异常
+        return {
+            "rss_bytes": None,
+            "pss_bytes": None,
+            "footprint_bytes": None,
+            "source": "",
+            "error": f"reader_error:{type(exc).__name__}",
+        }
+    return {
+        "rss_bytes": None,
+        "pss_bytes": None,
+        "footprint_bytes": None,
+        "source": "",
+        "error": "unsupported_platform",
+    }
 
 
 # LLM: 状态只在采样时推进（最多每 MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS 一次）：
@@ -310,6 +413,11 @@ class MemoryAdmissionGate:
             available = self._sample.get("available_bytes")
             return type(available) is int and available < self._watermarks_locked(self._sample.get("total_bytes"))[1]
 
+    # 函数用途: 判断内存准入闸当前是否处于暂停（held）或渐进恢复（ramp）状态，不消耗恢复期额度。
+    def is_held_or_ramping(self) -> bool:
+        with self._lock:
+            return self._state in {"held", "ramp"}
+
     # 函数用途: 累计内存压力下提前逐出的空闲 owner 数，供 /status。
     def note_owner_pressure_evictions(self, count: int) -> None:
         with self._lock:
@@ -370,6 +478,17 @@ def refresh_memory_admission_gate() -> None:
 def memory_gate_for_new_work() -> Callable[[], str] | None:
     gate = _GATE
     return None if gate is None else gate.admit_new_work
+
+
+# LLM: 供后台派发池（W3）与维护追赶节流（W5）查询前台内存余量是否吃紧：先按 1 秒采样间隔按需刷新，
+#   再只读闸门状态，绝不调用 admit_new_work() 以免消耗恢复期放行额度；未武装时恒为 False。
+# 函数用途: 判断前台内存余量是否偏低（处于暂停/恢复期或已逼近放行水位）。
+def foreground_memory_headroom_low() -> bool:
+    gate = _GATE
+    if gate is None:
+        return False
+    gate.refresh()
+    return gate.is_held_or_ramping() or gate.under_memory_pressure()
 
 
 # LLM: /status 读：先按同一间隔按需刷新（与派发共用一份样本，最多每秒一次），派发空闲时状态也不陈旧；未武装时说明原因。

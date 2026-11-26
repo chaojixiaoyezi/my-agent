@@ -191,4 +191,10 @@ def status_health(server) -> dict:
                         "lane_last_ms": lanes.get("maintenance_lane_last_ms", {})},
         "closeout": closeout_watermark(),
         "stop": stop_watermark(),
+        "caches": health_metrics.health_provider_snapshot("caches"),
+        "subprocess_admission": {
+            "counts": health_metrics.SUBPROCESS_ADMISSION.snapshot(),
+            "wait": health_metrics.SUBPROCESS_ADMISSION_WAIT.snapshot(),
+            "details": health_metrics.health_provider_snapshot("subprocess_admission"),
+        },
     }

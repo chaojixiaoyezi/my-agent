@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import threading
 import weakref
+from collections.abc import Callable
 from time import monotonic as _monotonic
 from time import thread_time_ns as _thread_time_ns
 from time import time as _wall_time
@@ -332,6 +333,15 @@ MAINTENANCE_OWNER_DEFERRED = ShardedCounter("maintenance_owner_deferred")
 TERMINAL_CLOSEOUT = ShardedCounter("terminal_closeout")
 # 停止操作的收敛结果（S1-4）：首次执行、重试与后台车道各自收成的回执状态，以及重跑与义务登记，按结果计数。
 STOP_CONVERGENCE = ShardedCounter("stop_convergence")
+# 子进程准入结果计数（S7-3）：标签为固定小集合 <kind>:<outcome>（不含 owner 身份）。
+SUBPROCESS_ADMISSION = ShardedCounter("subprocess_admission")
+# 子进程准入排队等待最近窗口的秒数（S7-3）：/status 仅统计这段窗口内的排队分布。
+SUBPROCESS_ADMISSION_WAIT_WINDOW_SECONDS = 60.0
+# 子进程准入排队等待时长（S7-3）：按子进程类别记录最近窗口内的排队等待分布。
+SUBPROCESS_ADMISSION_WAIT = WindowedHistogram(
+    "subprocess_admission_wait",
+    window_seconds=SUBPROCESS_ADMISSION_WAIT_WINDOW_SECONDS,
+)
 
 _THREAD_COUNTER_STATE = {"installed": False}
 
@@ -466,3 +476,45 @@ class _MaintenanceHealth:
 
 
 MAINTENANCE = _MaintenanceHealth()
+
+# 健康快照提供者注册表短锁：只保护注册表读写，绝不在持锁期间调用提供者。
+_health_providers_lock = threading.Lock()
+# 按分段保存各模块登记的轻量健康快照提供者（section -> name -> callable），保持本模块仅依赖标准库。
+_health_providers: dict[str, dict[str, Callable[[], dict]]] = {}
+
+
+# LLM: 注册表留在仅依赖标准库的叶子模块，避免 common / conversation 注册时反向拉入 gateway_parts；
+#   提供者必须为 O(分片) 内存读、无 I/O、不等待外部锁。相同 (section, name) 直接覆盖旧提供者。
+# 函数用途: 向指定健康分段注册一个快照提供函数。
+def register_health_provider(section: str, name: str, provider: Callable[[], dict]) -> None:
+    if not callable(provider):
+        raise TypeError("health provider must be callable")
+    with _health_providers_lock:
+        bucket = _health_providers.setdefault(str(section), {})
+        bucket[str(name)] = provider
+
+
+# 函数用途: 注销指定健康分段与名称的快照提供函数（供单例重置或测试清理使用）。
+def unregister_health_provider(section: str, name: str) -> None:
+    with _health_providers_lock:
+        bucket = _health_providers.get(str(section))
+        if bucket is None:
+            return
+        bucket.pop(str(name), None)
+        if not bucket:
+            _health_providers.pop(str(section), None)
+
+
+# LLM: 短锁内复制提供者清单，锁外逐个采集，单个提供者抛错折成 {"error": 异常类型名} 而不影响其余提供者。
+# 函数用途: 采集指定健康分段下所有已注册提供者的快照字典。
+def health_provider_snapshot(section: str) -> dict[str, dict]:
+    with _health_providers_lock:
+        providers = sorted((_health_providers.get(str(section)) or {}).items())
+    result: dict[str, dict] = {}
+    for name, provider in providers:
+        try:
+            payload = provider()
+            result[name] = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        except Exception as exc:  # noqa: BLE001 - 单个观测提供者出错不能影响同分段或 /status 整体返回
+            result[name] = {"error": type(exc).__name__}
+    return result
