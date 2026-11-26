@@ -15,6 +15,8 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import locked_json_path
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import (
@@ -50,6 +52,12 @@ _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT = 16384
 _THREAD_RECORD_CACHE_MAX_RECORD_BYTES = 64 * 1024
 # 会话线程元数据进程内缓存允许占用的总字节数上限。
 _THREAD_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+# 会话线程元数据缓存的分片数量（2 的幂，用于降低多核锁竞争）。
+_THREAD_RECORD_CACHE_SHARDS_COUNT = 16
+# 会话线程元数据缓存占进程受限缓存总预算的百分比。
+_THREAD_RECORD_CACHE_BUDGET_PERCENT = 30
+# 会话线程元数据缓存动态派生字节预算的封顶上限（512 MiB）。
+_THREAD_RECORD_CACHE_MAX_BYTES = 512 * 1024 * 1024
 _THREAD_RECORD_CACHE_LOCK = threading.Lock()
 
 
@@ -90,7 +98,17 @@ class _CachedThread:
     size_bytes: int = 0
 
 
-_THREAD_RECORD_CACHE: OrderedDict[str, _CachedThread] = OrderedDict()
+_THREAD_RECORD_CACHE: ShardedByteBudgetCache = ShardedByteBudgetCache(
+    "thread_records",
+    shard_count=_THREAD_RECORD_CACHE_SHARDS_COUNT,
+    max_entries=lambda: _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT,
+    max_bytes=lambda: derived_cache_budget_bytes(
+        _THREAD_RECORD_CACHE_BUDGET_PERCENT / 100.0,
+        floor_bytes=_THREAD_CACHE_MAX_TOTAL_BYTES,
+        ceiling_bytes=_THREAD_RECORD_CACHE_MAX_BYTES,
+    ),
+    max_entry_bytes=lambda: _THREAD_RECORD_CACHE_MAX_RECORD_BYTES,
+)
 # 线程记录只读缓存当前累计估算字节数，随缓存增删维护。
 _THREAD_RECORD_CACHE_TOTAL_BYTES: int = 0
 
@@ -135,49 +153,70 @@ def _clone_cached_thread(thread: ConversationThread) -> ConversationThread:
     )
 
 
-# LLM: 单条64KiB/总量32MiB和条数限制不变；增减字节只在同一缓存锁内进行，空表时校准归零以兼容外部直接clear，覆盖/淘汰不遍历全表。
-# 函数用途: 保存独立线程快照，以O(1)更新预算并按需淘汰最旧记录。
+# LLM: 默认使用分片字节预算缓存；测试把 _THREAD_RECORD_CACHE 替换为普通 OrderedDict / NoValues 时，
+#   完整保留原 _THREAD_RECORD_CACHE_LOCK 路径与精确 LRU / O(1) 字节累计语义。
+# 函数用途: 保存独立线程快照，按字节与条目双预算淘汰旧记录并同步累计估算字节数。
 def _store_cached_thread(
     path: Path, fingerprint: tuple[int, int, int, int] | None, thread: ConversationThread,
 ) -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    cache = _THREAD_RECORD_CACHE
     if fingerprint is None or fingerprint[1] > _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
-        _drop_cached_thread(path)
+        if isinstance(cache, ShardedByteBudgetCache) and fingerprint is not None:
+            cache.put(str(path), None, size_bytes=fingerprint[1])
+            _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
+        else:
+            _drop_cached_thread(path)
         return
     snapshot = _clone_cached_thread(thread)
     key = str(path)
+    if isinstance(cache, ShardedByteBudgetCache):
+        cache.put(key, _CachedThread(fingerprint, snapshot, fingerprint[1]), size_bytes=fingerprint[1])
+        _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
+        return
     with _THREAD_RECORD_CACHE_LOCK:
-        if not _THREAD_RECORD_CACHE:
+        if not cache:
             _THREAD_RECORD_CACHE_TOTAL_BYTES = 0
-        previous = _THREAD_RECORD_CACHE.pop(key, None)
+        previous = cache.pop(key, None)
         if previous is not None:
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= previous.size_bytes
-        _THREAD_RECORD_CACHE[key] = _CachedThread(fingerprint, snapshot, fingerprint[1])
+        cache[key] = _CachedThread(fingerprint, snapshot, fingerprint[1])
         _THREAD_RECORD_CACHE_TOTAL_BYTES += fingerprint[1]
-        while _THREAD_RECORD_CACHE and (
-            len(_THREAD_RECORD_CACHE) > _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT
+        while cache and (
+            len(cache) > _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT
             or _THREAD_RECORD_CACHE_TOTAL_BYTES > _THREAD_CACHE_MAX_TOTAL_BYTES
         ):
-            _key, removed = _THREAD_RECORD_CACHE.popitem(last=False)
+            _key, removed = cache.popitem(last=False)
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= removed.size_bytes
 
 
-# LLM: 写入、超大记录、空记录与读取失败都丢弃旧投影；同锁扣除实际移除的字节，不更改原错误。
-# 函数用途: 在线程缓存锁内幂等移除指定路径并维护预算。
+# LLM: 写入、超大记录、空记录与读取失败都丢弃旧投影；同锁或分片扣除实际移除的字节，不更改原错误。
+# 函数用途: 幂等移除指定路径的线程缓存条目并维护累计字节数。
 def _drop_cached_thread(path: Path) -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    cache = _THREAD_RECORD_CACHE
+    if isinstance(cache, ShardedByteBudgetCache):
+        removed = cache.pop(str(path), None)
+        if removed is not None:
+            _THREAD_RECORD_CACHE_TOTAL_BYTES = cache.total_bytes
+        return
     with _THREAD_RECORD_CACHE_LOCK:
-        previous = _THREAD_RECORD_CACHE.pop(str(path), None)
+        previous = cache.pop(str(path), None)
         if previous is not None:
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= previous.size_bytes
 
 
-# LLM: 仅清理进程内投影，同锁重置字节总额；不删除任何canonical线程或改变读取错误合同。
+# LLM: 仅清理进程内投影并归零字节总额；不删除任何 canonical 线程或改变读取错误合同。
 # 函数用途: 清空线程缓存时同步归零预算，供缓存生命周期和测试使用。
 def _clear_cached_threads() -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    cache = _THREAD_RECORD_CACHE
+    if isinstance(cache, ShardedByteBudgetCache):
+        cache.clear()
+        _THREAD_RECORD_CACHE_TOTAL_BYTES = 0
+        return
     with _THREAD_RECORD_CACHE_LOCK:
-        _THREAD_RECORD_CACHE.clear()
+        cache.clear()
         _THREAD_RECORD_CACHE_TOTAL_BYTES = 0
 
 
@@ -190,11 +229,18 @@ def _read_thread_record_report(
     before_fp = _file_fingerprint(path)
     cached_thread = None
     if before_fp is not None and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
-        with _THREAD_RECORD_CACHE_LOCK:
-            cached = _THREAD_RECORD_CACHE.get(str(path))
+        cache = _THREAD_RECORD_CACHE
+        key = str(path)
+        if isinstance(cache, ShardedByteBudgetCache):
+            cached = cache.get(key)
             if cached is not None and cached.fingerprint == before_fp and cached.thread.thread_id == actual_thread_id:
-                _THREAD_RECORD_CACHE.move_to_end(str(path))
                 cached_thread = cached.thread
+        else:
+            with _THREAD_RECORD_CACHE_LOCK:
+                cached = cache.get(key)
+                if cached is not None and cached.fingerprint == before_fp and cached.thread.thread_id == actual_thread_id:
+                    cache.move_to_end(key)
+                    cached_thread = cached.thread
     if cached_thread is not None:
         return (_clone_cached_thread(cached_thread) if clone else cached_thread), None
     payload, error = read_json_object_report(path, context="conversation.thread.read")
@@ -214,7 +260,10 @@ def _read_thread_record_report(
                 and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES):
             _store_cached_thread(path, after_fp, thread)
             return (_clone_cached_thread(thread) if clone else thread), None
-        _drop_cached_thread(path)
+        if before_fp is not None and after_fp == before_fp:
+            _store_cached_thread(path, after_fp, thread)
+        else:
+            _drop_cached_thread(path)
         return thread, None
     except Exception as exc:
         _drop_cached_thread(path)

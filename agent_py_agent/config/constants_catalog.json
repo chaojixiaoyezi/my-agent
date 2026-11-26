@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1909,
+  "count": 1929,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3644,6 +3644,14 @@
       "description": "协作单文件进程内缓存的最大条目数。"
     },
     {
+      "name": "BOUNDED_BYTE_CACHE_DEFAULT_SHARDS_COUNT",
+      "file": "agent_py_agent/agent/common/bounded_byte_cache.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "分片字节预算缓存的默认分片数量（2 的幂，用于降低多核锁竞争）。"
+    },
+    {
       "name": "CACHE_TRUST_AGE_SECONDS",
       "file": "agent_py_agent/agent/common/cache_freshness.py",
       "value": 2.0,
@@ -5652,12 +5660,60 @@
       "description": "进度汇报策略对象进程内缓存的最大条目数。"
     },
     {
+      "name": "_TASK_LINK_CACHE_BUDGET_PERCENT",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 20,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "任务关联索引缓存占进程受限缓存总预算的百分比。"
+    },
+    {
+      "name": "_TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 256,
+      "unit": "字节",
+      "category": "其它",
+      "description": "任务关联单条缓存项的固定开销估算（字节）。"
+    },
+    {
+      "name": "_TASK_LINK_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 268435456,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "任务关联索引缓存的字节预算上限（256 MiB）。"
+    },
+    {
       "name": "_TASK_LINK_CACHE_MAX_ENTRIES_COUNT",
       "file": "agent_py_agent/agent/conversation/store_tasks.py",
       "value": 32768,
       "unit": "个",
       "category": "上限预算",
       "description": "任务关联索引进程内缓存的最大条目数。"
+    },
+    {
+      "name": "_TASK_LINK_CACHE_MAX_ENTRY_BYTES",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单条任务关联允许进入缓存的最大估算字节数（256 KiB）。"
+    },
+    {
+      "name": "_TASK_LINK_CACHE_MIN_BYTES",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "其它",
+      "description": "任务关联索引缓存的字节预算下限（16 MiB）。"
+    },
+    {
+      "name": "_TASK_LINK_CACHE_SHARDS_COUNT",
+      "file": "agent_py_agent/agent/conversation/store_tasks.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "任务关联索引缓存的分片数量（2 的幂，用于降低多核锁竞争）。"
     },
     {
       "name": "_BINDING_LOOKUP_CACHE_MAX_ENTRIES",
@@ -5684,6 +5740,22 @@
       "description": "会话线程元数据进程内缓存允许占用的总字节数上限。"
     },
     {
+      "name": "_THREAD_RECORD_CACHE_BUDGET_PERCENT",
+      "file": "agent_py_agent/agent/conversation/store_threads.py",
+      "value": 30,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "会话线程元数据缓存占进程受限缓存总预算的百分比。"
+    },
+    {
+      "name": "_THREAD_RECORD_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/store_threads.py",
+      "value": 536870912,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "会话线程元数据缓存动态派生字节预算的封顶上限（512 MiB）。"
+    },
+    {
       "name": "_THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT",
       "file": "agent_py_agent/agent/conversation/store_threads.py",
       "value": 16384,
@@ -5698,6 +5770,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条会话线程元数据允许进入缓存的最大字节数。"
+    },
+    {
+      "name": "_THREAD_RECORD_CACHE_SHARDS_COUNT",
+      "file": "agent_py_agent/agent/conversation/store_threads.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "会话线程元数据缓存的分片数量（2 的幂，用于降低多核锁竞争）。"
     },
     {
       "name": "_THREAD_RECORD_CACHE_TOTAL_BYTES",
@@ -13652,12 +13732,92 @@
       "description": "函数用途: 让出执行权的行间隔。"
     },
     {
+      "name": "_INDEX_WRITE_CACHE_BUDGET_PERCENT",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 15,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "索引写入去重指纹缓存占进程受限缓存总预算的百分比。"
+    },
+    {
       "name": "_INDEX_WRITE_CACHE_CAPACITY_COUNT",
       "file": "agent_py_agent/agent/user_space/home_indexes.py",
       "value": 50000,
       "unit": "个",
       "category": "其它",
       "description": "实体指纹和文件代次各自有界；缓存逐出只会多写一条投影，不影响原件。"
+    },
+    {
+      "name": "_INDEX_WRITE_CACHE_ENTRY_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 128,
+      "unit": "字节",
+      "category": "其它",
+      "description": "索引写入去重指纹单条缓存项的固定开销估算（字节）。"
+    },
+    {
+      "name": "_INDEX_WRITE_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 201326592,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "索引写入去重指纹缓存的字节预算上限（192 MiB）。"
+    },
+    {
+      "name": "_INDEX_WRITE_CACHE_MIN_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 12582912,
+      "unit": "字节",
+      "category": "其它",
+      "description": "索引写入去重指纹缓存的字节预算下限（12 MiB）。"
+    },
+    {
+      "name": "_INDEX_WRITE_CACHE_SHARDS_COUNT",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "索引写入去重指纹缓存的分片数量（2 的幂，用于降低多核锁竞争）。"
+    },
+    {
+      "name": "_INDEX_WRITE_FILES_BUDGET_PERCENT",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 5,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "索引文件代次缓存占进程受限缓存总预算的百分比。"
+    },
+    {
+      "name": "_INDEX_WRITE_FILES_ENTRY_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 128,
+      "unit": "字节",
+      "category": "其它",
+      "description": "索引文件代次单条缓存项的固定开销估算（字节）。"
+    },
+    {
+      "name": "_INDEX_WRITE_FILES_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "索引文件代次缓存的字节预算上限（64 MiB）。"
+    },
+    {
+      "name": "_INDEX_WRITE_FILES_MIN_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": "索引文件代次缓存的字节预算下限（4 MiB）。"
+    },
+    {
+      "name": "_INDEX_WRITE_FILES_SHARDS_COUNT",
+      "file": "agent_py_agent/agent/user_space/home_indexes.py",
+      "value": 8,
+      "unit": "个",
+      "category": "其它",
+      "description": "索引文件代次缓存的分片数量（2 的幂）。"
     },
     {
       "name": "_MAX_BINDING_BYTES",

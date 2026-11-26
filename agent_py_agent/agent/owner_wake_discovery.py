@@ -56,6 +56,8 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 from typing import Any
 
+from .common.bounded_byte_cache import ShardedByteBudgetCache
+from .common.capacity_profile import derived_cache_budget_bytes
 from .common.nofollow_fs import read_text_beneath
 from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy, WakeSignal
 from .conversation.task_state import conversation_task_link_is_terminal
@@ -1782,9 +1784,30 @@ def _subagent_run_has_wake_fact(
     return str(payload.get("thread_id") or payload.get("conversation_thread_id") or "") if include_thread else True
 
 
+# 任务状态指纹缓存的最大条目数上限。
 _TASK_STATUS_CACHE_MAX_ENTRIES_COUNT = 131072
-_TASK_STATUS_CACHE_LOCK = threading.Lock()
-_TASK_STATUS_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], str, str]] = OrderedDict()
+# 任务状态指纹缓存的分片数量（2 的幂，用于降低多核锁竞争）。
+_TASK_STATUS_CACHE_SHARDS_COUNT = 16
+# 任务状态指纹缓存占进程受限缓存总预算的百分比。
+_TASK_STATUS_CACHE_BUDGET_PERCENT = 20
+# 任务状态指纹缓存的字节预算下限（16 MiB）。
+_TASK_STATUS_CACHE_MIN_BYTES = 16 * 1024 * 1024
+# 任务状态指纹缓存的字节预算上限（256 MiB）。
+_TASK_STATUS_CACHE_MAX_BYTES = 256 * 1024 * 1024
+# 任务状态指纹单条缓存项的固定开销估算（字节）。
+_TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES = 128
+# 兼容保留的任务状态缓存可重入锁（供外部调试或既有锁序调用方使用）。
+_TASK_STATUS_CACHE_LOCK = threading.RLock()
+_TASK_STATUS_CACHE = ShardedByteBudgetCache(
+    "task_status",
+    shard_count=_TASK_STATUS_CACHE_SHARDS_COUNT,
+    max_entries=lambda: _TASK_STATUS_CACHE_MAX_ENTRIES_COUNT,
+    max_bytes=lambda: derived_cache_budget_bytes(
+        _TASK_STATUS_CACHE_BUDGET_PERCENT / 100.0,
+        floor_bytes=_TASK_STATUS_CACHE_MIN_BYTES,
+        ceiling_bytes=_TASK_STATUS_CACHE_MAX_BYTES,
+    ),
+)
 
 # 历史状态只复用60秒，任意手动原地改写不会永久隐形；原子链接替换由目录fp立即失效。
 _HISTORY_REVERIFY_SECONDS = 60.0
@@ -1857,10 +1880,9 @@ def _directory_record(path: Path, mode: str) -> tuple[Any, ...]:
     if mode == "flat":
         return fp, None
     fields = _read_cached_task_status_fields(path, stat_result=st)
-    with _TASK_STATUS_CACHE_LOCK:
-        cached = _TASK_STATUS_CACHE.get(str(path))
-        if cached is None or cached[0] != fp or cached[1:] != fields:
-            return None, fields
+    cached = _TASK_STATUS_CACHE.get(str(path))
+    if cached is None or cached[0] != fp or cached[1:] != fields:
+        return None, fields
     return fp, fields
 
 
@@ -1957,11 +1979,9 @@ def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[st
         return None
     before_fp = (before_st.st_ino, before_st.st_size, before_st.st_mtime_ns, before_st.st_ctime_ns)
     key = str(path)
-    with _TASK_STATUS_CACHE_LOCK:
-        cached = _TASK_STATUS_CACHE.get(key)
-        if cached is not None and cached[0] == before_fp:
-            _TASK_STATUS_CACHE.move_to_end(key)
-            return cached[1], cached[2]
+    cached = _TASK_STATUS_CACHE.get(key)
+    if cached is not None and cached[0] == before_fp:
+        return cached[1], cached[2]
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -1977,11 +1997,13 @@ def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[st
     if after_st is not None:
         after_fp = (after_st.st_ino, after_st.st_size, after_st.st_mtime_ns, after_st.st_ctime_ns)
         if after_fp == before_fp:
-            with _TASK_STATUS_CACHE_LOCK:
-                _TASK_STATUS_CACHE[key] = (after_fp, task_id, status)
-                _TASK_STATUS_CACHE.move_to_end(key)
-                while len(_TASK_STATUS_CACHE) > _TASK_STATUS_CACHE_MAX_ENTRIES_COUNT:
-                    _TASK_STATUS_CACHE.popitem(last=False)
+            entry_bytes = (
+                len(key)
+                + len(task_id)
+                + len(status)
+                + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES
+            )
+            _TASK_STATUS_CACHE.put(key, (after_fp, task_id, status), size_bytes=entry_bytes)
     return task_id, status
 
 

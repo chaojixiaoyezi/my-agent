@@ -13,13 +13,14 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     locked_json_path,
@@ -36,9 +37,50 @@ from .owner_resolver import OwnerHomeResult
 
 # 实体指纹和文件代次各自有界；缓存逐出只会多写一条投影，不影响原件。
 _INDEX_WRITE_CACHE_CAPACITY_COUNT = 50_000
-_INDEX_WRITE_CACHE: OrderedDict[tuple[str, ...], tuple[object, str]] = OrderedDict()
-_INDEX_WRITE_FILES: OrderedDict[str, tuple[tuple[int, ...] | None, object]] = OrderedDict()
-_INDEX_WRITE_LOCK = threading.Lock()
+# 索引写入去重指纹缓存的分片数量（2 的幂，用于降低多核锁竞争）。
+_INDEX_WRITE_CACHE_SHARDS_COUNT = 16
+# 索引写入去重指纹缓存占进程受限缓存总预算的百分比。
+_INDEX_WRITE_CACHE_BUDGET_PERCENT = 15
+# 索引写入去重指纹缓存的字节预算下限（12 MiB）。
+_INDEX_WRITE_CACHE_MIN_BYTES = 12 * 1024 * 1024
+# 索引写入去重指纹缓存的字节预算上限（192 MiB）。
+_INDEX_WRITE_CACHE_MAX_BYTES = 192 * 1024 * 1024
+# 索引写入去重指纹单条缓存项的固定开销估算（字节）。
+_INDEX_WRITE_CACHE_ENTRY_OVERHEAD_BYTES = 128
+# 索引文件代次缓存的分片数量（2 的幂）。
+_INDEX_WRITE_FILES_SHARDS_COUNT = 8
+# 索引文件代次缓存占进程受限缓存总预算的百分比。
+_INDEX_WRITE_FILES_BUDGET_PERCENT = 5
+# 索引文件代次缓存的字节预算下限（4 MiB）。
+_INDEX_WRITE_FILES_MIN_BYTES = 4 * 1024 * 1024
+# 索引文件代次缓存的字节预算上限（64 MiB）。
+_INDEX_WRITE_FILES_MAX_BYTES = 64 * 1024 * 1024
+# 索引文件代次单条缓存项的固定开销估算（字节）。
+_INDEX_WRITE_FILES_ENTRY_OVERHEAD_BYTES = 128
+# 紧凑字符串缓存键中路径与实体主键字段之间的分隔符。
+_INDEX_CACHE_KEY_SEP = "\x1f"
+_INDEX_WRITE_CACHE = ShardedByteBudgetCache(
+    "owner_index_writes",
+    shard_count=_INDEX_WRITE_CACHE_SHARDS_COUNT,
+    max_entries=lambda: _INDEX_WRITE_CACHE_CAPACITY_COUNT,
+    max_bytes=lambda: derived_cache_budget_bytes(
+        _INDEX_WRITE_CACHE_BUDGET_PERCENT / 100.0,
+        floor_bytes=_INDEX_WRITE_CACHE_MIN_BYTES,
+        ceiling_bytes=_INDEX_WRITE_CACHE_MAX_BYTES,
+    ),
+)
+_INDEX_WRITE_FILES = ShardedByteBudgetCache(
+    "owner_index_files",
+    shard_count=_INDEX_WRITE_FILES_SHARDS_COUNT,
+    max_entries=lambda: _INDEX_WRITE_CACHE_CAPACITY_COUNT,
+    max_bytes=lambda: derived_cache_budget_bytes(
+        _INDEX_WRITE_FILES_BUDGET_PERCENT / 100.0,
+        floor_bytes=_INDEX_WRITE_FILES_MIN_BYTES,
+        ceiling_bytes=_INDEX_WRITE_FILES_MAX_BYTES,
+    ),
+)
+# 兼容保留的索引写缓存可重入锁（分片缓存热路径直接持分片短锁）。
+_INDEX_WRITE_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -479,6 +521,7 @@ def _append_changed_index_record(
     key_fields: tuple[str, ...],
 ) -> bool:
     cache_key = _index_cache_key(path, payload, key_fields)
+    file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
     fingerprint = _index_fingerprint(payload)
     if _index_record_cached(cache_key, fingerprint):
         return False
@@ -487,24 +530,22 @@ def _append_changed_index_record(
         # 等待期间同路径可能已追加相同记录，或被其它进程替换。
         if _index_record_cached(cache_key, fingerprint):
             return False
-        generation = _index_file_generation(cache_key[0])
+        generation = _index_file_generation(file_key)
         append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
-        stamp = _index_file_stamp(cache_key[0])
-        with _INDEX_WRITE_LOCK:
-            _remember_index_generation(cache_key[0], stamp, generation)
-            _remember_index_fingerprint(cache_key, fingerprint, generation)
+        stamp = _index_file_stamp(file_key)
+        _remember_index_fingerprint(cache_key, fingerprint, generation)
+        _remember_index_generation(file_key, stamp, generation)
     return True
 
 
-def _index_record_cached(cache_key: tuple[str, ...], fingerprint: str) -> bool:
-    stamp = _index_file_stamp(cache_key[0])
-    with _INDEX_WRITE_LOCK:
-        generation = _INDEX_WRITE_FILES.get(cache_key[0])
-        cached = _INDEX_WRITE_CACHE.get(cache_key)
-        if generation is None or generation[0] != stamp or cached != (generation[1], fingerprint):
-            return False
-        _INDEX_WRITE_CACHE.move_to_end(cache_key)
-        return True
+def _index_record_cached(cache_key: str, fingerprint: str) -> bool:
+    file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
+    stamp = _index_file_stamp(file_key)
+    generation = _INDEX_WRITE_FILES.get(file_key)
+    if generation is None or generation[0] != stamp:
+        return False
+    cached = _INDEX_WRITE_CACHE.get(cache_key)
+    return cached == (generation[1], fingerprint)
 
 # LLM: A rebuild is a projection compaction, not an event append. Each file is
 # replaced atomically under the same sidecar lock used by appenders, then the
@@ -567,25 +608,34 @@ def replace_home_index_snapshots(
             generation = object()
             for start in range(0, len(records), 128):
                 fingerprints = [
-                    ((key, *(str(record.get(field) or "") for field in key_fields)), _index_fingerprint(record))
+                    (_format_index_cache_key(key, record, key_fields), _index_fingerprint(record))
                     for record in records[start:start + 128]
                 ]
-                with _INDEX_WRITE_LOCK:
-                    for cache_key, fingerprint in fingerprints:
-                        _remember_index_fingerprint(cache_key, fingerprint, generation)
-            with _INDEX_WRITE_LOCK:
-                _remember_index_generation(key, stamp, generation)
+                for cache_key, fingerprint in fingerprints:
+                    _remember_index_fingerprint(cache_key, fingerprint, generation)
+            _remember_index_generation(key, stamp, generation)
+
+
+# 函数用途: 用已解析的索引文件路径与实体主键字段拼装紧凑字符串缓存键。
+def _format_index_cache_key(
+    resolved_path: str,
+    payload: dict[str, Any],
+    key_fields: tuple[str, ...],
+) -> str:
+    return _INDEX_CACHE_KEY_SEP.join(
+        (resolved_path, *(str(payload.get(field) or "") for field in key_fields))
+    )
 
 
 # LLM: Cache identity includes the resolved projection path and the schema's
 # structured key fields so unrelated homes or entity kinds can never collide.
-# 函数用途: 为一条索引实体生成进程内去重键。
+# 函数用途: 为一条索引实体生成进程内紧凑字符串去重键。
 def _index_cache_key(
     path: Path,
     payload: dict[str, Any],
     key_fields: tuple[str, ...],
-) -> tuple[str, ...]:
-    return (str(path.resolve()), *(str(payload.get(field) or "") for field in key_fields))
+) -> str:
+    return _format_index_cache_key(str(path.resolve()), payload, key_fields)
 
 
 # LLM: The semantic fingerprint intentionally ignores updated_at; otherwise an
@@ -600,19 +650,15 @@ def _index_fingerprint(payload: dict[str, Any]) -> str:
 # cause one harmless extra append, never loss of canonical task data.
 # 函数用途: 记住最近写入指纹，并限制去重缓存的内存占用。
 def _remember_index_fingerprint(
-    cache_key: tuple[str, ...], fingerprint: str, generation: object,
+    cache_key: str, fingerprint: str, generation: object,
 ) -> None:
-    _INDEX_WRITE_CACHE[cache_key] = (generation, fingerprint)
-    _INDEX_WRITE_CACHE.move_to_end(cache_key)
-    while len(_INDEX_WRITE_CACHE) > _INDEX_WRITE_CACHE_CAPACITY_COUNT:
-        _INDEX_WRITE_CACHE.popitem(last=False)
+    size_bytes = len(cache_key) + len(fingerprint) + _INDEX_WRITE_CACHE_ENTRY_OVERHEAD_BYTES
+    _INDEX_WRITE_CACHE.put(cache_key, (generation, fingerprint), size_bytes=size_bytes)
 
 
 def _remember_index_generation(path: str, stamp: tuple[int, ...] | None, generation: object) -> None:
-    _INDEX_WRITE_FILES[path] = (stamp, generation)
-    _INDEX_WRITE_FILES.move_to_end(path)
-    while len(_INDEX_WRITE_FILES) > _INDEX_WRITE_CACHE_CAPACITY_COUNT:
-        _INDEX_WRITE_FILES.popitem(last=False)
+    size_bytes = len(path) + _INDEX_WRITE_FILES_ENTRY_OVERHEAD_BYTES
+    _INDEX_WRITE_FILES.put(path, (stamp, generation), size_bytes=size_bytes)
 
 def _index_file_stamp(path: str) -> tuple[int, ...] | None:
     try:
@@ -625,9 +671,8 @@ def _index_file_stamp(path: str) -> tuple[int, ...] | None:
 def _index_file_generation(path: str) -> object:
     """外部替换/改写使整份投影换代；旧实体通过代次比较失效，不扫描全局缓存。"""
     stamp = _index_file_stamp(path)
-    with _INDEX_WRITE_LOCK:
-        cached = _INDEX_WRITE_FILES.get(path)
-        return cached[1] if cached is not None and cached[0] == stamp else object()
+    cached = _INDEX_WRITE_FILES.get(path)
+    return cached[1] if cached is not None and cached[0] == stamp else object()
 
 
 def latest_owner_refs(home: MyAgentHomePaths, *, limit: int = 20) -> list[dict[str, Any]]:

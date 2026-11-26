@@ -9,7 +9,6 @@ import logging
 import os
 import threading
 import uuid
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
@@ -17,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import jsonl_lines, locked_json_path, write_private_text_file_atomic
 from ..gateway_parts.io import (
     locked_file_transition,
@@ -130,8 +131,31 @@ def _thread_without_task(
 
 # 任务关联索引进程内缓存的最大条目数。
 _TASK_LINK_CACHE_MAX_ENTRIES_COUNT = 32768
-_TASK_LINK_CACHE_LOCK = threading.Lock()
-_TASK_LINK_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], ThreadTaskLink]] = OrderedDict()
+# 任务关联索引缓存的分片数量（2 的幂，用于降低多核锁竞争）。
+_TASK_LINK_CACHE_SHARDS_COUNT = 16
+# 任务关联索引缓存占进程受限缓存总预算的百分比。
+_TASK_LINK_CACHE_BUDGET_PERCENT = 20
+# 任务关联索引缓存的字节预算下限（16 MiB）。
+_TASK_LINK_CACHE_MIN_BYTES = 16 * 1024 * 1024
+# 任务关联索引缓存的字节预算上限（256 MiB）。
+_TASK_LINK_CACHE_MAX_BYTES = 256 * 1024 * 1024
+# 单条任务关联允许进入缓存的最大估算字节数（256 KiB）。
+_TASK_LINK_CACHE_MAX_ENTRY_BYTES = 256 * 1024
+# 任务关联单条缓存项的固定开销估算（字节）。
+_TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES = 256
+# 兼容保留的任务关联缓存可重入锁（外部按 模块锁 -> 分片锁 顺序失效旧条目）。
+_TASK_LINK_CACHE_LOCK = threading.RLock()
+_TASK_LINK_CACHE = ShardedByteBudgetCache(
+    "task_links",
+    shard_count=_TASK_LINK_CACHE_SHARDS_COUNT,
+    max_entries=lambda: _TASK_LINK_CACHE_MAX_ENTRIES_COUNT,
+    max_bytes=lambda: derived_cache_budget_bytes(
+        _TASK_LINK_CACHE_BUDGET_PERCENT / 100.0,
+        floor_bytes=_TASK_LINK_CACHE_MIN_BYTES,
+        ceiling_bytes=_TASK_LINK_CACHE_MAX_BYTES,
+    ),
+    max_entry_bytes=lambda: _TASK_LINK_CACHE_MAX_ENTRY_BYTES,
+)
 
 
 # LLM: ThreadTaskLink虽为frozen dataclass，但内部字典/绑定元组仍可变；缓存读写边界必须隔离可变容器，防止调用方原地修改污染后续读取。
@@ -189,14 +213,21 @@ def _read_task_link(
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
     before_fp = _file_fingerprint(resolved_path)
+    cache = _TASK_LINK_CACHE
     if before_fp is not None:
-        with _TASK_LINK_CACHE_LOCK:
-            cached = _TASK_LINK_CACHE.get(key)
+        if isinstance(cache, ShardedByteBudgetCache):
+            cached = cache.get(key)
             if cached is not None and cached[0] == before_fp and cached[1].task_id == task_id:
-                _TASK_LINK_CACHE.move_to_end(key)
-                cached_link = cached[1]
-        if cached is not None and cached[0] == before_fp and cached[1].task_id == task_id:
-            return _clone_cached_task_link(cached_link), None
+                return _clone_cached_task_link(cached[1]), None
+        else:
+            cached_link = None
+            with _TASK_LINK_CACHE_LOCK:
+                cached = cache.get(key)
+                if cached is not None and cached[0] == before_fp and cached[1].task_id == task_id:
+                    cache.move_to_end(key)
+                    cached_link = cached[1]
+            if cached_link is not None:
+                return _clone_cached_task_link(cached_link), None
     try:
         payload = json.loads(resolved_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
@@ -206,12 +237,20 @@ def _read_task_link(
             raise ValueError("conversation task link identity does not match requested task")
         after_fp = _file_fingerprint(resolved_path)
         if before_fp is not None and after_fp == before_fp:
-            snapshot = _clone_cached_task_link(link)
-            with _TASK_LINK_CACHE_LOCK:
-                _TASK_LINK_CACHE[key] = (after_fp, snapshot)
-                _TASK_LINK_CACHE.move_to_end(key)
-                while len(_TASK_LINK_CACHE) > _TASK_LINK_CACHE_MAX_ENTRIES_COUNT:
-                    _TASK_LINK_CACHE.popitem(last=False)
+            if isinstance(cache, ShardedByteBudgetCache):
+                entry_bytes = after_fp[1] + len(key) + _TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES
+                if _TASK_LINK_CACHE_MAX_ENTRY_BYTES > 0 and entry_bytes > _TASK_LINK_CACHE_MAX_ENTRY_BYTES:
+                    cache.put(key, (after_fp, link), size_bytes=entry_bytes)
+                else:
+                    snapshot = _clone_cached_task_link(link)
+                    cache.put(key, (after_fp, snapshot), size_bytes=entry_bytes)
+            else:
+                snapshot = _clone_cached_task_link(link)
+                with _TASK_LINK_CACHE_LOCK:
+                    cache[key] = (after_fp, snapshot)
+                    cache.move_to_end(key)
+                    while len(cache) > _TASK_LINK_CACHE_MAX_ENTRIES_COUNT:
+                        cache.popitem(last=False)
         return link, None
     except Exception as exc:
         report = runtime_error_report(exc, context=context)
