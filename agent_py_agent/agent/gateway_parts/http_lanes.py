@@ -13,6 +13,7 @@ from heapq import heapify, heappop, heappush
 from itertools import count
 
 from ..common.capacity_profile import derived_at_least
+from ..common.owner_fair_share import ContentionFairShare
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.lifo_work_queue import CancellableWorkQueue as _CancellableWorkQueue
 from ..observability import health_metrics
@@ -742,6 +743,8 @@ class _DeferredHTTPResponses:
         self.server = server
         self.capacity = server.max_outstanding_requests
         self.owner_capacity = max(1, self.capacity * 3 // 4)
+        # S5-8：无竞争时 owner 可借到 owner_capacity（75%）；有饥饿 owner 时已达保障份额的 owner 不再新增停泊。
+        self._fair = ContentionFairShare(self.capacity)
         self.resume_capacity = max(1, server.max_request_workers // 4)
         self._lock = threading.Lock()
         self._startup_lock = threading.Lock()
@@ -886,14 +889,21 @@ class _DeferredHTTPResponses:
         return inbox
 
     # LLM: 容量与 owner 上限语义不变；带事件中心的响应额外确保桥线程存在。
+    #   S5-8（D-9）：池满拒绝把低于保障份额的 owner 记为饥饿；之后已达保障份额的 owner 在空闲名额不多于其他饥饿 owner
+    #   数时新停泊被拒（同一 503 GATEWAY_HTTP_PARK_LIMIT），一个长轮询周期内让出名额。已停泊的连接从不被踢。
     # 函数用途: 为一次停泊预留总量与 owner 名额。
     def reserve(self, response):
         if self.server._closing.is_set():
             return False
         self._ensure_thread(hub=getattr(response, 'hub', None) is not None)
+        now = time.monotonic()
         with self._lock:
             count = self._owners.get(response.owner_id, 0)
             if self._closing or count >= self.owner_capacity or self._total >= self.capacity:
+                if not self._closing and self._total >= self.capacity:
+                    self._fair.note_full(response.owner_id, count, len(self._owners), now)
+                return False
+            if not self._fair.admit(response.owner_id, count, self._total, len(self._owners), now):
                 return False
             self._owners[response.owner_id] = count + 1
             self._total += 1

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1882,
+  "count": 1883,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3722,6 +3722,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "不透明 ID 的最大字符数；超长视为非法输入直接拒绝，避免把超长串当身份。"
+    },
+    {
+      "name": "OWNER_STARVED_HOLD_SECONDS",
+      "file": "agent_py_agent/agent/common/owner_fair_share.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "低于保障份额却因池满被拒的 owner 保持“饥饿”的秒数：覆盖一个通知长轮询最长周期（25 s）与客户端重连退避。"
     },
     {
       "name": "_DARWIN_OPEN_MAX_FILES",
