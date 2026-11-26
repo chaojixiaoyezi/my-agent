@@ -258,6 +258,14 @@ class RecoveryPendingIndex:
         current = int(self._get(db, key, "0") or "0")
         self._set(db, key, max(0, current + delta))
 
+    # LLM: T5A-05：与行状态变化同一事务递增本类进展计数（meta 的 progress_<kind>），O(1)，不改表结构与 schema 版本。
+    #   只在本类待核状态真的变了时调用：新版本登记（写前登记、审计发现新指纹）、确认或删除一条非已结行、唤醒一条
+    #   非待核行、隔离一条待核行；重复确认、重复唤醒与审计轮转都不算。
+    # 函数用途: 记下本类恢复投影的一次持久进展。
+    def _note_progress(self, db, kind: str) -> None:
+        key = f"progress_{kind}"
+        self._set(db, key, int(self._get(db, key, "0") or "0") + 1)
+
     # LLM: 序号在同一跨进程投影事务内增长，旧tick不能确认更晚的canonical变化。
     # 函数用途: 取得一个耐久单调变更序号。
     def _next(self, db) -> int:
@@ -282,6 +290,7 @@ class RecoveryPendingIndex:
         version = self._next(db)
         db.execute("INSERT INTO entries VALUES (?,?,?,1,'') ON CONFLICT(kind,request_id) "
                    "DO UPDATE SET version=excluded.version,pending=1", (kind, request_id, version))
+        self._note_progress(db, kind)
         return version
 
     # LLM: 审计观察只唤醒变化行；相同stat不能反复制造新版本而饿死原恢复页。
@@ -298,6 +307,7 @@ class RecoveryPendingIndex:
         db.execute("INSERT INTO entries VALUES (?,?,?,1,?) ON CONFLICT(kind,request_id) "
                    "DO UPDATE SET version=excluded.version,pending=1,stamp=excluded.stamp",
                    (kind, request_id, version, stamp))
+        self._note_progress(db, kind)
         return version, 1
 
     def _refresh_position(self, db, kind):
@@ -422,6 +432,8 @@ class RecoveryPendingIndex:
                                 (stamp, kind, key, version))
             if result.rowcount == 1 and row is not None and row[0] == 2:
                 self._adjust_quarantined_count(db, kind, -1)
+            if result.rowcount == 1 and row is not None and row[0] != 0:
+                self._note_progress(db, kind)
             return result.rowcount == 1
 
     # LLM: 仅用于原路径锁内已确认不存在的松散规范文件，不删除任何历史或封存账；新版本CAS不匹配则保留。
@@ -435,6 +447,8 @@ class RecoveryPendingIndex:
                                 (kind, key, version))
             if result.rowcount == 1 and row is not None and row[0] == 2:
                 self._adjust_quarantined_count(db, kind, -1)
+            if result.rowcount == 1 and row is not None and row[0] != 0:
+                self._note_progress(db, kind)
 
     # LLM: 标记/答复损坏只唤醒已知键；不构造终态、不发业务IO、不清其它待办。
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
@@ -447,6 +461,8 @@ class RecoveryPendingIndex:
                                 (kind, key, version))
             if result.rowcount == 1 and row is not None and row[0] == 2:
                 self._adjust_quarantined_count(db, kind, -1)
+            if result.rowcount == 1 and row is not None and row[0] != 1:
+                self._note_progress(db, kind)
 
     # LLM: 隔离只更新本页领取版本且仍待核的记录；同一事务维护O(1)隔离计数，不升schema版以保回滚兼容。
     # 函数用途: CAS把连续确定性坏账的待核项移出活跃页，等待文件指纹变化后再唤醒。
@@ -463,6 +479,7 @@ class RecoveryPendingIndex:
             )
             if result.rowcount == 1:
                 self._adjust_quarantined_count(db, kind, 1)
+                self._note_progress(db, kind)
                 return True
             return False
 
@@ -510,25 +527,17 @@ class RecoveryPendingIndex:
         with self._read_connection() as db:
             return self._caught_up(db, kind) and self._get(db, f"directory_{kind}") == stamp
 
-    # LLM: S4-5f：只读快照，不登记、不改游标。签名 = 全局变更序号 + 本类全部非零 pending 行（键、版本、pending 值）的摘要：
-    #   任何写前登记/审计发现（序号变）、确认（行离开）、唤醒或隔离（pending 值变）都会改变签名；审计轮转位置不算进展。
+    # LLM: S4-5f：只读快照，不登记、不改游标。T5A-05：签名 = 本类进展计数（_note_progress 在写前登记、审计发现、确认、
+    #   唤醒、隔离、删除的同一事务里递增），只读 meta 一行，O(1)：不再按 pending!=0 扫全表（部分索引只覆盖 pending=1，
+    #   pending=0 的历史行可留 365 天）、不再对全部积压做摘要，也不随另一类（回执）的登记变化。审计轮转不算进展。
+    #   计数随库重建从 0 重来，签名同时带库文件身份，重建后不会恰好等于重建前的签名。
     #   读失败（库缺失、忙、版本不符）原样抛出，由调用方按“有活”处理。
     # 函数用途: 返回本类恢复投影的进展签名，供维护车道判断一步是否有任何持久进展。
-    def progress_signature(self, kind: str) -> tuple[str, int, str]:
+    def progress_signature(self, kind: str) -> tuple[tuple[int, int] | None, int]:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
-        import hashlib
-
-        digest = hashlib.blake2b(digest_size=16)
-        count = 0
         with self._read_connection() as db:
-            sequence = self._get(db, "sequence", "0")
-            for key, version, pending in db.execute(
-                    "SELECT request_id,version,pending FROM entries WHERE kind=? AND pending!=0 ORDER BY request_id",
-                    (kind,)):
-                digest.update(f"{key}\0{version}\0{pending}\n".encode("utf-8", "surrogatepass"))
-                count += 1
-        return sequence, count, digest.hexdigest()
+            return _regular_identity(self.path), int(self._get(db, f"progress_{kind}", "0") or "0")
 
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
