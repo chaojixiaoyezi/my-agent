@@ -192,17 +192,35 @@ def _resolve_runner_concurrency(value: object, job_count: int) -> int:
     return job_count if limit == 0 else min(limit, job_count)
 
 
-# LLM: 只解析数值，不看任务；非法值一律回到默认 8，不能把乱填解释成“不限制”。
+# LLM: 无活跃容量画像（CLI、单测或忽略画像上下文）时回退默认 8；
+#   Gateway 容量画像活跃时按 derived_subprocess_concurrency 派生：内存受限宿主（bound=="memory" 且派生值小于 8）
+#   按 min(C, floor(0.4*M/rss_p95)) 收窄，其余场景按默认 8 为下限随宿主核数放大。
+# 函数用途: 计算 runner_concurrency=auto 在当前进程下生效的并发上限。
+def _auto_runner_concurrency_count() -> int:
+    from ...common import capacity_profile
+
+    profile = capacity_profile._active_profile()
+    if profile is None:
+        return _DEFAULT_RUNNER_CONCURRENCY_COUNT
+    entry = (profile.get("derived") or {}).get("subprocess_concurrency")
+    if isinstance(entry, dict) and type(entry.get("value")) is int:
+        if entry.get("bound") == "memory" and entry["value"] < _DEFAULT_RUNNER_CONCURRENCY_COUNT:
+            return capacity_profile.derived_subprocess_concurrency(floor=1)
+    return capacity_profile.derived_subprocess_concurrency(floor=_DEFAULT_RUNNER_CONCURRENCY_COUNT)
+
+
+# LLM: 只解析数值，不看任务；auto/空/非法值按 _auto_runner_concurrency_count（无画像为 8，Gateway 画像随容量派生），
+#   显式 0 保持不限制、显式正整数保持原值，不能把乱填解释成“不限制”。
 # 函数用途: 把 runner_concurrency 的配置值换成并发上限，0 表示不限制。
 def _runner_concurrency_setting(value: object) -> int:
     text = "" if value is None or isinstance(value, bool) else str(value).strip().lower()
     if text in {"", "auto"}:
-        return _DEFAULT_RUNNER_CONCURRENCY_COUNT
+        return _auto_runner_concurrency_count()
     try:
         parsed = int(text)
     except ValueError:
-        return _DEFAULT_RUNNER_CONCURRENCY_COUNT
-    return parsed if parsed >= 0 else _DEFAULT_RUNNER_CONCURRENCY_COUNT
+        return _auto_runner_concurrency_count()
+    return parsed if parsed >= 0 else _auto_runner_concurrency_count()
 
 
 # LLM: 无工作时为零，auto、空串或转换失败时允许本批全部；其他数值夹在零与任务数之间，不实际启动工作。

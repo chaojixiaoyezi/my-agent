@@ -139,11 +139,15 @@ def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[Su
             future_to_job[future] = (run_id, before, retry_reason)
 
         completed: dict[str, tuple[SubAgentRunnerResult, Any]] = {}
-        for future in as_completed(future_to_job):
-            run_id, before, retry_reason = future_to_job[future]
-            result = _collect_runner_future_result(params, future, run_id)
-            after = params.agent.subagents.load(run_id)
-            completed[run_id] = (result, after)
+        try:
+            for future in as_completed(tuple(future_to_job)):
+                run_id, _before, _retry_reason = future_to_job.pop(future)
+                result = _collect_runner_future_result(params, future, run_id)
+                after = params.agent.subagents.load(run_id)
+                completed[run_id] = (result, after)
+                del future, _before
+        finally:
+            future_to_job.clear()
 
     return completed
 

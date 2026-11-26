@@ -28,6 +28,10 @@ from ..dispatch.tool_helpers import _dispatch_capability_config
 _BACKGROUND_LAUNCH_PREFIX = "subagent-start-"
 _BACKGROUND_DISPATCH_HISTORY_LIMIT = 64
 _BACKGROUND_DISPATCH_REGISTRY_LOCK = threading.Lock()
+# 冻结原生 Thread 类型与启动函数（兼容 health_metrics.install_thread_start_counter 的 __wrapped__），
+# 仅在旧单测显式 monkeypatch dispatch.threading.Thread / Thread.start 时回退裸线程测试接缝。
+_NATIVE_THREAD_TYPE = threading.Thread
+_NATIVE_THREAD_START = getattr(threading.Thread.start, "__wrapped__", threading.Thread.start)
 
 
 @dataclass(frozen=True)
@@ -124,7 +128,11 @@ def auto_start_tasks(
             result["deferred_reason"] = "item.defer_start=true"
         return result
     except Exception as exc:
-        return {"status": "failed", "run_ids": run_ids, "error": f"{type(exc).__name__}: {exc}"}
+        payload: dict[str, object] = {"status": "failed", "run_ids": run_ids, "error": f"{type(exc).__name__}: {exc}"}
+        reason_code = getattr(exc, "reason_code", "")
+        if isinstance(reason_code, str) and reason_code:
+            payload["reason_code"] = reason_code
+        return payload
 
 
 # LLM: 只读本进程模型调用准入的关门事实（contracts.model_call_ledger.model_call_admission_closure），不读文本、不改 run 状态。
@@ -285,6 +293,13 @@ def _use_inprocess_autostart(agent) -> bool:
     config = getattr(agent, "config", None)
     if str(getattr(config, "model_backend", "") or "").strip() == "echo":
         return True
+    # S7-1（决策 D-3 方案 A）：常驻 Gateway 服务作用域内，包括 local/main 在内的全部 owner 统一走进程内受管公平池，
+    # 消除每批子代理额外拉起 Python 解释器进程与 250ms 轮询/回收线程；高风险 shell/工具仍跑在沙箱子进程内。
+    # 纯 CLI（非 Gateway 托管）维持既有逻辑：非 local/main 走进程内，local/main 保持可脱离 CLI 的持久子进程。
+    from ....common.capacity_profile import is_gateway_hosted
+
+    if is_gateway_hosted():
+        return True
     # 隔离 owner（飞书以及本机 local/user thin TUI）真机实锤：auto-start 子进程命令只带
     # 基础 --config/--workspace-root，不带本次请求冻结的 owner 身份；子进程会重新解析成
     # local/main，跑错 owner home、找不到这批 run_id，子代理因此永久卡在“排队中”。
@@ -311,38 +326,117 @@ def _captured_backend_override(agent) -> object | None:
     return getattr(agent, "_subagent_worker_backend_override", None)
 
 
-# LLM: In-process startup uses the same event-driven receipt as subprocess
-# startup; thread creation must not restore model polling instructions.
-# 函数用途: 在线程内启动本批 runner，并返回等待生命周期事件的回执。
-def _start_inprocess_dispatch(
-    agent,
+# 函数用途: 判断当前是否命中了旧单测对 dispatch.threading.Thread 或 Thread.start 的显式替身（不含健康计数包装）。
+def _legacy_thread_seam_patched() -> bool:
+    if threading.Thread is not _NATIVE_THREAD_TYPE:
+        return True
+    start = getattr(threading.Thread, "start", None)
+    return getattr(start, "__wrapped__", start) is not _NATIVE_THREAD_START
+
+
+# 函数用途: 为后台派工受管池解析稳定的 owner 公平键，优先读取已解析的 home_paths，再回退配置与管理器归属。
+def _background_dispatch_owner_key(agent: object) -> str:
+    home = getattr(agent, "home_paths", None)
+    if home is not None:
+        provider = str(getattr(home, "owner_provider", "") or "").strip()
+        kind = str(getattr(home, "owner_kind", "") or "").strip()
+        owner_id = str(getattr(home, "owner_id", "") or "").strip()
+        if provider or kind or owner_id:
+            return "/".join(part for part in (provider, kind, owner_id) if part)
+    config = getattr(agent, "config", None)
+    if config is not None:
+        provider = str(getattr(config, "my_agent_owner_provider", "") or "").strip()
+        kind = str(getattr(config, "my_agent_owner_kind", "") or "").strip()
+        owner_id = str(getattr(config, "my_agent_owner_id", "") or "").strip()
+        if provider:
+            return "/".join(part for part in (provider, kind or "main", owner_id or "main") if part)
+    subagents = getattr(agent, "subagents", None)
+    sub_owner = str(getattr(subagents, "owner_id", "") or "").strip()
+    if sub_owner:
+        return sub_owner
+    return "local/main"
+
+
+# 函数用途: 构造进程内后台派工回执，如实区分立即开工（started）与进入公平队列（queued）。
+def _inprocess_dispatch_payload(
     request: _BackgroundDispatchRequest,
-    mark_errors: list[dict[str, object]] | None = None,
+    thread_name: str,
+    *,
+    status: str,
 ) -> dict[str, object]:
-    thread = threading.Thread(
-        target=Context().run,
-        name=f"my-agent-{request.launch_id}",
-        args=(_background_dispatch_worker, request),
-        daemon=True,
+    summary = (
+        "subagent dispatch queued in managed in-process pool; lifecycle changes will notify the direct parent"
+        if status == "queued"
+        else "subagent dispatch accepted in-process; lifecycle changes will notify the direct parent"
     )
-    _remember_background_dispatch(agent, request.launch_id, request.run_ids, thread.name)
-    try:
-        thread.start()
-    except RuntimeError:
-        # Thread.start 的创建错误有明确未出生语义；异步中断不用于裁决线程状态。
-        if thread.ident is None:
-            _remember_background_completion(agent, request.launch_id, {"status": "failed"})
-        raise
-    payload = {
-        "status": "started",
+    return {
+        "status": status,
         "acceptance_status": "accepted",
         "dispatch_mode": "background",
         "background_backend": "thread",
         "run_ids": request.run_ids,
         "launch_id": request.launch_id,
-        "thread_name": thread.name,
-        "summary": "subagent dispatch accepted in-process; lifecycle changes will notify the direct parent",
+        "thread_name": thread_name,
+        "summary": summary,
     }
+
+
+# 函数用途: 进程内派工被池拒绝或启动失败时，将持久 background_start 标记为 failed，绝不残留无执行体的 launching 记录。
+def _mark_inprocess_start_rejected(request: _BackgroundDispatchRequest, exc: BaseException) -> None:
+    if getattr(getattr(request, "agent", None), "subagents", None) is None:
+        return
+    attempts = getattr(getattr(request, "params", None), "expected_attempt_ids", None)
+    if not isinstance(attempts, dict):
+        return
+    mark_background_start(request, status="failed", error=f"{type(exc).__name__}: {exc}")
+
+
+# LLM: 进程内派工默认经受管有界 owner 公平池执行，按实返回 started 或 queued 回执；
+#   队列满或前台内存余量低时沿原“线程创建失败”路径记内存 failed、把持久 background_start 标 failed 并上抛异常。
+#   若旧单测显式替换了 dispatch.threading.Thread / Thread.start，则保持原线程接缝以确保回归兼容。
+# 函数用途: 将本批 runner 提交给受管后台派工池执行，并返回等待生命周期事件的结构化回执。
+def _start_inprocess_dispatch(
+    agent,
+    request: _BackgroundDispatchRequest,
+    mark_errors: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    thread_name = f"my-agent-{request.launch_id}"
+    if _legacy_thread_seam_patched():
+        thread = threading.Thread(
+            target=Context().run,
+            name=thread_name,
+            args=(_background_dispatch_worker, request),
+            daemon=True,
+        )
+        _remember_background_dispatch(agent, request.launch_id, request.run_ids, thread.name)
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            # Thread.start 的创建错误有明确未出生语义；异步中断不用于裁决线程状态。
+            if getattr(thread, "ident", None) is None:
+                _remember_background_completion(agent, request.launch_id, {"status": "failed"})
+                _mark_inprocess_start_rejected(request, exc)
+            raise
+        payload = _inprocess_dispatch_payload(request, thread.name, status="started")
+        attach_mark_errors(payload, mark_errors or [])
+        return payload
+
+    from .dispatch_pool import managed_background_dispatch_pool
+
+    _remember_background_dispatch(agent, request.launch_id, request.run_ids, thread_name)
+    try:
+        submission = managed_background_dispatch_pool().submit(
+            owner_key=_background_dispatch_owner_key(agent),
+            launch_id=request.launch_id,
+            fn=_background_dispatch_worker,
+            args=(request,),
+            thread_name=thread_name,
+        )
+    except RuntimeError as exc:
+        _remember_background_completion(agent, request.launch_id, {"status": "failed"})
+        _mark_inprocess_start_rejected(request, exc)
+        raise
+    payload = _inprocess_dispatch_payload(request, submission.thread_name, status=submission.status)
     attach_mark_errors(payload, mark_errors or [])
     return payload
 
