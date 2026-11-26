@@ -23,6 +23,7 @@ from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
 from agent_py_agent.agent.backends.errors import ProviderRequestRejectedError
 from agent_py_agent.agent.gateway_parts import request_context, request_http_client
 from agent_py_agent.agent.gateway_parts import request_worker as worker
+from agent_py_agent.agent.gateway_parts.control_operation_service import drain_stop_obligations
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
@@ -528,9 +529,42 @@ class _Cell:
         locally_refused = action == "compact" and self.params.is_running_ref[0]
         locally_refused = locally_refused or (action == "stop" and self.params.is_running_ref[0] and not self.runtime.execution_target())
         count = len(self.ledger["controls"])
+        answered = len(self.stop_answers())
         tui_enter(self.params, text)
-        if not locally_refused:
-            self.until(lambda: len(self.ledger["controls"]) > count, f"{action} control completion")
+        if locally_refused:
+            return
+        if action == "stop" and self.reached.is_set() and not self.release.is_set():
+            # D-4 (S1-4): a stop completes only once its frozen targets exit, and this cell still holds the first
+            # turn at its boundary. Wait for the first real answer; a converging stop goes to converge_stop.
+            self.until(lambda: len(self.ledger["controls"]) > count
+                       or any(body.get("control_state") for body in self.stop_answers()[answered:]),
+                       "stop HTTP answer")
+            if any(body.get("control_state") == "stop_convergence_pending" for body in self.stop_answers()[answered:]):
+                self.converge_stop(count)
+                return
+        self.until(lambda: len(self.ledger["controls"]) > count, f"{action} control completion")
+
+    # LLM: Only real client wire rows; retries (503) carry no control_state and are skipped by callers.
+    # 函数用途: 按接收顺序返回客户端收到的 /client/turn-stop 应答正文。
+    def stop_answers(self):
+        return [row["body"] for row in self.ledger["http"] if row["path"] == "/client/turn-stop"]
+
+    # LLM: In the Gateway the stop lane advances a converging receipt after the first POST's 2 s wait. This
+    #   listener runs no lanes, so the cell lets its held turn reach the next real safepoint and calls the same
+    #   production lane step, waiting on its due time, until the TUI reconciler reports the stop result. The
+    #   turn really exits, so the stop must end completed, never as the 120 s physical_exit_unconfirmed fallback.
+    # 函数用途: 放开测试按住的首轮，并像停止收敛车道一样推进停止义务，直到客户端收到停止结论。
+    def converge_stop(self, count):
+        self.release.set()
+        while len(self.ledger["controls"]) <= count:
+            assert not self.errors, self.errors
+            assert self.remaining() > 0, f"waiting for stop convergence: {self.ledger!r}"
+            self.changed.clear()
+            due = drain_stop_obligations(self.agent, self.gate.paths)
+            if len(self.ledger["controls"]) <= count:
+                self.changed.wait(self.remaining() if due is None else min(self.remaining(), due))
+        result = self.ledger["controls"][count]
+        assert result.kind == "stop" and result.control_state == "completed", result
 
     # LLM: Dispatch only after held work finishes; repeat ticks with the ledger-derived bound.
     # 函数用途: 让真实调度器消费所有生产输出，等观察任务及对账器一起收口。
