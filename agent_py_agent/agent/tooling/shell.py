@@ -2647,7 +2647,6 @@ def _run_attempt_sandboxed_shell_command(
         if is_interrupted() or cancellation_requested():
             raise CommandInterruptedError(command, not_started=True)
         if attempt > 0 and cred_runtime is not None:
-            cred_runtime.reverify()
             cred_runtime.cred_file.rewind()
         remaining = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
         if completed is not None and remaining <= 0:
@@ -2671,6 +2670,8 @@ def _run_attempt_sandboxed_shell_command(
                     run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
                     if lease.state == "active" and remaining > 0 and run_timeout <= 0:
                         raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                    if cred_runtime is not None:
+                        _recheck_credential_before_launch(cred_runtime)
                     proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
                     completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
                         "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
@@ -2745,6 +2746,21 @@ class _ShellCredentialRuntime:
     cred_file: Any
     scratch_dir: Path
     reverify: Callable[[], None]
+
+
+# 类用途: 携卡命令在名额内、启动前复核凭据与调用权未通过；命令没有启动，原复核错误挂在 __cause__ 上。
+class _CredentialRecheckRefused(Exception):
+    pass
+
+
+# LLM: T7-11：凭据与调用权在排队等名额之前核过一次，等待期间可能被撤销、过期、轮换，任务也可能已失效。
+#   每次真正启动（含 bwrap 侧车重试）前都在名额内再核一次；不通过就不启动，交携卡入口按未启动上报。
+# 函数用途: 在名额内、启动子进程之前复核携卡命令的凭据与调用权。
+def _recheck_credential_before_launch(cred_runtime: _ShellCredentialRuntime) -> None:
+    try:
+        cred_runtime.reverify()
+    except Exception as exc:
+        raise _CredentialRecheckRefused("credential recheck refused before launch") from exc
 
 
 def _shell_credential_prestart_error(
@@ -3013,9 +3029,11 @@ def _execute_credentialed_shell_command(
     except BaseException as run_exc:
         if isinstance(run_exc, (KeyboardInterrupt, SystemExit)):
             raise
-        if not entered_execution and outcome is None:
+        # T7-11：名额内启动前复核未通过时命令没有启动，按未启动的凭据错误上报，而不是"结果未知"。
+        refused = run_exc.__cause__ if isinstance(run_exc, _CredentialRecheckRefused) else None
+        if refused is not None or (not entered_execution and outcome is None):
             classified = classify_credential_exception(
-                run_exc,
+                refused if refused is not None else run_exc,
                 tool_name=tool.model_spec.name,
                 credential_ref=cred_ref,
                 default_stage="runtime_gate",
