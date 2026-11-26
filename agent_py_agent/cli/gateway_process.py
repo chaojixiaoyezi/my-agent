@@ -1701,88 +1701,89 @@ def _cmd_gateway_run_timed(args) -> int:
     _apply_capacity_auto(getattr(args, "_gateway_frozen_config", None))
     from ..agent.common.capacity_profile import gateway_hosted_scope
 
-    # S6-S8：托管作用域只在 Gateway 实际服务期间生效，退出后自动按后进先出执行有界停机回调。
-    with gateway_hosted_scope():
-        _install_health_meters()
+    _install_health_meters()
 
-        install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
-        install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
-        with measure_restart_startup("epoch_transfer"):
-            predecessor_exited = wait_for_predecessor_exit(int(getattr(args, "after_pid", 0) or 0))
-        count = args._gateway_worker_count
-        from ..agent.gateway_parts.standalone_lifecycle import (
-            StandaloneLifecycleUnavailable,
-            standalone_lifecycle_guard,
-        )
-        from .gateway_coordinated_run import _cold_gateway_paths, coordinated_refusal
+    install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
+    install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
+    with measure_restart_startup("epoch_transfer"):
+        predecessor_exited = wait_for_predecessor_exit(int(getattr(args, "after_pid", 0) or 0))
+    count = args._gateway_worker_count
+    from ..agent.gateway_parts.standalone_lifecycle import (
+        StandaloneLifecycleUnavailable,
+        standalone_lifecycle_guard,
+    )
+    from .gateway_coordinated_run import _cold_gateway_paths, coordinated_refusal
 
-        if not predecessor_exited:
-            return coordinated_refusal("GATEWAY_PREDECESSOR_TIMEOUT")
-        try:
-            paths = _cold_gateway_paths(args)
-            with ExitStack() as stack:
-                with measure_restart_startup("epoch_transfer"):
-                    lifecycle = stack.enter_context(standalone_lifecycle_guard(paths.root))
-                if count > 0:
-                    from copy import copy, deepcopy
+    if not predecessor_exited:
+        return coordinated_refusal("GATEWAY_PREDECESSOR_TIMEOUT")
+    try:
+        paths = _cold_gateway_paths(args)
+        with ExitStack() as stack:
+            with measure_restart_startup("epoch_transfer"):
+                lifecycle = stack.enter_context(standalone_lifecycle_guard(paths.root))
+            # T6-02：托管作用域只在持有生命周期锁期间生效。ExitStack 后进先出，停机回调在锁释放之前跑完；
+            #   拒绝启动（前任未退出、生命周期锁不可得）不进入托管作用域，也不跑停机回调。
+            stack.enter_context(gateway_hosted_scope())
+            if count > 0:
+                from copy import copy, deepcopy
 
-                    from ..agent.gateway_parts.legacy_mp_migration import (
-                        run_single_process_migration,
-                    )
-
-                    print('[gateway-run] gateway_worker_process_count > 0 is deprecated; '
-                          'migrating legacy facilities before single-process service', file=sys.stderr)
-                    run_single_process_migration(paths, dry_run=False)
-                    args = copy(args)
-                    args._gateway_frozen_config = deepcopy(args._gateway_frozen_config)
-                    args._gateway_frozen_config.gateway_worker_process_count = 0
-                    args._gateway_worker_count = 0
-                    args._gateway_control_plane = None
-                else:
-                    journal_path = paths.root / 'single_process_migration.json'
-                    if journal_path.exists() or journal_path.is_symlink():
-                        from ..agent.common.nofollow_fs import read_bytes_beneath
-                        from ..agent.common.strict_json import load_strict_json
-                        from ..agent.gateway_parts.standalone_sources import (
-                            StandaloneSourceUnproven,
-                        )
-
-                        try:
-                            journal = load_strict_json(read_bytes_beneath(paths.root, (journal_path.name,)))
-                        except (OSError, ValueError, TypeError) as error:
-                            raise StandaloneSourceUnproven('migration_journal_invalid') from error
-                        if (type(journal) is not dict or journal.get('schema') != 'gateway_single_process_migration.v1'
-                                or journal.get('state') != 'complete'):
-                            raise StandaloneSourceUnproven('migration_incomplete_use_migrate_single_process')
-                from ..agent.gateway_parts.io import gateway_lock_retirement_scope
-                from ..agent.gateway_parts.multiprocess_generation_retirement import (
-                    retire_dead_multiprocess_generations,
+                from ..agent.gateway_parts.legacy_mp_migration import (
+                    run_single_process_migration,
                 )
-                from ..agent.gateway_parts.standalone_sources import require_standalone_sources
 
-                retired = retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle)
-                if retired is not None:
-                    print("[gateway-run] retired multiprocess generation(s) "
-                          + ", ".join(row["c_run_id"] for row in retired["generations"]), file=sys.stderr)
-                require_standalone_sources(paths, lifecycle)
-                # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
-                stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
-                with measure_restart_startup("db_open"):
-                    _heal_runtime_db_before_agent(args)
-                with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
-                    args._gateway_memory_trace = memory_tracing
-                    from ..agent.concurrency.work_item_pool import gateway_work_item_retirement
-                    from ..agent.llm_scale.gateway_transport_admission import (
-                        gateway_transport_binding,
+                print('[gateway-run] gateway_worker_process_count > 0 is deprecated; '
+                      'migrating legacy facilities before single-process service', file=sys.stderr)
+                run_single_process_migration(paths, dry_run=False)
+                args = copy(args)
+                args._gateway_frozen_config = deepcopy(args._gateway_frozen_config)
+                args._gateway_frozen_config.gateway_worker_process_count = 0
+                args._gateway_worker_count = 0
+                args._gateway_control_plane = None
+            else:
+                journal_path = paths.root / 'single_process_migration.json'
+                if journal_path.exists() or journal_path.is_symlink():
+                    from ..agent.common.nofollow_fs import read_bytes_beneath
+                    from ..agent.common.strict_json import load_strict_json
+                    from ..agent.gateway_parts.standalone_sources import (
+                        StandaloneSourceUnproven,
                     )
-                    frozen = args._gateway_frozen_config
-                    with (
-                        gateway_transport_binding(paths.root, getattr(frozen, 'gateway_llm_inflight_limit', 0)),
-                        gateway_work_item_retirement(frozen),
-                    ):
-                        return _run_standalone_gateway(args, lifecycle)
-        except StandaloneLifecycleUnavailable as exc:
-            return coordinated_refusal(exc.error_code, reason=str(exc))
+
+                    try:
+                        journal = load_strict_json(read_bytes_beneath(paths.root, (journal_path.name,)))
+                    except (OSError, ValueError, TypeError) as error:
+                        raise StandaloneSourceUnproven('migration_journal_invalid') from error
+                    if (type(journal) is not dict or journal.get('schema') != 'gateway_single_process_migration.v1'
+                            or journal.get('state') != 'complete'):
+                        raise StandaloneSourceUnproven('migration_incomplete_use_migrate_single_process')
+            from ..agent.gateway_parts.io import gateway_lock_retirement_scope
+            from ..agent.gateway_parts.multiprocess_generation_retirement import (
+                retire_dead_multiprocess_generations,
+            )
+            from ..agent.gateway_parts.standalone_sources import require_standalone_sources
+
+            retired = retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle)
+            if retired is not None:
+                print("[gateway-run] retired multiprocess generation(s) "
+                      + ", ".join(row["c_run_id"] for row in retired["generations"]), file=sys.stderr)
+            require_standalone_sources(paths, lifecycle)
+            # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
+            stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
+            with measure_restart_startup("db_open"):
+                _heal_runtime_db_before_agent(args)
+            with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
+                args._gateway_memory_trace = memory_tracing
+                from ..agent.concurrency.work_item_pool import gateway_work_item_retirement
+                from ..agent.llm_scale.gateway_transport_admission import (
+                    gateway_transport_binding,
+                )
+                frozen = args._gateway_frozen_config
+                with (
+                    gateway_transport_binding(paths.root, getattr(frozen, 'gateway_llm_inflight_limit', 0)),
+                    gateway_work_item_retirement(frozen),
+                ):
+                    return _run_standalone_gateway(args, lifecycle)
+    except StandaloneLifecycleUnavailable as exc:
+        return coordinated_refusal(exc.error_code, reason=str(exc))
 
 
 def _heal_runtime_db_before_agent(args) -> None:
