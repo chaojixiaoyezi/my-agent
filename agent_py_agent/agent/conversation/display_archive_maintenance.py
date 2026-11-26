@@ -18,6 +18,7 @@ from threading import RLock
 
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.sharded_dir_routing import (
+    clear_legacy_flat_empty_mark,
     confirm_and_mark_legacy_flat_empty,
     hex_prefix_bucket,
     is_hex_bucket_name,
@@ -331,8 +332,15 @@ def _open_scan(root):
 
 
 # LLM: 只有整轮均无剩余平铺项才可标记，写者只创建分桶，因此断点后也不会遗漏新平铺项。
-# 函数用途: 使用已完成扫描的根身份发表旧布局退役状态。
+#   已标记却在整轮里看到平铺项（标记之后由旧版本写入或从备份恢复），撤销标记让读者与维护重新看得见它们（T8-03）。
+# 函数用途: 使用已完成扫描的根身份发表旧布局退役状态，或撤销已失真的标记。
 def _mark_completed_archive_scan(root_path, root_info, scans, result):
+    if not scans.include_flat and scans.flat_remaining:
+        try:
+            clear_legacy_flat_empty_mark(root_path, strategy="hash_prefix_2")
+        except BlockingIOError:
+            pass
+        return
     if result["errors"] or not scans.include_flat or scans.flat_remaining:
         return
     try:
@@ -600,8 +608,9 @@ def _display_archive_lane_nonempty(root):
                 for index, (_, parent, unsafe_bucket) in enumerate(
                     islice(entries, _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES), start=1,
                 ):
-                    # 探测预算用完时由维护器续扫，避免将长前缀后的归档判空。
-                    if parent is not None or unsafe_bucket or index == _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES:
+                    # 探测预算用完时由维护器续扫，避免将长前缀后的归档判空；已标记却见到平铺项时也要维护器来撤销标记（T8-03）。
+                    if (parent is not None or unsafe_bucket or index == _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES
+                            or (not scans.include_flat and scans.flat_remaining)):
                         return True
                 # 最后一次移除若正好达到预算，仍允许补完退役扫描。
                 return state is not None and scans.include_flat

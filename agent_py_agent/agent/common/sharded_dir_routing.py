@@ -129,6 +129,15 @@ def legacy_fallback_enabled(root: Path) -> bool:
     return state is None or state["legacy_flat_empty"] is not True
 
 
+# LLM: 退役标记发表后根里又出现平铺条目（回滚到不认识分桶的旧版本写入、或从备份恢复）时由维护撤销标记，
+#   读者与维护重新兼容旧布局；平铺条目处理完后，下一轮完整扫描再发表标记（T8-03）。锁忙时抛 BlockingIOError，留给下一轮。
+# 函数用途: 撤销已发表的旧布局退役标记。
+def clear_legacy_flat_empty_mark(root: Path, *, strategy: str) -> None:
+    with locked_json_path(_routing_lock_path(root), blocking=False):
+        if not legacy_fallback_enabled(root):
+            _write_routing_state(root, strategy, empty=False)
+
+
 # LLM: 只能对所有写者均已切换分桶的目录调用；路径锁只保护清单发表，写者不会再产生旧格式条目。
 #   已按预算完成整轮的调用者可以传入同一根FD的身份，避免在最后一片重新扫描整个根。
 # 函数用途: 确认目录根下没有旧条目后发表退役标记。
