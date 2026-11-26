@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1883,
+  "count": 1890,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3714,6 +3714,62 @@
       "unit": "个",
       "category": "上限预算",
       "description": "结构遍历最多64层；超过时只遮蔽该子树，防止循环或内嵌JSON耗尽解释器栈。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_HOLD_MIN_BYTES",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 268435456,
+      "unit": "字节",
+      "category": "其它",
+      "description": "暂停水位的下限（字节）：小内存宿主上至少保留这么多。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_HOLD_RATIO",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 0.05,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "暂停新工作准入的余量水位占有效内存的比例：可用内存低于它时，新开始的工作留在待领队列。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 134217728,
+      "unit": "字节",
+      "category": "其它",
+      "description": "滞回带的下限（字节）。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_HYSTERESIS_RATIO",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 0.03,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "滞回带占有效内存的比例：可用内存回到“暂停水位 + 带宽”以上才开始放行，防止在水位附近来回翻转。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_RAMP_INITIAL_COUNT",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "恢复后第一个采样周期最多放行的新工作数；之后余量充足的每个周期翻倍，不低于全局在途上限后完全打开。"
+    },
+    {
+      "name": "MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "两次内存余量采样之间的最短间隔（秒）：全进程共用一份样本，派发扫描与 /status 都不会读得更频繁。"
+    },
+    {
+      "name": "MEMORY_SAMPLE_FILE_MAX_BYTES",
+      "file": "agent_py_agent/agent/common/memory_headroom.py",
+      "value": 16384,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "读 /proc 与 cgroup 小文件的字节上限（memory.stat 约 1.5 KiB）。"
     },
     {
       "name": "OPAQUE_ID_MAX_LENGTH_CHARS",

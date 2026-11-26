@@ -216,13 +216,16 @@ def _apply_core_resident_threads() -> None:
 
 # LLM: S5-A：冻结配置已在画像就绪后构造，§2.2 键已归一；这里只把逐键 requested/effective/reason 记进画像（/status，
 #   applied 置 True），并按画像设定 owner 构造槽（S5-7）。写日志并打一行启动状态，不改任何配置值。
-# 函数用途: 记录本进程容量键的实际取值并生效 owner 构造槽。
+#   S5-9：同一时刻武装新工作内存准入闸（有效内存取画像，requested 取已归一的全局在途上限）。
+# 函数用途: 记录本进程容量键的实际取值，生效 owner 构造槽并武装内存准入闸。
 def _apply_capacity_auto(config) -> None:
     from ..agent.common.capacity_profile import record_config_capacity
+    from ..agent.common.memory_headroom import arm_memory_admission_gate
     from ..agent.owner_scoped_pool import apply_owner_construction_slots
 
     keys = record_config_capacity(config)
     slots = apply_owner_construction_slots()
+    arm_memory_admission_gate(config)
     facts = " ".join(f"{key}={record['effective']}({record['source']}:{record['reason']})" for key, record in keys.items())
     logging.getLogger(__name__).info("gateway capacity auto %s owner_construction_slots=%s", facts, slots,
                                      extra={"capacity_keys": keys})

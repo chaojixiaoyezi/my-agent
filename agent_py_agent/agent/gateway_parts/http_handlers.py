@@ -44,6 +44,7 @@ from ..common.build_identity import get_build_identity
 from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
 from ..common.log_redaction import redact_sensitive_value
+from ..common.memory_headroom import memory_admission_status
 from ..common.request_execution_ports import (
     RequestExecutionContextUnavailable,
     RequestExecutionOutcomeUncertainError,
@@ -384,6 +385,8 @@ def handle_status(handler, server) -> None:
         "runtime_manifest": runtime_manifest_status(),
         # S0-3：宿主容量画像（C/M/F 及来源）、NOFILE 的 requested/effective/reason 与 §2.2 派生值；非 Gateway 进程为 null。
         "capacity_profile": capacity_profile_status(),
+        # S5-9：新工作内存准入闸（requested / effective / reason、可用余量与水位）；非 Gateway 进程为 unarmed。
+        "memory_gate": memory_admission_status(),
     }
     in_flight_count, oldest_in_flight_age = model_call_inflight_snapshot()
     response["in_flight_model_call_count"] = in_flight_count

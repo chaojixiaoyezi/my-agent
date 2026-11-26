@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 from ..common import cache_capacity, hot_json
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..common.memory_headroom import memory_gate_for_new_work, refresh_memory_admission_gate
 from ..concurrency.interrupt import register_interruptible
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, TOOL_WAIT_POOL
 from ..conversation.control_commands import (
@@ -404,7 +405,9 @@ class GatewayAdmission:
     # 不从文案或调用顺序推断。返回空串=已获取；pre_acquire仅为旧调用方保留，派发路径在锁外读事实（L02）。
     #   L01：会话已钉给另一条原请求（或同请求的更旧代次快照）时回 conversation_pinned，不占任何名额；
     #   request_id 为空的旧调用方不参与钉住核对。
-    # 函数用途: 尝试获取准入并返回容量或会话忙原因，不在池内等待。
+    #   S5-9：new_work_gate 只由派发路径给受内存闸约束的新请求（_memory_gated_request）传入，其余各层都放行后最后判（锁内 O(1)，不采样），
+    #   恢复期额度只在真能占到名额时消耗；返回的内存原因码同样留在 pending 排队，不拒绝。
+    # 函数用途: 尝试获取准入并返回容量、会话忙或内存余量原因，不在池内等待。
     def try_acquire_report(
         self,
         user_key: str,
@@ -419,6 +422,7 @@ class GatewayAdmission:
         lease_epoch: int = 0,
         execution_attempt_id: str = "",
         overflow_workers: int = 0,
+        new_work_gate: Callable[[], str] | None = None,
     ) -> str:
         if pre_acquire is not None:
             rejection = pre_acquire()
@@ -441,6 +445,9 @@ class GatewayAdmission:
                 return "conversation_busy"
             if overflow_workers and self._total + overflow_workers >= max(1, global_limit):
                 return "executor_overflow"
+            held = new_work_gate() if new_work_gate is not None else ""
+            if held:
+                return held
             self._per_user[user_key] = self._per_user.get(user_key, 0) + 1
             if conversation_key:
                 self._per_conversation[conversation_key] = (
@@ -709,6 +716,8 @@ def dispatch_pending_requests(
     ensure_gateway_folders(paths)
     if scan_gate is not None:
         scan_gate.note_folders_ensured()
+    # S5-9：每轮真扫描按需刷新一次内存余量（到期才读，最多每秒一次）；本轮新工作都按同一闸门状态准入。
+    refresh_memory_admission_gate()
     claimed = 0
     blocked = 0
     requests, deferred_present, durable_pins = _ready_dispatch_page(
@@ -917,10 +926,8 @@ def _admit_and_submit(
     if not blocked_reason:
         execution_identity = gateway_conversation_execution_identity(request.payload)
         overflow_workers = 0
-        if (request.payload.get("kind", "ask") == "ask" and not execution_identity["execution_attempt_id"]
-                and execution_identity["lease_epoch"] == 0 and not request.payload.get("requeued_at")
-                and str(request.payload.get("priority") or "").strip().lower() != "recovery"
-                and not _steer_targets_turn(request.payload)):
+        new_work = _deferrable_new_request(request.payload, execution_identity)
+        if new_work:
             # 只给可延后的新请求计入本进程实占的一次性线程，原停机、续片与 MP 持久准入口保持原责任。
             overflow_workers = sum(pool.overflow_active() for pool in (MODEL_CALL_POOL, TOOL_WAIT_POOL))
         blocked_reason = admission.try_acquire_report(
@@ -932,6 +939,7 @@ def _admit_and_submit(
             pool_can_acquire=partial(limits.pool_can_acquire, request.payload) if limits.pool_can_acquire is not None else None,
             request_id=request.path.stem,
             overflow_workers=overflow_workers,
+            new_work_gate=memory_gate_for_new_work() if _memory_gated_request(request.payload, execution_identity) else None,
             **execution_identity,
         )
         if not blocked_reason and _steer_targets_turn(request.payload):
@@ -984,6 +992,32 @@ def _admit_and_submit(
                 scheduler.post(TurnFinished(reserved.owner_key, reserved.conversation_key, reserved.request_id))
     return "claimed"
 
+
+
+# LLM: 与 executor_overflow 计数同一口径：只有从未执行过、可以安全延后的新 ask 才算“新工作”；恢复、续跑、回队、
+#   优先级 recovery 与指向某回合的插话都不算，它们承担既有责任，不被容量闸或内存闸延后。
+# 函数用途: 判断一条待处理请求是不是可延后的新工作。
+def _deferrable_new_request(payload: dict, execution_identity: dict) -> bool:
+    return (payload.get("kind", "ask") == "ask" and not execution_identity["execution_attempt_id"]
+            and execution_identity["lease_epoch"] == 0 and not payload.get("requeued_at")
+            and str(payload.get("priority") or "").strip().lower() != "recovery"
+            and not _steer_targets_turn(payload))
+
+
+# LLM: S5-9 内存闸只拦可延后的新工作；已带取消标记的排队请求要靠认领走收口（取消即收口车道），不算新工作，永不延后。
+# 函数用途: 判断一条待处理请求是否受内存余量闸约束。
+def _memory_gated_request(payload: dict, execution_identity: dict) -> bool:
+    return not payload.get("cancel_requested") and _deferrable_new_request(payload, execution_identity)
+
+
+# LLM: S5-9 的 MP 持久准入口：没有进程内 GatewayAdmission，只在持久记账之前对受内存闸约束的请求问一次；
+#   未武装或不受约束时返回空串。恢复期额度在这里消耗，随后持久准入若因别的原因排队，本周期少放一条（偏保守）。
+# 函数用途: 返回新工作此刻的内存闸原因码（空串 = 放行）。
+def _new_work_memory_hold(payload: dict) -> str:
+    gate = memory_gate_for_new_work()
+    if gate is None or not _memory_gated_request(payload, gateway_conversation_execution_identity(payload)):
+        return ""
+    return gate()
 
 
 def _admission_record_identity(payload: dict) -> tuple:
@@ -3167,6 +3201,11 @@ def _admit_and_submit_durable(
         return "blocked"
     except OwnerScopeUnavailableError:
         _record_admission_wait(request, reason="owner_scope_unavailable", paths=paths, admission_gate=gate)
+        return "blocked"
+    # S5-9：内存余量不足时新请求留在 pending（结构化等待），不进持久准入；续跑、恢复、插话与收口照旧。
+    held = _new_work_memory_hold(request.payload)
+    if held:
+        _record_admission_wait(request, reason=held, paths=paths, admission_gate=gate)
         return "blocked"
     # mc4-1706：锁外扫描到的请求正文作为快照交给准入，锁内会用同一投影核对归属输入未漂移。
     decision = _durable_admission_decision(
