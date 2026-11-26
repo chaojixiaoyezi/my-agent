@@ -24,6 +24,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     resolve_storage_lane,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.test_display_archive_maintenance import _as_legacy_flat
 
 NOW = 2_000_000_000.0
 DAY = 86400
@@ -67,11 +68,17 @@ def store(root):
     return SimpleNamespace(storage=SimpleNamespace(root=root), threads=SimpleNamespace(load=lambda _: True))
 
 
+# 函数用途: 按 S8-5 分桶布局定位会话根下的某个展示归档目录。
+def archive_dir(root, archive_id):
+    return archive.display_archive_dir(root / "display_archives", archive_id)
+
+
 def write_archive(root, *, age=0, text="展示原文" * 4000):
     reference = archive.archive_display_rows(
         SimpleNamespace(conversation_store=store(root)), thread_id="thread-w13", rows=[{"text": text}],
     )
-    manifest = root / "display_archives" / reference["archive_id"] / "manifest.json"
+    # S8-5 起新归档写在 display_archives/<两位十六进制桶>/<id> 下。
+    manifest = archive_dir(root, reference["archive_id"]) / "manifest.json"
     os.utime(manifest, (NOW - age * DAY,) * 2)
     return reference
 
@@ -114,7 +121,7 @@ def test_lane_roundtrip_lifecycle_in_two_owner_writer_roots(owners):
             before = [archive.read_display_archive_page(store(root), middle, page)["rows"]
                       for page in range(middle["page_count"])]
             assert middle["page_count"] > 1
-            fresh_dir = root / "display_archives" / fresh["archive_id"]
+            fresh_dir = archive_dir(root, fresh["archive_id"])
             rows.append((root, old, middle, fresh, before, contents(fresh_dir)))
         cases.append((home, rows))
     other_before = contents(owners[1][0].owner_home_dir)
@@ -126,22 +133,21 @@ def test_lane_roundtrip_lifecycle_in_two_owner_writer_roots(owners):
         if index == 0:
             assert contents(owners[1][0].owner_home_dir) == other_before
         for root, old, middle, fresh, before, fresh_before in rows:
-            archive_root = root / "display_archives"
-            old_dir = archive_root / old["archive_id"]
+            old_dir = archive_dir(root, old["archive_id"])
             assert {path.name for path in old_dir.iterdir()} == {"manifest.json"}
             tombstone = json.loads((old_dir / "manifest.json").read_text())
             assert tombstone["expired"] is True and tombstone["expired_at"] == NOW
             with pytest.raises(archive.DisplayArchiveError) as caught:
                 archive.read_display_archive_page(store(root), old, 0)
             assert caught.value.code == "DISPLAY_ARCHIVE_EXPIRED"
-            middle_dir = archive_root / middle["archive_id"]
+            middle_dir = archive_dir(root, middle["archive_id"])
             assert (middle_dir / "pages_bundle.json").is_file()
             assert not (middle_dir / "0.json").exists()
             assert [archive.read_display_archive_page(store(root), middle, page)["rows"]
                     for page in range(middle["page_count"])] == before
-            assert contents(archive_root / fresh["archive_id"]) == fresh_before
+            assert contents(archive_dir(root, fresh["archive_id"])) == fresh_before
         drain(home, now=NOW + 31 * DAY)
-        assert all(not (root / "display_archives" / old["archive_id"]).exists()
+        assert all(not archive_dir(root, old["archive_id"]).exists()
                    for root, old, *_ in rows)
 
 
@@ -157,10 +163,9 @@ def test_conversation_message_reference_projection_pins_archive(owners):
     )
     (roots[0] / "threads" / "thread-w13.json").write_text(json.dumps(thread.to_dict()))
     drain(home)
-    archive_root = roots[0] / "display_archives"
-    assert not json.loads((archive_root / pinned["archive_id"] / "manifest.json").read_text()).get("expired")
+    assert not json.loads((archive_dir(roots[0], pinned["archive_id"]) / "manifest.json").read_text()).get("expired")
     assert archive.read_display_archive_page(store(roots[0]), pinned, 0)["rows"]
-    assert json.loads((archive_root / unpinned["archive_id"] / "manifest.json").read_text())["expired"]
+    assert json.loads((archive_dir(roots[0], unpinned["archive_id"]) / "manifest.json").read_text())["expired"]
 
 
 def test_incomplete_pins_skip_only_expiry_and_are_fetched_once(owners, monkeypatch):
@@ -184,7 +189,7 @@ def test_incomplete_pins_skip_only_expiry_and_are_fetched_once(owners, monkeypat
     assert len(calls) == len(commits) == 1
     assert calls[0][0][1] == roots
     assert calls[0][1]["now"].timestamp() == NOW
-    directory = roots[0] / "display_archives" / reference["archive_id"]
+    directory = archive_dir(roots[0], reference["archive_id"])
     assert (directory / "pages_bundle.json").is_file()
     assert not json.loads((directory / "manifest.json").read_text()).get("expired")
     assert archive.read_display_archive_page(store(roots[0]), reference, 0)["rows"]
@@ -215,7 +220,7 @@ def test_small_budget_progresses_300_archives_while_other_owner_gets_slices(owne
     else:
         pytest.fail("300 个归档或后续根被饿死")
     assert compacted == 301 and other_done and other_steps < turn
-    assert all((roots_a[0] / "display_archives" / ref["archive_id"] / "pages_bundle.json").is_file()
+    assert all((archive_dir(roots_a[0], ref["archive_id"]) / "pages_bundle.json").is_file()
                for ref in large)
     assert archive.read_display_archive_page(store(roots_a[1]), later_root, 0)["rows"][0]["text"] == "同 owner 的下一根"
     with pytest.raises(archive.DisplayArchiveError) as caught:
@@ -309,7 +314,7 @@ def test_expiry_reduces_exact_logical_usage_but_counts_tombstones(owners):
     after = owner_logical_usage_bytes(home.owner_home_dir, exact=True)
     assert row["deleted_items"] == 1 and row["bytes"] == 0
     assert "freed_bytes" not in row and 0 < after < before
-    tombstone = roots[0] / "display_archives" / reference["archive_id"] / "manifest.json"
+    tombstone = archive_dir(roots[0], reference["archive_id"]) / "manifest.json"
     assert owner_logical_usage_bytes(tombstone.parent, exact=True) == tombstone.stat().st_size > 0
     assert after == sum(path.stat().st_size for path in home.owner_home_dir.rglob("*") if path.is_file())
 
@@ -317,7 +322,7 @@ def test_expiry_reduces_exact_logical_usage_but_counts_tombstones(owners):
 def test_interrupted_expiry_retries_same_phase_and_finishes_next_slice(owners, monkeypatch):
     home, roots = owners[0]
     reference = write_archive(roots[0], age=15)
-    directory = roots[0] / "display_archives" / reference["archive_id"]
+    directory = archive_dir(roots[0], reference["archive_id"])
     before = {path.name: path.read_bytes() for path in directory.glob("[0-9]*.json")}
     unlink, injected = maintenance._unlink, []
 
@@ -422,7 +427,7 @@ def test_persistent_first_root_errors_do_not_starve_later_roots(owners, monkeypa
     home, roots = owners[0]
     broken = write_archive(roots[0], age=15)
     collectible = write_archive(roots[1], age=15)
-    broken_dir = roots[0] / "display_archives" / broken["archive_id"]
+    broken_dir = archive_dir(roots[0], broken["archive_id"])
     if failure == "domain":
         (broken_dir / "manifest.json").write_text("{broken")
     else:
@@ -501,6 +506,8 @@ def test_real_owner_rotation_retains_bounded_lane_progress_to_expired_tail(tmp_p
     home, root = owner("large")
     references = [write_archive(root, text=f"真实归档-{index}") for index in range(2049)]
     by_id = {ref["archive_id"]: ref for ref in references}
+    # 尾部按根目录真实枚举顺序选取；转回 S8-5 之前的平铺布局，保持旧布局的有界推进合同。
+    _as_legacy_flat(root / "display_archives")
     with os.scandir(root / "display_archives") as entries:
         ordered = [by_id[entry.name] for entry in entries]
     target = ordered[-1]
@@ -542,10 +549,11 @@ def test_real_owner_rotation_retains_bounded_lane_progress_to_expired_tail(tmp_p
         scans, entries = open_scan(descriptor)
 
         def counted():
+            # S8-5 起扫描迭代器产出 (名称, 父目录FD或None, 是否出错) 三元组。
             for entry in entries:
                 counts[-1] += 1
                 if active[0] == home:
-                    covered[active[1]].add(entry.name)
+                    covered[active[1]].add(entry[0])
                 yield entry
 
         return scans, counted()
@@ -567,7 +575,8 @@ def test_real_owner_rotation_retains_bounded_lane_progress_to_expired_tail(tmp_p
         expected = 0 if receipt['skipped'].get('pins_incomplete') else 1
         expected_commits.append(expected)
         assert len(commits) - before_commits == expected
-        assert not receipt["errors"] and counts[-1] <= 2048
+        # S8-5 起车道预检也经桶感知的 _open_scan 探测（至多 _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES 项），与维护扫描预算分开计。
+        assert not receipt["errors"] and counts[-1] <= 2048 + maintenance._DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES
         assert len(maintenance._live_scans) <= 128 and len(maintenance._scan_recent) <= 257
         return receipt
 

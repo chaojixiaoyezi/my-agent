@@ -122,7 +122,7 @@ def test_symlink_archive_paths_are_rejected(tmp_path, level):
     agent, thread = _owner(tmp_path / "store")
     ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "x"}])
     root = agent.conversation_store.storage.root / "display_archives"
-    path = root if level == "root" else root / ref["archive_id"]
+    path = root if level == "root" else root / ref["archive_id"][:2] / ref["archive_id"]
     if level == "file":
         path = path / "0.json"
     moved = tmp_path / f"moved-{level}"
@@ -135,7 +135,7 @@ def test_symlink_archive_paths_are_rejected(tmp_path, level):
 def test_corrupt_oversized_or_invalid_page_is_rejected(tmp_path):
     agent, thread = _owner(tmp_path)
     ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[])
-    path = agent.conversation_store.storage.root / "display_archives" / ref["archive_id"] / "0.json"
+    path = agent.conversation_store.storage.root / "display_archives" / ref["archive_id"][:2] / ref["archive_id"] / "0.json"
     for value in ("x" * 300000, json.dumps({"rows": [{"text": "x"}]})):
         path.write_text(value)
         with pytest.raises(DisplayArchiveError):

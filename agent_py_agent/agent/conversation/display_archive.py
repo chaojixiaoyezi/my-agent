@@ -9,7 +9,15 @@ import re
 import stat
 import uuid
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+
+from ..common.nofollow_fs import open_directory_beneath
+from ..common.sharded_dir_routing import (
+    ensure_routing_manifest,
+    hex_prefix_bucket,
+    legacy_fallback_enabled,
+)
 
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
@@ -46,8 +54,13 @@ def archive_display_rows(agent: object, *, thread_id: str, rows: Iterable[Mappin
     archive_id = uuid.uuid4().hex
     root = _archive_root(store)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = root / archive_id
-    directory.mkdir(mode=0o700)
+    directory = display_archive_dir(root, archive_id)
+    ensure_routing_manifest(root, strategy="hash_prefix_2")
+    with _archive_directory(root, (directory.parent.name,), create=True) as bucket_fd:
+        if bucket_fd is None:
+            directory.mkdir(mode=0o700)
+        else:
+            os.mkdir(directory.name, mode=0o700, dir_fd=bucket_fd)
     page: list[dict[str, object]] = []
     page_chars = page_index = row_count = char_count = 0
     for row_index, raw in enumerate(rows):
@@ -83,9 +96,7 @@ def read_display_archive_page(store: object, reference: object, page_index: obje
     archive_id, thread_id = validate_display_archive_reference(reference)
     if isinstance(page_index, bool) or not isinstance(page_index, int) or page_index < 0:
         raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码无效。")
-    directory = _archive_root(store) / archive_id
-    if directory.is_symlink():
-        raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。")
+    directory = resolve_display_archive_dir(_archive_root(store), archive_id)
     manifest = _read_manifest(directory)
     count = manifest.get("page_count")
     if (manifest.get("schema") != DISPLAY_ARCHIVE_SCHEMA or manifest.get("archive_id") != archive_id
@@ -222,27 +233,65 @@ def _fdopen_owned(descriptor: int, mode: str, *, encoding: str | None = None):
         raise
 
 
-# LLM: POSIX逐层nofollow打开根与UUID目录，避免替换竞态；无dirfd平台仍检查链接和归档内包含关系。
-# 函数用途: 通过已打开的目录安全读写原文页，不能被替换目录的软链接导向其它位置。
-def _open_archive_file(path: Path, flags: int) -> int:
-    directory, root = path.parent, path.parent.parent
-    no_follow = getattr(os, "O_NOFOLLOW", 0)
-    if os.open not in os.supports_dir_fd:
-        if root.is_symlink() or directory.is_symlink() or path.is_symlink():
-            raise OSError("archive symlink")
-        if not path.resolve().is_relative_to(root.resolve()):
-            raise OSError("archive escaped")
-        return os.open(path, flags | no_follow, 0o600)
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | no_follow
-    root_descriptor = os.open(root, directory_flags)
+# 函数用途: 按已验证的归档编号计算唯一的新布局路径。
+def display_archive_dir(root: Path, archive_id: str) -> Path:
+    if not _ARCHIVE_ID.fullmatch(archive_id):
+        raise DisplayArchiveError("DISPLAY_REF_INVALID", "原文引用格式无效。")
+    return root / hex_prefix_bucket(archive_id) / archive_id
+
+
+# LLM: 只有真正的缺失可以触发旧路径查询；坏目录或链接不能被当作缺失。
+# 函数用途: 优先定位分桶归档，在退役标记发表前兼容旧的平铺归档。
+def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
+    sharded = display_archive_dir(root, archive_id)
     try:
-        directory_descriptor = os.open(directory.name, directory_flags, dir_fd=root_descriptor)
         try:
-            return os.open(path.name, flags | no_follow, 0o600, dir_fd=directory_descriptor)
+            with _archive_directory(root, sharded.relative_to(root).parts):
+                return sharded
+        except FileNotFoundError:
+            if legacy_fallback_enabled(root):
+                with _archive_directory(root, (archive_id,)):
+                    return root / archive_id
+            raise
+    except OSError as exc:
+        raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。") from exc
+
+
+# LLM: POSIX使用原逐段目录合同；便携分支逐段lstat拒绝链接，与原便携文件打开合同一致。
+# 函数用途: 固定归档的桶或UUID目录，退出关闭描述符。
+@contextmanager
+def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = False):
+    if os.open in os.supports_dir_fd:
+        descriptor = open_directory_beneath(root, parts, create=create, require_dir_fd=True)
+        try:
+            yield descriptor
         finally:
-            os.close(directory_descriptor)
-    finally:
-        os.close(root_descriptor)
+            os.close(descriptor)
+        return
+    directory = root
+    for part in ("", *parts):
+        directory = directory / part
+        if create and part:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise NotADirectoryError("unsafe archive directory")
+    yield None
+
+
+# LLM: 两种布局都从归档根逐段nofollow打开；不从路径形状推导其他受管根。
+# 函数用途: 通过已打开的UUID目录读写原文页。
+def _open_archive_file(path: Path, flags: int) -> int:
+    directory = path.parent
+    root = directory.parent
+    if root.name == hex_prefix_bucket(directory.name) and root.parent.name == "display_archives":
+        root = root.parent
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    with _archive_directory(root, directory.relative_to(root).parts) as descriptor:
+        if descriptor is not None:
+            return os.open(path.name, flags | no_follow, 0o600, dir_fd=descriptor)
+        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise OSError("unsafe archive file")
+        return os.open(path, flags | no_follow, 0o600)
 
 
 # LLM: 磁盘行同样是不可信输入；单页行数、字符及分片字段受限，损坏不得变成无界渲染。

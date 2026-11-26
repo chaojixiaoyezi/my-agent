@@ -31,10 +31,12 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import (
     ensure_private_dir,
+    open_directory_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,
     write_text_atomic_beneath,
 )
+from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
 from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .search import fts_rowid_aligned
@@ -163,6 +165,7 @@ class _PreparedRecord:
     visibility: str
     content_hash: str
     stored_path: str
+    legacy_path: Path | None
     created_at: float
     now: float
 
@@ -314,6 +317,17 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         with locked_json_path(path):
             self._write_body_unlocked(path, body)
 
+    # LLM: 正文的原子保存已同步桶内文件；迁移还须在 SQL 提交前同步桶在根中的目录项。
+    # 函数用途: 将新桶目录项持久化后再允许提交权威路径。
+    def _sync_migrated_bucket(self) -> None:
+        if os.open not in os.supports_dir_fd:
+            return
+        descriptor = open_directory_beneath(self.files_dir, (), require_dir_fd=True)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
     def _unlink_body(self, path: Path) -> None:
         try:
             parts = path.relative_to(self.files_dir).parts
@@ -336,12 +350,14 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         old = conn.execute(
             "SELECT created_at, content_path FROM records WHERE id=?", (clean_record_id,),
         ).fetchone()
-        if old and self._resolve_content_path(old["content_path"]) == legacy_path:
-            # SQLite 保存的旧路径仍有效，正文缺失重建时也保持原引用。
-            content_path = legacy_path
+        migrate_legacy = old is not None and self._resolve_content_path(old["content_path"]) == legacy_path
         # 原子写:blob 内容半写即损坏(体检实锤),统一走私有原子文本写：目录缺失按 0700 建、文件 0600。
         if write_content:
+            ensure_private_dir(self.files_dir)
+            ensure_routing_manifest(self.files_dir, strategy="hash_prefix_2")
             self._write_body_locked(content_path, params.content)
+            if migrate_legacy:
+                self._sync_migrated_bucket()
         now = time.time()
         metadata = params.metadata or {}
         return _PreparedRecord(
@@ -355,6 +371,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             visibility=str(params.visibility),
             content_hash=hashlib.sha256(params.content.encode("utf-8")).hexdigest(),
             stored_path=self._stored_path(content_path),
+            legacy_path=legacy_path if migrate_legacy else None,
             created_at=float(old["created_at"]) if old else now,
             now=now,
         )
@@ -514,7 +531,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             prepared = self._prepare_record(params, conn, write_content=False)
         path = self._resolve_content_path(prepared.stored_path)
 
+        ensure_routing_manifest(self.files_dir, strategy="hash_prefix_2", commit=self._local_write)
         self._local_write(lambda: self._write_body_unlocked(path, prepared.content))
+        if prepared.legacy_path is not None:
+            self._local_write(self._sync_migrated_bucket)
 
         # LLM: 仅在已持事件锁的原短window内调用原SQL叶，不含正文读、网络或等待。
         # 函数用途: 完成原记录/FTS/事件的单库事务内容。
@@ -529,6 +549,8 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             self._record_upsert_event(conn, prepared, append_records=self._append_coordinator_event_records)
         with self._coordinator_events_lock():
             self._coordinator_transaction(operation)
+        if prepared.legacy_path is not None:
+            self._local_write(lambda: self._unlink_body(prepared.legacy_path))
         return self._prepared_record_result(prepared)
 
     # LLM: 原行读/先擦body/SQL删除/commit/unlink/checkpoint相序保持；每个本地末叶重用当次scope，不能新源补偿。
@@ -801,7 +823,18 @@ def _upsert_record_serialized(store, params):
             store._record_upsert_event(conn, prepared)
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
+        # 仅在 SQLite 已提交新的权威路径后清理旧副本，失败时保留可重扫的孤立文件。
+        if prepared.legacy_path is not None:
+            store._unlink_body(prepared.legacy_path)
         return store._prepared_record_result(prepared)
+
+
+# 函数用途: 由显式维护确认本地记录根已无旧版平铺正文。
+def confirm_local_store_files_legacy_empty(files_dir: Path) -> bool:
+    return confirm_and_mark_legacy_flat_empty(
+        files_dir, strategy="hash_prefix_2",
+        is_legacy_entry=lambda entry: entry.name.endswith(".txt") and entry.is_file(follow_symlinks=False),
+    )
 
 
 # LLM: 坏JSON、非对象和超递归数据均不具备清理资格，不把解析失败洗成空终态。

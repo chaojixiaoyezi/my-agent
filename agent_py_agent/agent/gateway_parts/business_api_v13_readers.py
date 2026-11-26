@@ -52,6 +52,7 @@ from ..conversation.display_archive import (
     DisplayArchiveError,
     _read_manifest,
     read_display_archive_page,
+    resolve_display_archive_dir,
 )
 from ..conversation.usage_sources import UsageSourcePlan
 from ..local_storage.owner_read_index import (
@@ -1627,9 +1628,7 @@ class _OwnerReaders:
                 'next_action': '先调用 tool_calls.get，原样使用其 data.result_ref；不要将 operation_id、审计编号或宿主路径当 source_ref。',
                 'example': 'tool-operation://<run_id>/<operation_id>', 'retry_same_request': False})
         root = Path(self.store.storage.root) / 'display_archives'
-        if root.is_symlink():
-            raise ValueError('archive root changed')
-        reference = _read_manifest(root / source)
+        reference = _read_manifest(resolve_display_archive_dir(root, source))
         if reference['archive_id'] != source:
             raise ValueError('archive identity')
         thread = self.store.threads.require(reference['thread_id'])

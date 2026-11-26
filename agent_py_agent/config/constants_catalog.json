@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1949,
+  "count": 1952,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3900,6 +3900,22 @@
       "description": "macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。"
     },
     {
+      "name": "_ROUTING_CACHE_MAX_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/common/sharded_dir_routing.py",
+      "value": 128,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每个线程最多保留的清单快照数量。"
+    },
+    {
+      "name": "_ROUTING_MANIFEST_MAX_BYTES",
+      "file": "agent_py_agent/agent/common/sharded_dir_routing.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "分桶清单的最大可读字节数。"
+    },
+    {
       "name": "SUBPROCESS_ADMISSION_SNAPSHOT_TOP_OWNERS_COUNT",
       "file": "agent_py_agent/agent/common/subprocess_admission.py",
       "value": 8,
@@ -5106,6 +5122,14 @@
       "unit": "条",
       "category": "上限预算",
       "description": "小批维护至少允许枚举64项，避免少量未到期归档挡住本批有效工作。"
+    },
+    {
+      "name": "_DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES",
+      "file": "agent_py_agent/agent/conversation/display_archive_maintenance.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "只读探测须能判空全部256个空桶，但仍对无关条目设硬上限。"
     },
     {
       "name": "_DISPLAY_ARCHIVE_SCAN_MULTIPLIER_ENTRIES",

@@ -44,7 +44,9 @@ def test_full_thinking_archives_before_gateway_clip_and_keeps_ref_on_replay(tmp_
     for part in all_parts:
         reconstructed[part["row_index"]] += part["text"]
     assert "\n".join(reconstructed) == text
-    assert len(list((store.storage.root / "display_archives").iterdir())) == 1
+    # S8-5 起新归档写在 <2 位十六进制桶>/<id> 下，根里另有路由清单；按归档清单计数，与布局无关。
+    manifests = list((store.storage.root / "display_archives").rglob("manifest.json"))
+    assert [path.parent.name for path in manifests] == [reference["archive_id"]]
     live = read_background_transcript_events(agent, thread_id=thread.thread_id, after=0)["events"]
     completed = next(event for event in live if event["kind"] == "thinking_completed")
     assert completed["payload"]["display_archive_ref"] == reference

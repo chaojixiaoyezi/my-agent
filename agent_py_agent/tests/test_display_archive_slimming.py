@@ -17,7 +17,7 @@ DAY = 86400
 def _case(tmp_path, *, age=2, text="中🙂e\u0301" * 9000):
     store = SimpleNamespace(storage=SimpleNamespace(root=tmp_path), threads=SimpleNamespace(load=lambda _: True))
     ref = archive.archive_display_rows(SimpleNamespace(conversation_store=store), thread_id="thread-test", rows=[{"text": text}])
-    directory = tmp_path / "display_archives" / ref["archive_id"]
+    directory = archive.display_archive_dir(tmp_path / "display_archives", ref["archive_id"])
     os.utime(directory / "manifest.json", (NOW - age * DAY,) * 2)
     return store, ref, directory
 

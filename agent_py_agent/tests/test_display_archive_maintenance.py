@@ -8,6 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.sharded_dir_routing import (
+    ROUTING_MANIFEST_NAME,
+    is_hex_bucket_name,
+)
 from agent_py_agent.agent.conversation import display_archive as archive
 from agent_py_agent.agent.conversation import display_archive_maintenance as maintenance
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
@@ -88,12 +92,24 @@ def test_invalid_batch_limit_is_rejected(tmp_path, maximum):
         maintenance.compact_display_archives(tmp_path, max_archives=maximum)
 
 
+# LLM: S8-5 起 producer 写 root/<两位十六进制桶>/<id> 并发表路由清单；本文件验证的是旧平铺布局的轮转扫描合同（仍受支持），
+#   分桶布局由 test_s8_5_sharded_directories 覆盖。
+# 函数用途: 把真实 producer 写出的分桶归档改回 S8-5 之前的平铺布局：移出各桶、删空桶和路由清单。
+def _as_legacy_flat(root):
+    for bucket in [entry for entry in root.iterdir() if entry.is_dir() and is_hex_bucket_name(entry.name)]:
+        for directory in list(bucket.iterdir()):
+            directory.rename(root / directory.name)
+        bucket.rmdir()
+    (root / ROUTING_MANIFEST_NAME).unlink(missing_ok=True)
+
+
 def _ordered_archives(tmp_path, count):
     """真实 producer 建档后按实际枚举顺序选前缀，不假定文件系统按创建顺序返回。"""
     store = SimpleNamespace(storage=SimpleNamespace(root=tmp_path), threads=SimpleNamespace(load=lambda _: True))
     refs = [archive.archive_display_rows(SimpleNamespace(conversation_store=store),
             thread_id='thread-test', rows=[{'text': f'归档-{number}'}]) for number in range(count)]
     root = tmp_path / 'display_archives'
+    _as_legacy_flat(root)
     by_id = {ref['archive_id']: ref for ref in refs}
     with os.scandir(root) as entries:
         ordered = [(by_id[entry.name], root / entry.name) for entry in entries]
@@ -270,7 +286,7 @@ def test_scan_cursor_cache_is_bounded_and_refreshes_recent_directories(tmp_path,
     before = list(cursors.items())
     assert maintenance.compact_display_archives(roots[1], max_archives=0)['scanned'] == 0
     assert list(cursors.items()) == before
-    assert not any(list(root.iterdir()) for root in roots)
+    assert not any(path.name != ROUTING_MANIFEST_NAME for root in roots for path in root.iterdir())
 
 
 @pytest.mark.parametrize(('maximum', 'budget'), [(1, 64), (5, 80)])
@@ -498,7 +514,9 @@ def _r7_observed(monkeypatch):
         def __next__(self):
             entry = next(self.entries)
             calls[-1] += 1
-            self.names.add(entry.name)
+            # 整轮扫完且无平铺归档时 S8-5 会在根下发表路由清单；它照样消耗枚举预算，但不是被扫的条目。
+            if entry.name != ROUTING_MANIFEST_NAME:
+                self.names.add(entry.name)
             return entry
 
         def __exit__(self, *args):

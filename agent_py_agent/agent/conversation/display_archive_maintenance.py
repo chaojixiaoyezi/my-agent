@@ -17,6 +17,13 @@ from pathlib import Path
 from threading import RLock
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..common.sharded_dir_routing import (
+    confirm_and_mark_legacy_flat_empty,
+    hex_prefix_bucket,
+    is_hex_bucket_name,
+    legacy_fallback_enabled,
+    read_routing_state,
+)
 from ..memory_store.retention_models import MemoryRetentionPolicy
 from .display_archive import (
     _ARCHIVE_ID,
@@ -37,6 +44,8 @@ _DISPLAY_ARCHIVE_DAY_SECONDS = 86400
 _DISPLAY_ARCHIVE_SCAN_MULTIPLIER_ENTRIES = 16
 # 小批维护至少允许枚举64项，避免少量未到期归档挡住本批有效工作。
 _DISPLAY_ARCHIVE_MIN_SCAN_BUDGET_ENTRIES = 64
+# 只读探测须能判空全部256个空桶，但仍对无关条目设硬上限。
+_DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES = 512
 
 # 只保留有限个目录/操作的内存进度；新进程从归档根父目录的游标文件恢复，不向归档目录写游标文件。
 _scan_cursors: OrderedDict[tuple[int, int, str], int] = OrderedDict()
@@ -234,16 +243,20 @@ def _compact(fd, manifest):
 # LLM: 只检查当前窗口内的目录项，沿原dirfd与逐档错误合同处理；成功名额耗尽后不多取下一项。
 #   续扫迭代器可能给出已被删除的旧名，按已枚举计入预算但不算检查或错误。
 # 函数用途: 扫描一个有界窗口，返回实际枚举数、是否达到处理上限及已消失项数。
-def _scan_entries(root, entries, budget, maximum, action, result):
+def _scan_entries(scans, entries, budget, maximum, action, result):
     inspected = vanished = 0
-    for entry in islice(entries, budget):
+    for name, parent, unsafe_bucket in islice(entries, budget):
         inspected += 1
-        if not _ARCHIVE_ID.fullmatch(entry.name):
+        if unsafe_bucket:
+            result["errors"] += 1
+        if parent is None:
             continue
         try:
-            fd = _open_directory(root, entry.name)
+            fd = _open_directory(parent, name)
         except FileNotFoundError:
             vanished += 1
+            if parent == scans.root_descriptor:
+                scans.flat_remaining -= 1
             continue
         except OSError:
             result["scanned"] += 1
@@ -251,8 +264,10 @@ def _scan_entries(root, entries, budget, maximum, action, result):
             continue
         result["scanned"] += 1
         try:
-            key = action(root, fd, entry.name)
+            key = action(parent, fd, name)
             result[key or "skipped"] += 1
+            if key == "removed" and parent == scans.root_descriptor:
+                scans.flat_remaining -= 1
         except (OSError, ValueError, KeyError, DisplayArchiveError):
             result["errors"] += 1
         finally:
@@ -262,19 +277,73 @@ def _scan_entries(root, entries, budget, maximum, action, result):
     return inspected, False, vanished
 
 
-# LLM: 迭代器用独立打开的目录描述，不复制持flock的根FD，跨调用保留也不延长维护锁；ExitStack承担scandir关闭责任。
-# 函数用途: 为已锁归档根打开一个可跨调用续读的目录迭代器。
+# 类用途: 持有同一维护扫描的根、桶和各自迭代器，以及旧布局观察结果。
+class _ArchiveScan(ExitStack):
+    include_flat = True
+    flat_remaining = 0
+    root_descriptor: int
+
+
+# LLM: 桶名、桶中的占位项以及坏桶都消耗预算；每条有效归档仅交给实际父FD处理。
+# 函数用途: 惰性枚举两种目录布局，暂停时只持有至多一个桶。
+def _archive_scan_entries(descriptor, scans, entries):
+    for entry in entries:
+        name = entry.name
+        if is_hex_bucket_name(name):
+            try:
+                bucket = _open_directory(descriptor, name)
+            except FileNotFoundError:
+                yield name, None, False
+                continue
+            except OSError:
+                yield name, None, True
+                continue
+            try:
+                yield name, None, False
+                with os.scandir(bucket) as children:
+                    for child in children:
+                        valid = _ARCHIVE_ID.fullmatch(child.name) and hex_prefix_bucket(child.name) == name
+                        yield child.name, bucket if valid else None, False
+            finally:
+                os.close(bucket)
+        elif _ARCHIVE_ID.fullmatch(name):
+            scans.flat_remaining += 1
+            yield name, descriptor if scans.include_flat else None, False
+        else:
+            yield name, None, False
+
+
+# LLM: 独立打开根FD，不延长维护锁；ExitStack按序关闭活桶、根迭代器和根FD。
+# 函数用途: 为已锁归档根打开一个可跨调用续读的迭代器。
 def _open_scan(root):
+    scans = _ArchiveScan()
     descriptor = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
-    scans = ExitStack()
+    scans.root_descriptor = descriptor
+    scans.callback(os.close, descriptor)
     try:
-        entries = iter(scans.enter_context(os.scandir(descriptor)))
+        entries = scans.enter_context(os.scandir(descriptor))
+        archives = _archive_scan_entries(descriptor, scans, entries)
+        scans.callback(archives.close)
     except BaseException:
         scans.close()
         raise
-    finally:
-        os.close(descriptor)
-    return scans, entries
+    return scans, archives
+
+
+# LLM: 只有整轮均无剩余平铺项才可标记，写者只创建分桶，因此断点后也不会遗漏新平铺项。
+# 函数用途: 使用已完成扫描的根身份发表旧布局退役状态。
+def _mark_completed_archive_scan(root_path, root_info, scans, result):
+    if result["errors"] or not scans.include_flat or scans.flat_remaining:
+        return
+    try:
+        confirm_and_mark_legacy_flat_empty(
+            root_path, strategy="hash_prefix_2",
+            is_legacy_entry=lambda entry: bool(_ARCHIVE_ID.fullmatch(entry.name)),
+            scanned_root=root_info,
+        )
+    except BlockingIOError:
+        # 同根首次发表进行中，下一轮再写退役标记，无需延长维护锁。
+        pass
 
 
 # LLM: 游标只写归档根父目录下的普通单链接点文件，且父目录中的display_archives须仍是已锁根inode；坏、缺、超出sys.maxsize或身份不符一律视为0。
@@ -349,6 +418,7 @@ def _maintain(value, maximum, action, *, idle_seconds):
     try:
         with _locked_root(root_path) as root:
             root_info = os.fstat(root)
+            include_flat = legacy_fallback_enabled(root_path)
             # 两个闭包都名为action，限定名才区分合页和TTL；身份取已锁住的FD，不重走路径。
             operation = action.__qualname__
             cursor_key = (int(root_info.st_dev), int(root_info.st_ino), operation)
@@ -368,7 +438,10 @@ def _maintain(value, maximum, action, *, idle_seconds):
                 # 名额已满：临时迭代器只查目录头一个预算窗口，不改内存或持久游标，等占用者跑完一轮让出。
                 scans, entries = _open_scan(root)
                 with scans:
-                    inspected, hit_limit, _ = _scan_entries(root, entries, scan_budget, maximum, action, result)
+                    scans.include_flat = include_flat
+                    inspected, hit_limit, _ = _scan_entries(scans, entries, scan_budget, maximum, action, result)
+                    if inspected < scan_budget and not hit_limit:
+                        _mark_completed_archive_scan(root_path, root_info, scans, result)
                 result["backlog"] = int(inspected == scan_budget)
                 if inspected < scan_budget and not hit_limit:
                     with _scan_cursor_lock:
@@ -381,6 +454,7 @@ def _maintain(value, maximum, action, *, idle_seconds):
             try:
                 if scans is None:
                     scans, entries = _open_scan(root)
+                scans.include_flat = include_flat
                 replay_limit = min(replay, scan_budget)
                 replayed = sum(1 for _ in islice(entries, replay_limit))
                 replay -= replayed
@@ -391,20 +465,24 @@ def _maintain(value, maximum, action, *, idle_seconds):
                     scans.close()
                     offset = replay = 0
                     scans, entries = _open_scan(root)
-                inspected, hit_limit, vanished = _scan_entries(root, entries, scan_budget, maximum, action, result)
+                    scans.include_flat = include_flat
+                inspected, hit_limit, vanished = _scan_entries(scans, entries, scan_budget, maximum, action, result)
                 result["backlog"] = int(inspected == scan_budget)
                 position = max(0, offset + inspected - result["removed"] - vanished)
                 if inspected < scan_budget and not hit_limit:
                     # 走到目录尾：关闭旧迭代器；有键等待名额时就此让出，否则从头只补到本次起点，回绕与正常检查共用本次预算。
+                    _mark_completed_archive_scan(root_path, root_info, scans, result)
                     scans.close()
                     scans, position = None, 0
                     if offset and not _scan_waiting:
                         removed_before_wrap = result["removed"]
                         limit = min(offset, scan_budget - inspected)
                         scans, entries = _open_scan(root)
-                        wrapped, hit_limit, vanished = _scan_entries(root, entries, limit, maximum, action, result)
+                        scans.include_flat = legacy_fallback_enabled(root_path)
+                        wrapped, hit_limit, vanished = _scan_entries(scans, entries, limit, maximum, action, result)
                         position = max(0, wrapped - (result["removed"] - removed_before_wrap) - vanished)
                         if wrapped < limit and not hit_limit:
+                            _mark_completed_archive_scan(root_path, root_info, scans, result)
                             scans.close()
                             scans, position = None, 0
             except BaseException:
@@ -515,8 +593,18 @@ def _display_archive_lane_nonempty(root):
             return False
         descriptor = open_directory_beneath(directory, (), require_dir_fd=True)
         try:
-            with os.scandir(descriptor) as entries:
-                return next(entries, None) is not None
+            scans, entries = _open_scan(descriptor)
+            with scans:
+                state = read_routing_state(directory)
+                scans.include_flat = state is None or state["legacy_flat_empty"] is not True
+                for index, (_, parent, unsafe_bucket) in enumerate(
+                    islice(entries, _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES), start=1,
+                ):
+                    # 探测预算用完时由维护器续扫，避免将长前缀后的归档判空。
+                    if parent is not None or unsafe_bucket or index == _DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES:
+                        return True
+                # 最后一次移除若正好达到预算，仍允许补完退役扫描。
+                return state is not None and scans.include_flat
         finally:
             os.close(descriptor)
     except (FileNotFoundError, NotADirectoryError):
