@@ -68,6 +68,36 @@ def _segmented_message_stamp(store, thread_id):
     return revision if revision[0] is not None else None
 
 
+# LLM: S5-4c：停泊探针的快路径，只在能证明普通布局的单文件观测未变时返回基线（就是此刻的观测），不做 nofollow
+#   目录遍历。按绝对路径 lstat hot 文件：与基线逐项相同（同一 (dev, ino)，size/mtime/ctime/mode 未变）即同一文件未被
+#   追加、改写或换段，空基线（没有消息文件）要它仍不存在；两种情况都还要 manifest 仍不存在（换段的准备阶段先写
+#   manifest 再换 hot 文件）。其余情况（有差异、出现 manifest、不是原生读口、观测出错）一律返回 None，交完整观测判定，
+#   唤醒结论与原来相同。硬链接、属主/权限/ACL 变化都会改 ctime；父目录不可搜索时 lstat 报错。
+# 函数用途: 能证明消息源未变时用两次 lstat 给出停泊探针的源观测（即基线），否则返回 None。
+def _unchanged_plain_source(store, thread_id, baseline):
+    if type(store) is not ConversationStore or type(store.messages) is not MessageStore or store.messages.storage is not store.storage:
+        return None
+    path = store.storage.message_path(thread_id)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    except (OSError, ValueError):
+        return None
+    if info is None:
+        if baseline != ():
+            return None
+    elif (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode) != baseline:
+        return None
+    try:
+        os.lstat(path.with_suffix('.manifest.json'))
+    except FileNotFoundError:
+        return baseline
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 # LLM: 同一次读取里游标重置判定与等待水位都是“读前”观测，背靠背各做一次 nofollow 目录遍历；这里只让它们共用第一次
 #   的结果。备忘随上下文结束丢弃，不跨请求、不跨线程；读后复核（空页缓存的 after）与停泊探针始终重新观测。
 #   异常不进备忘，下一调用方照原样重新观测。3.14t 上本段内启动的线程（及本段内复制的 Context）会继承这份绑定：备忘
@@ -179,19 +209,21 @@ class _NoticeWatch:
         self._before = self.read_stamp(pre_read=True)
 
     # LLM: pre_read 只由构造时的水位使用（与同一读取的游标重置共用读前观测，水位只会更早、不会漏变化）；
-    #   停泊探针按默认值每次重新观测。
+    #   停泊探针按默认值每次重新观测：S5-4c 先走 lstat 快路径，它给不出结论时才做完整观测。
     # 函数用途: 读取本线程消息源与后台过程流的唤醒水位。
     def read_stamp(self, *, pre_read=False):
         from ..conversation.background_transcript import peek_background_transcript_stamp
 
         try:
-            source = (_pre_read_source_stamp if pre_read else _plain_message_source_stamp)(self._store, self._thread_id)
-            if source is not None:
-                # 空线程的等待只看自己的文件。另一线程新建共用父目录不构成本线程变化。
-                source = source[-1] or ()
-            else:
-                # T5A-25：分段布局没有单文件观测；不再按“未变”处理，否则只有追加消息时要等到长轮询截止。
-                source = _segmented_message_stamp(self._store, self._thread_id)
+            source = None if pre_read else _unchanged_plain_source(self._store, self._thread_id, self._before[0])
+            if source is None:
+                source = (_pre_read_source_stamp if pre_read else _plain_message_source_stamp)(self._store, self._thread_id)
+                if source is not None:
+                    # 空线程的等待只看自己的文件。另一线程新建共用父目录不构成本线程变化。
+                    source = source[-1] or ()
+                else:
+                    # T5A-25：分段布局没有单文件观测；不再按“未变”处理，否则只有追加消息时要等到长轮询截止。
+                    source = _segmented_message_stamp(self._store, self._thread_id)
         except FileNotFoundError:
             source = ()
         except (OSError, ValueError, TypeError, AttributeError):
