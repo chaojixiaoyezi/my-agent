@@ -564,7 +564,8 @@ def _parkable(record) -> bool:
 
 # LLM: S3-11a：只由当前借用线程在借用结束后调用（借出的租期须已失效）；成功后调用方不得再碰该连接。复位或核对任何一步
 #   失败都物理关闭：关闭确认之后才退出 SH 门、归还额度（I11）。不可停放的连接（非 shareable、他线程或他进程的登记）
-#   同样直接关闭，所以调用方可以把它当作 close_runtime_connection 的替代。
+#   同样直接关闭，所以调用方可以把它当作 close_runtime_connection 的替代。T5A-23：退役时仍借出中的连接（代次已不符）
+#   归还即关闭，关完若该库已无活连接就删掉代次表项，不再留到下一次退役该库（动态库路径会一直留着）。
 # 函数用途: 把用完的可停放连接复位、核对后放回跨线程停放栈；不能停放就物理关闭。返回是否已停放。
 def park_runtime_connection(conn) -> bool:
     capacity = parked_process_capacity()
@@ -595,12 +596,14 @@ def park_runtime_connection(conn) -> bool:
     with _PARKED_LOCK:
         same_db = sum(len(stack) for key, stack in _PARKED.items() if key[0] == path)
         total = sum(len(stack) for stack in _PARKED.values())
-        parked = (_PARKED_EPOCHS.get(path, 0) == record["epoch"] and same_db < SQLITE_PARKED_PER_DB_COUNT
-                  and total < capacity)
+        retired = _PARKED_EPOCHS.get(path, 0) != record["epoch"]
+        parked = not retired and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
             _PARKED.setdefault(record["shared"], []).append(record)
     if not parked:
         _close_parked(record)
+        if retired:
+            _prune_parked_epoch(path)
         return False
     # T4-03：停放不归还额度票据（连接仍占着库、进程与 FD 额度），与池把连接放回空闲栈同型（S3 复审 D-P1-2）：
     #   通知容量账本，排队的准入者醒来先回收这条停放连接再重试，不必睡满准入期限。在停放锁外调用。
