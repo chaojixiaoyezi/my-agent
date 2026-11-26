@@ -163,6 +163,10 @@ def test_owner_maintenance_publishes_both_real_history_lane_receipts(tmp_path, m
         assert not state['errors']
         fallbacks.update(state['lane_fallback_kinds'])
         for kind, report in state['lane_reports'].items():
+            # S8-1 起 runtime_history 的 owner 报告另带追赶节拍，不属于共享通道回执的固定字段，拆出后再校验回执。
+            report = dict(report)
+            pacing = {key: report.pop(key) for key in ('catchup_rounds', 'paused_for_headroom') if key in report}
+            assert not pacing or kind == 'runtime_history'
             receipt = {'cursor': state['cursors'][kind], **report}
             assert storage_lanes.validate_lane_receipt(receipt) == receipt
             assert {'cursor', 'complete', 'items', 'bytes'} <= receipt.keys()

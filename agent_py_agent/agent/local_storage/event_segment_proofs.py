@@ -10,14 +10,19 @@ import os
 import re
 import stat
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
 
 from ..common.json_io import _sync_parent_directory, write_private_json_file_atomic_unlocked
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath, unlink_file_beneath
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
-from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
+from ..user_space.storage_lanes import (
+    STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+)
 from .events import EVENT_SEGMENT_MANIFEST_SCHEMA, event_segment_manifest_path
 
 # metadata 里按量证明续读游标的键；只记录当前正在核对的那一个段。
@@ -54,7 +59,7 @@ def segment_day(name: str) -> date | None:
 def segment_name_expired(day: date | None, age_before: float | None) -> bool:
     if day is None or age_before is None:
         return False
-    return day + timedelta(days=1) < date.fromisoformat(_date_key(age_before))
+    return date.fromisoformat(_date_key(age_before)) - day > timedelta(days=1)
 
 
 # LLM: 只读、no-follow、单链接普通文件；形状不符的对象不是本维护封存的段，抛 OSError 由调用方跳过且不改动它。
@@ -246,6 +251,155 @@ def _quarantine_record_path(segment: Path) -> Path:
     return segment.with_name(segment.name.removesuffix(".jsonl") + ".quarantine.json")
 
 
+# 函数用途: 区分实际封存目录、缺失目录与不能访问的链接。
+def _event_directory_identity(directory: Path) -> tuple[int, int] | None:
+    try:
+        info = directory.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+
+
+# LLM: 支持目录描述符的平台固定已验证目录；移植路径复核同一目录身份。
+# 函数用途: 惰性枚举真实封存目录，退出时关闭扫描器与目录描述符。
+@contextmanager
+def _event_directory_entries(directory: Path):
+    identity = _event_directory_identity(directory)
+    if identity is None:
+        yield ()
+    elif os.scandir in os.supports_fd:
+        descriptor = open_directory_beneath(directory, ())
+        try:
+            with os.scandir(descriptor) as entries:
+                yield entries
+        finally:
+            os.close(descriptor)
+    else:
+        with os.scandir(directory) as entries:
+            if _event_directory_identity(directory) != identity:
+                raise OSError("event directory changed during discovery")
+            yield entries
+
+
+# 函数用途: 判断目录项是不是普通的封存 JSONL 文件。
+def _is_segment_entry(entry) -> bool:
+    return entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False)
+
+
+# LLM: 按需检查两处目录，找到第一条实体文件就停止，不读取段正文。
+# 函数用途: 发现仅剩常规或隔离封存段的旧工作区。
+def events_daily_has_segments(segment_dir: Path) -> bool:
+    if _event_directory_identity(segment_dir) is None:
+        return False
+    for directory in (segment_dir, segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME):
+        with _event_directory_entries(directory) as entries:
+            if any(_is_segment_entry(entry) for entry in entries):
+                return True
+    return False
+
+
+# 函数用途: 记录可定位的单段错误，沿用通道回执条数上限。
+def _record_legacy_segment_error(result: dict, code: str, name: str, error: Exception) -> None:
+    if len(result["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
+        result["errors"].append({"code": code, "path": name, "error_type": type(error).__name__})
+
+
+# 函数用途: 固定尾窗读取所使用的文件身份，排除只读访问造成的 atime 变化。
+def _legacy_segment_stamp(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+# LLM: 不推断 SQL 事实，只有段名和本段尾窗共同证明过期才删除。
+# 函数用途: 在原写门里独立清理无库工作区的过期段及已有隔离段。
+def expire_legacy_event_segments_without_db(
+    segment_dir: Path, *, age_before: float | None, max_bytes: int, write=None,
+) -> dict:
+    result = {"removed_segments": 0, "removed_bytes": 0, "expired_by_age": 0,
+              "quarantined_segments": 0, "scanned_bytes": 0, "complete": True, "errors": []}
+    if age_before is None:
+        return result
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("event scan byte budget must be positive")
+    identity = _event_directory_identity(segment_dir)
+    if identity is None:
+        return result
+
+    # 函数用途: 进入同一原末门后复核工作目录，避免对已更换目录执行旧证明。
+    def commit(operation, *, touches_quarantine=False):
+        # 函数用途: 只在获准写入且目录仍一致时执行本次实际文件操作。
+        def checked():
+            if _event_directory_identity(segment_dir) != identity:
+                raise OSError("event directory changed before commit")
+            quarantine = segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME
+            if touches_quarantine and quarantine.is_symlink():
+                raise OSError("event quarantine directory is a symbolic link")
+            return operation()
+
+        return checked() if write is None else write(checked)
+
+    # 本拍刚隔离的坏段留给后续维护，隔离证据不会在同一拍被按龄删掉。
+    quarantine_write = partial(commit, touches_quarantine=True)
+    try:
+        removed, size = expire_quarantined_segments(segment_dir, age_before, quarantine_write)
+        result.update(removed_segments=removed, removed_bytes=size, expired_by_age=removed,
+                      complete=removed < STORAGE_LANE_SLICE_ENTRIES)
+    except OSError as error:
+        _record_legacy_segment_error(result, "event_quarantine_expiration_failed",
+                                     EVENT_SEGMENT_QUARANTINE_DIRNAME, error)
+    with _event_directory_entries(segment_dir) as entries:
+        names = sorted(entry.name for entry in entries if _is_segment_entry(entry)
+                       and segment_name_expired(segment_day(entry.name), age_before))
+    for name in names:
+        remaining = max_bytes - result["scanned_bytes"]
+        if remaining <= 0:
+            result["complete"] = False
+            break
+        path = segment_dir / name
+        try:
+            observed = _legacy_segment_stamp(path)
+            facts, scanned = segment_tail_facts(path, remaining)
+        except EventSegmentCorrupt as error:
+            result["scanned_bytes"] += error.scanned_bytes
+            try:
+                if _legacy_segment_stamp(path) != observed:
+                    raise OSError("event segment changed after tail read")
+                quarantine_segment(path, str(error), quarantine_write)
+            except OSError as failure:
+                _record_legacy_segment_error(result, "event_segment_quarantine_failed", name, failure)
+            else:
+                result["quarantined_segments"] += 1
+                _record_legacy_segment_error(result, "event_segment_quarantined", name, error)
+            continue
+        except OSError as error:
+            _record_legacy_segment_error(result, "event_segment_unreadable", name, error)
+            continue
+        result["scanned_bytes"] += scanned
+        if facts is None:
+            result["complete"] = False
+            break
+        if facts[1] >= age_before:
+            continue
+
+        # LLM: 先删伴生 manifest；中断后源段仍可重新按龄举证，原语同步父目录。
+        # 函数用途: 核对同一源段并提交它和伴生 manifest 的删除。
+        def remove():
+            if _legacy_segment_stamp(path) != observed:
+                raise OSError("event segment changed after tail read")
+            unlink_file_beneath(segment_dir, (event_segment_manifest_path(path).name,))
+            unlink_file_beneath(segment_dir, (name,))
+
+        try:
+            commit(remove)
+        except OSError as error:
+            _record_legacy_segment_error(result, "event_segment_expiration_failed", name, error)
+        else:
+            result["removed_segments"] += 1
+            result["removed_bytes"] += observed[4]
+            result["expired_by_age"] += 1
+    return result
+
+
 # LLM: 只看隔离目录里本维护命名的段；按段名日期（同一天余量）删除段及其 manifest 与隔离记录，每拍至多一页条目。
 # 函数用途: 按龄删除隔离段，返回 (删除段数, 删除字节数)。
 def expire_quarantined_segments(segment_dir: Path, age_before: float | None, write) -> tuple[int, int]:
@@ -271,12 +425,8 @@ def expire_quarantined_segments(segment_dir: Path, age_before: float | None, wri
 
 # 函数用途: 隔离目录里本维护命名的段名，排序后取一页；目录不存在时为空。
 def _quarantine_page(directory: Path) -> list[str]:
-    try:
-        with os.scandir(directory) as entries:
-            names = sorted(entry.name for entry in entries
-                           if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False))
-    except FileNotFoundError:
-        return []
+    with _event_directory_entries(directory) as entries:
+        names = sorted(entry.name for entry in entries if _is_segment_entry(entry))
     return names[:STORAGE_LANE_SLICE_ENTRIES]
 
 

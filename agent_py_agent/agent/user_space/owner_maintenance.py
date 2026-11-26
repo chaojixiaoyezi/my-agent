@@ -12,7 +12,7 @@ import os
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -510,7 +510,9 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None, c
 
 # LLM: 三个固定库名与workspace一层只发现一次；事件维护显式包含JSONL-only的local.db候选，坏来源只报告一次。
 # 函数用途: 共用LocalStore数据库与事件发现；默认不建库，事件恢复仍拒绝链接及特殊文件。
-def _local_store_database_paths(home: Path, *, include_event_files: bool = False) -> tuple[list[Path], list[dict[str, str]]]:
+def _local_store_database_paths(
+    home: Path, *, include_event_files: bool = False, include_segment_only_dirs: bool = False,
+) -> tuple[list[Path], list[dict[str, str]]]:
     candidates = [home / name for name in ("data/local_store.sqlite3", "data/local_store/local.db", "local_store/local.db")]
     workspaces = home / "workspace" / "runtime" / "workspaces"
     result, errors = [], []
@@ -521,16 +523,19 @@ def _local_store_database_paths(home: Path, *, include_event_files: bool = False
         errors.append({"source": "workspace_scan", "error_type": type(exc).__name__})
     for path in dict.fromkeys(candidates):
         try:
-            if _local_store_candidate_exists(home, path, include_event_files=include_event_files):
+            if _local_store_candidate_exists(home, path, include_event_files=include_event_files,
+                                             include_segment_only_dirs=include_segment_only_dirs):
                 result.append(path)
         except OSError as exc:
             errors.append({"source": str(path.relative_to(home)), "error_type": type(exc).__name__})
     return result, errors
 
 
-# LLM: 不做扫描、不跟随父目录/叶/files链接；JSONL-only只归固定local.db候选，不能给legacy sqlite3误建新库。
-# 函数用途: 核对同一候选数据库或可恢复事件文件是否真实存在；IO故障由调用者准确记一次。
-def _local_store_candidate_exists(home: Path, path: Path, *, include_event_files: bool) -> bool:
+# LLM: 缺库的事件目录只归固定 local.db 候选，不能给 legacy sqlite3 误建新库。
+# 函数用途: 发现真实数据库、活动事件文件或显式纳入的只含封存段目录。
+def _local_store_candidate_exists(
+    home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
+) -> bool:
     if (not _real_owner_directory(home, path.parent) or path.is_symlink()
             or (path.parent / "files").is_symlink()):
         return False
@@ -540,6 +545,15 @@ def _local_store_candidate_exists(home: Path, path: Path, *, include_event_files
             return False
         if path.exists() and not path.is_file():
             return False
+        if include_segment_only_dirs:
+            from ..local_storage.event_segment_proofs import events_daily_has_segments
+            from ..local_storage.events import event_segments_dir
+
+            segment_dir = event_segments_dir(event_path)
+            if segment_dir.is_symlink():
+                return False
+            if path.name == "local.db" and not (path.is_file() or event_path.is_file()):
+                return events_daily_has_segments(segment_dir)
         return path.is_file() or (path.name == "local.db" and event_path.is_file())
     return path.is_file()
 
@@ -886,18 +900,24 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
         from ..memory_store.retention_scan import _load_policy
 
         # 双轨审查 D-P1-1：日维护、transition 与配额续作都走这里；按执行时现读的策略否决（含按任务 hold）。
-        veto = local_events_deletion_veto(*_load_policy(Path(home.owner_retention_json)))
+        policy, policy_error = _load_policy(Path(home.owner_retention_json))
+        veto = local_events_deletion_veto(policy, policy_error)
         if veto is not None:
             return {"executed": False, "reason": veto}
-        databases, discovery_errors = _local_store_database_paths(home.owner_home_dir, include_event_files=True)
+        age_before = (now - timedelta(days=policy.audit_days).total_seconds()
+                      if policy is not None and policy_error is None and policy.maintenance_enabled
+                      and policy.audit_days > 0 else None)
+        databases, discovery_errors = _local_store_database_paths(
+            home.owner_home_dir, include_event_files=True, include_segment_only_dirs=True,
+        )
         if not databases:
             if discovery_errors:
                 return {"executed": False, "reason": "error", "counts_complete": False,
                         "error_type": discovery_errors[0]["error_type"], "discovery_errors": discovery_errors}
             return {"executed": False, "reason": "no_local_store"}
         selected, position = _maintenance_store_page(databases, home.owner_home_dir, cursor)
-        results = [_maintain_event_store(path.parent, now=now, commit_transition=commit_transition, db_path=path)
-                   for path in selected]
+        results = [_maintain_event_store(path.parent, now=now, commit_transition=commit_transition, db_path=path,
+                                         age_before=age_before) for path in selected]
         if len(results) == 1:
             summary = results[0]
         else:
@@ -906,7 +926,8 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
                        "counts_complete": all(result.get("ok", False) for result in results),
                        "side_effects_unknown": any(result.get("side_effects_unknown", False) for result in results),
                        **{key: sum(result.get(key, 0) for result in results)
-                          for key in ("selected", "deleted_db", "deleted_jsonl")},
+                          for key in ("selected", "deleted_db", "deleted_jsonl", "removed_segments", "removed_bytes",
+                                      "expired_by_age", "quarantined_segments", "scanned_bytes")},
                        "stores": [{"directory": str(path.parent.relative_to(home.owner_home_dir)),
                                    "database": str(path.relative_to(home.owner_home_dir)), **result}
                                   for path, result in zip(selected, results, strict=True)]}
@@ -924,39 +945,61 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
 # LLM: 普通模式沿原Store；C只临时运输当次commit，不把完整maintain包进T，不把回调留在Store或启动线程。
 #   普通异常可能发生在SQL提交后，不能将未完成冒充零副作用，也不根据缺失阶段结果推算删除数。
 # 函数用途: 对原库精确文件名推进一批维护，兼容目录旧调用，不误建legacy库的local.db。
-def _maintain_event_store(directory: Path, *, now: float, commit_transition=None, db_path: Path | None = None) -> dict[str, Any]:
+def _maintain_event_store(
+    directory: Path, *, now: float, commit_transition=None, db_path: Path | None = None, age_before: float | None = None,
+) -> dict[str, Any]:
     try:
         from contextlib import nullcontext
+        from functools import partial
 
-        from ..common.global_write_commit import global_write_commit_scope
+        from ..common.global_write_commit import execute_global_write, global_write_commit_scope
         from ..local_storage import LocalStore
-        from ..local_storage.maintenance import STEADY_STATE_EVENTS_MAX_DELETE
+        from ..local_storage.event_segment_proofs import expire_legacy_event_segments_without_db
+        from ..local_storage.events import event_segments_dir
+        from ..local_storage.maintenance import (
+            STEADY_STATE_EVENTS_KEEP_LAST,
+            STEADY_STATE_EVENTS_MAX_DELETE,
+        )
+        from .storage_lanes import STORAGE_LANE_SLICE_BYTES
 
-        with global_write_commit_scope(commit_transition) if commit_transition is not None else nullcontext():
-            store = LocalStore(db_path or directory / "local.db",
-                               **({"coordinator_io": True} if commit_transition is not None else {}))
+        target_db = db_path or directory / "local.db"
+        event_path = directory / "events.jsonl"
+        segment_dir = event_segments_dir(event_path)
+        coordinator = commit_transition is not None
+        if target_db.is_symlink() or event_path.is_symlink() or segment_dir.is_symlink():
+            return {"executed": False, "reason": "unsafe_event_store_path", "counts_complete": False}
+        with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
+            if not target_db.exists() and not event_path.exists():
+                # 只有封存段的旧工作区没有 SQL 事实，不能用 LocalStore 构造一份空库。
+                write = partial(execute_global_write, require_scope=True) if coordinator else None
+                progress = expire_legacy_event_segments_without_db(
+                    segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES, write=write,
+                )
+                return {"executed": True, "ok": True, "selected": 0, "deleted_db": 0,
+                        "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"], **progress}
+
+            store = LocalStore(target_db, **({"coordinator_io": True} if coordinator else {}))
             steps = []
-            with store._connection() as conn:
-                resumable = conn.execute("SELECT 1 FROM metadata WHERE key='events_prune_cursor'").fetchone() is not None
-            if resumable or store.events_path.exists() and store.events_path.stat().st_size > 4 * 1024 * 1024:
-                # 保留原maintain_events故障/观测钩子，只为本Store选择有界底层批次。
-                def bounded(*, before=None, dry_run=False, keep_last=None, max_delete=None):
-                    from ..local_storage.maintenance import (
-                        STEADY_STATE_EVENTS_KEEP_LAST,
-                        STEADY_STATE_EVENTS_MAX_DELETE,
-                    )
 
-                    report = store.prune_events_step(before=before,
-                        keep_last=STEADY_STATE_EVENTS_KEEP_LAST, max_delete=STEADY_STATE_EVENTS_MAX_DELETE)
-                    steps.append(report)
-                    return report
+            # LLM: 保留原维护钩子，按量及按龄都消耗同一个有界底层步骤。
+            # 函数用途: 把当次严格策略的按龄截止值传给事件裁剪步骤。
+            def bounded(*, before=None, dry_run=False, keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
+                        max_delete=STEADY_STATE_EVENTS_MAX_DELETE):
+                if dry_run:
+                    return preview(before=before, dry_run=True, keep_last=keep_last, max_delete=max_delete)
+                report = store.prune_events_step(
+                    before=before, keep_last=keep_last, max_delete=max_delete,
+                    max_bytes=STORAGE_LANE_SLICE_BYTES, age_before=age_before,
+                )
+                steps.append(report)
+                return report
 
-                store.prune_events_steady_state = bounded
+            preview = store.prune_events_steady_state
+            store.prune_events_steady_state = bounded
             result = store.maintain_events(max_batches=1, before=now)
             if steps:
                 result.update(steps[-1])
-                # 有界SQL步删满本拍上限即仍有积压：回执标partial，让分页把本库留在pending逐拍续删，
-                # 而不是等下一次全库轮转（每日间隔下每轮只删一次上限）。
+                # 删满上限说明可能还有积压，交由原分页 pending 机制续作。
                 if int(steps[-1].get("selected") or 0) >= STEADY_STATE_EVENTS_MAX_DELETE:
                     result["partial"] = True
         return {"executed": True, **result}
@@ -1526,7 +1569,18 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 budget=bounded, legal_hold=bool(retention.legal_hold),
                 coordinator=coordinator or (kind.kind == 'global_indexes' and global_allowed),
                 pressure=pressure, commit=commit, config=config)
-            receipt = validate_lane_receipt(lane(request))
+            pacing = {}
+            if kind.kind == 'runtime_history':
+                from ..runtime_db.history_retention import maintain_runtime_history_lane
+
+                if lane is maintain_runtime_history_lane:
+                    raw = lane(request, report_pacing=True)
+                    pacing = {key: raw.pop(key) for key in ('catchup_rounds', 'paused_for_headroom')}
+                else:
+                    raw = lane(request)
+            else:
+                raw = lane(request)
+            receipt = validate_lane_receipt(raw)
             if probe is not None:
                 after = probe(home)
                 if receipt['complete'] and before == after:
@@ -1535,7 +1589,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                     source_revisions.pop(kind.kind, None)
                     receipt['complete'] = False
                     receipt['deferred_reason'] = 'projection_source_changed'
-            lane_reports[kind.kind] = {key: value for key, value in receipt.items() if key != 'cursor'}
+            lane_reports[kind.kind] = {**{key: value for key, value in receipt.items() if key != 'cursor'},
+                                       **pacing}
             # S0-5：积压年龄与推迟原因进入进程内维护健康账（只计量）。
             from ..observability import health_metrics
 

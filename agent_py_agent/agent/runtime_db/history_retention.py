@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from ..common.memory_headroom import foreground_memory_headroom_low
 from .operations import (
     _ATTEMPT_TERMINAL_STATUSES,
     AGENT_RUN_TERMINAL_STATUSES,
@@ -520,6 +521,19 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         return result
 
 
+# 函数用途: 汇合宿主前台内存信号和本次调用的可选探针，不改变全局闸门。
+def _foreground_headroom_constrained(request) -> bool:
+    probe = getattr(request, "foreground_headroom_low", None)
+    return foreground_memory_headroom_low() or (callable(probe) and bool(probe()))
+
+
+# 函数用途: 保留已提交的游标并记录因前台内存吃紧而延期。
+def _defer_for_headroom(receipt: dict) -> None:
+    receipt.update(complete=False, deferred_reason="foreground_headroom_low")
+    if "catchup_rounds" in receipt:
+        receipt["paused_for_headroom"] = True
+
+
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
     """原写门内推进一片页回收，并将未完成的物理责任留在通道回执中。"""
     from ..io.sqlite_connection import sqlite_error_details
@@ -552,6 +566,12 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
             return 0
         if budget.remaining_ms() <= 0:
             defer("budget_exhausted")
+            return 0
+
+        # 空闲时不报欠账；需要物理回收时才在进入写门前读取前台余量。
+        if _foreground_headroom_constrained(request):
+            if receipt is not None:
+                _defer_for_headroom(receipt)
             return 0
 
         def vacuum():
@@ -626,7 +646,9 @@ def _run_write_within_budget(request, budget, operation: Callable[[], dict]) -> 
     return None
 
 
-def maintain_runtime_history_lane(request) -> dict:
+# LLM: 共享通道回执的固定字段保持兼容；owner 维护可另外取得本拍追赶诊断。
+# 函数用途: 预算内推进终态历史，前台内存吃紧时保留已提交续点并让出追赶及回收。
+def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> dict:
     """在通道写门内分批改写或删除 owner 终态历史；策略关闭、保全或预算耗尽时不执行。"""
     from ..local_storage.maintenance import LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT
     from ..memory_store.retention_scan import _load_policy
@@ -645,6 +667,8 @@ def maintain_runtime_history_lane(request) -> dict:
     )
 
     receipt = {"cursor": {}, "complete": True, "items": 0, "bytes": 0}
+    if report_pacing:
+        receipt.update(catchup_rounds=0, paused_for_headroom=False)
     db_path = runtime_db_path(Path(request.home.owner_home_dir))
     if not db_path.exists():
         return receipt
@@ -739,9 +763,15 @@ def maintain_runtime_history_lane(request) -> dict:
                     "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
             if key in receipt:
                 receipt[key] += result.get(key, 0)
+    stop_reasons = {"budget_exhausted", "busy", "foreground_headroom_low"}
     for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
-        if (not pending or receipt.get("deferred_reason") in {"budget_exhausted", "busy"}
-                or allowance - receipt["items"] <= 0 or lane.remaining_ms() <= 0):
+        if not pending or receipt.get("deferred_reason") in stop_reasons:
+            break
+        # 第一片是保守步；在进入追赶及其每一轮前，重新读取前台内存余量。
+        if _foreground_headroom_constrained(request):
+            _defer_for_headroom(receipt)
+            break
+        if allowance - receipt["items"] <= 0 or lane.remaining_ms() <= 0:
             break
         next_pending = []
         for index, (table, days, step) in enumerate(pending):
@@ -750,6 +780,8 @@ def maintain_runtime_history_lane(request) -> dict:
                 next_pending.extend(pending[index:])
                 break
             limit = max(1, min(RETENTION_SCAN_SLICE_ENTRIES, remaining // len(pending)))
+            if index == 0 and report_pacing:
+                receipt["catchup_rounds"] += 1
             result = _run_write_within_budget(request, lane, execute_step)
             if result is None:
                 receipt.update(complete=False)
@@ -765,8 +797,8 @@ def maintain_runtime_history_lane(request) -> dict:
                 if key in receipt:
                     receipt[key] += result.get(key, 0)
         pending = next_pending
-    receipt["complete"] = not pending and receipt.get("deferred_reason") not in {"budget_exhausted", "busy"}
-    if receipt.get("deferred_reason") == "busy":
+    receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
+    if receipt.get("deferred_reason") in {"busy", "foreground_headroom_low"}:
         return receipt
     # 逻辑变更结束后仍可能留下多片空闲页或未回填的 WAL，不能丢掉后续物理回收责任。
     freed = _runtime_history_vacuum(repo, db_path, request, lane, receipt=receipt)
