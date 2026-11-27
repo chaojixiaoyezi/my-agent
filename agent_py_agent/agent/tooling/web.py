@@ -83,15 +83,21 @@ def _network_safety_error(
             gateway_port_state=port_state,
             gateway_port_source=port_source,
             local_address_probe=_probe_local_address,
+            egress_policy=settings.egress_policy,
         )
     )
     if decision.allowed:
         return None
     code = decision.finding_codes[0] if decision.finding_codes else "NETWORK_SAFETY_DENIED"
+    # Layer 3：owner 出站拒绝自带原因码、目标、模式与下一步（与命令代理 403 正文同一文本）。
+    finding = decision.findings[0] if decision.findings else None
+    egress_message = (str(finding.evidence.get("message") or "")
+                      if finding is not None and code.startswith("EGRESS_") else "")
     return ToolHandlerOutcome(
         tool,
         False,
-        f"网络安全检查失败: {code}{_private_host_recovery_note(code, url)}",
+        f"网络安全检查失败: {code}（{egress_message}）" if egress_message
+        else f"网络安全检查失败: {code}{_private_host_recovery_note(code, url)}",
         result_envelope={"network_safety_gate": decision.to_dict()},
         error_code="TOOL_INVALID_ARGUMENTS" if code in {"NETWORK_PORT_INVALID", "NETWORK_SCHEME_BLOCKED"} else code,
         reported_error_code=code,

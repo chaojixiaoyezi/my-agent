@@ -206,8 +206,14 @@ def test_live_agent_original_executor_rechecks_owner_network_before_spawn(tmp_pa
         pytest.skip("原 Linux 沙箱不可用")
     if sys.platform not in {"darwin", "linux"}:
         pytest.skip("本回归需要原实际 OS 网络沙箱")
-    agent = _self_agent(tmp_path, OwnerIdentity.provider_user("feishu", "ou_integrity"))
-    path = agent.home_paths.owner_permissions_json
+    identity = OwnerIdentity.provider_user("feishu", "ou_integrity")
+    path = _self_agent(tmp_path, identity).home_paths.owner_permissions_json
+    # Option B：普通 owner 默认 public_only，本机回环服务须在 network.egress.allow 显式列出；创建期快照是上界，
+    # 所以授权写好后再构造 Agent，本用例仍只验证网络开关在每次实际入口复核。
+    policy = json.loads(path.read_text())
+    policy["network"]["egress"] = {"allow": [f"127.0.0.1:{toy_http.server_port}"]}
+    path.write_text(json.dumps(policy))
+    agent = _self_agent(tmp_path, identity)
     good = path.read_bytes()
     child = agent.subagents.create_run(goal="合成任务", thought="核对权限", plan=["连接隔离服务"])
     grandchild = agent.subagents.create_run(goal="合成孙任务", thought="核对权限", plan=["连接隔离服务"],
@@ -228,7 +234,8 @@ def test_live_agent_original_executor_rechecks_owner_network_before_spawn(tmp_pa
         params = SimpleNamespace(write_boundary=base, run_id="", source="background" if executor == "background" else "run")
         bound = write_boundary_with_runtime_ledger(agent, params)
         before = toy_http.hits
-        result = execute_registry_test_call(agent.tools, "run_command", {"command": command, "timeout": 5},
+        # 放行请求多经一跳宿主出站代理；时限只防挂死，不是性能断言（关网阶段在沙箱内立即失败）。
+        result = execute_registry_test_call(agent.tools, "run_command", {"command": command, "timeout": 30},
                                            write_boundary=bound, run_id=task.id if task else "test-run",
                                            register_with=agent, call_id=uuid.uuid4().hex)
         if phase in {"valid", "repaired"}:

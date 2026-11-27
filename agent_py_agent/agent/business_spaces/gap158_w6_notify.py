@@ -122,7 +122,17 @@ def notify_ready(call):
     return bool(getattr(_config(call), 'notify_delivery_enabled', False))
 
 
-def _validate_url(value, config, previous=(), *, deadline=None):
+# LLM: Layer 3：owner 出站策略（宿主网络闸同一判定）在 Agent 宿主可得的入口取一次，随投递链路传递；网络关闭或无 owner
+#   信息时返回 None，保持原通知行为（L1 不在本模块改变）。
+# 函数用途: 返回某个 owner Agent 宿主的出站策略。
+def _agent_egress(agent):
+    from ..user_space.owner_policy import owner_network_scope
+
+    enabled, egress = owner_network_scope(agent)
+    return egress if enabled and egress is not None and egress.restricts else None
+
+
+def _validate_url(value, config, previous=(), *, deadline=None, egress=None):
     """配置检查和发送共用有界解析；传入期限时 DNS 消耗计入同次 HTTP 总预算。"""
     deadline = time.monotonic() + _timeout(config) if deadline is None else deadline
     try:
@@ -138,10 +148,23 @@ def _validate_url(value, config, previous=(), *, deadline=None):
         settings = NetworkSafetySettings(
             allowed_private_hosts=tuple(getattr(config, 'allowed_private_hosts', ()) or ()),
             allow_private_resolution=False, previous_resolved_ips=tuple(previous),
-            gateway_endpoint=GatewayEndpointConfig(getattr(config, 'gateway_port', None)))
-        if not resolved or _network_safety_error('notify', url, lambda _host: resolved, settings) is not None:
+            gateway_endpoint=GatewayEndpointConfig(getattr(config, 'gateway_port', None)), egress_policy=egress)
+        if not resolved:
+            raise ValueError('outbound')
+        error = _network_safety_error('notify', url, lambda _host: resolved, settings)
+        if error is not None:
+            code = str(error.reported_error_code or '')
+            if code.startswith('EGRESS_'):
+                # owner 出站拒绝只公开原因码、host:port、模式与下一步（不含 URL 路径或令牌）。
+                findings = ((error.result_envelope or {}).get('network_safety_gate') or {}).get('findings') or [{}]
+                evidence = findings[0].get('evidence') or {}
+                raise BusinessError('OUTBOUND_DOMAIN_DENIED', details={
+                    'egress_code': code, 'mode': str(evidence.get('mode') or ''),
+                    'destination': str(evidence.get('destination') or ''), 'message': str(evidence.get('message') or '')})
             raise ValueError('outbound')
         return url, resolved
+    except BusinessError:
+        raise
     except TimeoutError:
         raise BusinessError('HOST_NOT_READY') from None
     except (ValueError, TypeError, OSError):
@@ -182,7 +205,7 @@ def _channel_write(call):
         raise BusinessError('INVALID_SCHEMA')
     if 'secret_env' in params:
         params['secret_env'] = _secret_env(params['secret_env'])
-    checked = _validate_url(params['url'], _config(call)) if 'url' in params else None
+    checked = _validate_url(params['url'], _config(call), egress=_agent_egress(call.context.host)) if 'url' in params else None
 
     def mutate(rows, store):
         # 幂等回执由原 Store 点查；重放不会重做配置提交或发送网络副作用。
@@ -289,7 +312,7 @@ def _get_delivery(repo, owner_id, outbox_id):
     return repo._outbox_row_to_dict(row)
 
 
-def _attempt(repo, row, channels, config, clock):
+def _attempt(repo, row, channels, config, clock, egress=None):
     """一次领取只做一次发送；总预算从解析前开始，结算必须仍持有准确 claim。"""
     started = time.monotonic()
     deadline = started + _timeout(config)
@@ -300,7 +323,7 @@ def _attempt(repo, row, channels, config, clock):
         channel = _own_channel(channels, row['payload']['channel_id'], row['owner_id'])
         if not channel['enabled'] and not row['payload'].get('test'):
             raise BusinessError('HOST_NOT_READY')
-        url, resolved = _validate_url(channel['url'], config, channel.get('resolved_ips', ()), deadline=deadline)
+        url, resolved = _validate_url(channel['url'], config, channel.get('resolved_ips', ()), deadline=deadline, egress=egress)
         body = _json({key: row['payload'][key] for key in ('event', 'event_id', 'payload')})
         headers = {'Content-Type': 'application/json', 'Idempotency-Key': row['effect_key']}
         if channel['secret_env']:
@@ -320,6 +343,8 @@ def _attempt(repo, row, channels, config, clock):
         raise
     except (BusinessError, HostAPIError) as error:
         evidence['error_code'] = error.code
+        if isinstance(error, BusinessError) and error.details.get('egress_code'):
+            evidence['egress_code'] = error.details['egress_code']
     except TimeoutError:
         evidence['error_code'] = 'TOOL_TIMEOUT'
     except Exception:
@@ -401,10 +426,10 @@ def resume_notifications(agent, *, now=None):
     if deadline is None or deadline > (clock() if now is None else now):
         return None
     repo = background_short_operation('notify_prepare', lambda: _runtime(home))
-    return _kick(repo, home, owner_id, config, clock, True)
+    return _kick(repo, home, owner_id, config, clock, True, _agent_egress(agent))
 
 
-def _drain(repo, home, owner_id, config, clock, automatic_only=False):
+def _drain(repo, home, owner_id, config, clock, automatic_only=False, egress=None):
     if not getattr(config, 'notify_delivery_enabled', False):
         return []
     _recover_expired(repo, owner_id, config, clock)
@@ -433,15 +458,15 @@ def _drain(repo, home, owner_id, config, clock, automatic_only=False):
         rows = background_short_operation('notify_claim', claim)
         if not rows:
             break
-        results.append(_attempt(repo, rows[0], channels, config, clock))
+        results.append(_attempt(repo, rows[0], channels, config, clock, egress))
     return results
 
 
-def _kick(repo, home, owner_id, config, clock, automatic_only=False):
-    return _submit(_drain, (repo, home, owner_id, config, clock, automatic_only))
+def _kick(repo, home, owner_id, config, clock, automatic_only=False, egress=None):
+    return _submit(_drain, (repo, home, owner_id, config, clock, automatic_only, egress))
 
 
-def _target_once(repo, owner_id, outbox_id, channels, config, clock):
+def _target_once(repo, owner_id, outbox_id, channels, config, clock, egress=None):
     current = _get_delivery(repo, owner_id, outbox_id)
     if current['status'] not in ('PENDING', 'FAILED'):
         return current
@@ -449,12 +474,13 @@ def _target_once(repo, owner_id, outbox_id, channels, config, clock):
     claimed = repo.claim_outbox_for_scope(scope='notify', owner_id=owner_id,
         claimed_by='notify-' + uuid.uuid4().hex, batch_size=1,
         now=max(clock(), current['next_retry_at']), outbox_id=outbox_id)
-    return (_attempt(repo, claimed[0], channels, config, clock) if claimed
+    return (_attempt(repo, claimed[0], channels, config, clock, egress) if claimed
         else _get_delivery(repo, owner_id, outbox_id))
 
 
 def _synchronous_attempt(repo, call, outbox_id, channels):
-    future = _submit(_target_once, (repo, call.owner_id, outbox_id, channels, _config(call), call.clock))
+    future = _submit(_target_once, (repo, call.owner_id, outbox_id, channels, _config(call), call.clock,
+                                    _agent_egress(call.context.host)))
     if future is None:
         # outbox 已耐久入队，不能把尚待尝试伪报成没有副作用的 HOST_NOT_READY。
         raise BusinessError('OUTCOME_UNKNOWN')
@@ -474,7 +500,7 @@ def _control(call):
     def mutate(channels, _store):
         if call.action == 'notify.channels.test':
             channel = _own_channel(channels, call.params['channel_id'], call.owner_id)
-            _validate_url(channel['url'], _config(call), channel.get('resolved_ips', ()))
+            _validate_url(channel['url'], _config(call), channel.get('resolved_ips', ()), egress=_agent_egress(call.context.host))
             event_id = 'test|' + call.idempotency_key
             key = hashlib.sha256(f'{call.owner_id}|{channel["channel_id"]}|{event_id}'.encode()).hexdigest()
             receipt = repo.enqueue_outbox(scope='notify', owner_id=call.owner_id, effect_key=key,
@@ -499,7 +525,7 @@ def _control(call):
     # 使用原 Store 的耐久幂等回执，不另造 retry 账本；同键重放不重做网络副作用。
     # 网络只在有界 worker 中执行；回执仅含脱敏 DTO，外部发送不宣称跨库原子。
     result = _transaction(call, mutate)
-    _kick(repo, call.owner_home, call.owner_id, _config(call), call.clock)
+    _kick(repo, call.owner_home, call.owner_id, _config(call), call.clock, False, _agent_egress(call.context.host))
     return result
 
 
@@ -589,7 +615,7 @@ def enqueue_event(agent, *, owner_id, event_kind, event_id, payload):
         receipts.append(repo.enqueue_outbox(scope='notify', owner_id=owner_id, effect_key=key,
             payload={'channel_id': channel['channel_id'], 'event': event_kind,
                      'event_id': event_id, 'payload': payload}))
-    _kick(repo, home, owner_id, config, getattr(agent, 'business_v13_clock', time.time))
+    _kick(repo, home, owner_id, config, getattr(agent, 'business_v13_clock', time.time), False, _agent_egress(agent))
     return receipts
 
 

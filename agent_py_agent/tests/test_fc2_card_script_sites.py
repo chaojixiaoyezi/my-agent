@@ -395,6 +395,8 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
     sm4_iv = bytes.fromhex(_SM4_TEST_IV_HEX)
 
     agent = _agent(tmp_path, "user", full=False)
+    # Option B：普通 owner 命令出站默认 public_only，本机回环站点须显式列入宿主 allowed_private_hosts（每次调用实时读取）。
+    agent.config.allowed_private_hosts = ["127.0.0.1"]
     thread, actor, _claim = _active(agent)
     ws_dir = agent.tools.workspace_root
     ws_dir.mkdir(parents=True, exist_ok=True)

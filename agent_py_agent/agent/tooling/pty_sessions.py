@@ -60,6 +60,7 @@ from .sandbox import SandboxUnavailable
 from .shell import (
     ShellTool,
     _sandbox_exec,
+    _sandbox_network_plan,
     _sandbox_protected_write_paths,
     _sandbox_read_roots,
     _sandbox_write_roots,
@@ -237,6 +238,9 @@ class _PtySandboxInputs:
     foreground_admin_full_access: bool = field(default=False, kw_only=True)
     host_exclusive_paths: tuple[Path, ...] = field(default=(), kw_only=True)
     host_output_redaction: object | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Layer 3：本次启动的出站规划（shell._sandbox_network_plan）；None 时沿 network_access，argv 逐字节不变。
+    #   network_access 仍是会话访问范围的一部分（后续读写按同一值重建范围），出站规划只影响沙箱本身。
+    egress_plan: object | None = field(default=None, kw_only=True, repr=False, compare=False)
 
 
 # LLM: 继承原宿主环境/网络上界，只增加独立人格根与会话空闲超时；由Shell宿主装配，不能从模型参数构造许可。
@@ -244,6 +248,8 @@ class _PtySandboxInputs:
 @dataclass(frozen=True)
 class PtyHostPolicy(SandboxHostPolicy):
     host_output_redaction: object | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Layer 3：本次启动的出站规划；None 时沿 network_access。
+    egress_plan: object | None = field(default=None, kw_only=True, repr=False, compare=False)
     protected_persona_root: object = None
     idle_timeout_seconds: float | None = None
     max_sessions: int | None = None
@@ -449,7 +455,8 @@ class PtySessionRegistry:
                                         host_policy.full_access_other_owner_homes,
                                         foreground_admin_full_access=host_policy.foreground_admin_full_access is True and not owner_home and not host_policy.exact_read_scope,
                                         host_exclusive_paths=host_policy.host_exclusive_paths if host_policy.foreground_admin_full_access is True else (),
-                                        host_output_redaction=getattr(host_policy, "host_output_redaction", None))
+                                        host_output_redaction=getattr(host_policy, "host_output_redaction", None),
+                                        egress_plan=getattr(host_policy, "egress_plan", None))
             with source_process_boundary():
                 return self._spawn(session_id, command, target, sandbox, run_scope, idle_timeout_seconds)
         finally:
@@ -492,11 +499,14 @@ class PtySessionRegistry:
             write_roots=sandbox.write_roots,
             read_roots=sandbox.read_roots,
             write_protection=SandboxWriteProtection(tuple(sandbox.protected_write_paths or ()), sandbox.write_scope_denied_roots),
-            host_policy=SandboxHostPolicy(sandbox.private_roots, sandbox.network_access,
+            host_policy=SandboxHostPolicy(sandbox.private_roots,
+                                          sandbox.network_access if sandbox.egress_plan is None
+                                          else sandbox.network_access and sandbox.egress_plan.network_access,
                                           host_credential_env_names=sandbox.host_credential_env_names if sandbox.foreground_admin_full_access else frozenset(),
                                           full_access_other_owner_homes=sandbox.full_access_other_owner_homes,
                                           foreground_admin_full_access=sandbox.foreground_admin_full_access,
-                                          host_exclusive_paths=sandbox.host_exclusive_paths),
+                                          host_exclusive_paths=sandbox.host_exclusive_paths,
+                                          egress_route=None if sandbox.egress_plan is None else sandbox.egress_plan.route),
         )
         with self._lock:
             launch = self._pending_starts[session_id]
@@ -1130,6 +1140,7 @@ class TerminalSessionTool(BaseTool):
                     foreground_admin_full_access=self.shell_tool.path_access_policy.foreground_admin_full_access,
                     host_exclusive_paths=getattr(self.shell_tool, "host_exclusive_paths", ()) if self.shell_tool.path_access_policy.foreground_admin_full_access is True else (),
                     host_output_redaction=getattr(self.shell_tool, "_host_output_redaction", None),
+                    egress_plan=_sandbox_network_plan(self.shell_tool),
                     idle_timeout_seconds=timeout,
                     max_sessions=getattr(self.shell_tool, "pty_max_sessions", None),
                     max_sessions_per_owner=getattr(self.shell_tool, "pty_max_sessions_per_owner", None),

@@ -18,6 +18,7 @@ from ..common.cancellation import cancellation_requested
 from ..common.log_redaction import configured_secret_redaction
 from ..contracts.gates.network_safety import (
     GatewayEndpointConfig,
+    NetworkEgressPolicy,
     NetworkSafetySettings,
     _canonical_ip,
 )
@@ -147,6 +148,8 @@ class WebFetchTool(BaseTool):
         self.cache_ttl_seconds = max(0, int(deps.cache_ttl_seconds))
         self._allowed_private_hosts = tuple(deps.allowed_private_hosts)
         self._allowed_private_hosts_provider = deps.allowed_private_hosts_provider
+        # Layer 3：registry 按本次 boundary 写入请求副本的 owner 出站策略；None 表示不施加 owner 出站层。
+        self.network_egress_policy: NetworkEgressPolicy | None = None
         self._extra_private_hosts: tuple[str, ...] = ()
         self.allow_private_resolution = deps.allow_private_resolution
         self.gateway_endpoint_config = deps.gateway_endpoint_config
@@ -267,6 +270,7 @@ class WebFetchTool(BaseTool):
             allow_private_resolution=self.allow_private_resolution,
             gateway_endpoint=self.gateway_endpoint_config,
             previous_resolved_ips=previous_resolved_ips,
+            egress_policy=self.network_egress_policy,
         )
 
     # LLM: 凭据错误保留宿主code/stage，不混成发卡等待；净化覆盖成功/失败正文且在归档前，传输仍逐跳pin。

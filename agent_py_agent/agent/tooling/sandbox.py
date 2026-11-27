@@ -337,6 +337,9 @@ class SandboxSpec:
     hidden_paths: tuple[Path, ...] = ()
     # C4：仅当前受控子进程可见的无名只读凭据 FD 绑定（默认 None 保持既有 argv 逐字节不变）。
     credential_file: object | None = field(default=None, kw_only=True, repr=False)
+    # Layer 3：本路由出站代理 socket 所在的私有目录，按原路径只读挂入（connect 不受只读挂载影响）；
+    #   排在全部挂载之后、--chdir 之前。默认 None 时 argv 逐字节不变。
+    egress_socket_dir: Path | None = field(default=None, kw_only=True)
     # 父进程冻结配置；启动器只给本次命令施加限制，不改变宿主或其它owner。
     resource_limits: ResourceLimits | None = None
 
@@ -1769,7 +1772,9 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
     mounted = _without_redundant_sidecar_mounts([*argv, *placeholders])
     masks = _hidden_file_masks(mounted, spec.hidden_paths)
     cred_mounts = _credential_file_bwrap_mounts(spec.bwrap_path, spec.credential_file)
-    return wrap_resource_command([*mounted, *masks, *cred_mounts, *chdir], spec.resource_limits)
+    egress = spec.egress_socket_dir
+    egress_mounts = ["--ro-bind", str(egress), str(egress)] if egress is not None else []
+    return wrap_resource_command([*mounted, *masks, *egress_mounts, *cred_mounts, *chdir], spec.resource_limits)
 
 
 # LLM: CLI必须等所有argv构造器完成定义再启动；只移动启动时机，不把binary成功升级成完整隔离成功。

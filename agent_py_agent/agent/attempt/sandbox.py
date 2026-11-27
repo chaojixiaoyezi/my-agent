@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     from ..user_space.task_credential_material import ChildCredentialFile
+    from .egress_broker import EgressRoute
 
 from ..common.cancellation import raise_if_cancelled
 from ..path_access_policy import (
@@ -121,6 +122,8 @@ class SandboxHostPolicy:
     host_exclusive_paths: tuple[Path, ...] = field(default=(), kw_only=True, repr=False)
     exact_read_scope: bool = field(default=False, kw_only=True)
     foreground_admin_full_access: bool = field(default=False, kw_only=True)
+    # Layer 3：已规划好的 owner 出站路由（plan_sandbox_egress 的结果）；None 表示不经出站代理，规则逐字节不变。
+    egress_route: EgressRoute | None = field(default=None, kw_only=True, repr=False)
 
 
 class SandboxUnavailableError(SandboxUnavailable):
@@ -252,6 +255,9 @@ class AttemptSandboxSpec:
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
     # C4：仅当前受控子进程可见的只读无名凭据 FD 绑定（默认 None 保持既有规则逐字节不变）。
     credential_file: ChildCredentialFile | None = field(default=None, kw_only=True, repr=False)
+    # Layer 3：owner 出站路由。非 None 且 network_access=True 时强制经宿主出站代理：Linux 改 --unshare-net + 命名空间内
+    #   转发器 + bind 代理 Unix socket；macOS 只放行代理端口并注入代理环境。None 时 argv/规则逐字节不变。
+    egress_route: EgressRoute | None = field(default=None, kw_only=True, repr=False)
 
 
 class SandboxBackend(Protocol):
@@ -382,7 +388,8 @@ class AttemptExecutionSandbox:
         以异常拒绝执行实现）。探测结果按平台二进制缓存，避免高频 spawn 重复
         试跑；缓存只存 ready 事实（含失败），spec 路径不影响结论。"""
         if self._ready is None:
-            key = (self._platform, self.spec.bwrap_path, self.spec.macos_sandbox_exec, self.spec.network_access)
+            key = (self._platform, self.spec.bwrap_path, self.spec.macos_sandbox_exec,
+                   self.spec.network_access and self.spec.egress_route is None)
             cached = self._cached_readiness(key)
             if cached is not None:
                 self._ready = cached
@@ -456,6 +463,9 @@ class AttemptExecutionSandbox:
                           else self.spec.hidden_paths),
             credential_file=self.spec.credential_file,
         )
+        route = self.spec.egress_route if self.spec.network_access else None
+        if route is not None:
+            spec, command_argv = _linux_egress_spec(spec, route, command_argv)
         argv = build_bwrap_argv(spec)
         _require_linux_file_isolation(spec.hidden_paths, argv)
         return self._wrap_with_landlock([*argv, "--", *command_argv])
@@ -485,6 +495,10 @@ class AttemptExecutionSandbox:
     #   按“平台 + 本 spec 登记的端口 + Landlock 就绪”算，和 /status、_wrap_with_landlock 的包裹决定同一个探测。不依赖副作用。
     # 函数用途: 返回本沙箱这次对 Gateway 端口隔离的结构化事实。
     def gateway_isolation_fact(self) -> str:
+        if (self.spec.egress_route is not None and self.spec.network_access and self.spec.deny_gateway_ports
+                and self._platform == "Linux"):
+            # 出站路由下命令在独立网络命名空间里，宿主回环（含 Gateway 端口）整体不可达。
+            return "applied"
         return gateway_isolation_status(self.spec.deny_gateway_ports, bwrap_path=self.spec.bwrap_path)
 
     # LLM: macOS与Linux共用显式写根和保护投影；权限已明确时不能从cwd或attempt_view推断写许可。
@@ -497,6 +511,9 @@ class AttemptExecutionSandbox:
                 "SANDBOX_UNAVAILABLE: SEATBELT_NOT_FOUND: 缺少 sandbox-exec"
             )
         profile = build_macos_sandbox_profile(self.spec)
+        route = self.spec.egress_route if self.spec.network_access else None
+        if route is not None:
+            command_argv = [*_macos_egress_env_prefix(route, command_argv), *command_argv]
         return [sandbox_exec, "-p", profile, "--", *command_argv]
 
     # LLM: 就绪/argv 仍走唯一平台边界；allowlist cwd 复用插件工厂的同一根覆盖判定，未获准则 Popen 前结构化拒绝。
@@ -890,7 +907,7 @@ def _persona_file_literal_denies(protected_persona_root: Path | None, *, all_own
 #   隔离解释器显式禁写缓存，不依赖会被 -I 忽略的环境变量。
 # 函数用途: 平台沙箱可用且要求断网时，无缓存写入地探测能否切断网络；其余情况原样返回平台探测结果。
 def _network_checked(report: SandboxReadiness, platform_name: str, spec: AttemptSandboxSpec) -> SandboxReadiness:
-    if not report.ready or spec.network_access:
+    if not report.ready or (spec.network_access and spec.egress_route is None):
         return report
     command = [sys.executable, "-I", "-B", "-S", "-c", "pass"]
     if platform_name == "Linux":
@@ -1031,7 +1048,7 @@ def _spec_rules(spec: AttemptSandboxSpec, *, persona_paths: tuple[Path, ...] | N
             *_pattern_write_denies(spec.protected_directory_unlink_patterns, directories=True, unlink_only=True),
             *_macos_host_hidden_rules(spec), *_hidden_path_rules(spec.hidden_paths),
             *_macos_credential_fd_rules(spec), *_network_rules(spec.network_access),
-            *_gateway_port_denies(spec.deny_gateway_ports)]
+            *_gateway_port_denies(spec.deny_gateway_ports), *_macos_egress_rules(spec)]
 
 
 # LLM: 正则拒写（H3）：模式是 POSIX ERE，按 JSON 字符串写进规则（本机实测 SBPL 的 regex 认普通字符串）。只拒写，排在写根放行
@@ -1291,6 +1308,58 @@ def _network_rules(network_access: bool) -> list[str]:
 # 函数用途: 为每个 Gateway 绑定端口生成 macOS 的出站拒绝规则。
 def _gateway_port_denies(ports: tuple[int, ...]) -> list[str]:
     return [f'(deny network-outbound (remote tcp "*:{port}"))' for port in dict.fromkeys(ports)]
+
+
+# LLM: Layer 3 macOS 强制路由：先拒绝全部 IP 出站，再只放行本路由代理端口（localhost 只匹配 127.0.0.1/::1，
+#   ::ffff:127.0.0.1 也被拒）；Unix socket 只放行本次写根内（命令自己的 socket），宿主数据库/守护进程 socket 与本机 DNS
+#   都不可达。规则排在最后（Seatbelt 后写覆盖先写）；无路由或已断网时返回空列表，配置逐字节不变。
+#   代理端口放行必须是最后一条网络规则：实测 `(deny network-outbound (remote unix-socket))` 对约 1/6 的端口值也命中 TCP connect
+#   （按端口值确定、可复现，如 49990/64919），排在其后会把代理端口盖成 EPERM；放最后后全 65535 端口扫描只放行代理端口。
+# 函数用途: 生成 macOS 出站路由的 Seatbelt 规则。
+def _macos_egress_rules(spec: AttemptSandboxSpec) -> list[str]:
+    route = spec.egress_route
+    if route is None or not spec.network_access:
+        return []
+    port = int(route.port)
+    if not 0 < port < 65536:
+        raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: EGRESS_ROUTE_INVALID")
+    roots = (*spec.extra_write_roots, *((spec.attempt_view, spec.staging_root) if spec.implicit_attempt_write_roots else ()))
+    literals = dict.fromkeys(_seatbelt_string_literal(str(Path(root).resolve(strict=False))) for root in roots)
+    return ['(deny network-outbound (remote ip "*:*"))',
+            "(deny network-outbound (remote unix-socket))",
+            *(f"(allow network-outbound (remote unix-socket (subpath {literal})))" for literal in literals),
+            f'(allow network-outbound (remote tcp "localhost:{port}"))']
+
+
+# LLM: 代理环境经 /usr/bin/env 注入（与所有启动路径共用 argv，不依赖各处 env 构造）：覆盖继承的 HTTP(S)_PROXY、清掉
+#   ALL_PROXY、NO_PROXY 置空让回环目标也经代理得到明确 403。命令首参含“=”会被 env 当成赋值，失败关闭。
+# 函数用途: 生成 macOS 出站路由的命令前缀。
+def _macos_egress_env_prefix(route: EgressRoute, command_argv: list[str]) -> list[str]:
+    if not command_argv or "=" in str(command_argv[0]):
+        raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: EGRESS_COMMAND_ARGV_UNSUPPORTED")
+    proxy = route.proxy_url()
+    return ["/usr/bin/env", "-u", "ALL_PROXY", "-u", "all_proxy",
+            *(f"{name}={proxy}" for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")),
+            "NODE_USE_ENV_PROXY=1", "NO_PROXY=", "no_proxy="]
+
+
+# LLM: Layer 3 Linux 强制路由：改 --unshare-net（复用 L1 已验证的命名空间），只读挂入解释器基础前缀与转发器脚本，
+#   并把代理 socket 目录按原路径挂入；命令前面加转发器，由它在命名空间回环上起代理端口、注入代理环境后 exec 原命令。
+#   转发器前提缺失时以 SANDBOX_UNAVAILABLE 失败关闭（规划阶段已先行检查，正常不会走到）。
+# 函数用途: 把 bwrap 规格与命令改写为经出站代理的形态。
+def _linux_egress_spec(spec: SandboxSpec, route: EgressRoute, command_argv: list[str]) -> tuple[SandboxSpec, list[str]]:
+    from .egress_broker import EgressUnavailable, egress_forwarder_runtime
+
+    if route.kind != "uds" or not route.socket_path:
+        raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: EGRESS_ROUTE_INVALID")
+    try:
+        python, script, roots = egress_forwarder_runtime()
+    except EgressUnavailable as exc:
+        raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.reason}") from exc
+    socket_dir = Path(route.socket_path).parent
+    updated = replace(spec, network_access=False, public_ro_roots=tuple(dict.fromkeys((*spec.public_ro_roots, *roots))),
+                      egress_socket_dir=socket_dir)
+    return updated, [python, "-I", "-S", "-B", script, "--uds", route.socket_path, "--", *command_argv]
 
 
 # LLM: G4：进程内登记运行中 Gateway 的实际绑定端口（server_address 的端口），供模型命令沙箱按端口拒绝。

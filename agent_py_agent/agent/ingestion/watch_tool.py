@@ -192,6 +192,8 @@ class WatchStreamTool(BaseTool):
         }
         self.allowed_private_hosts: tuple[str, ...] = ()
         self.allow_private_resolution: bool | None = None
+        # Layer 3：registry 写入请求副本的 owner 出站策略；收割线程持有同一副本，沿用启动时策略逐跳裁决。
+        self.network_egress_policy = None
 
     def _current_surface(self) -> str:
         from ..common.audit_activation import (
@@ -857,6 +859,7 @@ def _watch_network_safety_settings(
             configured_port=getattr(config, "gateway_port", None),
         ),
         previous_resolved_ips=previous_resolved_ips,
+        egress_policy=getattr(tool, "network_egress_policy", None),
     )
 
 

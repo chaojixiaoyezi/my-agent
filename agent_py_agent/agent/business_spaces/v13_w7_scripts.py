@@ -43,6 +43,15 @@ _PAGE_KEY = os.urandom(32)
 
 # LLM: 分片被注册器反向导入，模块加载期不能再次装载注册器。
 # 函数用途: 在实际调用阶段取得已经完成初始化的 W0 基础模块。
+# LLM: Layer 3：原生脚本运行与模型脚本同一出站层；owner 网络关闭或策略不收窄时返回 None（执行链不变）。
+# 函数用途: 取原生脚本运行使用的 owner 出站记录。
+def _owner_script_egress(host):
+    from ..user_space.owner_policy import owner_egress_record, owner_network_scope
+
+    enabled, egress = owner_network_scope(host)
+    return owner_egress_record(host, egress) if enabled else None
+
+
 def _foundation():
     from ..gateway_parts import business_api_v13
     return business_api_v13
@@ -649,7 +658,8 @@ def _run_low(call, store, script, row, inputs):
     try:
         result = run_script_with_datasources(call.owner_home, script['id'], inputs,
             runner=ScriptRunner(call.owner_home, workspace_root=store.workspace_root,
-                owner_scope_root=call.owner_home, agent_home_root=call.context.host.home_paths.root),
+                owner_scope_root=call.owner_home, agent_home_root=call.context.host.home_paths.root,
+                network_egress=_owner_script_egress(call.context.host)),
             workspace_root=store.workspace_root, expected_script_pin=pin)
         raw = result if isinstance(result, dict) else asdict(result)
         unknown = raw.get('effect_outcome') == 'unknown'

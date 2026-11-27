@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..contracts.gates.network_safety import NetworkEgressInvalid, validate_network_egress
 from ..tooling._filesystem_read import ReadFileTool
 from ..tooling._filesystem_write import WriteFileTool
 from ..tooling.models import ToolRuntimeSnapshot
@@ -141,6 +142,11 @@ def _read_policy_documents(store, uid):
         raise HostAPIError("STORE_UNAVAILABLE", 503)
     if type(network) is not dict or type(network.get("enabled")) is not bool:
         raise HostAPIError("STORE_UNAVAILABLE", 503)
+    try:
+        # 与 owner_policy 读取端共用同一出站策略校验器；坏 network.egress 与坏 enabled 同样失败关闭。
+        validate_network_egress(network.get("egress"))
+    except NetworkEgressInvalid as exc:
+        raise HostAPIError("STORE_UNAVAILABLE", 503) from exc
     return documents
 
 

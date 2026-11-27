@@ -19,6 +19,7 @@ from ..common.cancellation import (
     cancellation_requested,
     register_cancellation_callback,
 )
+from ..contracts.gates.network_safety import NetworkEgressPolicy, egress_decision
 from .models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -31,7 +32,7 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
-from .web import _has_control_chars, _normalize_url
+from .web import _default_network_resolver, _has_control_chars, _normalize_url
 from .web_http_helpers import scalar_text
 
 # 搜索查询词最多 512 字符：超长拒绝，防畸形查询。
@@ -84,6 +85,8 @@ class DuckDuckGoHtmlProvider(WebSearchProvider):
 
     name = "duckduckgo_html"
     parser_version = "duckduckgo_html.v1"
+    # Layer 3：provider 固定出站目标，owner 出站策略按它裁决（与命令代理同一判定）。
+    endpoint = ("duckduckgo.com", 443)
 
     def __init__(self, *, timeout: int):
         self.timeout = timeout
@@ -122,6 +125,7 @@ class BingHtmlProvider(WebSearchProvider):
 
     name = "bing_html"
     parser_version = "bing_html.v1"
+    endpoint = ("www.bing.com", 443)
 
     def __init__(self, *, timeout: int):
         self.timeout = timeout
@@ -331,6 +335,8 @@ class WebSearchTool(BaseTool):
             BingHtmlProvider(timeout=timeout),
             DuckDuckGoHtmlProvider(timeout=timeout),
         ]
+        # Layer 3：registry 写入请求副本的 owner 出站策略；None 表示不施加 owner 出站层（旧行为）。
+        self.network_egress_policy = None
         self.model_spec = ToolModelSpec(
             name="web_search",
             description="按关键词搜索公开网页，返回结构化候选来源 URL、标题和摘要。",
@@ -401,6 +407,7 @@ class WebSearchTool(BaseTool):
                 request.limit,
                 allowed_domains=request.allowed_domains,
                 blocked_domains=request.blocked_domains,
+                egress_policy=self.network_egress_policy,
             )
         except ToolCancelled:
             return ToolHandlerOutcome(
@@ -448,12 +455,17 @@ def _search_request_from_params(params: dict[str, Any], max_results: int) -> _Se
 def _search_with_providers(
     providers: list[WebSearchProvider], query: str, limit: int, *,
     allowed_domains: list[str] | None = None, blocked_domains: list[str] | None = None,
+    egress_policy: NetworkEgressPolicy | None = None,
 ) -> _ProviderSearchResult:
     failures: list[dict[str, str]] = []
     observations: list[dict[str, Any]] = []
     for provider in providers:
         if cancellation_requested():
             raise ToolCancelled("cancelled")
+        denied = _provider_egress_denial(provider, egress_policy)
+        if denied is not None:
+            failures.append(denied)
+            continue
         try:
             rows = provider.search(query, limit)
         except ToolCancelled:
@@ -475,6 +487,20 @@ def _search_with_providers(
             if filtered:
                 return _ProviderSearchResult(provider.name, filtered, failures, observations)
     return _ProviderSearchResult("", [], failures, observations)
+
+
+# LLM: owner 出站策略收窄时，每个 provider 的固定目标先过同一判定；未声明目标的 provider 按目标不合法拒绝（失败关闭）。
+#   拒绝作为该 provider 的失败记录（原因码 + 完整说明），全部被拒时工具按既有 TOOL_UNAVAILABLE 如实返回。
+# 函数用途: 返回 provider 被 owner 出站策略拒绝时的失败记录，放行时返回 None。
+def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPolicy | None) -> dict[str, str] | None:
+    if policy is None or not policy.restricts:
+        return None
+    endpoint = getattr(provider, "endpoint", None)
+    host, port = endpoint if isinstance(endpoint, tuple) and len(endpoint) == 2 else ("", 0)
+    decision = egress_decision(host, port, policy, resolver=_default_network_resolver)
+    if decision.allowed:
+        return None
+    return {"provider": provider.name, "error": decision.code, "message": decision.message()}
 
 
 # LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。

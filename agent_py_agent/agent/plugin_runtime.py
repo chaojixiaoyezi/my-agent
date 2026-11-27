@@ -56,6 +56,8 @@ from .plugin_sandbox import (
     SANDBOX_TMP_DIRECTORY,
     PluginInterpreterPaths,
     PluginV8Sandbox,
+    plugin_egress_spec,
+    plugin_owner_egress_record,
     plugin_sandbox_problem,
     plugin_sandbox_spec,
     plugin_v8_sandbox_options,
@@ -1113,6 +1115,7 @@ class PluginMCPClient(MCPStdioClient):
         command, args, cwd = _launch_argv(owner, installation.manifest, environment, activation.plan.interpreter_fingerprint)
         self._source_raw_argv = (command, *args)
         self._source_sandbox_spec = None
+        self._source_egress_record = None
         self._source_configurations = ()
         # 插件自有数据按 owner + 插件 ID 固定一处，跨版本、停用和重新启用保留；卸载默认也不清（见 PLUGIN_LIFECYCLE）
         data_dir = plugin_data_dir(owner, installation.manifest.plugin_id)
@@ -1134,7 +1137,8 @@ class PluginMCPClient(MCPStdioClient):
             spec = plugin_sandbox_spec(cwd=cwd, data_dir=data_dir, owner_home=owner.home_dir, sandbox_policy=policy,
                                        host_exclusive_roots=self._host_exclusive_roots)
             self._source_sandbox_spec = spec
-            command, *args = sandboxed_plugin_argv([command, *args], spec)
+            self._source_egress_record = plugin_owner_egress_record(owner) if spec.network_access else None
+            command, *args = sandboxed_plugin_argv([command, *args], plugin_egress_spec(spec, self._source_egress_record))
             sandbox_env = {"TMPDIR": str(data_dir / SANDBOX_TMP_DIRECTORY)}
         settings = canonical_plugin_settings(load_strict_json(installation.settings_json or "{}"),
                                              installation.manifest.settings_schema)
@@ -1415,7 +1419,7 @@ class PluginMCPClient(MCPStdioClient):
                                                        full_access=bool(spec and spec.full_access))
         argv = list(self._source_raw_argv)
         if spec is not None:
-            argv = sandboxed_plugin_argv(argv, spec)
+            argv = sandboxed_plugin_argv(argv, plugin_egress_spec(spec, getattr(self, "_source_egress_record", None)))
         self.config = replace(self.config, command=argv[0], args=argv[1:])
         self._source_configurations = configurations
 

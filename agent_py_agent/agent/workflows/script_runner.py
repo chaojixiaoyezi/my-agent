@@ -32,6 +32,7 @@ from ..assets.descriptor import (
 )
 from ..assets.revision_history import AssetHistoryError, materialize_script
 from ..assets.script_store import ScriptStore
+from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
 from ..attempt.sandbox import (
     AttemptExecutionSandbox,
     AttemptSandboxSpec,
@@ -1205,8 +1206,11 @@ class ScriptRunner:
         owner_scope_root: str | Path | None = None,
         agent_home_root: str | Path | None = None,
         run_out_quota: object = None,
+        network_egress: dict[str, object] | None = None,
     ):
         self.owner_home = Path(owner_home).absolute()
+        # Layer 3：宿主下发的 owner 出站记录（owner_policy.owner_egress_record 形状）；None 不施加出站层，执行链不变。
+        self.network_egress = dict(network_egress) if isinstance(network_egress, dict) else None
         self.owner_scope_root, self.agent_home_root = _owner_read_boundary(owner_scope_root, agent_home_root)
         self.scripts_root = self.owner_home / 'scripts'
         self.use_sandbox, self.strict_sandbox = use_sandbox, strict_sandbox
@@ -1362,6 +1366,13 @@ class ScriptRunner:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                           metadata['code'], file_mode=0o700)
             net_allowed = _network_access(metadata, network_access)
+            egress = plan_sandbox_egress(self.network_egress, network_access=net_allowed)
+            if egress.route is not None and not self.use_sandbox:
+                # 出站强制只能在平台沙箱里实现；无沙箱时按无法强制断网。
+                egress = SandboxEgressPlan(False, None, 'unavailable:EGRESS_SANDBOX_REQUIRED')
+            net_allowed = egress.network_access
+            if egress.fact:
+                capture['egress'] = egress.fact
             capture['network_access'] = net_allowed
             denied_ports = gateway_bound_ports()
             context = self._work_context(folder)
@@ -1447,9 +1458,15 @@ class ScriptRunner:
                     network_access=net_allowed,
                     deny_gateway_ports=denied_ports if net_allowed else (),
                     credential_file=cred_file,
+                    egress_route=egress.route,
                 ))
                 if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or cred_lease is not None):
                     applied_sandbox = True
+            if egress.route is not None and not applied_sandbox:
+                # 平台沙箱未生效（如嵌套 Seatbelt）时出站代理无法强制：按断网处理，由脚本守卫拦网；无守卫时下方拒绝执行。
+                net_allowed = False
+                capture['network_access'] = False
+                capture['egress'] = 'unavailable:EGRESS_SANDBOX_NOT_APPLIED'
             enforces_scope = exact_read_scope or self.restrict_to_roots or cred_lease is not None or bool(self.owner_scope_root or hidden_paths or protected_paths
                 or denied_write_roots or host.patterns or host.directory_write_patterns or host.directory_unlink_patterns)
             guarded = enforces_scope and interpreter == 'python3'
@@ -1482,7 +1499,7 @@ class ScriptRunner:
                     guard_cfg['credential_read_file'] = str(cred_file.env_path)
                 env['MY_AGENT_SCRIPT_GUARD_JSON'] = json.dumps(guard_cfg)
                 command = [executable, '-I', '-B', str(guard), str(entrypoint)]
-            elif enforces_scope and not applied_sandbox:
+            elif (enforces_scope or egress.route is not None) and not applied_sandbox:
                 refusal = SandboxUnavailableError('SANDBOX_UNAVAILABLE: NESTED_SHELL_SANDBOX_UNAVAILABLE')
                 refusal.inner_code, refusal.stage, refusal.effect_outcome = (
                     'NESTED_SHELL_SANDBOX_UNAVAILABLE', 'sandbox_prepare', 'not_started')

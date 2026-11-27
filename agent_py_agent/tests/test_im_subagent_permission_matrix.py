@@ -33,6 +33,9 @@ def test_owner_network_switch_reaches_real_child_shell_sandbox(tmp_path, server,
     path = agent.home_paths.owner_permissions_json
     data = json.loads(path.read_text())
     data['network']['enabled'] = enabled
+    if role == 'ordinary':
+        # Option B：普通 owner 默认 public_only，本机回环服务须在 network.egress.allow 显式列出（管理员默认 open 不变）。
+        data['network']['egress'] = {'allow': [f'127.0.0.1:{server.server_address[1]}']}
     path.write_text(json.dumps(data))
     agent.owner_policy = resolve_effective_owner_policy(agent.home_paths)
     agent.subagents.owner_policy_snapshot = agent.owner_policy.to_dict()

@@ -280,7 +280,9 @@ def _script_runtime_options(agent):
         'host_exclusive_paths': host_exclusive_paths(agent.home_paths, agent.config),
         'owner_scope_root': owner_scope or None, 'agent_home_root': agent.home_paths.root,
         'delivery_handler': _script_delivery_handler(agent, params),
-        'run_out_quota': getattr(agent, 'owner_quota', None)}
+        'run_out_quota': getattr(agent, 'owner_quota', None),
+        # Layer 3：与命令沙箱同一份宿主下发的 owner 出站记录（含子代理封顶）。
+        'network_egress': boundary.get('network_egress')}
 
 
 # LLM: 仅投递至当前Owner已绑定且支持proactive的同一渠道；无通道返回no_channel，发送异常或失败返回unavailable。

@@ -2,9 +2,12 @@
 # 模块用途: 集中判定 DNS、私网及本机 Gateway 端口边界，任何放行调整都要同步覆盖 web_fetch/watch_stream。
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -47,6 +50,8 @@ class NetworkSafetySettings:
     allow_private_resolution: bool | None = None
     gateway_endpoint: GatewayEndpointConfig = GatewayEndpointConfig()
     previous_resolved_ips: Iterable[str] = ()
+    # Layer 3：本次调用 owner 的出站策略（宿主下发）；None 表示无 owner 层，原闸逐字节不变。
+    egress_policy: NetworkEgressPolicy | None = None
 
 
 # LLM: G6 仅用结构化端口状态和逐目标本机探针；N/A 不查，未知端口只拒已确认本机地址。
@@ -63,11 +68,29 @@ class NetworkSafetyFacts:
     gateway_port_state: GatewayPortState = "not_applicable"
     gateway_port_source: str = "none"
     local_address_probe: LocalAddressProbe | None = None
+    egress_policy: NetworkEgressPolicy | None = None
+
+
+# LLM: 无 owner 出站策略时直接走原闸（逐字节不变）；有策略时 owner allow 中与本端口相符的条目先并入私网授权，
+#   原闸放行后再叠加 owner 层（mode/allow/deny/denied_ports），元数据与 Gateway 端口仍由原闸先拒。
+# 函数用途: 统一决定 URL 是否可访问，宿主 HTTP 工具与出站代理对同一 owner 策略得出相同结论。
+def evaluate_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
+    policy = facts.egress_policy
+    if policy is None:
+        return _evaluate_baseline_network_safety_gate(facts)
+    port = _url_port(facts.url)
+    grants = _egress_private_grants(policy, port)
+    if grants:
+        facts = replace(facts, allowed_private_hosts=(*_string_items(facts.allowed_private_hosts), *grants))
+    decision = _evaluate_baseline_network_safety_gate(facts)
+    if not decision.allowed:
+        return decision
+    return _owner_egress_gate(facts, policy, decision, port)
 
 
 # LLM: 端口先严格校验；私网匹配复用纯解析器，G6 与永久元数据禁止项不受授权影响。
-# 函数用途: 统一决定 URL 是否可访问，新增地址规则须同时覆盖字面 IP 与解析后的 DNS 地址。
-def evaluate_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
+# 函数用途: 原有宿主网络闸本体，判断 URL 的 scheme、主机、私网、重绑定与 Gateway 端口。
+def _evaluate_baseline_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
     try:
         parsed = urlparse(_text(facts.url))
         if parsed.port == 0:
@@ -594,15 +617,551 @@ def is_private_host_or_ip(host: object) -> bool:
     return bool(ip) and (_is_private_ip(ip) or _is_always_blocked_ip(ip))
 
 
+# ---- Layer 3：每 owner 出站策略（permissions.v1 network.egress）----
+# LLM: 出站策略是 owner 权限文档里的纯数据；宿主 HTTP 工具与出站代理共用这一套校验、封顶和判定，
+#   不另建第二套权限。永久拦截（云 metadata、本机 Gateway 端口）在任何模式、任何 allow 下都先拒绝。
+#   条目语法：host、*.suffix、IP、CIDR，以及各自带端口的 host:port / IP:port / [IPv6]:port / CIDR:port。
+
+EGRESS_MODES: tuple[str, ...] = ("open", "public_only", "allowlist")
+_EGRESS_MODE_RANK = {"open": 0, "public_only": 1, "allowlist": 2}
+_EGRESS_KEYS = frozenset({"mode", "allow", "deny", "denied_ports"})
+# owner 出站策略 allow、deny 各自允许的最大条目数；超出按策略无效处理（关网），防止超大文档拖慢每次连接判定。
+_EGRESS_RULE_MAX_ENTRIES = 512
+
+
+class NetworkEgressInvalid(ValueError):
+    """owner network.egress 不合法；消息指出具体字段或条目，调用方按 OWNER_PERMISSIONS_INVALID 关网。"""
+
+
+# LLM: 规范化后的不可变策略；条目保存规范文本（可序列化、可哈希），判定时再解析并缓存。
+#   source 只区分文档显式给出与按 owner 身份取默认，不参与判定。
+# 类用途: 承载一个 owner（或已封顶子代理）的出站模式、白名单、黑名单和整端口拒绝。
+@dataclass(frozen=True)
+class NetworkEgressPolicy:
+    mode: str = "open"
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+    denied_ports: tuple[int, ...] = ()
+    source: str = "default"
+
+    # 函数用途: 判断策略是否需要强制出站经代理裁决；纯 open 且无黑名单/拒绝端口时保持旧行为。
+    @property
+    def restricts(self) -> bool:
+        return self.mode != "open" or bool(self.deny) or bool(self.denied_ports)
+
+    # 函数用途: 生成宿主边界记录（JSON 可序列化），供工具入口下发到进程与宿主工具。
+    def to_record(self) -> dict[str, object]:
+        return {"mode": self.mode, "allow": list(self.allow), "deny": list(self.deny),
+                "denied_ports": list(self.denied_ports), "source": self.source}
+
+    # 函数用途: 返回策略内容的短摘要，用作出站代理路由键；source 不影响摘要。
+    def fingerprint(self) -> str:
+        payload = json.dumps([self.mode, list(self.allow), list(self.deny), list(self.denied_ports)],
+                             separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    # LLM: 记录来自宿主边界，仍按同一严格校验重建；任何不合法都返回 None，由调用方失败关闭。
+    # 函数用途: 从宿主边界记录还原策略对象。
+    @classmethod
+    def from_record(cls, record: object) -> NetworkEgressPolicy | None:
+        if not isinstance(record, Mapping):
+            return None
+        try:
+            normalized = validate_network_egress({key: record[key] for key in _EGRESS_KEYS if key in record})
+        except NetworkEgressInvalid:
+            return None
+        if normalized is None or normalized["mode"] is None:
+            return None
+        source = record.get("source")
+        return cls(normalized["mode"], normalized["allow"], normalized["deny"], normalized["denied_ports"],
+                   source if isinstance(source, str) and source else "explicit")
+
+
+# LLM: 解析后的单条规则；host/suffix/network 三选一，port 为 None 表示任意端口。
+# 类用途: 表示一条已校验的出站规则，供判定与封顶比较。
+@dataclass(frozen=True)
+class _EgressRule:
+    text: str
+    host: str = ""
+    suffix: str = ""
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+    port: int | None = None
+
+
+# LLM: 严格校验，不静默丢条目：任何非法值都抛 NetworkEgressInvalid（含字段与条目），由读取端整体按无效策略关网。
+#   mode 缺省且 allow 非空即 allowlist；mode 与 allow 都缺省时返回 mode=None，交给调用方按 owner 身份取默认。
+# 函数用途: 校验并规范化 permissions.v1 network.egress，返回规范字典；字段缺失返回 None。
+def validate_network_egress(value: object) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise NetworkEgressInvalid("network.egress 必须是对象")
+    unknown = sorted(str(key) for key in value if key not in _EGRESS_KEYS)
+    if unknown:
+        raise NetworkEgressInvalid(f"network.egress 含未知字段: {', '.join(unknown)}")
+    mode = value.get("mode")
+    if "mode" in value and (type(mode) is not str or mode not in EGRESS_MODES):
+        raise NetworkEgressInvalid("network.egress.mode 只能是 open、public_only 或 allowlist")
+    allow = _validated_egress_rules(value.get("allow", []), "allow")
+    deny = _validated_egress_rules(value.get("deny", []), "deny")
+    ports = _validated_denied_ports(value.get("denied_ports", []))
+    if mode is None and allow:
+        mode = "allowlist"
+    return {"mode": mode, "allow": allow, "deny": deny, "denied_ports": ports}
+
+
+# LLM: owner 默认只看结构化身份：本机管理员（local/main）沿旧 open，其它 owner 默认 public_only；文档显式字段优先。
+# 函数用途: 由原始 network.egress 与身份事实得到 owner 自身的出站策略；非法时抛 NetworkEgressInvalid。
+def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkEgressPolicy:
+    default_mode = "open" if local_admin else "public_only"
+    normalized = validate_network_egress(raw)
+    if normalized is None:
+        return NetworkEgressPolicy(mode=default_mode, source="default")
+    return NetworkEgressPolicy(
+        mode=normalized["mode"] or default_mode,
+        allow=normalized["allow"],
+        deny=normalized["deny"],
+        denied_ports=normalized["denied_ports"],
+        source="explicit",
+    )
+
+
+# LLM: 子代理只能更严：模式取更严一档（open < public_only < allowlist），deny/端口取并集。allow 在 allowlist 下是可达集合、
+#   在 public_only/open 下是私网授权，两种含义都只能取交集：只有一边是“open 且无条目”（不施加任何限制）时取另一边原样；
+#   其余情况按语义覆盖取双方都覆盖的条目（子域被父通配覆盖、子网被父网段覆盖、端口必须相容），任一边为空即为空。
+#   public_only 与 allowlist 混合时结果是 allowlist + 交集条目（保守：丢掉另一边未覆盖的公网条目，宁可少放不可多放）。
+# 函数用途: 用父级策略给子级出站策略封顶；父级为 None 时原样返回。
+def cap_network_egress(child: NetworkEgressPolicy, parent: NetworkEgressPolicy | None) -> NetworkEgressPolicy:
+    if parent is None:
+        return child
+    mode = max((child.mode, parent.mode), key=lambda item: _EGRESS_MODE_RANK.get(item, 2))
+    if child.mode == "open" and not child.allow:
+        allow = parent.allow
+    elif parent.mode == "open" and not parent.allow:
+        allow = child.allow
+    else:
+        child_rules = _parsed_egress_rules(child.allow)
+        parent_rules = _parsed_egress_rules(parent.allow)
+        allow = tuple(dict.fromkeys(
+            [rule.text for rule in child_rules if any(_rule_covers(other, rule) for other in parent_rules)]
+            + [rule.text for rule in parent_rules if any(_rule_covers(other, rule) for other in child_rules)]
+        ))
+    return NetworkEgressPolicy(
+        mode=mode,
+        allow=allow,
+        deny=tuple(dict.fromkeys((*child.deny, *parent.deny))),
+        denied_ports=tuple(sorted({*child.denied_ports, *parent.denied_ports})),
+        source="parent_capped" if parent.restricts else child.source,
+    )
+
+
+# LLM: 判定结果只含结构化字段；拒绝文案由 message() 统一生成：原因码、目标、模式、可执行的下一步。
+# 类用途: 承载一次出站判定（放行/拒绝原因、目标、解析地址、固定连接 IP 与命中条目）。
+@dataclass(frozen=True)
+class EgressDecision:
+    allowed: bool
+    code: str
+    host: str
+    port: int
+    mode: str
+    resolved_ips: tuple[str, ...] = ()
+    pinned_ip: str = ""
+    matched: str = ""
+
+    # 函数用途: 返回 host:port 形式的目标文本，IPv6 加方括号。
+    @property
+    def destination(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
+    # 函数用途: 返回结构化证据，供 GateDecision、审计与 403 响应复用。
+    def evidence(self) -> dict[str, Any]:
+        return {"code": self.code, "destination": self.destination, "host": self.host, "port": self.port,
+                "mode": self.mode, "resolved_ips": list(self.resolved_ips), "pinned_ip": self.pinned_ip,
+                "matched": self.matched}
+
+    # 函数用途: 生成面向模型和用户的拒绝说明：原因码、目标、策略模式与下一步。
+    def message(self) -> str:
+        resolved = f"（解析为 {', '.join(self.resolved_ips)}）" if self.resolved_ips and self.resolved_ips != (self.host,) else ""
+        return (f"出站被拒绝 [{self.code}]：目标 {self.destination}{resolved}；owner 出站策略 mode={self.mode}。"
+                f"下一步：{_egress_next_step(self)}")
+
+    # 函数用途: 生成只含 ASCII 的简短原因（HTTP 状态行与日志用），不含换行。
+    def reason_phrase(self) -> str:
+        return f"my-agent egress denied: {self.code} {self.destination} mode={self.mode}"
+
+
+# LLM: 判定顺序固定：目标合法 → 永久 metadata → 整端口拒绝 → 主机名黑名单 → 解析（字面 IP 不查 DNS）→ 解析结果中的
+#   metadata → 本机 Gateway 端口 → IP 黑名单 → 显式 allow →（非 open）主机名条目命中但解析到回环则单独拒绝 →
+#   allowlist 全拒 → public_only 私网拒绝 → 放行。
+#   解析结果必须整组通过，放行时给出第一个地址作为固定连接 IP（调用方只连这个 IP，避免二次解析的重绑定窗口）。
+#   主机名/通配 allow 可放行私网段，但除 localhost 外不能放行回环/未指定地址，与原私网白名单语义一致。
+# 函数用途: 对一个 host:port 目标按 owner 出站策略做纯判定，宿主工具与出站代理共用。
+def egress_decision(
+    host: object,
+    port: object,
+    policy: NetworkEgressPolicy,
+    *,
+    resolver: NetworkResolver | None = None,
+    resolved_ips: Iterable[object] | None = None,
+    allowed_private_hosts: Iterable[str] = (),
+    allow_private_resolution: bool = False,
+    allow_benchmark_resolution: bool = True,
+    gateway_ports: Iterable[int] = (),
+    gateway_port_state: GatewayPortState = "not_applicable",
+    local_address_probe: LocalAddressProbe | None = None,
+) -> EgressDecision:
+    name = _normalize_host(host)
+    mode = policy.mode if policy.mode in _EGRESS_MODE_RANK else "allowlist"
+    valid_port = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    target_port = port if valid_port else 0
+
+    def decide(allowed: bool, code: str, ips: tuple[str, ...] = (), matched: str = "") -> EgressDecision:
+        return EgressDecision(allowed, code, name, target_port, mode, ips, ips[0] if allowed and ips else "", matched)
+
+    if not valid_port or not _valid_egress_destination_host(name):
+        return decide(False, "EGRESS_DESTINATION_INVALID")
+    if name in _ALWAYS_BLOCKED_HOSTS:
+        return decide(False, "EGRESS_METADATA_BLOCKED")
+    if target_port in policy.denied_ports:
+        return decide(False, "EGRESS_PORT_DENIED", matched=str(target_port))
+    deny_rules = _parsed_egress_rules(policy.deny)
+    hit = next((rule for rule in deny_rules if _host_rule_matches(rule, name, target_port)), None)
+    if hit is not None:
+        return decide(False, "EGRESS_DENYLISTED", matched=hit.text)
+    ips = _egress_resolved_ips(name, resolver, resolved_ips)
+    if not ips:
+        return decide(False, "EGRESS_DNS_FAILED")
+    if any(_is_always_blocked_ip(ip) for ip in ips):
+        return decide(False, "EGRESS_METADATA_BLOCKED", ips)
+    gateway_code = _egress_gateway_block(target_port, ips, gateway_ports, gateway_port_state, local_address_probe)
+    if gateway_code:
+        return decide(False, gateway_code, ips)
+    hit = next((rule for rule in deny_rules for ip in ips if _ip_rule_matches(rule, ip, target_port, projections=True)),
+               None)
+    if hit is not None:
+        return decide(False, "EGRESS_DENYLISTED", ips, hit.text)
+    allow_rules = _parsed_egress_rules(policy.allow)
+    matched = _explicit_allow_match(allow_rules, name, target_port, ips)
+    if matched:
+        return decide(True, "EGRESS_ALLOWLISTED", ips, matched)
+    host_hit = next((rule for rule in allow_rules if _host_rule_matches(rule, name, target_port)), None)
+    if host_hit is not None and mode != "open":
+        return decide(False, "EGRESS_HOSTNAME_LOOPBACK_BLOCKED", ips, host_hit.text)
+    if mode == "allowlist":
+        return decide(False, "EGRESS_NOT_ALLOWLISTED", ips)
+    if mode == "public_only" and not allow_private_resolution:
+        parsed_grants = _parse_private_allowlist(tuple(_string_items(allowed_private_hosts)))
+        host_granted = _host_is_allowlisted(name, parsed_grants)
+        for ip in ips:
+            if not _is_private_ip(ip) or _ip_is_allowlisted(ip, parsed_grants) or _benchmark_allowed(ip, allow_benchmark_resolution):
+                continue
+            if host_granted and (name == "localhost" or not _is_loopback_or_unspecified_ip(ip)):
+                continue
+            return decide(False, "EGRESS_PRIVATE_BLOCKED", ips)
+    return decide(True, "EGRESS_ALLOWED", ips)
+
+
+# LLM: 只给宿主 HTTP 闸用：owner allow 中端口相符（或不限端口）的条目去掉端口后并入原私网白名单语法，让显式授权的内网
+#   服务在宿主工具与命令代理上一致可达；永久拦截仍由原闸先拒。
+# 函数用途: 返回可并入 allowed_private_hosts 的 owner 授权条目。
+def _egress_private_grants(policy: NetworkEgressPolicy, port: int | None) -> tuple[str, ...]:
+    grants: list[str] = []
+    for rule in _parsed_egress_rules(policy.allow):
+        if rule.port is not None and rule.port != port:
+            continue
+        if rule.network is not None:
+            grants.append(str(rule.network.network_address) if rule.network.num_addresses == 1 else str(rule.network))
+        else:
+            grants.append(rule.host or f"*.{rule.suffix}")
+    return tuple(dict.fromkeys(grants))
+
+
+# LLM: 原闸已放行后再叠加 owner 层；解析地址取原闸证据中已核过的那组，不重新解析。
+# 函数用途: 对宿主 HTTP 工具应用 owner 出站策略，拒绝时返回带原因码与下一步的结构化决定。
+def _owner_egress_gate(facts: NetworkSafetyFacts, policy: NetworkEgressPolicy, decision: GateDecision,
+                       port: int | None) -> GateDecision:
+    host = _normalize_host(urlparse(_text(facts.url)).hostname)
+    resolved = tuple(str(item) for item in (decision.evidence.get("resolved_ips") or ()))
+    egress = egress_decision(
+        host, port, policy, resolved_ips=resolved,
+        allowed_private_hosts=_string_items(facts.allowed_private_hosts),
+        allow_private_resolution=bool(facts.allow_private_resolution),
+        allow_benchmark_resolution=bool(facts.allow_benchmark_resolution),
+        gateway_ports=facts.gateway_ports, gateway_port_state=facts.gateway_port_state,
+        local_address_probe=facts.local_address_probe,
+    )
+    if not egress.allowed:
+        return _deny(egress.code, {**egress.evidence(), "message": egress.message()})
+    return GateDecision.allow(_GATE, evidence={**decision.evidence, "owner_egress": egress.evidence()})
+
+
+# LLM: 结构化原因码到下一步的固定映射；永久拦截明确说明不可授权，可授权项给出准确的 permissions.json 字段与条目写法。
+# 函数用途: 生成拒绝说明里的“下一步”文本。
+def _egress_next_step(decision: EgressDecision) -> str:
+    suggest = decision.destination
+    code = decision.code
+    if code == "EGRESS_METADATA_BLOCKED":
+        return "云 metadata / 链路本地地址永久禁止访问，任何白名单都不能放行；请改用其它来源。"
+    if code in {"EGRESS_GATEWAY_PORT_BLOCKED", "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE"}:
+        return "本机 Gateway 端口永久禁止从沙箱和工具访问，白名单不能放行；请改用 Gateway 之外的服务。"
+    if code == "EGRESS_PORT_DENIED":
+        return (f"端口 {decision.port} 在本 owner 的 network.egress.denied_ports 中；"
+                "确需访问时请宿主管理员修改该 owner 的 permissions.json。")
+    if code == "EGRESS_DENYLISTED":
+        return (f"目标命中 network.egress.deny 条目 \"{decision.matched}\"；"
+                "确需访问时请宿主管理员修改该 owner 的 permissions.json。")
+    if code == "EGRESS_DNS_FAILED":
+        return "出站代理无法解析该域名；请确认域名拼写，或改用可解析的公开来源。"
+    if code == "EGRESS_DESTINATION_INVALID":
+        return "目标主机或端口不合法；请检查 URL / 代理请求中的 host:port。"
+    if code == "EGRESS_HOSTNAME_LOOPBACK_BLOCKED":
+        loopback = next((ip for ip in decision.resolved_ips if _is_loopback_or_unspecified_ip(ip)), "127.0.0.1")
+        target = f"[{loopback}]:{decision.port}" if ":" in loopback else f"{loopback}:{decision.port}"
+        return (f"主机名条目 \"{decision.matched}\" 命中，但该域名解析到本机回环地址；为防 DNS 重绑定，主机名条目不能放行"
+                f"本机回环。确需访问本机服务时，请宿主管理员在 network.egress.allow 中加入 IP:端口 条目 \"{target}\"。")
+    if code == "EGRESS_NOT_ALLOWLISTED":
+        return (f"目标不在本 owner 的出站白名单（mode=allowlist）中；请宿主管理员在 permissions.json 的 "
+                f"network.egress.allow 中加入 \"{suggest}\"，或改用白名单内的来源。")
+    if code == "EGRESS_PRIVATE_BLOCKED":
+        return ("目标是本机回环或内网地址，mode=public_only 默认禁止；如确是任务需要的内部服务，请宿主管理员在 "
+                f"permissions.json 的 network.egress.allow 中加入 \"{suggest}\"（支持 IP:端口、主机名:端口、CIDR）。")
+    return "请检查目标后重试。"
+
+
+# LLM: 规则文本先做长度/ASCII/空白检查，再拆端口；IPv6 带端口必须用方括号；/0 网段与永久禁止目标不能进 allow。
+# 函数用途: 校验一组 allow/deny 条目并返回去重后的规范文本元组。
+def _validated_egress_rules(values: object, field_name: str) -> tuple[str, ...]:
+    if not isinstance(values, (list, tuple)):
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 必须是字符串列表")
+    if len(values) > _EGRESS_RULE_MAX_ENTRIES:
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 超过 {_EGRESS_RULE_MAX_ENTRIES} 条")
+    texts: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise NetworkEgressInvalid(f"network.egress.{field_name} 只能包含字符串")
+        rule = _parse_egress_rule(value, field_name)
+        if field_name == "allow" and _rule_targets_always_blocked(rule):
+            raise NetworkEgressInvalid(f"network.egress.allow 条目 {value!r} 指向永久禁止的 metadata 地址")
+        texts.append(rule.text)
+    return tuple(dict.fromkeys(texts))
+
+
+# 函数用途: 校验 denied_ports 为 1..65535 的整数列表（拒绝布尔），返回排序去重元组。
+def _validated_denied_ports(values: object) -> tuple[int, ...]:
+    if not isinstance(values, (list, tuple)):
+        raise NetworkEgressInvalid("network.egress.denied_ports 必须是整数列表")
+    ports: set[int] = set()
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 65535:
+            raise NetworkEgressInvalid(f"network.egress.denied_ports 含非法端口 {value!r}")
+        ports.add(value)
+    return tuple(sorted(ports))
+
+
+# LLM: 解析单条规则；返回值的 text 是规范写法（小写主机、规范 IP/网段、IPv6 带端口用方括号）。
+# 函数用途: 把一条 allow/deny 文本解析成 _EgressRule，非法抛 NetworkEgressInvalid。
+def _parse_egress_rule(value: str, field_name: str = "allow") -> _EgressRule:
+    raw = value.strip()
+    if not raw or len(raw) > 300 or not raw.isascii() or any(char.isspace() or ord(char) < 33 for char in raw):
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 条目 {value!r} 格式不合法")
+    body, port = _split_egress_port(raw, field_name)
+    suffix_text = f":{port}" if port is not None else ""
+    network = _egress_network(body)
+    if network is not None:
+        address = str(network.network_address) if network.num_addresses == 1 else str(network)
+        shown = f"[{address}]" if network.version == 6 and port is not None else address
+        return _EgressRule(text=f"{shown}{suffix_text}", network=network, port=port)
+    host = body.lower().rstrip(".")
+    if "/" in host or _canonical_ip(host) or not _valid_egress_hostname(host):
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 条目 {value!r} 不是合法的主机名、通配、IP 或 CIDR")
+    if host.startswith("*."):
+        return _EgressRule(text=f"{host}{suffix_text}", suffix=host[2:], port=port)
+    return _EgressRule(text=f"{host}{suffix_text}", host=host, port=port)
+
+
+# 函数用途: 拆出条目末尾端口；[IPv6]:port 用方括号，恰好一个冒号视为 host:port，其余（含裸 IPv6）不带端口。
+def _split_egress_port(raw: str, field_name: str) -> tuple[str, int | None]:
+    if raw.startswith("["):
+        end = raw.find("]")
+        inner, rest = (raw[1:end], raw[end + 1:]) if end > 0 else ("", "")
+        if not inner or ":" not in inner or (rest and not rest.startswith(":")):
+            raise NetworkEgressInvalid(f"network.egress.{field_name} 条目 {raw!r} 的方括号只用于 IPv6")
+        return inner, (_egress_port_text(rest[1:], raw, field_name) if rest else None)
+    if raw.count(":") == 1:
+        head, tail = raw.split(":")
+        return head, _egress_port_text(tail, raw, field_name)
+    return raw, None
+
+
+# 函数用途: 把端口文本解析为 1..65535 的整数，非法抛 NetworkEgressInvalid。
+def _egress_port_text(text: str, raw: str, field_name: str) -> int:
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 条目 {raw!r} 的端口必须是 1-65535")
+    return int(text)
+
+
+# LLM: IP 视为单地址网段；IPv4 映射地址/网段投影回 IPv4，与字面 IP 判定同一空间；/0 不能当全放行或全拒绝。
+# 函数用途: 把条目主体解析成网段，不是 IP/CIDR 时返回 None，非法 CIDR 抛 NetworkEgressInvalid。
+def _egress_network(body: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if "/" not in body:
+        try:
+            address = ipaddress.ip_address(body)
+        except ValueError:
+            return None
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return ipaddress.ip_network(address)
+    network = _private_allowlist_network(body)
+    if network is None:
+        raise NetworkEgressInvalid(f"network.egress 条目 {body!r} 不是合法 CIDR（/0 不允许）")
+    return network
+
+
+# 函数用途: 判断 allow 规则是否落在永久禁止范围（metadata 主机或完全位于永久禁止网段内）。
+def _rule_targets_always_blocked(rule: _EgressRule) -> bool:
+    if rule.host:
+        return rule.host in _ALWAYS_BLOCKED_HOSTS
+    if rule.suffix:
+        return rule.suffix in _ALWAYS_BLOCKED_HOSTS
+    network = rule.network
+    return network is not None and any(
+        network.version == blocked.version and network.subnet_of(blocked) for blocked in _ALWAYS_BLOCKED_NETWORKS
+    )
+
+
+# LLM: 规则元组不可变，按内容缓存解析结果；只缓存已通过校验的规范文本，非法文本不会进入策略对象。
+# 函数用途: 把规范规则文本元组解析为 _EgressRule 元组。
+@lru_cache(maxsize=256)
+def _parsed_egress_rules(texts: tuple[str, ...]) -> tuple[_EgressRule, ...]:
+    return tuple(_parse_egress_rule(text) for text in texts)
+
+
+# 函数用途: 判断主机名级规则（精确或子域通配）是否命中目标主机与端口。
+def _host_rule_matches(rule: _EgressRule, host: str, port: int) -> bool:
+    if rule.network is not None or (rule.port is not None and rule.port != port):
+        return False
+    return host == rule.host if rule.host else bool(rule.suffix) and host.endswith("." + rule.suffix)
+
+
+# LLM: 黑名单同时核原地址及其 IPv4 投影（映射/NAT64/6to4 等），防止换写法绕过；白名单只认规范地址本身。
+# 函数用途: 判断 IP/网段规则是否命中一个解析地址与端口。
+def _ip_rule_matches(rule: _EgressRule, ip: str, port: int, *, projections: bool = False) -> bool:
+    network = rule.network
+    if network is None or (rule.port is not None and rule.port != port):
+        return False
+    address = ip_address_or_none(ip)
+    if address is None:
+        return False
+    candidates = _address_candidates(address) if projections else (address,)
+    return any(candidate.version == network.version and candidate in network for candidate in candidates)
+
+
+# LLM: 主机名规则命中时，回环/未指定地址只对 localhost 放行；IP 规则必须覆盖整组解析地址。
+# 函数用途: 返回命中的 allow 规则文本，未命中返回空串。
+def _explicit_allow_match(rules: tuple[_EgressRule, ...], host: str, port: int, ips: tuple[str, ...]) -> str:
+    host_hit = next((rule for rule in rules if _host_rule_matches(rule, host, port)), None)
+    if host_hit is not None and (host == "localhost" or not any(_is_loopback_or_unspecified_ip(ip) for ip in ips)):
+        return host_hit.text
+    covering = [next((rule for rule in rules if _ip_rule_matches(rule, ip, port)), None) for ip in ips]
+    if ips and all(rule is not None for rule in covering):
+        return covering[0].text  # type: ignore[union-attr]
+    return ""
+
+
+# LLM: 父规则覆盖子规则：端口相容（父不限或相等），且主机/通配/网段在语义上包含子规则。
+# 函数用途: 判断 parent 规则是否完全覆盖 child 规则，用于父子 allow 交集。
+def _rule_covers(parent: _EgressRule, child: _EgressRule) -> bool:
+    if parent.port is not None and parent.port != child.port:
+        return False
+    if parent.network is not None:
+        return (child.network is not None and child.network.version == parent.network.version
+                and child.network.subnet_of(parent.network))
+    if parent.host:
+        return child.host == parent.host
+    if child.host:
+        return child.host.endswith("." + parent.suffix)
+    return bool(child.suffix) and (child.suffix == parent.suffix or child.suffix.endswith("." + parent.suffix))
+
+
+# LLM: 与原白名单主机名语法相同（通配只在开头 *.、后缀至少两级、无 URI 分隔符），但不在语法层排除 metadata 主机：
+#   deny 写 metadata 只是冗余，allow 写 metadata 由 _validated_egress_rules 单独拒绝并说明原因。
+# 函数用途: 校验出站规则里的精确主机名或子域通配写法。
+def _valid_egress_hostname(entry: str) -> bool:
+    suffix = entry[2:] if entry.startswith("*.") else entry
+    return bool(suffix and not any(char.isspace() or char in ":/*@?#\\[]" for char in suffix)
+                and all(suffix.split(".")) and (not entry.startswith("*.") or "." in suffix))
+
+
+# 函数用途: 判断目标主机文本是否可作为出站目标（非空、ASCII、无空白与 URI 分隔符）。
+def _valid_egress_destination_host(host: str) -> bool:
+    return bool(host) and host.isascii() and len(host) <= 253 and not any(
+        char.isspace() or char in "/@?#\\[]" or ord(char) < 33 for char in host
+    )
+
+
+# LLM: 字面 IP（含简写/数值/映射形式）直接规范化不查 DNS；调用方给出的解析结果优先，其次才调用 resolver。
+# 函数用途: 返回目标的规范 IP 列表；解析失败或任一回答非法时返回空元组。
+def _egress_resolved_ips(host: str, resolver: NetworkResolver | None, resolved: Iterable[object] | None) -> tuple[str, ...]:
+    literal = _canonical_ip(host)
+    if literal:
+        return (literal,)
+    if resolved is not None:
+        answers = tuple(_canonical_ip(_address_text(item)) for item in resolved)
+    elif resolver is not None:
+        try:
+            answers = tuple(_canonical_ip(_address_text(item)) for item in resolver(host))
+        except Exception:  # noqa: BLE001 - 解析器异常统一归为 DNS 失败
+            return ()
+    else:
+        return ()
+    if not answers or any(not answer for answer in answers):
+        return ()
+    return _dedupe_ips(answers)
+
+
+# LLM: 与原闸 _gateway_port_denial 同一规则（8420 永久受保护、未知端口拒已确认本机、本机探测未知按拒绝），但按显式端口判断。
+# 函数用途: 返回本机 Gateway 端口拒绝的出站原因码，未命中返回空串。
+def _egress_gateway_block(port: int, ips: tuple[str, ...], gateway_ports: Iterable[int],
+                          state: GatewayPortState, probe: LocalAddressProbe | None) -> str:
+    ports = _valid_gateway_ports(gateway_ports)
+    port_unknown = not ports and state == "unavailable"
+    if not port_unknown and port not in ports and port != _DEFAULT_PROTECTED_GATEWAY_PORT:
+        return ""
+    unknown = False
+    for ip in ips:
+        local = _local_address_status(ip, probe)
+        if local is True:
+            return "EGRESS_GATEWAY_PORT_BLOCKED"
+        if local is None:
+            unknown = True
+    return "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE" if unknown else ""
+
+
+# 函数用途: 把可迭代对象中的字符串成员取出为元组；裸字符串、映射和非字符串成员不产生条目。
+def _string_items(values: object) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, Mapping)) or not isinstance(values, Iterable):
+        return ()
+    return tuple(item for item in values if isinstance(item, str))
+
+
 __all__ = [
+    "EGRESS_MODES",
+    "EgressDecision",
     "GatewayEndpointConfig",
+    "NetworkEgressInvalid",
+    "NetworkEgressPolicy",
     "NetworkResolver",
     "NetworkSafetyFacts",
     "NetworkSafetySettings",
     "always_blocked_host",
+    "cap_network_egress",
+    "egress_decision",
     "evaluate_network_safety_gate",
     "is_private_host_or_ip",
     "private_host_or_ip_is_allowlisted",
+    "resolve_network_egress_policy",
+    "validate_network_egress",
 ]
 
 

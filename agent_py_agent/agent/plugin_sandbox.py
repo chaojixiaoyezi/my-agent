@@ -1,7 +1,9 @@
 # LLM: 旧版插件进程沙箱受 plugin_process_sandbox 控制，复用 AttemptExecutionSandbox；启用沙箱时保留 G1 凭据路径的 H2 隐藏。
 #   v8 事件插件无条件强制沙箱，默认 hide_home：隐藏 Gateway 用户家目录，仅放行插件环境、插件数据和核验过的解释器前缀。
 #   旧格式受限策略可显式选择 allowlist；系统必要读根按平台窄列，不能借 /、/Users、/home 或 /private 扩大底图。
-#   v8 与旧插件受限策略共用同一 AttemptSandboxSpec 工厂；network:false 全断网，network:true 仍受 G4/G5 端口边界约束。
+#   v8 与旧插件受限策略共用同一 AttemptSandboxSpec 工厂；network:false 全断网，network:true 仍受 G4/G5 端口边界约束：
+#   macOS 由 Seatbelt 端口拒绝，Linux 只在 Landlock 端口拒绝就绪（landlock_net_readiness）时放行，启动时再按
+#   gateway_isolation_fact 复核、未 applied 失败关闭（Phase A1）。owner 出站策略收窄时插件网络经宿主出站代理（Layer 3）。
 #   沙箱不可用时调用方须在启动前结构化拒绝，不能退回无沙箱启动。
 #   allowlist cwd 覆盖判定与同步 Attempt.run 共用 tooling/sandbox，不在两条入口各写一套。
 #   改动须同步 plugin_runtime、plugin_enable_tool、plugin_management、tooling/sandbox 与测试。
@@ -11,7 +13,7 @@ from __future__ import annotations
 
 import platform
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .attempt.sandbox import (
@@ -22,6 +24,7 @@ from .attempt.sandbox import (
     SandboxUnavailableError,
     _seatbelt_string_literal,
     gateway_bound_ports,
+    landlock_net_readiness,
     system_read_roots_for_platform,
 )
 from .gateway_parts.local_client_token import local_client_credential_path
@@ -310,6 +313,12 @@ def sandboxed_plugin_argv(argv: list[str], spec: AttemptSandboxSpec, *,
     sandbox = (AttemptExecutionSandbox if sandbox_factory is None else sandbox_factory)(spec)
     if sandbox_factory is not None:
         sandbox.require_ready()
+    if system == "Linux" and spec.network_access and spec.deny_gateway_ports:
+        # Phase A1：联网插件在 Linux 必须真的拿到 Gateway 端口隔离（Landlock 或出站代理的独立网络命名空间）。
+        fact_of = getattr(sandbox, "gateway_isolation_fact", None)
+        fact = fact_of() if callable(fact_of) else "unavailable:backend_unproven"
+        if fact != "applied":
+            raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {PLUGIN_GATEWAY_PORT_ISOLATION_ERROR_CODE}: {fact}")
     command = sandbox.build_argv(argv)
     # 自定义后端也必须支持原平台 overlay 语法，不能省略宿主隐藏规则来兼容。
     if sandbox_factory is not None and (
@@ -344,17 +353,53 @@ def plugin_sandbox_problem(
 ) -> str:
     if not enabled:
         return ""
-    if sandbox_policy is not None and sandbox_policy.network and platform.system() == "Linux":
-        return "gateway_port_isolation_unavailable"
     try:
         spec = plugin_sandbox_spec(
             cwd=owner_home, data_dir=owner_home, owner_home=owner_home, sandbox_policy=sandbox_policy,
             host_exclusive_roots=host_exclusive_roots,
         )
+        if sandbox_policy is not None and sandbox_policy.network and platform.system() == "Linux":
+            # Phase A1：与命令沙箱、/status 同一 Landlock 就绪探测；不就绪时联网插件不启用。
+            ready, _reason = landlock_net_readiness(spec.bwrap_path)
+            if not ready:
+                return "gateway_port_isolation_unavailable"
         (AttemptExecutionSandbox if sandbox_factory is None else sandbox_factory)(spec).require_ready()
     except SandboxUnavailableError:
         return "sandbox_unavailable"
     return ""
+
+
+# LLM: 插件进程按其 owner 的 permissions.v1 network.egress（含 Option B 身份默认）走 Layer 3；读不到策略时返回无效记录，
+#   由出站规划按 unavailable:EGRESS_POLICY_INVALID 断网启动（失败关闭）。owner 网络总开关关闭或策略不收窄时返回 None，
+#   插件 argv 逐字节不变。宿主全局内网白名单不在插件运行上下文中，插件只认 owner 自己的 allow 条目（更严）。
+# 函数用途: 为插件 owner 生成出站规划记录。
+def plugin_owner_egress_record(owner: object) -> dict[str, object] | None:
+    from types import SimpleNamespace
+
+    from .user_space.home_layout import home_paths
+    from .user_space.owner_policy import owner_egress_record, resolve_effective_owner_policy
+    from .user_space.owner_resolver import home_paths_with_owner
+
+    try:
+        paths = home_paths_with_owner(home_paths(owner.root), owner)  # type: ignore[attr-defined]
+        policy = resolve_effective_owner_policy(paths)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return {"mode": "invalid"}
+    if not policy.network_enabled:
+        return None
+    return owner_egress_record(SimpleNamespace(home_paths=paths, config=None), policy.network_egress)
+
+
+# LLM: Layer 3 在调用 sandboxed_plugin_argv 之前套到规格上，该函数的调用形状不变。每次实际启动（含重连刷新）都
+#   重新规划，路由失效后不沿用旧端口；无法强制时断网启动。无记录或规格本就断网时原样返回，argv 逐字节不变。
+# 函数用途: 按 owner 出站记录返回本次插件启动应使用的沙箱规格。
+def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> AttemptSandboxSpec:
+    if egress_record is None or not spec.network_access:
+        return spec
+    from .attempt.egress_broker import plan_sandbox_egress
+
+    plan = plan_sandbox_egress(egress_record, network_access=True)
+    return replace(spec, network_access=plan.network_access, egress_route=plan.route)
 
 
 # LLM: 没有宿主来源（未经可信配置的直接构造）时不附加参数，原两参预检调用与客户端工厂参数形状不变；

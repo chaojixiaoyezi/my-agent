@@ -132,7 +132,7 @@
 
 **想联网（`network:true`）的话**：
 
-- **Linux 上直接拒绝启用**，原因码 `gateway_port_isolation_unavailable`——因为在插件端口隔离落地前，Linux 上没法把插件进程和本机服务隔开，这是**已知边界，不是 bug**。
+- **Linux 上**：只有本机 Landlock 网络规则可用（内核 ABI≥4、bubblewrap 不是 setuid）时才允许启用，沙箱用 Landlock 拒绝登记在案的 Gateway 端口；不可用时拒绝启用，原因码 `gateway_port_isolation_unavailable`（**已知边界，不是 bug**）。启动时还会复核一次隔离事实，没真正隔离就不启动。
 - **macOS 上**：沙箱会**拒绝登记在案的 Gateway 端口**，也就是说插件即使能联网，也**碰不到本机 Gateway 的端口**。
 
 ### 6.3 只有本机管理员能启用 v8 插件
@@ -232,7 +232,7 @@ Gateway 的身份入口始终校验宿主凭据，包括本机回环。旧迁移
 
 - `plugin_events_disabled` → 总开关关着，去 `/settings` 打开 `plugin_events_enabled`，重启 Gateway。
 - `plugin_events_owner_not_allowed` → 当前身份不是本机管理员，换本机管理员来做。
-- `PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE` → 这插件声明了 `network:true` 而你在 Linux 上，端口隔离还没做，属已知边界。
+- `PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE` → 这插件声明了 `network:true`，而这台 Linux 主机的 Landlock 网络规则不可用（内核 ABI<4 或 bubblewrap 是 setuid），无法按端口隔离 Gateway，属已知边界。
 - `sandbox_unavailable` → 沙箱起不来，不要关沙箱硬跑。
 
 **例 4（排查"命令怎么没跑"）**：你发的命令没反应。先看是不是插件把关了：`/plugins info <插件名>` 第 4 段有没有一条对应时间的决定；有的话按 `reason_code` 对照上面例 1、例 2 的说明。**"无法审批：N 次"在涨**说明有征询没人能审批，检查是不是管理员不在线或审批入口没接上。
@@ -252,7 +252,7 @@ TUI 或飞书里发 `/settings set plugin_events_enabled true`（只有你能改
 被拒绝的调用，回执是 `PLUGIN_GATE_DENIED`，工具**不会执行**，也不会产生工具事件；活动行和工具结果里会显示"插件 X 拒绝"。想复核，用 `/plugins info <插件名>` 看第 4 段有没有对应那条决定行。
 
 **Q：插件说它想联网，行不行？**
-**Linux 上直接不行**——`network:true` 的 v8 插件会被拒启用，原因是 `gateway_port_isolation_unavailable`（端口隔离还没做，这是已知边界）。**macOS 上可以，但连不到本机 Gateway 端口**（沙箱拒绝了登记在案的 Gateway 端口）。默认（`network:false`）是**全断网**，外网和本机回环都连不了。
+**macOS 可以；Linux 要看主机**——Linux 上只有 Landlock 网络规则可用时才放行，否则以 `gateway_port_isolation_unavailable` 拒绝启用。放行时**都连不到本机 Gateway 端口**（macOS 用 Seatbelt、Linux 用 Landlock 拒绝登记在案的 Gateway 端口）。另外，插件网络还受**所属 owner 的出站策略**约束（`permissions.json` 的 `network.egress`，见 `docs/design/GATEWAY_LOCAL_TRUST.md` 第 7 节）：非本机管理员默认 `public_only`，本机回环和内网要显式授权。默认（`network:false`）是**全断网**，外网和本机回环都连不了。
 
 **Q：插件会不会读到我的会话和记忆？**
 不会。v8 插件强制进沙箱，**整个 my-agent 家目录都隐藏**，只放行插件自己的目录和解释器前缀；想把解释器藏在 my-agent 数据根里借道读，会在启用时就被拒（`interpreter_inside_hidden_root`）。
@@ -303,7 +303,7 @@ TUI 或飞书里发 `/settings set plugin_events_enabled true`（只有你能改
 | 关着时 v8 能装不能启用，原因 `plugin_events_disabled` | `agent_py_agent/agent/plugin_enable_tool.py` 的 `_preflight_failure` |
 | v8 强制沙箱（不看全局开关） | `agent_py_agent/agent/plugin_enable_tool.py`（`process_sandbox = policy.process_sandbox or self._is_v8`） |
 | 隐藏家目录 / 只放行插件目录与解释器前缀 / 默认断网 | `agent_py_agent/agent/plugin_sandbox.py` 的 `plugin_sandbox_spec`（`private_read_roots` / `public_read_roots` / `_interpreter_prefixes`）；解释器落在数据根内拒绝的码 `interpreter_inside_hidden_root` |
-| Linux `network:true` 拒 / macOS 拒 Gateway 端口 | `agent_py_agent/agent/plugin_sandbox.py` 的 `plugin_sandbox_problem`（Linux 直接返回 `gateway_port_isolation_unavailable`）；`deny_gateway_ports=gateway_bound_ports()` 在 `plugin_sandbox_spec` 里、端口表在 `agent_py_agent/agent/attempt/sandbox.py` 的 `gateway_bound_ports` |
+| Linux `network:true` 按 Landlock 就绪放行 / 两平台拒 Gateway 端口 | `agent_py_agent/agent/plugin_sandbox.py` 的 `plugin_sandbox_problem`（Linux 读 `landlock_net_readiness`，不就绪返回 `gateway_port_isolation_unavailable`）与 `sandboxed_plugin_argv`（启动时 `gateway_isolation_fact()` 不是 `applied` 即失败关闭）；`deny_gateway_ports=gateway_bound_ports()` 在 `plugin_sandbox_spec` 里、端口表在 `agent_py_agent/agent/attempt/sandbox.py` 的 `gateway_bound_ports` |
 | 只有本机管理员能启用 v8，原因 `plugin_events_owner_not_allowed` | `agent_py_agent/agent/plugin_enable_tool.py` 的 `_preflight_failure`；判据 `agent_py_agent/agent/user_space/owner_access.py` 的 `is_complete_local_admin_owner` |
 | 所有来源无有效宿主凭据均降匿名 | `agent_py_agent/agent/auth/middleware.py` 的 `extract_identity`（不可信来源不认 header，固定匿名） |
 | 本机凭据自身的问题码是 `LOCAL_CLIENT_CREDENTIAL_*` | `agent_py_agent/agent/gateway_parts/local_client_token.py`（`_MISSING` / `_PERMISSIONS` / `_INVALID`）；用例断言见 `agent_py_agent/tests/test_gateway_local_trust_enforcement.py`（`LOCAL_CLIENT_CREDENTIAL_MISSING` / `_INVALID` / `_PERMISSIONS`） |

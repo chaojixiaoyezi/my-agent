@@ -164,8 +164,12 @@ def network_self_context(agent, boundary: dict[str, object]) -> dict[str, object
         child_enabled = boundary.get('network_enabled', permissions.get('network_enabled', True) if isinstance(permissions, dict) else True)
         frozen_owner_enabled = bool(getattr(getattr(agent, 'owner_policy', None), 'network_enabled', True))
         enabled = policy.network_enabled and frozen_owner_enabled and child_enabled and boundary.get('network_access_mode') != 'disabled'
+        egress = boundary.get('network_egress')
+        egress_view = ({key: egress.get(key) for key in ('mode', 'allow', 'deny', 'denied_ports')}
+                       if isinstance(egress, dict) else {'mode': 'open'})
         return {'enabled': enabled, 'source': 'owner_policy_and_run_boundary',
-                'scope': list(boundary.get('network_scope') or []), 'resource_authorization_required': True}
+                'scope': list(boundary.get('network_scope') or []), 'resource_authorization_required': True,
+                'egress': egress_view if enabled else {'mode': 'disabled'}}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'enabled': None, 'source': 'unavailable', 'resource_authorization_required': True}
 

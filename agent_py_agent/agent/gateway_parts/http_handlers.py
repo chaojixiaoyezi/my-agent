@@ -402,6 +402,11 @@ def handle_status(handler, server) -> None:
     from ..attempt.sandbox import gateway_bound_ports, gateway_isolation_status
 
     response["gateway_isolation"] = gateway_isolation_status(gateway_bound_ports())
+    # Layer 3：owner 出站代理状态（not_started / running / closed、计数与最近一次 egress=unavailable:<原因>）；
+    #   不含令牌、socket 路径或 owner 列表。
+    from ..attempt.egress_broker import egress_status
+
+    response["egress"] = egress_status()
     middleware = getattr(server, "auth_middleware", None)
     from .status_model_summary import status_model_summary
 

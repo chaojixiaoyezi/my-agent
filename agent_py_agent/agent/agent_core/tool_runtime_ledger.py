@@ -10,6 +10,7 @@ from typing import Any
 
 from ..common.fast_dataclass import fast_replace
 from ..common.value_parsing import text_value as _text
+from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
 from ..contracts.protocol_status import TOOL_STATUS_DONE, TOOL_STATUS_FAILED
 from ..conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
@@ -29,7 +30,7 @@ from ..plugin_observation import (
     observation_event_payload_from_envelope,
 )
 from ..tooling.runtime_contracts import tool_arguments_hash
-from ..user_space.owner_policy import resolve_effective_owner_policy
+from ..user_space.owner_policy import owner_egress_record, owner_network_scope
 from .run_task_workspace_writer import (
     current_run_artifact_registry_root,
     current_run_tool_output_archive_root,
@@ -277,22 +278,26 @@ def write_boundary_with_runtime_ledger(agent: object, params: object, *, for_att
 
 
 # LLM: 每次读取原 owner 策略并与创建期/child 上界取交集；坏权限或真实 owner 缺 home 关闭，独立库无 owner 不新增授权。
-# 函数用途: 在实际工具入口复核网络撤权，主子孙和后台均不能靠旧缓存继续联网；不覆盖持久快照或策略文件。
+#   Layer 3：同一次复核得到 owner 出站策略，再与 child 快照封顶；只有确实收窄时才写 network_egress（管理员默认 open
+#   的边界逐字节不变），宿主之外传入的同名字段一律先清掉，坏 child 快照按关网处理。
+# 函数用途: 在实际工具入口复核网络撤权与出站策略，主子孙和后台均不能靠旧缓存继续联网；不覆盖持久快照或策略文件。
 def _attach_owner_network_scope(boundary, agent):
-    policy = getattr(agent, "owner_policy", None)
-    owner_enabled = bool(getattr(policy, "network_enabled", True))
-    home = getattr(agent, "home_paths", None)
-    if home is not None:
-        try:
-            owner_enabled = owner_enabled and resolve_effective_owner_policy(home).network_enabled
-        except (AttributeError, OSError, TypeError, ValueError):
-            owner_enabled = False
-    elif getattr(policy, "owner_home", "") or getattr(policy, "owner_id", ""):
-        owner_enabled = False
+    boundary.pop("network_egress", None)
+    owner_enabled, egress = owner_network_scope(agent)
     permissions = boundary.get("effective_permissions") or {}
     child_enabled = permissions.get("network_enabled", True) if isinstance(permissions, dict) else True
     if not owner_enabled or not child_enabled:
         boundary["network_access_mode"] = "disabled"
+        return
+    child_raw = permissions.get("network_egress") if isinstance(permissions, dict) else None
+    child_egress = NetworkEgressPolicy.from_record(child_raw) if child_raw is not None else None
+    if child_raw is not None and child_egress is None:
+        boundary["network_access_mode"] = "disabled"
+        return
+    effective = cap_network_egress(egress, child_egress) if egress is not None else child_egress
+    record = owner_egress_record(agent, effective)
+    if record is not None:
+        boundary["network_egress"] = record
 
 
 # LLM: The canonical owner home is an address fact, not a permission grant. Always derive it

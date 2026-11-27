@@ -1,0 +1,150 @@
+# LLM: Layer 3 Linux 转发器：在 bwrap --unshare-net 的独立网络命名空间里运行（沙箱内没有本包路径），所以必须自包含、
+#   只用标准库，不得 import 本包任何模块。先在命名空间自己的回环上绑 127.0.0.1:0，把实际端口写进 HTTP(S)_PROXY 等环境变量，
+#   然后 fork：子进程脱离终端会话、随父进程死亡退出，只负责把每个 TCP 连接原样接到宿主出站代理 bind 进来的 Unix socket；
+#   父进程 exec 原命令，因此命令的 PID、退出码、PTY 与信号语义都不变。命名空间里没有任何其它出口：不走代理的程序直接
+#   连不上（ENETUNREACH），这是 fail-closed，不是故障。改动须同步 test_egress_broker.py 与 docs/design/GATEWAY_LOCAL_TRUST.md。
+# 模块用途: 把沙箱命令的代理请求从命名空间回环转发到宿主出站代理，并以原命令替换自身。
+from __future__ import annotations
+
+import os
+import selectors
+import signal
+import socket
+import sys
+import threading
+
+_PRCTL_PDEATHSIG_CODE = 1  # prctl PR_SET_PDEATHSIG 操作码（协议身份，非可调数值）
+# 单次转发读取的字节数。
+_FORWARDER_CHUNK_BYTES = 65536
+# 父进程意外先于死亡信号设置退出时，子进程轮询父进程身份的间隔（秒）。
+_FORWARDER_PARENT_POLL_SECONDS = 1.0
+_PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_CLEARED_NAMES = ("ALL_PROXY", "all_proxy")
+
+
+# LLM: 参数固定为 --uds <路径> -- <命令...>；任何缺项都以 2 退出且不执行命令，不猜测。
+# 函数用途: 解析转发器参数，返回 (socket 路径, 原命令 argv)。
+def _parse(argv: list[str]) -> tuple[str, list[str]]:
+    if len(argv) < 4 or argv[0] != "--uds" or argv[2] != "--" or not argv[1]:
+        raise ValueError("usage: egress_forwarder --uds <socket> -- <command...>")
+    return argv[1], argv[3:]
+
+
+# LLM: 代理地址只指向命名空间自己的回环；NO_PROXY 只放行命名空间内回环（与宿主隔离），清掉可能指向宿主 SOCKS 的 ALL_PROXY。
+# 函数用途: 生成注入原命令的代理环境。
+def _proxy_environment(port: int) -> dict[str, str]:
+    env = dict(os.environ)
+    for name in _CLEARED_NAMES:
+        env.pop(name, None)
+    proxy = f"http://127.0.0.1:{port}"
+    for name in _PROXY_NAMES:
+        env[name] = proxy
+    env["NODE_USE_ENV_PROXY"] = "1"
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    return env
+
+
+# LLM: 优先用 prctl(PR_SET_PDEATHSIG) 让父进程（即原命令）结束时立刻收到 SIGTERM；ctypes 不可用时退回轮询父进程身份。
+# 函数用途: 尽力为转发子进程设置“父死子亡”。
+def _set_parent_death_signal() -> None:
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(_PRCTL_PDEATHSIG_CODE, int(signal.SIGTERM), 0, 0, 0)
+    except (OSError, AttributeError, ImportError):
+        return
+
+
+# LLM: 半关闭按方向传递；任一端异常即整体结束，两个 socket 都由调用方关闭。
+# 函数用途: 在一条已建立的连接与宿主代理 socket 之间双向搬运字节。
+def _pump(client: socket.socket, upstream: socket.socket) -> None:
+    selector = selectors.DefaultSelector()
+    selector.register(client, selectors.EVENT_READ, upstream)
+    selector.register(upstream, selectors.EVENT_READ, client)
+    open_reads = 2
+    try:
+        while open_reads:
+            for key, _events in selector.select():
+                source, target = key.fileobj, key.data
+                data = source.recv(_FORWARDER_CHUNK_BYTES)
+                if not data:
+                    selector.unregister(source)
+                    open_reads -= 1
+                    try:
+                        target.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
+                target.sendall(data)
+    except OSError:
+        return
+    finally:
+        selector.close()
+
+
+# 函数用途: 为一个回环连接打开宿主代理 Unix socket 并转发，结束后关闭两端。
+def _forward(client: socket.socket, socket_path: str) -> None:
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        upstream.connect(socket_path)
+        _pump(client, upstream)
+    except OSError:
+        pass
+    finally:
+        upstream.close()
+        client.close()
+
+
+# LLM: 子进程脱离会话（不占 PTY、不收终端信号），标准流改到 /dev/null；父进程身份变化即退出，避免孤儿。
+# 函数用途: 转发子进程主循环。
+def _serve(listener: socket.socket, socket_path: str, parent: int) -> None:
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    _set_parent_death_signal()
+    signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
+    if os.getppid() != parent:
+        return
+    listener.settimeout(_FORWARDER_PARENT_POLL_SECONDS)
+    while True:
+        try:
+            client, _address = listener.accept()
+        except TimeoutError:
+            if os.getppid() != parent:
+                return
+            continue
+        client.settimeout(None)
+        threading.Thread(target=_forward, args=(client, socket_path), daemon=True).start()
+
+
+# 函数用途: 入口：绑定回环端口、fork 出转发子进程，再用注入代理环境的原命令替换当前进程。
+def main(argv: list[str]) -> int:
+    try:
+        socket_path, command = _parse(argv)
+    except ValueError as exc:
+        print(f"egress forwarder: {exc}", file=sys.stderr)
+        return 2
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(socket.SOMAXCONN)
+    env = _proxy_environment(listener.getsockname()[1])
+    parent = os.getpid()
+    child = os.fork()
+    if child == 0:
+        try:
+            _serve(listener, socket_path, parent)
+        finally:
+            os._exit(0)
+    listener.close()
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError as exc:
+        print(f"egress forwarder: cannot execute {command[0]!r}: {exc.strerror}", file=sys.stderr)
+        return 127
+    return 127
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

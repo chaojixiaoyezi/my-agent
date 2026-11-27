@@ -814,6 +814,20 @@ def _sandbox_roots(
 #   fallback（3.txt E.6/E.7）。单租户走 full_access 档：文件语义不变，网关
 #   统一 + 进程隔离 + readiness 检查仍生效（E.8 不取消 sandbox）。宿主清单已锚定真实Owner，缺失项不重复realpath；任务保护仍完整解析，Seatbelt正则仅macOS生成。
 # 函数用途: 为命令选择跨平台 attempt 沙箱执行参数；普通范围按最具体路径生效，精确保护最后覆盖，返回 (argv, shell=False)。
+# LLM: Layer 3：每次启动前按宿主下发的 owner 出站记录（registry 写在请求副本 _sandbox_network_egress 上）做一次出站规划。
+#   无记录或策略不收窄时 network_access 原样、route=None，argv 逐字节不变；需要强制但做不到时断网运行。结论写回同一请求
+#   副本的 _sandbox_egress_fact，供结果信封与输出如实说明（模型能看到本次是经代理、还是因无法强制而断网）。
+# 函数用途: 为本次命令计算出站规划并记录出站事实。
+def _sandbox_network_plan(tool: object) -> Any:
+    from ..attempt.egress_broker import plan_sandbox_egress
+
+    plan = plan_sandbox_egress(getattr(tool, "_sandbox_network_egress", None),
+                               network_access=getattr(tool, "_sandbox_network_access", True))
+    with contextlib.suppress(AttributeError):
+        tool._sandbox_egress_fact = plan.fact  # type: ignore[attr-defined]
+    return plan
+
+
 def _sandbox_exec(
     command: str,
     target: Path,
@@ -910,6 +924,7 @@ def _sandbox_exec(
         read_mode="allowlist" if host_policy.exact_read_scope else None,
         system_read_roots=system_read_roots_for_platform() if host_policy.exact_read_scope else (),
         network_access=host_policy.network_access,
+        egress_route=host_policy.egress_route if host_policy.network_access else None,
         host_credential_env_names=host_policy.host_credential_env_names,
         # 只在 owner 隔离或携卡私有隔离时生效：普通 Full Access 没有 owner 墙，也就没有私有目录读拒绝。
         private_read_roots=tuple(
@@ -1615,15 +1630,17 @@ class ShellTool(BaseTool):
         try:
             execution_scope = execution_scope or ProcessExecutionScope(owner_home=access_scope.owner_home)
             validate_launch_owner_scopes(access_scope, execution_scope)
+            egress = _sandbox_network_plan(self)
             argv = _background_command_argv(command, target, self.path_access_policy.owner_scope_root,
                                             self.protected_persona_root, *sandbox_roots[:2],
                                             SandboxWriteProtection(tuple(sandbox_roots[2] or ()), getattr(self, "_sandbox_forbidden_write_roots", ())),
-                                            host_policy=SandboxHostPolicy(self.host_private_roots, getattr(self, '_sandbox_network_access', True),
+                                            host_policy=SandboxHostPolicy(self.host_private_roots, egress.network_access,
                                                                           self.host_credential_env_names,
                                                                           full_access_other_owner_homes=self.full_access_other_owner_homes,
                                                                           host_exclusive_paths=self.host_exclusive_paths,
                                                                           exact_read_scope=getattr(self, "_sandbox_exact_read_scope", False),
-                                                                          foreground_admin_full_access=self.path_access_policy.foreground_admin_full_access),
+                                                                          foreground_admin_full_access=self.path_access_policy.foreground_admin_full_access,
+                                                                          egress_route=egress.route),
                                             **({"sandbox_factory": self.sandbox_factory} if self.sandbox_factory is not None else {}))
             jobs_dir = self.workspace_root / ".background_jobs"
             ensure_private_dir(jobs_dir)
@@ -1959,6 +1976,16 @@ def _distinct_root_texts(roots: tuple[object, ...]) -> list[str]:
 # LLM: The result envelope exposes process and sandbox facts but never owner-private backup paths.
 # Artifact postcheck failure overrides provider success and stays UNKNOWN for durable reconciliation.
 # 函数用途: 把 shell 进程、沙箱和产物复核事实组装成统一工具结果。
+# LLM: 出站事实只有两类：经代理（给出模式，说明拒绝时会收到带原因码的 403）或无法强制（已断网，给出原因与下一步）。
+# 函数用途: 生成追加在命令输出末尾的出站说明行。
+def _sandbox_egress_notice(fact: str) -> str:
+    if fact.startswith("unavailable:"):
+        return (f"[sandbox_network] egress={fact}；owner 出站策略要求经宿主出站代理，但本机当前无法强制执行，本次命令已断网运行。"
+                "请把原因码告知宿主管理员（检查 /status 的 egress 字段），不要尝试绕过。")
+    return (f"[sandbox_network] egress={fact}；本次命令的网络只经宿主出站代理（HTTP(S)_PROXY 已注入）。被策略拒绝的目标会"
+            "返回 HTTP 403，原因码在 X-My-Agent-Egress 头与响应正文中；不支持代理的程序无法联网。")
+
+
 def _build_protected_shell_outcome(
     request: _ShellArtifactExecutionRequest,
     prepared: _ShellArtifactExecutionState,
@@ -1990,6 +2017,10 @@ def _build_protected_shell_outcome(
     }
     if exact_read:
         sandbox["read_scope_enforced"] = process_facts.get("status") != "not_started"
+    egress_fact = str(getattr(tool, "_sandbox_egress_fact", "") or "")
+    if egress_fact:
+        sandbox["egress"] = egress_fact
+        output = f"{output}\n{_sandbox_egress_notice(egress_fact)}"
     if owner_scoped and tool.sandbox_boundary_facts:
         sandbox.update(_sandbox_boundary_facts(request, error_code, process_facts))
     if request.task_records:
@@ -2620,6 +2651,7 @@ def _run_attempt_sandboxed_shell_command(
     owner_home = tool.path_access_policy.owner_scope_root
     owner_key = foreground_admission_owner_key(owner_home)
     cred_runtime: _ShellCredentialRuntime | None = getattr(tool, "_credential_runtime", None)
+    egress = _sandbox_network_plan(tool)
     exec_arg, use_shell = _sandbox_exec(
         command,
         target,
@@ -2628,11 +2660,12 @@ def _run_attempt_sandboxed_shell_command(
         sandbox_write_roots,
         sandbox_read_roots,
         SandboxWriteProtection(tuple(sandbox_protected_paths or ()), getattr(tool, "_sandbox_forbidden_write_roots", ())),
-        host_policy=SandboxHostPolicy(tool.host_private_roots, getattr(tool, '_sandbox_network_access', True), tool.host_credential_env_names,
+        host_policy=SandboxHostPolicy(tool.host_private_roots, egress.network_access, tool.host_credential_env_names,
                                       full_access_other_owner_homes=getattr(tool, "full_access_other_owner_homes", "read_only"),
                                       host_exclusive_paths=getattr(tool, 'host_exclusive_paths', ()),
                                       exact_read_scope=getattr(tool, "_sandbox_exact_read_scope", False),
-                                      foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access),
+                                      foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access,
+                                      egress_route=egress.route),
         credential_file=cred_runtime.cred_file if cred_runtime is not None else None,
         **({"sandbox_factory": getattr(tool, "sandbox_factory", None)} if getattr(tool, "sandbox_factory", None) is not None else {}),
     )

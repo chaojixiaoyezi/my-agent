@@ -28,6 +28,7 @@ from ..common.request_execution_ports import (
 )
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..concurrency.interrupt import register_interrupt_callback
+from ..contracts.gates.network_safety import NetworkEgressPolicy
 from ..llm_scale.admission import ExecutionAuthorityLost, require_execution_authority
 from ..path_access_policy import (
     PathAccessPolicy,
@@ -625,11 +626,14 @@ def _request_local_tool_for_invocation(
     )
     needs_network_copy = hasattr(tool, "allowed_private_hosts") or hasattr(
         tool, "allow_private_resolution"
-    )
+    ) or hasattr(tool, "network_egress_policy")
     if not needs_workspace_copy and not needs_network_copy:
         return tool
     scoped = copy(tool)
     scoped._host_output_redaction = request.host_output_redaction
+    if hasattr(scoped, "network_egress_policy"):
+        # Layer 3：宿主工具按本次 boundary 的 owner 出站策略逐跳裁决（与命令代理同一判定函数）。
+        scoped.network_egress_policy = _boundary_network_egress(request.write_boundary)
     if request.tool_name == "terminal_session" and hasattr(scoped, "shell_tool"):
         scoped.shell_tool = copy(scoped.shell_tool)
         scoped.shell_tool._host_output_redaction = request.host_output_redaction
@@ -697,6 +701,8 @@ def _request_local_tool_for_invocation(
         process_tool = getattr(scoped, "shell_tool", scoped)
         # 网络总开关只由宿主 boundary 下发，文件 full-access 或一次工具审批不能覆盖。
         process_tool._sandbox_network_access = (request.write_boundary or {}).get("network_access_mode") != "disabled"
+        # Layer 3：owner 出站记录只由宿主 boundary 下发；本次授权的内网主机并入记录，命令代理与宿主工具同一授权口径。
+        process_tool._sandbox_network_egress = _sandbox_network_egress_record(request.write_boundary)
         process_tool._sandbox_exact_read_scope = exact_read_roots(request.write_boundary, request.workspace_root) is not None
         # 宿主按本次不可变 boundary 下发祖先只读范围；它可被更具体正式写根覆盖，和精确锁分开。
         process_tool._sandbox_forbidden_write_roots = tuple(
@@ -935,6 +941,27 @@ def _append_boundary_roots(roots: list[Path], value: object, workspace_root: Pat
         resolved = path.resolve(strict=False)
         if resolved not in roots:
             roots.append(resolved)
+
+
+# LLM: 记录缺失 = 不收窄（None）；记录存在但不合法时按“全部拒绝”的 allowlist 失败关闭，不能退回放行。
+# 函数用途: 从 boundary 读取宿主工具使用的 owner 出站策略。
+def _boundary_network_egress(boundary: dict[str, object] | None) -> NetworkEgressPolicy | None:
+    record = boundary.get("network_egress") if isinstance(boundary, dict) else None
+    if record is None:
+        return None
+    return NetworkEgressPolicy.from_record(record) or NetworkEgressPolicy("allowlist", source="invalid")
+
+
+# LLM: 只复制宿主下发的记录并叠加本次 boundary 授权的内网主机；记录缺失时返回 None（命令 argv 逐字节不变）。
+# 函数用途: 生成交给命令沙箱出站规划的 owner 出站记录。
+def _sandbox_network_egress_record(boundary: dict[str, object] | None) -> dict[str, object] | None:
+    record = boundary.get("network_egress") if isinstance(boundary, dict) else None
+    if not isinstance(record, dict):
+        return None if record is None else {"mode": "invalid"}
+    existing = record.get("private_grants")
+    grants = [str(item) for item in existing if isinstance(item, str) and item] if isinstance(existing, list) else []
+    grants.extend(_boundary_string_tuple(boundary, "allowed_private_hosts"))
+    return {**record, "private_grants": list(dict.fromkeys(grants))}
 
 
 def _boundary_string_tuple(boundary: dict[str, object] | None, key: str) -> tuple[str, ...]:

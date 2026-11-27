@@ -871,6 +871,8 @@ def test_linux_network_true_v8_refuses_without_gateway_port_isolation(tmp_path, 
     owner_home = data_root / "owners/local/main"
     prefixes = _python_prefixes()
     monkeypatch.setattr(plugin_sandbox.platform, "system", lambda: "Linux")
+    # Phase A1：Landlock 端口拒绝不就绪时仍拒绝联网插件（就绪分支见下一个用例）。
+    monkeypatch.setattr(plugin_sandbox, "landlock_net_readiness", lambda _p=None: (False, "LANDLOCK_NET_UNSUPPORTED"))
 
     def readiness(self):
         if not self.spec.network_access:
@@ -888,6 +890,26 @@ def test_linux_network_true_v8_refuses_without_gateway_port_isolation(tmp_path, 
     assert plugin_sandbox.plugin_sandbox_problem(True, owner_home, sandbox_policy=offline) == ""
     contract = error_contract("PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE")
     assert contract.code == "PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE" and contract.retryable is False
+
+
+def test_linux_network_true_v8_allowed_when_landlock_port_deny_ready(tmp_path, monkeypatch):
+    from agent_py_agent.agent import plugin_sandbox
+
+    home, data_root, env, data_dir = _layout(tmp_path)
+    owner_home = data_root / "owners/local/main"
+    prefixes = _python_prefixes()
+    monkeypatch.setattr(plugin_sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(plugin_sandbox.AttemptExecutionSandbox, "require_ready", lambda _self: None)
+    probed = []
+
+    def ready(path=None):
+        probed.append(path)
+        return True, "LANDLOCK_READY"
+
+    monkeypatch.setattr(plugin_sandbox, "landlock_net_readiness", ready)
+    networked = PluginV8Sandbox(network=True, hidden_read_root=home, public_read_roots=prefixes)
+    assert plugin_sandbox.plugin_sandbox_problem(True, owner_home, sandbox_policy=networked) == ""
+    assert probed == [None]  # 与命令沙箱同一就绪探测，按规格的 bwrap 路径
 
 
 def test_interpreter_inside_my_agent_data_root_is_structured_rejection(tmp_path):

@@ -106,8 +106,10 @@ def test_admin_flags_complete_preview_and_confirm_reaches_restricted_gate(tmp_pa
     program = root / "program"
     program.write_bytes(b"fixture extra program, never executed")
     flags = f"--read-root {shlex.quote(str(root))} --write-root {shlex.quote(str(root))} --network --program-root {shlex.quote(str(program))}"
-    if platform_module.system() == "Linux":
-        # Linux 端口隔离未接入前，network:true 的收紧插件在预览阶段就结构化拒绝、零副作用。
+    from agent_py_agent.agent.attempt.sandbox import landlock_net_readiness
+
+    if platform_module.system() == "Linux" and not landlock_net_readiness()[0]:
+        # Phase A1：Linux 上 Landlock 端口拒绝不就绪时，network:true 的收紧插件在预览阶段就结构化拒绝、零副作用。
         refused = service.command(f"/plugins enable sample-peek {flags}",
                                   revision=service.catalog().revision, request_id="linux-network")
         assert refused["details"]["reason"] == "gateway_port_isolation_unavailable", refused

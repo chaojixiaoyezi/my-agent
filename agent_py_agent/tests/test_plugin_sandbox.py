@@ -376,6 +376,8 @@ def test_linux_v8_network_plugin_enable_is_rejected_with_registered_code(tmp_pat
     service = _installed_v8(tmp_path, network=True)
     monkeypatch.setattr(plugin_sandbox.platform, "system", lambda: "Linux")
     monkeypatch.setattr(plugin_sandbox.AttemptExecutionSandbox, "require_ready", lambda _self: None)
+    # Phase A1：只有 Landlock 端口拒绝不就绪时才拒绝；就绪分支由 test_plugin_sandbox_v8 覆盖。
+    monkeypatch.setattr(plugin_sandbox, "landlock_net_readiness", lambda _p=None: (False, "LANDLOCK_NET_UNSUPPORTED"))
     refused = _enable(service, "linux-network-v8")
     assert refused["details"]["reason"] == "gateway_port_isolation_unavailable", refused
     assert refused["error_code"] == "PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE", refused

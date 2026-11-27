@@ -19,7 +19,15 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
 from ..common.value_parsing import positive_int
+from ..contracts.gates.network_safety import (
+    NetworkEgressInvalid,
+    NetworkEgressPolicy,
+    cap_network_egress,
+    resolve_network_egress_policy,
+    validate_network_egress,
+)
 from .home_layout import MyAgentHomePaths
+from .owner_access import is_local_admin_owner
 from .owner_quota import (
     owner_logical_usage_bytes,
     parse_owner_quota_disk_mb,
@@ -76,6 +84,8 @@ class EffectiveOwnerPolicy:
     disabled_skills: tuple[str, ...]
     load_errors: tuple[dict[str, object], ...] = field(default_factory=tuple)
     active_grants: tuple[dict[str, str], ...] = field(default_factory=tuple)
+    # Layer 3 出站策略（permissions.v1 network.egress，按 owner 身份取默认并受父级封顶）；默认 open 即旧行为。
+    network_egress: NetworkEgressPolicy = field(default_factory=NetworkEgressPolicy)
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -87,7 +97,7 @@ class EffectiveOwnerPolicy:
                 "dangerous_paths": list(self.dangerous_paths),
             },
             "shell": {"access_mode": self.shell_access_mode},
-            "network": {"enabled": self.network_enabled},
+            "network": _network_payload(self.network_enabled, self.network_egress),
             "quota": {
                 "max_active_agents": self.max_active_agents,
                 "max_subagents": self.max_subagents,
@@ -169,6 +179,7 @@ def resolve_effective_owner_policy(
     shell = _dict_value(permissions.get("shell"))
     permissions_available = not any(error.get("context") == "owner_policy.permissions" for error in report.load_errors)
     network_enabled = permissions_available and _effective_network_enabled(permissions, parent_policy)
+    network_egress = _effective_network_egress(permissions if permissions_available else {}, home, parent_policy)
     disabled_tools = _effective_disabled_tools(tool_policy, network_enabled, parent_policy)
     memory_enabled = _effective_memory_enabled(memory_policy, parent_policy)
     skills_enabled = _effective_skills_enabled(skill_policy, parent_policy)
@@ -218,6 +229,7 @@ def resolve_effective_owner_policy(
         disabled_skills=_string_tuple(skill_policy.get("disabled_skills")),
         load_errors=report.load_errors + parent_quota_errors,
         active_grants=tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active")),
+        network_egress=network_egress,
     )
 
 
@@ -230,6 +242,70 @@ def _effective_network_enabled(
     network = _dict_value(permissions.get("network"))
     enabled = bool(network.get("enabled", True))
     return enabled if parent_policy is None else bool(enabled and parent_policy.network_enabled)
+
+
+# LLM: 读取端已用同一校验器核过 network.egress（坏值整份权限按无效关网）；这里只按结构化身份取默认并与父级封顶，
+#   本机管理员（local/main）缺省 open 保持旧行为，其它 owner 缺省 public_only。
+# 函数用途: 计算 owner 的 Layer 3 出站策略。
+def _effective_network_egress(
+    permissions: dict[str, Any],
+    home: object,
+    parent_policy: EffectiveOwnerPolicy | None,
+) -> NetworkEgressPolicy:
+    network = _dict_value(permissions.get("network"))
+    try:
+        own = resolve_network_egress_policy(network.get("egress"), local_admin=is_local_admin_owner(home))
+    except NetworkEgressInvalid:
+        own = NetworkEgressPolicy(mode="allowlist", source="invalid")
+    parent = getattr(parent_policy, "network_egress", None) if parent_policy is not None else None
+    return cap_network_egress(own, parent if isinstance(parent, NetworkEgressPolicy) else None)
+
+
+# LLM: 只在策略实际收窄出站或显式给出时投影 egress，管理员默认 open 的旧快照逐字节不变。
+# 函数用途: 生成 effective policy 里的 network 段。
+def _network_payload(enabled: bool, egress: NetworkEgressPolicy) -> dict[str, object]:
+    payload: dict[str, object] = {"enabled": enabled}
+    if egress.restricts or egress.source != "default":
+        payload["egress"] = egress.to_record()
+    return payload
+
+
+# LLM: 工具入口与宿主网络工具共用：创建期（含父级封顶）快照与本次重读的原策略取交集；坏权限或真实 owner 缺 home
+#   一律视为关网；没有 owner 信息的独立库保持旧语义（开网、无出站层）。
+# 函数用途: 返回 (网络是否开启, 出站策略或 None)，None 表示不施加 owner 出站层。
+def owner_network_scope(agent: object) -> tuple[bool, NetworkEgressPolicy | None]:
+    policy = getattr(agent, "owner_policy", None)
+    enabled = bool(getattr(policy, "network_enabled", True))
+    frozen = getattr(policy, "network_egress", None)
+    frozen = frozen if isinstance(frozen, NetworkEgressPolicy) else None
+    home = getattr(agent, "home_paths", None)
+    if home is not None:
+        if not enabled:
+            return False, None
+        try:
+            fresh = resolve_effective_owner_policy(home)
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False, None
+        if not fresh.network_enabled:
+            return False, None
+        return True, cap_network_egress(fresh.network_egress, frozen)
+    if getattr(policy, "owner_home", "") or getattr(policy, "owner_id", ""):
+        return False, None
+    return enabled, frozen
+
+
+# LLM: 宿主下发给命令沙箱/脚本出站规划的唯一记录形状：策略本体 + owner_id（路由区分）+ 宿主全局内网白名单
+#   （allowed_private_hosts，与宿主抓取工具同一授权口径）。策略不收窄时返回 None（argv 逐字节不变）。
+# 函数用途: 把 owner 出站策略转成出站规划记录。
+def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None) -> dict[str, object] | None:
+    if policy is None or not policy.restricts:
+        return None
+    record: dict[str, object] = dict(policy.to_record())
+    owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", "")
+    record["owner_id"] = owner_id if isinstance(owner_id, str) else ""
+    hosts = getattr(getattr(agent, "config", None), "allowed_private_hosts", None) or ()
+    record["private_grants"] = list(dict.fromkeys(item for item in hosts if isinstance(item, str) and item))
+    return record
 
 
 # LLM: lstat 区分真正不存在与坏链接/不可读；原 JSON 报告保留原因字段并明确权限失败码，禁止空 payload 补授权或自动重试。
@@ -253,6 +329,12 @@ def _read_permissions_report(path: Path) -> JsonObjectReadReport:
     if (payload.get("schema_version") != "permissions.v1" or not isinstance(network, dict)
             or type(network.get("enabled")) is not bool):
         return JsonObjectReadReport(payload, _permissions_error(path, "OWNER_PERMISSIONS_INVALID"))
+    try:
+        validate_network_egress(network.get("egress"))
+    except NetworkEgressInvalid as exc:
+        error = _permissions_error(path, "OWNER_PERMISSIONS_INVALID")
+        error["detail"] = f"用户权限策略 network.egress 不合法（{exc}），网络权限已关闭；请修复原策略文件。"
+        return JsonObjectReadReport(payload, error)
     return report
 
 
@@ -604,6 +686,8 @@ __all__ = [
     "cas_update_owner_tool_policy_disabled_tools",
     "owner_policy_document_sha256",
     "owner_disk_usage",
+    "owner_egress_record",
+    "owner_network_scope",
     "read_learning_exclusions",
     "read_owner_policy_bundle",
     "read_owner_policy_bundle_report",
