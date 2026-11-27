@@ -132,7 +132,8 @@ class _LiveSnapshot:
     untrusted: frozenset
     checked_at: float
     yaml_failure: BaseException | None = None
-    guard_failures: MappingProxyType = MappingProxyType({})
+    # 3.11 的 MappingProxyType 不可哈希（3.12 起才可哈希），dataclass 会把它当可变默认值在导入时拒绝；默认空只读映射改由工厂给。
+    guard_failures: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
 
     # LLM: 主 YAML 失败优先，其次是按守卫路径序的首个守卫失败（与按路径分记之前的单一失败相同）；只读属性，不改变快照。
     #   供不带配置、按 path 刷新的调用方使用：任一来源失败都重抛；配置绑定改用 _binding_failure 按作用域取失败。
