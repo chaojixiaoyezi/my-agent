@@ -123,6 +123,8 @@ def _build_projection_candidate(candidate):
     descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     with _candidate_connection(candidate) as conn:
+        # Q-19：VACUUM 写出首页后就只能整库重写才能改回收模式；先设增量回收，与各投影新建库一致。
+        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
         conn.execute('VACUUM')
         if conn.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
             raise ValueError('sqlite_projection_candidate_integrity_unverified')

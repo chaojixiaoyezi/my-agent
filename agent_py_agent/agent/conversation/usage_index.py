@@ -92,15 +92,24 @@ class UsageIndex(ObservationIndex):
         self.legacy_path = legacy_thread_usage_db_path(path)
         self.last_work = {}
 
+    # LLM: Q-08：只看本线程自己的原账（活动叶身份与冷清单戳），两者皆缺失返回 None；旧库退役只认这份证明，
+    #   不能拿同目录其它线程的原账代替本线程。
+    # 函数用途: 返回本线程原账的身份证明。
+    def _thread_canonical_proof(self):
+        active, archived = _identity(self.source), archive_stamp(self.source)
+        if active is None and archived[1] is None:
+            return None
+        return {'active': active, 'archive': archived}
+
     def _projection_rebuild_proof(self):
         """活动叶被删后仍承认canonical冷清单；两者皆缺失时禁止重建为空完整索引。
 
         T8-01：属主库由同目录全部线程共用，本线程还没有原账（新线程）时看同目录其它线程的原账，不挡整库重建。
         """
-        active, archived = _identity(self.source), archive_stamp(self.source)
-        if active is None and archived[1] is None:
+        proof = self._thread_canonical_proof()
+        if proof is None:
             return {'siblings': True} if _sibling_canonical_usage(self.source) else None
-        return {'active': active, 'archive': archived}
+        return proof
 
     # LLM: 文件读取与 SQL 写事务分开。SQLite 代次门仍保护所有物理连接。
     # 函数用途: 借用所有者投影连接，延迟建库并支持跨线程停放。
@@ -294,11 +303,13 @@ class UsageIndex(ObservationIndex):
         old_offset = int(self._get(conn, "offset"))
         for table in ("carried_totals", "carried_diagnostics"):
             conn.execute(f"DELETE FROM {table} WHERE thread_id=?", (self.thread_id,))
-        # T8-15：恢复到较旧快照后，清单里已没有、或同名但长度不同的段属于另一代；连同它们的事件定位一并撤下，
-        #   同名段从头重放，不留指向已消失或已替换段的明细（同长内容变化仍只靠长度核对，未覆盖）。
-        sizes = {entry["file"]: entry["bytes"] for entry in entries}
-        for file, size in conn.execute("SELECT file,size FROM archives WHERE thread_id=?", (self.thread_id,)).fetchall():
-            if sizes.get(file) != size:
+        # T8-15/Q-07：恢复到较旧快照后，清单里已没有、或同名但长度或 SHA-256 不同的段属于另一代；连同它们的事件定位
+        #   一并撤下，同名段从头重放，不留指向已消失或已替换段的明细。清单条目必带摘要，没有摘要的旧映射对不上，
+        #   按未核验同样重放。
+        facts = {entry["file"]: (entry["bytes"], entry.get("sha256")) for entry in entries}
+        for file, size, digest in conn.execute("SELECT file,size,sha256 FROM archives WHERE thread_id=?",
+                                               (self.thread_id,)).fetchall():
+            if facts.get(file) != (size, digest):
                 conn.execute("DELETE FROM archives WHERE thread_id=? AND file=?", (self.thread_id, file))
                 conn.execute("DELETE FROM events WHERE thread_id=? AND file=?", (self.thread_id, file))
         for entry in entries:
@@ -317,8 +328,9 @@ class UsageIndex(ObservationIndex):
             if source and old_source and source[:2] == old_source[:2]:
                 conn.execute("UPDATE events SET file=? WHERE thread_id=? AND file=''", (entry["file"], self.thread_id))
                 offset = old_offset
-            conn.execute("INSERT OR IGNORE INTO archives VALUES (?,?,?,?,?)",
-                         (self.thread_id, entry["file"], offset, entry["bytes"], int(offset == entry["bytes"])))
+            conn.execute("INSERT OR IGNORE INTO archives(thread_id,file,offset,size,complete,sha256) VALUES (?,?,?,?,?,?)",
+                         (self.thread_id, entry["file"], offset, entry["bytes"], int(offset == entry["bytes"]),
+                          entry.get("sha256")))
         self._reset_active(conn)
         self._put(conn, "source", "null")
         self._put(conn, "offset", 0)
@@ -345,7 +357,8 @@ class UsageIndex(ObservationIndex):
             conn.execute("UPDATE events SET file=? WHERE thread_id=? AND file=''", (entry["file"], self.thread_id))
             conn.execute("DELETE FROM active_totals WHERE thread_id=?", (self.thread_id,))
             conn.execute("DELETE FROM active_diagnostics WHERE thread_id=?", (self.thread_id,))
-            conn.execute("INSERT OR REPLACE INTO archives VALUES (?,?,?,?,1)", (self.thread_id, entry["file"], entry["bytes"], entry["bytes"]))
+            conn.execute("INSERT OR REPLACE INTO archives(thread_id,file,offset,size,complete,sha256) VALUES (?,?,?,?,1,?)",
+                         (self.thread_id, entry["file"], entry["bytes"], entry["bytes"], entry.get("sha256")))
             self._put(conn, "source", "null")
             self._put(conn, "offset", 0)
             self._put(conn, "segment_count", int(self._get(conn, "segment_count")) + 1)

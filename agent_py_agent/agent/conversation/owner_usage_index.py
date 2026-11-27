@@ -87,7 +87,10 @@ def ensure_owner_usage_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(f"CREATE TABLE IF NOT EXISTS {table}(thread_id TEXT NOT NULL,key TEXT NOT NULL,"
                              "count INTEGER,PRIMARY KEY(thread_id,key))")
             conn.execute("CREATE TABLE IF NOT EXISTS archives(thread_id TEXT NOT NULL,file TEXT NOT NULL,"
-                         "offset INTEGER,size INTEGER,complete INTEGER,PRIMARY KEY(thread_id,file))")
+                         "offset INTEGER,size INTEGER,complete INTEGER,sha256 TEXT,PRIMARY KEY(thread_id,file))")
+            # Q-07：旧库补封存段摘要列；已有映射没有摘要，冷播种时按未核验处理。
+            if "sha256" not in {row[1] for row in conn.execute("PRAGMA table_info(archives)")}:
+                conn.execute("ALTER TABLE archives ADD COLUMN sha256 TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS archives_thread_work ON archives(thread_id,complete,file)")
             conn.execute("CREATE TABLE IF NOT EXISTS legacy_retirements(thread_id TEXT PRIMARY KEY,legacy_name TEXT NOT NULL,"
                          "status TEXT NOT NULL,event_count INTEGER NOT NULL,verified_at REAL NOT NULL,files TEXT NOT NULL)")
@@ -232,7 +235,8 @@ def migrate_and_retire_legacy_thread_usage_db(
             if "" not in before:
                 return {"status": "already_retired" if receipt is not None else "missing"}
             require_plain_sqlite_files(legacy, beneath=legacy.parent)
-            proof = owner_index._projection_rebuild_proof()
+            # Q-08：只认本线程自己的原账；本线程没有原账时在改写投影之前就延期。
+            proof = owner_index._thread_canonical_proof()
             if (proof is None or not owner_index.prepare(conn) or owner_index._get(conn, "coverage") != "complete"
                     or int(owner_index._get(conn, "offset")) != (proof["active"][2] if proof["active"] else 0)):
                 return {"status": "deferred", "reason": "coverage_incomplete"}
@@ -249,7 +253,7 @@ def migrate_and_retire_legacy_thread_usage_db(
             if (not matches
                     or any(after.get(suffix) != stamp for suffix, stamp in before.items() if suffix != "-shm")
                     or any(suffix != "-wal" or stamp[2] for suffix, stamp in appeared.items())
-                    or owner_index._projection_rebuild_proof() != proof):
+                    or owner_index._thread_canonical_proof() != proof):
                 return {"status": "disputed", "reason": "coverage_mismatch_or_source_changed"}
             phase = "retirement"
             return _finish_retirement(conn, thread_id, legacy, count, time.time() if now is None else now,
