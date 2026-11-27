@@ -129,6 +129,8 @@ class SubprocessAdmissionGate:
         self._thread_active: dict[int, int] = {}
         self._late_exit: dict[int, SubprocessLease] = {}
         self._reaper_running = False
+        # Q-02：显式唤醒代次（wake_waiters 加一），等待者入睡前比对，不丢锁外检查空档里落地的唤醒。
+        self._wake_gen = 0
 
     # 函数用途: 按优先级解析当前生效的子进程并发容量上限（至少为 1）。
     def _resolve_capacity(self) -> int:
@@ -156,6 +158,8 @@ class SubprocessAdmissionGate:
     #   锁外轮询 check_cancelled，每次被挡刷新 ContentionFairShare.note_full，超时抛 SubprocessAdmissionTimeout。
     #   T6-16：排队后每轮先核期限，过期的请求不再领取刚空出的名额；T6-11：期限已到不再登记饥饿，owner 最后一个
     #   等待者未获准入就离开（超时或取消）时撤掉它的饥饿登记并唤醒其他等待者，不让幽灵饥饿记录挡住空闲名额。
+    #   Q-02：on_queued 在第一次进入排队时于锁外调用一次（先于第一次等待），可抛出撤回这次排队，按取消计数。
+    #   唤醒代次在第一次撤回检查前取快照、每次入睡前比对：撤回事实落在锁外检查与入睡之间时不睡满时间片。
     # 函数用途: 为指定 owner 申请一个子进程准入租约，受容量与公平份额约束。
     def acquire(
         self,
@@ -164,6 +168,7 @@ class SubprocessAdmissionGate:
         kind: str = "tool",
         timeout_seconds: float | None = None,
         check_cancelled: Callable[[], None] | None = None,
+        on_queued: Callable[[], None] | None = None,
     ) -> SubprocessLease:
         owner = str(owner_key or "local/main")
         kind_label = _normalize_kind(kind)
@@ -181,6 +186,7 @@ class SubprocessAdmissionGate:
 
         self._maybe_restart_late_exit_reaper()
         started = time.monotonic()
+        wake_seen = self._wake_gen
         if check_cancelled is not None:
             try:
                 check_cancelled()
@@ -252,22 +258,16 @@ class SubprocessAdmissionGate:
                             self._waiting += 1
                             self._by_owner_waiting[owner] = self._by_owner_waiting.get(owner, 0) + 1
                             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:queued")
+                            if on_queued is not None:
+                                self._call_unlocked(on_queued, kind_label, started)
+                                continue
 
-                        self._cond.wait(timeout=wait_slice)
+                        if self._wake_gen == wake_seen:
+                            self._cond.wait(timeout=wait_slice)
+                        wake_seen = self._wake_gen
 
                         if check_cancelled is not None:
-                            self._cond.release()
-                            try:
-                                check_cancelled()
-                            except BaseException:
-                                health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:cancelled")
-                                health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(
-                                    max(0.0, time.monotonic() - started),
-                                    kind_label,
-                                )
-                                raise
-                            finally:
-                                self._cond.acquire()
+                            self._call_unlocked(check_cancelled, kind_label, started)
                 finally:
                     if queued:
                         self._waiting = max(0, self._waiting - 1)
@@ -294,6 +294,29 @@ class SubprocessAdmissionGate:
         health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:admitted")
         health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(max(0.0, admitted_lease.acquired_at - started), kind_label)
         return admitted_lease
+
+    # LLM: 调用方持 self._cond；放锁调用、返回前重新持锁。回调抛出时按一次取消计数并观测等待时长后原样上抛，
+    #   由 acquire 的 finally 撤销排队登记。
+    # 函数用途: 在锁外调用排队期间的撤回检查或排队回调。
+    def _call_unlocked(self, check: Callable[[], None], kind_label: str, started: float) -> None:
+        self._cond.release()
+        try:
+            check()
+        except BaseException:
+            health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:cancelled")
+            health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(max(0.0, time.monotonic() - started), kind_label)
+            raise
+        finally:
+            self._cond.acquire()
+
+    # LLM: Q-02：停止中断与宿主关门不在名额归还路径上，排队者只能被显式唤醒才能及时离开；全部唤醒，各自在锁外撤回检查里
+    #   判断是不是自己，不是的照常回去等（停止、关门都是罕见事件）。撤回事实先于本调用落地，代次加一让正在锁外检查、
+    #   还没入睡的等待者也不会错过这次唤醒。
+    # 函数用途: 唤醒本闸门全部排队等待者，让它们立即重做撤回检查。
+    def wake_waiters(self) -> None:
+        with self._cond:
+            self._wake_gen += 1
+            self._cond.notify_all()
 
     # LLM: 幂等释放。已确认退出（参数或先到的 confirm_late_exit 事实）才归还名额并唤醒等待者；未确认时转为
     #   unconfirmed_retained 保留名额但解除线程嵌套占位，计一次 <kind>:exit_unconfirmed 并记一次告警，留了探针的

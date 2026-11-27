@@ -6,6 +6,7 @@ import json
 import threading
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -97,6 +98,7 @@ def run_single_runner(params: SingleRunnerParams) -> SubAgentRunnerResult:
             local_store=params.agent.local_store,
             backend_override=getattr(params.agent, "_subagent_worker_backend_override", None),
             expected_attempt_id=params.expected_attempt_id,
+            admission=_runner_admission_context(params.agent, params.run_id, params.expected_attempt_id),
         )
         return _run_subagent_worker(worker_params)
     return params.agent.run_subagent(
@@ -167,6 +169,7 @@ def _runner_worker_params(
     request = request or _RunnerWorkerRequest(context, run_id, before, retry_reason)
     params = request.params
     task_timeout = get_task_timeout(request.before, params.runner_timeout_seconds, params.agent.config)
+    expected_attempt_id = params.expected_attempt_ids[request.run_id] if params.start_runners else None
     return RunSubagentWorkerParams(
         config=params.agent.config,
         root=params.agent.root,
@@ -179,8 +182,22 @@ def _runner_worker_params(
         timeout_seconds=task_timeout,
         local_store=params.agent.local_store,
         backend_override=getattr(params.agent, "_subagent_worker_backend_override", None),
-        expected_attempt_id=params.expected_attempt_ids[request.run_id] if params.start_runners else None,
+        expected_attempt_id=expected_attempt_id,
+        admission=_runner_admission_context(params.agent, request.run_id, expected_attempt_id),
     )
+
+
+# LLM: Q-02：按本批已接纳的执行轮构造排队期间的持久停止核对（只读 RuntimeDB/canonical，与 runner 心跳中继同一判据
+#   subagents.runner_control.runner_attempt_cancelled）；预览、执行轮未知或没有子代理管理器时不给，worker 自建空协调信息。
+# 函数用途: 为一个批内成员构造 runner 准入协调信息。
+def _runner_admission_context(agent: Any, run_id: str, attempt_id: str | None):
+    from ...subagents.runner_control import runner_attempt_cancelled
+    from .worker import RunnerAdmissionContext
+
+    manager = getattr(agent, "subagents", None)
+    if not attempt_id or manager is None:
+        return None
+    return RunnerAdmissionContext(stop_check=partial(runner_attempt_cancelled, manager, run_id, attempt_id))
 
 
 # LLM: 异常结果携带本批原 attempt，由既有提交门裁决；旧 future 不能写无身份 BLOCKED 覆盖新轮。

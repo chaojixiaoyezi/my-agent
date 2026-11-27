@@ -7,6 +7,8 @@ import inspect
 import logging
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -40,6 +42,16 @@ _LOGGER = logging.getLogger(__name__)
 _RUNNER_SESSION_HEARTBEAT_SECONDS = 5.0
 
 
+# LLM: Q-02/Q-05：只在本进程内存里随启动参数传递，不序列化、不参与相等比较。stop_check 由派工方按已接纳的执行轮构造
+#   （读 RuntimeDB/canonical 的持久停止事实），排队登记后与获准后各核一次；unexited_thread 由超时收口填写：超时返回时
+#   内层执行线程还活着，准入方据此把名额转为未确认保留，线程真正退出后由晚退出确证线程归还。
+# 类用途: 一次 runner 准入的协调信息：排队期间的持久停止核对，以及超时收口留下的仍未退出的执行线程。
+@dataclass(eq=False)
+class RunnerAdmissionContext:
+    stop_check: Callable[[], bool] | None = None
+    unexited_thread: threading.Thread | None = None
+
+
 # LLM: expected_attempt_id固定原宿主接纳；request_transport只来自当前独立child来源，不能序列化/构造scope补权；Count0默认None。
 # 类用途: 为一个 worker 保存不可变启动参数，等待期间不重新选取执行轮。
 @dataclass(frozen=True)
@@ -61,19 +73,113 @@ class RunSubagentWorkerParams:
     managed_owner_generation: object | None = field(
         default_factory=current_managed_owner_generation, repr=False, compare=False)
     worker_agent_type: type[SimpleAgent] | None = field(default=None, repr=False, compare=False, kw_only=True)
+    # 本进程 runner 准入的协调信息（Q-02/Q-05）；不序列化，复制参数时沿用同一对象。
+    admission: RunnerAdmissionContext | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
-# 类用途: 子代理 runner 排队等准入名额期间宿主关门（runner 尚未启动）。
+# 类用途: 子代理 runner 排队等准入名额期间宿主关门（runner 尚未启动）；带上排队期间读到的关门事实。
 class _RunnerAdmissionClosed(Exception):
+    # 函数用途: 记下读到的关门事实，拒绝结果按它构造，不再重读全局状态。
+    def __init__(self, closure: object) -> None:
+        Exception.__init__(self)
+        self.closure = closure
+
+
+# 类用途: 子代理 runner 排队等准入名额期间执行轮被停止（精确中断或持久停止事实），runner 尚未启动。
+class _RunnerAdmissionStopped(Exception):
     pass
 
 
-# 函数用途: 排队等 runner 名额时轮询宿主模型调用准入；已关门就抛出，runner 不再启动。
-def _raise_if_runner_admission_closed() -> None:
+# LLM: 闸门在锁外调用：先读宿主模型调用准入（关门是进程内单调事实），再看本线程是否收到停止中断（按执行轮登记的名字、
+#   顺序批次所在派工线程的名字都算）。
+# 函数用途: 排队等 runner 名额时的撤回检查：宿主关门或本线程被停止就抛出，runner 不再启动。
+def _raise_if_runner_wait_withdrawn() -> None:
+    from ...concurrency.interrupt import is_interrupted
     from ...contracts.model_call_ledger import model_call_admission_closure
 
-    if model_call_admission_closure() is not None:
-        raise _RunnerAdmissionClosed()
+    closure = model_call_admission_closure()
+    if closure is not None:
+        raise _RunnerAdmissionClosed(closure)
+    if is_interrupted():
+        raise _RunnerAdmissionStopped()
+
+
+# LLM: 读失败不当停止（与 session_pool._relay_runner_stop 同口径），只记告警；派工方没给核对函数时视为未停止。
+# 函数用途: 核一次排队中 runner 的持久停止事实。
+def _runner_stop_recorded(params: RunSubagentWorkerParams, admission: RunnerAdmissionContext) -> bool:
+    check = admission.stop_check
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        _LOGGER.warning("runner 排队期间停止状态读取未确认 (run_id=%s)", params.run_id, exc_info=True)
+        return False
+
+
+# LLM: Q-02：排队前按执行轮登记中断名（与 cancellation_hosts.signal_runner_attempt 同名）和唤醒回调，停止信号立旗并
+#   唤醒闸门等待者；执行轮未知（同步派工未预留）时只登记回调。获准即退出登记，runner 开跑时在
+#   _run_subagent_worker_interruptibly 里重新登记同名，避免同线程同名嵌套时内层注销把外层一并抹掉。
+# 函数用途: 在排队等 runner 名额期间让本执行轮可被精确停止并及时唤醒。
+@contextmanager
+def _runner_wait_interrupt_scope(params: RunSubagentWorkerParams, gate) -> Iterator[None]:
+    from ...concurrency.interrupt import register_interrupt_callback, register_interruptible
+
+    attempt_id = str(params.expected_attempt_id or "")
+    with ExitStack() as stack:
+        if attempt_id:
+            stack.enter_context(register_interruptible(f"subagent-runner-attempt:{params.run_id}:{attempt_id}"))
+        stack.enter_context(register_interrupt_callback(gate.wake_waiters))
+        yield
+
+
+# LLM: Q-02：等待期间的撤回检查由闸门在锁外调用；排队登记后（on_queued）核一次持久停止事实，覆盖"停止早于登记"的窗口。
+#   获准时仍在登记期内再看一次中断旗；排过队的再核一次持久停止事实，命中就归还名额、不建 worker。
+# 函数用途: 领 runner 准入名额并返回租约；被停止或宿主关门时抛对应异常。
+def _acquire_runner_admission(params: RunSubagentWorkerParams, admission: RunnerAdmissionContext, gate):
+    from ...concurrency.interrupt import is_interrupted
+
+    queued: list[bool] = []
+
+    # 函数用途: 第一次排队时核持久停止事实，已停止就撤回这次排队。
+    def on_queued() -> None:
+        queued.append(True)
+        if _runner_stop_recorded(params, admission):
+            raise _RunnerAdmissionStopped()
+
+    with _runner_wait_interrupt_scope(params, gate):
+        lease = gate.acquire(_runner_admission_owner_key(params), kind="runner",
+                             check_cancelled=_raise_if_runner_wait_withdrawn, on_queued=on_queued)
+        stopped = is_interrupted()
+    if stopped or (queued and _runner_stop_recorded(params, admission)):
+        gate.release(lease)
+        raise _RunnerAdmissionStopped()
+    return lease
+
+
+# LLM: Q-05：超时收口返回时内层执行线程可能还活着（模型/工具调用没响应中断），这时不能按默认"已退出"归还名额，
+#   否则物理并发会超过上限；转为未确认保留并留下"线程已退出"探针，由闸门的晚退出确证线程在线程真正退出后归还。
+# 函数用途: 归还 runner 准入名额，超时遗留的执行线程未退出时保留名额直到它退出。
+def _release_runner_admission(gate, lease, admission: RunnerAdmissionContext) -> None:
+    thread = admission.unexited_thread
+    if thread is not None and thread.is_alive():
+        gate.release(lease, exit_confirmed=False, exit_probe=partial(_thread_has_exited, thread))
+    else:
+        gate.release(lease)
+
+
+# 函数用途: 晚退出确证探针：执行线程已物理退出时返回 True。
+def _thread_has_exited(thread: threading.Thread) -> bool:
+    return not thread.is_alive()
+
+
+# LLM: Q-02：停止方已经（或正在）按原合同关闭执行权与投影，这里不激活、不写结果，返回只在内存里的 CANCELLED。
+# 函数用途: 构造排队等 runner 名额期间被停止的执行轮的不落盘结果。
+def _queued_stop_result(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
+    return SubAgentRunnerResult(
+        run_id=params.run_id, dry_run=False, ok=False, status="CANCELLED", verification_status="UNVERIFIED",
+        message="排队等 runner 名额期间执行轮已停止：没有启动 runner",
+    )
 
 
 # 函数用途: 取 runner 准入的 owner 公平份额键：与后台派工池同口径的 provider/kind/owner_id，缺省时退回 runner 根目录。
@@ -92,6 +198,7 @@ def _runner_admission_owner_key(params: RunSubagentWorkerParams) -> str:
 #   共同的启动边界，关门时不建 worker、不激活、不续派也不唤醒父级。
 #   T7-10/T7-17: Gateway 托管时，真启动（非预览）先在这条边界领进程级 runner 准入名额，跑完归还；所有批次、各层子代理
 #   合计受同一上限约束，超出的在本线程排队（不建 worker、不激活）。排队中宿主关门按同一拒绝结果返回。CLI 与预览不领名额。
+#   Q-02：排队中执行轮被停止时不建 worker，返回只在内存里的 CANCELLED；Q-05：超时遗留的执行线程未退出时名额保留到它退出。
 #   worker退出确定性关闭独立MCP工具；清理异常不覆盖业务结果，也不关闭父agent共享工具。
 # 函数用途: 运行子代理工作片并收尾独立MCP客户端，保留原attempt及待续跑合同。
 def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
@@ -102,15 +209,20 @@ def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResul
         return refusal
     if params.dry_run or not is_gateway_hosted():
         return _run_admitted_subagent_worker(params)
+    if params.admission is None:
+        params = replace(params, admission=RunnerAdmissionContext())
+    admission = params.admission
+    gate = global_runner_admission()
     try:
-        with global_runner_admission().slot(
-            _runner_admission_owner_key(params),
-            kind="runner",
-            check_cancelled=_raise_if_runner_admission_closed,
-        ):
-            return _run_admitted_subagent_worker(params)
-    except _RunnerAdmissionClosed:
-        return _admission_closed_refusal(params)
+        lease = _acquire_runner_admission(params, admission, gate)
+    except _RunnerAdmissionClosed as closed:
+        return _admission_closed_refusal(params, closed.closure)
+    except _RunnerAdmissionStopped:
+        return _queued_stop_result(params)
+    try:
+        return _run_admitted_subagent_worker(params)
+    finally:
+        _release_runner_admission(gate, lease, admission)
 
 
 # 函数用途: 已获准入（或无需准入）后建 worker 并运行子代理工作片，收尾独立MCP客户端。
@@ -233,14 +345,21 @@ def _run_bound_subagent_worker(worker, params):
 #   拒绝结果（status=PENDING），原预留（RuntimeDB pending attempt / 文件 background_start）原样保留，重启后孤儿监督或同步派工
 #   按同一执行轮续上。local/main 的派工子进程有自己的准入表，不随 Gateway 关门，也不随它退出，这里对它没有影响。
 #   预览（dry_run）不发模型调用，不拦。改动同步 test_subagent_reserved_start_restart_pickup。
+#   Q-02：排队期间读到的关门事实由调用方传入（closure），按它构造拒绝结果，不再重读全局状态。
 # 函数用途: 宿主停机后不再启动新的子代理 runner，返回不落盘的拒绝结果；没停机或只是预览时返回 None。
-def _admission_closed_refusal(params: RunSubagentWorkerParams) -> SubAgentRunnerResult | None:
+def _admission_closed_refusal(
+    params: RunSubagentWorkerParams, closure: object | None = None,
+) -> SubAgentRunnerResult | None:
     from ...contracts.model_call_ledger import (
         MODEL_CALL_ADMISSION_CLOSED_ERROR_CODE,
         model_call_admission_closure,
     )
 
-    if params.dry_run or model_call_admission_closure() is None:
+    if params.dry_run:
+        return None
+    if closure is None:
+        closure = model_call_admission_closure()
+    if closure is None:
         return None
     return SubAgentRunnerResult(
         run_id=params.run_id, dry_run=False, ok=False, status="PENDING", verification_status="UNVERIFIED",
@@ -659,11 +778,14 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
 
 
 # LLM: 原TIMEOUT先持久fence再中断，未确认原线程退出不能让独立child运输封口；join只在T/业务锁外，Count0仍即时返回，不声称任意线程可强制终止。
+#   Q-05：即时返回前先把仍在跑的执行线程记到 runner 准入协调信息上，准入名额据此保留到线程真正退出。
 # 函数用途: 保存原超时事实并让运输等原实际执行线程退出，避免提前释放P3。
 def _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name):
     from ...concurrency.interrupt import interrupt_by_name
 
     if params.request_transport is None:
+        if params.admission is not None:
+            params.admission.unexited_thread = thread
         result = _record_original_timeout(worker, params, attempt_id)
         timeout_requested.set()
         interrupt_by_name(interrupt_name)

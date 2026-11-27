@@ -186,6 +186,8 @@ class ManagedBackgroundDispatchPool:
     #   队列满或内存余量低时抛带 reason_code 的 BackgroundDispatchRejectedError。T7-04：池是工作保守的——公平份额只决定排队
     #   作业的出队顺序，不让空闲工位闲着；只有真进了队列的 owner 才登记饥饿（池满被拒的 owner 不在等）。
     #   on_rejected：排队作业之后交接执行器失败时的落定回调（由调用方把持久启动记录标 failed）；立即开工的交接失败照旧上抛。
+    #   Q-01：立即开工与排队的作业都从接纳起登记 launch_id 的进程内持有，持到作业结束（或交接失败、停机丢弃）才撤销，
+    #   批内 runner 排队等准入期间残留判定不会把它当成宿主已死。
     # 函数用途: 提交一条后台派工作业，返回如实反映 started 或 queued 的接纳回执。
     def submit(
         self,
@@ -247,6 +249,7 @@ class ManagedBackgroundDispatchPool:
                 self._by_owner_active[owner] = owner_active + 1
                 self._submitted_total += 1
                 self._started_immediately_total += 1
+                hold_queued_launch(normalized_launch)
                 start_now = True
             else:
                 if self._queued >= self._max_queued:
@@ -305,6 +308,7 @@ class ManagedBackgroundDispatchPool:
             owner = job.owner_key
             on_rejected = job.on_rejected
             job.clear()
+            release_queued_launch(job.launch_id)
             refill: list[_PendingDispatchJob] = []
             with self._cond:
                 self._active = max(0, self._active - 1)
@@ -337,12 +341,13 @@ class ManagedBackgroundDispatchPool:
         future.add_done_callback(partial(self._forget_cancelled_job, job))
         return True
 
-    # 函数用途: 执行器停机取消了还没开跑的作业时归还它占的工位（作业本身交给重启恢复，不在这里落定）。
+    # 函数用途: 执行器停机取消了还没开跑的作业时归还它占的工位与进程内持有（作业本身交给重启恢复，不在这里落定）。
     def _forget_cancelled_job(self, job: _PendingDispatchJob, future: Any) -> None:
         if not future.cancelled():
             return
         owner = job.owner_key
         job.clear()
+        release_queued_launch(job.launch_id)
         with self._cond:
             self._active = max(0, self._active - 1)
             self._decrement_owner_locked(owner)
@@ -373,10 +378,11 @@ class ManagedBackgroundDispatchPool:
             fn(*args, **kwargs)
 
     # LLM: 开工立即清空 _PendingDispatchJob 引用，在独立 Context().run 内执行，保证 3.14t 线程复用零上下文泄漏；
-    #   finally 显式清空局部引用后再归还工位并触发下一条公平出队。
+    #   finally 显式清空局部引用、撤销接纳时登记的进程内持有（Q-01），再归还工位并触发下一条公平出队。
     # 函数用途: 在池内守护线程上运行一条已获批的后台派工作业。
     def _run_job(self, job: _PendingDispatchJob) -> None:
         owner_key = job.owner_key
+        launch_id = job.launch_id
         thread_name = job.thread_name
         fn = job.fn
         args = job.args
@@ -398,6 +404,7 @@ class ManagedBackgroundDispatchPool:
             fn = None
             args = ()
             kwargs = {}
+            release_queued_launch(launch_id)
             self._finish_job(owner_key, failed=failed)
 
     # LLM: 持锁回收已完成工位，先将刚完成的 owner 移至轮转队尾（保障 max_workers=1 也不饿死轻 owner），
@@ -453,7 +460,6 @@ class ManagedBackgroundDispatchPool:
             chosen_owner = ranked_owners[0]
         queue = self._queues[chosen_owner]
         job = queue.popleft()
-        release_queued_launch(job.launch_id)
         self._queued = max(0, self._queued - 1)
         if queue:
             self._queues.move_to_end(chosen_owner)

@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
+from ..concurrency.interrupt import is_interruptible_registered
 from ..conversation.goal_delegation import transition_delegated_goal
 from ..runtime_db.operations import RuntimeConflictError
 from ..runtime_db.run_cancellation import (
@@ -154,10 +155,28 @@ def prepare_subagent_stops(
             except Exception as exc:
                 _note_stop_failure(failed, deferred, defer_retryable, exc, _DeferredStopStep(
                     "authority", request, _failure(run_id, exc, "subagent_stop.authority")))
+        for run_id, authority in closed.items():
+            signals[run_id] = _signal_queued_attempt(run_id, selected[run_id].task.runner_active_attempt_id, authority,
+                                                     signals[run_id])
         stops = [_freeze_closed_run(agent, selected[run_id], authority, tasks, set(closed), signals[run_id],
                                     failed, deferred, defer_retryable)
                  for run_id, authority in closed.items()]
         return _stop_batch(agent, stops, failed, deferred, tasks, set(closed), signals)
+
+
+# LLM: Q-02：排队等 runner 名额的执行轮还没激活（runner_active_attempt_id 为空），停止前的精确中断只发给活动执行轮，
+#   送不到它（它排队期间已按同名登记）。执行权关闭后按回执里的执行轮（RuntimeDB 的当前待启动轮、文件模式的预留轮）
+#   补发：只在本进程确有线程按该执行轮登记时才发（只读查登记，不拿中断当探针），排队者立即离开；查时还没登记的，
+#   登记后的持久停止核对会看到已关闭的执行权。关权失败的不发，排队者照旧等到名额后自行复核。与活动执行轮相同时
+#   不重发；送达即报 attempt_signaled（线程退出待确认，与活动执行轮被中断同一语义）。只用已有回执，不新增 I/O。
+# 函数用途: 执行权关闭后向排队中的待启动执行轮补发精确中断，返回本 run 最终的中断送达结果。
+def _signal_queued_attempt(run_id: str, active_attempt_id: str | None, authority: dict, signal: str) -> str:
+    attempt_id = str(authority.get("attempt_id") or "")
+    if attempt_id == str(active_attempt_id or ""):
+        return signal
+    if not is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt_id}"):
+        return signal
+    return "attempt_signaled" if signal_runner_attempt(run_id, attempt_id) == "attempt_signaled" else signal
 
 
 # LLM: 与原逐项顺序一致：先按已关闭集合冻结 runner，再写投影，最后冻结进程资源；投影失败不丢 runner 与资源。
@@ -219,9 +238,11 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
             try:
                 if _control_identity(manager.load(run_id)) != _control_identity(step.request.task):
                     raise RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求重做")
-                # 与首次准备同序：先向原执行轮补发中断，再关闭执行权。
+                # 与首次准备同序：先向原执行轮补发中断，再关闭执行权，关权后向排队中的待启动执行轮补发。
                 signals[run_id] = signal_runner_attempt(run_id, step.request.task.runner_active_attempt_id)
                 closed[run_id] = _close_authority(manager, step.request)
+                signals[run_id] = _signal_queued_attempt(run_id, step.request.task.runner_active_attempt_id,
+                                                         closed[run_id], signals[run_id])
             except Exception as exc:
                 _note_stop_failure(failed, deferred, True, exc,
                                    replace(step, failure=_failure(run_id, exc, "subagent_stop.authority")))

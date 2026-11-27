@@ -120,7 +120,8 @@ def test_cancelled_future_returns_the_worker():
     pool.shutdown()
 
 
-# 函数用途: T7-05：排队中的进程内启动没有 pid 也没有心跳，记录再旧也不判残留；出队开跑后回到心跳/时效判定。
+# 函数用途: T7-05：排队中的进程内启动没有 pid 也没有心跳，记录再旧也不判残留；Q-01：出队开跑后池仍持有到作业结束
+#   （批内 runner 可能还在准入闸门排队），作业结束后才回到心跳/时效判定。
 def test_queued_launch_is_not_reclaimed_as_stale():
     pool = _pool(1)
     blocker, queued = _Job(), _Job()
@@ -133,6 +134,9 @@ def test_queued_launch_is_not_reclaimed_as_stale():
         assert queued_launch_held("bg-q") and background_start_record_stale(task, record) is False
         blocker.release.set()
         assert queued.started.wait(5)
+        assert queued_launch_held("bg-q") and background_start_record_stale(task, record) is False
+        queued.release.set()
+        assert pool.wait_idle(5)
         assert not queued_launch_held("bg-q") and background_start_record_stale(task, record) is True
     finally:
         blocker.release.set()

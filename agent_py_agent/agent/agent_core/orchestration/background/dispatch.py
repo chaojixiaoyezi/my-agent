@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ....backends.provider_headers import provider_agent_owner_scope
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
+from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
 from ....concurrency.interrupt import register_interruptible
 from ....runtime_context import current_subagent_run_id
 from ....runtime_errors import runtime_error_report
@@ -762,12 +763,18 @@ def _process_background_log_path(agent, launch_id: str, process: subprocess.Pope
 
 
 # LLM: 显式空 Context 隔离含 3.14t 在内的线程继承策略；已解析的 agent.home_paths 是唯一 owner 来源，退出复位且不影响权限。
+#   Q-01：整个派工期间持有本 launch_id 的进程内登记（与受管池的持有按引用计数叠加），批内 runner 在准入闸门排队、
+#   还没有 runner 心跳时，后台启动残留判定也不会把这批当成宿主已死。
 # 函数用途: 在可停止和 owner 公平作用域里执行已接纳的后台派工。
 def _background_dispatch_worker(request: _BackgroundDispatchRequest) -> None:
-    # 协作中断(批3):以线程名登记,cancel_subagents 可按名递中断旗;
-    # finally 自动清旗,线程复用不带脏状态。
-    with register_interruptible(f"my-agent-{request.launch_id}"), provider_agent_owner_scope(request.agent):
-        _background_dispatch_worker_inner(request)
+    hold_queued_launch(request.launch_id)
+    try:
+        # 协作中断(批3):以线程名登记,cancel_subagents 可按名递中断旗;
+        # finally 自动清旗,线程复用不带脏状态。
+        with register_interruptible(f"my-agent-{request.launch_id}"), provider_agent_owner_scope(request.agent):
+            _background_dispatch_worker_inner(request)
+    finally:
+        release_queued_launch(request.launch_id)
 
 
 # LLM: 运行标记失败的 run 不得派工；显式后端注入在 finally 恢复，收尾只修改原启动记录。
