@@ -238,10 +238,12 @@ def _allowed_roots(request: _AllowedRootsRequest) -> tuple[Path, ...]:
     return tuple(normalized)
 
 
+# LLM: OPT-O6a：allowed_roots 只来自 _allowed_roots()，每个根已 resolve(strict=False)；这里直接比较，不再逐根重复解析。
+# 函数用途: 判断已解析的路径是否落在某个已解析的允许根之内。
 def _is_under_allowed_root(path: Path, allowed_roots: tuple[Path, ...]) -> bool:
     for root in allowed_roots:
         try:
-            path.relative_to(root.resolve(strict=False))
+            path.relative_to(root)
             return True
         except ValueError:
             continue

@@ -657,8 +657,9 @@ class LocalStoreSchemaMixin:
         """只读现存投影，冷 WAL 不创建侧车，活跃 WAL 固定同一提交视图。"""
         try:
             with _shadow_aware_connection(self.db_path, self._open_passive_connection) as conn:
+                # OPT-O4：readonly_sqlite_connection 交出连接前刚做完 verify_read（整条父链、主库与三个侧车的单链接
+                #   普通文件、属主、代次锁），到这里的 BEGIN 之间没有 I/O，不再重复 require_plain_sqlite_files。
                 conn.row_factory = sqlite3.Row
-                require_plain_sqlite_files(self.db_path, beneath=self.root)
                 conn.execute("BEGIN")
                 yield conn
         except ProjectionReadUnavailableError as exc:

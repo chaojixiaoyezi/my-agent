@@ -637,7 +637,9 @@ class TranscriptReader:
                             read_budget.charge(size=frontier_bytes)
                     if not _transcript_prefix_matches(self.hot, self.manifest):
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
-                    if (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
+                    # OPT-O5：有清单时前缀核对要读热文件内容，读后须再核一次路径身份；无清单时它只 fstat 已开句柄、
+                    #   不碰路径，再核一次就是与上面同一观测点的重复。
+                    if self.manifest is None or (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
                         break
             except BaseException:
                 self.hot.close()

@@ -1610,10 +1610,21 @@ def gateway_queue_ages(paths: GatewayPaths) -> dict[str, float]:
     now = time.time()
 
     # LLM: Gateway 年龄观测复用外层同一 now；目录或 stat 失败保守返回零，不将展示值作为租约失效证明。
+    #   OPT-O13：scandir 的目录项类型免去 is_file 那次 stat，每个 JSON 只 stat 一次（跟随链接同原 Path.stat）；
+    #   列出后被认领或完成移走的文件跳过，与原 is_file() 判假一致。
     # 函数用途: 读取目录中 JSON 的最早修改时间并换算秒数，不写入队列。
     def oldest_age(path: Path) -> float:
+        mtimes = []
         try:
-            mtimes = [item.stat().st_mtime for item in path.glob("*.json") if item.is_file()]
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        if entry.is_file():
+                            mtimes.append(entry.stat().st_mtime)
+                    except FileNotFoundError:
+                        continue
         except OSError:
             return 0.0
         return round(now - min(mtimes), 3) if mtimes else 0.0

@@ -56,7 +56,8 @@ class BackgroundAgentListIndex(SessionListIndex):
     def __init__(self, root, *, reader):
         super().__init__(root, kind="thread", reader=reader)
         self.path = self.root.parent / f".{self.root.name}-background_agents_v2-list.sqlite3"
-        self.scope = hashlib.sha256(f"{self.root.resolve()}:background_agents_v2".encode()).hexdigest()[:24]
+        # OPT-O7a：沿用父类刚解析出的规范根（公式不变），不再第二次 resolve。
+        self.scope = hashlib.sha256(f"{self._resolved_root}:background_agents_v2".encode()).hexdigest()[:24]
 
 
 def _params(action, request):

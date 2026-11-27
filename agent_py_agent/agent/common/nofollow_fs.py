@@ -215,14 +215,16 @@ def _verify_snapshot_parents(root, parts, bindings):
 
 
 # LLM: 入口门同 open_directory_beneath(require_dir_fd=True)：能力检查、根 lstat/no-follow open/fstat、每级 fstatat 拒链接与
-#   非目录后 no-follow open 再比对；每级另取一次 fstat 记身份。任何异常只归还本次唯一持有的FD且不覆盖首因。
+#   非目录后 no-follow open 再比对。每级身份取 opener 打开后那次 fstat 记下的 (dev, ino)（OPT-O2：同一个仍持有的 FD，
+#   不再对它重复 fstat）。任何异常只归还本次唯一持有的FD且不覆盖首因。
 #   expected 给定时逐级打开后立即比对，第一处失配抛 NoFollowPathError；只有 expected 为空的初次捕获在根缺失时返回 (None, ())。
 # 函数用途: 一次遍历 root 到叶的父目录，返回最终父目录FD与逐级 (dev, ino) 身份。
 def _walk_snapshot_chain(root, parts, expected):
     if not _supports_dir_fd() or not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_DIRECTORY", 0):
         raise NoFollowPathError("strict no-follow opening is unavailable")
+    observed = []
     try:
-        descriptor = _open_verified_root(Path(root).expanduser())
+        descriptor = _open_verified_root(Path(root).expanduser(), observations=observed)
     except FileNotFoundError:
         if expected is None:
             return None, ()
@@ -231,11 +233,10 @@ def _walk_snapshot_chain(root, parts, expected):
     try:
         for depth in range(len(parts) if expected is None else len(expected)):
             if depth:
-                child = _openat_directory(descriptor, parts[depth - 1])
+                child = _openat_directory(descriptor, parts[depth - 1], observations=observed)
                 parent, descriptor = descriptor, child
                 os.close(parent)
-            metadata = os.fstat(descriptor)
-            identity = (metadata.st_dev, metadata.st_ino)
+            identity = observed[depth]
             if expected is not None and identity != expected[depth]:
                 raise NoFollowPathError("managed snapshot directory changed")
             identities.append(identity)
@@ -969,6 +970,8 @@ def _validate_relative_parts(parts: tuple[str, ...], *, allow_empty: bool = Fals
 
 # LLM: Root identity is checked across lstat/open so replacing the trusted root during entry
 # cannot redirect the descriptor.
+#   OPT-O2：带 observations 的调用（快照链遍历等）出错时按 _close_snapshot_fds 归还 FD，次生 close 错误不盖过首因；
+#   不带 observations 的普通调用保持原清理行为。
 # 函数用途: 安全打开受信根目录并验证打开前后仍是同一目录。
 def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | None = None) -> int:
     root = Path(os.path.abspath(os.path.normpath(str(root.expanduser()))))
@@ -983,8 +986,11 @@ def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | Non
             raise NoFollowPathError("managed root changed during open")
         if observations is not None:
             observations.append((opened.st_dev, opened.st_ino))
-    except BaseException:
-        os.close(descriptor)
+    except BaseException as error:
+        if observations is None:
+            os.close(descriptor)
+        else:
+            _close_snapshot_fds([descriptor], error)
         raise
     return descriptor
 
@@ -1006,6 +1012,7 @@ def _reopen_observed_directory(
 
 
 # LLM: Intermediate directories can never be symlinks, even if their target would remain under root.
+#   OPT-O2：出错清理同 _open_verified_root——带 observations 时次生 close 错误不盖过首因，普通调用不变。
 # 函数用途: 在已验证父目录中打开一个普通子目录。
 def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int, int]] | None = None) -> int:
     before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1019,8 +1026,11 @@ def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int
             raise NoFollowPathError("managed directory changed during open")
         if observations is not None:
             observations.append((opened.st_dev, opened.st_ino))
-    except BaseException:
-        os.close(descriptor)
+    except BaseException as error:
+        if observations is None:
+            os.close(descriptor)
+        else:
+            _close_snapshot_fds([descriptor], error)
         raise
     return descriptor
 

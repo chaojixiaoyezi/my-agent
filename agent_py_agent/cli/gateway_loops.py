@@ -714,6 +714,11 @@ class _GatewayHistoryWaitSweep:
         self._after = next_page
         self._next_at = time.monotonic() + (0.5 if self._after else random.uniform(3.0, 5.0))
 
+    # LLM: OPT-O11：step 只在 _next_at 到点后才做事（没有外部钩子会提前它），车道空载等待不越过这个时刻即不漏复查。
+    # 函数用途: 返回下次复查距今还有几秒（已到点返回 0）。
+    def due_seconds(self) -> float:
+        return max(0.0, self._next_at - time.monotonic())
+
 
 class _GatewayViewMaintenance:
     """在既有后台车道按基础、活跃与磁盘 owner 轮转，只推进一组有界投影片。"""
@@ -1625,6 +1630,9 @@ class _RequestDispatcher:
         return max(cadence, delay)
 
     # LLM: R28：本段异常（含 SQLITE_BUSY）在上抛给段守卫前挂上脱敏的存储类、阶段与第几次连续失败，随原循环错误打印输出。
+    #   OPT-O11：成功且此刻没有可跑的修复时声明空载，空载等待不越过最早一笔修复 not_before 与等待复查的下次时刻，且不短于
+    #   原 0.5 s 节拍；入队与作业结束经 _notify_history_repairs 唤醒车道。到期项被并行上限或同键运行挡住、段出错时都照旧
+    #   按原节拍（出错时取退避）返回。
     # 函数用途: 历史修复车道的一步：先推进有界修复，再推进等待中的历史准备。
     def _history_repair_lane_step(self) -> float:
         backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())
@@ -1640,7 +1648,18 @@ class _RequestDispatcher:
                 raise
 
         delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True)
-        return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
+        if delay:
+            return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
+        from ..agent.gateway_parts.request_context import gateway_history_repair_due_seconds
+
+        due = gateway_history_repair_due_seconds()
+        if due is not None and due <= 0.0:
+            return _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+        if "_history_wait" in self.__dict__:
+            sweep = self._history_wait.due_seconds()
+            due = sweep if due is None else min(due, sweep)
+        return LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
+                        None if due is None else max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, due))
 
     # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
     # 函数用途: 在进入下一维护段前重置单段卡死超时预算。

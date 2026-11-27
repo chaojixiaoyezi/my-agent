@@ -744,6 +744,18 @@ def gateway_history_repairs_due() -> bool:
             not_before <= now for _, _, not_before, _ in _HISTORY_REPAIR_QUEUE.values())
 
 
+# LLM: OPT-O11：只读队列，不取作业、不改运行位。已到期但被并行上限或同键运行挡住的也算 0（调用方据此保持原节拍）；
+#   入队与作业结束都会经 _notify_history_repairs 唤醒车道，所以空载等待只需不越过这里给出的最早 not_before。
+# 函数用途: 返回历史修复队列里最早一笔作业距可跑还有几秒；队列为空返回 None。
+def gateway_history_repair_due_seconds() -> float | None:
+    now = time.monotonic()
+    with _HISTORY_REPAIR_LOCK:
+        if not _HISTORY_REPAIR_QUEUE:
+            return None
+        earliest = min(not_before for _, _, not_before, _ in _HISTORY_REPAIR_QUEUE.values())
+    return max(0.0, earliest - now)
+
+
 def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     """按线程独占消费有界通知。SQLite 串行短写，原文读取可重叠。"""
     if getattr(_HISTORY_REPAIR_IN_POOL, "active", False):

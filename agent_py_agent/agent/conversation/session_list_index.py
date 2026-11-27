@@ -105,7 +105,9 @@ class SessionListIndex:
             raise ValueError("invalid list projection kind")
         self.root, self.kind, self.reader = Path(root), kind, reader
         self.path = self.root.parent / f".{self.root.name}-{kind}-list.sqlite3"
-        self.scope = hashlib.sha256(f"{self.root.resolve()}:{kind}".encode()).hexdigest()[:24]
+        # OPT-O7a：留下这次解析出的规范根，子类按它计算自己的 scope，不再对同一个 root 第二次 resolve。
+        self._resolved_root = self.root.resolve()
+        self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
 
     @contextmanager
     def _connection(self, *, blocking=True, lock_held=False, projection_page=False):
