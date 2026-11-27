@@ -23,6 +23,8 @@ NOFILE_TARGET_MAX_COUNT = 262144
 OWNER_RSS_P95_INITIAL_BYTES = 64 * 1024 * 1024
 # 工具或运行器子进程常驻内存 p95 的初值（字节），用于推导子进程并发上限。
 PROCESS_RSS_P95_INITIAL_BYTES = 256 * 1024 * 1024
+# 进程内子代理 runner 常驻内存 p95 的初值（字节）：S7 门 100 个活跃 runner 峰值约 4.0 GB 折算，用于推导 runner 在途上限。
+RUNNER_RSS_P95_INITIAL_BYTES = 40 * 1024 * 1024
 # 子进程并发估算可占有效内存的百分比上限（对应公式 min(C, floor(40% × M / rss_p95))）。
 SUBPROCESS_MEMORY_SHARE_PERCENT = 40
 # 进程内受限字节缓存总预算占有效内存的百分比。
@@ -287,7 +289,7 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
             1,
             memory_total * SUBPROCESS_MEMORY_SHARE_PERCENT // 100 // PROCESS_RSS_P95_INITIAL_BYTES,
         )
-        put(
+        subprocess_cap = put(
             "subprocess_concurrency",
             min(cpus, subprocess_mem_cap),
             "memory" if subprocess_mem_cap < cpus else "cpu",
@@ -300,9 +302,21 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
                 CACHE_TOTAL_BUDGET_MAX_BYTES,
             ),
         )
+        # Q-03③：进程内 runner 在途上限 = min(在途上限, 同一内存份额 / 单 runner 内存估计)，不低于子进程并发；
+        #   小内存宿主上不再按 500 起步放 runner。
+        runner_mem_cap = max(
+            subprocess_cap,
+            memory_total * SUBPROCESS_MEMORY_SHARE_PERCENT // 100 // RUNNER_RSS_P95_INITIAL_BYTES,
+        )
+        put(
+            "runner_inflight",
+            min(global_inflight, runner_mem_cap),
+            "memory" if runner_mem_cap < global_inflight else derived["global_inflight"]["bound"],
+        )
     else:
         put("subprocess_concurrency", cpus, "cpu")
         put("cache_total_budget_bytes", CACHE_TOTAL_BUDGET_MIN_BYTES, "floor")
+        put("runner_inflight", global_inflight, derived["global_inflight"]["bound"])
     return derived
 
 
@@ -582,6 +596,24 @@ def recorded_capacity_value(key: str, *, default: int) -> int:
     if type(derived) is int and derived > 0:
         return derived
     return int(default)
+
+
+# LLM: Q-03③/Q-25：热路径无锁只读，不取 _LOCK。gateway_global_inflight_limit 是启动时记下的显式配置时照用运维的值；
+#   auto 时与画像派生的 runner_inflight 取小（/status capacity_profile.derived 可见）。容量画像只在启动时推导，运行中改
+#   配置不移动它；没有活跃画像（CLI、单测）时与 recorded_capacity_value 相同。
+# 函数用途: 返回本进程子代理 runner 准入闸门的容量。
+def runner_inflight_capacity() -> int:
+    key = "gateway_global_inflight_limit"
+    inflight = recorded_capacity_value(key, default=int(capacity_floor(key)))
+    profile = _active_profile()
+    if profile is None:
+        return inflight
+    record = (profile.get("keys") or {}).get(key)
+    if isinstance(record, dict) and record.get("source") == "explicit":
+        return inflight
+    entry = (profile.get("derived") or {}).get("runner_inflight")
+    derived = entry.get("value") if isinstance(entry, dict) else None
+    return min(inflight, derived) if type(derived) is int and derived > 0 else inflight
 
 
 # 函数用途: 判断当前进程是否正处于 Gateway 服务托管作用域内（无锁只读）。

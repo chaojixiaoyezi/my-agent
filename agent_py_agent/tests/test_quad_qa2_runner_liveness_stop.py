@@ -164,7 +164,7 @@ def test_dispatch_worker_holds_its_launch_for_the_whole_batch(monkeypatch):
 # 函数用途: Q-02：排队等 runner 名额的执行轮可被精确停止：信号送达（attempt_signaled），等待者立即离开、不开跑，
 #   名额仍被占着也不必等。
 def test_queued_runner_leaves_promptly_on_its_attempt_signal(gate, held, monkeypatch):
-    monkeypatch.setattr(admission, "SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS", LONG_WAIT_SLICE_SECONDS)
+    monkeypatch.setattr(gate, "_wait_slice_seconds", LONG_WAIT_SLICE_SECONDS)
     holder = _Runner(lambda: worker_mod._run_subagent_worker(_params("qa2-hold")))
     assert _eventually(lambda: gate.snapshot()["active"] == 1)
     queued = _Runner(lambda: worker_mod._run_subagent_worker(_params("qa2-queued", expected_attempt_id="att-q")))
@@ -180,7 +180,7 @@ def test_queued_runner_leaves_promptly_on_its_attempt_signal(gate, held, monkeyp
 
 # 函数用途: Q-02：撤回事实落在锁外检查与入睡之间（唤醒早于入睡）也不丢：等待者不睡满时间片，立即重做撤回检查离开。
 def test_wake_landing_before_the_wait_is_not_lost(gate, monkeypatch):
-    monkeypatch.setattr(admission, "SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS", LONG_WAIT_SLICE_SECONDS)
+    monkeypatch.setattr(gate, "_wait_slice_seconds", LONG_WAIT_SLICE_SECONDS)
     holder = gate.acquire("owner/a", kind="runner")
     withdrawn = threading.Event()
 
@@ -270,7 +270,7 @@ def test_stop_signal_reaches_the_queued_attempt_after_authority_closes(monkeypat
 
 # 函数用途: Q-02 端到端：真实停止入口（prepare_subagent_stops）让一个预留了执行轮、正在准入闸门排队的 runner 立即离开。
 def test_stop_entry_reaches_a_runner_queued_for_admission(tmp_path, gate, held, monkeypatch):
-    monkeypatch.setattr(admission, "SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS", LONG_WAIT_SLICE_SECONDS)
+    monkeypatch.setattr(gate, "_wait_slice_seconds", LONG_WAIT_SLICE_SECONDS)
     manager = SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner"))
     task = manager.create_run(goal="排队等 runner 名额", thought="开发验证", plan=["等待控制"])
     attempt = reserve_runner_start(manager, task.id, launch_id="qa2-bg")

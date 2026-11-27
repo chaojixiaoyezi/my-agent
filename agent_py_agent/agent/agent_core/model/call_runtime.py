@@ -420,9 +420,13 @@ def model_call_ledger(agent: object) -> ModelCallLedger:
 #   和已有账本都不再接新调用（ModelCallAdmissionClosedError），所以结清之后不会再冒出新的在途调用；不新建账本。
 #   每条未结清调用按同一原因码记 failed，用量仍按缺报处理（不补零）。返回的投影只含结构化身份与时长字段，不含提示词、
 #   响应正文或密钥；写事件由调用方（Gateway 收尾）负责。local/main 的子进程 runner 不在本进程，各自收口。
+#   Q-03②：关门后唤醒 runner 准入闸门的排队者，让它们立即看到关门事实离开，不等兜底时间片。
 # 函数用途: Gateway 停机排空后关闭模型调用准入，把本进程仍在途的模型调用统一记成"被停机中断、未结算"，并给出事实列表。
 def settle_open_model_calls_for_shutdown() -> tuple[dict[str, object], ...]:
+    from ...common.subprocess_admission import wake_runner_admission_waiters
+
     interrupted = close_model_call_admission(_HOST_SHUTDOWN_CLOSURE)
+    wake_runner_admission_waiters()
     return tuple(_interrupted_call_projection(record) for record in interrupted)
 
 

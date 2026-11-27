@@ -623,6 +623,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 全局「大坑」=总在飞上限(高天花板,超出留在 pending 排队、不拒不崩)。
     # 都是先设的限制值(不是吞吐目标),按机器/模型承载力调。执行线程按需起、用后驻留复用。
     # S5-9 auto 部分：两项默认 auto，现值 128 / 500 为下限；全局在途另受 FD 预算截断。
+    # Q-25：进程内子代理 runner 准入上限在启动时定值：全局在途显式配置时照用，auto 时再与按内存派生的 runner_inflight
+    #   取小；运行中改全局在途不移动 runner 上限（重启生效）。runner_concurrency 只是单批宽度，不是全局上限。
     gateway_user_inflight_limit: int = CAPACITY_AUTO
     gateway_global_inflight_limit: int = CAPACITY_AUTO
     gateway_inbox_owner_pending_limit: int = field(
@@ -777,6 +779,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 每进程每HTTP origin的物理请求上限；0关闭，只按可信owner轮转，不跨进程计额。
     provider_max_concurrent_requests: int = 0
     # 同Gateway进程树全部实际模型运输共享额度；0关闭，不限制CPU/脚本任务。
+    # Q-28b：前台请求与后台 runner 分开计数，0 时上游模型调用最坏可达两者上限之和；要单一硬上限就设 > 0。
     gateway_llm_inflight_limit: int = 0
     # Responses会话WebSocket的空闲存活秒数与进程内空闲连接池容量；任一值为0即关闭复用。
     responses_ws_idle_ttl_seconds: int = 300

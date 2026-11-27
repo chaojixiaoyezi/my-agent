@@ -18,11 +18,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from ..observability import health_metrics
-from . import capacity_profile
+from . import capacity_profile, memory_headroom
 from .owner_fair_share import ContentionFairShare
 
 # 子进程准入排队时单次条件变量等待的时间片上限（秒），用于定期轮询取消回调并刷新公平份额饥饿登记。
 SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS = 0.1
+# runner 闸门排队的兜底时间片（秒，Q-03②）：归还走定向唤醒、停止与关门走显式唤醒，时间片只兜无人唤醒的变化。
+RUNNER_ADMISSION_WAIT_SLICE_SECONDS = 5.0
 # 子进程准入健康快照按活跃占用排序最多展示的 owner 数量上限。
 SUBPROCESS_ADMISSION_SNAPSHOT_TOP_OWNERS_COUNT = 8
 # 未确认退出的保留名额由后台确证线程按此间隔（秒）逐个探测子进程是否已物理退出，探到即归还名额。
@@ -105,8 +107,10 @@ def record_lease_process_exit(lease: SubprocessLease, proc: object | None) -> No
 
 # LLM: 容量解析顺序：显式 capacity > capacity_provider() > 活跃容量画像 derived_subprocess_concurrency() >
 #   capacity_profile.effective_cpu_count()[0]（不直接调 os.process_cpu_count）；每次 acquire 至多解析一次。
-#   ContentionFairShare 自身无锁，所有调用都在 self._cond 锁内完成；名额归还时 notify_all 唤醒等待者，
-#   确保饥饿 owner 立即拿到名额而不必等下一个时间片。
+#   ContentionFairShare 自身无锁，所有调用都在 self._cond 锁内完成。Q-03②：名额归还、晚退出确证与撤掉饥饿登记
+#   各只唤醒一个等待者（定向唤醒）并把资格代次加一；被唤醒却不合格的等待者每代接力唤醒下一个一次，获准后仍有空位、
+#   或未获准离开时有空位，也再唤醒一个，饥饿 owner 照样立即拿到名额，排队者多时不再每次归还全体醒来。
+#   Q-03④：带内存余量探针的闸门（runner）在余量低且已有持有者在跑时暂停新准入，按余量采样间隔复查（探针在锁外采样）。
 # 类用途: 按宿主容量与 owner 公平份额控制前台子进程并发上限的准入闸门。
 class SubprocessAdmissionGate:
     # 函数用途: 创建子进程准入闸门，可选指定固定容量或动态容量提供函数。
@@ -115,9 +119,15 @@ class SubprocessAdmissionGate:
         *,
         capacity: int | None = None,
         capacity_provider: Callable[[], int] | None = None,
+        wait_slice_seconds: float | None = None,
+        memory_headroom_low: Callable[[], bool] | None = None,
     ) -> None:
         self._capacity = None if capacity is None else max(1, int(capacity))
         self._capacity_provider = capacity_provider
+        # Q-03②：兜底时间片（秒）；None 时每次按前台默认 SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS 取。
+        self._wait_slice_seconds = wait_slice_seconds
+        # Q-03④：内存余量探针；None 时不看内存（前台闸门）。
+        self._memory_headroom_low = memory_headroom_low
         self._cond = threading.Condition(threading.Lock())
         self._fair = ContentionFairShare(self._capacity or 1)
         self._active = 0
@@ -131,6 +141,8 @@ class SubprocessAdmissionGate:
         self._reaper_running = False
         # Q-02：显式唤醒代次（wake_waiters 加一），等待者入睡前比对，不丢锁外检查空档里落地的唤醒。
         self._wake_gen = 0
+        # Q-03②：名额或公平资格变化的代次（归还、晚退出确证、撤掉饥饿登记时加一），限定每个等待者每代只接力一次。
+        self._free_gen = 0
 
     # 函数用途: 按优先级解析当前生效的子进程并发容量上限（至少为 1）。
     def _resolve_capacity(self) -> int:
@@ -160,6 +172,7 @@ class SubprocessAdmissionGate:
     #   等待者未获准入就离开（超时或取消）时撤掉它的饥饿登记并唤醒其他等待者，不让幽灵饥饿记录挡住空闲名额。
     #   Q-02：on_queued 在第一次进入排队时于锁外调用一次（先于第一次等待），可抛出撤回这次排队，按取消计数。
     #   唤醒代次在第一次撤回检查前取快照、每次入睡前比对：撤回事实落在锁外检查与入睡之间时不睡满时间片。
+    #   Q-03②④：定向唤醒的接力规则与内存余量暂停见类注释；余量样本只在锁外取（进锁前与每次醒来后的撤回检查窗口）。
     # 函数用途: 为指定 owner 申请一个子进程准入租约，受容量与公平份额约束。
     def acquire(
         self,
@@ -194,6 +207,7 @@ class SubprocessAdmissionGate:
                 health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:cancelled")
                 health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(max(0.0, time.monotonic() - started), kind_label)
                 raise
+        memory_low = self._memory_low()
 
         tid = threading.get_ident()
         cap = self._resolve_capacity()
@@ -216,6 +230,7 @@ class SubprocessAdmissionGate:
             else:
                 self._fair.capacity = cap
                 queued = False
+                passed_gen = -1
                 try:
                     while True:
                         now = time.monotonic()
@@ -225,7 +240,8 @@ class SubprocessAdmissionGate:
                         total = self._active + self._unconfirmed
                         owner_occupied = self._by_owner_occupied.get(owner, 0)
                         holders = len(self._by_owner_occupied)
-                        if total < cap and self._fair.admit(owner, owner_occupied, total, holders, now):
+                        paused = memory_low and self._active > 0
+                        if total < cap and not paused and self._fair.admit(owner, owner_occupied, total, holders, now):
                             self._active += 1
                             self._by_owner_active[owner] = self._by_owner_active.get(owner, 0) + 1
                             self._by_owner_occupied[owner] = owner_occupied + 1
@@ -239,16 +255,24 @@ class SubprocessAdmissionGate:
                                 thread_id=tid,
                                 gate_id=id(self),
                             )
+                            if total + 1 < cap and self._waiting > int(queued):
+                                self._cond.notify()
                             break
+                        if queued and total < cap and not paused and passed_gen != self._free_gen:
+                            passed_gen = self._free_gen
+                            self._cond.notify()
 
+                        wait_slice = self._wait_slice_seconds
+                        if wait_slice is None:
+                            wait_slice = SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS
+                        if paused:
+                            wait_slice = min(wait_slice, memory_headroom.MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS)
                         if deadline is not None:
                             remaining = deadline - now
                             if remaining <= 0:
                                 timed_out_info = (self._active, self._unconfirmed, self._waiting)
                                 break
-                            wait_slice = min(SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS, remaining)
-                        else:
-                            wait_slice = SUBPROCESS_ADMISSION_WAIT_SLICE_SECONDS
+                            wait_slice = min(wait_slice, remaining)
 
                         # 每次被挡都刷新饥饿登记，防止等待超过 30 秒后公平保护过期。
                         self._fair.note_full(owner, owner_occupied, holders, now)
@@ -259,22 +283,25 @@ class SubprocessAdmissionGate:
                             self._by_owner_waiting[owner] = self._by_owner_waiting.get(owner, 0) + 1
                             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:queued")
                             if on_queued is not None:
-                                self._call_unlocked(on_queued, kind_label, started)
+                                memory_low = self._call_unlocked(on_queued, kind_label, started)
                                 continue
 
                         if self._wake_gen == wake_seen:
                             self._cond.wait(timeout=wait_slice)
                         wake_seen = self._wake_gen
 
-                        if check_cancelled is not None:
-                            self._call_unlocked(check_cancelled, kind_label, started)
+                        if check_cancelled is not None or self._memory_headroom_low is not None:
+                            memory_low = self._call_unlocked(check_cancelled, kind_label, started)
                 finally:
                     if queued:
                         self._waiting = max(0, self._waiting - 1)
                         self._decrement_map_locked(self._by_owner_waiting, owner)
-                        if admitted_lease is None and owner not in self._by_owner_waiting:
-                            self._fair.forget(owner)
-                            self._cond.notify_all()
+                        if admitted_lease is None:
+                            if owner not in self._by_owner_waiting:
+                                self._fair.forget(owner)
+                                self._free_gen += 1
+                            if self._waiting and self._active + self._unconfirmed < cap:
+                                self._cond.notify()
 
         if nested_lease is not None:
             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:nested")
@@ -296,12 +323,14 @@ class SubprocessAdmissionGate:
         return admitted_lease
 
     # LLM: 调用方持 self._cond；放锁调用、返回前重新持锁。回调抛出时按一次取消计数并观测等待时长后原样上抛，
-    #   由 acquire 的 finally 撤销排队登记。
-    # 函数用途: 在锁外调用排队期间的撤回检查或排队回调。
-    def _call_unlocked(self, check: Callable[[], None], kind_label: str, started: float) -> None:
+    #   由 acquire 的 finally 撤销排队登记。Q-03④：同一锁外窗口里顺带采一次内存余量样本返回。
+    # 函数用途: 在锁外调用排队期间的撤回检查或排队回调，返回此刻内存余量是否偏低。
+    def _call_unlocked(self, check: Callable[[], None] | None, kind_label: str, started: float) -> bool:
         self._cond.release()
         try:
-            check()
+            if check is not None:
+                check()
+            return self._memory_low()
         except BaseException:
             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:cancelled")
             health_metrics.SUBPROCESS_ADMISSION_WAIT.observe(max(0.0, time.monotonic() - started), kind_label)
@@ -312,6 +341,11 @@ class SubprocessAdmissionGate:
     # LLM: Q-02：停止中断与宿主关门不在名额归还路径上，排队者只能被显式唤醒才能及时离开；全部唤醒，各自在锁外撤回检查里
     #   判断是不是自己，不是的照常回去等（停止、关门都是罕见事件）。撤回事实先于本调用落地，代次加一让正在锁外检查、
     #   还没入睡的等待者也不会错过这次唤醒。
+    # 函数用途: 锁外采一次内存余量样本；没有探针的闸门恒为不偏低。
+    def _memory_low(self) -> bool:
+        probe = self._memory_headroom_low
+        return probe is not None and bool(probe())
+
     # 函数用途: 唤醒本闸门全部排队等待者，让它们立即重做撤回检查。
     def wake_waiters(self) -> None:
         with self._cond:
@@ -347,7 +381,8 @@ class SubprocessAdmissionGate:
                     lease.exit_probe = None
                     lease.state = "released"
                     self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
-                    self._cond.notify_all()
+                    self._free_gen += 1
+                    self._cond.notify()
                     return
             elif lease.state == "nested":
                 if exit_confirmed or lease._exit_seen:
@@ -401,7 +436,8 @@ class SubprocessAdmissionGate:
             self._late_exit.pop(id(lease), None)
             self._unconfirmed = max(0, self._unconfirmed - 1)
             self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
-            self._cond.notify_all()
+            self._free_gen += 1
+            self._cond.notify()
         health_metrics.SUBPROCESS_ADMISSION.add(f"{lease.kind}:late_exit_confirmed")
 
     # LLM: 确证线程在空白 contextvars 上下文里启动（不继承调用方的凭据/脱敏绑定）。起不来时撤回运行标记，下一次
@@ -516,17 +552,15 @@ def reset_global_subprocess_admission_for_tests(*, capacity: int | None = None) 
     return gate
 
 
-# 函数用途: runner 准入容量：gateway_global_inflight_limit 在本进程的生效值（显式配置优先，其次画像派生值）。
+# 函数用途: runner 准入容量：gateway_global_inflight_limit 显式配置时照用，auto 时与按内存派生的 runner_inflight 取小（Q-03③）。
 def _runner_admission_capacity() -> int:
-    return capacity_profile.recorded_capacity_value(
-        "gateway_global_inflight_limit",
-        default=int(capacity_profile.capacity_floor("gateway_global_inflight_limit")),
-    )
+    return capacity_profile.runner_inflight_capacity()
 
 
 # LLM: S7（T7-10/T7-17）Gateway 进程内子代理 runner 的统一准入：沿用同一套 owner 公平排队、取消轮询与未托管旁路，
 #   但与前台子进程闸门分开计数，同线程嵌套也只在本闸门内判定。子代理大部分时间在等模型回复，容量按 I/O 型在途上限
 #   gateway_global_inflight_limit 取，不按进程 RSS 公式；所有批次、各层子代理合计不超过它，长期值守的子代理只占一个名额。
+#   Q-03：auto 时再受按内存派生的 runner_inflight 约束；长兜底时间片 + 定向唤醒；内存余量低且已有 runner 在跑时暂停新准入。
 # 函数用途: 获取进程级共享的子代理 runner 准入闸门单例。
 def global_runner_admission() -> SubprocessAdmissionGate:
     global _runner_gate
@@ -535,7 +569,11 @@ def global_runner_admission() -> SubprocessAdmissionGate:
         return gate
     with _global_gate_lock:
         if _runner_gate is None:
-            gate = SubprocessAdmissionGate(capacity_provider=_runner_admission_capacity)
+            gate = SubprocessAdmissionGate(
+                capacity_provider=_runner_admission_capacity,
+                wait_slice_seconds=RUNNER_ADMISSION_WAIT_SLICE_SECONDS,
+                memory_headroom_low=memory_headroom.foreground_memory_headroom_low,
+            )
             health_metrics.register_health_provider("subprocess_admission", "runner_gate", gate.snapshot)
             _runner_gate = gate
         return _runner_gate
@@ -547,11 +585,22 @@ def reset_global_runner_admission_for_tests(*, capacity: int | None = None) -> S
     gate = SubprocessAdmissionGate(
         capacity=capacity,
         capacity_provider=None if capacity is not None else _runner_admission_capacity,
+        wait_slice_seconds=RUNNER_ADMISSION_WAIT_SLICE_SECONDS,
+        memory_headroom_low=memory_headroom.foreground_memory_headroom_low,
     )
     with _global_gate_lock:
         _runner_gate = gate
         health_metrics.register_health_provider("subprocess_admission", "runner_gate", gate.snapshot)
     return gate
+
+
+# LLM: Q-03②：宿主关门（模型调用准入关闭）不在名额归还路径上；关门后唤醒 runner 闸门全部排队者，让它们在撤回检查里
+#   立即看到关门事实离开，不等兜底时间片。闸门还没建时无事可做。
+# 函数用途: 唤醒进程级 runner 准入闸门的全部排队等待者。
+def wake_runner_admission_waiters() -> None:
+    gate = _runner_gate
+    if gate is not None:
+        gate.wake_waiters()
 
 
 # LLM: fork 出的子进程不继承父进程的计数、等待者与确证线程（线程在子进程里不存在）；单例锁可能正被父进程别的线程

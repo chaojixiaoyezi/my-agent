@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from functools import partial
@@ -114,6 +115,7 @@ def run_single_runner(params: SingleRunnerParams) -> SubAgentRunnerResult:
 
 
 def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[SubAgentRunnerResult, Any]]:
+    from ...common.capacity_profile import is_gateway_hosted
     from ...observability.concurrency_metrics import subagent_runner_inflight
     from .dispatch import _run_subagent_worker
 
@@ -126,6 +128,9 @@ def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[Su
         finally:
             subagent_runner_inflight(-1)
 
+    # Q-03①：Gateway 托管的真启动批次按序逐个放成员：上一个成员拿到 runner 准入名额（或已结束）后才交下一个，
+    #   每批至多 1 个成员线程在闸门排队，排队线程数不再是批数 × 批宽。预览与未托管（CLI）不经闸门，照旧一次交齐。
+    sequenced = params.start_runners and is_gateway_hosted()
     future_to_job = {}
     # Every runner has a durable task, attempt and lease.  A provider call can
     # therefore be abandoned during process shutdown and recovered by the next
@@ -134,11 +139,16 @@ def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[Su
     # its listener, making a safe restart appear to hang.
     with DurableDaemonThreadPoolExecutor(max_workers=params.runner_concurrency) as executor:
         for run_id, before, retry_reason in params.pending_jobs:
+            admitted = threading.Event() if sequenced else None
             future = executor.submit(
                 _counted_worker,
-                _runner_worker_params(request=_RunnerWorkerRequest(params, run_id, before, retry_reason)),
+                _runner_worker_params(request=_RunnerWorkerRequest(params, run_id, before, retry_reason),
+                                      on_admitted=None if admitted is None else admitted.set),
             )
             future_to_job[future] = (run_id, before, retry_reason)
+            if admitted is not None:
+                future.add_done_callback(lambda _done, event=admitted: event.set())
+                admitted.wait()
 
         completed: dict[str, tuple[SubAgentRunnerResult, Any]] = {}
         try:
@@ -163,6 +173,7 @@ def _runner_worker_params(
     run_id: str = "",
     before: Any = None,
     retry_reason: str = "",
+    on_admitted: Callable[[], None] | None = None,
 ):
     from .dispatch import RunSubagentWorkerParams
 
@@ -183,21 +194,26 @@ def _runner_worker_params(
         local_store=params.agent.local_store,
         backend_override=getattr(params.agent, "_subagent_worker_backend_override", None),
         expected_attempt_id=expected_attempt_id,
-        admission=_runner_admission_context(params.agent, request.run_id, expected_attempt_id),
+        admission=_runner_admission_context(params.agent, request.run_id, expected_attempt_id, on_admitted),
     )
 
 
 # LLM: Q-02：按本批已接纳的执行轮构造排队期间的持久停止核对（只读 RuntimeDB/canonical，与 runner 心跳中继同一判据
-#   subagents.runner_control.runner_attempt_cancelled）；预览、执行轮未知或没有子代理管理器时不给，worker 自建空协调信息。
-# 函数用途: 为一个批内成员构造 runner 准入协调信息。
-def _runner_admission_context(agent: Any, run_id: str, attempt_id: str | None):
+#   subagents.runner_control.runner_attempt_cancelled）；预览、执行轮未知或没有子代理管理器时不给核对。
+#   Q-20：owner 公平键与后台派工池用同一个键函数；Q-03①：带上批协调者的获准通知。
+# 函数用途: 为一个工作片构造 runner 准入协调信息。
+def _runner_admission_context(agent: Any, run_id: str, attempt_id: str | None,
+                              on_admitted: Callable[[], None] | None = None):
     from ...subagents.runner_control import runner_attempt_cancelled
+    from ..orchestration.background.dispatch import _background_dispatch_owner_key
     from .worker import RunnerAdmissionContext
 
     manager = getattr(agent, "subagents", None)
-    if not attempt_id or manager is None:
-        return None
-    return RunnerAdmissionContext(stop_check=partial(runner_attempt_cancelled, manager, run_id, attempt_id))
+    stop_check = None
+    if attempt_id and manager is not None:
+        stop_check = partial(runner_attempt_cancelled, manager, run_id, attempt_id)
+    return RunnerAdmissionContext(stop_check=stop_check, on_admitted=on_admitted,
+                                  owner_key=_background_dispatch_owner_key(agent))
 
 
 # LLM: 异常结果携带本批原 attempt，由既有提交门裁决；旧 future 不能写无身份 BLOCKED 覆盖新轮。
