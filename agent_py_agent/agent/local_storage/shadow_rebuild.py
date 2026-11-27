@@ -1,4 +1,4 @@
-"""显式重建 local.db；原库只在两个连接门均排空后换代。"""
+"""显式重建 local.db；原库只在两个连接门均排空后换代，并要求排除绕过代次锁的外部可写 SQLite 客户端。"""
 from __future__ import annotations
 
 import hashlib
@@ -52,9 +52,14 @@ SHADOW_REBUILD_BACKUP_RETENTION_DAYS = 7.0
 SHADOW_REBUILD_FTS_SAMPLE_COUNT = 5
 
 _JOURNAL_SCHEMA = "local_db_shadow_rebuild.v1"
+_BACKUP_RETENTION_SCHEMA = "local_db_shadow_backup_retention.v1"
+_BACKUP_RETENTION_SUFFIX = ".retention.json"
+_OFFLINE_PRECONDITION = "unmanaged_external_sqlite_writers_excluded"
 _BUILD_PHASES = frozenset({"preparing", "vacuum_into", "converting", "verifying", "fenced_sync"})
 _SWITCH_PHASES = frozenset({"switching", "switched"})
 _SIDECARS = ("-wal", "-shm", "-journal")
+# FTS 样本：正文或标题中第一段至少三个字符且不含 NUL 的连续文本（NUL 会截断 FTS5 查询串）。
+_NON_NUL_RUN_RE = re.compile(r"[^\x00]{3,}")
 _KEY_COLUMNS = (
     ("records", ("id", "content_hash")),
     ("events", ("seq", "event_id")),
@@ -83,6 +88,82 @@ def _operation_lock(db):
     return db.with_name(db.name + ".rebuild-control")
 
 
+# LLM: 拒绝 bool、NaN 与无穷大，避免布尔参数或坏时间戳污染截止计算。
+# 函数用途: 判断值是否为有限实数。
+def _is_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+# LLM: 侧车路径随备份代次固定命名，便于崩溃恢复、回滚清理与过期清理共认同一事实。
+# 函数用途: 派生备份旁的保留期限元数据文件路径。
+def _backup_retention_path(backup: Path) -> Path:
+    return _side(backup, _BACKUP_RETENTION_SUFFIX)
+
+
+# LLM: 调用方已持 _operation_lock 且在原库换名为备份之前落盘；写入采用 0600 原子替换并刷盘与父目录。
+# 函数用途: 在备份旁持久化绝对保留截止时刻。
+def _write_backup_retention(backup: Path, state: dict) -> None:
+    payload = {
+        "schema": _BACKUP_RETENTION_SCHEMA,
+        "backup_name": backup.name,
+        "old_epoch": state["old_epoch"],
+        "new_epoch": state["new_epoch"],
+        "token": state["token"],
+        "switched_at": state["switched_at"],
+        "retention_days": state["backup_retention_days"],
+        "retain_until": state["backup_retain_until"],
+    }
+    write_private_json_file_atomic_unlocked(_backup_retention_path(backup), payload)
+
+
+# LLM: 仅在切换日志记录了截止时刻时补齐或核对侧车，兼容升级前未写该字段的在途日志。
+# 函数用途: 恢复切换完成路径时确保备份保留期限元数据存在。
+def _ensure_backup_retention(backup: Path, state: dict) -> None:
+    if "backup_retain_until" not in state:
+        return
+    try:
+        recorded = _read_backup_retention(backup)
+    except (OSError, ValueError):
+        recorded = None
+    if recorded == state["backup_retain_until"]:
+        return
+    _write_backup_retention(backup, state)
+
+
+# LLM: 只在主备份已移回原位、已删除或尚未生成时清理侧车，并同步父目录消除孤儿元数据。
+# 函数用途: 删除指定备份的保留期限元数据侧车。
+def _unlink_backup_retention(backup: Path) -> None:
+    _backup_retention_path(backup).unlink(missing_ok=True)
+    _sync_parent_directory(backup)
+
+
+# LLM: 仅当元数据文件明确不存在时返回 None（兼容历史无元数据旧备份）；存在但损坏、超限、链接或字段失配时失败关闭。
+# 函数用途: 以 no-follow 单链接规则读取备份旁持久化的保留截止时刻。
+def _read_backup_retention(backup: Path) -> float | None:
+    meta = _backup_retention_path(backup)
+    try:
+        raw = read_bytes_beneath(meta.parent, (meta.name,), max_bytes=16384)
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
+        if os.path.lexists(meta):
+            raise ValueError("shadow_backup_retention_unreadable")
+        return None
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("schema") != _BACKUP_RETENTION_SCHEMA:
+        raise ValueError("shadow_backup_retention_invalid")
+    if payload.get("backup_name") != backup.name:
+        raise ValueError("shadow_backup_retention_mismatch")
+    switched_at = payload.get("switched_at")
+    retention_days = payload.get("retention_days")
+    retain_until = payload.get("retain_until")
+    if (not _is_finite_number(switched_at)
+            or not _is_finite_number(retention_days) or retention_days < 0
+            or not _is_finite_number(retain_until) or retain_until < switched_at):
+        raise ValueError("shadow_backup_retention_invalid")
+    return float(retain_until)
+
+
 # LLM: journal 内只认协议阶段和受限 token；任何产物名均由原路径和 token 推导。
 # 函数用途: 读取并验证恢复身份，坏状态交给操作者处理。
 def _load(db):
@@ -106,8 +187,14 @@ def _load(db):
                            and all(type(part) is int and part >= 0 for part in state[key])
                            for key in ("source_identity", "shadow_identity"))
                 or not isinstance(state.get("shadow_signature"), dict)
-                or not math.isfinite(state["switched_at"])):
+                or not _is_finite_number(state.get("switched_at"))):
             raise ValueError("local_db_shadow_switch_identity_invalid")
+        if "backup_retain_until" in state or "backup_retention_days" in state:
+            if (not _is_finite_number(state.get("backup_retention_days"))
+                    or state["backup_retention_days"] < 0
+                    or not _is_finite_number(state.get("backup_retain_until"))
+                    or state["backup_retain_until"] < state["switched_at"]):
+                raise ValueError("local_db_shadow_switch_identity_invalid")
     return state
 
 
@@ -253,7 +340,9 @@ def _convert(shadow, records, *, has_fts, epoch):
             raise RuntimeDatabaseDeferred("shadow_wal_checkpoint_incomplete", effect_outcome="not_started")
 
 
-# LLM: 对样本同时核对原正文、对齐 rowid 和内容列 MATCH；短文本走真实 LIKE 兜底语义。
+# LLM: 对样本同时核对原正文、对齐 rowid 和内容列 MATCH。Q-21：影子库的 records_fts 总在 _realign 里按 trigram 重建，
+#   trigram 下任意连续三个字符都可查询，但查询串里的 NUL 会截断 FTS5 解析；样本取正文（其次标题）中第一段无 NUL 的
+#   三个字符，取不到时只做行身份与覆盖核验。
 # 函数用途: 验证索引覆盖和样本查询命中同一个记录身份。
 def _verify_fts(conn, records):
     if (schema._read_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY) != "true"
@@ -271,11 +360,11 @@ def _verify_fts(conn, records):
         if (row["fts_id"] != row["id"] or row["fts_title"] != row["title"]
                 or row["content"] != records._read_content(row)):
             raise ValueError("shadow_fts_row_identity_mismatch")
-        text = row["content"] or row["title"]
-        if len(text) < 3:
+        sample = _NON_NUL_RUN_RE.search(row["content"] or "") or _NON_NUL_RUN_RE.search(row["title"] or "")
+        if sample is None:
             continue
         # 引号是 FTS 字符串转义；限定样本 rowid 可避免物化常见词的全部命中。
-        token = '"' + text[:3].replace('"', '""') + '"'
+        token = '"' + sample.group(0)[:3].replace('"', '""') + '"'
         match = conn.execute(
             "SELECT id FROM records_fts WHERE records_fts MATCH ? AND rowid=?", (token, row["rowid"]),
         ).fetchone()
@@ -387,9 +476,10 @@ def _retire_artifact_guard(path):
         _sync_parent_directory(path)
 
 
-# LLM: 次序为原主文件先移出、原 sidecar 再移出、新主文件最后发表；任何失败都保留切换日志。
+# LLM: 先写备份保留期限元数据侧车，再保持原主文件移出、原 sidecar 移出、新主文件发表的既定顺序；任何失败都保留切换日志。
 # 函数用途: 在双排空门内执行经过核验且耐久声明的换代。
 def _publish(db, shadow, backup, state, hook):
+    _write_backup_retention(backup, state)
     os.replace(db, backup)
     _sync_parent_directory(db)
     _move_sidecars(db, backup)
@@ -429,12 +519,19 @@ def _switch(db, shadow, state, watcher, facts, records, deadline, now, hook):
                     raise ValueError("shadow_candidate_changed_after_verification")
                 require_plain_sqlite_files(db, beneath=db.parent)
                 require_plain_sqlite_files(shadow, beneath=db.parent)
-                if any(os.path.lexists(_side(backup, suffix)) for suffix in ("", *_SIDECARS)):
+                if any(os.path.lexists(_side(backup, suffix))
+                       for suffix in ("", *_SIDECARS, _BACKUP_RETENTION_SUFFIX)):
                     raise ValueError("shadow_backup_name_conflict")
                 _trim_shadow_sidecars(shadow)
-                state.update(source_identity=_identity(db), shadow_identity=_identity(shadow),
-                             shadow_signature=_source_signature(shadow),
-                             switched_at=time.time() if now is None else now)
+                switched_at = time.time() if now is None else float(now)
+                retention = timedelta(days=state["backup_retention_days"]).total_seconds()
+                state.update(
+                    source_identity=_identity(db),
+                    shadow_identity=_identity(shadow),
+                    shadow_signature=_source_signature(shadow),
+                    switched_at=switched_at,
+                    backup_retain_until=switched_at + retention,
+                )
                 _save(db, state, "switching")
                 if time.monotonic() >= deadline:
                     _save(db, state, "fenced_sync")
@@ -445,12 +542,14 @@ def _switch(db, shadow, state, watcher, facts, records, deadline, now, hook):
     return True
 
 
-# LLM: 仅当影子主文件存在并取得两个门才可删除；确认从未有主文件时拒绝孤立 sidecar。
-# 函数用途: 清理本次尚未发表的影子数据库。
-def _discard(shadow):
+# LLM: 仅当目标主文件存在并取得两个门才可删除；确认从未有主文件时拒绝孤立 sidecar。清理备份时在主库删除后一并删保留期限侧车。
+# 函数用途: 清理尚未发表的影子数据库或已过期的备份数据库。
+def _discard(shadow, *, remove_retention=False):
     if _identity(shadow) is None:
         if any(os.path.lexists(_side(shadow, suffix)) for suffix in _SIDECARS):
             raise ValueError("shadow_sidecars_without_database")
+        if remove_retention:
+            _unlink_backup_retention(shadow)
         _retire_artifact_guard(shadow)
         return
     require_plain_sqlite_files(shadow, beneath=shadow.parent)
@@ -460,6 +559,8 @@ def _discard(shadow):
     ):
         for suffix in (*_SIDECARS, ""):
             _side(shadow, suffix).unlink(missing_ok=True)
+        if remove_retention:
+            _backup_retention_path(shadow).unlink(missing_ok=True)
         _sync_parent_directory(shadow)
     _retire_artifact_guard(shadow)
 
@@ -475,11 +576,13 @@ def _resume_switch(db, shadow, backup, state, deadline):
                 raise ValueError("shadow_published_epoch_changed")
         if _identity(backup) != original:
             raise ValueError("shadow_published_backup_missing")
+        _ensure_backup_retention(backup, state)
         return "switch_completed"
     if current == original and _identity(backup) is None:
         if state["phase"] == "switched":
             raise ValueError("shadow_published_source_replaced")
         _discard(shadow)
+        _unlink_backup_retention(backup)
         return "not_started_cleaned"
     if current is not None or _identity(backup) != original:
         raise ValueError("shadow_switch_source_identity_conflict")
@@ -495,6 +598,7 @@ def _resume_switch(db, shadow, backup, state, deadline):
             _sync_parent_directory(db)
             os.replace(backup, db)
             _sync_parent_directory(db)
+            _unlink_backup_retention(backup)
             return "backup_restored"
         if present != candidate or _source_signature(shadow) != state["shadow_signature"]:
             raise ValueError("shadow_switch_candidate_identity_conflict")
@@ -505,6 +609,7 @@ def _resume_switch(db, shadow, backup, state, deadline):
         ):
             _trim_shadow_sidecars(shadow)
             _move_sidecars(db, backup)
+            _ensure_backup_retention(backup, state)
             os.utime(backup, (state["switched_at"], state["switched_at"]))
             _sync_parent_directory(db)
             os.replace(shadow, db)
@@ -620,19 +725,28 @@ def _build_failure(db, shadow, state, error):
 #   且排在"已是增量库"与磁盘预检之后——不切换就不动原库；只经所属 LocalStore（它的 FTS、正文与事件路径、协调写门）
 #   按常态上限裁剪，没有所属库就拒绝，不再用默认参数另建 LocalStore（会给无 FTS 的库建 records_fts）。
 #   owner 保留策略的否决（法律保留、按任务保留、策略损坏）由调用方算好后经 legal_hold 传入，与维护车道同一口径。
-# 函数用途: 显式重建 local.db 为增量回收库并保留完整旧代备份。
+#   Q-13 离线前提：本入口为显式维护 API，受双代次门与连接排空门约束，但两次换名窗口不隔离绕过本产品代次锁的
+#   外部独立可写 SQLite 客户端；接入任何生产自动入口前需先补齐平台原子交换与 sidecar 切换方案。
+# 函数用途: 显式重建 local.db 为增量回收库并持久化保留完整旧代备份及其截止期限。
 def shadow_rebuild_local_store(
     db_path: Path, *, fence_window_seconds: float = SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS,
     backup_retention_days: float = SHADOW_REBUILD_BACKUP_RETENTION_DAYS, prune_first: bool = False,
     age_before: float | None = None, legal_hold: bool = False, now: float | None = None,
     disk_free_fn=None, phase_hook=None, _store=None,
 ) -> dict:
+    """显式离线维护入口：将 local.db 重建为 auto_vacuum=INCREMENTAL 并持久化旧代备份保留截止时刻。
+
+    离线前提：调用方需确保无绕过本产品代次锁的外部可写 SQLite 客户端在切换期间操作该路径。
+    """
     db = Path(os.path.abspath(db_path))
-    if not (math.isfinite(fence_window_seconds) and fence_window_seconds > 0
-            and math.isfinite(backup_retention_days) and backup_retention_days >= 0
-            and (now is None or math.isfinite(now))):
+    if not (_is_finite_number(fence_window_seconds) and fence_window_seconds > 0
+            and _is_finite_number(backup_retention_days) and backup_retention_days >= 0
+            and (now is None or _is_finite_number(now))):
         raise ValueError("local_db_shadow_invalid_fence_or_retention")
-    retention = timedelta(days=backup_retention_days).total_seconds()
+    try:
+        timedelta(days=backup_retention_days).total_seconds()
+    except OverflowError as error:
+        raise ValueError("local_db_shadow_invalid_fence_or_retention") from error
     try:
         with locked_json_path(_operation_lock(db), blocking=False):
             try:
@@ -652,7 +766,11 @@ def shadow_rebuild_local_store(
                                          keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
                                          max_delete=STEADY_STATE_EVENTS_MAX_DELETE)
             records = _OfflineRecords(db.parent, _store.files_dir if _store is not None else db.parent / "files")
-            state = {"schema": _JOURNAL_SCHEMA, "token": uuid.uuid4().hex}
+            state = {
+                "schema": _JOURNAL_SCHEMA,
+                "token": uuid.uuid4().hex,
+                "backup_retention_days": float(backup_retention_days),
+            }
             shadow, _ = _artifacts(db, state)
             _save(db, state, "preparing")
             try:
@@ -674,7 +792,8 @@ def shadow_rebuild_local_store(
             _, backup = _artifacts(db, state)
             return {"status": "switched", "performed": True, "old_epoch": state["old_epoch"],
                     "new_epoch": state["new_epoch"], "backup_path": str(backup),
-                    "backup_retain_until": state["switched_at"] + retention,
+                    "backup_retain_until": state["backup_retain_until"],
+                    "offline_precondition": _OFFLINE_PRECONDITION,
                     "before_bytes": before_bytes, "after_bytes": db.stat().st_size,
                     "fence_elapsed_seconds": fence_elapsed}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
@@ -682,29 +801,66 @@ def shadow_rebuild_local_store(
                             {"error_type": type(error).__name__, "detail": str(error)})
 
 
-# LLM: 先串行化恢复与清理，只删除索引命名合同内已过期且无活动连接的完整备份族。
-# 函数用途: 显式清理超过保留期的旧库备份。
+# LLM: 先串行化恢复与清理，有效截止时刻取 max(按本次 retention_days 推算, 备份旁记录值)，无侧车的旧备份沿用 mtime；
+#   损坏或非普通单链接侧车一律保守延期；并在无待恢复日志时清扫孤立残留侧车。
+# 函数用途: 显式清理超过有效保留期的旧库备份及其元数据侧车。
 def prune_expired_shadow_backups(
     db_path: Path, *, now: float | None = None, retention_days: float = SHADOW_REBUILD_BACKUP_RETENTION_DAYS,
 ) -> dict:
-    if not math.isfinite(retention_days) or retention_days < 0 or (now is not None and not math.isfinite(now)):
+    if not _is_finite_number(retention_days) or retention_days < 0 or (now is not None and not _is_finite_number(now)):
         raise ValueError("local_db_shadow_invalid_backup_retention")
     db = Path(os.path.abspath(db_path))
-    expires = (time.time() if now is None else now) - timedelta(days=retention_days).total_seconds()
-    pattern = re.compile(re.escape(db.name) + r"\.bak-[1-9][0-9]*-[a-f0-9]{32}\Z")
+    current_time = time.time() if now is None else float(now)
+    retention_seconds = timedelta(days=retention_days).total_seconds()
+    base_pattern = re.escape(db.name) + r"\.bak-[1-9][0-9]*-[a-f0-9]{32}"
+    backup_pattern = re.compile(base_pattern + r"\Z")
+    retention_pattern = re.compile(base_pattern + re.escape(_BACKUP_RETENTION_SUFFIX) + r"\Z")
     removed = deferred = 0
     with locked_json_path(_operation_lock(db), blocking=False):
         if _load(db) is not None:
             return {"removed": removed, "deferred": deferred, "reason": "rebuild_pending"}
+        backups: list[tuple[Path, float]] = []
+        retention_files: list[Path] = []
         with os.scandir(db.parent) as entries:
             for item in entries:
-                if (not pattern.fullmatch(item.name) or not item.is_file(follow_symlinks=False)
-                        or item.stat(follow_symlinks=False).st_mtime > expires):
-                    continue
-                try:
-                    _discard(db.with_name(item.name))
-                except (OSError, sqlite3.Error, ValueError):
-                    deferred += 1
-                else:
-                    removed += 1
+                if backup_pattern.fullmatch(item.name) and item.is_file(follow_symlinks=False):
+                    try:
+                        mtime = item.stat(follow_symlinks=False).st_mtime
+                    except FileNotFoundError:
+                        continue
+                    backups.append((db.with_name(item.name), mtime))
+                elif retention_pattern.fullmatch(item.name) and item.is_file(follow_symlinks=False):
+                    retention_files.append(db.with_name(item.name))
+        for backup, mtime in backups:
+            try:
+                recorded_retain_until = _read_backup_retention(backup)
+            except (OSError, sqlite3.Error, ValueError):
+                deferred += 1
+                continue
+            effective_deadline = mtime + retention_seconds
+            if recorded_retain_until is not None:
+                effective_deadline = max(effective_deadline, recorded_retain_until)
+            if current_time < effective_deadline:
+                continue
+            try:
+                _discard(backup, remove_retention=True)
+            except (OSError, sqlite3.Error, ValueError):
+                deferred += 1
+            else:
+                removed += 1
+        orphan_cleaned = False
+        suffix_length = len(_BACKUP_RETENTION_SUFFIX)
+        for meta_path in retention_files:
+            backup = db.with_name(meta_path.name[:-suffix_length])
+            if any(os.path.lexists(_side(backup, suffix)) for suffix in ("", *_SIDECARS)):
+                continue
+            try:
+                info = meta_path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                meta_path.unlink(missing_ok=True)
+                orphan_cleaned = True
+        if orphan_cleaned:
+            _sync_parent_directory(db)
     return {"removed": removed, "deferred": deferred}
