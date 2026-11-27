@@ -71,21 +71,13 @@ class SandboxProcessOptions:
     owner_key: str = ""
 
 
-# 函数用途: 为同步沙箱子进程准入解析稳定的 owner 公平份额键，优先显式 owner_key 或受管用户代次。
+# 函数用途: 为同步沙箱子进程准入解析稳定的 owner 公平份额键：显式 owner_key 优先，其余与各前台入口共用键函数（Q-20）。
 def _sandbox_admission_owner_key(options: SandboxProcessOptions) -> str:
+    from ..common.subprocess_admission import foreground_admission_owner_key
+
     if options.owner_key:
         return str(options.owner_key)
-    try:
-        from ..common.managed_owner_generation import _BOUND
-
-        bound = _BOUND.get()
-        if bound is not None and bound.user_id:
-            return str(bound.user_id)
-    except Exception:
-        pass
-    if options.cwd is not None:
-        return str(options.cwd)
-    return "local/main"
+    return foreground_admission_owner_key(options.cwd)
 
 
 # LLM: 准入排队耗尽剩余期限时构造与既有同步沙箱超时一致的 143 CompletedProcess，不引入新错误形态。

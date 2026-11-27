@@ -59,6 +59,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
+    foreground_admission_owner_key,
     global_subprocess_admission,
     record_lease_process_exit,
 )
@@ -1554,8 +1555,8 @@ class ScriptRunner:
         started_at, timer = time.time(), time.monotonic()
         metadata, sources, output, stdout, stderr, error, exit_code = {}, {}, {}, '', '', '', None
         cleanup, capture, execution_error = {}, {'phase': 'preflight', 'timings': dict.fromkeys(_TIMING_FIELDS, 0.0)}, {}
-        # 脚本进程与同一 owner 的 shell 命令按同一 owner 根分享准入名额。
-        capture['admission_owner'] = str(self.owner_scope_root or self.owner_home)
+        # 脚本进程与同一 owner 的 shell、沙箱与受控命令共用一个准入份额键（Q-20：受管代次的 user_id 优先，否则 owner 根）。
+        capture['admission_owner'] = foreground_admission_owner_key(self.owner_scope_root or self.owner_home)
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
         cancelled: ToolCancelled | None = None

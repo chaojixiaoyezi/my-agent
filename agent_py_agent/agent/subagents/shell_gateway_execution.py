@@ -20,9 +20,9 @@ from pathlib import Path
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
-from ..common.managed_owner_generation import current_managed_owner_generation
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
+    foreground_admission_owner_key,
     global_subprocess_admission,
     record_lease_process_exit,
 )
@@ -118,14 +118,11 @@ def _raise_if_admission_cancelled() -> None:
         raise _AdmissionCancelled()
 
 
-# 函数用途: 取受控命令准入的 owner 公平份额键：优先受管用户，其次本次工作区根，再次工作目录。
+# 函数用途: 取受控命令准入的 owner 公平份额键：受管用户优先（与各前台入口共用键函数，Q-20），其次本次工作区根，再次工作目录。
 def _admission_owner_key(decision: ShellGatewayDecision) -> str:
-    generation = current_managed_owner_generation()
-    if generation is not None and generation.user_id:
-        return str(generation.user_id)
     audit = getattr(decision, "audit", None)
     workspace = audit.get("workspace_root") if isinstance(audit, dict) else None
-    return str(workspace or decision.cwd or "local/main")
+    return foreground_admission_owner_key(workspace or decision.cwd)
 
 
 # LLM: stdin 显式关闭且环境走唯一凭据擦洗；宿主来源不能从 decision.audit 或模型 params 反推。
