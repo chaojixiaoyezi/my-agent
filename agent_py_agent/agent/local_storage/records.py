@@ -427,9 +427,9 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             **({} if append_records is None else {"append_records": append_records}),
         )
 
-    # LLM: 删除派生记录时先清空外置正文，再在一笔 SQLite 事务中删 records/FTS 并写无正文审计。
-    # LLM: C显式分支保持先擦body→完整SQL→unlink/checkpoint，每个实际末叶消费当前原source。
-    # 函数用途: 移除同一派生记录，unlink失败仍保先擦正文的原契约。
+    # LLM: 删除派生记录全程持同一派生记录锁，先清空外置正文，再在一笔 SQLite 事务中删 records/FTS 并写无正文审计。
+    # LLM: C显式分支保持持锁查行→先擦body→完整SQL→unlink→checkpoint，每个实际末叶消费当前原source。
+    # 函数用途: 串行移除同一派生记录，防止并发 upsert 正文被旧 unlink 截断并保先擦正文的原契约。
     def delete_record(self, record_id: str) -> bool:
         """Delete one derived record and scrub its externalized content file."""
 
@@ -438,69 +438,73 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             return False
         if self.coordinator_io:
             return self._delete_record_coordinator(clean_id)
-        with self._connection() as conn:
-            row = conn.execute(
-                "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
-                (clean_id,),
-            ).fetchone()
-        if row is None:
-            return self._delete_orphan_content(clean_id)
+        with _derived_mutation_lock(self):
+            with self._connection() as conn:
+                row = conn.execute(
+                    "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
+                    (clean_id,),
+                ).fetchone()
+            if row is None:
+                return self._delete_orphan_content(clean_id)
 
-        content_path = self._resolve_content_path(str(row["content_path"] or ""))
-        bodies = self._record_bodies(clean_id, content_path)
-        # Wipe first. If unlink later fails, no plaintext remains in the file.
-        for path in bodies:
-            self._write_body_locked(path, "")
-        with self._connection() as conn:
-            conn.execute("PRAGMA secure_delete=ON")
-            if self.fts_available:
-                found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
-                self._delete_fts_row(conn, clean_id, found[0] if found else None)
-            conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
-            self._record_event(
-                conn,
-                "record_deleted",
-                clean_id,
-                {
-                    "source_type": str(row["source_type"] or ""),
-                    "source_id": str(row["source_id"] or ""),
-                    "content_hash": str(row["content_hash"] or ""),
-                },
-            )
-            conn.commit()
-        for path in bodies:
-            try:
-                self._unlink_body(path)
-            except OSError:
-                pass
+            content_path = self._resolve_content_path(str(row["content_path"] or ""))
+            bodies = self._record_bodies(clean_id, content_path)
+            # Wipe first. If unlink later fails, no plaintext remains in the file.
+            for path in bodies:
+                self._write_body_locked(path, "")
+            with self._connection() as conn:
+                conn.execute("PRAGMA secure_delete=ON")
+                if self.fts_available:
+                    found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
+                    self._delete_fts_row(conn, clean_id, found[0] if found else None)
+                conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
+                self._record_event(
+                    conn,
+                    "record_deleted",
+                    clean_id,
+                    {
+                        "source_type": str(row["source_type"] or ""),
+                        "source_id": str(row["source_id"] or ""),
+                        "content_hash": str(row["content_hash"] or ""),
+                    },
+                )
+                conn.commit()
+            for path in bodies:
+                try:
+                    self._unlink_body(path)
+                except OSError:
+                    pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             checkpoint()
         return True
 
 
-    # LLM: 无SQL行时只检查规范单组件ID对应的正文文件，不相信外部路径；擦除失败向上传递以便恢复重试。
+    # LLM: 调用方已持派生记录锁；无SQL行时只检查规范单组件ID对应的分桶与旧平铺正文，不相信外部路径；擦除失败向上传递以便恢复重试。
     # LLM: C只把原wipe/unlink放当前末门，默认与原单组件ID检查不变；不接任意路径。
-    # 函数用途: 擦除原canonical孤立正文，失败保原异常与恢复事实。
+    # 函数用途: 在已持派生锁内擦除原canonical孤立正文，失败保原异常与恢复事实。
     def _delete_orphan_content(self, record_id: str) -> bool:
         if record_id in {".", ".."} or any(char in record_id for char in ("/", "\\", "\x00")):
             return False
-        path = self._content_file(record_id)
-        if not path.exists() and not path.is_symlink():
-            path = self._legacy_content_file(record_id)
-            if not path.exists() and not path.is_symlink():
-                return False
-        if self.coordinator_io:
-            self._write_coordinator_content(path, "")
-        else:
-            self._write_body_locked(path, "")
-        try:
+        bodies = []
+        for candidate in (self._content_file(record_id), self._legacy_content_file(record_id)):
+            if candidate not in bodies and (candidate.exists() or candidate.is_symlink()):
+                bodies.append(candidate)
+        if not bodies:
+            return False
+        for path in bodies:
             if self.coordinator_io:
-                self._local_write(lambda: self._unlink_body(path))
+                self._write_coordinator_content(path, "")
             else:
-                self._unlink_body(path)
-        except OSError:
-            pass
+                self._write_body_locked(path, "")
+        for path in bodies:
+            try:
+                if self.coordinator_io:
+                    self._local_write(lambda path=path: self._unlink_body(path))
+                else:
+                    self._unlink_body(path)
+            except OSError:
+                pass
         return True
 
     # LLM: 迁移提交后旧平铺正文的 unlink 失败或进程中断时，旧明文只剩这份孤儿副本；路径由单组件记录 ID 推出，
@@ -533,11 +537,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         )
 
 
-    # LLM: 原body锁在Root外且FD出生逐次核源；实际原子写仅原路径/文本，C一次replace不等PermissionError。
-    # 函数用途: 在C的固定本地末门写一条原正文或擦除空串，不缓存活来源。
+    # LLM: 调用方已持派生命名空间锁，替代原单正文锁；实际原子写仅原路径/文本，C一次replace不等PermissionError。
+    # 函数用途: 在已持派生锁的C固定本地末门写一条原正文或擦除空串，不缓存活来源。
     def _write_coordinator_content(self, path, content):
-        with locked_json_path(path, birth_commit=self._local_write):
-            self._local_write(lambda: self._write_body_unlocked(path, content))
+        self._local_write(lambda: self._write_body_unlocked(path, content))
 
     # LLM: 调用方已持派生命名空间锁，替代upsert原单正文锁；同样一次FD出生、正文、event锁、SQL、读回的原scope相序不变。
     # 函数用途: 按C零等待IO策略执行同一upsert算法，失败保原body先写partial。
@@ -574,40 +577,44 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 pass
         return self._prepared_record_result(prepared)
 
-    # LLM: 原行读/先擦body/SQL删除/commit/unlink/checkpoint相序保持；每个本地末叶重用当次scope，不能新源补偿。
-    # 函数用途: 为C删除同一派生记录并保原隐私擦除与失败事实。
+    # LLM: 全程持同一派生记录锁（沿用C非阻塞+birth_commit），保查行/孤立清理/先擦body/SQL删除/commit/unlink/checkpoint相序。
+    # 函数用途: 为C串行删除同一派生记录并保原隐私擦除与失败事实。
     def _delete_record_coordinator(self, clean_id):
-        with self._connection() as conn:
-            row = conn.execute(
-                "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
-                (clean_id,),
-            ).fetchone()
-        if row is None:
-            return self._delete_orphan_content(clean_id)
-        content_path = self._resolve_content_path(str(row["content_path"] or ""))
-        bodies = self._record_bodies(clean_id, content_path)
-        for path in bodies:
-            self._write_coordinator_content(path, "")
+        clean_id = str(clean_id or "").strip()
+        if not clean_id:
+            return False
+        with _derived_mutation_lock(self):
+            with self._connection() as conn:
+                row = conn.execute(
+                    "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
+                    (clean_id,),
+                ).fetchone()
+            if row is None:
+                return self._delete_orphan_content(clean_id)
+            content_path = self._resolve_content_path(str(row["content_path"] or ""))
+            bodies = self._record_bodies(clean_id, content_path)
+            for path in bodies:
+                self._write_coordinator_content(path, "")
 
-        # LLM: 正文已经擦除；同一原本地事务内删FTS/record并记事件，异常回滚SQL且不伪恢复body。
-        # 函数用途: 完成C删除的原SQL和无正文事件。
-        def operation(conn):
-            if self.fts_available:
-                found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
-                self._delete_fts_row(conn, clean_id, found[0] if found else None)
-            conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
-            self._record_event(conn, "record_deleted", clean_id, {
-                "source_type": str(row["source_type"] or ""),
-                "source_id": str(row["source_id"] or ""),
-                "content_hash": str(row["content_hash"] or ""),
-            }, append_records=self._append_coordinator_event_records)
-        with self._coordinator_events_lock():
-            self._coordinator_transaction(operation, secure_delete=True)
-        for path in bodies:
-            try:
-                self._local_write(lambda path=path: self._unlink_body(path))
-            except OSError:
-                pass
+            # LLM: 正文已经擦除；同一原本地事务内删FTS/record并记事件，异常回滚SQL且不伪恢复body。
+            # 函数用途: 完成C删除的原SQL和无正文事件。
+            def operation(conn):
+                if self.fts_available:
+                    found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
+                    self._delete_fts_row(conn, clean_id, found[0] if found else None)
+                conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
+                self._record_event(conn, "record_deleted", clean_id, {
+                    "source_type": str(row["source_type"] or ""),
+                    "source_id": str(row["source_id"] or ""),
+                    "content_hash": str(row["content_hash"] or ""),
+                }, append_records=self._append_coordinator_event_records)
+            with self._coordinator_events_lock():
+                self._coordinator_transaction(operation, secure_delete=True)
+            for path in bodies:
+                try:
+                    self._local_write(lambda path=path: self._unlink_body(path))
+                except OSError:
+                    pass
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             self._local_write(checkpoint)
@@ -817,8 +824,8 @@ class _DerivedFileCleanupState:
     remaining_bytes: int
 
 
-# LLM: 所有upsert与TTL共用同一个真实DB旁锁；C只把锁FD出生交原末门，flock等待仍在门外且零等待。
-# 函数用途: 防止正文先写、SQLite尚未发表的记录被TTL当孤立文件删除。
+# LLM: 所有upsert、delete与TTL共用同一个真实DB旁锁；C只把锁FD出生交原末门，flock等待仍在门外且零等待。
+# 函数用途: 串行化同库派生记录正文写入、删除与TTL清理，防止并发正文截断或误删。
 def _derived_mutation_lock(store):
     options = {"blocking": False, "birth_commit": store._local_write} if store.coordinator_io else {}
     return locked_json_path(store.db_path.with_name(store.db_path.name + ".derived-records"), **options)
@@ -1021,8 +1028,69 @@ def _derived_delete_row(store, conn, row, has_fts_table):
     return removed
 
 
+# LLM: 与直接删除共用 _record_bodies，保留当前正文哈希校验语义，同时把仍在盘上的旧平铺副本一并入账。
+# 函数用途: 为一条已提交删除的派生记录生成全部同 ID 待擦删正文条目。
+def _derived_pending_entries_for_row(store, row, source_ids):
+    record_id = row["id"]
+    content_path = str(row["content_path"] or "")
+    entries = [{
+        "id": record_id,
+        "content_path": content_path,
+        "content_hash": row["content_hash"],
+        "source_ids": source_ids,
+    }]
+    resolved = store._resolve_content_path(content_path)
+    for body_path in store._record_bodies(record_id, resolved)[1:]:
+        entries.append({
+            "id": record_id,
+            "content_path": store._stored_path(body_path),
+            "content_hash": None,
+            "legacy_copy": True,
+            "source_ids": source_ids,
+        })
+    return entries
+
+
+# LLM: 仅在已确认归属与非链接普通文件后调用；C 走当前末门，普通直接原子覆盖空串，防止 unlink 失败残留明文。
+# 函数用途: 在受管 files 根内将待删正文原子擦空。
+def _scrub_derived_file(store, root, parts):
+    if store.coordinator_io:
+        store._local_write(lambda: write_text_atomic_beneath(root, parts, ""))
+    else:
+        write_text_atomic_beneath(root, parts, "")
+
+
+# LLM: 仅在正文已擦空且确认归属后脱链；C 走当前末门，普通直接 no-follow 脱链。
+# 函数用途: 在受管 files 根内删除已擦空正文。
+def _unlink_derived_file(store, root, parts):
+    if store.coordinator_io:
+        store._local_write(lambda: unlink_file_beneath(root, parts))
+    else:
+        unlink_file_beneath(root, parts)
+
+
+# LLM: 旧平铺副本按单组件 ID 精确派生位置确认，仍遵守 live_paths、保护组与 no-follow；先擦空再脱链，已缺失即结算。
+# 函数用途: 擦除并删除同 ID 的旧版平铺正文副本，不因迁移后内容哈希不同而跳过。
+def _cleanup_legacy_derived_copy(store, entry, root, parts):
+    record_id = entry["id"]
+    if (not isinstance(record_id, str) or not record_id or record_id in {".", ".."}
+            or any(char in record_id for char in ("/", "\\", "\x00"))
+            or parts != (f"{record_id}.txt",)):
+        return False
+    descriptor = open_readonly_file_beneath(root, parts)
+    try:
+        size = os.fstat(descriptor).st_size
+    finally:
+        os.close(descriptor)
+    if size > 0:
+        _scrub_derived_file(store, root, parts)
+        entry["scrubbed"] = True
+    _unlink_derived_file(store, root, parts)
+    return True
+
+
 # LLM: 重新查询候选状态后仍只删原候选且版本未变；新活跃/引用关联出现时整组保护，不扩大本批配额。
-# 函数用途: 在事务内重新核验并持久登记本批真正删除的文件。
+# 函数用途: 在事务内重新核验并持久登记本批真正删除的全部同 ID 正文位置。
 def _derived_delete_batch(store, conn, plan, snapshots):
     has_fts_table = store.fts_available or _records_fts_table_exists(conn)
     current_ids = {row["id"] for row in _derived_candidates(conn, plan)}
@@ -1031,8 +1099,7 @@ def _derived_delete_batch(store, conn, plan, snapshots):
         if row["id"] not in current_ids or not _derived_delete_row(store, conn, row, has_fts_table):
             continue
         metadata = _derived_metadata(row) or {}
-        pending.append({"id": row["id"], "content_path": row["content_path"], "content_hash": row["content_hash"],
-                        "source_ids": sorted(_derived_run_keys(row, metadata))})
+        pending.extend(_derived_pending_entries_for_row(store, row, sorted(_derived_run_keys(row, metadata))))
         deleted.append(row["id"])
     _derived_write_pending(conn, pending)
     return deleted
@@ -1075,7 +1142,8 @@ def _derived_live_paths(store, conn):
             for row in conn.execute("SELECT DISTINCT content_path FROM records")}
 
 
-# LLM: 只有无引用且hash未变的受管普通文件才删；True已结算、False尝试后仍保留、None读前预算延期，均不丢恢复账。
+# LLM: 只有无引用受管普通文件才删：当前正文须 hash 未变，同 ID 旧平铺副本按精确派生位置先擦后删；
+#   True已结算、False尝试后仍保留、None读前预算延期，均不丢恢复账。
 # 函数用途: 安全处理一个已提交删除的正文，并区分延期与失败以便公平轮转。
 def _derived_cleanup_file(store, entry, state, plan):
     try:
@@ -1089,15 +1157,14 @@ def _derived_cleanup_file(store, entry, state, plan):
         root = store.files_dir.resolve()
         if root.joinpath(*parts).resolve() in state.live_paths:
             return False
+        if entry.get("legacy_copy") is True:
+            return _cleanup_legacy_derived_copy(store, entry, root, parts)
         content_hash = _derived_file_hash(root, parts, state)
         if content_hash is None:
             return None
         if content_hash != entry["content_hash"]:
             return False
-        if store.coordinator_io:
-            store._local_write(lambda: unlink_file_beneath(root, parts))
-        else:
-            unlink_file_beneath(root, parts)
+        _unlink_derived_file(store, root, parts)
         return True
     except FileNotFoundError:
         return True
@@ -1227,8 +1294,14 @@ def _derived_step_files(store, conn, plan, limit):
             if unsafe:
                 blocked.add(root)
     state = _DerivedFileCleanupState(live, parents, blocked, _DERIVED_FILE_CLEANUP_MAX_BYTES)
-    retained = [entry for entry in batch if not _derived_cleanup_file(store, entry, state, plan)]
-    remaining = [*pending[len(batch):], *retained]
+    deferred, retained = [], []
+    for entry in batch:
+        settled = _derived_cleanup_file(store, entry, state, plan)
+        if settled is None:
+            deferred.append(entry)
+        elif not settled:
+            retained.append(entry)
+    remaining = [*deferred, *pending[len(batch):], *retained]
     return len(batch), remaining
 
 
@@ -1333,8 +1406,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
                 result["candidate_ids"].append(row["id"])
                 if _derived_delete_row(store, conn, snapshot, has_fts):
                     result["deleted_ids"].append(row["id"])
-                    pending.append({"id": row["id"], "content_path": row["content_path"],
-                                    "content_hash": row["content_hash"], "source_ids": sorted(keys)})
+                    pending.extend(_derived_pending_entries_for_row(store, row, sorted(keys)))
                     conn.execute("DELETE FROM maintenance_derived_paths WHERE record_id=?", (row["id"],))
                     # 已同步的自删除事件不再次收费；其他触发器发表的新ID仍留在队列。
                     conn.execute("DELETE FROM maintenance_derived_dirty WHERE record_id=?", (row["id"],))
