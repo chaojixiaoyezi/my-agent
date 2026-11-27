@@ -533,12 +533,19 @@ class ScriptCredentialLease:
     def __reduce__(self):
         raise TypeError("ScriptCredentialLease is non-serializable")
 
-    def verify_before_attempt(self, actual_definition_ref: str = "") -> None:
+    # LLM: Q-04：已解出材料时按材料的有效引用与代次复核卡片（换卡后有效引用可能不同于请求引用）；解出材料之前只核调用权，
+    #   卡片状态由取材料时在锁内核验。
+    # 函数用途: 每次真实尝试前复核执行授权与凭据调用权，已有材料时连同卡片状态与代次，并核脚本定义未漂移。
+    def verify_before_attempt(self, actual_definition_ref: str = "", material: object = None) -> None:
         if callable(self.authority_check):
             self.authority_check()
         verify_fn = getattr(self.credential_use, "verify_execution_current", None)
         if callable(verify_fn):
-            verify_fn()
+            if material is None:
+                verify_fn()
+            else:
+                verify_fn(credential_ref=str(getattr(material, "credential_ref", "") or self.credential_ref),
+                          expected_generation=int(getattr(material, "generation", 1)))
         if self.expected_definition_ref and actual_definition_ref and actual_definition_ref != self.expected_definition_ref:
             raise _HistorySnapshotMissing("script_definition_drift_during_credential_run")
 
@@ -846,10 +853,20 @@ def _script_admission_owner_key(capture, folder) -> str:
     return str(owner or folder)
 
 
+# LLM: Q-04：与 f22876f77 的携卡 shell 同一合同。排队等名额期间受管 owner 代次、执行授权、卡片状态与代次都可能变化；
+#   名额内、启动之前按已解出材料再核一次。不通过就不启动：名额由 _execute 归还，凭据 FD 与 scratch 由 _prepare 关闭清理，
+#   错误按原类型上抛，回执记未启动。
+# 函数用途: 名额内、启动脚本进程之前复核受管 owner 代次，以及携卡脚本的执行授权与卡片代次。
+def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: dict) -> None:
+    require_managed_owner_generation("native_script_launch")
+    if cred_lease is not None:
+        cred_lease.verify_before_attempt(capture.get('definition_ref', ''), capture.get('cred_material'))
+
+
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
 #   T7-03: spawn+轮询+进程组回收整段持有前台子进程准入名额（仅 Gateway 托管生效，CLI 立即放行且期限不变），
 #   排队时间计入脚本期限；排队耗尽期限按未启动的 SCRIPT_TIMEOUT 交回，排队中取消照常抛 ToolCancelled（未启动）；
-#   回收后按 process.poll() 确认退出再归还名额。
+#   回收后按 process.poll() 确认退出再归还名额。Q-04：拿到名额后、Popen 之前先跑 capture 里的 prelaunch_check。
 # 函数用途: 真正启动脚本并返回退出码、输出及超时或输出超限标记。
 def _execute(command, folder, environment, input_json, timeout, capture, *, cred_file=None, cred_redaction=None):
     # 连同数据源/守卫/继承环境与 argv 一起检查；不能截断环境或误报进程已启动。
@@ -883,6 +900,9 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     run_timeout = timeout if lease.state != 'active' else max(0.0, admission_deadline - time.monotonic())
                     if lease.state == 'active' and timeout > 0 and run_timeout <= 0:
                         raise SubprocessAdmissionTimeout('Subprocess admission deadline exhausted before launch')
+                    prelaunch_check = capture.get('prelaunch_check') if isinstance(capture, dict) else None
+                    if prelaunch_check is not None:
+                        prelaunch_check()
                     launching = time.monotonic()
                     process = subprocess.Popen(
                         spawn_cmd,
@@ -1544,8 +1564,9 @@ class ScriptRunner:
             inputs = payload({} if inputs is None else inputs)
             with self._prepare(script_id, inputs, timeout_seconds, override_data_sources, network_access, capture=capture) as prepared:
                 metadata, sources, execution = prepared
-                # 原生脚本进程启动前复核受管原代次；失效时进程未启动。
+                # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
+                capture['prelaunch_check'] = lambda: _recheck_before_launch(cred_lease, capture)
                 exit_code, stdout, stderr, error, cleanup = _execute(*execution, capture)
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'
