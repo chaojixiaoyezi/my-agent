@@ -826,9 +826,10 @@ def _republish_and_release(source: _FileConfigs) -> BaseException | None:
 #   逐个阻塞取刷新锁、强制重读发布、释放，从不同时持两把刷新锁。重新收集之前先递增写入代次（T5A-14）：读得更早、
 #   登记晚于这次收集的首次加载据此把自己的快照标为立即过期。刷新器与热路径从不拿文件锁，锁序恒为
 #   文件锁 → 刷新锁 → _LOCK。不直接改配置对象：各副本在下一次热路径调用时应用并得到变化键。
+#   Q-24：受影响的路径以一个序列传入（不用可变位置参数）。
 # 函数用途: 让配置或守卫文件的进程内写入在写入口返回前就发布为新快照。
 @contextmanager
-def live_config_write_scope(*paths):
+def live_config_write_scope(paths):
     targets = {Path(item).expanduser().resolve() for item in paths}
     affected = _write_scope_sources(targets)
     held = []

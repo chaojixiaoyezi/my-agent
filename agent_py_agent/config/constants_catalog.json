@@ -3820,12 +3820,12 @@
       "description": "暂停水位的下限（字节）：小内存宿主上至少保留这么多。"
     },
     {
-      "name": "MEMORY_HEADROOM_HOLD_RATIO",
+      "name": "MEMORY_HEADROOM_HOLD_PERCENT",
       "file": "agent_py_agent/agent/common/memory_headroom.py",
-      "value": 0.05,
-      "unit": "",
+      "value": 5.0,
+      "unit": "%",
       "category": "比例阈值",
-      "description": "暂停新工作准入的余量水位占有效内存的比例：可用内存低于它时，新开始的工作留在待领队列。"
+      "description": "暂停新工作准入的余量水位占有效内存的百分比：可用内存低于它时，新开始的工作留在待领队列。"
     },
     {
       "name": "MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES",
@@ -3836,12 +3836,12 @@
       "description": "滞回带的下限（字节）。"
     },
     {
-      "name": "MEMORY_HEADROOM_HYSTERESIS_RATIO",
+      "name": "MEMORY_HEADROOM_HYSTERESIS_PERCENT",
       "file": "agent_py_agent/agent/common/memory_headroom.py",
-      "value": 0.03,
-      "unit": "",
+      "value": 3.0,
+      "unit": "%",
       "category": "比例阈值",
-      "description": "滞回带占有效内存的比例：可用内存回到“暂停水位 + 带宽”以上才开始放行，防止在水位附近来回翻转。"
+      "description": "滞回带占有效内存的百分比：可用内存回到“暂停水位 + 带宽”以上才开始放行，防止在水位附近来回翻转。"
     },
     {
       "name": "MEMORY_HEADROOM_RAMP_INITIAL_COUNT",
@@ -11444,10 +11444,10 @@
       "description": "补收口宽限下限（秒）：只处理尝试结束超过该时长的记录，避免和刚结束、正在收口的回合抢。"
     },
     {
-      "name": "_TREE_ROWS_ESTIMATE",
+      "name": "_TREE_ESTIMATED_ROWS",
       "file": "agent_py_agent/agent/runtime_db/task_tree_retention.py",
       "value": 6,
-      "unit": "",
+      "unit": "行",
       "category": "其它",
       "description": "一棵树的典型行数（tasks 1 + TaskRun 1 + run 1–2 + attempt 1–2 + 代数 1）：每片按它把条数预算折成驱动行数。"
     },

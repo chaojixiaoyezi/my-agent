@@ -308,7 +308,7 @@ def test_concurrent_readers_never_observe_mixed_versions_while_writer_flips_two_
         revision += 1
         value = revision % 2 == 0
         # 两个相关来源成对翻转；进程内写入口持刷新锁，期间任何刷新都看不到半写状态。
-        with live.live_config_write_scope(path, policy_path):
+        with live.live_config_write_scope((path, policy_path)):
             _write(path, f"enable_tools: {str(value).lower()}\n", recent=True)
             time.sleep(0.002)
             _write(policy_path, _guard_text(value, revision), recent=True)

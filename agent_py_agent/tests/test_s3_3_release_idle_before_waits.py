@@ -21,7 +21,7 @@ import pytest
 from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.agent_core.tool_loop import round_execution, tool_wait_input
 from agent_py_agent.agent.backends.bounded_call import call_with_deadline
-from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import (
     release_idle_scope_connections,
     scoped_connection,
@@ -29,6 +29,14 @@ from agent_py_agent.agent.io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from agent_py_agent.agent.tooling.owner_tool_scheduler import execute_work_items
+
+
+# LLM: Q-26：进程级 SQLite 缓存额度与跨线程停放栈在同一进程的测试之间共用；先跑的测试留下的闲置连接会占满缓存名额
+#   （本文件的连接归还时就不再缓存），也会混进退役计数。每个用例开始前按闲置期限到期回收一遍。
+# 函数用途: 用例开始前回收同进程别的测试留下的闲置与停放连接。
+@pytest.fixture(autouse=True)
+def _retire_leftover_idle_connections():
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 
 def _lease(path):

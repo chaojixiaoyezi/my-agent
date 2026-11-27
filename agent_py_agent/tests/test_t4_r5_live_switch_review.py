@@ -398,7 +398,7 @@ def test_write_scope_releases_every_refresh_lock_when_a_republish_is_interrupted
         return read_sources(path, *args, **kwargs)
 
     monkeypatch.setattr(live, "_read_sources", interrupted)
-    with pytest.raises(KeyboardInterrupt), live.live_config_write_scope(first_path, second_path):
+    with pytest.raises(KeyboardInterrupt), live.live_config_write_scope((first_path, second_path)):
         _write(first_path, "enable_tools: false\n", recent=True)
         _write(second_path, "enable_tools: false\n", recent=True)
         armed.set()

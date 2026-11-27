@@ -55,6 +55,14 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
         "Transparent retry runner forwards arbitrary callable arguments; "
         "callers must not use this as a product interface pattern."
     ),
+    "agent_py_agent/agent/observability/health_metrics.py:start": (
+        "Thread-birth counter installed over threading.Thread.start must keep the stdlib method "
+        "signature and forward it unchanged; not a product service interface."
+    ),
+    "agent_py_agent/agent/concurrency/daemon_executor.py:submit": (
+        "ThreadPoolExecutor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
+        "and forwards it unchanged to super().submit; not a product service interface."
+    ),
     "agent_py_agent/agent/gateway_parts/http_service.py:log_message": (
         "HTTP server logging override accepts formatter arguments; "
         "not a product service parameter entry point."
@@ -106,6 +114,14 @@ BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
     "agent_py_agent/agent/concurrency/retry.py:run": (
         "Transparent retry runner forwards arbitrary callable arguments; "
         "callers must not use this as a product interface pattern."
+    ),
+    "agent_py_agent/agent/observability/health_metrics.py:start": (
+        "Thread-birth counter installed over threading.Thread.start must keep the stdlib method "
+        "signature and forward it unchanged; not a product service interface."
+    ),
+    "agent_py_agent/agent/concurrency/daemon_executor.py:submit": (
+        "ThreadPoolExecutor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
+        "and forwards it unchanged to super().submit; not a product service interface."
     ),
     "agent_py_agent/agent/observability/task_call_inspector.py:list_task_calls": (
         "Strict allowlist-validated query filter entry point (status/trigger_kind/since/until) "

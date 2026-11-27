@@ -279,6 +279,7 @@ class ShardedByteBudgetCache:
             return default
         raise KeyError(key)
 
+    # LLM: Q-27a：清空后没有分片超出份额，持全部分片锁时一并复位 _over_share，之后的常规写入不再走全局淘汰。
     # 函数用途: 清空全部分片条目并将字节累计归零（保留累计统计计数器的单调性）。
     def clear(self) -> None:
         acquired: list[_CacheShard] = []
@@ -289,6 +290,7 @@ class ShardedByteBudgetCache:
             for shard in self._shards:
                 shard.entries.clear()
                 shard.bytes_used = 0
+            self._over_share = False
         finally:
             for shard in reversed(acquired):
                 shard.lock.release()

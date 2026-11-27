@@ -1000,18 +1000,19 @@ class _RuntimeSteps:
         return self.send(None)
 
     def send(self, value):
-        return self._resume(self._steps.send, value)
+        return self._resume(self._steps.send, (value,))
 
     def throw(self, *args):
-        return self._resume(self._steps.throw, *args)
+        return self._resume(self._steps.throw, args)
 
     def close(self):
-        return self._resume(self._steps.close)
+        return self._resume(self._steps.close, ())
 
     # LLM: S3-10：本轮 Context 在首片复制，里面的 SQLite 连接作用域属于首片线程，停泊时已随首片关闭；沿用它，后续各片的
     #   每次库访问都只能新开短连接。每次恢复改用恢复线程此刻的连接作用域（续作片自己开的那个）：片内复用，停泊前仍随片关闭。
+    #   Q-24：生成器方法的参数以一个元组传入（不用可变位置参数）。
     # 函数用途: 在本轮 Context 里执行一步，期间沿用调用线程当前的连接作用域。
-    def _resume(self, callback, *args):
+    def _resume(self, callback, args):
         from ..io.sqlite_scope import current_connection_scope
 
         return self._context.run(self._invoke, callback, current_connection_scope(), *args)

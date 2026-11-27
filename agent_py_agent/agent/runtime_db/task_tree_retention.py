@@ -39,7 +39,7 @@ TASK_TREES_ARCHIVED_BEFORE_KEY = "history_archived_before:task_trees"
 _TREE_TABLES = ("tasks", "task_runs", "agent_runs", "agent_attempts", "delegations", "id_path_mapping",
                 "attempt_tool_generations")
 # 一棵树的典型行数（tasks 1 + TaskRun 1 + run 1–2 + attempt 1–2 + 代数 1）：每片按它把条数预算折成驱动行数。
-_TREE_ROWS_ESTIMATE = 6
+_TREE_ESTIMATED_ROWS = 6
 # 结构判定依赖迁移补建的索引（runtime_events.task_run_id、resource_locks.attempt_id、wake_queue 当前 run 的
 #   部分索引）；指纹不是当前代码的库在下一次正常打开完成迁移前整步跳过。
 _SCHEMA_NOT_CURRENT = {"cursor": 0, "complete": True, "items": 0, "bytes": 0}
@@ -368,7 +368,7 @@ def retire_terminal_task_trees_step(conn, *, cutoff, max_rows, held_task_ids=(),
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
     now = time.time() if now is None else now
-    drivers = max(1, max_rows // _TREE_ROWS_ESTIMATE)
+    drivers = max(1, max_rows // _TREE_ESTIMATED_ROWS)
     with _history_transaction(conn):
         if not _schema_current(conn):
             return dict(_SCHEMA_NOT_CURRENT)

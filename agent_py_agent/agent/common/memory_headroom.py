@@ -17,12 +17,12 @@ from collections.abc import Callable
 
 # 两次内存余量采样之间的最短间隔（秒）：全进程共用一份样本，派发扫描与 /status 都不会读得更频繁。
 MEMORY_HEADROOM_SAMPLE_INTERVAL_SECONDS = 1.0
-# 暂停新工作准入的余量水位占有效内存的比例：可用内存低于它时，新开始的工作留在待领队列。
-MEMORY_HEADROOM_HOLD_RATIO = 0.05
+# 暂停新工作准入的余量水位占有效内存的百分比：可用内存低于它时，新开始的工作留在待领队列。
+MEMORY_HEADROOM_HOLD_PERCENT = 5.0
 # 暂停水位的下限（字节）：小内存宿主上至少保留这么多。
 MEMORY_HEADROOM_HOLD_MIN_BYTES = 256 * 1024 * 1024
-# 滞回带占有效内存的比例：可用内存回到“暂停水位 + 带宽”以上才开始放行，防止在水位附近来回翻转。
-MEMORY_HEADROOM_HYSTERESIS_RATIO = 0.03
+# 滞回带占有效内存的百分比：可用内存回到“暂停水位 + 带宽”以上才开始放行，防止在水位附近来回翻转。
+MEMORY_HEADROOM_HYSTERESIS_PERCENT = 3.0
 # 滞回带的下限（字节）。
 MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES = 128 * 1024 * 1024
 # 暂停水位占有效内存的最大百分比（B5B）：小内存宿主上两个下限不能把暂停水位抬到这一比例以上，否则闸门停下后可能永远放不开。
@@ -342,8 +342,8 @@ class MemoryAdmissionGate:
         memory = self._memory_bytes or (total if type(total) is int else 0)
         if type(total) is int and 0 < total < memory:
             memory = total
-        hold = max(int(memory * MEMORY_HEADROOM_HOLD_RATIO), MEMORY_HEADROOM_HOLD_MIN_BYTES)
-        release = hold + max(int(memory * MEMORY_HEADROOM_HYSTERESIS_RATIO), MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES)
+        hold = max(int(memory * MEMORY_HEADROOM_HOLD_PERCENT / 100), MEMORY_HEADROOM_HOLD_MIN_BYTES)
+        release = hold + max(int(memory * MEMORY_HEADROOM_HYSTERESIS_PERCENT / 100), MEMORY_HEADROOM_HYSTERESIS_MIN_BYTES)
         if memory > 0:
             hold = min(hold, int(memory * MEMORY_HEADROOM_HOLD_MAX_PERCENT / 100))
             release = min(release, int(memory * MEMORY_HEADROOM_RELEASE_MAX_PERCENT / 100))

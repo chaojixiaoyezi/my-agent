@@ -14,6 +14,8 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import status_health
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
@@ -23,6 +25,14 @@ from agent_py_agent.agent.observability import health_metrics
 from agent_py_agent.agent.runtime_db import history_retention
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
+
+
+# LLM: Q-26：进程级 SQLite 缓存额度与跨线程停放栈在同一进程的测试之间共用；先跑的测试留下的闲置连接会占满缓存名额
+#   （本文件的连接归还时就不再缓存），也会混进退役计数。每个用例开始前按闲置期限到期回收一遍。
+# 函数用途: 用例开始前回收同进程别的测试留下的闲置与停放连接。
+@pytest.fixture(autouse=True)
+def _retire_leftover_idle_connections():
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 
 def test_runtime_and_local_write_connections_set_the_journal_size_limit(tmp_path):

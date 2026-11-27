@@ -520,7 +520,7 @@ def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_r
     checked = deployment_policy_from_dict({"schema_version": _SCHEMA, **changes}).to_dict()
     checked.pop("schema_version")
     checked.pop("revision")
-    with locked_json_path(path), live_config_write_scope(path):
+    with locked_json_path(path), live_config_write_scope((path,)):
         current = load_deployment_policy(trusted_host_paths=trusted_host_paths)
         if current.revision != expected_revision:
             raise DeploymentPolicyError("deployment_policy_conflict")

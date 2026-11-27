@@ -320,4 +320,4 @@ def test_gateway_startup_arms_the_gate_from_the_capacity_profile(monkeypatch):
     gateway_process._apply_capacity_auto(SimpleNamespace(gateway_global_inflight_limit=640, _capacity_resolution={}))
     status = mh.memory_admission_gate().status()
     assert (status["requested"], status["memory_bytes"]) == (640, 64 * GIB)
-    assert status["hold_below_bytes"] == int(64 * GIB * mh.MEMORY_HEADROOM_HOLD_RATIO)
+    assert status["hold_below_bytes"] == int(64 * GIB * mh.MEMORY_HEADROOM_HOLD_PERCENT / 100)
