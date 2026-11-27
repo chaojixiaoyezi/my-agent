@@ -67,6 +67,8 @@ _HOST_CAPACITY_KEYS = frozenset({
     "gateway_inbox_global_pending_limit",
     "gateway_inbox_owner_pending_max_bytes",
     "gateway_inbox_global_pending_max_bytes",
+    # 60TUI-W1：SQLite 每库连接上限按宿主 FD 预算截断，只由部署者配置。
+    "sqlite_connections_per_db",
 })
 DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。

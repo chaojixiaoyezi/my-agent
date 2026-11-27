@@ -2,7 +2,7 @@
 
 锁定：
 - 没有 apply 的进程（CLI、runner、测试）只按常数，来源为 constants。
-- Gateway 启动后按总方案 §2.2 的派生值生效，现值为下限（派生的每库缓存 9 低于 16 时保持 16）；
+- Gateway 启动后按总方案 §2.2 的派生值生效，现值为下限（60TUI-W1 起每库上限 4×C=72、每库缓存 18 高于现值 16）；
   普通车道的准入与缓存确实按生效值判定，续租/控制车道的保留上限不变。
 - 运行时 SQLite 未含 WAL-reset 修复时，连接与缓存上限保持常数并说明原因（§2.4-1），FD 预留照常派生。
 - 派生的 FD 预留至多占 F 的 1/4：NOFILE 抬不上去（F=256）时普通连接仍能打开；生效的预留真实参与 FD 准入。
@@ -21,8 +21,8 @@ from agent_py_agent.cli import gateway_process
 
 GIB = 1024 ** 3
 CONSTANTS = {"per_db": 24, "per_process": 128, "cache_per_db": 16, "cache_per_process": 96, "fd_reserve": 64}
-# 总方案 §2.2 表的 macOS 18C/128G（F=245,760）一列；每库缓存派生为 9，低于现值 16。
-MACOS = {"per_db": 36, "per_process": 288, "cache_per_db": 16, "cache_per_process": 144, "fd_reserve": 3840}
+# 总方案 §2.2 表的 macOS 18C/128G（F=245,760）一列；60TUI-W1 起每库上限 clamp(4×C, 24, 288/4)=72，每库缓存 72/4=18。
+MACOS = {"per_db": 72, "per_process": 288, "cache_per_db": 18, "cache_per_process": 144, "fd_reserve": 3840}
 
 
 # 函数用途: 每个用例结束时恢复本进程的生效上限，并使用独立的容量账本。
@@ -69,7 +69,8 @@ def test_processes_without_the_profile_use_the_constants(tmp_path):
 def test_profile_limits_govern_admission_with_constants_as_floors(tmp_path):
     limits = sqlite_pool.apply_sqlite_capacity_profile(_macos_profile(), wal_reset_fixed=True)
     assert _values(limits) == MACOS and limits["source"] == "capacity_profile" and limits["reasons"] == []
-    assert _admission(tmp_path / "ordinary", 9) == ([36] * 8, 288)
+    # 60TUI-W1：每库 72 = 进程上限 288 的 1/4，第 4 个库用满进程上限。
+    assert _admission(tmp_path / "ordinary", 9) == ([72] * 4, 288)
     with sqlite_pool.sqlite_capacity_class("renewal"):
         assert _admission(tmp_path / "renewal", 5) == ([2, 2, 2, 2], 8)
 
@@ -83,7 +84,7 @@ def test_cache_admission_follows_the_applied_limits(tmp_path):
     assert not sqlite_pool.sqlite_cache_has_room(path) and ticket.offer_cache() is False
     sqlite_pool.apply_sqlite_capacity_profile(_macos_profile(), wal_reset_fixed=True)
     assert sqlite_pool.sqlite_cache_has_room(path) and ticket.offer_cache() is True
-    ledger.cached[path] = 16
+    ledger.cached[path] = 18
     assert not sqlite_pool.sqlite_cache_has_room(path)
 
 

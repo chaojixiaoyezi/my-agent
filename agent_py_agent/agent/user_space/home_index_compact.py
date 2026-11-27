@@ -45,12 +45,19 @@ dict（那正是第一版把 145 MB 文件吃出 952 MB 峰值的原因）。
 from __future__ import annotations
 
 import json
+import math
 import os
+import stat
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
+
+try:  # Windows 无 fcntl：分拍暂存不加共享锁，陈旧暂存清扫整体跳过（宁可留文件，不删可能在用的暂存）。
+    import fcntl
+except ImportError:  # pragma: no cover - 仅 Windows
+    fcntl = None
 
 
 # LLM: 只拒真实W或受限host，不把C角色、路径或callback当管理员许可；公开共享写入口必须在锁/tmp/文件I/O前调用。
@@ -492,6 +499,8 @@ def compact_global_indexes_if_due(home: object, *, now: float | None = None, com
         if target is None:
             continue
         try:
+            # 分拍通道可能长期不再开新 token；周期到期检查时也按锁与年龄双门清一次被遗弃的分拍暂存。
+            _sweep_stale_stages(Path(target), now=now)
             options = {} if commit_transition is None else {"commit_transition": commit_transition}
             # 低于字节阈值也按六小时原冷却推进退役游标，历史唯一key不能永久躲过维护。
             load_compact_state(target)
@@ -520,6 +529,105 @@ __all__ = [
     "save_compact_state",
     "should_compact",
 ]
+
+
+# 分拍压缩暂存文件名后缀（同一游标 token 的一组文件）：staging 库、输出、SQLite DELETE 日志、在用锁文件。
+#   锁另用独立文件：macOS 上 flock 与 SQLite 的 fcntl 锁互斥，直接锁 staging 会让本拍自己写库报 database is locked。
+_STAGE_SUFFIXES = (".stage.sqlite3", ".stage.jsonl", ".stage.sqlite3-journal", ".stage.lock")
+
+
+# LLM: 分拍暂存跨拍续用，游标 token 被调度器丢弃（新 token 首拍未落游标即抛错、整轮重开、进程重启）后再无人引用，
+#   旧实现从不回收（60-TUI 2026-11-27 漂下 6 个共约 387 MB 的 .active_*.stage.sqlite3）。在用判据是本拍对该组
+#   .stage.lock 持有的 flock 共享锁：清扫必须先非阻塞拿到排他锁并核对锁路径仍是同一 inode，拿不到即视为在用、
+#   跳过；再叠加"整组最新 mtime 早于一个压缩冷却期"的年龄门，避免多 owner 各自游标交替推进时互删对方暂存（每拍都会
+#   touch 自己的 staging）。删掉的若其实仍有游标引用，下一拍走原 compaction_staging_missing_restart_scan 重扫。
+# 函数用途: 删除目标索引旁已被遗弃的分拍压缩暂存组，返回删除的组数；不跟随符号链接，任何观察错误都保守跳过。
+def _sweep_stale_stages(target: Path, *, keep_token: str = "", now: float | None = None) -> int:
+    if fcntl is None:
+        return 0
+    prefix = "." + target.name + "."
+    cutoff = (time.time() if now is None else float(now)) - COMPACT_COOLDOWN_SECONDS
+    newest: dict[str, float] = {}
+    try:
+        with os.scandir(target.parent) as entries:
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                token = next((entry.name[len(prefix):-len(suffix)] for suffix in _STAGE_SUFFIXES
+                              if entry.name.endswith(suffix)), "")
+                if (len(token) != 32 or token == keep_token
+                        or any(ch not in "0123456789abcdef" for ch in token)):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    newest[token] = math.inf  # 组里有符号链接/特殊文件：整组不碰
+                    continue
+                # 锁文件 mtime 只是建出时刻，不随每拍刷新；在用证据看被 touch 的 staging 与输出。
+                seen = 0.0 if entry.name.endswith(_STAGE_SUFFIXES[3]) else info.st_mtime
+                newest[token] = max(newest.get(token, 0.0), seen)
+    except OSError:
+        return 0
+    removed = 0
+    for token, mtime in newest.items():
+        if mtime <= cutoff and _retire_stage_group(target, prefix + token, cutoff):
+            removed += 1
+    return removed
+
+
+# LLM: 锁文件不存在时清扫者自己以 O_CREAT 建出再锁：与并发开拍的同一路径互斥，旧版本漂下的无锁孤儿也能收。
+#   排他锁拿到后再核锁路径 inode 与 staging 年龄（扫描到加锁之间可能刚有一拍用过）；锁文件最后删。
+# 函数用途: 在确认没有任何一拍持有该组时删除整组暂存。
+def _retire_stage_group(target: Path, stem: str, cutoff: float) -> bool:
+    lock = target.with_name(stem + _STAGE_SUFFIXES[3])
+    staging = target.with_name(stem + _STAGE_SUFFIXES[0])
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held, current = os.fstat(fd), os.stat(lock, follow_symlinks=False)
+            if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                return False
+            if staging.stat(follow_symlinks=False).st_mtime > cutoff:
+                return False
+        except FileNotFoundError:
+            pass  # staging 已不在：输出/日志不可能再被续写
+        except OSError:
+            return False
+        for suffix in _STAGE_SUFFIXES:
+            _discard(target.with_name(stem + suffix))
+        return True
+    finally:
+        os.close(fd)
+
+
+# LLM: 本拍对 .stage.lock 持共享锁直到拍末，清扫者因此删不掉正在用的组；续拍不建 staging，staging 已被删时
+#   返回 None 让调用方按原"暂存缺失"重扫，绝不在空库上按旧偏移续扫（那会拼出缺行输出并替换权威索引）。
+#   锁路径若已换 inode（清扫者刚删完），本拍同样按缺失处理。
+# 函数用途: 锁住本拍要用的暂存组并 touch staging 作为在用证据；不可用时返回 None。
+def _hold_stage(lock: Path, staging: Path, *, create: bool) -> int | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        held, current = os.fstat(fd), os.stat(lock, follow_symlinks=False)
+        if (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino):
+            if create:
+                os.close(os.open(staging, os.O_RDWR | os.O_CREAT | nofollow, 0o600))
+            if staging.exists():
+                os.utime(staging)
+                return fd
+            _discard(lock)  # 锁仍是本拍建/持的同一 inode，组已被收掉，顺手不留空锁文件
+    except FileNotFoundError:
+        pass
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
 
 
 class _CompactIndexPageSourceIdentity:
@@ -571,11 +679,41 @@ def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=
                     skipped={'source_generation_changed': 1},
                     deferred_reason='compaction_source_generation_changed_restart_scan')
     if cursor and not staging.exists():
+        # 没有 staging 的输出永远续不上，一并删掉，不再漂在索引目录。
+        _discard(output)
         return dict(cursor={}, complete=False, items=0, bytes=0,
                     deferred_reason='compaction_staging_missing_restart_scan')
-    # 暂存只持派生行，0600；数据库连接和源句柄每拍关闭。
-    fd = os.open(staging, os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(fd)
+    fresh = token != cursor.get('token')
+    if fresh:
+        # 新 token 开扫前顺带清掉同一索引旁已被遗弃的暂存组（有锁与年龄双门，见 _sweep_stale_stages）。
+        _sweep_stale_stages(target, keep_token=token)
+    # 暂存只持派生行，0600；数据库连接和源句柄每拍关闭。续拍不再新建 staging，被删/被换即按缺失重扫。
+    stem = '.' + target.name + '.' + token
+    held = _hold_stage(target.with_name(stem + _STAGE_SUFFIXES[3]), staging, create=fresh)
+    if held is None:
+        _discard(output)
+        return dict(cursor={}, complete=False, items=0, bytes=0,
+                    deferred_reason='compaction_staging_missing_restart_scan')
+    abandon = fresh
+    try:
+        result = _compact_index_page_held(target, staging, output, state, receipt, original, budget,
+                                          commit_transition, closing, open_budgeted_sqlite, key_fields_for_index_file)
+        # 回执不再带本 token（完成或本拍放弃）时整组暂存连同锁文件一起收尾。
+        abandon = result['cursor'].get('token') != token
+        return result
+    finally:
+        # 新 token 的首拍没交回回执时调度器不会记住该 token，暂存立刻成为孤儿，必须当场删；
+        #   续拍出错时调度器保留旧游标重试，暂存留给下一拍续用。
+        if abandon:
+            for suffix in _STAGE_SUFFIXES:
+                _discard(target.with_name(stem + suffix))
+        os.close(held)
+
+
+# LLM: compact_index_page 持有 staging 共享锁后的原分拍主体（逐字未改语义）：扫描、写出与提交三阶段。
+# 函数用途: 在已锁定的暂存上推进一拍分拍压缩并返回回执。
+def _compact_index_page_held(target, staging, output, state, receipt, original, budget, commit_transition,
+                             closing, open_budgeted_sqlite, key_fields_for_index_file):
     with closing(open_budgeted_sqlite(staging)) as conn:
         conn.execute('PRAGMA journal_mode=DELETE')
         conn.execute('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, offset INTEGER NOT NULL, raw BLOB NOT NULL)')

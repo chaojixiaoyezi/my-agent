@@ -24,7 +24,7 @@ from ..agent_core.model.call_runtime import (
     record_model_provider_attempt,
     request_budget_supported_backend,
 )
-from ..agent_core.model.llm_metrics import record_llm_call
+from ..agent_core.model.llm_metrics import is_pre_send_rejection, record_llm_call
 from ..backends import ModelResponse, ProviderRequestOptions
 from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_headers import provider_runtime_scope, provider_transport_scope
@@ -212,7 +212,8 @@ def _record_auxiliary_failure(ledger: object, call: _AuxiliaryFailureCall) -> No
     except Exception:  # noqa: BLE001 - 记账失败不能顶掉原始异常
         pass
     try:
-        record_llm_call(label, time.monotonic() - started_at, None, ok=False)
+        # 发送前的本地拒绝（共享退避未放行、预算拒绝等）不冒充上游错误，单列 not_sent（与主调用同口径）。
+        record_llm_call(label, time.monotonic() - started_at, None, ok=False, not_sent=is_pre_send_rejection(exc))
     except Exception:
         pass
 
@@ -570,7 +571,27 @@ def _compact_reasoning_update_effort(request: AuxiliaryModelCallRequest, backend
 # 函数用途: 复用主对话前缀的压缩请求保留线程级思考分区（降档只走尾部更新项）；不带前缀的压缩请求按配置请求级降档。
 def _compact_reasoning_options(request: AuxiliaryModelCallRequest, backend: object) -> tuple[bool, str]:
     baseline = _compact_baseline_reasoning(request, backend)
-    return _prefix_free_downshift(request, backend, baseline) or baseline
+    return (_toggle_compact_thinking_off(request, backend, baseline)
+            or _prefix_free_downshift(request, backend, baseline) or baseline)
+
+
+# LLM: 只能整体开/关思考的模型（chat_template 控制方式，即 vLLM/SGLang 的 chat_template_kwargs.enable_thinking）
+#   没有强度档位，压缩降档目标只能落到关闭思考。该开关只改生成提示尾部，前缀缓存按 token 复用，复用主对话前缀的
+#   压缩请求也不换缓存分区，所以两种压缩形态都关。2026-11-27 60 路压测：Qwen3 默认思考，摘要被整段写进思考、
+#   正文为空（27 次 EMPTY），整轮 COMPACT_ATTEMPT_BUDGET_EXHAUSTED。memory_compact_reasoning_level 留空/auto/off
+#   时沿用会话档位（与其它控制方式同一口径）；会话已关闭思考保持关闭。
+# 函数用途: 给聊天模板开关类模型的压缩请求关闭思考；不适用时返回 None，交给原有降档规则。
+def _toggle_compact_thinking_off(request: AuxiliaryModelCallRequest, backend: object,
+                                 baseline: tuple[bool, str]) -> tuple[bool, str] | None:
+    if baseline[0] or not _is_compact_purpose(request.purpose):
+        return None
+    if str(getattr(backend, "reasoning_control", "none") or "none") != "chat_template":
+        return None
+    from ..backends.reasoning_control import compact_reasoning_target
+
+    configured = getattr(getattr(request.agent, "config", None), "memory_compact_reasoning_level", "low")
+    target, _reason = compact_reasoning_target(backend, configured, compact_summary_output_reserve_tokens(request.agent))
+    return (True, "") if target == "off" else None
 
 
 # LLM: 只有不带工具 + tool_choice=none 的压缩请求结构上不复用主对话前缀（DeepSeek 实测 none 不渲染工具），降档不会让热缓存失效；
@@ -618,7 +639,9 @@ def _compact_baseline_reasoning(request: AuxiliaryModelCallRequest, backend: obj
 def _compact_downshift_reason(request: AuxiliaryModelCallRequest, backend: object) -> str:
     if not _is_compact_purpose(request.purpose):
         return ""
-    if _prefix_free_downshift(request, backend, _compact_baseline_reasoning(request, backend)) is not None:
+    baseline = _compact_baseline_reasoning(request, backend)
+    if (_toggle_compact_thinking_off(request, backend, baseline) is not None
+            or _prefix_free_downshift(request, backend, baseline) is not None):
         return ""
     from ..backends.reasoning_control import compact_reasoning_target
 
@@ -724,7 +747,9 @@ def _record_auxiliary_cost(
         )
 
         model = model_name(request.agent)
-        record_llm_cost(model, response)
+        # 自托管/本机端点上的未定价模型不记保守兜底美元（与主调用同口径，见 model_pricing.self_hosted_unpriced）。
+        api_base = str(getattr(getattr(request.agent, "backend", None), "api_base", "") or "")
+        record_llm_cost(model, response, api_base=api_base)
         config = getattr(request.agent, "config", None)
         record_run_cost(
             str(getattr(config, "my_agent_owner_id", "") or ""),
@@ -732,6 +757,7 @@ def _record_auxiliary_cost(
             model,
             response,
             ledger=cost_ledger_for_agent(request.agent),
+            api_base=api_base,
         )
     except Exception:
         pass

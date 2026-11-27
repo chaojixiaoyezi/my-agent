@@ -200,7 +200,7 @@ def default_registry() -> MetricsRegistry:
 def record_cost_accounting_issue(
     reason: Literal[
         "partial_pricing", "record_error", "write_error", "batch_capacity", "writer_start_failed",
-        "owner_missing", "runtime_path_missing",
+        "owner_missing", "runtime_path_missing", "self_hosted_unpriced",
     ],
     amount: int = 1,
 ) -> None:

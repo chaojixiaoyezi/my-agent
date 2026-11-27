@@ -111,7 +111,7 @@ _PARAMETERS = {
     "profile": (
         "add/save_model 必填。add 填 model_name/model_backend/api_base/api_key/model_context_window_tokens（可选 capability、temperature、top_p）；"
         "save_model 填 model_name/model_backend/model_context_window_tokens（provider_id 可放这里或顶层）。"
-        "可选 reasoning_control 声明思考控制方式：auto/effort/budget/none，决定智能程度（/effort）怎样发送。"
+        "可选 reasoning_control 声明思考控制方式：auto/effort/budget/chat_template/none，决定智能程度（/effort）怎样发送。"
         "可选 structured_output 声明结构化输出方式：auto/native/json_object（json_object 只适用于 OpenAI 兼容接口），"
         "决定记忆整理等后台结构化调用用哪种输出格式。"
     ),
@@ -194,7 +194,7 @@ _PROFILE_SCHEMA = {
         "reasoning_control": {
             "type": "string",
             "enum": list(REASONING_CONTROLS),
-            "description": "思考控制发送方式（auto/effort/budget/none，默认 auto）。",
+            "description": "思考控制发送方式（auto/effort/budget/chat_template/none，默认 auto）。",
         },
         # 结构化输出方式；取值与 backends/structured_output_mode.STRUCTURED_OUTPUT_MODES 一致，缺省 auto。
         "structured_output": {

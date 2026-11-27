@@ -241,8 +241,10 @@ def test_frozen_calibration_hydrates_durable_observation_only_for_current_genera
 # transcript 接受门（会话历史压缩）
 # ---------------------------------------------------------------------------
 
-# _transcript_case：窗口 10_000、输出上限 4_000、触发 90%，输入上限 = min(9_000, 6_000) = 6_000，恢复目标 6_000。
-_TRANSCRIPT_CEILING = 6_000
+# _transcript_case：窗口 10_000、输出上限 4_000、触发 90%，物理输入上限 = 10_000 − 4_000 = 6_000。
+# 2026-11-27 起触发线不高于物理上限内的续发线（上限 × 92% = 5_520），接受门即触发线：
+# 输入门 = min(9_000, 5_520) = 5_520（候选须严格低于它，提交后的下一次预检才不会立刻再压一次）。
+_TRANSCRIPT_CEILING = 5_520
 
 
 # LLM: 只提供受控完整请求计量，不替换校准或接受门；候选与压缩前由结构化is_candidate区分。
@@ -272,18 +274,18 @@ def test_transcript_gate_accepts_candidate_under_calibrated_ceiling(tmp_path, mo
     events = []
     result = prepare_conversation_context(agent, store, thread, options=ConversationCompactOptions(
         current_prompt="继续完整任务", progress_callback=events.append,
-        request_projector=_transcript_projector(8_000), calibration=_calibration(), trigger_source="preflight",
+        request_projector=_transcript_projector(7_800), calibration=_calibration(), trigger_source="preflight",
     ))
-    # 原始候选 8_000 ≥ 上限 6_000，但按观测折算为 5_600 < 6_000：接受，并按校准值记账。
-    assert result.compacted and result.projected_tokens == 5_600
-    assert result.request_projection.projected_tokens == 8_000  # 纯投影保留原始计量，不被校准改写。
+    # 原始候选 7_800 ≥ 输入门 5_520，但按观测折算为 5_460 < 5_520：接受，并按校准值记账。
+    assert result.compacted and result.projected_tokens == 5_460
+    assert result.request_projection.projected_tokens == 7_800  # 纯投影保留原始计量，不被校准改写。
     checkpoint, = committed_compact_checkpoint_chain(agent, result.thread)
     assert checkpoint["projected_tokens_before"] == 9_000  # 12_000 沿预检追加口径：7_000 + 2_000。
-    assert checkpoint["projected_tokens_after"] == 5_600
+    assert checkpoint["projected_tokens_after"] == 5_460
     started = _phase(events, "started")
     assert started["before_tokens"] == 9_000 and started["trigger_source"] == "preflight"
     assert normalize_conversation_compact_progress(started)["trigger_source"] == "preflight"
-    assert _phase(events, "completed")["after_tokens"] == 5_600
+    assert _phase(events, "completed")["after_tokens"] == 5_460
     assert store.threads.load(thread.thread_id).compact_generation == 1
 
 
@@ -308,9 +310,9 @@ def test_transcript_gate_keeps_raw_measurement_without_calibration(tmp_path, mon
 # LLM: 候选必须严格小于真实输入上限，输出预留仍生效，拒绝后代数不前进。
 # 函数用途: 验证会话候选校准后到线或越线仍不能提交。
 @pytest.mark.parametrize("candidate_raw,calibrated", [
-    (8_570, 5_999),
-    (8_571, 6_000),  # 折算后恰好等于输入上限：仍拒绝。
-    (10_000, 7_000),  # 折算后低于触发线 9_000 但超过“窗口 − 输出预留”：输出预留照旧生效。
+    (7_884, 5_519),
+    (7_885, 5_520),  # 折算后恰好等于输入门：仍拒绝。
+    (10_000, 7_000),  # 折算后低于配置触发线 9_000 但超过“窗口 − 输出预留”：输出预留照旧生效。
 ])
 def test_transcript_gate_rejects_calibrated_candidate_at_or_over_ceiling(
     tmp_path, monkeypatch, candidate_raw, calibrated,
@@ -374,10 +376,11 @@ def test_active_turn_gate_accepts_candidate_under_calibrated_ceiling(carried_cas
     # 上限 9_000（触发线）：候选比观测请求大，沿追加口径 7_000 + (raw − 10_000)。
     (0, 11_999, 8_999),
     (0, 12_000, 9_000),  # 折算后恰好等于触发线上限：拒绝。
-    # 输出预留把上限压到 3_000：候选比观测请求小，按比例折算 ceil(raw × 0.7)。
-    (7_000, 4_284, 2_999),
-    (7_000, 4_285, 3_000),  # 折算后恰好等于上限仍拒绝。
-    (7_000, 4_286, 3_001),
+    # 输出预留把物理上限压到 3_000，触发线（即接受门）收紧到续发线 3_000 × 92% = 2_760：
+    #   候选比观测请求小，按比例折算 ceil(raw × 0.7)。
+    (7_000, 3_941, 2_759),
+    (7_000, 3_942, 2_760),  # 折算后恰好等于输入门仍拒绝。
+    (7_000, 3_943, 2_761),
 ])
 def test_active_turn_gate_rejects_at_ceiling_and_keeps_output_reserve(
     carried_case, output_cap, candidate_raw, calibrated,
@@ -389,7 +392,7 @@ def test_active_turn_gate_rejects_at_ceiling_and_keeps_output_reserve(
             max_tokens=output_cap, context_window_tokens=10_000,
         ))
     project = lambda *_: ConversationCompactProjection(candidate_raw, object())  # noqa: E731
-    if calibrated < (3_000 if output_cap else 9_000):
+    if calibrated < (2_760 if output_cap else 9_000):
         result = active_turn_tests._compact(case, request_projector=project, calibration=_calibration())
         assert result.compacted and result.projected_tokens_after == calibrated
         return
@@ -397,7 +400,7 @@ def test_active_turn_gate_rejects_at_ceiling_and_keeps_output_reserve(
         active_turn_tests._compact(case, request_projector=project, calibration=_calibration())
     assert error.value.code == "COMPACT_CANDIDATE_TOO_LARGE"
     assert error.value.capacity.candidate_tokens == calibrated
-    assert error.value.capacity.input_ceiling_tokens == (3_000 if output_cap else 9_000)
+    assert error.value.capacity.input_ceiling_tokens == (2_760 if output_cap else 9_000)
     active_turn_tests._assert_uncommitted(case)
 
 

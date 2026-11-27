@@ -406,9 +406,11 @@ def _record_run_cost(request: ModelGenerateParams, response: object) -> None:
     config = getattr(request.agent, "config", None)
     owner = str(getattr(config, "my_agent_owner_id", "") or "")
     run_id = str(getattr(request.params, "run_id", "") or "")
-    backend_model = getattr(getattr(request.agent, "backend", None), "model_name", "")
+    backend = getattr(request.agent, "backend", None)
+    backend_model = getattr(backend, "model_name", "")
     model = str(backend_model or getattr(config, "model_name", "") or "")
-    record_run_cost(owner, run_id, model, response, ledger=cost_ledger_for_agent(request.agent))
+    record_run_cost(owner, run_id, model, response, ledger=cost_ledger_for_agent(request.agent),
+                    api_base=str(getattr(backend, "api_base", "") or ""))
 
 
 # LLM: 门槛5 重试本身一行都不放宽(fail-closed 资格判定保持原样)；本函数只在重试
@@ -1802,11 +1804,13 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     from ..backends.gateway_helpers import provider_attempt_observer
     from ..llm_scale.hot_path import global_llm_admission_slot
     from ..observability.concurrency_metrics import llm_inflight, owner_model_activity_scope
-    from .model.llm_metrics import record_llm_call, record_llm_cost
+    from .model.llm_metrics import is_pre_send_rejection, record_llm_call, record_llm_cost
 
     start = time.monotonic()
     label = type(backend).__name__
     model = str(getattr(backend, "model_name", "") or "")
+    # 本次调用是否观察到过物理供应商尝试（started/失败/成功等非排队事件）；有过就不能把失败说成"没发出去"。
+    transport_attempted = [False]
 
     # LLM: 排队只有本次请求的展示事实，不能写入供应商物理尝试或失败账；保留原 usage/耗时观察。
     # 函数用途: 将排队直接交给当前 typed sink，真实传输才登记模型调用账。
@@ -1814,6 +1818,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         if event.get("status") == "queued":
             _publish_transport_retry(state.retry_sink, event)
             return
+        transport_attempted[0] = True
         record_model_provider_attempt(state.ledger, state.call_id, event)
         _trace_transport_retry(state, event)
         _publish_transport_retry(state.retry_sink, event)
@@ -1840,13 +1845,16 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
             except ModelCallAbandonedError:
                 # 被放弃的调用根本没有发出请求：不记成一次失败的 LLM 调用，免得 RED 指标失真。
                 raise
-            except Exception:
-                record_llm_call(label, time.monotonic() - start, None, ok=False)
+            except Exception as exc:
+                # 发送前的本地拒绝（共享退避未放行、预算拒绝等）且本次没有任何物理尝试：记 not_sent，不冒充上游错误。
+                not_sent = not transport_attempted[0] and is_pre_send_rejection(exc)
+                record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
                 raise
             finally:
                 llm_inflight(-1)
     record_llm_call(label, time.monotonic() - start, response, ok=True)
-    record_llm_cost(model, response)  # 真实 USD 成本按 model 累计(审计 #19 残余)
+    # 真实 USD 成本按 model 累计(审计 #19 残余)；自部署端点上没配单价的模型不记保守默认价。
+    record_llm_cost(model, response, api_base=str(getattr(backend, "api_base", "") or ""))
     return response
 
 

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from ..backends.provider_headers import validate_headers, validate_session_header
-from ..backends.reasoning_control import normalize_reasoning_control
+from ..backends.reasoning_control import normalize_reasoning_control, protocol_for_backend
 from ..backends.sampling import validate_top_p
 from ..backends.structured_output_mode import JSON_OBJECT_BACKENDS, normalize_structured_output
 
@@ -244,6 +244,7 @@ def validate_model(value: object) -> dict:
 
 # LLM: 思考控制方式只在显式声明且不是 auto 时写键（缺省即 auto，旧记录逐字节不变）；取值与
 #   backends/reasoning_control.REASONING_CONTROLS 一致；决策模型不接受，与它不接受生成采样字段同一口径。
+#   chat_template 只在 OpenAI 兼容 Chat 接口上存在，声明在其它协议上会被拒绝而不是静默无效（同结构化输出 json_object）。
 # 函数用途: 为模型记录生成可选的思考控制方式字段，供 validate_model 合并。
 def _reasoning_control_field(value: dict, capability: str) -> dict:
     raw = value.get("reasoning_control")
@@ -251,9 +252,11 @@ def _reasoning_control_field(value: dict, capability: str) -> dict:
         return {}
     control = normalize_reasoning_control(raw)
     if not control:
-        raise ModelProfileError("思考控制只接受 auto、effort、budget 或 none。")
+        raise ModelProfileError("思考控制只接受 auto、effort、budget、chat_template 或 none。")
     if control != "auto" and capability == "decision":
         raise ModelProfileError("决策模型不使用思考控制，由决策设置管理。")
+    if control == "chat_template" and protocol_for_backend(value.get("model_backend")) != "openai":
+        raise ModelProfileError("聊天模板开关（chat_template）只适用于 OpenAI 兼容 Chat 接口。")
     return {} if control == "auto" else {"reasoning_control": control}
 
 

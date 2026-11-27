@@ -990,6 +990,8 @@ reasoning_control_auto_probe: true
 # 打破"继续展开推理直到上限"的循环：
 # - true：开启（默认）。降档只影响紧邻那一次续跑调用，下一次调用恢复本会话配置的档位，不改会话或用户设置；
 #   供应商不支持调节智能程度、或已是最低档时只如实记录、照常续跑。
+#   同一轮里背靠背第 2 次「只思考截断」（零可见正文、零工具输出就顶到上限）不再续跑，按"输出达到上限"收口，
+#   避免降档无效、或下一次调用恢复原档位后再烧满一次输出上限（2026-11-27 60 路压测 w23/w11）。
 # - false：关闭。续跑完全按原来的提示和档位进行（与改动前行为一致）。
 model_truncation_thinking_downgrade: true
 
@@ -1365,6 +1367,9 @@ gateway_native_stream_max: auto
 gateway_event_hub_ring_events: auto
 # 事件中心开启后的兜底轮询间隔（秒），0~60，覆盖派发、渠道投递和通知长轮询（停泊连接的补查周期）。默认 auto：事件中心开启时取 2 秒；事件中心关闭或无画像时取 0。0 表示保持各循环原有间隔；事件中心关闭时不生效。SSE 的授权复核与心跳等待另封顶 2 秒。漏掉一次唤醒时最多多等这么久。改动需重启 Gateway。
 gateway_event_fallback_poll_seconds: auto
+# SQLite 每个库文件（runtime.db、local.db、运行索引等）普通车道的连接上限，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值24；派生 clamp(4×CPU, 24, SQLite进程上限/4)，18核为72），范围≥24。
+# 单 owner 高并发时所有回合挤在同一组库上，这个值决定每个库同时能开多少条连接；显式值超过 FD 预算/4（每条连接约占库、-wal、-shm、代次锁共4个FD）时截断，进程级 SQLite 上限照常生效；运行时 SQLite 未含 WAL-reset 修复时保持24；续租/控制车道的保留额度不变；保存后重启Gateway生效。
+sqlite_connections_per_db: auto
 # HTTP socket 阶段超时，单位秒，0.1..300；宿主参数，与请求排队超时分开，重启加载。
 gateway_http_socket_timeout_seconds: 5.0
 # HTTP 请求等待线程名额的超时，单位秒，0.01..300；宿主参数，重启加载。

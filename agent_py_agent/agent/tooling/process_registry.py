@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import errno
 import json
 import logging
 import os
+import random
 import re
 import signal
 import subprocess
@@ -26,6 +28,7 @@ from weakref import WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
 from ..common.json_io import read_json_object
+from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
@@ -493,6 +496,8 @@ class ProcessRegistry:
         self._lock = threading.Lock()
         self._root_locks: WeakValueDictionary[str, Any] = WeakValueDictionary()
         self._pending_reap: list[subprocess.Popen[str]] = []
+        # 后台回收线程所属进程号；0 表示未运行。fork 后子进程里号不相等，按未运行重新拉起。
+        self._reaper_pid = 0
 
     def _resolve_root(self, session_id: str, store_root: str | Path | None) -> str | None:
         if store_root:
@@ -533,6 +538,45 @@ class ProcessRegistry:
                 if len(self._pending_reap) >= 64:
                     raise RuntimeError("managed host reap capacity exhausted")
                 self._pending_reap.append(proc)
+        self._ensure_child_reaper()
+
+    # LLM: 已交接的后台 host 是本进程有意不前台等待的直接子进程；原先只在有人查询该会话或登记新会话时才 poll，
+    #   无人再问的已退出 host 会在网关整个寿命里停成 <defunct>（60-TUI 2026-11-27：两只僵尸存活 1 小时以上）。
+    #   后台回收线程只对本进程持有的 Popen 句柄做非阻塞 poll（WNOHANG，经 Popen 自带 waitpid 锁与其它 wait 串行），
+    #   不发信号、不读写持久记录、不改业务终态；PID 复用仍由出生标识判定，与 _refresh_locked 的终态回收同一语义。
+    #   没有未回收句柄时线程在锁内撤销运行标记后退出，下一次登记再拉起，不会漏掉并发登记。
+    # 函数用途: 确保持有未回收子进程句柄时后台回收线程在运行。
+    def _ensure_child_reaper(self) -> None:
+        with self._lock:
+            if self._reaper_pid == os.getpid():
+                return
+            self._reaper_pid = os.getpid()
+        thread = threading.Thread(target=self._child_reaper_loop, name="process-registry-reaper", daemon=True)
+        try:
+            # 空白 contextvars 上下文启动，不继承调用方的凭据/脱敏绑定。
+            contextvars.Context().run(thread.start)
+        except Exception as error:  # noqa: BLE001 起不来只影响及时回收；下次登记或查询仍会重试与 poll
+            with self._lock:
+                self._reaper_pid = 0
+            _LOGGER.warning("process registry reaper did not start: %s", type(error).__name__)
+
+    # LLM: 每轮锁内复制句柄清单、锁外逐个 poll；轮询间隔沿用子进程晚退出确证的同一间隔并叠加随机错峰。
+    # 函数用途: 回收本进程持有但无人查询的已退出 host 句柄，清单里全部已回收时退出。
+    def _child_reaper_loop(self) -> None:
+        while True:
+            with self._lock:
+                held = [record.process for record in self._processes.values()
+                        if getattr(record, "process", None) is not None]
+                held.extend(self._pending_reap)
+                live = [proc for proc in held if getattr(proc, "returncode", None) is None]
+                if not live:
+                    self._reaper_pid = 0
+                    return
+            for proc in live:
+                with contextlib.suppress(Exception):  # 探不到不等于已退出；下一轮再试
+                    proc.poll()
+            self._drain_pending_reap()
+            time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS * random.uniform(0.5, 1.5))
 
     def retain_child_reap(self, process: subprocess.Popen) -> None:
         """保留本进程的直接子进程句柄；后台核验只回收该句柄，不重发信号。"""
@@ -561,6 +605,7 @@ class ProcessRegistry:
             if process.pid != record.pid:
                 raise ValueError("managed process handle conflict")
             record.process = process
+            self._ensure_child_reaper()
             try:
                 self._prune_finished_locked(store_root)
             except (OSError, RuntimeError, ValueError) as exc:

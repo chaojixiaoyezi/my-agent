@@ -103,6 +103,9 @@ class ToolLoopRepairCounters:
     empty_text_progress_marker: int = 0
     # 本轮累计纠偏次数上限（protocol + truncated_write + truncated_output），交替纠偏达 10 次强制收敛停止
     cumulative_turn_repairs: int = field(default=0, compare=False)
+    # 背靠背「只思考截断」（零可见正文、零工具输出就顶到输出上限）的连续次数；任何别的响应都清零。
+    #   不是累计预算，只用来识别同一轮里连续的无进展失控生成（见 _CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT）。
+    thinking_only_truncation_streak: int = 0
 
 
 # LLM: 截断续跑与"分块写纠偏"是两件事：前者针对最终答复被输出上限截断，后者针对工具参数被截断。
@@ -146,6 +149,13 @@ _THINKING_ONLY_TRUNCATION_RESUME = (
     "不要道歉、不要复述已经写过的内容、不要总结；需要调用工具就直接调用。"
     "本条指令不指定任何具体工具，也不假定上一轮调用了哪个工具。"
 )
+
+# LLM: 2026-11-27 60 路压测：w23/w11 回合末尾连续 3 次只思考截断（每次约 50k token、25–32 分钟），最后仍以
+#   MODEL_RESPONSE_TRUNCATED 收口。降档只管紧邻的下一次调用，第 3 次恢复用户档位后照样失控。背靠背第 2 次只思考
+#   截断说明续跑提示和（可用时的）降档都没让模型产出任何正文或工具，再发一次只会再烧满一次输出上限。
+#   只认结构化事实（长度三件套 + 零可见正文 + 零半截工具），不读思考内容；开关沿用 model_truncation_thinking_downgrade。
+# 常量用途: 连续只思考截断达到这个次数就不再续跑，按既有截断终态收口。
+_CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT = 2
 
 # LLM: 供应商超时续跑与输出截断续跑是两件事：前者针对「本轮模型调用被供应商超时打断、
 #   门槛5 重试救回来了，但模型只回一句承诺就停」，且**本轮确实已执行过工具**（纯问答轮
@@ -301,6 +311,7 @@ def tool_loop_response_decision(
     # 门槛5 探针: 任何一次裁决都消费掉上一枪留下的前导段落登记——登记的生命周期恰好是
     # 「探针那一枪」这一个 model turn。这里不读 response.text 做任何判定。
     probe_rollback = _take_provider_timeout_probe_rollback(request.params)
+    request = _with_thinking_only_streak_reset(request)
     decision = _decided_response(request, probe_rollback)
     if decision.action == "continue" and _native_tool_use_active(request.params):
         record_unexecuted_response_ir(
@@ -996,6 +1007,36 @@ def _record_thinking_downgrade(params: object, *, from_level: str, to_level: str
         trace.append({"from_level": from_level, "to_level": to_level, "outcome": outcome})
 
 
+# 函数用途: 判断一次响应是不是"供应商长度截断 + 只思考"（连续失控计数只认这一种）。
+def _is_thinking_only_length_truncation(response: object) -> bool:
+    return _is_provider_length_truncated(response) and _is_thinking_only_truncation(response)
+
+
+# LLM: 连续计数只认背靠背：本次响应不是只思考的长度截断（有正文、有工具、正常结束或其它错误）就清零，
+#   所以中间隔着真实工具轮或正常答复的两次只思考截断各自照常续跑，不会提前收口。只改这一个计数。
+# 函数用途: 本次响应打断了连续只思考截断时把计数清零，其余计数原样保留。
+def _with_thinking_only_streak_reset(request: ToolLoopResponseDecisionRequest) -> ToolLoopResponseDecisionRequest:
+    counters = request.counters
+    if not getattr(counters, "thinking_only_truncation_streak", 0) or _is_thinking_only_length_truncation(request.response):
+        return request
+    return fast_replace(request, counters=fast_replace(counters, thinking_only_truncation_streak=0))
+
+
+# LLM: 收口复用预算耗尽的同一终态（unfinished / MODEL_RESPONSE_TRUNCATED / tool_loop），网关提示、技术续跑与
+#   turn_end 合同都不变；这里只写一条独立的结构化诊断（不混进降档 trace，那里只记降档决策），让运行诊断能区分
+#   "连续失控提前收口"和"续跑预算用完"。容器不可用时静默跳过。
+# 函数用途: 记录一次"连续只思考截断、停止续跑"的诊断事实。
+def _record_consecutive_thinking_only_stop(request: _NoToolCallsRequest, streak: int) -> None:
+    from ...settings.reasoning_effort import run_reasoning_level
+
+    state = getattr(request.params, "live_archive_state", None)
+    if isinstance(state, dict):
+        state["consecutive_thinking_only_truncation_stop"] = {
+            "streak": streak, "reasoning_level": run_reasoning_level(request.agent, request.params),
+            "truncated_output_repairs": int(getattr(request.counters, "truncated_output_repairs", 0) or 0),
+        }
+
+
 # LLM: 降档比较的输出上限必须与真实出站载荷同源：真实后端把工厂算好的上限（按窗口裁剪、
 #   0 取默认值，见 backends/factory.py 的 effective_max_output_tokens）冻结在实例上，
 #   Anthropic 组包读的就是 backend.max_tokens；决策层不能再用配置原始 max_tokens 重算，
@@ -1050,13 +1091,14 @@ def _downgrade_next_call_reasoning(request: _NoToolCallsRequest) -> ToolLoopRepa
 
     current = run_reasoning_level(request.agent, request.params)
     control = str(getattr(getattr(request.agent, "backend", None), "reasoning_control", "none") or "none")
-    if control not in {"effort", "budget"}:
+    if control not in {"effort", "budget", "chat_template"}:
         _record_thinking_downgrade(request.params, from_level=current, to_level="", outcome="unsupported")
         return request.counters
     if request.counters.truncation_thinking_downgrades >= 1:
         _record_thinking_downgrade(request.params, from_level=current, to_level="", outcome="already_downgraded")
         return request.counters
-    target = downgraded_reasoning_level(current)
+    # 聊天模板开关只能整体开/关思考：降一档只能落到关闭思考（仍只影响紧邻下一次调用）。
+    target = "off" if control == "chat_template" else downgraded_reasoning_level(current)
     if not target:
         _record_thinking_downgrade(request.params, from_level=current, to_level="", outcome="already_lowest")
         return request.counters
@@ -1081,7 +1123,9 @@ def _downgrade_next_call_reasoning(request: _NoToolCallsRequest) -> ToolLoopRepa
 #   续跑 0 次、约 400 秒白花）。这里按既有结构化三件套识别长度截断，先消费同一条有界续跑预算；
 #   其它 runtime 状态（断流、过滤、坏参数等）原样直接 break，不给续跑。
 #   只思考截断（零可见正文）走专门提示并给紧邻下一次调用降一档（开关开时）；正文截断保持原提示。
-# 函数用途: 给"最终答复或仅思考被输出上限截断"的零工具响应补一次轮内续跑；超限或非长度截断返回 None。
+#   开关开时背靠背第 _CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT 次只思考截断不再续跑（与预算耗尽同一终态），
+#   免得降档失效或已恢复原档位的下一次调用再烧满一次输出上限。
+# 函数用途: 给"最终答复或仅思考被输出上限截断"的零工具响应补一次轮内续跑；超限、连续失控或非长度截断返回 None。
 def _truncated_output_resume_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDecision | None:
     if not _is_provider_length_truncated(request.response):
         return None
@@ -1100,12 +1144,17 @@ def _truncated_output_resume_decision(request: _NoToolCallsRequest) -> ToolLoopR
         )
     if request.counters.truncated_output_repairs >= _TRUNCATED_OUTPUT_RESUME_COUNT:
         return None
+    thinking_only = _thinking_downgrade_enabled(request.agent) and _is_thinking_only_truncation(request.response)
+    streak = int(getattr(request.counters, "thinking_only_truncation_streak", 0) or 0) + 1 if thinking_only else 0
+    if streak >= _CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT:
+        _record_consecutive_thinking_only_stop(request, streak)
+        return None
     from ..tool_model_generation import arm_output_limit_resume_segment
 
     arm_output_limit_resume_segment(request.params, request.response)
-    if _thinking_downgrade_enabled(request.agent) and _is_thinking_only_truncation(request.response):
+    if thinking_only:
         request.params.tool_context.append(_THINKING_ONLY_TRUNCATION_RESUME)
-        counters = _downgrade_next_call_reasoning(request)
+        counters = fast_replace(_downgrade_next_call_reasoning(request), thinking_only_truncation_streak=streak)
         return ToolLoopResponseDecision("continue", None, [], _inc_truncated_output(counters))
     request.params.tool_context.append(_TRUNCATED_OUTPUT_RESUME)
     return ToolLoopResponseDecision("continue", None, [], _inc_truncated_output(request.counters))

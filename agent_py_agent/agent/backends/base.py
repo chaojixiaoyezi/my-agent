@@ -84,7 +84,7 @@ class BackendOptions:
     session_header: str = ""
     input_media_max_bytes: int = 16 * 1024 * 1024
     top_p: float | None = None
-    # 已解析的思考控制方式（effort/budget/none，见 reasoning_control.py）；随 profile 冻结，档位按请求传入。
+    # 已解析的思考控制方式（effort/budget/chat_template/none，见 reasoning_control.py）；随 profile 冻结，档位按请求传入。
     reasoning_control: str = "none"
     # 与effort独立的模型能力；auto只取已核端点/模型事实，optional保持原行为。
     thinking_requirement: str = "auto"

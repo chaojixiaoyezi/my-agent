@@ -354,6 +354,9 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # S5-2/D-6：事件中心默认 auto（Gateway 内开启，ring 与补查周期由其它键派生）；显式 0 关闭。数值范围由构造、归一与登记表共享。
     gateway_event_hub_ring_events: int = field(default=CAPACITY_AUTO, metadata={"bounds": (0, 65536), "clamp": True})
     gateway_event_fallback_poll_seconds: float = field(default=CAPACITY_AUTO, metadata={"bounds": (0.0, 60.0), "clamp": True})
+    # 60TUI-W1：SQLite 每个库文件普通车道的连接上限（§2.2 容量键）：auto 取 max(24, 派生 clamp(4×C, 24, 进程上限÷4))，
+    #   显式值优先、只受 FD 预算截断；不低于常数下限 24（账本的现值下限），只在 Gateway 启动时交给连接账本。
+    sqlite_connections_per_db: int = field(default=CAPACITY_AUTO, metadata={"bounds": (24, None), "unit": "条连接", "model_read_only": True})
     gateway_http_socket_timeout_seconds: float = field(default=5.0, metadata={"bounds": (0.1, 300.0), "model_read_only": True})
     gateway_http_queue_timeout_seconds: float = field(default=2.0, metadata={"bounds": (0.01, 300.0), "model_read_only": True})
     gateway_http_birth_gate_timeout_seconds: float = field(default=1.0, metadata={"bounds": (0.01, 30.0), "model_read_only": True})
@@ -793,7 +796,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     top_p: float | None = field(default=None, metadata={"host_only": True, "model_projection": True})
     # 智能程度（推理强度）全局默认档位 auto/off/low/medium/high/xhigh/max/ultra；会话 /effort 与子代理 effort 可覆盖。
     model_reasoning_effort: str = "auto"
-    # 当前模型的思考控制方式 auto/effort/budget/none，通常由 /model 档案带入；auto 只对已核对供应商给默认，其余不发参数。
+    # 当前模型的思考控制方式 auto/effort/budget/chat_template/none，通常由 /model 档案带入；auto 只对已核对供应商给默认，其余不发参数。
     model_reasoning_control: str = field(default="auto", metadata={"host_only": True, "model_projection": True})
     # 当前模型声明的服务商思考档位（如 low/medium/high/xhigh/max/ultra），通常由 /model 档案带入；
     # effort 协议只发声明内的值，留空表示未声明（Responses 沿通用 low/medium/high，Chat/Messages 沿原四档）。

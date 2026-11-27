@@ -84,8 +84,10 @@ def sqlite_capacity_limits() -> dict[str, object]:
 # LLM: 只在 Gateway 启动、容量画像就绪之后调用一次；派生值低于常数时常数胜出，生效值永不低于今天。
 #   SQLite 未含 WAL-reset 修复时，连接与缓存上限保持常数（总方案 §2.4-1：S0-1 先于任何提高每库连接数的改动），
 #   原因写入 reasons；FD 预留与该缺陷无关，照常取派生值（画像已按 FD 预算截断）。
-# 函数用途: 按容量画像派生值设置本进程生效的 SQLite 上限，返回生效值。
-def apply_sqlite_capacity_profile(derived: dict, *, wal_reset_fixed: bool) -> dict[str, object]:
+#   60TUI-W1：per_db 是配置键 sqlite_connections_per_db 解析后的生效值（auto 已取 max(现值, 派生值)、显式值已按 FD
+#   预算截断）；给出时取代派生的每库上限，每库缓存沿派生同一口径取其 1/4。WAL-reset 未修复时同样不生效。
+# 函数用途: 按容量画像派生值（及运维配置的每库上限）设置本进程生效的 SQLite 上限，返回生效值。
+def apply_sqlite_capacity_profile(derived: dict, *, wal_reset_fixed: bool, per_db: int | None = None) -> dict[str, object]:
     global _APPLIED_LIMITS
 
     def value(name):
@@ -94,6 +96,8 @@ def apply_sqlite_capacity_profile(derived: dict, *, wal_reset_fixed: bool) -> di
 
     connections = {"per_db": value("sqlite_db_max"), "per_process": value("sqlite_process_max"),
                    "cache_per_db": value("sqlite_db_cache"), "cache_per_process": value("sqlite_process_cache")}
+    if type(per_db) is int and per_db > 0:
+        connections.update(per_db=per_db, cache_per_db=max(1, per_db // 4))
     _APPLIED_LIMITS = _AppliedSqliteLimits(
         **(connections if wal_reset_fixed else {}), fd_reserve=value("fd_reserve"), source="capacity_profile",
         reasons=() if wal_reset_fixed else ("sqlite_wal_reset_affected",))

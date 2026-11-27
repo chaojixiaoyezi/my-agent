@@ -403,6 +403,20 @@ def sqlite_connection_reuse() -> Iterator[None]:
         yield
 
 
+# LLM: 60TUI-W1：只读本线程 Context 与作用域所有权，不建作用域、不碰连接；复制来的他线程作用域不算自有（同 _scope_owned）。
+# 函数用途: 判断当前线程是否已持有仍有效的自有连接作用域（有则借用并入原缓存项，不必另找停放连接）。
+def owns_connection_scope() -> bool:
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    return scope is not None and _scope_owned(scope)
+
+
+# LLM: 60TUI-W1：_SHAREABLE_OPEN 只在 _shared_connector 调用开启方工厂期间置位、只指一条路径；运行库工厂据此决定这次物理
+#   打开是否用可跟踪游标并允许异线程独占借用（与 connect_projection_sqlite 的 shareable 判定同口径）。
+# 函数用途: 判断此刻是否正在以可停放方式打开该库。
+def shareable_open_requested(path) -> bool:
+    return _SHAREABLE_OPEN.get() == Path(os.path.abspath(path))
+
+
 # LLM: 未启用、容量满、同库在用或跨线程均由原工厂开关连接；不自动提交业务事务。
 # 函数用途: 管理不能缓存的单次短连接。
 @contextmanager

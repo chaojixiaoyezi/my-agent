@@ -356,10 +356,11 @@ def _patch_loop(monkeypatch, agent) -> list[object]:
     return executed
 
 
-# LLM: 端到端主剧本：连续两次"只思考 + 截断"后按原终态收口；第二次调用降一档、第三次恢复，
-#   且续跑绝不进入工具执行路径。断言只读结构化事实与真实出站档位。
-# 函数用途: 验证真工具循环里的降档-恢复全链路。
-def test_loop_downgrades_second_call_then_recovers(monkeypatch) -> None:
+# LLM: 端到端主剧本：第 1 次"只思考 + 截断"后续跑并给第 2 次调用降一档；第 2 次仍是背靠背的只思考截断时
+#   （2026-11-27 60 路压测 w23/w11 的失控形态）不再发第 3 次（它会恢复用户档位、再烧满一次输出上限），
+#   按原终态收口，且续跑绝不进入工具执行路径。降档后恢复用户档位的链路见 test_60tui_output_runaway_guard。
+# 函数用途: 验证真工具循环里的降档续跑与背靠背只思考截断的提前收口。
+def test_loop_downgrades_second_call_then_stops_back_to_back_runaway(monkeypatch) -> None:
     from agent_py_agent.agent.agent_core import _tool_loop_service
 
     backend = _ThinkingTruncationBackend()
@@ -370,16 +371,15 @@ def test_loop_downgrades_second_call_then_recovers(monkeypatch) -> None:
 
     loop_result = _tool_loop_service.execute_tool_loop(agent, params)
 
-    assert backend.calls == 3, "两次续跑预算：第 3 次按原终态收口"
-    assert backend.seen_efforts == ["max", "high", "max"], (
-        "第 1 次用用户档位；第 2 次续跑降一档 high；第 3 次恢复用户档位"
-    )
+    assert backend.calls == 2, "背靠背第 2 次只思考截断即收口，不发第 3 次"
+    assert backend.seen_efforts == ["max", "high"], "第 1 次用用户档位；第 2 次续跑降一档 high"
     assert executed == [], "续跑绝不进入工具执行路径"
     trace = params.live_archive_state["truncation_thinking_downgrade_trace"]
-    assert [row["outcome"] for row in trace] == ["downgraded", "already_downgraded"]
+    assert [row["outcome"] for row in trace] == ["downgraded"]
+    assert params.live_archive_state["consecutive_thinking_only_truncation_stop"]["streak"] == 2
     assert loop_result.final_response.runtime_status == "unfinished"
     assert loop_result.final_response.runtime_reason == "MODEL_RESPONSE_TRUNCATED"
-    assert len(prompts.built) == 3
+    assert len(prompts.built) == 2
     assert "先用一个工具动作或简短答复推进" in prompts.built[1]
 
 

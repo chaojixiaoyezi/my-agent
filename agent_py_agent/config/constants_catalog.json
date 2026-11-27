@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1955,
+  "count": 1959,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -404,6 +404,14 @@
       "description": "每个 owner 最多留这么多个分词身份（按最近观测保留），文件永远很小。"
     },
     {
+      "name": "COMPACT_CONTINUATION_FIT_PERCENT",
+      "file": "agent_py_agent/agent/agent_core/model/context_pressure.py",
+      "value": 92,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "压缩或续发后输入须不超过物理输入上限的这个百分比，才算\"本轮续发装得下\"（给下一次工具结果与估算误差留余量）。"
+    },
+    {
       "name": "_CONTEXT_MEMO_KEY_MAX_BYTES",
       "file": "agent_py_agent/agent/agent_core/model/context_pressure.py",
       "value": 262144,
@@ -804,6 +812,14 @@
       "description": "进程内 runner 心跳池的工位上限（个）：每拍只做短 store 读写，慢 store 各占一个工位，池按需长到此数后排队。"
     },
     {
+      "name": "_RUNNER_STOP_DEFERRED_LOG_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/agent_core/runner/session_pool.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "推迟是下一拍会自然重试的暂态，期间只计数，下一条告警带上合并的次数，不再每拍每个 runner 打一整段 traceback。"
+    },
+    {
       "name": "_RUNNER_SESSION_HEARTBEAT_SECONDS",
       "file": "agent_py_agent/agent/agent_core/runner/worker.py",
       "value": 5.0,
@@ -1122,6 +1138,14 @@
       "unit": "个",
       "category": "重试",
       "description": "自然语言回复生成的最大尝试次数。"
+    },
+    {
+      "name": "_CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT",
+      "file": "agent_py_agent/agent/agent_core/tool_loop/response_decision.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "常量用途: 连续只思考截断达到这个次数就不再续跑，按既有截断终态收口。"
     },
     {
       "name": "_INVALID_ARGUMENT_REPAIR_COUNT",
@@ -11426,6 +11450,14 @@
       "unit": "个",
       "category": "重试",
       "description": ": K.6：投递重试上限，超限进 dead-letter（完整证据保留，可人工重放）。"
+    },
+    {
+      "name": "SETTLE_ADMISSION_RETRY_BUDGET_SECONDS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 5.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "到期仍按原规则记 UNKNOWN。2026-11-27 60 路压测：runtime.db 单库连接满载，已完成的写入在结算时被拒而记成未知。"
     },
     {
       "name": "SQLITE_PARKED_PER_DB_COUNT",

@@ -73,11 +73,13 @@ AUTO_CAPACITY_KEYS: dict[str, tuple[str, int | float, str | None]] = {
     "gateway_user_inflight_limit": ("user_inflight", 128, None),
     "gateway_inbox_global_pending_limit": ("inbox_global_pending", 128, None),
     "owner_agent_pool_max_agents": ("owner_pool_max", 128, None),
+    # 60TUI-W1：SQLite 每库普通车道连接上限；现值下限 = sqlite_pool.SQLITE_CONNECTIONS_PER_DB_COUNT，物理上限按连接折算的 FD 预算。
+    "sqlite_connections_per_db": ("sqlite_db_max", 24, "sqlite_fd_budget"),
     "gateway_event_hub_ring_events": ("", 0, None),
     "gateway_event_fallback_poll_seconds": ("", 0.0, None),
 }
 # 记入 /status first_saturated 的物理上界。
-_PHYSICAL_REASONS = frozenset({"fd_budget", "somaxconn"})
+_PHYSICAL_REASONS = frozenset({"fd_budget", "somaxconn", "sqlite_fd_budget"})
 
 
 def _clamp(value: int, low: int, high: int) -> tuple[int, str]:
@@ -259,7 +261,11 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
     reserve = put("fd_reserve", *_clamp(nofile // 64, 256, min(4096, nofile // 4)))
     budget = max(1, nofile - reserve)
     process_cap = put("sqlite_process_max", *_clamp(16 * cpus, 128, budget // 8))
-    db_cap = put("sqlite_db_max", *_clamp(2 * cpus, 24, max(1, process_cap // 4)))
+    # 60TUI-W1：单库上限 = clamp(4×C, 24, 进程上限 ÷ 4)（原 2×C，18C 为 36）。单 owner 高并发时全部回合落在同一组
+    #   3～4 个热库（runtime.db、local.db、运行索引、容量库）上，2×C 在进程上限（18C 为 288）远未用满时就把每库准入打满；
+    #   封顶进程上限的 1/4 让一个 owner 的热库合计至多用满进程上限。进程上限已按 FD 预算 ÷ 8 截断、每连接约 4 个 FD，
+    #   所以单库至多占 FD 预算的 1/8；运维可用 sqlite_connections_per_db 显式覆盖，显式值另受 FD 预算截断。
+    db_cap = put("sqlite_db_max", *_clamp(4 * cpus, 24, max(1, process_cap // 4)))
     put("sqlite_db_cache", max(1, db_cap // 4))
     put("sqlite_process_cache", max(1, process_cap // 2))
     put("http_request_workers", *_clamp(4 * cpus, 32, 512))
@@ -400,7 +406,14 @@ def _physical_cap(kind: str | None, profile: dict | None) -> int | None:
         return int(value) if type(value) is int and value > 0 else None
     usable = (inputs.get("nofile") or {}).get("usable") or 256
     reserve = ((profile.get("derived") or {}).get("fd_reserve") or {}).get("value") or 0
-    return max(1, int(usable) - int(reserve))
+    budget = max(1, int(usable) - int(reserve))
+    if kind == "sqlite_fd_budget":
+        # 60TUI-W1：连接数口径的 FD 预算——每条受管 SQLite 连接约占 4 个 FD（库、-wal、-shm、代次锁侧车），
+        #   单库连接上限不得超过 FD 预算能容纳的连接数；进程级 SQLite 上限另在账本里同时生效。
+        from ..io.sqlite_pool import SQLITE_FDS_PER_CONNECTION_COUNT
+
+        return max(1, budget // SQLITE_FDS_PER_CONNECTION_COUNT)
+    return budget
 
 
 # LLM: 事件中心两项由同一配置中已解析的键派生（D-6）：ring 跟每主题订阅者上限（gateway_user_inflight_limit）同量级，

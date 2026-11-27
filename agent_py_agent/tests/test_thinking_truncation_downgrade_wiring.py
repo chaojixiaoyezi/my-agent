@@ -120,9 +120,10 @@ def _real_loop(monkeypatch, protocol: str = "openai_compatible", *, options: dic
 
 # ---------------------------------------------------------------- 1. 真实组包：降档-恢复全链路
 
-# LLM: 三种协议 + 两档起点的真实组包回归：第 1 枪用户档位、第 2 枪续跑降一档、第 3 枪恢复；
-#   断言的是真实出站字段（Chat 的 reasoning_effort / Responses 的 reasoning.effort /
-#   Anthropic 的 budget_tokens 或 output_config.effort）。这组用例也是生产接线变异的抓取者。
+# LLM: 三种协议 + 两档起点的真实组包回归：第 1 枪只思考截断用用户档位、第 2 枪续跑降一档（这枪有可见正文的
+#   截断，打断背靠背只思考计数）、第 3 枪恢复用户档位后预算耗尽按原终态收口；断言的是真实出站字段（Chat 的
+#   reasoning_effort / Responses 的 reasoning.effort / Anthropic 的 budget_tokens 或 output_config.effort）。
+#   这组用例也是生产接线变异的抓取者。全是只思考截断时第 2 枪即收口，见 test_60tui_output_runaway_guard。
 # 函数用途: 验证真实后端组包下续跑降档、下一次恢复用户档位。
 @pytest.mark.parametrize("protocol,case", [
     ("openai_compatible", ("effort", "max", ["max", "high", "max"])),
@@ -132,8 +133,13 @@ def _real_loop(monkeypatch, protocol: str = "openai_compatible", *, options: dic
 ])
 def test_real_backend_loop_payload_downgrade_restore(monkeypatch, protocol, case) -> None:
     control, level, expected = case
+    script = [
+        _provider_reply(protocol, truncated=True),
+        _provider_reply(protocol, truncated=True, text="partial answer"),
+        _provider_reply(protocol, truncated=True),
+    ]
     agent, params, rows, _ = _real_loop(
-        monkeypatch, protocol, options={"control": control, "level": level},
+        monkeypatch, protocol, options={"control": control, "level": level, "script": script},
     )
     result = loop.execute_tool_loop(agent, params)
 

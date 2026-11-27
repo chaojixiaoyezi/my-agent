@@ -48,7 +48,8 @@ class ModelNotConfiguredError(ProviderConfigurationError):
         self.profile_reason = profile_reason
 
 
-# LLM: ProviderConnectionError 只承载尚未证明可瞬时恢复的 DNS/地址/代理配置失败；typed ECONNREFUSED 已在 transport 边界归 ProviderTransientError。
+# LLM: ProviderConnectionError 只承载尚未证明可瞬时恢复的 DNS/地址/代理配置失败；typed ECONNREFUSED 已在 transport 边界归 ProviderTransientError；
+#   连接/网络路径瞬时状态的 errno（EINVAL、ECONNRESET、EHOSTUNREACH 等，见 gateway_helpers._transient_socket_errno）同样归瞬时。
 # 类用途: 表示需要用户检查模型接口地址、DNS 或代理配置的不可重试连接错误。
 class ProviderConnectionError(ProviderConfigurationError):
     """Model endpoint is unreachable because endpoint/DNS/proxy configuration is invalid."""

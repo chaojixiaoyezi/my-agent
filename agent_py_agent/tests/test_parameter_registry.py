@@ -478,11 +478,12 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
     # 新增宿主线程空闲时限；全部层级、部署名单与运行守卫仍独立核验。
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 166}
+    # 60TUI-W1：新增宿主容量键 sqlite_connections_per_db（deployment，部署专属）。
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 167}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 143
+    assert len(DEPLOYMENT_ONLY_KEYS) == 144
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 412
+    assert len(registry) == 413
     for key in ("gateway_restart_mode", "gateway_restart_fast_timeout_seconds"):
         assert registry[key].tier == "deployment" and not registry[key].user_editable
     for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled", "workflow_auto_dispatch_reviewers"):

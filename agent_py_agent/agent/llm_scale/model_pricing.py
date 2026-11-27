@@ -8,14 +8,21 @@ total_cost_usd。
 
 注:这是 #19 成本闸里能独立落地的核心(表 + cost_usd);把成本累加到 run/tenant 并做 USD 双口径
 预算熔断需接 admission/核心循环,与热路径 metrics 一并留专项。
+
+自部署模型(60-TUI 2026-11-27:Colab vLLM 上的 qwen3.6-35b-a3b 按保守默认累计出 7,433 美元虚假成本):
+没配单价、且端点是自部署/本机地址的模型不按保守默认记 USD(self_hosted_unpriced)。判定只看端点地址事实,
+宁可漏判也不误判:漏判只是沿用保守默认(多算),误判才会把商用模型的花费漏记。配了单价(表/前缀/env/set_pricing)
+的模型永远按单价计,与端点无关;商用或云端点上的未知模型仍按保守默认计并告警。
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import threading
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +86,47 @@ def resolve_price(model: str) -> ModelPrice:
     if should_warn:
         logger.warning("未知模型 '%s' 无配置单价,按保守默认计 USD 成本(不低估)", key)
     return _DEFAULT_PRICE
+
+
+# LLM: 这些主机名后缀只可能指向运营者自己跑的服务，云厂商 API 不会挂在下面：
+#   .localhost(RFC 6761)、.local(mDNS)、.internal(ICANN 私用顶级域)、.home.arpa(RFC 8375) 只在本机/内网解析；
+#   .trycloudflare.com 与 ngrok 系域名是开发者临时隧道，只把运营者本机或 Colab 上的源站暴露出来。
+_SELF_HOSTED_HOST_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".home.arpa",
+    ".trycloudflare.com", ".ngrok.io", ".ngrok.app", ".ngrok-free.app", ".ngrok-free.dev",
+)
+
+
+# LLM: 只解析 URL 主机名，不发网络、不做 DNS；IP 字面量按"是否全球可路由"判（回环/私网/链路本地/CGNAT/ULA 都不是），
+#   不带点的单段主机名只能经本机 hosts 或内网/容器 DNS 解析（如 docker 里的 vllm:8000），也算自部署。解析失败按非自部署。
+# 函数用途: 判断模型端点是否是自部署/本机地址。
+def is_self_hosted_endpoint(api_base: str) -> bool:
+    try:
+        host = (urlsplit(str(api_base or "")).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host == "localhost" or "." not in host or host.endswith(_SELF_HOSTED_HOST_SUFFIXES)
+    mapped = getattr(address, "ipv4_mapped", None)
+    return not (mapped or address).is_global
+
+
+# 函数用途: 判断模型是否有显式单价（精确或最长前缀命中内置表、env 或 set_pricing 覆盖），不含保守默认。
+def has_configured_price(model: str) -> bool:
+    table = _pricing_table()
+    key = (model or "").strip()
+    return bool(key) and (key in table or any(key.startswith(name) for name in table))
+
+
+# LLM: 保守默认价的本意是"商用模型价格未知时不低估"；自部署模型按 token 不产生供应商账单，套保守默认只会制造虚假成本
+#   并误触按成本设的告警。所以只有"没配单价 + 端点是自部署地址"两条同时成立才免计；配了单价永远按单价计。
+# 函数用途: 判断这次调用是否属于自部署端点上没配单价的模型（调用方据此不记保守默认 USD）。
+def self_hosted_unpriced(model: str, api_base: str) -> bool:
+    return bool(api_base) and is_self_hosted_endpoint(api_base) and not has_configured_price(model)
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:

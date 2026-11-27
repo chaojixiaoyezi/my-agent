@@ -499,8 +499,8 @@ def aux_request(monkeypatch):
     # 仅替换遥测出口；生成、准入、预算、取消、调用账本和观察者都走真实实现。
     metrics = {"calls": [], "cost": [], "run_cost": []}
     monkeypatch.setattr(service, "record_llm_call", lambda *a, **kw: metrics["calls"].append(kw["ok"]))
-    monkeypatch.setattr(llm_metrics, "record_llm_cost", lambda model, response: metrics["cost"].append((model, response)))
-    monkeypatch.setattr(llm_metrics, "record_run_cost", lambda *args: metrics["run_cost"].append(args))
+    monkeypatch.setattr(llm_metrics, "record_llm_cost", lambda model, response, **_kw: metrics["cost"].append((model, response)))
+    monkeypatch.setattr(llm_metrics, "record_run_cost", lambda *args, **_kw: metrics["run_cost"].append(args))
     agent = SimpleNamespace(
         backend=_OfflineBackend(),
         config=AgentConfig(enable_tools=False, model_name="offline-model", max_tokens=128, my_agent_owner_id="offline-owner",

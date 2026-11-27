@@ -1903,28 +1903,44 @@ def _provider_transient_requeued_payload(
     now = time.time()
     first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
     episode = provider_retry_episode(fresh)
-    if resume.logical_call_id or resume.episode_generation:
-        identity = (resume.logical_call_id, resume.episode_generation)
-        if not isinstance(identity[0], str) or not identity[0] or len(identity[0]) > 128 or type(identity[1]) is not int or identity[1] <= 0:
-            raise DataCorruptionError("invalid provider retry episode identity")
-        if episode is not None and identity != (episode["logical_call_id"], episode["episode_generation"]):
-            raise DataCorruptionError("original provider retry episode requires success acknowledgement")
-    elif episode is not None:
-        raise DataCorruptionError("provider retry update is missing the active episode identity")
     if type(resume.admission_deferred) is not bool:
-        raise DataCorruptionError("invalid provider retry admission-deferred flag")
+        raise DataCorruptionError("invalid provider retry admission-deferred flag: "
+                                  f"field=admission_deferred type={type(resume.admission_deferred).__name__}")
+    identity = (resume.logical_call_id, resume.episode_generation)
+    if identity[0] or identity[1]:
+        if not isinstance(identity[0], str) or not identity[0] or len(identity[0]) > 128 or type(identity[1]) is not int or identity[1] <= 0:
+            raise DataCorruptionError("invalid provider retry episode identity: "
+                                      + _episode_field_mismatch(identity, None))
+        if episode is not None and identity != (episode["logical_call_id"], episode["episode_generation"]):
+            raise DataCorruptionError("original provider retry episode requires success acknowledgement: "
+                                      + _episode_field_mismatch(identity, episode))
+    elif episode is not None:
+        if not resume.admission_deferred:
+            raise DataCorruptionError("provider retry update is missing the active episode identity: "
+                                      + _episode_field_mismatch(identity, episode))
+        # LLM: 准入延后不改失败期：标记没带身份时原样沿用文件里的活动失败期，不清掉也不换代。
+        identity = (episode["logical_call_id"], episode["episode_generation"])
+    resume_count = max(0, int(resume.resume_count))
     if resume.admission_deferred:
-        if not resume.logical_call_id or resume.resume_count != provider_resume_count(fresh):
-            raise DataCorruptionError("provider admission deferral cannot advance the retry episode")
-        due = max(now, _valid_provider_retry_time(resume.not_before_at))
+        # LLM: 准入延后发生在请求发出之前，从不推进失败期：计数取请求文件当前值（标记里的旧值不覆盖它），
+        #   失败期身份已由上面核对。没有活动失败期是正常形态——上一调用成功后 note_success 已清掉 logical_call_id，
+        #   本次只是被别的请求触发的端点共享退避拦下；2026-11-27 60 路压测 w46 因此被误判为数据损坏而整轮失败。
+        #   放行时刻按共享退避的剩余时长加抖动错开，避免同一退避放行时整批同秒认领（惊群）。
+        resume_count = provider_resume_count(fresh)
+        wait = _valid_provider_retry_time(resume.not_before_at) - now
         deadline_at = deadline_at or 0.0
     else:
         if not first_failed_at:
             first_failed_at = min(now, _valid_provider_retry_time(resume.first_failed_at))
         if deadline_at is None:
             deadline_at = _valid_provider_retry_time(resume.deadline_at)
-        due = max(now + _provider_transient_resume_delay(resume.resume_count),
-                  _valid_provider_retry_time(resume.not_before_at))
+        wait = _provider_transient_resume_delay(resume.resume_count)
+    not_before = _valid_provider_retry_time(resume.not_before_at)
+    base_due = max(now + max(wait, 0.0), not_before)
+    due = max(now + _jittered_delay(wait), not_before)
+    if deadline_at and due >= deadline_at > base_due:
+        # LLM: 抖动只用于错峰，不能把原本赶得上请求期限的续跑推过期限（调用方见 due>=期限即放弃续跑）。
+        due = base_due
     requeued = dict(fresh)
     requeued.update(
         {
@@ -1943,7 +1959,7 @@ def _provider_transient_requeued_payload(
                 ),
                 "cause": "provider_transient_resume",
                 "unplanned_resume_count": _unplanned_resume_count(fresh),
-                "provider_resume_count": max(0, int(resume.resume_count)),
+                "provider_resume_count": resume_count,
                 "provider_first_failed_at": first_failed_at,
                 "provider_retry_deadline_at": deadline_at,
                 "provider_pin_execution": {
@@ -1953,9 +1969,9 @@ def _provider_transient_requeued_payload(
             },
         }
     )
-    if resume.logical_call_id:
+    if identity[0]:
         requeued["active_turn_recovery"].update(
-            provider_logical_call_id=resume.logical_call_id, provider_episode_generation=resume.episode_generation,
+            provider_logical_call_id=identity[0], provider_episode_generation=identity[1],
         )
     if isinstance(fresh.get("route"), dict) and dead_attempt_id:
         requeued["queue_transport_source"] = {
@@ -1984,6 +2000,35 @@ def _provider_transient_requeued_payload(
 # 函数用途: 按已用次数给出下一次续跑的固定退避秒数。
 def _provider_transient_resume_delay(resume_count: int) -> float:
     return 120.0 if max(0, int(resume_count)) > 1 else 30.0
+
+
+# LLM: 抖动沿 concurrency.retry.apply_retry_jitter 的默认比例（只往后加 0~50%，不提前）：同一次断网里同时失败的
+#   几十个回合不再拿到同一放行秒数。2026-11-27 60 路压测：双隧道断开 1 分钟，固定 120 秒退避让 GPU 空转 5.5 分钟后
+#   同秒惊群重新认领。负值或零按立即放行处理。
+# 函数用途: 给一段重排延迟加上错峰抖动。
+def _jittered_delay(delay: float) -> float:
+    from ..concurrency.retry import apply_retry_jitter
+
+    return apply_retry_jitter(delay) if delay > 0 else 0.0
+
+
+# LLM: 只披露结构化身份字段（逻辑调用 ID 与代次），不含请求正文；供数据损坏错误写清是哪一项失配。
+#   episode 为 None 时核对的是标记自身的合法性（文件侧无活动失败期），列出不合法的字段；值截断防止异常长串撑大日志。
+# 函数用途: 描述重排标记与请求文件里活动失败期身份的差异。
+def _episode_field_mismatch(identity: tuple, episode: dict | None) -> str:
+    call_id, generation = identity
+    if episode is None:
+        expected = ("", 0)
+        fields = [name for name, valid in (
+            ("logical_call_id", isinstance(call_id, str) and 0 < len(call_id) <= 128),
+            ("episode_generation", type(generation) is int and generation > 0)) if not valid]
+    else:
+        expected = (episode.get("logical_call_id", ""), episode.get("episode_generation", 0))
+        fields = [name for name, have, want in zip(("logical_call_id", "episode_generation"), identity, expected)
+                  if have != want]
+    return (f"fields={','.join(fields) or 'none'} marker_logical_call_id={repr(call_id)[:140]} "
+            f"marker_episode_generation={repr(generation)[:40]} file_logical_call_id={repr(expected[0])[:140]} "
+            f"file_episode_generation={repr(expected[1])[:40]}")
 
 
 # LLM: 续跑标记只由 recovery 写：身份字段供续跑核对，cause 供排序和提示；unplanned_resume_count 在旧标记基础上

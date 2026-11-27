@@ -47,6 +47,8 @@ from ..tool_request_projection import ToolLoopRequestProjection, compact_request
 from .context_calibration_carry import read_owner_ratio, record_owner_ratio
 from .usage import provider_visible_input_token_usage
 
+# 压缩或续发后输入须不超过物理输入上限的这个百分比，才算"本轮续发装得下"（给下一次工具结果与估算误差留余量）。
+COMPACT_CONTINUATION_FIT_PERCENT = 92
 _PROVIDER_CONTEXT_OBSERVATION_KEY = "_provider_context_observation"
 _PROVIDER_CONTEXT_HYDRATION_KEY = "_provider_context_observation_hydrated_surfaces"
 _PROVIDER_CONTEXT_OBSERVATION_SCHEMA = "provider_context_observation.v3"
@@ -381,7 +383,14 @@ def model_request_input_ceiling(agent: object, context_window_tokens: int, *,
 
 def compact_continuation_fits(input_tokens: int, input_ceiling: int) -> bool:
     """沿用预检的本轮续发余量，保证容量内的恢复请求能通过真实发送前的预检。"""
-    return 0 <= input_tokens <= input_ceiling * 92 // 100 and input_tokens < input_ceiling
+    return (0 <= input_tokens <= input_ceiling * COMPACT_CONTINUATION_FIT_PERCENT // 100
+            and input_tokens < input_ceiling)
+
+
+# LLM: 与 compact_continuation_fits 同一口径的整数上界；压缩触发线夹紧复用它，小窗口不被固定 token 余量压垮。
+# 函数用途: 返回物理输入上限下仍被视为"续发装得下"的最大输入 token 数。
+def compact_continuation_fit_limit(input_ceiling: int) -> int:
+    return min(input_ceiling * COMPACT_CONTINUATION_FIT_PERCENT // 100, input_ceiling - 1)
 
 
 # LLM: 规划失败不是供应商 token 计数证明；无输出余量进入原恢复链，非法配置是单次终止而非重复压缩。

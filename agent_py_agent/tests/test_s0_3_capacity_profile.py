@@ -25,9 +25,11 @@ from agent_py_agent.tests.test_gateway_admission_wait import _paths
 GIB = 1024 ** 3
 
 # 总方案 §2.2 表：macOS 18C/128G（F=245,760）、Linux 32C/128G、Linux 64C/256G（F=262,144）。
+# 60TUI-W1：sqlite_db_max 由 clamp(2×C, 24, 进程上限/4) 改为 clamp(4×C, 24, 进程上限/4)（单 owner 高并发实测 36 被打满），
+#   sqlite_db_cache 仍是其 1/4；进程上限与 FD 预留不变。
 EXPECTED = {
     (18, 128 * GIB, 245760): {
-        "fd_reserve": 3840, "sqlite_process_max": 288, "sqlite_db_max": 36, "sqlite_db_cache": 9,
+        "fd_reserve": 3840, "sqlite_process_max": 288, "sqlite_db_max": 72, "sqlite_db_cache": 18,
         "sqlite_process_cache": 144, "http_request_workers": 72, "http_listen_backlog": 576,
         "http_control_lane_workers": 10, "http_status_lane_workers": 4, "http_stop_lane_workers": 4,
         "http_ready_shards": 4, "gateway_ready_workers": 9, "http_outstanding_requests": 1152,
@@ -37,7 +39,7 @@ EXPECTED = {
         "runner_inflight": 500,
     },
     (32, 128 * GIB, 262144): {
-        "fd_reserve": 4096, "sqlite_process_max": 512, "sqlite_db_max": 64, "sqlite_db_cache": 16,
+        "fd_reserve": 4096, "sqlite_process_max": 512, "sqlite_db_max": 128, "sqlite_db_cache": 32,
         "sqlite_process_cache": 256, "http_request_workers": 128, "http_listen_backlog": 1024,
         "http_control_lane_workers": 16, "http_status_lane_workers": 8, "http_stop_lane_workers": 8,
         "http_ready_shards": 8, "gateway_ready_workers": 16, "http_outstanding_requests": 2048,
@@ -47,7 +49,7 @@ EXPECTED = {
         "runner_inflight": 512,
     },
     (64, 256 * GIB, 262144): {
-        "fd_reserve": 4096, "sqlite_process_max": 1024, "sqlite_db_max": 128, "sqlite_db_cache": 32,
+        "fd_reserve": 4096, "sqlite_process_max": 1024, "sqlite_db_max": 256, "sqlite_db_cache": 64,
         "sqlite_process_cache": 512, "http_request_workers": 256, "http_listen_backlog": 2048,
         "http_control_lane_workers": 32, "http_status_lane_workers": 16, "http_stop_lane_workers": 16,
         "http_ready_shards": 16, "gateway_ready_workers": 32, "http_outstanding_requests": 4096,

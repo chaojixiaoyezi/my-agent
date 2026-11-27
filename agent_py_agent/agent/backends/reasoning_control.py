@@ -1,5 +1,5 @@
 # LLM: “智能程度”（推理强度）的唯一换算点。用户八档与模型控制方式
-#   effort/budget/none 在这里变成供应商请求字段；控制方式来自 profile 显式声明（reasoning_control），
+#   effort/budget/chat_template/none 在这里变成供应商请求字段；控制方式来自 profile 显式声明（reasoning_control），
 #   auto 时只对实测确认过的供应商给默认值，其余一律 none（不发任何字段、如实告知不支持），
 #   绝不按模型自述或回复正文判断能力。off 复用原 thinking_disabled 路径（采样与 DeepSeek 兼容规则一致），
 #   强制工具选择时原关闭思考优先。Responses 协议写 reasoning.effort，档位按模型档案的 reasoning_levels
@@ -38,7 +38,7 @@ _REASONING_LEVEL_RULES = {
     "ultra": _ReasoningLevelRule("极限", ("max", "high"), ("ultra", "max", "xhigh", "high"), 1 << 20),
 }
 REASONING_LEVELS = tuple(_REASONING_LEVEL_RULES)
-REASONING_CONTROLS = ("auto", "effort", "budget", "none")
+REASONING_CONTROLS = ("auto", "effort", "budget", "chat_template", "none")
 # LLM: 「只思考截断续跑」的相邻降档表：max → high → medium 为主链（任务给定），超高/极限档先落到
 #   相邻的更低档；不在表里的档位（medium/low/off/auto）已是最低档。只按此表降档，不按模型名或正文猜。
 _REASONING_DOWNGRADE_NEXT = {
@@ -50,7 +50,8 @@ _REASONING_DOWNGRADE_NEXT = {
 # 模型能否用 configuration_update 项改档位的三种声明：auto 按已核对的模型名前缀判断，on/off 由档案显式声明。
 REASONING_UPDATE_ITEM_MODES = ("auto", "on", "off")
 LEVEL_LABELS = {level: rule.label for level, rule in _REASONING_LEVEL_RULES.items()}
-CONTROL_LABELS = {"effort": "按推理强度档位发送", "budget": "按思考预算发送（部分服务商只按开/关生效）", "none": "不支持调节"}
+CONTROL_LABELS = {"effort": "按推理强度档位发送", "budget": "按思考预算发送（部分服务商只按开/关生效）",
+                  "chat_template": "按聊天模板开关发送（只支持开/关思考）", "none": "不支持调节"}
 # 思考预算按档位取值，最终夹到 [1024, max_tokens-1024]；空区间不发送，不能以抬高下界伪装成合法夹紧。
 _MIN_BUDGET_TOKENS = 1024
 # 已知供应商的默认控制方式（只是优化，profile 可显式覆盖）：DeepSeek 官方 OpenAI 兼容接口的
@@ -129,6 +130,9 @@ def resolved_reasoning_control(declared: object, api_base: object, model_backend
     protocol = _PROTOCOLS.get(str(model_backend or "").strip().lower(), "")
     if not protocol:
         return "none"
+    if control == "chat_template" and protocol != "openai":
+        # 聊天模板开关只存在于 OpenAI 兼容 Chat 协议（vLLM/SGLang 的 chat_template_kwargs）；其它协议发了也不生效。
+        return "none"
     if control != "auto":
         return control
     host = (urlsplit(str(api_base or "")).hostname or "").lower()
@@ -140,10 +144,13 @@ def resolved_reasoning_control(declared: object, api_base: object, model_backend
 # 函数用途: 按档位和模型控制方式决定一次请求的思考开关与档位。
 def reasoning_request_values(level: str, control: str, *, forced: bool) -> tuple[bool, str]:
     level = normalize_reasoning_level(level)
-    if control not in {"effort", "budget"} or level in {"", "auto"}:
+    if control not in {"effort", "budget", "chat_template"} or level in {"", "auto"}:
         return forced, ""
     if level == "off":
         return True, ""
+    if control == "chat_template":
+        # 聊天模板只能整体开/关思考，表示不了强度：非 off 档位保持服务商默认思考，不发档位字符串。
+        return forced, ""
     return forced, "" if forced else level
 
 
@@ -157,6 +164,13 @@ def _provider_effort(level: str, protocol: str, levels: tuple[str, ...] | list[s
     available = tuple(levels) or (_RESPONSES_GENERIC_LEVELS if responses else _EFFORT_GENERIC_LEVELS)
     candidates = rule.responses if responses else rule.effort
     return next((item for item in candidates if item in available), "")
+
+
+# LLM: 聊天模板开关（vLLM/SGLang 的 chat_template_kwargs.enable_thinking）只有开/关两态；关闭时由组包写入，
+#   开启保持服务商默认（Qwen3 默认思考），不额外发字段。投影比较与真实组包共用这一份字段。
+# 函数用途: 返回聊天模板开关方式下关闭思考要合入请求的字段；不关闭时返回空字典。
+def chat_template_thinking_fields(*, disabled: bool) -> dict[str, object]:
+    return {"chat_template_kwargs": {"enable_thinking": False}} if disabled else {}
 
 
 # LLM: 只用于 Chat/Messages；effort 从唯一表按协议降档后与模型声明取交集，找不到就不发；budget 不发档位字符串，
@@ -200,6 +214,8 @@ def effective_reasoning_wire_fields(
     control: str, level: str, protocol: str, limits: ReasoningPayloadLimits,
 ) -> dict[str, object]:
     normalized = normalize_reasoning_level(level)
+    if control == "chat_template":
+        return chat_template_thinking_fields(disabled=normalized == "off") if protocol == "openai" else {}
     if protocol == "responses":
         return responses_reasoning_field(
             control, normalized, limits.levels, disabled=normalized == "off",
@@ -222,6 +238,9 @@ def compact_reasoning_target(backend: object, level: object, output_tokens: int)
         return "", "downshift_unavailable"
     protocol = protocol_for_backend(getattr(backend, "name", ""))
     control = str(getattr(backend, "reasoning_control", "none") or "none")
+    if control == "chat_template":
+        # 只能开/关的模型没有比会话默认更低的强度档：任何真实降档目标都只能表示成关闭思考。
+        return ("off", "") if protocol == "openai" else ("", "downshift_unavailable")
     if control == "budget" and protocol != "anthropic":
         return "", "downshift_unavailable"
     fields = effective_reasoning_wire_fields(control, target, protocol,
@@ -254,6 +273,10 @@ def describe_reasoning_effect(level: str, control: str, *, protocol: str = "", l
         return "不额外发送推理参数，由服务商按默认方式思考。"
     if control == "none":
         return "当前模型不支持调节智能程度（没有已确认可用的参数），本设置暂不改变请求；换到支持的模型后生效。"
+    if control == "chat_template":
+        if level == "off":
+            return "请求时关闭思考（发送 chat_template_kwargs.enable_thinking=false）。"
+        return "当前模型只支持开/关思考（聊天模板开关），强度档位不改变请求，保持服务商默认思考；关闭请选 off。"
     if protocol == "responses":
         return _describe_responses_effect(level, control, levels)
     if level == "off":
@@ -358,6 +381,7 @@ __all__ = [
     "REASONING_CONTROLS",
     "REASONING_LEVELS",
     "ReasoningPayloadLimits",
+    "chat_template_thinking_fields",
     "describe_config_reasoning_effect",
     "describe_level_choices",
     "describe_reasoning_effect",

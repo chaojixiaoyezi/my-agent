@@ -1194,6 +1194,9 @@ def _recover_gateway_active_turn_authority(
         return
     if recovery_status == "absent" and not carried_archive_tool_calls:
         return
+    # 诊断同时给出网关侧身份：发布绑定的执行代次、当前认领的执行代次与租约代次，配合 RuntimeDB 的 binding_mismatch
+    # 能直接看出是哪一个 ID 变了（60-TUI w39 的回执只有 execution_binding_changed，无法区分）。
+    result = {**result, "gateway_binding": _gateway_binding_diagnostics(context.request, runtime)}
     if result.get("reason") == "operation_outcome_uncertain":
         raise ActiveTurnOutcomeUncertainError(
             "上一轮操作结果未确认：" + json.dumps(result, ensure_ascii=False)
@@ -1201,6 +1204,17 @@ def _recover_gateway_active_turn_authority(
     raise ConversationPersistenceError(
         "当前回合执行恢复未通过核对：" + json.dumps(result, ensure_ascii=False)
     )
+
+
+# LLM: 只读请求上已有的结构化身份字段，不读正文、不改请求；缺字段按空值/None 原样报告，不猜测。
+# 函数用途: 汇总恢复核对失败时网关侧的绑定身份（绑定时执行代次、当前执行代次、租约代次）。
+def _gateway_binding_diagnostics(request: object, runtime: dict) -> dict[str, object]:
+    request = request if isinstance(request, dict) else {}
+    return {
+        "bound_execution_attempt_id": str(runtime.get("gateway_execution_attempt_id") or ""),
+        "current_execution_attempt_id": str(request.get("execution_attempt_id") or ""),
+        "lease_epoch": request.get("lease_epoch"),
+    }
 
 
 # LLM: 标识替换仅作用于公开流；原生模型历史和运行权限仍读结构化身份，普通回调无需该能力。

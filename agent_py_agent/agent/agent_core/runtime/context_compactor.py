@@ -66,6 +66,34 @@ class RuntimeCompactPolicy:
         return 0 < self.trigger_tokens < compact_trigger_tokens(self.context_window_tokens, self.trigger_percent)
 
 
+# LLM: 触发线不能高于本请求的物理输入上限（model_request_input_ceiling：显式窗口减去实际发送的输出上限，与发送前
+#   预检同一口径），再扣与 compact_trigger_limit 共享窗口分支相同的工程余量与压缩尾缀预留，保证到线时那次压缩请求
+#   本身还装得下。只有输出预留可证（显式窗口 + HTTP 后端）时才收紧；无法证明时保持原触发线，不制造新错误。
+#   触发线同时是压缩候选的接受上限：收紧后候选也须留出同样余量，避免压完立刻又顶到物理上限。
+#   2026-11-27 60 路压测：Chat 后端窗口 200k、输出上限 50k，物理上限 150k，触发线却是 80% = 160k；一次大工具结果把
+#   上下文推到 158k，压缩只能走不复用缓存的分段路径。默认 80% 触发线与窗口 1/4 输出上限下，所有显式窗口的 Chat
+#   后端都落在这一情形（触发线 80% > 物理上限 75%）。
+# 函数用途: 把非共享窗口（Chat/Messages）后端的触发线夹到物理输入上限减去余量以内；Responses 共享窗口由
+#   compact_trigger_limit 按输出可收缩的规划处理，不经过这里。
+def _physical_ceiling_trigger(agent: object, window: int, trigger_tokens: int) -> int:
+    from ...backends.request_budget import (
+        COMPACT_SUFFIX_ALLOWANCE_TOKENS,
+        REQUEST_INPUT_SAFETY_TOKENS,
+    )
+    from ..model.context_pressure import compact_continuation_fit_limit, model_request_input_ceiling
+
+    if window <= 0 or trigger_tokens <= 0:
+        return trigger_tokens
+    ceiling = model_request_input_ceiling(agent, window)
+    if not 0 < ceiling < window:
+        return trigger_tokens
+    # 固定 token 余量只对大窗口合适：小窗口（如 10k）减去 6k 余量会把触发线压到窗口的两成以下，改用
+    #   compact_continuation_fits 的同口径比例余量兜底，取两者中较宽松的一个。
+    bound = max(ceiling - REQUEST_INPUT_SAFETY_TOKENS - COMPACT_SUFFIX_ALLOWANCE_TOKENS,
+                compact_continuation_fit_limit(ceiling))
+    return min(trigger_tokens, bound) if bound > 0 else trigger_tokens
+
+
 # LLM: 比例仅由compact_threshold_policy消费配置并解析，禁止为元数据归属加入占位读取；不可变快照不随之后设置变化而变。
 # LLM: 每次调用只从模型与配置快照解析一次持久压缩上限；save=False 仅禁用旧记忆及最终回复写入时，
 # 规范会话权威仍可允许真正的会话压缩；辅助的不保存调用仍不得持久化。
@@ -99,6 +127,8 @@ def runtime_compact_policy(
     trigger_tokens = (compact_trigger_limit(window=window, percent=percent, absolute_cap=trigger_max_tokens,
         compact_reserve=reserve, shared_window=request_budget_shared_window(agent))
         if reserve > 0 else _capped_trigger_tokens(window, percent, trigger_max_tokens))
+    if not request_budget_shared_window(agent):
+        trigger_tokens = _physical_ceiling_trigger(agent, window, trigger_tokens)
     percentage_trigger = compact_trigger_tokens(window, percent)
     absolute_trigger = _capped_trigger_tokens(window, percent, trigger_max_tokens)
     reason = ("capacity" if trigger_tokens < absolute_trigger else

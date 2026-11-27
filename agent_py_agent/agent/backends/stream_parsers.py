@@ -72,6 +72,26 @@ def openai_stream_contents(lines: Iterable[str]) -> Iterator[str]:
             yield event.content
 
 
+# 思考原文的字段名：reasoning_content 是 DeepSeek 等沿用的旧名，vLLM（0.9 起，含 0.34）与 OpenRouter
+# 改名为 reasoning（2026-11-27 实测 vLLM 0.34：非流式 message 与流式 delta 都只有 reasoning）。两个都认。
+_OPENAI_REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
+# LLM: 只读结构化字段名，不解析正文；两个字段同时出现时取第一个非空字符串（旧名优先），避免同一段思考拼两遍；
+#   任一字段出现即算"返回了思考字段"（值可为 null/空串），与原 reasoning_content 的存在性语义一致。
+# 函数用途: 从 OpenAI-compatible 的 message 或 delta 里取出思考原文，返回 (字段是否出现, 文本或 None)。
+def openai_reasoning_field(container: dict[str, Any]) -> tuple[bool, str | None]:
+    present = False
+    for field in _OPENAI_REASONING_FIELDS:
+        if field not in container:
+            continue
+        present = True
+        value = container.get(field)
+        if isinstance(value, str) and value:
+            return True, value
+    return present, None
+
+
 # LLM: SSE delta 是增量；工具参数过程只投影计数，完整工具仍在流结束解析，不能据进度提前执行。
 # 函数用途: 分离正文、思考和工具准备进度，保持空 thinking 字段及多工具独立序号。
 def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
@@ -91,8 +111,8 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         delta = choice.get("delta", {}) if isinstance(choice.get("delta"), dict) else {}
         content = delta.get("content")
-        reasoning = delta.get("reasoning_content")
-        reasoning_present = reasoning_present or "reasoning_content" in delta
+        field_present, reasoning = openai_reasoning_field(delta)
+        reasoning_present = reasoning_present or field_present
         finish_reason = str(choice.get("finish_reason") or "") or finish_reason
         usage = _usage_dict(obj.get("usage"))
         if isinstance(reasoning, str) and reasoning:

@@ -241,6 +241,15 @@ class LocalStoreToolOperationMixin:
             request.now if request.now is not None else time.time()
         )
         encoded = _json_dumps(request.result)
+        from ..runtime_db.recovery_guard import retry_settlement_admission
+
+        # 连接准入被拒（事务从未开始）时有界重放；本函数对同一 holder/generation/结果幂等，重放安全。
+        return retry_settlement_admission(lambda: self._finish_tool_operation_once(request, current, encoded))
+
+    # 函数用途: 在一个 BEGIN IMMEDIATE 事务里写入一次终态结算并读回权威行（幂等，可整体重放）。
+    def _finish_tool_operation_once(
+        self, request: ToolOperationCompletionRequest, current: float, encoded: str,
+    ) -> ToolOperationRecord:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             updated = _update_operation_completion(

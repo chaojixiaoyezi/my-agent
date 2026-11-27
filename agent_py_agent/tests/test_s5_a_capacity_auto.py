@@ -28,6 +28,8 @@ TODAY = {
     "gateway_user_inflight_limit": 128, "gateway_inbox_global_pending_limit": 128,
     "owner_agent_pool_max_agents": 128, "gateway_event_hub_ring_events": 0,
     "gateway_event_fallback_poll_seconds": 0.0,
+    # 60TUI-W1：SQLite 每库连接上限的现值即 sqlite_pool.SQLITE_CONNECTIONS_PER_DB_COUNT。
+    "sqlite_connections_per_db": 24,
 }
 # 总方案 §2.2 表 “Linux 32C/128G” 一列（NOFILE 262144、somaxconn 4096）的派生结果，外加事件中心两项（D-6）。
 LINUX_32C = {

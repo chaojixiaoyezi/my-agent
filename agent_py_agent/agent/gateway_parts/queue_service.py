@@ -451,10 +451,13 @@ def claim_request(
             )
         if claim is not None:
             release_gateway_inbox(paths, claim.request_id)
-    from ..observability.concurrency_metrics import gateway_request_claimed
-
-    gateway_request_claimed()  # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)
     if claim is not None:
+        from ..observability.concurrency_metrics import gateway_request_claimed
+
+        # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)。只计真实领取；claimed 与 enqueued 同为"每请求一次"：
+        # 首次领取(lease_epoch<=1)计 claimed，退避延期/恢复/车道让路重排后的再次领取计 reclaimed——重排不经入队计数，
+        # 否则同一请求每次重领都让 claimed 涨（60-TUI 2026-11-27：claimed 89 > enqueued 70，w39 单请求领取 47 次）。
+        gateway_request_claimed(reclaim=claim.lease_epoch > 1)
         release_moved_lock_sidecar(request_path)
         committed_payload = locals().get("claimed_payload")
         if isinstance(committed_payload, dict):

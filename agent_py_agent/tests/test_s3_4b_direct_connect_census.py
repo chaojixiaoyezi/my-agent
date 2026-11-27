@@ -39,7 +39,8 @@ _REGISTERED = {
     ("agent/io/sqlite_recovery.py", "_candidate_connection"): (1, "guarded_runtime_connect 内"),
     ("agent/runtime_db/salvage.py", "_source_pinned_connection"): (1, "guarded_runtime_connect 内"),
     ("agent/runtime_db/salvage.py", "_recovery_connection"): (1, "guarded_runtime_connect 内"),
-    ("agent/runtime_db/schema.py", "_runtime_connect"): (1, "guarded_runtime_connect 内"),
+    # 2026-11-27：_runtime_connect 的原生打开移入内嵌开启方 open_native（停放打开前先取库与代次锁身份），仍由 guarded_runtime_connect 调用。
+    ("agent/runtime_db/schema.py", "open_native"): (1, "guarded_runtime_connect 内"),
     ("agent/subagents/services/persistence/run_index.py", "_open_verified"): (1, "PooledSqlite 打开时预约"),
     ("agent/conversation/checkpoint_offset_store.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/conversation/immutable_node_store.py", "connect"): (1, "scoped_connection 工厂"),

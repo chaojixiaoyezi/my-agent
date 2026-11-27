@@ -19,7 +19,7 @@ from ._filesystem_read import (
     WriteScopeError,
     owner_quota_error_result,
 )
-from ._filesystem_write import _atomic_write_bytes, _write_scope_denied_outcome
+from ._filesystem_write import _atomic_write_bytes, _write_scope_denied_outcome, write_not_started
 from ._persona_write_guard import (
     _persona_approval_write_error,
     _persona_injection_write_error,
@@ -230,7 +230,9 @@ class EditFileTool(FileSystemTool):
                 outcome.effect_outcome = "not_started"
             return outcome
         except OSError as exc:
-            return ToolHandlerOutcome("edit_file", False, f"写入失败: {exc}", error_code="TOOL_EXECUTION_FAILED")
+            # 与 write_file 同口径：只有原子写在写出任何字节前失败（带未开始标记）才按未开始结算；否则保持原未知结局。
+            return ToolHandlerOutcome("edit_file", False, f"写入失败: {exc}", error_code="TOOL_EXECUTION_FAILED",
+                                      effect_outcome="not_started" if write_not_started(exc) else "")
         note = "" if strategy == "exact" else f"（{strategy} 容错匹配）"
         # EXEC-31: 编辑成功只回显"替换 N 处"，
         # 模型手里文件状态越改越旧 → 每次 edit 前 read_file 读回最新状态

@@ -52,16 +52,39 @@ def _metrics() -> _LlmMetrics:
         return _METRICS
 
 
-def record_llm_call(backend_label: str, duration_seconds: float, response: object, ok: bool) -> None:
+# LLM: outcome 只有三个固定取值：ok / error / not_sent。not_sent 是"发送前被本地拒绝、一次 HTTP 都没发出"
+#   （60-TUI 2026-11-27：879 次 ≤50 ms 的"OpenAICompatibleBackend 错误"里混着共享退避未放行、预算拒绝），
+#   它不是供应商或上游错误，所以不计入 error，也不观察耗时——约 0 秒的本地拒绝会撑大延迟直方图的低档位，冒充秒错。
+#   not_sent 只在 ok=False 时生效，由调用方按 is_pre_send_rejection 与本次是否观察到物理尝试判定。
+def record_llm_call(
+    backend_label: str, duration_seconds: float, response: object, ok: bool, *, not_sent: bool = False,
+) -> None:
     """发一次 LLM 调用的 RED + token 指标。异常隔离:埋点失败只吞不冒泡(绝不破坏 LLM 调用)。"""
     try:
         metrics = _metrics()
         labels = {"backend": backend_label}
+        if not ok and not_sent:
+            metrics.calls.inc(labels={"backend": backend_label, "outcome": "not_sent"})
+            return
         metrics.calls.inc(labels={"backend": backend_label, "outcome": "ok" if ok else "error"})
         metrics.duration.observe(max(0.0, duration_seconds), labels=labels)
         _record_tokens(metrics, labels, response)
     except Exception:
         pass  # 埋点绝不影响 LLM 调用(审计 #19,热路径稳定性第一)
+
+
+# LLM: 只认契约写明"本次未发起请求"的本地拒绝类型：共享退避窗口未放行、供应商重试期限已到、发送许可拒绝、
+#   请求 token 预算无法容纳。其余异常（含取消、超时、传输错误）一律仍按 error 计，宁可多算错误也不藏上游故障。
+#   类型判定只说明"最后这次没发"；同一次调用里更早的物理尝试是否已失败，由调用方另行确认。
+# 函数用途: 判断一次失败的模型调用是否是发送前的本地拒绝（不是供应商/上游错误）。
+def is_pre_send_rejection(error: BaseException | None) -> bool:
+    if error is None:
+        return False
+    from ...backends.provider_backoff import ProviderRetryBlocked, ProviderRetryBudgetExpired
+    from ...backends.provider_send_gate import ProviderSendRefused
+    from ...backends.request_budget import RequestBudgetExceeded
+
+    return isinstance(error, (ProviderRetryBlocked, ProviderRetryBudgetExpired, ProviderSendRefused, RequestBudgetExceeded))
 
 
 def _record_tokens(metrics: _LlmMetrics, labels: dict, response: object) -> None:
@@ -93,17 +116,25 @@ def cost_ledger_for_agent(agent: object) -> CostLedger:
     return local_cost_ledger(metrics_dir)
 
 
-def record_run_cost(owner: str, run_id: str, model: str, response: object, *, ledger: CostLedger | None = None) -> None:
+def record_run_cost(
+    owner: str, run_id: str, model: str, response: object, *, ledger: CostLedger | None = None, api_base: str = "",
+) -> None:
     """按真实 token 算成本,累计到全局台账的 tenant(owner)/run 维度(审计 #19/#2:成本接到 run 层)。
 
     在 generate_model_response 层调用——那里有 owner(config)+run_id(params)+model(backend),
     宿主可传入已选定的持久账本；默认仍在进程中记录。异常隔离:埋点失败只吞不冒泡。
+    api_base 是后端端点：自部署/本机端点上没配单价的模型不按保守默认记 USD（见 model_pricing.self_hosted_unpriced）。
     """
     if not model or response is None:
         return
     try:
         from ...llm_scale.cost_ledger import global_cost_ledger
+        from ...llm_scale.model_pricing import self_hosted_unpriced
 
+        if self_hosted_unpriced(model, api_base):
+            # 自部署模型按 token 不产生供应商账单；只记一次覆盖缺口原因，不把保守默认价写进租户/run 成本。
+            record_cost_accounting_issue("self_hosted_unpriced")
+            return
         cost, partial = usage_cost_usd(model, response)
         if partial:
             record_cost_accounting_issue("partial_pricing")
@@ -114,15 +145,20 @@ def record_run_cost(owner: str, run_id: str, model: str, response: object, *, le
         record_cost_accounting_issue("record_error")
 
 
-def record_llm_cost(model: str, response: object) -> None:
+def record_llm_cost(model: str, response: object, *, api_base: str = "") -> None:
     """按模型单价算这次响应的真实 USD 成本,累计到 agent_llm_cost_usd_total{model}(审计 #19 残余)。
 
     接 LLM 热路径,让"花了多少钱"在 /metrics 可观测可告警。异常隔离:埋点失败只吞不冒泡。
     按 model 维度(seam 处可达 backend.model_name);按租户/run 累计需请求上下文穿透,留专项。
+    api_base 为自部署/本机端点且模型没配单价时不累计（不把保守默认价当真实花费，免得误触成本告警）。
     """
     if not model or response is None:
         return
     try:
+        from ...llm_scale.model_pricing import self_hosted_unpriced
+
+        if self_hosted_unpriced(model, api_base):
+            return
         cost, _partial = usage_cost_usd(model, response)
         if cost > 0:
             _metrics().cost.inc(cost, labels={"model": model})

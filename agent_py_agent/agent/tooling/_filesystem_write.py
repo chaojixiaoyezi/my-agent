@@ -298,9 +298,21 @@ class WriteFileTool(FileSystemTool):
             if request.mode == "overwrite" and request.content is not None
             else None
         )
-        target = _prepare_write_target(self, request.target)
+        missing_dirs = _missing_parent_dirs(request.target)
+        try:
+            target = _prepare_write_target(self, request.target)
+        except OSError as exc:
+            # 写前建父目录失败且没有留下任何新目录：目标文件不可能被改动，按未开始结算，模型可改正路径继续；
+            # 有新目录留下时证明不成立，原样上抛，保持原有的副作用未知结局。
+            if any(os.path.lexists(path) for path in missing_dirs):
+                raise
+            return ToolHandlerOutcome(
+                "write_file", False, f"写入前创建父目录失败，目标文件与目录均未改变: {exc}",
+                error_code="TOOL_EXECUTION_FAILED", effect_outcome="not_started",
+                recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+            )
         diagnostics = FileSyntaxDiagnostics() if self.enable_file_syntax_diagnostics else None
-        write_error = _atomic_write_or_error(self, target, request, diagnostics)
+        write_error = _atomic_write_or_error(self, target, request, diagnostics, missing_dirs=missing_dirs)
         if write_error is not None:
             return write_error
         web_decision = check_web_project_post_write(target, self.workspace_root)
@@ -348,6 +360,8 @@ def _atomic_write_or_error(
     target: Path,
     request: WriteRequest,
     diagnostics: FileSyntaxDiagnostics | None = None,
+    *,
+    missing_dirs: tuple[str, ...] = (),
 ) -> ToolHandlerOutcome | None:
     """执行原子写入；失败返回 ToolHandlerOutcome，成功返回 None。从 execute 抽出以控行数。"""
     write_started = False
@@ -384,6 +398,9 @@ def _atomic_write_or_error(
             False,
             f"写入失败: {exc}",
             error_code="TOOL_EXECUTION_FAILED",
+            # 本次调用写前不存在的父目录若已被建出（准备阶段成功），整次调用不再是“未开始”，保持原未知结局。
+            effect_outcome=("not_started" if write_not_started(exc)
+                            and not any(os.path.lexists(path) for path in missing_dirs) else ""),
         )
     update_syntax_diagnostics(diagnostics, observation)
     return None
@@ -499,6 +516,38 @@ def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
 def _prepare_write_target(tool: WriteFileTool, target: Path) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     return tool.resolve_write_path(target)
+
+
+# LLM: 写前快照只读、不创建任何东西；用 os.path.lexists（任何 OSError 都返回 False）而不是 Path.exists，避免 3.12 上
+#   无执行权限的祖先目录 stat 抛错。2026-11-27 60 路压测：模型把 /Users 下的账户目录名拼错，mkdir 报 PermissionError，
+#   旧路径一律记 UNKNOWN 并阻断整轮（15/43 个回合）；失败后这些目录仍不存在就证明什么都没建。
+# 函数用途: 列出目标路径上写入前还不存在的父目录（由近到远），供失败后核对是否新建过目录。
+def _missing_parent_dirs(target: Path) -> tuple[str, ...]:
+    missing: list[str] = []
+    parent = target.parent
+    while parent != parent.parent and not os.path.lexists(parent):
+        missing.append(str(parent))
+        parent = parent.parent
+    return tuple(missing)
+
+
+# LLM: 只给原子写"第一个字节写出之前"（建父目录、版本复核、取原权限、创建临时文件）的失败打标记，且要求写前不存在
+#   的父目录仍不存在；写字节、fsync、发布（os.replace/os.link）阶段的失败不打，仍按原"未知"结算（写阶段合同见
+#   test_tool_slimming_w2_core_contracts）。标记沿 keepalive_transport 的 stale_reused_connection 先例挂在原异常上，
+#   类型、errno 与异常链不变；只由单次写入后立即收口的处理器读取，多步处理器不得据此把整次调用记成未开始。
+# 函数用途: 原子写在写出任何字节前失败且没有留下新目录时，给异常标注"写入未开始"。
+def _mark_write_not_started(exc: OSError, missing_dirs: tuple[str, ...]) -> None:
+    if any(os.path.lexists(path) for path in missing_dirs):
+        return
+    try:
+        exc.write_not_started = True
+    except AttributeError:
+        pass
+
+
+# 函数用途: 判断写入异常是否带有"写入未开始"标记（只认原子写打的布尔真值）。
+def write_not_started(exc: BaseException) -> bool:
+    return getattr(exc, "write_not_started", False) is True
 
 
 def _write_result(tool: str, target: Path, output: str, web_decision: Any) -> ToolHandlerOutcome:
@@ -669,12 +718,17 @@ def _atomic_write_bytes(
     create_only: bool = False, file_mode: int | None = None, expected_version: str | None = None,
     diagnostics: FileSyntaxDiagnostics | None = None,
 ) -> FileSyntaxObservation | None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    check_file_version(target, expected_version)
-    original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if target.exists() else None)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent)
-    )
+    missing_dirs = _missing_parent_dirs(target)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        check_file_version(target, expected_version)
+        original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if target.exists() else None)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent)
+        )
+    except OSError as exc:
+        _mark_write_not_started(exc, missing_dirs)
+        raise
     try:
         observation = _write_temp_bytes(fd, target, data, mode=mode, diagnostics=diagnostics)
         _validate_final_artifact_candidate(Path(tmp_name), target)

@@ -76,6 +76,8 @@ class _Circuit:
     probing: bool = False
     recovered_until: float = 0.0
     changed: _CircuitChange = field(default_factory=_CircuitChange)
+    # 半开探针在首个事件提前放行时暂存的失败连击数：该探针随后仍失败时从这一级继续加倍，整条成功才清零。
+    streak: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,8 @@ class _Attempt:
     circuit: _Circuit
     generation: int
     probe: bool
+    # 由半开探针在首个事件后转成的普通票据；它整条成功时清掉线路暂存的失败连击数。
+    confirmed: bool = False
 
 
 class ProviderBackoff:
@@ -159,7 +163,9 @@ class ProviderBackoff:
                 if permit.probe:
                     row.probing = False
                 if outcome == "failed":
-                    row.failures = min(row.failures + 1, _BACKOFF_EXPONENT_MAX_COUNT + 1)
+                    # 首个事件放行后又失败（只发一段就断流的线路）：从暂存的连击数继续加倍，不因提前放行而回到首级窗口。
+                    row.failures = min(max(row.failures, row.streak) + 1, _BACKOFF_EXPONENT_MAX_COUNT + 1)
+                    row.streak = 0
                     row.generation += 1
                     window = PROVIDER_SHARED_BACKOFF_BASE_SECONDS * 2 ** (row.failures - 1)
                     jitter = 0.5 + self._jitter()
@@ -169,12 +175,37 @@ class ProviderBackoff:
                     row.failures, row.open_until = 0, 0.0
                     row.recovered_until = now + PROVIDER_SHARED_BACKOFF_MAX_SECONDS
                     row.generation += 1
+                elif outcome == "success" and permit.confirmed:
+                    row.streak = 0
             if not row.active and not row.failures and now >= row.recovered_until:
                 self._circuits.pop(permit.key, None)
             wait = max(0.0, row.open_until - now)
         if changed is not None:
             changed.notify()
         return wait
+
+    # LLM: 半开探针收到首个有效流事件即证明线路已恢复：立即关闭熔断、唤醒排队者，探针余下的生成按普通调用继续
+    #   （换成本代次的非探针票据，之后真失败照常计入熔断）。不等整条生成结束——2026-11-27 60 路压测的长生成形态下
+    #   （max_tokens 50k、最长 32 分钟）一个探针能把同端点所有新调用拦住整段生成时长。失败连击数暂存在线路上：
+    #   这条生成随后仍失败（只发一段就断流）时退避从原级继续加倍，整条成功才清零。代次已变（期间别的票据结算过）
+    #   或不是探针时原样返回，不改任何状态。
+    # 函数用途: 把已收到首个事件的半开探针转成普通票据并放行同线路的其它调用。
+    def confirm_probe(self, permit: _Attempt | None) -> _Attempt | None:
+        if permit is None or not permit.probe:
+            return permit
+        with self._lock:
+            row = permit.circuit
+            if row.generation != permit.generation or not row.probing:
+                return permit
+            changed, row.changed = row.changed, _CircuitChange()
+            row.probing = False
+            row.streak = max(row.streak, row.failures)
+            row.failures, row.open_until = 0, 0.0
+            row.recovered_until = self._clock() + PROVIDER_SHARED_BACKOFF_MAX_SECONDS
+            row.generation += 1
+            confirmed = _Attempt(permit.key, row, row.generation, False, confirmed=True)
+        changed.notify()
+        return confirmed
 
 
 SHARED_PROVIDER_BACKOFF = ProviderBackoff()
@@ -405,6 +436,12 @@ class _AttemptScope:
         if callback is not None:
             callback()
 
+    # 函数用途: 当前物理尝试若持有半开探针，在收到首个有效事件时提前放行同线路（见 ProviderBackoff.confirm_probe）。
+    def confirm_first_event(self) -> None:
+        with self._lock:
+            if self.reserved and self.permit is not None and self.permit.probe:
+                self.permit = SHARED_PROVIDER_BACKOFF.confirm_probe(self.permit)
+
     def enter_transport(self) -> None:
         with self._lock:
             self.transports += 1
@@ -509,6 +546,18 @@ def mark_provider_transport_started() -> None:
 
 def provider_gateway_retry_active() -> bool:
     return _RETRY_SCOPE.get() is not None
+
+
+# LLM: 在流开始处（与 provider_transport_scope 同一上下文）绑定当前物理尝试，返回的回调可在任意线程调用一次；
+#   没有受管尝试时返回空操作。只在首个有效事件调用，不进每条 data 的热路径（3.14t 下每行取锁会加重锁争用）。
+# 函数用途: 取得“首个有效流事件已到”的放行回调。
+def provider_first_event_callback() -> Callable[[], None]:
+    attempt = _ATTEMPT.get()
+    return attempt.confirm_first_event if attempt is not None else _no_first_event_callback
+
+
+def _no_first_event_callback() -> None:
+    return None
 
 
 def provider_logical_call_id() -> str:

@@ -333,11 +333,18 @@ def test_preflight_checks_explicit_shared_window_against_sent_output_cap(monkeyp
         tool_protocol_snapshot=make_test_protocol_snapshot(source_protocol="text"),
     )
     request = SimpleNamespace(agent=agent, params=params, prompt="测试", tool_rounds=0)
+    # 2026-11-27：90% 触发线（900）高于物理上限 700，按续发同口径夹到 700 的 92% = 644，先压缩、不等撞上限。
     monkeypatch.setattr(
         "agent_py_agent.agent.agent_core.model.context_pressure.estimate_tokens",
-        lambda _value: 699,
+        lambda _value: 643,
     )
     assert preflight_context_pressure_response(request) is None
+    monkeypatch.setattr(
+        "agent_py_agent.agent.agent_core.model.context_pressure.estimate_tokens",
+        lambda _value: 644,
+    )
+    response = preflight_context_pressure_response(request)
+    assert response is not None and "request_input_ceiling=" not in response.text
     monkeypatch.setattr(
         "agent_py_agent.agent.agent_core.model.context_pressure.estimate_tokens",
         lambda _value: 700,
@@ -348,7 +355,7 @@ def test_preflight_checks_explicit_shared_window_against_sent_output_cap(monkeyp
     assert "request_output_reserve=300" in response.text
     assert "request_input_ceiling=700" in response.text
     snapshot = model_visible_context_snapshot(agent, params, "测试")
-    assert snapshot.compact_trigger_tokens == 900
+    assert snapshot.compact_trigger_tokens == 644
     assert snapshot.current_tokens == 700
 
 
@@ -406,9 +413,15 @@ def test_configured_250k_and_1m_windows_admit_only_fitting_requests(monkeypatch)
                 tool_protocol_snapshot=make_test_protocol_snapshot(source_protocol="text"),
             ),
         )
-        estimate["tokens"] = window * 4 // 5 - 1
+        # 2026-11-27：Chat 触发线不再等于物理上限（窗口 4/5），而是上限减工程余量与压缩尾缀预留，保证到线时
+        #   压缩请求本身还装得下；越过物理上限的请求仍按上限拒绝并说明。
+        trigger = window * 4 // 5 - 2_048 - 4_096
+        estimate["tokens"] = trigger - 1
         assert preflight_context_pressure_response(request) is None
-        estimate["tokens"] += 1
+        estimate["tokens"] = trigger
+        response = preflight_context_pressure_response(request)
+        assert response is not None and "request_input_ceiling=" not in response.text
+        estimate["tokens"] = window * 4 // 5
         response = preflight_context_pressure_response(request)
         assert response is not None
         assert f"request_input_ceiling={window * 4 // 5}" in response.text

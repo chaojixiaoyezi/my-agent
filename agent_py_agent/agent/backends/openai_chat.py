@@ -20,7 +20,11 @@ from .errors import (
 )
 from .http import HttpBackend, bounded_output_tokens, provider_stream_scope, request_stream_lines
 from .provider_headers import endpoint_parts
-from .reasoning_control import ReasoningPayloadLimits, reasoning_payload_fields
+from .reasoning_control import (
+    ReasoningPayloadLimits,
+    chat_template_thinking_fields,
+    reasoning_payload_fields,
+)
 from .reply_diagnostics import provider_completion_facts
 from .request_budget import RequestTokenBudget
 from .response_completion import (
@@ -29,7 +33,7 @@ from .response_completion import (
     truncated_tool_names,
     without_tool_blocks,
 )
-from .stream_parsers import StreamCompletion
+from .stream_parsers import StreamCompletion, openai_reasoning_field
 from .structured_output_mode import json_object_prompt
 from .tool_protocol_adapter import tools_for_choice
 from .usage_metadata import (
@@ -279,6 +283,9 @@ class OpenAICompatibleBackend(HttpBackend):
             _disable_thinking_for(payload, api_base=self.api_base)
             if self.reasoning_control in {"effort", "budget"}:
                 payload["thinking"] = {"type": "disabled"}
+            elif self.reasoning_control == "chat_template":
+                # vLLM/SGLang 的 Qwen3 等聊天模板用 chat_template_kwargs.enable_thinking 开关思考（档案显式声明才发）。
+                payload.update(chat_template_thinking_fields(disabled=True))
         from ..conversation.input_media import project_input_media
         from .wire_contract import repair_native_messages, validate_chat_messages
 
@@ -434,12 +441,12 @@ def _openai_non_stream_response(
     try:
         choice = obj["choices"][0]
         message = choice["message"]
-        if not any(
-            field in message for field in ("content", "tool_calls", "reasoning_content")
-        ):
+        reasoning_present, reasoning_text = openai_reasoning_field(message)
+        if not (reasoning_present or any(field in message for field in ("content", "tool_calls"))):
             raise ValueError("message has neither content, reasoning, nor tool_calls")
         text = str(message.get("content") or "")
-        reasoning = str(message.get("reasoning_content") or "") if "reasoning_content" in message else None
+        # vLLM 0.34 等新网关把思考写在 reasoning；与流式解析共用同一取字段规则。
+        reasoning = (reasoning_text or "") if reasoning_present else None
         blocks, malformed, dropped_names = _openai_tool_use_blocks(message)
     except Exception as exc:
         raise ProviderResponseError(

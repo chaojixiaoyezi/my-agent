@@ -300,8 +300,8 @@ def test_rejected_candidate_without_fixed_measurement_leaves_the_field_missing(c
 
 
 # LLM: 输出预留使用真实后端配置，上限比较保持严格小于；模型调用仍为本地替身。
-# 函数用途: 验证扣除输出预算后的2999接受、3000及以上拒绝。
-@pytest.mark.parametrize("tokens,accepted", [(2_999, True), (3_000, False), (4_000, False)])
+# 函数用途: 验证扣除输出预算后物理上限3000、触发线（即接受门）收紧到续发线3000×92%=2760：2759接受、2760及以上拒绝。
+@pytest.mark.parametrize("tokens,accepted", [(2_759, True), (2_760, False), (4_000, False)])
 def test_actual_backend_output_reserve_limits_the_same_gate(carried_case, tokens, accepted):
     case = carried_case
     case.agent.backend = HttpBackend(BackendOptions(

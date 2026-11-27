@@ -93,7 +93,8 @@ def test_p2a_optional_preflight_failure_restores_seed_and_completes_turn(tmp_pat
     def select(self, agent, params, prompt):
         state["params"] = params
         state["before"] = len(params.provider_history_messages)
-        assert not self.force and self.source.policy.trigger_tokens == 90_000
+        # 显式窗口 100k、输出上限 4,096：物理输入上限 95,904，90% 触发线（90,000）夹到上限减工程余量 89,760。
+        assert not self.force and self.source.policy.trigger_tokens == 89_760
         value = original(self, agent, params, prompt)
         state["after"] = len(params.provider_history_messages)
         state["resolved"] = len(self.resolved_input.provider_history_messages)
@@ -1502,10 +1503,14 @@ def test_transcript_compact_keeps_valid_candidate_below_trigger_when_target_is_u
 # LLM: 新规范键显式90%，所有原输出预留与拒绝断言不变；不拿80%新默认改变旧观察输入。
 # 函数用途: 在多种输出预留和OAuth模式下核候选容量硬边界。
 @pytest.mark.parametrize("output_cap,candidate_tokens,explicit,oauth,force,accepted", [
-    (4_000, 5_999, True, False, False, True),
+    # 2026-11-27：显式窗口的 HTTP 后端触发线夹到物理上限内（输出 4,000 → 5,520；输出 2,000 → 7,360），
+    #   候选须低于夹紧后的触发线；未显式窗口、服务端管输出与零输出预留不夹紧，仍是 9,000。
+    (4_000, 5_519, True, False, False, True),
+    (4_000, 5_520, True, False, True, False),
     (4_000, 6_000, True, False, True, False),
     (4_000, 7_000, True, False, True, False),
-    (2_000, 7_500, True, False, True, True),
+    (2_000, 7_359, True, False, True, True),
+    (2_000, 7_360, True, False, True, False),
     (2_000, 8_000, True, False, True, False),
     (10_000, 0, True, False, True, False),
     (0, 8_500, True, False, True, True),
@@ -1544,7 +1549,8 @@ def test_transcript_candidate_respects_output_reserve_before_target_or_fallback(
     if accepted:
         result = prepare_conversation_context(agent, store, thread, options=options)
         assert result.compacted and result.projected_tokens == candidate_tokens
-        assert result.trigger_tokens == 9_000
+        assert result.trigger_tokens == ({4_000: 5_520, 2_000: 7_360}.get(output_cap, 9_000)
+                                         if explicit and not oauth else 9_000)
     else:
         with pytest.raises(ConversationCompactError) as error:
             prepare_conversation_context(agent, store, thread, options=options)

@@ -318,13 +318,15 @@ def test_mixed_recovery_commits_both_sources_and_sends_selected_wire(tmp_path, m
 
 
 # LLM: 只给本用例固定提示补合成填充，保留长工具原文与16K窗口；联合替换、收缩和真实发送断言不变。
+#   2026-11-27：Chat 触发线夹到物理上限内（14,976 的 92% = 13,777），填充由 6,000 减到 3,500 字符：
+#   收缩后联合候选约 13,247 仍低于新触发线约 500 token，首次仅压对话约 16,147 仍高于物理上限约 1,200 token。
 # 函数用途: 在默认提示精简后仍让仅压对话候选超过输入上限，核对联合恢复路径。
 def test_mixed_replacement_fits_when_transcript_only_exceeds_real_input_ceiling(tmp_path, monkeypatch):
     agent, store, thread, request, execution, sink, _ = _mixed_background(
         tmp_path, backend="anthropic_compatible", detached=False, long_source=True, window=16_000,
     )
     agent.config.memory_compact_trigger_percent = 90
-    agent.config.system_prompt += "\n" + "a" * 6_000
+    agent.config.system_prompt += "\n" + "a" * 3_500
     agent.config.max_tokens = agent.backend.max_tokens = 1_024
     original_project = recovery_core._project_mixed_recovery_material
     original_summary = compact._summarize

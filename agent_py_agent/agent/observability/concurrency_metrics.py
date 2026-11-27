@@ -42,6 +42,7 @@ class _ConcurrencyMetrics:
     subagent_runners_inflight: object
     gateway_requests_enqueued: object
     gateway_requests_claimed: object
+    gateway_requests_reclaimed: object
     gateway_inflight: object
     gateway_admission_blocked: object
 
@@ -187,7 +188,12 @@ def _metrics() -> _ConcurrencyMetrics:
                     "agent_gateway_requests_enqueued_total", "进队(写入 pending)的网关请求累计数"
                 ),
                 gateway_requests_claimed=reg.counter(
-                    "agent_gateway_requests_claimed_total", "被 worker 认领(进入处理)的网关请求累计数"
+                    "agent_gateway_requests_claimed_total",
+                    "被 worker 首次认领(进入处理)的网关请求累计数(每请求一次;重排后的再次认领计入 reclaimed)",
+                ),
+                gateway_requests_reclaimed=reg.counter(
+                    "agent_gateway_requests_reclaimed_total",
+                    "重排(退避延期/恢复/车道让路)后被再次认领的网关请求次数(lease_epoch>1,不计入 claimed)",
                 ),
                 gateway_inflight=reg.gauge(
                     "agent_gateway_inflight_requests", "两层限流的全局在飞请求数(大坑占用)"
@@ -226,9 +232,13 @@ def gateway_request_enqueued() -> None:
         pass
 
 
-def gateway_request_claimed() -> None:
+# LLM: claimed 与 enqueued 同为"每请求一次"的口径，二者之差才是从未被领取的积压；重排后的再次领取单独计 reclaimed，
+#   既不让 claimed 超过 enqueued，也保留重排抖动（同一请求被反复延期重领）的可见性。指标名保持不变。
+# 函数用途: 记一次真实领取：首次领取计 claimed，重排后的再次领取(reclaim=True)计 reclaimed。
+def gateway_request_claimed(*, reclaim: bool = False) -> None:
     try:
-        _metrics().gateway_requests_claimed.inc(1)
+        metrics = _metrics()
+        (metrics.gateway_requests_reclaimed if reclaim else metrics.gateway_requests_claimed).inc(1)
     except Exception:
         pass
 

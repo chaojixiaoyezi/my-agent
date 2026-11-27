@@ -1,3 +1,25 @@
+## 2026-11-27 60 路真实模型压测审计修复
+
+```text
+agent_py_agent/tests/
+|-- test_write_prewrite_oserror_settlement.py        # 写前 OSError 结算为未开始；建过目录、写字节与发布后仍为未知
+|-- test_settlement_admission_retry.py               # 结算遇连接准入拒绝的有界重放、预算耗尽与取消
+|-- test_vllm_reasoning_chat_template.py             # vLLM reasoning 字段、chat_template 思考开关与压缩关思考
+|-- test_compact_trigger_physical_ceiling.py         # Chat 触发线夹到物理输入上限内，小窗口按续发比例兜底
+|-- test_provider_admission_deferral_requeue.py      # 准入延后重排、失配字段披露与续跑抖动不越期限
+|-- test_provider_cancel_transport_classification.py # 停止回调关流后的断流判为用户停止，真实断流仍是传输失败
+|-- test_provider_half_open_first_event.py           # 半开探针首个流事件即放行同线路，之后断流仍按原级加倍退避
+|-- test_60tui_sqlite_heartbeat_capacity.py          # 心跳停止转发复用停放连接、单库连接上限配置与 FD 约束
+|-- test_60tui_w2hygiene_child_reaper.py             # 无人查询的后台宿主子进程按时回收，不发信号
+|-- test_60tui_w2hygiene_index_stage.py              # 全局索引暂存文件在出错、完成和陈旧时清理，持锁不删
+|-- test_60tui_metrics_w3_presend_cost.py            # 发送前拒绝记 not_sent，自托管未定价模型不记兜底美元
+|-- test_60tui_binding_w3_stale_attempt.py           # 未绑定的旧尝试不判整单持久化失败，失配字段写明
+|-- test_60tui_metrics_w3_claim_accounting.py        # 首次认领与重排后再认领分开计数
+`-- test_60tui_output_runaway_guard.py               # 背靠背只思考截断收口，不再烧第三次输出上限
+```
+
+改动都落在既有模块里，没有新增生产模块；新增配置键只有 `sqlite_connections_per_db`（见 `agent_config.yaml`）。逐项根因与验证见本次提交说明与 `TESTS.md` 同日条目。
+
 ## 2026-11-22 后台代理配置与自动退役
 
 ```text

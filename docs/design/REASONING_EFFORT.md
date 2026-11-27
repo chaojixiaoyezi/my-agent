@@ -64,6 +64,8 @@ v4.1-flash 的关闭思考现在都生效。结论不变的：opencode v4-flash 
   - `effort`：OpenAI 兼容接口写 `reasoning_effort: <档位>`，Anthropic 兼容接口写 `output_config.effort`；`off` 写 `thinking: disabled`。
   - `budget`：Anthropic 兼容接口仅在合法区间非空时写 `thinking: {type: enabled, budget_tokens: N}`。N 取值：low 2048、medium 6144、high 12288、xhigh 24576、max/ultra 为原可用上限，夹到 `[1024, max_tokens-1024]`；空区间不发 thinking，回执说明结构化未发送原因（第 10 节）。OpenAI 兼容接口仍只写 `thinking: enabled`。`off` 写 `thinking: disabled`。
   - `none`：不发任何字段。回执如实说明“不支持调节”。
+  - `chat_template`（11-27 接入，只适用于 OpenAI 兼容接口）：只支持开/关。`off`（或强制工具要求关闭思考）写 `chat_template_kwargs: {enable_thinking: false}`；其余档位不发字段、交模板默认（通常开启思考），回执说明“只支持开/关”。适用于 vLLM / SGLang 上的 Qwen3 等按聊天模板开关思考的模型，必须在 `/model` 编辑里显式声明（auto 不会按主机名或模型名推断）。11-27 在 vLLM 0.34 实测：关闭后 `content` 为正文、`reasoning_tokens` 为 0。声明后，上下文压缩摘要调用也按同一开关关闭思考（不再整段输出只落在思考字段里、正文为空）；思考吃满输出上限的截断降级直接降到 `off`。非 OpenAI 兼容接口上声明它按 `none` 处理。
+  - 回复字段：OpenAI 兼容接口的思考内容兼容 `reasoning_content` 与 `reasoning`（vLLM 0.9+、OpenRouter 用后者）两种键名，流式与非流式一致；两个键都在时取第一个非空值。
   - `auto`（默认）：只对实测确认的供应商给默认值——`api.deepseek.com` 的 OpenAI 兼容接口取 `effort`，Anthropic 兼容接口取 `budget`，`chatgpt.com` 的 Responses 接口（ChatGPT 订阅）取 `effort`；其余一律 `none`。这张表只是优化，可在 `/model` 编辑里显式声明覆盖（例如把 MiniMax M3 声明为 `budget`）。
   - **Responses 协议（09-30 接入）**：`effort` 写 `reasoning: {effort: <服务商档位>}`。服务商档位按模型档案的 `reasoning_levels`（服务商声明的可用档位，
     ChatGPT 订阅模型添加时从目录 `supported_reasoning_levels` 自动带上，其它服务商可在 `/model` 编辑的「高级」里填）对应：
@@ -95,7 +97,7 @@ v4.1-flash 的关闭思考现在都生效。结论不变的：opencode v4-flash 
   与 ChatGPT 订阅的实际请求不符（订阅目录没有任何模型声明 none / minimal，旧档案没有 reasoning_levels）。
 - `/effort auto|off|low|medium|high|xhigh|max|ultra`：设置本会话档位；`/effort default` 清除；`/effort help` 显示用法。回执总是说明当前模型会怎样生效，模型不支持时明确说“本设置暂不改变请求”。
 - `/effort probe`：在后台检测当前模型是否真的支持按档位调节；`/effort revert <编号>` 撤销检测写入的档案修改（见第 8 节）。
-- `/model` 编辑模型：新增“思考控制”单选（自动 / 按档位 / 按预算 / 不支持），存为档案字段 `reasoning_control`（只有显式声明且不是 auto 才写键，旧档案逐字节不变）；`manage_models` 工具同一字段。
+- `/model` 编辑模型：新增“思考控制”单选（自动 / 按档位 / 按预算 / 按聊天模板开关 / 不支持），存为档案字段 `reasoning_control`（只有显式声明且不是 auto 才写键，旧档案逐字节不变）；`manage_models` 工具同一字段。
 - 本地（非 Gateway）模式与 `/model` 等一样提示改用 `chat --gateway`。
 
 ## 6. 边界与后续

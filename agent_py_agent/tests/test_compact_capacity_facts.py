@@ -48,8 +48,9 @@ from agent_py_agent.cli.chat_parts.tui_view_model import TuiStateStore
 
 _WINDOW = 10_000
 _OUTPUT_CAP = 4_000
-# 输入上限 = min(触发线 90%×10000=9000, 窗口 10000 − 输出预留 4000) = 6000。
-_CEILING = 6_000
+# 物理输入上限 = 窗口 10000 − 输出预留 4000 = 6000；2026-11-27 起触发线（即候选输入门）不高于上限内的续发线
+# 6000 × 92% = 5520，所以输入门 = min(触发线 90%×10000=9000, 5520) = 5520。
+_CEILING = 5_520
 
 
 def _transcript_case(tmp_path, monkeypatch, turns: int):

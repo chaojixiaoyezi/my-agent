@@ -282,3 +282,49 @@ def test_native_partial_tool_input_never_returns_a_response_on_http_disconnect(m
     with pytest.raises(ProviderTransientError):
         backend.generate("prompt", tools=[{"name": "write_file"}])
     assert response.closed
+
+
+# LLM: 2026-11-27 60 路压测 w56：两条隧道同秒断开，建连后 http.client 设置 TCP_NODELAY 得到 OSError(EINVAL)，
+#   urllib 包成 URLError(reason=OSError)；旧分类按"配置错误"终止了 126 轮工具的长任务。连接/网络路径瞬时状态的
+#   errno 只按数值判定（与 ECONNREFUSED 同口径），进入原有有界重试与恢复，并在 details 里写出 errno。
+# 函数用途: 验证瞬时套接字 errno（含 EINVAL）被归为 ProviderTransientError 并披露 errno。
+@pytest.mark.parametrize("code", [
+    errno.EINVAL, errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ENOTCONN,
+    errno.EHOSTUNREACH, errno.ENETUNREACH,
+])
+def test_transient_socket_errno_is_provider_transient(code):
+    import os
+
+    exc = urllib.error.URLError(OSError(code, os.strerror(code)))
+    err = _runtime_network_error(exc, _request())
+    assert isinstance(err, ProviderTransientError)
+    assert err.details == {"socket_errno": code, "socket_errno_name": errno.errorcode[code]}
+    assert gateway_helpers._should_retry_network_error(exc, 0, 2) is True
+    assert gateway_helpers._should_retry_network_error(exc, 2, 2) is False
+
+
+# LLM: 异常链（raise ... from / 隐式 context）里的 EINVAL 同样识别；分类只读结构化 errno。
+# 函数用途: 验证被二次包装的建连 EINVAL 仍为瞬时错误。
+def test_chained_einval_is_provider_transient():
+    try:
+        try:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        except OSError as inner:
+            raise urllib.error.URLError("connect failed") from inner
+    except urllib.error.URLError as outer:
+        err = _runtime_network_error(outer, _request())
+    assert isinstance(err, ProviderTransientError)
+    assert err.details["socket_errno"] == errno.EINVAL
+
+
+# LLM: 不属于连接瞬时状态的 errno（权限、文件不存在）和 OpenSSL 错误号仍按连接配置错误快速失败，不扩大重试面。
+# 函数用途: 验证非瞬时 errno 与 SSLError 不被误判为瞬时。
+@pytest.mark.parametrize("exc", [
+    urllib.error.URLError(OSError(errno.EACCES, "Permission denied")),
+    urllib.error.URLError(OSError(errno.ENOENT, "No such file or directory")),
+    urllib.error.URLError(__import__("ssl").SSLError(errno.EINVAL, "certificate verify failed")),
+])
+def test_non_transient_errno_stays_connection_error(exc):
+    err = _runtime_network_error(exc, _request())
+    assert isinstance(err, ProviderConnectionError)
+    assert not isinstance(err, ProviderRecoverableError)

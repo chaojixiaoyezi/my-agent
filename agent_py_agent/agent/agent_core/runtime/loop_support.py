@@ -1208,11 +1208,15 @@ def _persist_partial_native_turn(
 
 # LLM: 降档 trace 是本次运行新增的可选事实：只有真的产生过决策才投影，否则整个键不出现
 #   （开关关闭/从未触发时对外诊断保持旧结构，旧字段行为与基线一致）。
-# 函数用途: 把降档决策 trace 按需转成诊断字段，没有决策时返回空 dict。
+#   背靠背只思考截断提前收口（response_decision 写的 consecutive_thinking_only_truncation_stop）同样按需投影，
+#   让 MODEL_RESPONSE_TRUNCATED 终态能说明是"连续失控被截停"而不是"续跑预算用完"。
+# 函数用途: 把降档决策 trace 与连续失控收口事实按需转成诊断字段，都没有时返回空 dict。
 def _thinking_downgrade_diagnostics(live_state: dict[str, object]) -> dict[str, object]:
     trace = live_state.get("truncation_thinking_downgrade_trace")
     rows = [dict(item) for item in list(trace or []) if isinstance(item, dict)]
-    return {"truncation_thinking_downgrades": rows} if rows else {}
+    stop = live_state.get("consecutive_thinking_only_truncation_stop")
+    return {**({"truncation_thinking_downgrades": rows} if rows else {}),
+            **({"consecutive_thinking_only_truncation_stop": dict(stop)} if isinstance(stop, dict) else {})}
 
 
 def _record_foreground_wait(agent, params, response) -> None:

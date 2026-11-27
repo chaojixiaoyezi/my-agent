@@ -273,15 +273,45 @@ class _HeartbeatTicker:
             self._idle.wait(timeout)
 
 
+# runner 停止事实读取被推迟（容量准入拒绝、恢复待办等 RuntimeDatabaseDeferred）时，两条告警之间的最短间隔（秒）：
+#   推迟是下一拍会自然重试的暂态，期间只计数，下一条告警带上合并的次数，不再每拍每个 runner 打一整段 traceback。
+_RUNNER_STOP_DEFERRED_LOG_INTERVAL_SECONDS = 60.0
+_RUNNER_STOP_DEFERRED_LOG_LOCK = threading.Lock()
+# 进程内推迟告警的节流状态：下一条可打印的单调时刻、此前被合并的次数（只在上面的锁内读写）。
+_RUNNER_STOP_DEFERRED_LOG = {"next_at": 0.0, "merged": 0}
+
+
+# LLM: 60TUI-W1：推迟不是停止（读失败不当停止的口径不变），也不是缺陷；按进程节流成一行摘要（原因码 + 合并次数），
+#   不带 traceback。日志在锁外写，锁内只做计数，不让慢日志拖住别的心跳线程。
+# 函数用途: 记一次 runner 停止事实读取被推迟。
+def _note_runner_stop_deferred(lease: RunnerSessionPoolLease, error: BaseException) -> None:
+    now = time.monotonic()
+    with _RUNNER_STOP_DEFERRED_LOG_LOCK:
+        if now < _RUNNER_STOP_DEFERRED_LOG["next_at"]:
+            _RUNNER_STOP_DEFERRED_LOG["merged"] += 1
+            return
+        merged = _RUNNER_STOP_DEFERRED_LOG["merged"]
+        _RUNNER_STOP_DEFERRED_LOG.update(next_at=now + _RUNNER_STOP_DEFERRED_LOG_INTERVAL_SECONDS, merged=0)
+    logging.getLogger(__name__).warning(
+        "runner 停止状态读取暂缓，下一拍重试 (run_id=%s reason=%s merged=%d)",
+        lease.run_id, getattr(error, "reason", "") or type(error).__name__, merged,
+    )
+
+
 # LLM: 持久权威已关闭才中断同进程命名 token；不会向共享 PID 发信号，缺 token 留给注册后的同一状态复核。
+#   60TUI-W1：RuntimeDatabaseDeferred（准入拒绝等）按节流摘要记，其它读取失败仍逐次带 traceback；两者都不当停止。
 # 函数用途: 将其它进程提交的停止转换为本 worker 的模型/工具协作中断。
 def _relay_runner_stop(lease: RunnerSessionPoolLease) -> bool:
     from ...concurrency.interrupt import interrupt_by_name
+    from ...runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from ...subagents.runner_control import runner_attempt_cancelled
 
     try:
         if not runner_attempt_cancelled(lease.manager, lease.run_id, lease.attempt_id):
             return False
+    except RuntimeDatabaseDeferred as deferred:
+        _note_runner_stop_deferred(lease, deferred)
+        return False
     except Exception:
         logging.getLogger(__name__).warning("runner 停止状态读取未确认 (run_id=%s)", lease.run_id, exc_info=True)
         return False

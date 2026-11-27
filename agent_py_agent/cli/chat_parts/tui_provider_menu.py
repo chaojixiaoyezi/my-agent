@@ -85,6 +85,7 @@ _REASONING_CONTROL_CHOICES = [
     ("auto", "自动（只对已核对的服务商生效，其余视为不支持）"),
     ("effort", "按推理强度档位发送（reasoning_effort / output_config.effort）"),
     ("budget", "按思考预算发送（thinking.budget_tokens；部分服务商只按开/关生效）"),
+    ("chat_template", "按聊天模板开关（chat_template_kwargs.enable_thinking；vLLM/SGLang 上的 Qwen3 等，只支持开/关）"),
     ("none", "不支持调节（不发任何推理参数）"),
 ]
 # 结构化输出方式的表单选项；取值与 backends/structured_output_mode.STRUCTURED_OUTPUT_MODES 一致，文案只供人读。

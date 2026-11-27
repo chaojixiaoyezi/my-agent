@@ -27,6 +27,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import EllipsisType
 
@@ -35,8 +36,11 @@ from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLit
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
+    owns_connection_scope,
     scoped_guarded_connection,
+    shareable_open_requested,
     sqlite_connection_factory,
+    sqlite_connection_reuse,
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
@@ -48,6 +52,7 @@ from .recovery_guard import (
     close_runtime_connection,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
+    parked_runtime_facts,
     runtime_db_exclusive_owned,
     runtime_db_recovery_error,
     runtime_db_recovery_pending,
@@ -123,6 +128,27 @@ def _close_runtime_after_error(conn, original=None):
         if original is None:
             raise
         original.sqlite_cleanup_error = cleanup
+
+# 60TUI-W1：本段 runtime.db 读写借用的停放开启方标签（S3-11a shared，常量）；None 时沿原行为（归还或作用域结束即物理关闭）。
+_RUNTIME_PARKING_OPENER: ContextVar[object | None] = ContextVar("runtime_db_parking_opener", default=None)
+
+
+# LLM: 60TUI-W1：runner 心跳等高频短探针跑在没有自有连接作用域的池线程上，原先每次都新开一条 runtime.db 物理连接（准入、
+#   代次门、schema 核对、PRAGMA），读完即关；几十个 runner 每 5 s 一拍就是每秒数次开关，挤占每库准入。这里只给这段借用
+#   声明开启方标签，由 _runtime_connection_scope 交给 S3-11a 停放栈：先借停放连接，归还时复位、核对后再停放（每库至多
+#   SQLITE_PARKED_PER_DB_COUNT 条，闲置到期即关，准入受压时最先被回收，所以不跨拍挤占额度）。本线程已有自有作用域时
+#   不声明：借用并入原作用域缓存项，不多占一条连接。事务、逐次代次核对与错误分型都不变。
+# 函数用途: 让一段 runtime.db 短读在无自有作用域的线程上复用停放连接，并在同一作用域里共用一条物理连接。
+@contextmanager
+def parked_runtime_connection_reuse(opener: object) -> Iterator[None]:
+    token = None if owns_connection_scope() else _RUNTIME_PARKING_OPENER.set(opener)
+    try:
+        with sqlite_connection_reuse():
+            yield
+    finally:
+        if token is not None:
+            _RUNTIME_PARKING_OPENER.reset(token)
+
 
 #: 每个 owner 的权威库文件名，位于 owner home 根（A.1 唯一 runtime.db）。
 RUNTIME_DB_FILENAME = "runtime.db"
@@ -949,13 +975,25 @@ class RuntimeSchemaMixin:
         factory = sqlite_connection_factory()
         if (read_only or existing_only) and factory is TrackedSQLiteConnection:
             factory = _RuntimeReadConnection
+        # 60TUI-W1：停放打开（只在 _shared_connector 为本库调用工厂期间）用可跟踪游标并允许异线程独占借用；原生打开之前
+        #   （代次门已持 SH）取库与代次锁身份，标记可停放时比对（与 connect_projection_sqlite 的 S3-11a/T4-10 同口径）。
+        shareable = not (read_only or existing_only) and shareable_open_requested(self.db_path)
+        if shareable:
+            factory = TrackedSQLiteConnection
+        options = {"check_same_thread": False} if shareable else {}
+        birth = []
         if (read_only or existing_only) and not os.path.lexists(self.db_path):
             # ro/existing_only 的 URI 打开本就不建库；缺库时不进代次门，免得为不存在的库建目录与锁侧车。
             raise sqlite3.OperationalError("unable to open database file")
+
+        # 函数用途: 在代次门内原生打开运行库；可停放打开时先记下打开前的库与代次锁身份。
+        def open_native():
+            if shareable:
+                birth.append(parked_runtime_facts(self.db_path))
+            return sqlite3.connect(address, timeout=timeout, uri=read_only or existing_only, factory=factory, **options)
+
         conn = guarded_runtime_connect(
-            self.db_path,
-            lambda: sqlite3.connect(address, timeout=timeout, uri=read_only or existing_only, factory=factory),
-            admission_wait_seconds=0.0 if existing_only else None,
+            self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else None,
         )
         conn.row_factory = sqlite3.Row
         if not read_only:
@@ -985,6 +1023,10 @@ class RuntimeSchemaMixin:
         except BaseException as error:
             _close_runtime_after_error(conn, error)
             raise
+        if shareable:
+            # 固定设置都已在这次打开里做完；_shared_connector 据此把连接标为可停放（身份不符时照旧归还即关闭）。
+            conn._cross_thread_shareable = True
+            conn._shareable_facts = birth[0] if birth else None
         return conn
 
     # LLM: 原F1只按path/read_only缓存；新增C existing_only须独立短连接，不能继承或污染原30秒rw预算。
@@ -1043,7 +1085,9 @@ class RuntimeSchemaMixin:
             return conn
 
         try:
-            with scoped_guarded_connection(self.db_path, self.read_only, connect) as conn:
+            # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
+            shared = None if self.read_only else _RUNTIME_PARKING_OPENER.get()
+            with scoped_guarded_connection(self.db_path, self.read_only, connect, shared=shared) as conn:
                 try:
                     if not self.read_only and not fresh:
                         require_runtime_schema_generation(conn)

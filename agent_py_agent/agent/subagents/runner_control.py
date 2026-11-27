@@ -2,20 +2,24 @@
 # 模块用途: 让 runner 在自己的进程里识别原执行轮已被停止，避免按共享 PID 杀掉其它任务。
 from __future__ import annotations
 
+# 60TUI-W1：runner 停止事实探针借用 runtime.db 停放连接时用的开启方标签（S3-11a shared 键的一部分）。
+RUNNER_STOP_PROBE_SQLITE_OPENER = "runner_control.stop_probe"
+
 
 # LLM: 只把明确取消、UNKNOWN、废弃、代次替换或显式暂停/待生效控制当原轮失效；自然完成/失败不在正常结果提交途中制造中断。
 # 查询错误由调用方保留，不能把暂时读失败当取消；空身份的 dry run 不受此入口控制。
 # S3-11a-cw：两次 runtime.db 读在同一连接作用域里共用一条物理连接（心跳每拍原先各新开一次）；作用域不跨等待、不持事务。
+# 60TUI-W1：心跳池线程没有自有作用域，原先每拍仍新开、关闭一条物理连接；改为借停放连接（有自有作用域时照旧并入）。
 # 函数用途: 从唯一状态源判断原 runner 是否应停止，无写入、信号或新执行副作用。
 def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> bool:
-    from ..io.sqlite_scope import sqlite_connection_reuse
+    from ..runtime_db.schema import parked_runtime_connection_reuse
     from .task_control import task_control_blocks_execution
 
     if not attempt_id:
         return False
     repo = manager.runtime_db
     if repo is not None:
-        with sqlite_connection_reuse():
+        with parked_runtime_connection_reuse(RUNNER_STOP_PROBE_SQLITE_OPENER):
             row = repo.agent_run_for_run_id(run_id)
             if row is None:
                 raise RuntimeError("runner 原执行权记录不可读")

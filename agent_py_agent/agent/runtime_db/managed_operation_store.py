@@ -86,6 +86,7 @@ from .operations import (
     next_tool_operation_generation,
     tool_operation_request_fingerprint,
 )
+from .recovery_guard import retry_settlement_admission
 from .tool_result_blobs import (
     commit_tool_result_blob,
     externalize_tool_result,
@@ -362,34 +363,7 @@ class ManagedOperationStore:
                 f"settle 拒绝: operation {request.operation_id} 缺少 holder 标识"
             )
         try:
-            if request.status == TOOL_OPERATION_UNKNOWN:
-                reason = str(request.unknown_reason or "") or "effect_outcome_unknown"
-                # 结果未知也要把提供方回报的结构化结果和错误码留下（reported_error_code、退出码等），
-                # 否则事后只剩一句 effect_outcome_unknown，排障无从下手；状态仍是 UNKNOWN，不会被重放。
-                _mark_unknown_single_transaction(
-                    self._repo,
-                    request.operation_id,
-                    holder_id=str(request.holder_id or ""),
-                    mark=_UnknownMark(reason, _json_payload(request.result), str(request.error_code or "")),
-                    expected_generation=int(request.generation or 0),
-                )
-            else:
-                outcome = (
-                    OP_SUCCEEDED
-                    if request.status == TOOL_OPERATION_SUCCEEDED
-                    else OP_FAILED
-                )
-                # seq 248 #2：details 注入 holder/generation CAS 期望（settle
-                # 内部 pop，不进 outcome_json）。
-                details = _completion_payload(self._repo, request)
-                details["_holder_id"] = str(request.holder_id or "")
-                details["_expected_generation"] = int(request.generation or 0)
-                _settle_operation_via_repo(
-                    self._repo,
-                    request.operation_id,
-                    outcome=outcome,
-                    details=details,
-                )
+            retry_settlement_admission(lambda: self._persist_completion(request))
         except RuntimeConflictError:
             # seq 253 #2：身份/代数/epoch 冲突被拒 ≠ 执行结果不明——冲突不改写
             # 当前权威行（保持原状态让真 holder 继续/收口）；只有真实持久化
@@ -407,6 +381,43 @@ class ManagedOperationStore:
                 reason=f"settle_crash:{type(exc).__name__}",
             )
             raise
+        return self._settled_record(request)
+
+    # LLM: 每次调用都重新构造 payload（settle 会弹出 details 里的 CAS 内部键）；大结果 blob 按内容寻址落盘，
+    #   重试重写同一份内容。UNKNOWN 分支同样只写一次事务，失败整体回滚。
+    # 函数用途: 把一次终态（或未知）结算写进权威库；供有界准入重试整体重放。
+    def _persist_completion(self, request: ToolOperationCompletionRequest) -> None:
+        if request.status == TOOL_OPERATION_UNKNOWN:
+            reason = str(request.unknown_reason or "") or "effect_outcome_unknown"
+            # 结果未知也要把提供方回报的结构化结果和错误码留下（reported_error_code、退出码等），
+            # 否则事后只剩一句 effect_outcome_unknown，排障无从下手；状态仍是 UNKNOWN，不会被重放。
+            _mark_unknown_single_transaction(
+                self._repo,
+                request.operation_id,
+                holder_id=str(request.holder_id or ""),
+                mark=_UnknownMark(reason, _json_payload(request.result), str(request.error_code or "")),
+                expected_generation=int(request.generation or 0),
+            )
+            return
+        outcome = (
+            OP_SUCCEEDED
+            if request.status == TOOL_OPERATION_SUCCEEDED
+            else OP_FAILED
+        )
+        # seq 248 #2：details 注入 holder/generation CAS 期望（settle
+        # 内部 pop，不进 outcome_json）。
+        details = _completion_payload(self._repo, request)
+        details["_holder_id"] = str(request.holder_id or "")
+        details["_expected_generation"] = int(request.generation or 0)
+        _settle_operation_via_repo(
+            self._repo,
+            request.operation_id,
+            outcome=outcome,
+            details=details,
+        )
+
+    # 函数用途: 结算写入后读回权威行。
+    def _settled_record(self, request: ToolOperationCompletionRequest) -> ToolOperationRecord:
         record = _operation_record(
             self._repo,
             request.operation_id,

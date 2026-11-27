@@ -8,15 +8,17 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from ..common import json_io
 from ..observability import health_metrics
 
+T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 _CONNECTIONS = threading.local()
 _HELD_CONNECTIONS = {}
@@ -80,6 +82,46 @@ class RuntimeDatabaseRecoveryRequired(RuntimeDatabaseDeferred):
     status = "requires_recovery"
     code = "RUNTIME_DB_RECOVERY_REQUIRED"
     error_code = "RUNTIME_DB_RECOVERY_REQUIRED"
+
+
+# 效果后结算（工具操作账本 finish）遇到“连接准入被拒、事务从未开始”时的有界重试总预算（秒）：远小于执行锁租约 EXEC_LOCK_LEASE_SECONDS，
+# 到期仍按原规则记 UNKNOWN。2026-11-27 60 路压测：runtime.db 单库连接满载，已完成的写入在结算时被拒而记成未知。
+SETTLE_ADMISSION_RETRY_BUDGET_SECONDS = 5.0
+
+
+# LLM: 只重试“连接准入被拒、事务从未开始”的 RuntimeDatabaseDeferred（effect_outcome=not_started、仍是 deferred 且
+#   retryable）：本线程持有事务时（admission_wait=skipped_in_transaction）等待只会拖住别人，不重试；取消或中断时立即
+#   放弃，交回原 UNKNOWN 收口。其它异常（冲突、结构损坏、真实写失败）原样上抛，语义不变。
+# 函数用途: 判断一次结算持久化失败是否属于可安全重放的准入延后。
+def _settle_admission_retryable(exc: BaseException) -> bool:
+    from ..common.cancellation import cancellation_requested
+    from ..concurrency.interrupt import is_interrupted
+    return (isinstance(exc, RuntimeDatabaseDeferred) and exc.status == "deferred" and exc.retryable is True
+            and exc.effect_outcome == "not_started"
+            and getattr(exc, "admission_wait", "") != "skipped_in_transaction"
+            and not (cancellation_requested() or is_interrupted()))
+
+
+# LLM: 退避沿 concurrency.retry.jittered_backoff，基数取连接池自身的准入等待上限 SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+#   （每次重试仍先走池的“回收 + 有界 FIFO 等待”），抖动错开同秒重试；总时长不超过 SETTLE_ADMISSION_RETRY_BUDGET_SECONDS，
+#   到期把最后一次延后原样上抛。
+# 函数用途: 在有界预算内重放效果后结算的持久化，返回 persist 的结果。
+def retry_settlement_admission(persist: Callable[[], T]) -> T:
+    from ..concurrency.retry import jittered_backoff
+    from ..io.sqlite_pool import SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+
+    deadline = time.monotonic() + SETTLE_ADMISSION_RETRY_BUDGET_SECONDS
+    attempt = 0
+    while True:
+        try:
+            return persist()
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _settle_admission_retryable(exc):
+                raise
+            attempt += 1
+            time.sleep(min(remaining, jittered_backoff(attempt, base_delay=SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
+                                                       max_delay=SETTLE_ADMISSION_RETRY_BUDGET_SECONDS)))
 
 
 def is_retryable_projection_read(error: BaseException) -> bool:

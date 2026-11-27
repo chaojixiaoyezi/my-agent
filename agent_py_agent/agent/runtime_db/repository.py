@@ -708,6 +708,53 @@ def _uncertain_attempt_mutation_ids(
 
 # LLM: RuntimeDB unknown 恢复和曾 unknown 后被取消的回合共用原事务只读证明；资源全部稳定才返回工具报告，不改运行账。
 # 函数用途: 先核工具归档，再核资源稳定性，共用副作用安全闸而不重放或改写运行账。
+# LLM: 执行绑定不符时只报告真正不同的字段：expected 来自请求上的 runtime_authority，actual 来自 RuntimeDB current 指针，
+#   诊断要能直接看出是 attempt 还是 agent_run 换了、换成了谁（60-TUI w39 的回执只有 execution_binding_changed）。
+# 函数用途: 列出请求绑定与 RuntimeDB 当前执行之间不一致的身份字段及其期望值/实际值。
+def _execution_binding_mismatch(
+    row: sqlite3.Row, expected_attempt_id: str, expected_agent_run_id: str,
+) -> dict[str, dict[str, str]]:
+    actual = {"attempt_id": str(row["current_attempt_id"] or ""), "agent_run_id": str(row["agent_run_id"] or "")}
+    expected = {"attempt_id": str(expected_attempt_id or ""), "agent_run_id": str(expected_agent_run_id or "")}
+    return {key: {"expected": expected[key], "actual": actual[key]}
+            for key in actual if expected[key] and expected[key] != actual[key]}
+
+
+# LLM: 核心先 create_attempt、再把精确身份发布到请求（bind_runtime_authority）；发布被请求栅栏拒绝或进程中断即终止，
+#   尚未进入模型或工具。所以同一 agent_run 上比请求绑定更新、且（含中间各代）没有任何工具操作的 current attempt，
+#   只能是丢了执行权的旧持有者在发布前留下的未绑定 attempt：它没有副作用，不能让整个请求判成持久化失败。
+#   换了 agent_run、请求绑定的 attempt 不属于这个 run、或更新的任一代已有工具操作，都仍按绑定已变化拒绝（fail-closed）。
+# 函数用途: 判断 current attempt 是否是比请求绑定更新、从未发布绑定的无副作用 attempt，是则返回诊断事实，否则返回 None。
+def _stale_unbound_attempt(conn: sqlite3.Connection, row: sqlite3.Row, expected_attempt_id: str) -> dict[str, object] | None:
+    agent_run_id = str(row["agent_run_id"] or "")
+    actual_id = str(row["current_attempt_id"] or "")
+    bound = conn.execute(
+        "SELECT attempt_generation, status FROM agent_attempts WHERE attempt_id = ? AND agent_run_id = ?",
+        (expected_attempt_id, agent_run_id),
+    ).fetchone()
+    actual = conn.execute(
+        "SELECT attempt_generation FROM agent_attempts WHERE attempt_id = ? AND agent_run_id = ?",
+        (actual_id, agent_run_id),
+    ).fetchone()
+    if bound is None or actual is None:
+        return None
+    bound_generation, actual_generation = int(bound["attempt_generation"] or 0), int(actual["attempt_generation"] or 0)
+    if actual_generation <= bound_generation:
+        return None
+    newer_operation = conn.execute(
+        "SELECT 1 FROM tool_operations op JOIN agent_attempts aa ON aa.attempt_id = op.attempt_id "
+        "WHERE aa.agent_run_id = ? AND aa.attempt_generation > ? LIMIT 1",
+        (agent_run_id, bound_generation),
+    ).fetchone()
+    if newer_operation is not None:
+        return None
+    return {
+        "attempt_id": actual_id, "attempt_status": str(row["attempt_status"] or ""),
+        "attempt_generation": actual_generation, "bound_attempt_id": str(expected_attempt_id),
+        "bound_attempt_generation": bound_generation, "bound_attempt_status": str(bound["status"] or ""),
+    }
+
+
 def _active_turn_effect_recovery_report(
     conn: sqlite3.Connection, attempt_id: str, recorded: dict[str, dict[str, str]],
 ) -> dict[str, object]:
@@ -1541,9 +1588,27 @@ class RuntimeRepository(
             if row is None:
                 return {"recovered": False, "status": "absent", "reason": "no_exact_run"}
             attempt_id = str(row["current_attempt_id"] or "")
-            if ((expected_attempt_id and attempt_id != expected_attempt_id)
-                    or (expected_agent_run_id and row["agent_run_id"] != expected_agent_run_id)):
-                return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed"}
+            mismatch = _execution_binding_mismatch(row, expected_attempt_id, expected_agent_run_id)
+            diagnostics: dict[str, Any] = {}
+            if mismatch:
+                diagnostics = {"binding_mismatch": mismatch}
+                stale = _stale_unbound_attempt(conn, row, expected_attempt_id) if set(mismatch) == {"attempt_id"} else None
+                if stale is None:
+                    return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed", **diagnostics}
+                diagnostics["stale_unbound_attempt"] = stale
+                # 请求最后绑定的 attempt 仍按原口径过副作用证明：unknown 必须证明，非终态不能被跳过。
+                bound_status = str(stale["bound_attempt_status"])
+                if bound_status not in _ATTEMPT_TERMINAL_STATUSES:
+                    return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed", **diagnostics}
+                if bound_status == ATTEMPT_STATUS_UNKNOWN:
+                    bound_report = _active_turn_effect_recovery_report(conn, expected_attempt_id, recorded)
+                    if bound_report.get("ok") is not True:
+                        return {"recovered": False, "status": "blocked", "attempt_id": expected_attempt_id,
+                                **bound_report, **diagnostics}
+                    if int(bound_report.get("cancelled_unstarted_operation_count") or 0):
+                        # 原路径只在 current attempt 上取消未启动的领取；这里不替非 current 的绑定 attempt 改账，仍拒绝。
+                        return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed",
+                                "attempt_id": expected_attempt_id, **diagnostics}
             attempt_status = str(row["attempt_status"] or "")
             if attempt_status in {"running", "created"} and _mark_dead_runner_attempt_unknown(
                 conn, row, time.time(),
@@ -1564,6 +1629,7 @@ class RuntimeRepository(
                         recovery_reason or "attempt_not_unknown"
                     ),
                     "attempt_id": attempt_id,
+                    **diagnostics,
                 }
             operation_report = _active_turn_effect_recovery_report(
                 conn,
@@ -1576,10 +1642,11 @@ class RuntimeRepository(
                     "status": "blocked",
                     "attempt_id": attempt_id,
                     **operation_report,
+                    **diagnostics,
                 }
             if settled_unknown:
                 return {"recovered": False, "status": "not_required", "reason": "attempt_already_terminal",
-                        "attempt_id": attempt_id}
+                        "attempt_id": attempt_id, **diagnostics}
             _cancel_unstarted_tool_operations(
                 conn,
                 agent_run_id=str(row["agent_run_id"] or ""),
@@ -1601,7 +1668,7 @@ class RuntimeRepository(
                     **operation_report,
                 },
             )
-            return {**result, "status": "recovered" if result.get("recovered") else "blocked"}
+            return {**result, "status": "recovered" if result.get("recovered") else "blocked", **diagnostics}
 
     # LLM: RuntimeDB 换代修复仅信 current 指针，按原 UNKNOWN/DIRTY 路径清理非 current；无候选先只读返回，不能用年龄或模型文字授予执行权。
     # This upgrade repair trusts only the current_attempt pointer, never PID age or model

@@ -57,6 +57,7 @@ from .provider_backoff import (
     note_provider_endpoint,
     note_provider_transport_failure_time,
     provider_attempt_controls_transport_retries,
+    provider_first_event_callback,
     provider_transport_scope,
 )
 from .provider_send_gate import provider_send_attempt
@@ -94,6 +95,15 @@ _RETRYABLE_NETWORK_ERROR_MARKERS = frozenset(
         "broken pipe",
         "temporarily unavailable",
     }
+)
+# 建连/发送阶段描述连接或网络路径瞬时状态的 errno（按名字取，平台没有的跳过）；只认数值，不读错误正文。
+# EINVAL：macOS 上连接刚建立就被对端重置后，http.client 紧接着 setsockopt(TCP_NODELAY) 会报 EINVAL
+# （2026-11-27 60 路压测 w56：两条隧道同秒断开，126 轮工具的长任务被当成"配置错误"直接终止）。
+_TRANSIENT_SOCKET_ERRNOS = frozenset(
+    value for value in (getattr(errno, name, None) for name in (
+        "EINVAL", "ECONNRESET", "ECONNABORTED", "EPIPE", "ENOTCONN", "ENETRESET",
+        "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EHOSTDOWN",
+    )) if isinstance(value, int)
 )
 _CONTEXT_WINDOW_HTTP_STATUS_CODES = frozenset({400, 413, 422})
 _CONTEXT_WINDOW_ERROR_MARKERS = frozenset(
@@ -375,9 +385,14 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
     # 函数用途: 完成一次有界 HTTP 正文读取，所有出口释放当前响应。
     def _once() -> bytes:
         with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
-            with _provider_interrupt_callback(response_guard.interrupt):
-                with _request_deadline_scope(request, response_guard):
-                    return finish_body_read(resp, read_response_body(resp, request))
+            with _provider_interrupt_callback(response_guard.cancel):
+                try:
+                    with _request_deadline_scope(request, response_guard):
+                        return finish_body_read(resp, read_response_body(resp, request))
+                except _NETWORK_IO_ERRORS as exc:
+                    if response_guard.cancelled:
+                        raise InterruptedError("模型接口请求已被用户停止") from exc
+                    raise
 
     try:
         raw = _retry_unlabeled_rejection(_once) if request.max_retries is None else _once()
@@ -405,8 +420,13 @@ def get_json(request: GatewayRequest) -> dict[str, Any]:
     req = urllib.request.Request(request.url, method="GET", headers=request.headers)
     try:
         with _gateway_response_scope(_gateway_urlopen(req, request)) as (resp, response_guard):
-            with _provider_interrupt_callback(response_guard.interrupt):
-                raw = resp.read()
+            with _provider_interrupt_callback(response_guard.cancel):
+                try:
+                    raw = resp.read()
+                except _NETWORK_IO_ERRORS as exc:
+                    if response_guard.cancelled:
+                        raise InterruptedError("模型接口请求已被用户停止") from exc
+                    raise
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
@@ -467,7 +487,7 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
 # 函数用途: 读取模型流并及时收回超时连接；因超时关闭产生的断流仍记真实超时阶段。
 def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
     with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
-        with _provider_interrupt_callback(response_guard.interrupt):
+        with _provider_interrupt_callback(response_guard.cancel):
             if _provider_is_interrupted():
                 raise InterruptedError("模型接口流式请求已被用户停止")
             # 会话运行时 对每次 stream.next() 使用 idle timeout：首包可按 prompt
@@ -487,11 +507,16 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
             )
             watchdog.start()
 
+            confirm_first_event = [provider_first_event_callback()]
+
             # LLM: Only a valid SSE data record transitions the request from prefill budget to steady-state idle.
+            #   首条有效 data 同时证明线路已恢复：若本次是半开探针，立即放行同线路其它调用（只调用一次，不进热路径）。
             # 函数用途: 首条及后续有效 data 到达时同时刷新 watchdog，并把 socket 切回常规空闲超时。
             def _touch_data_line() -> None:
                 watchdog.touch()
                 _set_response_read_timeout(resp, request.timeout)
+                if confirm_first_event:
+                    confirm_first_event.pop()()
 
             try:
                 yield from _iter_sse_data_lines(
@@ -506,7 +531,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                     raise _stream_timeout_error(request, watchdog.timeout_stage)
                 remaining_deadline_seconds(request.deadline)
             except (*_NETWORK_IO_ERRORS, ValueError) as exc:
-                if _provider_is_interrupted():
+                if _provider_is_interrupted() or response_guard.cancelled:
                     raise InterruptedError("模型接口流式请求已被用户停止") from exc
                 if watchdog.timed_out or _is_timeout_exception(exc):
                     raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
@@ -522,7 +547,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                 # must remain visible as a programmer bug.
                 if watchdog.timed_out:
                     raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
-                if _provider_is_interrupted():
+                if _provider_is_interrupted() or response_guard.cancelled:
                     raise InterruptedError("模型接口流式请求已被用户停止") from exc
                 raise
             finally:
@@ -658,6 +683,18 @@ class _GatewayResponseGuard:
         self._lock = threading.Lock()
         self._closed = False
         self.aborted = False
+        self.cancelled = False
+
+    # LLM: 只挂在停止回调上：先记下“本响应因用户/父任务停止而被关”，再唤醒读取。读线程据此把随后的断流判为用户停止，
+    #   不再只靠读线程自己的中断标记（标记可能已被消费，或停止投递在另一线程/续体上）；否则一次主动取消会按传输失败
+    #   计入端点熔断，把同节点其它新调用拦 60 s（2026-11-27 60 路压测：节点 1 客户端 cancel 后 20 s 出现
+    #   consecutive_failures=2 的共享退避）。空闲/期限超时仍走 interrupt，不置此位。
+    # 函数用途: 以用户停止的名义关闭当前响应，并留下停止证明。
+    def cancel(self) -> None:
+        """用户停止关闭本响应，并留下可供读线程核对的停止证明。"""
+        with self._lock:
+            self.cancelled = True
+        self.interrupt()
 
     # LLM: 当前响应的关闭只走这个串行 guard；socket 获取与严格读取共用唯一 helper，不关闭其它请求资源。
     #   aborted 记下“被中断/到期/读失败中止过”，长连接收尾据此拒绝把这条连接放回池。
@@ -1620,11 +1657,14 @@ def _runtime_network_error(exc: BaseException, request: GatewayRequest) -> Runti
             stage="provider_declared",
         )
     if _is_transient_network_error(exc):
+        socket_errno = _transient_socket_errno(exc)
         return ProviderTransientError(
             "网络请求失败: "
             f"模型接口 {host} 临时断开、拒绝连接或连接被重置（{request.url}）。"
             "本次请求可由重试/恢复/接管继续处理；"
-            f"底层错误: {reason}"
+            f"底层错误: {reason}",
+            details=({"socket_errno": socket_errno, "socket_errno_name": errno.errorcode.get(socket_errno, "")}
+                     if socket_errno is not None else None),
         )
     return ProviderConnectionError(
         "网络请求失败: "
@@ -1652,6 +1692,8 @@ def _is_transient_network_error(exc: BaseException) -> bool:
         return True
     if _is_connection_refused_exception(exc):
         return True
+    if _transient_socket_errno(exc) is not None:
+        return True
     text = _network_error_text(exc).lower()
     return any(marker in text for marker in _RETRYABLE_NETWORK_ERROR_MARKERS)
 
@@ -1670,6 +1712,20 @@ def _is_connection_refused_exception(exc: BaseException) -> bool:
         or getattr(item, "errno", None) == errno.ECONNREFUSED
         for item in _network_exception_chain(exc)
     )
+
+
+# LLM: 与 ECONNREFUSED 同一口径：遍历 urllib reason 与异常链，只认 OSError 的 errno 数值。这些 errno 描述连接或网络路径
+#   的瞬时状态；真正的配置错误（URL/scheme 非法、证书校验失败、HTTP 401/403/404）各有类型化分支，不经过这里，
+#   瞬时重试仍受原有有界预算约束，持续失败最终如实报重试耗尽而不是无限重试。SSLError 的 errno 是 OpenSSL
+#   错误号而不是系统 errno，明确排除。
+# 函数用途: 返回异常链里第一个属于瞬时套接字状态的 errno；没有时返回 None。
+def _transient_socket_errno(exc: BaseException) -> int | None:
+    for item in _network_exception_chain(exc):
+        system_error = isinstance(item, OSError) and not isinstance(item, ssl.SSLError)
+        value = getattr(item, "errno", None) if system_error else None
+        if type(value) is int and value in _TRANSIENT_SOCKET_ERRNOS:
+            return value
+    return None
 
 
 # LLM: 异常链遍历必须有 identity 去重和固定字段集合，不能递归读取任意用户对象属性。
