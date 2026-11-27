@@ -472,9 +472,11 @@ def _corruption_recovery_pending(path) -> bool:
     return runtime_db_recovery_pending(path) and runtime_db_corruption_recovery_pending(path)
 
 
+# LLM: Q-09：连接被标损坏（退役停放连接时本进程同库连接一并标记）或该库有待处理的结构损坏意图时，关闭不做 checkpoint。
+# 函数用途: 物理关闭一条受守护连接并确认关闭后归还登记。
 def close_runtime_connection(conn):
     record = _records()[0].get(id(conn))
-    if record is not None and _corruption_recovery_pending(record["path"]):
+    if record is not None and (record.get("damaged") or _corruption_recovery_pending(record["path"])):
         suppress_close_checkpoint(conn)
     try:
         conn.close()
@@ -733,6 +735,7 @@ def _close_parked_quietly(record) -> bool:
 # LLM: S3-11a：恢复、换库与意图处理的入口。先给该库换一个新的停放代次（借出中的连接归还时就不再停放），再在锁外逐条
 #   物理关闭；之前关闭未确认的记录一并重试。返回确认关闭的条数。T4-02：关完之后该库已无活连接时删掉代次表项。
 #   T8-01：damaged 为真（借出时发现库头已坏）时这些连接关闭都不做 checkpoint，不把 WAL 写进损坏的主文件。
+#   Q-09：恢复意图写下之前，本进程其它线程还借出着的同库连接也会归还或关闭；一并标损坏，它们关闭时同样不 checkpoint。
 # 函数用途: 退役该库在跨线程停放栈里的全部连接。
 def retire_parked_runtime_connections(path, *, damaged: bool = False) -> int:
     with _PARKED_LOCK:
@@ -742,6 +745,11 @@ def retire_parked_runtime_connections(path, *, damaged: bool = False) -> int:
         for record in retry:
             _UNCLOSED_PARKED.remove(record)
     if damaged:
+        pid = os.getpid()
+        with _HELD_LOCK:
+            for record in _HELD_CONNECTIONS.values():
+                if record["path"] == path and record["pid"] == pid:
+                    record["damaged"] = True
         for record in (*records, *retry):
             record["damaged"] = True
     closed = sum(_close_parked_quietly(record) for record in (*records, *retry))
