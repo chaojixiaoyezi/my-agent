@@ -230,6 +230,11 @@ def settle_runtime_run_for_result(
                     persisted = result
                 runner_receipt = _runner_closeout_receipt(fact, persisted, target, file_revision)
         if result is None and runner_receipt is None:
+            # Q-26(a)：结果文件按 run 重用、按摘要绑定 attempt（M30），已换代 attempt 的事实读不到自己的结果。缺结果时
+            #   仍按权威行的当前执行轮判换代（与 settle_agent_run 的 stale 闸同一规则）：换代后的事实永远不会收口，
+            #   按 stale_attempt 拒绝、由上层诊断一次后清账，不留成每个巡检周期都重读的 runner_result_missing。
+            if attempt_id and "current_attempt_id" in authority.keys() and authority["current_attempt_id"] != attempt_id:
+                return {**base, "state": CLOSEOUT_STALE_ATTEMPT, "reason": "stale_attempt", "retryable": False}
             return _noop_outcome(CLOSEOUT_NOT_APPLICABLE, "runner_result_missing")
         try:
             settled = repo.settle_agent_run(
