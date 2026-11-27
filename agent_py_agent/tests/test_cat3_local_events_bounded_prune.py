@@ -187,7 +187,13 @@ def test_legacy_active_file_expires_only_after_real_rotation(tmp_path):
     assert segment is not None
     store.record_event('current')
     active = store.events_path.read_bytes()
+    # Q-16：只看段尾不能删；64 KiB 一拍只够读尾窗，之后从游标续扫完整段才删。
     result = maintenance._expire_event_segments(store, 64 * 1024, age_before=time.time())
+    assert result['removed_segments'] == 0 and segment.exists()
+    for _ in range(3):
+        result = maintenance._expire_event_segments(store, STORAGE_LANE_SLICE_BYTES, age_before=time.time())
+        if result['removed_segments']:
+            break
     assert result['removed_segments'] == 1 and not segment.exists()
     assert store.events_path.read_bytes() == active
 

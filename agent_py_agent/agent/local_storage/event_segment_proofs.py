@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 # LLM: S2-1（裁决 1）：每个封存段的删除都要有独立证明，`break` 只作"后面的段多半也还活着"的扫描优化。
-#   按龄：段名日期（留一天余量）与段尾 created_at 都早于保留期，不依赖 SQL。
+#   按龄：段名日期（留一天余量）早于保留期；段尾仍在期内即保留，否则在字节预算内续扫整段、全部早于保留期才删
+#   （Q-16），不依赖 SQL。
 #   按量：轮转时的 manifest 记下的 DB 身份与当前库一致，且逐行读完整段、段内全部 event_id 都已不在表中。
 #   读不出或损坏的段移入隔离目录并留记录，不阻塞其后的段；隔离段只按龄删除。活动文件从不打开、截断或替换。
 # 模块用途: 提供封存事件段的按龄判定、manifest 读取、按量续读证明与坏段隔离。
 import json
+import math
 import os
 import re
 import stat
@@ -39,8 +41,19 @@ EVENT_SEGMENT_SQL_BATCH_COUNT = 900
 _SEGMENT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\.\d+)?\.jsonl")
 
 
+# 类用途: 段内容无法证明（坏行、缺换行、超长行）；调用方隔离该段。
 class EventSegmentCorrupt(ValueError):
     """段内容无法证明（坏行、缺换行、超长行）；调用方隔离该段。"""
+
+
+# LLM: 普通（非协调者）本地事件维护在破坏性提交前复读策略被否决时抛出；携带结构化原因、可续游标与已提交计数。
+# 类用途: 表示写门内策略复核拒绝继续执行本地事件删除。
+class LocalEventsDeletionVetoed(RuntimeError):
+    def __init__(self, reason: str, *, cursor: dict | None = None, progress: dict | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.cursor = cursor
+        self.progress = progress
 
 
 # 函数用途: 从轮转产生的段名取 UTC 日期；不是本维护封存的名字返回 None。
@@ -103,6 +116,20 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
     return (event_id, created_at), amount
 
 
+# LLM: Q-16：段尾在窗口内就足以保留整段，尾已过期还要整段扫描。只对大于尾窗、且不在续扫中的段先读尾窗：
+#   小段直接整段扫描只读一遍；续扫中的段上一拍已判过尾窗过期，不重读，尾窗吃光预算时也不会原地空转。
+# 函数用途: 按龄判定前的段尾预检，返回 ("retained" | "scan" | "partial", 已读字节)。
+def segment_tail_precheck(
+    path: Path, info: os.stat_result, max_bytes: int, age_before: float, *, resuming: bool,
+) -> tuple[str, int]:
+    if resuming or info.st_size <= EVENT_SEGMENT_TAIL_WINDOW_BYTES:
+        return "scan", 0
+    facts, scanned = segment_tail_facts(path, max_bytes)
+    if facts is None:
+        return "partial", 0
+    return ("retained" if facts[1] >= age_before else "scan"), scanned
+
+
 def _line_facts(line: bytes) -> tuple[str, float | None]:
     try:
         record = json.loads(line)
@@ -139,6 +166,123 @@ def read_segment_manifest(segment: Path) -> dict | None:
         if type(manifest.get(key)) is not int or manifest[key] < 0:
             return None
     return manifest
+
+
+# LLM: 只认单链接普通文件；返回 (lstat 结果, (dev, ino, size, mtime_ns)) 供提交前比对。
+# 函数用途: 取得封存段的非跟随文件身份，拒绝符号链接、目录和硬链接。
+def segment_file_identity(path: Path) -> tuple[os.stat_result, tuple[int, int, int, int]]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("event segment is not a single-link regular file")
+    return info, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+# LLM: 游标绑定 (segment, dev, ino, bytes, mtime_ns)；任一项变化都重置为 0，绝不跨文件版本沿用已扫前缀。
+# 函数用途: 校验并恢复封存段的按龄续扫位置。
+def age_scan_cursor(cursor: object, segment: Path, info: os.stat_result) -> dict:
+    fresh = {
+        "kind": "age_max",
+        "segment": segment.name,
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+        "bytes": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+        "offset": 0,
+        "lines": 0,
+        "max_created_at": None,
+    }
+    if not isinstance(cursor, dict) or any(
+        cursor.get(key) != fresh[key] for key in ("kind", "segment", "dev", "ino", "bytes", "mtime_ns")
+    ):
+        return fresh
+    offset, lines = cursor.get("offset"), cursor.get("lines")
+    if type(offset) is not int or type(lines) is not int or not 0 <= offset <= info.st_size or lines < 0:
+        return fresh
+    max_created_at = cursor.get("max_created_at")
+    if offset == 0:
+        return fresh
+    if lines <= 0 or type(max_created_at) not in (int, float) or not math.isfinite(max_created_at):
+        return fresh
+    return {**fresh, "offset": offset, "lines": lines, "max_created_at": float(max_created_at)}
+
+
+# LLM: Q-16：在现有字节预算内按 64KiB 块流式续扫整段，求真实 max_created_at；遇到窗口内记录立即返回 retained，
+#   预算耗尽返回 partial 并保留续点，绝不回退到尾行删除。扫描前后核对同一文件身份 (dev, ino, size, mtime_ns)。
+#   调用方先读段尾：段尾仍在窗口内直接保留，只有段尾已过期的段才走这里。
+# 函数用途: 对段尾已过期的封存段执行有界可续扫描，返回 (状态, 游标, 已读字节, 文件身份)。
+def scan_segment_max_created_at(
+    segment: Path, cursor: object, max_bytes: int, *, age_before: float | None = None,
+) -> tuple[str, dict, int, tuple[int, int, int, int] | None]:
+    handle, info = open_segment(segment)
+    file_id = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    scanned = 0
+    with handle:
+        if info.st_size == 0:
+            error = EventSegmentCorrupt("empty event segment")
+            error.scanned_bytes = 0
+            raise error
+        position = age_scan_cursor(cursor, segment, info)
+        initial_offset = position["offset"]
+        read_pos = initial_offset
+        handle.seek(read_pos)
+        carry = b""
+        max_ts = position["max_created_at"]
+        try:
+            while scanned < max_bytes and read_pos < info.st_size:
+                amount = min(EVENT_SEGMENT_TAIL_WINDOW_BYTES, max_bytes - scanned, info.st_size - read_pos)
+                chunk = handle.read(amount)
+                if not chunk:
+                    break
+                scanned += len(chunk)
+                read_pos += len(chunk)
+                buf = carry + chunk
+                cut = buf.rfind(b"\n") + 1
+                if cut == 0:
+                    carry = buf
+                    continue
+                start = 0
+                parsed_lines = 0
+                while start < cut:
+                    end = buf.index(b"\n", start)
+                    _event_id, created_at = _line_facts(buf[start:end])
+                    if created_at is None or not math.isfinite(created_at):
+                        raise EventSegmentCorrupt("event segment line has no valid created_at")
+                    if max_ts is None or created_at > max_ts:
+                        max_ts = created_at
+                    parsed_lines += 1
+                    if age_before is not None and created_at >= age_before:
+                        after = os.fstat(handle.fileno())
+                        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != file_id:
+                            return "changed", {}, scanned, None
+                        return "retained", {}, scanned, file_id
+                    start = end + 1
+                position["offset"] += cut
+                position["lines"] += parsed_lines
+                position["max_created_at"] = max_ts
+                carry = buf[cut:]
+        except EventSegmentCorrupt as error:
+            error.scanned_bytes = scanned
+            raise
+        after = os.fstat(handle.fileno())
+        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != file_id:
+            return "changed", {}, scanned, None
+    if read_pos >= info.st_size:
+        if carry:
+            error = EventSegmentCorrupt("event segment does not end with a newline")
+            error.scanned_bytes = scanned
+            raise error
+        if position["lines"] == 0 or position["max_created_at"] is None:
+            error = EventSegmentCorrupt("empty event segment")
+            error.scanned_bytes = scanned
+            raise error
+        if age_before is not None and position["max_created_at"] < age_before:
+            return "expired", position, scanned, file_id
+        return "retained", {}, scanned, file_id
+    if position["offset"] == initial_offset and carry and max_bytes >= STORAGE_LANE_SLICE_BYTES:
+        error = EventSegmentCorrupt("event segment line exceeds the slice byte budget")
+        error.scanned_bytes = scanned
+        raise error
+    return "partial", position, scanned, file_id
 
 
 # LLM: 游标只对同名段、同一 DB 身份、同 inode/大小/mtime 有效；任何一项变了都从头读（已证明的前缀不跨文件身份继承）。
@@ -304,20 +448,72 @@ def _record_legacy_segment_error(result: dict, code: str, name: str, error: Exce
         result["errors"].append({"code": code, "path": name, "error_type": type(error).__name__})
 
 
-# 函数用途: 固定尾窗读取所使用的文件身份，排除只读访问造成的 atime 变化。
-def _legacy_segment_stamp(path: Path) -> tuple[int, ...]:
-    info = path.lstat()
+# 函数用途: 从已有 stat 结果生成固定文件身份元组，排除只读访问造成的 atime 变化。
+def _legacy_segment_stamp_from_info(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-# LLM: 不推断 SQL 事实，只有段名和本段尾窗共同证明过期才删除。T8-05：删除到期段或到期隔离段失败（含写门内发现段已换）
-#   时 ok 为假，与有库分支删除失败报错一致；读不出、已隔离或隔离失败的段沿有库分支口径只记错误，ok 不变。
-# 函数用途: 在原写门里独立清理无库工作区的过期段及已有隔离段。
-def expire_legacy_event_segments_without_db(
-    segment_dir: Path, *, age_before: float | None, max_bytes: int, write=None,
+# 函数用途: 固定尾窗读取所使用的文件身份，排除只读访问造成的 atime 变化。
+def _legacy_segment_stamp(path: Path) -> tuple[int, ...]:
+    return _legacy_segment_stamp_from_info(path.lstat())
+
+
+# LLM: Q-22：按持久化游标轮转候选顺序；先续扫未完成段，再推进 after 之后的新段，最后重验未解决失败项。
+# 函数用途: 根据上一轮持久化游标计算本轮无库封存段的有序扫描列表。
+def _legacy_scan_candidates(
+    names: list[str], after: str, incoming_scan: dict | None, incoming_retry: list[str],
+) -> tuple[list[str], str]:
+    names_set = set(names)
+    retry = [name for name in incoming_retry if name in names_set]
+    scan_name = incoming_scan.get("segment") if isinstance(incoming_scan, dict) else None
+    if isinstance(scan_name, str) and scan_name in names_set:
+        start_index = names.index(scan_name)
+        tail = names[start_index:]
+        tail_set = set(tail)
+        return tail + [name for name in retry if name not in tail_set], (names[start_index - 1] if start_index else "")
+    if after:
+        tail = [name for name in names if name > after]
+        if tail:
+            tail_set = set(tail)
+            return tail + [name for name in retry if name not in tail_set], after
+    return names, ""
+
+
+# LLM: 仅组装下轮可续游标；预算耗尽保留 after 与段内偏移，未解决失败保留 retry_segments 与重验位置。
+# 函数用途: 根据本轮扫描进度与未解决项构造可持久化的无库事件游标。
+def _build_legacy_next_cursor(
+    *, budget_exhausted: bool, last_done: str, next_scan: dict | None,
+    unresolved: list[str], unvisited_retry: list[str], complete: bool,
 ) -> dict:
-    result = {"ok": True, "removed_segments": 0, "removed_bytes": 0, "expired_by_age": 0,
-              "quarantined_segments": 0, "scanned_bytes": 0, "complete": True, "errors": []}
+    combined_retry = list(dict.fromkeys([*unresolved, *unvisited_retry]))[:STORAGE_LANE_SLICE_ENTRIES]
+    if budget_exhausted:
+        cursor: dict = {"after": last_done}
+        if next_scan is not None:
+            cursor["segment_scan"] = next_scan
+        if combined_retry:
+            cursor["retry_segments"] = combined_retry
+            cursor["resume_at"] = combined_retry[0]
+        return cursor
+    if combined_retry:
+        return {"after": "", "retry_segments": combined_retry, "resume_at": combined_retry[0]}
+    if not complete:
+        return {"after": ""}
+    return {}
+
+
+# LLM: Q-16/Q-17/Q-22/Q-23：不推断 SQL 事实；段尾仍在窗口内即保留，段尾已过期的段在字节预算内
+#   流式续扫求整段最大值，预算不足留给下轮、绝不按尾行放行。T8-05/Q-23：删除到期段或到期隔离段失败时 ok 为假，
+#   读不出或隔离失败沿有库分支口径保持 ok=True，但必须置 complete=False、单独计入 failed_segments 并保留重验位置；
+#   成功隔离的坏段只计 quarantined_segments，不与本轮操作失败混计。
+# 函数用途: 在原写门里独立清理无库工作区的过期段及已有隔离段，并返回可续游标与准确回执。
+def expire_legacy_event_segments_without_db(
+    segment_dir: Path, *, age_before: float | None, max_bytes: int, write=None, cursor: dict | None = None,
+) -> dict:
+    result = {
+        "ok": True, "removed_segments": 0, "removed_bytes": 0, "expired_by_age": 0,
+        "quarantined_segments": 0, "failed_segments": 0, "scanned_bytes": 0,
+        "complete": True, "cursor": {}, "errors": [],
+    }
     if age_before is None:
         return result
     if type(max_bytes) is not int or max_bytes <= 0:
@@ -325,6 +521,26 @@ def expire_legacy_event_segments_without_db(
     identity = _event_directory_identity(segment_dir)
     if identity is None:
         return result
+
+    incoming_after = cursor.get("after", "") if isinstance(cursor, dict) and isinstance(cursor.get("after"), str) else ""
+    incoming_scan = cursor.get("segment_scan") if isinstance(cursor, dict) and isinstance(cursor.get("segment_scan"), dict) else None
+    incoming_retry = (
+        [item for item in cursor.get("retry_segments", ()) if isinstance(item, str)]
+        if isinstance(cursor, dict) and isinstance(cursor.get("retry_segments"), list)
+        else []
+    )
+
+    # 函数用途: 组装截至否决时刻的可续游标与已提交进度，附加到策略否决异常上。
+    def _attach_veto_state(veto: LocalEventsDeletionVetoed, *, resume_cursor: dict) -> LocalEventsDeletionVetoed:
+        veto.cursor = resume_cursor
+        veto.progress = {
+            key: result[key]
+            for key in (
+                "removed_segments", "removed_bytes", "expired_by_age",
+                "quarantined_segments", "failed_segments", "scanned_bytes",
+            )
+        }
+        return veto
 
     # 函数用途: 进入同一原末门后复核工作目录，避免对已更换目录执行旧证明。
     def commit(operation, *, touches_quarantine=False):
@@ -341,88 +557,307 @@ def expire_legacy_event_segments_without_db(
 
     # 本拍刚隔离的坏段留给后续维护，隔离证据不会在同一拍被按龄删掉。
     quarantine_write = partial(commit, touches_quarantine=True)
+    quarantine_details: dict = {}
     try:
-        removed, size = expire_quarantined_segments(segment_dir, age_before, quarantine_write)
-        result.update(removed_segments=removed, removed_bytes=size, expired_by_age=removed,
-                      complete=removed < STORAGE_LANE_SLICE_ENTRIES)
+        removed, size = expire_quarantined_segments(
+            segment_dir, age_before, quarantine_write, details=quarantine_details,
+        )
+        result.update(
+            removed_segments=removed, removed_bytes=size, expired_by_age=removed,
+            complete=not quarantine_details.get("deferred", False) and removed < STORAGE_LANE_SLICE_ENTRIES,
+        )
+        changed = quarantine_details.get("changed") or []
+        if changed:
+            result["complete"] = False
+            result["deferred_reason"] = "changed"
+            result["changed_segments"] = list(changed)
+            for name in changed:
+                if len(result["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
+                    result["errors"].append({
+                        "code": "event_quarantine_identity_changed", "path": name, "status": "changed",
+                    })
+    except LocalEventsDeletionVetoed as veto:
+        preserved = dict(cursor) if isinstance(cursor, dict) else {}
+        raise _attach_veto_state(veto, resume_cursor=preserved) from None
     except OSError as error:
         result["ok"] = False
+        result["complete"] = False
+        result["failed_segments"] += 1
         _record_legacy_segment_error(result, "event_quarantine_expiration_failed",
                                      EVENT_SEGMENT_QUARANTINE_DIRNAME, error)
+
     with _event_directory_entries(segment_dir) as entries:
         names = sorted(entry.name for entry in entries if _is_segment_entry(entry)
                        and segment_name_expired(segment_day(entry.name), age_before))
-    for name in names:
+    candidates, last_done = _legacy_scan_candidates(names, incoming_after, incoming_scan, incoming_retry)
+    active_scan = incoming_scan
+    next_scan: dict | None = None
+    unresolved: list[str] = []
+    visited: set[str] = set()
+    budget_exhausted = False
+
+    for name in candidates:
         remaining = max_bytes - result["scanned_bytes"]
         if remaining <= 0:
+            budget_exhausted = True
             result["complete"] = False
             break
         path = segment_dir / name
+        seg_cursor = active_scan if isinstance(active_scan, dict) and active_scan.get("segment") == name else None
+        active_scan = None
+        observed = None
         try:
-            observed = _legacy_segment_stamp(path)
-            facts, scanned = segment_tail_facts(path, remaining)
+            info, _file_id = segment_file_identity(path)
+            observed = _legacy_segment_stamp_from_info(info)
+            # Q-16：段尾在窗口内即可保留；段尾已过期还不够，要在余量内续扫整段证明全部早于窗口。
+            age_state, scanned = segment_tail_precheck(path, info, remaining, age_before, resuming=seg_cursor is not None)
+            result["scanned_bytes"] += scanned
+            age_pos = None
+            if age_state == "scan":
+                age_state, age_pos, scanned, _scan_id = scan_segment_max_created_at(
+                    path, seg_cursor, remaining - scanned, age_before=age_before,
+                )
+                result["scanned_bytes"] += scanned
         except EventSegmentCorrupt as error:
-            result["scanned_bytes"] += error.scanned_bytes
+            result["scanned_bytes"] += getattr(error, "scanned_bytes", 0)
+            visited.add(name)
             try:
-                if _legacy_segment_stamp(path) != observed:
-                    raise OSError("event segment changed after tail read")
+                if observed is None or _legacy_segment_stamp(path) != observed:
+                    raise OSError("event segment changed after scan")
                 quarantine_segment(path, str(error), quarantine_write)
+            except LocalEventsDeletionVetoed as veto:
+                raise _attach_veto_state(
+                    veto,
+                    resume_cursor=_build_legacy_next_cursor(
+                        budget_exhausted=True, last_done=last_done, next_scan=None,
+                        unresolved=unresolved, unvisited_retry=[r for r in incoming_retry if r not in visited],
+                        complete=False,
+                    ),
+                ) from None
             except OSError as failure:
+                result["complete"] = False
+                result["failed_segments"] += 1
+                unresolved.append(name)
                 _record_legacy_segment_error(result, "event_segment_quarantine_failed", name, failure)
             else:
                 result["quarantined_segments"] += 1
                 _record_legacy_segment_error(result, "event_segment_quarantined", name, error)
+            last_done = name
             continue
         except OSError as error:
-            _record_legacy_segment_error(result, "event_segment_unreadable", name, error)
-            continue
-        result["scanned_bytes"] += scanned
-        if facts is None:
+            visited.add(name)
             result["complete"] = False
+            result["failed_segments"] += 1
+            unresolved.append(name)
+            _record_legacy_segment_error(result, "event_segment_unreadable", name, error)
+            last_done = name
+            continue
+
+        if age_state == "partial":
+            budget_exhausted = True
+            result["complete"] = False
+            next_scan = age_pos
             break
-        if facts[1] >= age_before:
+        visited.add(name)
+        if age_state == "changed":
+            result["complete"] = False
+            unresolved.append(name)
+            last_done = name
+            continue
+        if age_state != "expired":
+            last_done = name
             continue
 
         # LLM: 先删伴生 manifest；中断后源段仍可重新按龄举证，原语同步父目录。
-        # 函数用途: 核对同一源段并提交它和伴生 manifest 的删除。
+        # 函数用途: 核对同一源段身份并提交它和伴生 manifest 的删除。
         def remove():
             if _legacy_segment_stamp(path) != observed:
-                raise OSError("event segment changed after tail read")
+                raise OSError("event segment changed after scan")
             unlink_file_beneath(segment_dir, (event_segment_manifest_path(path).name,))
             unlink_file_beneath(segment_dir, (name,))
 
         try:
             commit(remove)
+        except LocalEventsDeletionVetoed as veto:
+            raise _attach_veto_state(
+                veto,
+                resume_cursor=_build_legacy_next_cursor(
+                    budget_exhausted=True, last_done=last_done, next_scan=None,
+                    unresolved=unresolved, unvisited_retry=[r for r in incoming_retry if r not in visited],
+                    complete=False,
+                ),
+            ) from None
         except OSError as error:
             result["ok"] = False
+            result["complete"] = False
+            result["failed_segments"] += 1
+            unresolved.append(name)
             _record_legacy_segment_error(result, "event_segment_expiration_failed", name, error)
         else:
             result["removed_segments"] += 1
             result["removed_bytes"] += observed[4]
             result["expired_by_age"] += 1
+        last_done = name
+
+    unvisited_retry = [item for item in incoming_retry if item in set(names) and item not in visited]
+    if unresolved or unvisited_retry:
+        result["complete"] = False
+    result["cursor"] = _build_legacy_next_cursor(
+        budget_exhausted=budget_exhausted,
+        last_done=last_done,
+        next_scan=next_scan,
+        unresolved=unresolved,
+        unvisited_retry=unvisited_retry,
+        complete=result["complete"],
+    )
     return result
 
 
-# LLM: 只看隔离目录里本维护命名的段；按段名日期（同一天余量）删除段及其 manifest 与隔离记录，每拍至多一页条目。
-# 函数用途: 按龄删除隔离段，返回 (删除段数, 删除字节数)。
-def expire_quarantined_segments(segment_dir: Path, age_before: float | None, write) -> tuple[int, int]:
+# LLM: Q-17：列目录时一次捕获隔离目录身份、目标段 (st_dev, st_ino, st_size) 及同代伴随文件 (st_dev, st_ino)；
+#   不存在的伴随文件记为 None，防止提交前新出现的恢复文件被误删。
+# 函数用途: 读取隔离目录当前页的段及伴随文件身份清单。
+def _quarantine_page_entries(
+    directory: Path,
+) -> tuple[tuple[int, int] | None, list[tuple[str, tuple[int, int], int, tuple[tuple[str, tuple[int, int] | None], ...]]], bool]:
+    dir_identity = _event_directory_identity(directory)
+    if dir_identity is None:
+        return None, [], False
+    segments: list[tuple[str, tuple[int, int], int]] = []
+    companions: dict[str, tuple[int, int]] = {}
+    with _event_directory_entries(directory) as entries:
+        for entry in entries:
+            if _is_segment_entry(entry):
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    segments.append((entry.name, (info.st_dev, info.st_ino), info.st_size))
+            elif (entry.name.endswith(".manifest.json") or entry.name.endswith(".quarantine.json")) and entry.is_file(follow_symlinks=False):
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    companions[entry.name] = (info.st_dev, info.st_ino)
+    segments.sort(key=lambda item: item[0])
+    has_more = len(segments) > STORAGE_LANE_SLICE_ENTRIES
+    page = []
+    for name, seg_id, size in segments[:STORAGE_LANE_SLICE_ENTRIES]:
+        stem = name.removesuffix(".jsonl")
+        manifest_name = stem + ".manifest.json"
+        record_name = stem + ".quarantine.json"
+        page.append((
+            name,
+            seg_id,
+            size,
+            ((manifest_name, companions.get(manifest_name)), (record_name, companions.get(record_name))),
+        ))
+    return dir_identity, page, has_more
+
+
+# LLM: Q-17：在写门内重新 lstat 核对目录、目标段及全部伴随文件的 (st_dev, st_ino)；任一项已变或新现即返回 changed，
+#   绝不删同 owner 刚恢复的新代文件。支持 dir_fd 的平台全程相对隔离目录 FD 校验与 unlink。
+# 函数用途: 原子核验单条隔离清理意图并执行删除，返回 "removed" 或 "changed"。
+def _unlink_quarantined_intent(
+    segment_dir: Path,
+    directory: Path,
+    dir_identity: tuple[int, int],
+    name: str,
+    seg_identity: tuple[int, int],
+    companions: tuple[tuple[str, tuple[int, int] | None], ...],
+) -> str:
+    use_dir_fd = all(fn in os.supports_dir_fd for fn in (os.stat, os.unlink)) and os.name != "nt"
+    if use_dir_fd:
+        dir_fd = open_directory_beneath(segment_dir, (EVENT_SEGMENT_QUARANTINE_DIRNAME,))
+        try:
+            opened = os.fstat(dir_fd)
+            if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != dir_identity:
+                raise OSError("event quarantine directory changed before unlink")
+            try:
+                cur_seg = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return "changed"
+            if not stat.S_ISREG(cur_seg.st_mode) or (cur_seg.st_dev, cur_seg.st_ino) != seg_identity:
+                return "changed"
+            present_companions: list[str] = []
+            for comp_name, expected_id in companions:
+                try:
+                    cur_comp = os.stat(comp_name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if expected_id is None or not stat.S_ISREG(cur_comp.st_mode) or (cur_comp.st_dev, cur_comp.st_ino) != expected_id:
+                    return "changed"
+                present_companions.append(comp_name)
+            for comp_name in present_companions:
+                try:
+                    os.unlink(comp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            os.unlink(name, dir_fd=dir_fd)
+            os.fsync(dir_fd)
+            return "removed"
+        finally:
+            os.close(dir_fd)
+    if _event_directory_identity(directory) != dir_identity:
+        raise OSError("event quarantine directory changed before unlink")
+    target = directory / name
+    try:
+        cur_seg = target.lstat()
+    except FileNotFoundError:
+        return "changed"
+    if not stat.S_ISREG(cur_seg.st_mode) or (cur_seg.st_dev, cur_seg.st_ino) != seg_identity:
+        return "changed"
+    present_paths: list[Path] = []
+    for comp_name, expected_id in companions:
+        comp_path = directory / comp_name
+        try:
+            cur_comp = comp_path.lstat()
+        except FileNotFoundError:
+            continue
+        if expected_id is None or not stat.S_ISREG(cur_comp.st_mode) or (cur_comp.st_dev, cur_comp.st_ino) != expected_id:
+            return "changed"
+        present_paths.append(comp_path)
+    for comp_path in present_paths:
+        comp_path.unlink(missing_ok=True)
+    target.unlink()
+    _sync_parent_directory(target)
+    return "removed"
+
+
+# LLM: 只看隔离目录里本维护命名的段；列目录时固定每项及其伴随文件 (st_dev, st_ino)，写门内核对一致再 unlink，
+#   身份变更返回 changed/deferred 并完整保留新文件，每拍至多一页条目。
+# 函数用途: 按龄删除隔离段，返回 (删除段数, 删除字节数)，可选在 details 写入 changed/deferred 详情。
+def expire_quarantined_segments(
+    segment_dir: Path, age_before: float | None, write, *, details: dict | None = None,
+) -> tuple[int, int]:
     directory = segment_dir / EVENT_SEGMENT_QUARANTINE_DIRNAME
     if age_before is None:
+        if details is not None:
+            details.update(removed=0, removed_bytes=0, changed=[], deferred=False, status="ok")
         return 0, 0
-    names = _quarantine_page(directory)
+    dir_identity, page, has_more = _quarantine_page_entries(directory)
+    if dir_identity is None:
+        if details is not None:
+            details.update(removed=0, removed_bytes=0, changed=[], deferred=False, status="ok")
+        return 0, 0
     removed = removed_bytes = 0
-    for name in names:
+    changed: list[str] = []
+    for name, seg_identity, size, companions in page:
         if not _quarantine_name_expired(name, age_before):
             continue
-        path = directory / name
-        size = os.stat(path, follow_symlinks=False).st_size
-        for companion in (event_segment_manifest_path(path), _quarantine_record_path(path)):
-            write(partial(_unlink_if_present, companion))
-        write(path.unlink)
-        removed += 1
-        removed_bytes += size
-    if removed:
-        write(partial(_sync_parent_directory, directory / names[0]))
+        outcome = write(partial(
+            _unlink_quarantined_intent, segment_dir, directory, dir_identity, name, seg_identity, companions,
+        ))
+        if outcome == "removed":
+            removed += 1
+            removed_bytes += size
+        else:
+            changed.append(name)
+    more_expired = has_more and bool(page) and _quarantine_name_expired(page[-1][0], age_before)
+    deferred = bool(changed) or more_expired
+    if details is not None:
+        details.update(
+            removed=removed,
+            removed_bytes=removed_bytes,
+            changed=changed,
+            deferred=deferred,
+            status="changed" if changed else ("deferred" if deferred else "ok"),
+        )
     return removed, removed_bytes
 
 

@@ -891,18 +891,26 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float, commit_transition
 
 
 # LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
+#   Q-15：普通（非协调者）路径为每次破坏性提交挂上只读策略小 JSON 的写门，被否决立即停止并保留可续游标；
+#   Q-22：每个无库事件目录的下一候选与段内进度持久化在 maintenance.json 的 cursor.segment_cursors。
 #   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
 #   Home当前没有owner_local_store_dir字段，真实默认库由runtime_paths放在workspace/runtime/workspaces/*/local_store。
 # 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
 def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_transition=None, cursor=None) -> dict[str, Any]:
     try:
-        from ..local_storage.maintenance import local_events_deletion_veto
+        from ..local_storage.maintenance import (
+            build_local_events_policy_gate,
+            local_events_deletion_veto,
+        )
         from ..memory_store.retention_scan import _load_policy
 
         # 双轨审查 D-P1-1：日维护、transition 与配额续作都走这里；按执行时现读的策略否决（含按任务 hold）。
-        policy, policy_error = _load_policy(Path(home.owner_retention_json))
+        policy_path = Path(home.owner_retention_json)
+        policy, policy_error = _load_policy(policy_path)
         veto = local_events_deletion_veto(policy, policy_error)
         if veto is not None:
+            if cursor is not None:
+                return {"executed": False, "reason": veto, "partial": True, "cursor": deepcopy(cursor)}
             return {"executed": False, "reason": veto}
         age_before = (now - timedelta(days=policy.audit_days).total_seconds()
                       if policy is not None and policy_error is None and policy.maintenance_enabled
@@ -916,8 +924,67 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
                         "error_type": discovery_errors[0]["error_type"], "discovery_errors": discovery_errors}
             return {"executed": False, "reason": "no_local_store"}
         selected, position = _maintenance_store_page(databases, home.owner_home_dir, cursor)
-        results = [_maintain_event_store(path.parent, now=now, commit_transition=commit_transition, db_path=path,
-                                         age_before=age_before) for path in selected]
+        policy_gate = (
+            None
+            if commit_transition is not None
+            else build_local_events_policy_gate(policy_path, now=now, age_before=age_before)
+        )
+        segment_cursors = (
+            dict(cursor.get("segment_cursors"))
+            if isinstance(cursor, dict) and isinstance(cursor.get("segment_cursors"), dict)
+            else {}
+        )
+        results = []
+        counter_keys = (
+            "selected", "deleted_db", "deleted_jsonl", "removed_segments", "removed_bytes",
+            "expired_by_age", "quarantined_segments", "failed_segments", "scanned_bytes",
+        )
+        for index, path in enumerate(selected):
+            ref = str(path.relative_to(home.owner_home_dir))
+            item = _maintain_event_store(
+                path.parent, now=now, commit_transition=commit_transition, db_path=path,
+                age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref),
+            )
+            if item.get("vetoed") is True:
+                veto_cursor = item.pop("segment_cursor", None)
+                pending = set(position.get("pending", ()))
+                for done_path, done_res in zip(selected[:index], results, strict=True):
+                    done_ref = str(done_path.relative_to(home.owner_home_dir))
+                    if done_res.get("partial") is True:
+                        pending.add(done_ref)
+                    else:
+                        pending.discard(done_ref)
+                for remain_path in selected[index:]:
+                    pending.add(str(remain_path.relative_to(home.owner_home_dir)))
+                if isinstance(veto_cursor, dict) and veto_cursor:
+                    segment_cursors[ref] = veto_cursor
+                more = position.pop("more")
+                if not more:
+                    position.update(after="", mode="pending")
+                position["pending"] = sorted(pending)
+                position.pop("_resuming", None)
+                active_cursors = {key: value for key, value in segment_cursors.items() if key in pending}
+                if active_cursors:
+                    position["segment_cursors"] = active_cursors
+                else:
+                    position.pop("segment_cursors", None)
+                prior_and_current = [*results, item]
+                summary = {
+                    "executed": False,
+                    "reason": item["reason"],
+                    "partial": True,
+                    "cursor": position,
+                    **{key: sum(entry.get(key, 0) for entry in prior_and_current) for key in counter_keys},
+                }
+                if discovery_errors:
+                    summary.update(counts_complete=False, discovery_errors=discovery_errors)
+                return summary
+            seg_cursor = item.pop("segment_cursor", None)
+            if item.get("partial") is True and isinstance(seg_cursor, dict) and seg_cursor:
+                segment_cursors[ref] = seg_cursor
+            else:
+                segment_cursors.pop(ref, None)
+            results.append(item)
         if len(results) == 1:
             summary = results[0]
         else:
@@ -925,13 +992,19 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
                        "ok": all(result.get("ok", False) for result in results),
                        "counts_complete": all(result.get("ok", False) for result in results),
                        "side_effects_unknown": any(result.get("side_effects_unknown", False) for result in results),
-                       **{key: sum(result.get(key, 0) for result in results)
-                          for key in ("selected", "deleted_db", "deleted_jsonl", "removed_segments", "removed_bytes",
-                                      "expired_by_age", "quarantined_segments", "scanned_bytes")},
+                       **{key: sum(result.get(key, 0) for result in results) for key in counter_keys},
                        "stores": [{"directory": str(path.parent.relative_to(home.owner_home_dir)),
                                    "database": str(path.relative_to(home.owner_home_dir)), **result}
                                   for path, result in zip(selected, results, strict=True)]}
-        summary.update(_maintenance_store_position(selected, home.owner_home_dir, results, position))
+        pos_update = _maintenance_store_position(selected, home.owner_home_dir, results, position)
+        if isinstance(pos_update.get("cursor"), dict):
+            pending_set = set(pos_update["cursor"].get("pending", ()))
+            active_cursors = {key: value for key, value in segment_cursors.items() if key in pending_set}
+            if active_cursors:
+                pos_update["cursor"]["segment_cursors"] = active_cursors
+            else:
+                pos_update["cursor"].pop("segment_cursors", None)
+        summary.update(pos_update)
         if discovery_errors:
             summary = {**summary, "ok": False, "counts_complete": False, "discovery_errors": discovery_errors}
         return summary
@@ -942,19 +1015,24 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__}
 
 
-# LLM: 普通模式沿原Store；C只临时运输当次commit，不把完整maintain包进T，不把回调留在Store或启动线程。
+# LLM: 普通模式沿原Store并可选带提交前策略写门；C只临时运输当次commit，不把完整maintain包进T，不把回调留在Store或启动线程。
 #   普通异常可能发生在SQL提交后，不能将未完成冒充零副作用，也不根据缺失阶段结果推算删除数。
 # 函数用途: 对原库精确文件名推进一批维护，兼容目录旧调用，不误建legacy库的local.db。
 def _maintain_event_store(
-    directory: Path, *, now: float, commit_transition=None, db_path: Path | None = None, age_before: float | None = None,
+    directory: Path, *, now: float, commit_transition=None, db_path: Path | None = None,
+    age_before: float | None = None, policy_gate=None, segment_cursor: dict | None = None,
 ) -> dict[str, Any]:
+    from ..local_storage.event_segment_proofs import (
+        LocalEventsDeletionVetoed,
+        expire_legacy_event_segments_without_db,
+    )
+
     try:
         from contextlib import nullcontext
         from functools import partial
 
         from ..common.global_write_commit import execute_global_write, global_write_commit_scope
         from ..local_storage import LocalStore
-        from ..local_storage.event_segment_proofs import expire_legacy_event_segments_without_db
         from ..local_storage.events import event_segments_dir
         from ..local_storage.maintenance import (
             STEADY_STATE_EVENTS_KEEP_LAST,
@@ -971,18 +1049,23 @@ def _maintain_event_store(
         with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
             if not target_db.exists() and not event_path.exists():
                 # 只有封存段的旧工作区没有 SQL 事实，不能用 LocalStore 构造一份空库。
-                write = partial(execute_global_write, require_scope=True) if coordinator else None
+                write = partial(execute_global_write, require_scope=True) if coordinator else policy_gate
                 progress = expire_legacy_event_segments_without_db(
-                    segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES, write=write,
+                    segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES,
+                    write=write, cursor=segment_cursor,
                 )
-                return {"executed": True, "ok": progress["ok"], "selected": 0, "deleted_db": 0,
-                        "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"], **progress}
+                return {
+                    "executed": True, "ok": progress["ok"], "selected": 0, "deleted_db": 0,
+                    "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"],
+                    "segment_cursor": progress["cursor"], **progress,
+                }
 
             store = LocalStore(target_db, **({"coordinator_io": True} if coordinator else {}))
             steps = []
+            commit_gate = None if coordinator else policy_gate
 
             # LLM: 保留原维护钩子，按量及按龄都消耗同一个有界底层步骤。
-            # 函数用途: 把当次严格策略的按龄截止值传给事件裁剪步骤。
+            # 函数用途: 把当次严格策略的按龄截止值与提交前策略写门传给事件裁剪步骤。
             def bounded(*, before=None, dry_run=False, keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
                         max_delete=STEADY_STATE_EVENTS_MAX_DELETE):
                 if dry_run:
@@ -990,6 +1073,7 @@ def _maintain_event_store(
                 report = store.prune_events_step(
                     before=before, keep_last=keep_last, max_delete=max_delete,
                     max_bytes=STORAGE_LANE_SLICE_BYTES, age_before=age_before,
+                    commit_gate=commit_gate,
                 )
                 steps.append(report)
                 return report
@@ -1003,6 +1087,15 @@ def _maintain_event_store(
                 if int(steps[-1].get("selected") or 0) >= STEADY_STATE_EVENTS_MAX_DELETE:
                     result["partial"] = True
         return {"executed": True, **result}
+    except LocalEventsDeletionVetoed as veto:
+        return {
+            "executed": False,
+            "vetoed": True,
+            "reason": veto.reason,
+            "partial": True,
+            **({"segment_cursor": veto.cursor} if isinstance(veto.cursor, dict) and veto.cursor else {}),
+            **(veto.progress or {}),
+        }
     except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
             ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
