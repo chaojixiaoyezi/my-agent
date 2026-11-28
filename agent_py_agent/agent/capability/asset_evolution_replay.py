@@ -71,7 +71,9 @@ def evolution_contract_matches(output, contract):
 # 函数用途: 回放最多十份依赖成功样本并比较完整输出。
 def replay_evolution_candidate(owner_home, script_id, code, descriptor, *, options=None,
                                samples=None, has_dependents=None, runner_factory=None, limit=10):
-    from .asset_promotion import _stage_dir
+    from ..attempt.sandbox import SandboxUnavailableError
+    from .asset_promotion import _stage_dir, _staging_network_args
+    from .skill_learning_publish import SkillLearningGateError
 
     if samples is None:
         samples, has_dependents = dependent_replay_samples(owner_home, script_id, limit=limit)
@@ -85,12 +87,15 @@ def replay_evolution_candidate(owner_home, script_id, code, descriptor, *, optio
         return {'verdict': 'inconclusive' if has_dependents else 'passed', 'replayed': 0,
                 'reason': 'no_successful_snapshots' if has_dependents else 'no_dependents', 'hashes': []}
     hashes = []
-    factory = ScriptRunner if runner_factory is None else runner_factory
     try:
-        with _stage_dir(Path(owner_home)) as staging:
+        network = _staging_network_args(owner_home)
+        with _stage_dir(Path(owner_home), network_egress=network['network_egress']) as staging:
             # disabled沿正式记录保存，stage只验证代码，不改正式启用开关。
             ScriptStore(staging).save_script(replace(descriptor, enabled=True), code, **(options or {}))
-            runner = factory(staging, use_sandbox=True, restrict_to_roots=True)
+            if runner_factory is None:
+                runner = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True, **network)
+            else:
+                runner = runner_factory(staging, use_sandbox=True, restrict_to_roots=True)
             for step in selected:
                 result = runner.run_script(script_id, step.input_snapshot)
                 output = getattr(result, 'output_data', None)
@@ -106,6 +111,14 @@ def replay_evolution_candidate(owner_home, script_id, code, descriptor, *, optio
                 if (not evolution_contract_matches(output, descriptor.io_contract.to_dict())
                         or hashes[-1]['actual'] != hashes[-1]['expected']):
                     return {'verdict': 'failed', 'replayed': len(hashes), 'hashes': hashes, 'reason': 'output_changed'}
+    except SkillLearningGateError as exc:
+        return {'verdict': 'inconclusive', 'replayed': len(hashes), 'hashes': hashes,
+                'reason': exc.code, **exc.detail}
+    except SandboxUnavailableError as exc:
+        return {'verdict': 'inconclusive', 'replayed': len(hashes), 'hashes': hashes,
+                'reason': 'SANDBOX_UNAVAILABLE', 'error_code': 'SANDBOX_UNAVAILABLE',
+                'effect_outcome': getattr(exc, 'effect_outcome', 'unknown'),
+                'detail': str(exc), 'next_action': exc.next_action}
     except (OSError, ValueError, RuntimeError):
         return {'verdict': 'inconclusive', 'replayed': len(hashes), 'hashes': hashes, 'reason': 'staging_unavailable'}
     return {'verdict': 'passed', 'replayed': len(hashes), 'hashes': hashes}

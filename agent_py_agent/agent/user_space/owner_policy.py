@@ -294,11 +294,31 @@ def owner_network_scope(agent: object) -> tuple[bool, NetworkEgressPolicy | None
     return enabled, frozen
 
 
+def resolve_staging_owner_network(
+    home: object,
+    permissions_path: Path,
+    *,
+    ceiling: EffectiveOwnerPolicy | None = None,
+) -> tuple[NetworkEgressPolicy | None, str]:
+    """重新读取原 owner 的网络授权，并与宿主已保存的父级上界取交集。"""
+    report = _read_permissions_report(permissions_path)
+    if report.load_error is not None:
+        return None, str(report.load_error['error_code'])
+    if not _effective_network_enabled(report.payload, None):
+        return None, "NETWORK_DISABLED"
+    if not isinstance(ceiling, EffectiveOwnerPolicy):
+        return None, "OWNER_PERMISSIONS_UNAVAILABLE"
+    if not ceiling.network_enabled:
+        return None, "NETWORK_DISABLED"
+    return _effective_network_egress(report.payload, home, ceiling), ""
+
+
 # LLM: 宿主下发给命令沙箱/脚本出站规划的唯一记录形状：策略本体 + owner_id（路由区分）+ 宿主全局内网白名单
-#   （allowed_private_hosts，与宿主抓取工具同一授权口径）。策略不收窄时返回 None（argv 逐字节不变）。
+#   （allowed_private_hosts，与宿主抓取工具同一授权口径）。策略不收窄时默认返回 None；暂存验证显式投影 open。
 # 函数用途: 把 owner 出站策略转成出站规划记录。
-def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None) -> dict[str, object] | None:
-    if policy is None or not policy.restricts:
+def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
+                        include_open: bool = False) -> dict[str, object] | None:
+    if policy is None or not (policy.restricts or include_open):
         return None
     record: dict[str, object] = dict(policy.to_record())
     owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", "")
