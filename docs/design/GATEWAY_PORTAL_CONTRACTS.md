@@ -1,0 +1,46 @@
+# 受信任门户的会话与出站管理接口
+
+## 受托只读
+
+门户先按自己的身份系统验证用户及 API Key。对审计角色或只读 Key，在原 Gateway 请求中显式提交 `"delegated_scope":{"mode":"read_only"}`。Gateway 的 G1／部署凭据校验传输来源。原生 Gateway 角色为 USER 和 ADMIN，上游 Key 到只读标记的绑定由受信任门户负责。应由门户按已验证身份构造委托字段和身份头。
+
+普通 `/ask` 可携带该字段并查询当前工作区。委托请求单独排队。工具效果以冻结运行策略和补全后的参数为准，只有 `effect=read_only` 且 `mutates_workspace=false` 的工具能进入原审批。委托不授予新的文件或网络访问权。只读控制包括 `/status`、`/help`、模型查看与思考力度查看。写控制、生命周期、任务命令和工具拒绝使用 `DELEGATED_SCOPE_DENIED`，输入标记不合法使用 `DELEGATED_SCOPE_INVALID`。工具拒绝记录 `effect_outcome=not_started` 和 `handler_executed=false`。
+
+## 受管本地账号提交工作区会话
+
+对已启用的 `local/<uid>`，门户携带受信任 Gateway 客户端凭据以及本人通道/身份，经 `POST /client/business` 提交 `sessions.submit`。使用原凭据头 `X-Gateway-Token`、本人 `X-User-Id`、`X-Channel: local` 和当前门户会话的 `X-Conversation-Id`。受限账号沿本人的执行工厂使用其原有权限。下面的目录是接口示例，部署者应使用该账号已有个人工作区里的绝对目录。
+
+```json
+{
+  "action": "sessions.submit",
+  "request_id": "portal-example-01",
+  "idempotency_key": "portal-example-01",
+  "params": {
+    "goal": "查看项目中的 README 并概括启动方式",
+    "delegated_scope": {"mode": "read_only"},
+    "workspace": {
+      "cwd": "/srv/example/owners/local/alice/workspace/project",
+      "roots": ["/srv/example/owners/local/alice/workspace/project"]
+    }
+  }
+}
+```
+
+受理返回 HTTP 202，`data` 包含 `owner_id`、`thread_id`、`request_id`、`workspace_path`、`workspace_roots`。门户应保存确认的目录和线程。原请求重试复用同一幂等键；输入已变时换用新键。显式工作区从受理到线程绑定与执行都复核规范路径和目录身份。同名重建、悬空链接、越过本人工作区或与已绑定线程的工作区不一致，返回 `GATEWAY_WORKSPACE_INVALID`。禁用账号返回 `USER_DISABLED`；正常受管账号走通用 `/ask` 返回 `MANAGED_USER_BUSINESS_SCOPE_REQUIRED`，应改用上述业务动作。
+
+## 管理员查改出站策略
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /admin/network-policies` | 逐页列出 owner 的显式配置、生效模式和受信宿主 broker 状态；使用返回的 `next_cursor` 继续。 |
+| `GET /admin/network-policies/get?owner_id=local%2Falice` | 查看指定 owner 的校验结果、策略来源与当前 `permissions_sha256`。 |
+| `POST /admin/network-policies/update` | 按当前权限文件指纹核验并原子更新 `enabled`、`egress`；保留其它权限字段。 |
+| `GET /admin/network-policies/audit` | 按可选 `owner_id`、`decision` 筛选，单页 `limit` 上限为 100，原样传回 `cursor` 续页。 |
+
+管理员应先读取指定 owner，复制其 `permissions_sha256` 到更新体的 `expected_sha256`。权限文件此前不存在时取返回的 `absent`。例如停用一个已纳管 owner 的出站权限时，提交 `owner_id`、`expected_sha256`、`enabled=false` 和 `egress=null`。冲突返回 409，先复核最新值；无效策略返回 422，按字段诊断修正。云元数据和 Gateway 已绑定端口继续受运行时拒绝规则保护。出站已经建立的传输与后续的策略判定有不同的生效时点。
+
+四个入口使用原 Gateway 客户端凭据及具名管理员身份。通过受保护的回环连接或 TLS，发送已有的 `X-Gateway-Token`（或部署启用的等效本地凭据）、`X-User-Id`、`X-Channel` 以及本机既有管理员密码头 `X-My-Agent-Admin-Password`。身份、角色、请求来源和管理员密码均由宿主复核。密码不放在 URL、请求体、操作日志或审计事件里。个人账号、群聊、子代理和受托的非管理操作收到 403。
+
+更新返回的 `changed` 和 `audit_recovered` 分别表示写入了新权限、补齐了先前已生效变更的审计。若 503 带 `effect_outcome=committed`，权限已经生效，应保留原请求全部字段和原摘要，照回执原样补记审计。若返回 `unknown`，先读取当前权限和审计记录核对。忽略副作用状态直接用新摘要再次更新可能提交另一项变更。
+
+宿主审计只记录 owner、时间、判定、原因、已验证的主机和端口，策略更新另记操作者及前后权限指纹。审计读取用与筛选范围绑定的游标。Broker 写审计异常时通过本进程的 `audit_write_failures_total` 报告缺口。分页的覆盖范围仅为已落盘事件；该计数的作用域是返回状态的 broker 进程。新请求按当前权限与原路由授权上限重新裁决，已经批准并传输的响应可正常结束。

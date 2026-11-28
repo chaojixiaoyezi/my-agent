@@ -298,3 +298,5 @@ G2b 强制档打开后，**本机客户端没带凭据**会被 Gateway 拒绝。
   3. 后台命令与 PTY：同上，命令结束后转发子进程退出（`ps --ppid` 无残留）。
   4. 停掉代理（关闭进程级 broker）后新命令断网，结果信封 `sandbox.egress=unavailable:EGRESS_BROKER_CLOSED`，`/status.egress.last_unavailable` 一致。
   5. Landlock ABI ≥ 4 的主机：`network:true` 插件可启用，连 Gateway 端口被拒、其它端口可达；ABI < 4：启用阶段 `gateway_port_isolation_unavailable`。
+
+具名管理员网络策略接口、受管普通用户的工作区会话及其只读委托规范见 [受信任门户接口](GATEWAY_PORTAL_CONTRACTS.md)。

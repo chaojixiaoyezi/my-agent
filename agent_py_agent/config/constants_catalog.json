@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1974,
+  "count": 1978,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1514,6 +1514,30 @@
       "unit": "条",
       "category": "上限预算",
       "description": "已提交集合的缓存上限。冷重建互斥锁表只保存持有者和等待者。"
+    },
+    {
+      "name": "EGRESS_AUDIT_PAGE_MAX",
+      "file": "agent_py_agent/agent/attempt/egress_audit.py",
+      "value": 100,
+      "unit": "",
+      "category": "上限预算",
+      "description": "管理审计接口单页最多返回的行数。"
+    },
+    {
+      "name": "_EGRESS_AUDIT_CURSOR_MAX_CHARS",
+      "file": "agent_py_agent/agent/attempt/egress_audit.py",
+      "value": 256,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "游标包含两个摘要和一个 SQL 行位置，严格限制解码输入大小。"
+    },
+    {
+      "name": "_SQLITE_ROW_ID_MAX",
+      "file": "agent_py_agent/agent/attempt/egress_audit.py",
+      "value": 9223372036854775807,
+      "unit": "",
+      "category": "上限预算",
+      "description": "SQL 正整数行号上限。"
     },
     {
       "name": "_EGRESS_ACCEPT_POLL_SECONDS",
@@ -7322,6 +7346,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "macOS 每秒确认直接父进程；同一节拍读控制，心跳仍独立保持 2 秒周期。"
+    },
+    {
+      "name": "MAX_EGRESS_ADMIN_PAGE_SIZE",
+      "file": "agent_py_agent/agent/gateway_parts/network_egress_admin.py",
+      "value": 100,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单页策略及审计最多 100 条，防止管理请求无限扩大读取范围。"
     },
     {
       "name": "OWNER_MEMORY_PRESSURE_IDLE_SECONDS",

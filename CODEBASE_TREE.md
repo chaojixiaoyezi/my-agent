@@ -1,3 +1,28 @@
+## 2026-11-28 门户会话与宿主出站管理
+
+```text
+agent_py_agent/agent/
+|-- business_spaces/learning_candidate_flights.py # 同一授权、查询和代次的在飞候选展示页共享
+|-- attempt/egress_audit.py                       # 宿主出站判定账、幂等策略审计与分页读取
+|-- gateway_parts/network_egress_admin.py         # 查询和更新 owner 出站策略
+|-- gateway_parts/network_egress_admin_http.py    # 管理员身份与传输边界、分页和更新回执
+|-- gateway_parts/managed_workspace_submit.py     # 受管个人工作区会话及原受理记录验证
+`-- tooling/delegated_scope.py                   # 受托只读上下文与工具效果检查
+
+agent_py_agent/tests/
+|-- test_gateway_admin_network_egress.py         # 管理实线、原策略并发校验与审计恢复
+|-- test_issue194_egress_audit.py                # 宿主审计的范围、持久性和热更新
+|-- test_issue194_egress_maintenance.py          # 原宿主维护时机、保全和有界物理回收
+|-- test_gateway_delegated_scope_contract.py     # 受托请求通过真实 Gateway 的行为
+|-- test_gateway_managed_workspace_submit.py     # 受管普通用户经原会话执行路径提交
+|-- test_r2_portal_tools_scope.py            # 效果解析、默认参数与受托工具嵌套
+|-- test_r2_portal_workspace_receipt.py          # 目录身份失效与既有线程复用
+`-- test_r2_retention_index_hold.py              # 保全期间的索引可用性及原始记录保留
+
+docs/design/
+`-- GATEWAY_PORTAL_CONTRACTS.md                  # 门户凭据、受托权限、目录回执和管理接口
+```
+
 ## 2026-11-28 学习候选分页与 Gateway 返修
 
 ```text
