@@ -78,6 +78,7 @@ class ChatRequestContent:
     original_prompt: str | None = None
     client_message_id: str = ""
     tui_streaming: bool = False
+    cli_chat_style: bool = False
 
 
 # LLM: GatewayChunkPollRequest carries the canonical terminal path as the only completion fact;
@@ -152,6 +153,7 @@ def submit_chat_request(
         params=GatewayAskParams(
             prompt=content.prompt,
             inject=content.inject,
+            cli_chat_style=content.cli_chat_style,
             prompt_files=content.prompt_files,
             input_media=content.input_media,
             save=content.save,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import signal
 import threading
 import time
 import weakref
@@ -300,6 +301,39 @@ def test_stop_during_spawn_returns_unknown_then_cleans_returning_candidate(monke
             _joined_failure(thread, errors)
             assert client.stop().confirmed
     assert len(processes) == 1 and processes[0].returncode is not None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL 是 POSIX 退出证明")
+def test_stop_during_spawn_escalates_for_sigterm_ignoring_candidate(monkeypatch):
+    script = ("import signal, sys\n"
+              "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+              "print('ready', file=sys.stderr, flush=True)\n" + _ECHO_SERVER)
+    client = MCPStdioClient(_config(script))
+    ready, release = threading.Event(), threading.Event()
+    popen = mcp_client.subprocess.Popen
+    candidates = []
+
+    def pause_before_return(argv, **kwargs):
+        process = popen(argv, **kwargs)
+        if argv[0] == client.config.command:
+            candidates.append(process)
+            assert process.stderr.readline() == "ready\n"
+            ready.set()
+            assert release.wait(5)
+        return process
+
+    monkeypatch.setattr(mcp_client.subprocess, "Popen", pause_before_return)
+    thread, _, errors = _run_thread(client.start)
+    try:
+        assert ready.wait(3)
+        pending = client.stop()
+        assert pending.method == "launch_pending" and not pending.confirmed
+    finally:
+        release.set()
+        _joined_failure(thread, errors)
+    receipt = client.stop()
+    assert receipt.confirmed and receipt.method == "SIGTERM->SIGKILL", receipt
+    assert len(candidates) == 1 and candidates[0].returncode == receipt.return_code == -signal.SIGKILL
 
 
 def test_stop_between_handshake_and_publication_cannot_restore_ready(monkeypatch):

@@ -16,6 +16,25 @@ from agent_py_agent.tests.test_business_task_execution_view import (
 from agent_py_agent.tests.test_business_task_execution_view import (
     background_http as background_http,
 )
+from agent_py_agent.tests.test_opus60_p1_view_purity import (
+    _eventually,
+    _get_agent,
+    _publish_indexes,
+    _roster,
+)
+from agent_py_agent.tests.test_takeover_p1_session_pages import budget
+
+
+def _agent_detail(native, thread_id):
+    def fetched(result):
+        status, reply = result
+        if status == 200:
+            return True
+        assert status == 503 and reply["error"]["code"] == "READ_VIEW_INITIALIZING", reply
+        return False
+
+    _, reply = _eventually(lambda: _get_agent(native, thread_id), fetched)
+    return reply
 
 
 def _detached(background_http, services=None, task=None):
@@ -45,6 +64,7 @@ def _detached(background_http, services=None, task=None):
         publish_claim_runtime_authority(
             {"invocation_run_id": request_id, "run_id": request_id, **run}
         )
+    _publish_indexes(store)
     return services, task, _runtime, run, scope
 
 
@@ -52,17 +72,11 @@ def test_detached_claim_is_visible_in_task_agent_and_list(background_http):
     services, task, _runtime, _run, _scope = _detached(background_http)
     status, detail = background_call(background_http, "tasks.get", {"task_id": task.task_id})
     assert status == 200 and detail["data"]["scheduling"]["state"] == "running"
-    status, agent = background_call(
-        background_http, "background_agents.get", {"agent_id": task.target_thread_id}
-    )
-    assert (
-        status == 200
-        and agent["data"]["current_execution"]["run_id"] == detail["data"]["task"]["current_run_id"]
-    )
+    agent = _agent_detail(background_http, task.target_thread_id)
+    assert agent["data"]["current_execution"]["run_id"] == detail["data"]["task"]["current_run_id"]
     assert agent["data"]["scheduling"]["state"] == agent["data"]["agent"]["work_state"] == "running"
-    status, listed = background_call(background_http, "background_agents.list", {"limit": 10})
-    assert status == 200
-    [row] = [row for row in listed["data"]["items"] if row["agent_id"] == task.target_thread_id]
+    listed = _eventually(lambda: _roster(background_http), lambda data: data["read_view"]["state"] == "ready")
+    [row] = [row for row in listed["items"] if row["agent_id"] == task.target_thread_id]
     assert row["work_state"] == "running"
 
 
@@ -78,13 +92,13 @@ def test_unreadable_or_stale_detached_execution_remains_unknown(background_http,
     else:
         runtime.create_attempt(run["agent_run_id"])
     before = path.read_bytes()
-    status, result = background_call(
-        background_http, "background_agents.get", {"agent_id": task.target_thread_id}
-    )
-    assert status == 200 and result["data"]["current_execution"] is None
+    result = _agent_detail(background_http, task.target_thread_id)
+    assert result["data"]["current_execution"] is None
     assert (
         result["data"]["agent"]["work_state"] == result["data"]["scheduling"]["state"] == "unknown"
     )
+    expected_reason = "CLAIM_UNREADABLE" if fault == "claim" else "EXECUTION_AUTHORITY_UNAVAILABLE"
+    assert result["data"]["scheduling"]["reason_code"] == expected_reason
     assert path.read_bytes() == before
 
 
@@ -103,10 +117,8 @@ def test_multiple_detached_executions_are_unknown_not_arbitrarily_selected(backg
     assert status == 200
     second = services.host.conversation_store.session_tasks.require(created["data"]["task_id"])
     _detached(background_http, services, second)
-    status, result = background_call(
-        background_http, "background_agents.get", {"agent_id": first.target_thread_id}
-    )
-    assert status == 200 and result["data"]["current_execution"] is None
+    result = _agent_detail(background_http, first.target_thread_id)
+    assert result["data"]["current_execution"] is None
     assert result["data"]["scheduling"]["state"] == "unknown"
     assert result["data"]["agent"]["work_state"] == "running"
     assert result["data"]["scheduling"]["reason_code"] == "MULTIPLE_ACTIVE_EXECUTIONS"
@@ -116,7 +128,7 @@ def test_known_current_execution_survives_more_than_one_history_page(background_
     from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
     from agent_py_agent.tests.test_business_task_execution_view import active_task
 
-    _client, services, task, _runtime, _run = active_task(background_http)
+    services, task = observed_native_task(background_http)
     store = services.host.conversation_store
     for number in range(105):
         old = store.session_tasks.create(
@@ -133,14 +145,17 @@ def test_known_current_execution_survives_more_than_one_history_page(background_
         )
         store.session_tasks.advance(old.task_id, SessionTaskUpdate(status="done"), now=3 + number)
 
+    # 先让后台完成历史页回填，再领取当前 claim，避免装载历史耗掉活跃租约。
+    _eventually(lambda: store.session_tasks.refresh_list_index(budget=budget()),
+                lambda page: page["coverage"] == "complete")
+    active_task(background_http, (services, task))
+    _publish_indexes(store)
+
     def forbidden(*args, **kwargs):
         raise AssertionError("不能为消除unknown全扫历史或claim目录")
 
     monkeypatch.setattr(store.session_tasks, "list_report", forbidden)
-    status, result = background_call(
-        background_http, "background_agents.get", {"agent_id": task.target_thread_id}
-    )
-    assert status == 200, result
+    result = _agent_detail(background_http, task.target_thread_id)
     assert result["data"]["current_execution"]["run_id"] == "observed-" + task.task_id
     assert (
         result["data"]["agent"]["work_state"] == result["data"]["scheduling"]["state"] == "running"

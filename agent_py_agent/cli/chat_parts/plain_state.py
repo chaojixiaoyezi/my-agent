@@ -175,6 +175,7 @@ class ChatJob:
         "rich_transcript",
         "tui_streaming",
         "inject_complete",
+        "cli_chat_style",
         "input_media",
         "completion_clock",
         "completion_status",
@@ -201,6 +202,7 @@ class ChatJob:
         rich_transcript: bool = False,
         tui_streaming: bool = False,
         inject_complete: bool = False,
+        cli_chat_style: bool = False,
         input_media: tuple[dict, ...] = (),
     ) -> None:
         self.user = user
@@ -219,6 +221,7 @@ class ChatJob:
         self.rich_transcript = bool(rich_transcript)
         self.tui_streaming = bool(tui_streaming)
         self.inject_complete = bool(inject_complete)
+        self.cli_chat_style = cli_chat_style is True
         self.input_media = tuple(input_media)
         from ..turn_completion import TurnClock
 

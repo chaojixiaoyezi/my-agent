@@ -304,7 +304,11 @@ def test_tui_steer_survives_a_transient_failure_through_an_isolated_gateway(tmp_
     server.start()
     try:
         request_id, _request_path, response_path = submit_gateway_ask(
-            paths, params=GatewayAskParams(prompt="开始任务", save=False, chat_session_id="sess-steer", agent=agent))
+            paths,
+            params=GatewayAskParams(prompt="开始任务", save=False, chat_session_id="sess-steer", agent=agent,
+                                    workspace_root=str(agent.root), workspace_roots=[str(agent.root)]),
+            submit_request=lambda body: client.post_gateway_json("/ask", body, timeout=2.0),
+        )
         turn.append(request_id)
         _process_gateway_requests(agent, paths)
         status = client.request_active_turn_input_status(backend.ingress[0].request_id)

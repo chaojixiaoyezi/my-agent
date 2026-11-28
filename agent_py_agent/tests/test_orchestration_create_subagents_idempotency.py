@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 
 import pytest
 
+from agent_py_agent.agent.agent_core.orchestration.background.dispatch_pool import (
+    managed_background_dispatch_pool,
+)
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.tests.support.ci_host_context_fixtures import local_mock_agent
 
@@ -21,10 +26,36 @@ def _isolated_cwd(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
+@contextmanager
+def _running_dispatch(agent):
+    """真实工人已发表 running；仅在原模拟执行体内等待，退出时验证工人归还。"""
+    entered, release = Event(), Event()
+    agent.config.model_backend = "echo"
+
+    def run_until_released(*args, **kwargs):
+        entered.set()
+        assert release.wait(30)
+
+    agent.dispatch_subagents.side_effect = run_until_released
+    try:
+        yield entered
+    finally:
+        release.set()
+        assert managed_background_dispatch_pool().wait_idle(timeout=10)
+        agent.dispatch_subagents.side_effect = None
+
+
+@pytest.fixture
+def active_dispatch(tmp_path):
+    agent = _workspace_agent(tmp_path)
+    with _running_dispatch(agent) as running:
+        yield agent, running
+
+
 def _patch_auto_start_receipt(monkeypatch):
     from agent_py_agent.agent.agent_core.orchestration.background import dispatch
 
-    def _accept_without_worker(agent, run_ids, *, expected_attempt_ids=None):
+    def _accept_without_worker(agent, run_ids, *, expected_attempt_ids=None, root_id=""):
         accepted = list(run_ids)
         return {"status": "started", "run_ids": accepted, "started_run_ids": accepted}
 
@@ -255,8 +286,7 @@ def test_dispatch_operation_replay_preserves_ids_but_new_call_creates_children(t
             for goal in ("检查正常行为", "检查错误行为")
         ],
     }
-    results = []
-    for call_id in ("dispatch-1", "dispatch-1", "dispatch-2"):
+    def invoke(call_id):
         execution = execute_canonical_test_call(
             tmp_path, tools={"create_subagents": CreateSubagentsTool(agent)},
             tool_name="create_subagents", arguments=params, call_id=call_id,
@@ -265,13 +295,23 @@ def test_dispatch_operation_replay_preserves_ids_but_new_call_creates_children(t
             operation_store_required=True,
         )
         assert execution.result.ok, execution.result.output
-        results.append(execution.result)
-    first, replay, following = results
+        return execution.result
+
+    with _running_dispatch(agent) as running:
+        first = invoke("dispatch-1")
+        assert running.wait(10)
+        replay = invoke("dispatch-1")
+        assert agent.dispatch_subagents.call_count == 1
+    following = invoke("dispatch-2")
+    assert managed_background_dispatch_pool().wait_idle(timeout=10)
     first_ids = json.loads(first.output)["created_run_ids"]
     assert len(first_ids) == 2
     assert json.loads(replay.output)["created_run_ids"] == first_ids
     assert replay.operation.replayed and not replay.handler_executed
-    assert not set(json.loads(following.output)["created_run_ids"]) & set(first_ids)
+    following_ids = json.loads(following.output)["created_run_ids"]
+    assert not set(following_ids) & set(first_ids)
+    batches = [call.kwargs["params"].include_run_ids for call in agent.dispatch_subagents.call_args_list]
+    assert batches == [first_ids, following_ids]
     assert len(agent.subagents.list_runs()) == 4
 
 
@@ -380,16 +420,17 @@ def test_explicit_replacement_may_take_over_same_declared_output(tmp_path):
     assert len(agent.subagents.list_runs()) == 2
 
 
-def test_background_main_may_add_independent_work_to_active_lineage(tmp_path):
+def test_background_main_may_add_independent_work_to_active_lineage(active_dispatch):
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 
-    agent = _workspace_agent(tmp_path)
+    agent, running = active_dispatch
     agent._current_run_params = _run_params("request-1", source="foreground")
     tool = CreateSubagentsTool(agent)
     first = json.loads(tool.execute({"items": [{
         "goal": "审计 sample_a。",
         "output_files": ["output/sample_a.md"],
     }]}).output)
+    assert running.wait(10)
 
     agent._current_run_params = _run_params("bg-main-1", source="background_main_agent")
     result = tool.execute({"items": [{
@@ -404,10 +445,10 @@ def test_background_main_may_add_independent_work_to_active_lineage(tmp_path):
     assert len(agent.subagents.list_runs()) == 2
 
 
-def test_background_main_still_reuses_explicit_idempotency_contract(tmp_path):
+def test_background_main_still_reuses_explicit_idempotency_contract(active_dispatch):
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 
-    agent = _workspace_agent(tmp_path)
+    agent, running = active_dispatch
     agent._current_run_params = _run_params("request-1", source="foreground")
     tool = CreateSubagentsTool(agent)
     params = {"items": [{
@@ -415,26 +456,31 @@ def test_background_main_still_reuses_explicit_idempotency_contract(tmp_path):
         "output_files": ["output/sample_a.md"],
         "context_packs": [_idempotency_pack("sample_a-audit", "output/sample_a.md")],
     }]}
-    first = json.loads(tool.execute(params).output)
-
+    initial = tool.execute(params)
+    assert initial.ok, initial.output
+    first = json.loads(initial.output)
+    assert running.wait(10)
     agent._current_run_params = _run_params("bg-main-1", source="background_main_agent")
-    second = json.loads(tool.execute(params).output)
+    resumed = tool.execute(params)
+    assert resumed.ok, resumed.output
+    second = json.loads(resumed.output)
 
     assert second["created_run_ids"] == []
     assert second["reused_run_ids"] == first["created_run_ids"]
     assert len(agent.subagents.list_runs()) == 1
 
 
-def test_foreground_user_turn_may_add_independent_work_to_active_lineage(tmp_path):
+def test_foreground_user_turn_may_add_independent_work_to_active_lineage(active_dispatch):
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 
-    agent = _workspace_agent(tmp_path)
+    agent, running = active_dispatch
     agent._current_run_params = _run_params("request-1", source="foreground")
     tool = CreateSubagentsTool(agent)
     first = json.loads(tool.execute({"items": [{
         "goal": "审计 sample_a。",
         "output_files": ["output/sample_a.md"],
     }]}).output)
+    assert running.wait(10)
     second = tool.execute({"items": [{
         "goal": "同时审计 sample_b。",
         "output_files": ["output/sample_b.md"],
@@ -449,30 +495,34 @@ def test_background_main_may_create_after_lineage_ends_or_with_explicit_replacem
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 
     agent = _workspace_agent(tmp_path)
+    agent.config.model_backend = "echo"
     agent._current_run_params = _run_params("request-1", source="foreground")
     tool = CreateSubagentsTool(agent)
     first = json.loads(tool.execute({"items": [{
         "goal": "审计 sample_a。",
         "output_files": ["output/sample_a.md"],
     }]}).output)
+    assert managed_background_dispatch_pool().wait_idle(timeout=10)
     run = agent.subagents.load(first["created_run_ids"][0])
     run.status = "DONE"
     run.verification_status = "VERIFIED"
     agent.subagents.save(run)
 
     agent._current_run_params = _run_params("bg-main-1", source="background_main_agent")
-    after_done = tool.execute({"items": [{
-        "goal": "审计 sample_b。",
-        "output_files": ["output/sample_b.md"],
-    }]})
-    assert after_done.ok is True
+    with _running_dispatch(agent) as running:
+        after_done = tool.execute({"items": [{
+            "goal": "审计 sample_b。",
+            "output_files": ["output/sample_b.md"],
+        }]})
+        assert after_done.ok, after_done.output
+        assert running.wait(10)
 
-    replacement = tool.execute({"items": [{
-        "goal": "明确接管仍在执行的 sample_b 审计。",
-        "output_files": ["output/sample_b-replacement.md"],
-        "replacement_for_run_ids": json.loads(after_done.output)["created_run_ids"],
-    }]})
-    assert replacement.ok is True
+        replacement = tool.execute({"items": [{
+            "goal": "明确接管仍在执行的 sample_b 审计。",
+            "output_files": ["output/sample_b-replacement.md"],
+            "replacement_for_run_ids": json.loads(after_done.output)["created_run_ids"],
+        }]})
+        assert replacement.ok, replacement.output
     assert len(agent.subagents.list_runs()) == 3
 
 

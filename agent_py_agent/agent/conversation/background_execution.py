@@ -118,9 +118,10 @@ class BackgroundCapacityDeferred(RuntimeError):
 class _BackgroundRunControl(LocalRunControl):
     # LLM: 每次 agent.run 创建独立句柄，只保存本调用的发布投影；不跨片持久化或变更任务状态。
     # 函数用途: 组合后台原回调与现有本地身份校验。
-    def __init__(self, request_id: str, previous: object) -> None:
+    def __init__(self, request_id: str, previous: object, *, workspace_ref=None) -> None:
         super().__init__(request_id)
         self._previous = previous
+        self._workspace_ref = workspace_ref
 
     # LLM: 原回调和本地身份先核；只有确切BG binding在原T内发布同claim运输定位，普通路径保原publisher与零新增I/O。
     # 函数用途: 在模型前发布 RuntimeDB 已决定的身份，供后台控制准确定位 Compact 后的新尝试。
@@ -133,9 +134,9 @@ class _BackgroundRunControl(LocalRunControl):
         from ..gateway_parts.multiprocess_background_execution import BackgroundRuntimeBinding
 
         if type(self._previous) is BackgroundRuntimeBinding:
-            self._previous.publish_claim_runtime_authority(binding)
+            self._previous.publish_claim_runtime_authority(binding, workspace_ref=self._workspace_ref)
         else:
-            publish_claim_runtime_authority(binding)
+            publish_claim_runtime_authority(binding, workspace_ref=self._workspace_ref)
         return accepted
 
     # LLM: 任务晋升仍交原宿主确认；无原回调时只确认本调用尚未关闭，不新增持久任务或权限。
@@ -162,7 +163,8 @@ def _run_background_model_attempt(agent: object, prompt: str, params: RunParams)
 
     params, profile = _apply_session_task_profile(agent, params)
     resolved = bind_background_run_params(agent, run_params_with_request_id(params))
-    control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback)
+    control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback,
+                                    workspace_ref=resolved.workspace_ref)
     try:
         from ..backends.request_scope import provider_request_budget
 

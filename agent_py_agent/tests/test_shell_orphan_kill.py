@@ -205,8 +205,12 @@ def test_native_zombie_probe_requires_an_observed_process_state(monkeypatch, sta
 
 @pytest.mark.parametrize("state,code,expected", [("Z+", 0, True), ("S", 0, False), ("Z", 1, False), ("", 0, False)])
 def test_posix_without_proc_uses_kernel_state_without_reaping(monkeypatch, state, code, expected):
+    from types import SimpleNamespace
+
     from agent_py_agent.agent.tooling import process_registry as module
 
+    # 该组注入 ps 的状态行；Darwin 原生状态由上面的 libproc 用例独立验证。
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(module, "_IS_WINDOWS", False)
     monkeypatch.setattr(module.Path, "is_dir", lambda self: False)
     monkeypatch.setattr(

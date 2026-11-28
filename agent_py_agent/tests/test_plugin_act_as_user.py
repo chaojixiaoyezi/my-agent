@@ -410,7 +410,7 @@ def test_legacy_owner_pool_cannot_bypass_registered_user_gate(tmp_path, disabled
         LocalUserLifecycle(host.factory.store).disable("alice", 1, LocalUserOperation("fixture-install", "a" * 64, "fixture_disable_pool"))
     pool = OwnerScopedAgentPool(SimpleNamespace(my_agent_home=str(tmp_path)), tmp_path / "unrelated")
     pool._hard_agents[("local", "user", "alice")] = SimpleNamespace(is_admin=True)
-    with pytest.raises(HostAPIError, match="USER_DISABLED" if disabled else "HOST_NOT_READY"):
+    with pytest.raises(HostAPIError, match="USER_DISABLED" if disabled else "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"):
         pool.get(OwnerIdentity("local", "user", "alice"))
 
 

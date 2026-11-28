@@ -1,14 +1,16 @@
 """W3 重试、租户桶与模型选择合同；后端和时钟均为确定性替身。"""
+from collections import OrderedDict
 from dataclasses import fields
 from io import BytesIO
-from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 
 import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers as gateway
-from agent_py_agent.agent.backends.http import HttpBackend
+from agent_py_agent.agent.backends.base import BackendOptions
+from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
 from agent_py_agent.agent.llm_scale.rate_limiter import TenantRateLimiter
+from agent_py_agent.agent.settings import AgentConfig
 
 
 def request(**values):
@@ -72,35 +74,43 @@ def test_retry_after_keeps_original_cap(monkeypatch):
 
 
 def test_backend_freezes_config_retry_override_in_request():
-    backend = SimpleNamespace(api_base='https://provider.invalid', api_key='test', request_timeout=30,
-        connect_timeout=10, custom_headers={}, session_header='', model_http_max_idle_connections=0,
-        config=SimpleNamespace(model_retry_backoff_seconds=[0.0, 3.0]))
-    built = HttpBackend._gateway_request(backend, '/model', {}, {})
-    assert getattr(built, 'retry_backoff_seconds', None) == (0.0, 3.0)
+    backend = OpenAICompatibleBackend(BackendOptions(api_base='https://provider.invalid',
+        api_key='test', model_name='test-model'))
+    assert backend._gateway_request('/model', {}, {}).retry_backoff_seconds == ()
+
+    backend.config = AgentConfig(model_retry_backoff_seconds=[0.0, 3.0])
+    built = backend._gateway_request('/model', {}, {})
     backend.config.model_retry_backoff_seconds.append(9.0)
     assert built.retry_backoff_seconds == (0.0, 3.0)
-    backend.config = SimpleNamespace()
-    assert HttpBackend._gateway_request(backend, '/model', {}, {}).retry_backoff_seconds == ()
+    assert backend._gateway_request('/model', {}, {}).retry_backoff_seconds == (0.0, 3.0, 9.0)
 
 
-def test_tenant_reset_is_scoped_and_does_not_iterate_other_buckets():
+def test_tenant_reset_is_scoped_and_does_not_iterate_other_buckets(monkeypatch):
     limiter = TenantRateLimiter(0, 2, clock=lambda: 0)
     assert callable(getattr(limiter, 'reset', None))
     assert limiter.allow('alice', 2) and limiter.allow('bob', 2)
     assert not limiter.allow('alice') and not limiter.allow('bob')
 
-    class PointOnly(dict):
-        def __iter__(self):
-            raise AssertionError('reset must not scan tenants')
+    class ObservedBuckets(OrderedDict):
+        pass
 
-        def items(self):
-            raise AssertionError('reset must not scan tenants')
+    def forbid_scan(*args):
+        raise AssertionError('reset must not scan tenants')
 
-    limiter._buckets = PointOnly(limiter._buckets)
-    limiter.reset('alice')
+    class PointOnlyShards(list):
+        __iter__ = forbid_scan
+
+    for shard in limiter._shards:
+        shard.buckets = ObservedBuckets(shard.buckets)
+    with monkeypatch.context() as guard:
+        guard.setattr(limiter, '_shards', PointOnlyShards(limiter._shards))
+        for method in ('__iter__', '__reversed__', 'keys', 'items', 'values'):
+            guard.setattr(ObservedBuckets, method, forbid_scan)
+        limiter.reset('alice')
+        limiter.reset('missing')
+
     assert limiter.allow('alice', 2)
     assert not limiter.allow('bob')
-    limiter.reset('missing')
     assert limiter.tenant_count() == 2
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import shlex
 import shutil
@@ -16,10 +17,14 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
+from agent_py_agent.agent.user_space import owner_policy
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests import test_feishu_cloud_collaborator_authorization as cloud_cases
-from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests._tool_runtime_harness import (
+    canonical_test_call,
+    execute_registry_test_call,
+)
 from agent_py_agent.tests.test_feishu_cloud_collaborator_authorization import (
     _call,
     _member,
@@ -57,24 +62,34 @@ def test_corrupt_permissions_never_open_real_owner_cloud_network(tmp_path, serve
     assert path.read_text() == damage
 
 
+def _deny_anchored_read(monkeypatch, path):
+    original = owner_policy.read_bytes_beneath
+    denied = []
+
+    def read(anchor, parts, **kwargs):
+        if Path(anchor).joinpath(*parts) == path:
+            denied.append((anchor, parts))
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original(anchor, parts, **kwargs)
+
+    monkeypatch.setattr(owner_policy, "read_bytes_beneath", read)
+    return denied
+
+
 def test_permission_io_failure_cannot_be_treated_as_missing_or_open(tmp_path, server, monkeypatch):
     agent = _self_agent(tmp_path, OwnerIdentity.provider_user("feishu", "ou_integrity"))
     path = agent.home_paths.owner_permissions_json
-    original = Path.read_text
-
-    # LLM: 仅注入本测试 owner 的权限读取错误，其余原配置/授权/HTTP 路径保持正式实现。
-    # 函数用途: 覆盖宿主读取权限异常而不是靠 root 下 chmod 得出错误的平台结论。
-    def read(target, *args, **kwargs):
-        if target == path:
-            raise PermissionError("synthetic permission failure")
-        return original(target, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", read)
+    canonical_bytes = path.read_bytes()
+    denied = _deny_anchored_read(monkeypatch, path)
     policy = resolve_effective_owner_policy(agent.home_paths)
+    assert (path.parent, (path.name,)) in denied
     assert not policy.network_enabled and policy.load_errors
     assert policy.load_errors[0]["error_code"] == "OWNER_PERMISSIONS_UNAVAILABLE"
+    denied.clear()
     result = _call(agent, "sheet_read")
+    assert (agent.home_paths.root, path.relative_to(agent.home_paths.root).parts) in denied
     assert not result.ok and result.reported_error_code == "NETWORK_DISABLED" and not server.calls
+    assert path.read_bytes() == canonical_bytes
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink", "lstat_io"])
@@ -82,14 +97,7 @@ def test_existing_nonregular_or_unavailable_policy_is_closed_without_repair(tmp_
     agent = _self_agent(tmp_path, OwnerIdentity.provider_user("feishu", "ou_integrity"))
     path = agent.home_paths.owner_permissions_json
     if kind == "lstat_io":
-        original = Path.lstat
-
-        def unavailable(target, *args, **kwargs):
-            if target == path:
-                raise PermissionError("synthetic lstat failure")
-            return original(target, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "lstat", unavailable)
+        denied = _deny_anchored_read(monkeypatch, path)
     else:
         good = tmp_path / "synthetic-good-policy.json"
         good.write_bytes(path.read_bytes())
@@ -97,6 +105,8 @@ def test_existing_nonregular_or_unavailable_policy_is_closed_without_repair(tmp_
         path.mkdir() if kind == "directory" else path.symlink_to(good)
     policy = resolve_effective_owner_policy(agent.home_paths)
     assert not policy.network_enabled
+    if kind == "lstat_io":
+        assert (path.parent, (path.name,)) in denied
     code = "OWNER_PERMISSIONS_UNAVAILABLE" if kind == "lstat_io" else "OWNER_PERMISSIONS_INVALID"
     assert any(row["error_code"] == code for row in policy.load_errors)
     result = _call(agent, "sheet_read")
@@ -119,7 +129,7 @@ def test_policy_restore_and_missing_bootstrap_keep_explicit_network_behavior(tmp
     assert resolve_effective_owner_policy(agent.home_paths).load_errors == ()
     path.unlink()
     missing = resolve_effective_owner_policy(agent.home_paths)
-    assert missing.network_enabled and missing.load_errors == ()
+    assert missing.network_enabled and missing.load_errors == () and not path.exists()
     rebuilt = _self_agent(tmp_path, identity)
     assert rebuilt.owner_policy.network_enabled and path.exists()
 
@@ -157,7 +167,7 @@ def test_closed_owner_policy_caps_child_grandchild_and_background_restoration(tm
         assert bound["network_access_mode"] == "disabled"
 
 
-def test_original_disabled_instance_and_real_owner_missing_home_never_expand(tmp_path, server):
+def test_root_hot_enable_keeps_original_disabled_attempt_and_missing_home_closed(tmp_path, server):
     identity = OwnerIdentity.provider_user("feishu", "ou_integrity")
     initial = _self_agent(tmp_path, identity)
     path = initial.home_paths.owner_permissions_json
@@ -167,10 +177,29 @@ def test_original_disabled_instance_and_real_owner_missing_home_never_expand(tmp
     path.write_text(json.dumps(disabled))
     agent = _self_agent(tmp_path, identity)
     assert not agent.owner_policy.network_enabled
+    snapshot = agent.tools.runtime_snapshot(run_id="disabled-attempt", allowed_tools=["feishu_cloud"])
+    assert snapshot.owner_network_ceiling[0] is False
+    attempt = agent.subagents.runtime_db.record_run_creation(
+        run_id=snapshot.run_id, owner_id=agent.tools.operation_owner_id,
+        conversation_task_id=snapshot.run_id, thread_id="thread", role="main",
+    )["attempt_id"]
+    call = canonical_test_call(snapshot, "feishu_cloud", {
+        "action": "sheet_read", "resource_token": "sheet_one", "range": "sid!A1:B2",
+    }, attempt_id=attempt)
+
     path.write_bytes(good)
-    bound = write_boundary_with_runtime_ledger(agent, SimpleNamespace(write_boundary={}, run_id=""))
-    assert bound["network_access_mode"] == "disabled"
-    assert not _call(agent, "sheet_read", boundary=bound).ok and not server.calls
+    server.members["sheet_one"] = [_member("openid", "ou_integrity", "view")]
+    params = SimpleNamespace(write_boundary={}, run_id="")
+    assert owner_policy.owner_network_scope(agent)[0] is True
+    bound = write_boundary_with_runtime_ledger(agent, params)
+    assert bound.get("network_access_mode") != "disabled"
+    old_bound = write_boundary_with_runtime_ledger(
+        agent, SimpleNamespace(write_boundary={}, run_id="", tool_runtime_snapshot=snapshot),
+    )
+    assert old_bound["network_access_mode"] == "disabled"
+    denied = agent.tools.execute_tool(call, write_boundary=old_bound, runtime_snapshot=snapshot).result
+    assert not denied.ok and denied.reported_error_code == "NETWORK_DISABLED" and not server.calls
+    assert _call(agent, "sheet_read", boundary=bound).ok and server.calls
     missing_home = SimpleNamespace(owner_policy=resolve_effective_owner_policy(initial.home_paths))
     assert write_boundary_with_runtime_ledger(missing_home, SimpleNamespace(write_boundary={}, run_id=""))["network_access_mode"] == "disabled"
 

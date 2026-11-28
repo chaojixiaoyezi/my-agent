@@ -2538,6 +2538,7 @@ def _run_params(
     return RunParams(
         save=False,
         source="background_main_agent",
+        workspace_ref=_background_thread_workspace_ref(agent, thread),
         turn_trigger=_background_tool_preload_trigger(request),
         request_id=scheduler_run_id or request.task_id,
         run_id=scheduler_run_id or request.task_id or f"bg-main-{thread_id}",
@@ -3058,6 +3059,30 @@ def _background_task_attributes(
             attributes["skill_snapshot_refs"] = skill_refs
     _apply_background_thread_workspace_attributes(attributes, thread=thread, agent=agent)
     return attributes or None
+
+
+def _background_thread_workspace_ref(agent, thread):
+    """只冻结原领取线程明示并通过宿主核验的执行目录，供当前模型和 claim 共用。"""
+    if agent is None or not getattr(thread, "cwd", ""):
+        return None
+    from ..tooling.registry_workspace import freeze_workspace_ref
+    from ..user_space.owner_access import is_local_admin_owner
+    from .claim_execution_binding import current_claim_execution
+    from .workspace_context import validated_main_workspace_roots
+
+    claim = current_claim_execution()
+    if claim is None or claim.thread_id != getattr(thread, "thread_id", None):
+        return None
+    roots = list(dict.fromkeys((thread.cwd, *(getattr(thread, "runtime_workspace_roots", ()) or ()))))
+    mode = str(getattr(getattr(agent, "config", None), "access_mode", "")).lower().replace("_", "-")
+    valid = validated_main_workspace_roots(agent, roots, allow_home_ancestor=(
+        mode == "full-access" and is_local_admin_owner(getattr(agent, "home_paths", None))))
+    if valid != roots:
+        return None
+    reference = freeze_workspace_ref(thread.cwd, roots=valid)
+    if reference is None or [str(root) for root in reference.roots] != roots:
+        return None
+    return reference
 
 
 # LLM: 后台与前台共享可信 thread cwd，未指定时使用 canonical owner home；run_workspace 只是归档身份。

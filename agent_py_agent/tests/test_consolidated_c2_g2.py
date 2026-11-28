@@ -642,7 +642,7 @@ def test_registered_users_keep_original_ordinary_pool_rejection(scoped_gateway):
     with pytest.raises(HostAPIError) as refused:
         with _owner_pool(base).acquire_pinned(OwnerIdentity('local', 'user', 'alice')):
             pass
-    assert refused.value.code == 'HOST_NOT_READY'
+    assert refused.value.code == 'MANAGED_USER_BUSINESS_SCOPE_REQUIRED'
     assert not _owner_pool(base)._pins
 
 
@@ -951,7 +951,6 @@ def _terminal_rows(case):
 def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case, monkeypatch, action):
     case = asset_case
     _configure(case, 'agent')
-    monkeypatch.setattr(script_runner, '_outer_seatbelt_active', lambda: True)
     edits = _edit_live_script_before_runner_load(case, monkeypatch)
 
     with pytest.raises(HostAPIError) as changed:
@@ -969,7 +968,6 @@ def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case
 def test_engine_reload_cannot_replace_admitted_workflow_steps(asset_case, monkeypatch):
     case = asset_case
     _configure(case, 'agent')
-    monkeypatch.setattr(script_runner, '_outer_seatbelt_active', lambda: True)
     edited_report = case.workspace / 'edited-report.json'
     edited = _flow('source-flow', {**case.inputs, 'report': str(edited_report)})
 

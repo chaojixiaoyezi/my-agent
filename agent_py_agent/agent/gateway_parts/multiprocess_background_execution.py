@@ -255,12 +255,12 @@ class BackgroundRuntimeBinding:
 
     # LLM: 仅具体原BG producer调用既有claim publisher，不接受外部写回调；同T复核原execution/context/lifetime及已发布authority。
     # 函数用途: 在原运输短门内把同一次core绑定与原会话claim一并写入定位投影。
-    def publish_claim_runtime_authority(self, binding):
+    def publish_claim_runtime_authority(self, binding, *, workspace_ref=None):
         from ..conversation.claim_execution_binding import publish_claim_runtime_authority
 
         return background_short_operation(
             "publish_claim_runtime_authority",
-            lambda: publish_claim_runtime_authority(binding, gateway_binding=self),
+            lambda: publish_claim_runtime_authority(binding, gateway_binding=self, workspace_ref=workspace_ref),
             transition=self.scope.transition,
         )
 

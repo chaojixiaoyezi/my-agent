@@ -1379,6 +1379,31 @@ def _pending_exact_audit_requests(
     return selected
 
 
+def _ordinary_input_options_match(prepared: dict, processing: _GatewayRequestRecord | None) -> bool:
+    from dataclasses import replace
+
+    from ..conversation.chat_style import CHAT_RESPONSE_STYLE_INJECT
+    from .input_target_observation import active_text_options_match
+    from .request_client import GatewayAskExecutionOptions
+
+    incoming = GatewayAskExecutionOptions.from_payload(prepared)
+    current = GatewayAskExecutionOptions.from_payload(processing.payload if processing is not None else {})
+    if active_text_options_match(prepared):
+        # 客户端未声明执行选项时沿用原轮；显式的保存、显示、恢复语义不能在插话时丢失。
+        if "save" not in prepared:
+            return True
+        return (not current.inject and not current.prompt_files
+                and (incoming.save, incoming.include_prompt, incoming.resume_context)
+                == (current.save, current.include_prompt, current.resume_context))
+    # 旧 TUI 没有样式来源位，只有原轮与本次都具有完整的默认 TUI 选项，才沿用已生效的设置。
+    canonical = GatewayAskExecutionOptions(
+        inject=(CHAT_RESPONSE_STYLE_INJECT,), save=incoming.save, resume_context=incoming.resume_context,
+        tool_approval=True, rich_transcript=True, tui_streaming=True, sealed_chunk_replay=True,
+    )
+    return (replace(incoming, input_media=()) == canonical == replace(current, input_media=())
+            and active_text_options_match({**prepared, "inject": []}))
+
+
 # LLM: 普通输入只用真实 claim 选择实际执行者；processing 等待者和活动链接不能冒充执行权，提交时再复核同一代次。
 # 函数用途:把前台或后台正在执行时的补充消息交给当前代理，不让后台 Goal 的插话排到整个任务之后。
 def steer_active_conversation_if_running(
@@ -1387,6 +1412,7 @@ def steer_active_conversation_if_running(
     *,
     message: str,
     scope: GatewayControlScope,
+    prepared_request: dict | None = None,
 ) -> ConversationControlResult | None:
     """Route ordinary input into the exact active turn, or report no active turn.
 
@@ -1402,6 +1428,8 @@ def steer_active_conversation_if_running(
     if bound_scope is None:
         return _execution_changed_result("steer", _steer_expected_turn_id(scope))
     processing = active.linked_request if active.target_kind == "task" else active
+    if prepared_request is not None and not _ordinary_input_options_match(prepared_request, processing):
+        return None
     user_input = str(message or "").strip()
     result = _steer_active_request(
         agent,
@@ -1409,6 +1437,7 @@ def steer_active_conversation_if_running(
         active,
         ConversationControlCommand("steer", value=user_input, valid=bool(user_input)),
         bound_scope,
+        prepared_request=prepared_request,
     )
     if result.ok and processing is not None and active is not processing:
         # `/ask` callers keep polling the live Gateway request that already owns
@@ -2558,6 +2587,7 @@ def _steer_active_request(
     active: _GatewayRequestRecord,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
+    *, prepared_request: dict | None = None,
 ) -> ConversationControlResult:
     request_id = _record_id(active)
     target_type = "task" if active.target_kind == "task" else "request"
@@ -2637,7 +2667,7 @@ def _steer_active_request(
                             scope,
                             thread_id,
                             turn_id, input_commit=(paths, deadline) if deadline is not None else None,
-                            source_request=fresh_payload,
+                            source_request=fresh_payload, prepared_request=prepared_request,
                         )
                         if isinstance(entry, ConversationControlResult):
                             return entry
@@ -2651,7 +2681,7 @@ def _steer_active_request(
                         entry = _append_control_guidance(
                             store, target_type, request_id, command, scope, thread_id, turn_id,
                             input_commit=(paths, deadline) if deadline is not None else None,
-                            source_request=fresh_payload,
+                            source_request=fresh_payload, prepared_request=prepared_request,
                         )
                         if isinstance(entry, ConversationControlResult):
                             return entry
@@ -2750,8 +2780,22 @@ def _append_control_guidance(
     *,
     input_commit: tuple[GatewayPaths, float] | None = None,
     source_request: dict | None = None,
+    prepared_request: dict | None = None,
 ):
     from .control_guidance_payload import control_guidance_payload
+
+    if prepared_request is not None and "workspace" in prepared_request:
+        from .workspace_scope import active_input_workspace_matches
+
+        # 原 turn/task/claim 锁仍在，后台的目录身份出自相同 claim 的执行发布。
+        target = scope.metadata["expected_execution"]
+        if target["kind"] == "task":
+            claim = store.claims.load(thread_id)
+            authority = (claim or {}).get("workspace_ref")
+        else:
+            authority = target["runtime_authority"].get("workspace_ref")
+        if not active_input_workspace_matches(prepared_request, authority):
+            return _execution_changed_result("steer", turn_id)
 
     channel_message_id = _steer_channel_message_id(scope)
     payload = control_guidance_payload(target_type, request_id, command, scope, thread_id, turn_id)

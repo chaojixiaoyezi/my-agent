@@ -1,6 +1,5 @@
 """验证真实出站连接裁决与持久审计使用相同的受信 owner。"""
 
-import os
 import socket
 import sqlite3
 import tempfile
@@ -131,7 +130,7 @@ def _read_head(stream):
 def _broker_origin(tmp_path, resolve_live, monkeypatch):
     # 分片的依赖签名由 policy 写者提供；此处只替换该源，测试真实 broker、SQLite 和 UDS/TCP。
     monkeypatch.setattr(owner_policy, "read_owner_network_authority", resolve_live, raising=False)
-    with tempfile.TemporaryDirectory(prefix="es-", dir=os.environ["TMPDIR"]) as short_root:
+    with tempfile.TemporaryDirectory(prefix="es-", dir=tempfile.gettempdir()) as short_root:
         with socket.socket() as origin:
             origin.bind(("127.0.0.1", 0))
             origin.listen()

@@ -207,7 +207,15 @@ def test_count0_cold_and_warm_dispatch_execute_once_on_canonical_store(host, cal
     first = service.dispatch_task("alice", "Summarize the first notes", title="First")
     assert first["status"] == "queued"
     supervisor = _supervisor(host)
-    _drive(supervisor)
+
+    def first_task_completed():
+        agents = managed.hard_agents()
+        if not agents:
+            return False
+        task = agents[0].conversation_store.tasks.load(first["task_id"])
+        return task is not None and task.status == "completed"
+
+    assert _drive_until(supervisor, first_task_completed)
     home = LocalUserStore(host.root).owner_home("alice")
     [agent] = managed.hard_agents()
     store = agent.conversation_store
@@ -228,7 +236,7 @@ def test_count0_cold_and_warm_dispatch_execute_once_on_canonical_store(host, cal
     assert len(calls) == 2
     with pytest.raises(HostAPIError) as caught:
         _owner_pool(host.base).get(ALICE)
-    assert caught.value.code == "HOST_NOT_READY"
+    assert caught.value.code == "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"
 
 def test_managed_runtime_is_restricted_and_keeps_same_owner_model_selection(host, calls):
     from agent_py_agent.agent.conversation.runtime import (
@@ -302,7 +310,7 @@ def test_countn_worker_pool_hosts_managed_owner_under_frozen_bootstrap(countn):
     assert isinstance(managed, ManagedOwnerPool)
     with pytest.raises(HostAPIError) as caught:
         pool.get(countn.good)
-    assert caught.value.code == "HOST_NOT_READY"
+    assert caught.value.code == "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"
     with managed.acquire_pinned(countn.good) as agent:
         assert agent._gateway_worker_partition is countn.frozen.launch.partition
         assert agent.home_paths.owner_home_dir == countn.managed_home.home_dir
@@ -497,7 +505,7 @@ def test_wrong_owner_and_stale_references_are_denied(host):
     assert require_agent_managed_owner_generation(fresh, "fresh_reference") is fresh._managed_owner_generation
     with pytest.raises(HostAPIError) as caught:
         _owner_pool(host.base).get(ALICE)
-    assert caught.value.code == "HOST_NOT_READY"
+    assert caught.value.code == "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"
 
 def test_business_control_issuer_pins_managed_owner_for_one_call(host):
     from agent_py_agent.agent.gateway_parts.business_api import owner_complete_host

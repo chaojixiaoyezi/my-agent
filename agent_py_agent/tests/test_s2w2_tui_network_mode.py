@@ -571,7 +571,19 @@ def test_group_permission_uses_same_owner_as_group_history(startup_gateway, monk
 
 @pytest.mark.parametrize("startup_gateway", [2], indirect=True)
 def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gateway, monkeypatch):
+    _run_network_tui_sequence(startup_gateway, monkeypatch, wire="btw")
+
+
+@pytest.mark.parametrize("wire", ["typed", "7114e8e63"])
+@pytest.mark.parametrize("startup_gateway", [2], indirect=True)
+def test_real_network_tui_enter_workspace_stop_new_next(startup_gateway, monkeypatch, wire):
+    _run_network_tui_sequence(startup_gateway, monkeypatch, wire=wire)
+
+
+def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
     """模型时序可控；UI、worker、认证HTTP、控制、审批和规范终态均走原实现。"""
+    from concurrent.futures import ThreadPoolExecutor
+
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -583,6 +595,7 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
     )
     from agent_py_agent.agent.contracts.tool_approval import build_tool_approval_request
     from agent_py_agent.agent.gateway_parts import request_execution
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.agent.gateway_parts.io import read_json_file
     from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
     from agent_py_agent.agent.gateway_parts.response_renderer import (
@@ -590,9 +603,17 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
     )
     from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
     from agent_py_agent.cli import chat
-    from agent_py_agent.cli.chat_parts import tui
+    from agent_py_agent.cli.chat_parts import tui, tui_actions
+    from agent_py_agent.cli.chat_parts.chat_style import CHAT_RESPONSE_STYLE_INJECT
 
     state = startup_gateway
+    ordinary = wire != "btw"
+    assert state.host.config.gateway_worker_process_count == 0
+    keys, asks = [], {}
+    queued = {}
+    other_root = state.config.parent / "other-project"
+    other_root.mkdir()
+    custom = "保留用户自定义执行说明"
     note = state.host.root / "r2-note.txt"
     note.write_text("本轮只读样本", encoding="utf-8")
     ready, streaming, resume, approved, waiting_stop = (threading.Event() for _ in range(5))
@@ -658,6 +679,8 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
                     next_streaming.set()
                     assert next_finish.wait(15), "默认流式下一轮未释放"
                     return ModelResponse(text="下一轮完整完成。", backend=self.name)
+                if index > 4:
+                    return ModelResponse(text="独立排队任务完成。", backend=self.name)
                 if on_chunk is not None:
                     on_chunk("静默模式候选不应可见。" * 100)
                 silent_streaming.set()
@@ -676,17 +699,38 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
         original_start(params=params)
         ready.set()
 
+    original_options = tui_actions._tui_execution_options
+
+    def capture_options(params, **kwargs):
+        options = original_options(params, **kwargs)
+        keys[:] = [params]
+        return options
+
     def request(observer, method, path, payload=None, **kwargs):
+        text = (payload.get("goal") or payload.get("prompt")) if method == "POST" and path == "/ask" else None
+        if text and ordinary and payload.get("client_capabilities", {}).get("cli_chat_style") is True:
+            assert payload["inject"].count(CHAT_RESPONSE_STYLE_INJECT) == 1
+            if wire == "7114e8e63":
+                # 旧端首轮 worker 和活动 Enter 均已附加同一风格；原 wire 唯一差别是无来源位。
+                caps = dict(payload["client_capabilities"])
+                del caps["cli_chat_style"]
+                payload = {**payload, "client_capabilities": caps}
+        if text == "显式整条排队":
+            payload = {**payload, "delivery_intent": "queue"}
         result = original_json(observer, method, path, payload, **kwargs)
+        if text:
+            asks[text] = (payload, result)
         if method == "POST" and path in {"/control", "/client/turn-stop"}:
             controls.append((payload, result))
-        if method == "POST" and path == "/client/agent-permission":
+        if method == "POST" and path == "/client/agent-permission" and payload.get("action") != "renew_consumer":
             permission_posts.append((payload, result))
         return result
 
     def emit(observer, request, event):
+        result = original_emit(observer, request, event)
+        # 观察者看到事件时，原 TUI 消费者应已处理该事件。
         received_events.append(event)
-        return original_emit(observer, request, event)
+        return result
 
     def gateway_work():
         try:
@@ -698,6 +742,8 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
         except BaseException as exc:
             failures.append(exc)
 
+    if ordinary:
+        monkeypatch.setattr(tui_actions, "_tui_execution_options", capture_options)
     monkeypatch.setattr(request_execution, "BufferedChunkStreamWriter", Writer)
     monkeypatch.setattr(tui, "_start_worker_threads", start)
     monkeypatch.setattr(NetworkGatewayObserver, "request_json", request)
@@ -743,10 +789,21 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
                 # /btw必须等原后台快照发布实际执行绑定，收到流片段不等于控制目标已可用。
                 _wait_until(lambda: bool(runtime.execution_target()), timeout=5)
                 assert runtime.execution_target()["turn_id"] == first_id
-                pipe.send_text("/btw 保留这条补充\r")
-                _wait_until(lambda: any(body.get("kind") == "steer"
-                    for _payload, (_status, body) in controls))
-                steer_payload, (status, receipt) = controls[-1]
+                if ordinary:
+                    pipe.send_text("保留这条补充\r")
+                    _wait_until(lambda: "保留这条补充" in asks)
+                    first_wire = asks["开始首轮"][0]
+                    steer_payload, (status, receipt) = asks["保留这条补充"]
+                    for sent in (first_wire, steer_payload):
+                        assert sent["workspace"] == first_wire["workspace"]
+                        assert sent["inject"] == [CHAT_RESPONSE_STYLE_INJECT]
+                        assert ("cli_chat_style" in sent["client_capabilities"]) == (wire == "typed")
+                    assert receipt["disposition"] == "active_turn_input" and receipt["target_turn_id"] == first_id
+                else:
+                    pipe.send_text("/btw 保留这条补充\r")
+                    _wait_until(lambda: any(body.get("kind") == "steer"
+                        for _payload, (_status, body) in controls))
+                    steer_payload, (status, receipt) = controls[-1]
                 assert status == 202 and receipt["delivery_status"] == "unknown"
                 assert steer_payload["metadata"]["expected_turn_id"] == first_id
                 resume.set()
@@ -805,10 +862,52 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
                 _wait_until(lambda: bool(cfg.running_request_id_ref[0]))
                 assert not any("静默模式候选不应可见" in block.text
                     for block in runtime.store.snapshot().active_blocks)
+                if ordinary:
+                    _wait_until(lambda: (runtime.execution_target() or {}).get("turn_id")
+                                == cfg.running_request_id_ref[0])
+                    key_params, = keys
+                    roots = list(key_params.agent.workspace_roots)
+                    for text in ("保留新根", "保留自定义注入", "显式整条排队"):
+                        if text == "保留新根":
+                            key_params.agent.workspace_roots = [*roots, other_root]
+                        elif text == "保留自定义注入":
+                            key_params.runtime_inject.append(custom)
+                        try:
+                            pipe.send_text(text + "\r")
+                            _wait_until(lambda: text in asks)
+                        finally:
+                            key_params.agent.workspace_roots = roots
+                            if text == "保留自定义注入":
+                                key_params.runtime_inject.remove(custom)
+                        payload, (code, answer) = asks[text]
+                        assert code == 202 and answer["disposition"] == "queued", (text, answer)
+                        assert answer["request_id"] != cfg.running_request_id_ref[0]
+                        queued[text] = answer["request_id"]
+
+                    def verify_queued():
+                        for text, rid in queued.items():
+                            receipt = read_gateway_input_receipt(state.paths, rid)
+                            assert receipt.state == "queued" and not receipt.target_turn_id
+                            assert state.host.conversation_store.guidance.receipt(receipt.guidance_dedupe_key) is None
+                            materialized = read_json_file(state.paths.inbox / f"{rid}.json")
+                            assert materialized == receipt.prepared_request
+                            sent = asks[text][0]
+                            assert materialized["workspace"] == sent["workspace"]
+                            assert materialized["inject"] == sent["inject"]
+                            assert materialized["client_capabilities"] == sent["client_capabilities"]
+                        assert asks["保留新根"][0]["workspace"]["roots"][-1] == str(other_root)
+                        assert asks["保留自定义注入"][0]["inject"] == [custom, CHAT_RESPONSE_STYLE_INJECT]
+
+                    # 客户端处于禁止访问网关目录的围栏内；仅宿主证据观察者检查真正队列和 guidance。
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="r3-host-evidence") as executor:
+                        executor.submit(verify_queued).result(timeout=5)
                 silent_finish.set()
                 _wait_until(lambda: any(block.text == "关闭流式后完整完成。"
                     for block in runtime.store.snapshot().stable_blocks), timeout=15)
                 _wait_until(lambda: not cfg.is_running_ref[0] and not runtime.store.snapshot().has_active_work)
+                if ordinary:
+                    _wait_until(lambda: not cfg.pending_jobs_ref[0] and not cfg.is_running_ref[0]
+                                and not runtime.store.snapshot().queued_inputs, timeout=20)
                 snapshot = runtime.store.snapshot()
                 assert sum(block.text == "关闭流式后完整完成。" for block in snapshot.stable_blocks) == 1
                 assert snapshot.permission is None and not snapshot.pending_steers and not snapshot.queued_inputs
@@ -845,11 +944,20 @@ def test_real_network_tui_stream_steer_approval_stop_new_next_turn(startup_gatew
             assert not ui_thread.is_alive() and not gateway_thread.is_alive()
     assert not failures, repr(failures)
     assert results == [0] and active == [0, 1]
-    assert [body["kind"] for _payload, (_status, body) in controls] == ["steer", "stop", "new", "verbose"]
-    stop_payload = controls[1][0]
+    if ordinary:
+        sent, (_, accepted) = asks["保留这条补充"]
+        persisted = read_gateway_input_receipt(state.paths, accepted["request_id"])
+        assert persisted.state == "consumed" and persisted.target_turn_id == terminal_ids[0]
+        assert persisted.prepared_request["workspace"] == sent["workspace"]
+        assert persisted.prepared_request["inject"] == sent["inject"]
+        assert persisted.prepared_request["client_capabilities"] == sent["client_capabilities"]
+    expected_controls = ["stop", "new", "verbose"] if ordinary else ["steer", "stop", "new", "verbose"]
+    assert [body["kind"] for _payload, (_status, body) in controls] == expected_controls
+    stop_payload = next(payload for payload, (_, body) in controls if body["kind"] == "stop")
     assert stop_payload["scope"] == "thread" and stop_payload["expected_turn_id"] == terminal_ids[0]
     terminals = list(state.paths.terminal.glob("*.json"))
-    assert len(terminals) == 3
+    assert len(terminals) == 3 + len(queued)
+    terminals = [path for path in terminals if path.stem not in queued.values()]
     first = state.paths.terminal / f"{terminal_ids[0]}.json"
     retained = terminal_snapshots[first.stem]
     terminal = read_gateway_terminal_response_file(first, request_id=first.stem)

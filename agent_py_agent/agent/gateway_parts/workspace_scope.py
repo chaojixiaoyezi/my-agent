@@ -27,23 +27,24 @@ def gateway_request_workspace_scope(
     raw = request.get("workspace")
     if not isinstance(raw, dict):
         raise GatewayWorkspaceScopeError("workspace 必须是对象")
+    cwd, roots = _declared_workspace_paths(raw)
+    _validate_owner_workspace(agent, [cwd, *roots], managed_personal=managed_personal)
+    return str(cwd), tuple(str(path) for path in roots)
+
+
+def _declared_workspace_paths(raw):
     cwd = _existing_absolute_workspace_dir(raw.get("cwd"), field_name="cwd")
     raw_roots = raw.get("roots")
     if raw_roots is None:
         raw_roots = []
     if not isinstance(raw_roots, list):
         raise GatewayWorkspaceScopeError("workspace.roots 必须是数组")
-    roots: list[Path] = []
-    for value in raw_roots:
-        path = _existing_absolute_workspace_dir(value, field_name="roots")
-        if path not in roots:
-            roots.append(path)
+    roots = list(dict.fromkeys(_existing_absolute_workspace_dir(value, field_name="roots") for value in raw_roots))
     if not roots:
         roots.append(cwd)
     if not any(path_is_within(cwd, root) for root in roots):
         raise GatewayWorkspaceScopeError("workspace.cwd 不在声明的 roots 内")
-    _validate_owner_workspace(agent, [cwd, *roots], managed_personal=managed_personal)
-    return str(cwd), tuple(str(path) for path in roots)
+    return cwd, roots
 
 
 # LLM: 远程config先拒绝，管理员须同时符合HomePaths身份；restricted/workspace-only与普通用户不能覆盖家外目录，仅同一Full Access宿主原构造根可包含私有Home。
@@ -146,6 +147,49 @@ def require_gateway_workspace_thread(record: dict[str, object], thread: object, 
         raise GatewayWorkspaceScopeError("线程工作目录已变化或与请求声明不一致")
 
 
+def active_input_workspace_matches(prepared: dict, authority_ref: object) -> bool:
+    """同一活动执行只能接纳原受理方冻结且所有目录身份仍相同的工作区。"""
+    if "workspace" not in prepared:
+        return True
+    from ..tooling.registry_workspace import read_workspace_ref
+
+    receipt = prepared.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
+    if type(receipt) is not dict or set(receipt) != {"workspace_ref", "workspace_path", "workspace_roots"}:
+        return False
+    raw = receipt["workspace_ref"]
+    roots = receipt["workspace_roots"]
+    if not isinstance(roots, list) or not roots or not all(type(root) is str and root for root in roots):
+        return False
+    declaration = prepared["workspace"]
+    if type(declaration) is not dict or raw != authority_ref:
+        return False
+    try:
+        cwd, declared_roots = _declared_workspace_paths(declaration)
+        ref = read_workspace_ref(raw)
+        current = read_workspace_ref(authority_ref)
+    except (ValueError, OSError, RuntimeError):
+        return False
+    if (ref is None or current != ref or ref.to_record() != raw or str(cwd) != receipt["workspace_path"]
+            or list(map(str, declared_roots)) != roots or ref.root != cwd):
+        return False
+    expected = tuple(dict.fromkeys((cwd, *declared_roots)))
+    return _workspace_roots_current(ref, expected)
+
+
+def _workspace_roots_current(ref, roots):
+    if (ref is None or ref.root != roots[0] or ref.roots != roots or len(ref.root_identities) != len(roots)
+            or ref.root_identity != ref.root_identities[0]):
+        return False
+    try:
+        for root, identity in zip(roots, ref.root_identities):
+            info = root.lstat()
+            if (info.st_dev, info.st_ino) != identity:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def revalidate_gateway_workspace_receipt(
     agent: object,
     record: object,
@@ -173,9 +217,7 @@ def revalidate_gateway_workspace_receipt(
     except ValueError as error:
         raise GatewayWorkspaceScopeError("受理工作区身份快照无效") from error
     canonical = tuple(dict.fromkeys(Path(path) for path in (cwd, *roots)))
-    if (reference is None or reference.root != canonical[0] or reference.roots != canonical
-            or len(reference.root_identities) != len(canonical)
-            or any(reference.identity_for(path) is None for path in canonical)):
+    if not _workspace_roots_current(reference, canonical):
         raise GatewayWorkspaceScopeError("工作区目录身份已变化或无法核验")
     if thread is not None:
         require_gateway_workspace_thread(record, thread)

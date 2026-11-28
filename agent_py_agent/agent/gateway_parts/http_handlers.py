@@ -1280,7 +1280,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
                 channel=channel,
                 request_id=request_id,
                 client_input_digest=client_input_digest,
-                allow_active_turn=delivery_intent != "queue" and not read_only and "workspace" not in body,
+                allow_active_turn=delivery_intent != "queue" and not read_only,
             )
             return
     else:
@@ -1433,6 +1433,7 @@ def _handle_idempotent_ordinary_ask(
                 active_turn = _route_ask_to_active_turn(
                     server,
                     body=routed_body,
+                    prepared_request=receipt.prepared_request,
                     goal=goal,
                     user_id=user_id,
                     channel=channel,
@@ -1681,6 +1682,7 @@ def _route_ask_to_active_turn(
     server,
     *,
     body: dict,
+    prepared_request: dict | None = None,
     goal: str,
     user_id: str,
     channel: str,
@@ -1689,12 +1691,15 @@ def _route_ask_to_active_turn(
     agent = getattr(server, "agent", None)
     if agent is None:
         return None
+    if "workspace" in body and prepared_request is None:
+        return None
     metadata = body.get("metadata")
     metadata = dict(metadata) if isinstance(metadata, dict) else {}
     return steer_active_conversation_if_running(
         agent,
         server.paths,
         message=goal,
+        prepared_request=prepared_request,
         scope=GatewayControlScope(
             user_id=user_id,
             channel=channel,

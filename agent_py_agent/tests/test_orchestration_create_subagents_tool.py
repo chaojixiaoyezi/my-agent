@@ -532,7 +532,7 @@ class TestCreateSubagentsToolExecute:
         mock_agent.tools.specs.return_value = []
         launched: dict[str, object] = {}
 
-        def fake_background_start(agent, run_ids, *, expected_attempt_ids=None):
+        def fake_background_start(agent, run_ids, *, expected_attempt_ids=None, root_id=""):
             launched["agent"] = agent
             launched["run_ids"] = list(run_ids)
             return {
@@ -571,7 +571,7 @@ class TestCreateSubagentsToolExecute:
         monkeypatch.setattr(
             background_dispatch,
             "_start_background_dispatch",
-            lambda _agent, run_ids: {
+            lambda _agent, run_ids, *, expected_attempt_ids=None, root_id="": {
                 "status": "started",
                 "dispatch_mode": "background",
                 "run_ids": list(run_ids),
@@ -691,20 +691,22 @@ class TestCreateSubagentsToolStartControls:
 
         captured: dict[str, object] = {}
 
-        def fake_start(agent, run_ids, *, expected_attempt_ids=None):
+        def fake_start(agent, run_ids, *, expected_attempt_ids=None, root_id=""):
             del agent
-            captured["run_ids"] = list(run_ids)
+            captured.update(run_ids=list(run_ids), expected_attempt_ids=expected_attempt_ids, root_id=root_id)
             return {"status": "started", "run_ids": list(run_ids)}
 
         monkeypatch.setattr(background_dispatch, "_start_background_dispatch", fake_start)
         tasks = [
-            SimpleNamespace(id="developer", status="PLANNING", verification_status="UNVERIFIED", attributes={}),
-            SimpleNamespace(id="tester", status="PLANNING", verification_status="UNVERIFIED", attributes={"defer_start": True}),
+            SimpleNamespace(id="developer", root_id="root-active", status="PLANNING", verification_status="UNVERIFIED", attributes={}),
+            SimpleNamespace(id="tester", root_id="root-held", status="PLANNING", verification_status="UNVERIFIED", attributes={"defer_start": True}),
         ]
 
-        payload = background_dispatch.auto_start_tasks(SimpleNamespace(dispatch_subagents=lambda: None), tasks, {})
+        attempts = {"developer": "attempt-developer"}
+        payload = background_dispatch.auto_start_tasks(
+            SimpleNamespace(dispatch_subagents=lambda: None), tasks, {}, expected_attempt_ids=attempts)
 
-        assert captured["run_ids"] == ["developer"]
+        assert captured == {"run_ids": ["developer"], "expected_attempt_ids": attempts, "root_id": "root-active"}
         assert payload["run_ids"] == ["developer"]
         assert payload["deferred_run_ids"] == ["tester"]
 

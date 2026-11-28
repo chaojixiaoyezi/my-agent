@@ -27,6 +27,7 @@ from .multiprocess_input_reconcile import _identity_bytes
 from .paths import gateway_paths_from_root
 from .request_owner_binding import frozen_request_owner
 from .request_transactions import OriginalRequestWriteSource
+from .workspace_scope import active_input_workspace_matches
 
 
 # LLM: 无原claim/主BG时不查询Store或生成新身份；只从当前精确typed来源捕获，child/task-local不接父邮箱。
@@ -156,7 +157,7 @@ class BackgroundPendingInput:
     # 函数用途: 列出本claim实际可观察的输入，不扫描共享历史。
     def _receipts(self, *, finishing=False, deadline=None):
         self._budget(deadline)
-        _row, transport, payload = self._current(finishing=finishing)
+        row, transport, payload = self._current(finishing=finishing)
         for ref in inputs.transport_turn_input_references(self.paths, self.invocation_id, deadline=deadline):
             self._budget(deadline)
             receipt = inputs.read_gateway_input_receipt(self.paths, ref['request_id'], blocking=False)
@@ -176,7 +177,8 @@ class BackgroundPendingInput:
                     or frozen_request_owner(receipt.prepared_request) != frozen_request_owner(payload)
                     or not background_input_peer_matches(self.agent.conversation_store, self.claim_binding.thread_id, input_scope(receipt))):
                 raise self.source.rejection('input.background.receipt')
-            yield receipt, value == transport
+            yield receipt, value == transport and (finishing or active_input_workspace_matches(
+                receipt.prepared_request, row.get('workspace_ref')))
         self._budget(deadline)
 
     # LLM: 旧params不能因新core发布而追加旧attempt；递归本地scope不接父邮箱。
@@ -235,13 +237,14 @@ class BackgroundPendingInput:
         link = ThreadTaskLink.from_dict(row_task) if row_task else None
         if (link is None or link.thread_id != self.claim_binding.thread_id or link.status != 'active'):
             raise self.source.rejection('input.background.task')
-        _claim_row, _transport, payload = self._current()
+        claim_row, _transport, payload = self._current()
         from .input_target_observation import active_text_options_match
         if not active_text_options_match(receipt.prepared_request, payload):
             raise self.source.rejection('input.background.text_options')
         self._receipt_current(receipt, deadline)
         row = original_input_guidance(agent.conversation_store, receipt, deadline=deadline)
-        if row is None and not exact:
+        if row is None and (not exact or not active_input_workspace_matches(
+                receipt.prepared_request, claim_row.get('workspace_ref'))):
             return
         if row is None:
             with gateway_transaction_writer('input.background.append'):

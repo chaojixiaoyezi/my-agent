@@ -26,6 +26,9 @@ from .io import (
 from .multiprocess_http_transport import capture_http_request_work, require_http_request_work
 from .multiprocess_input_reconcile import _identity_bytes
 from .request_event_hub import publish_request_wake
+from .workspace_scope import active_input_workspace_matches
+
+_WORKSPACE_CHANGED = object()
 
 
 # LLM: 纯固定拒绝不携路径/正文/工作对象，不伪造claim或operation_entered。
@@ -311,6 +314,8 @@ class CoordinatorInputReceiptSource:
             self._require_budget(deadline)
             try:
                 result = self._publish_transport(expected, transport, observation, deadline=deadline)
+                if result is _WORKSPACE_CHANGED:
+                    return self.queue_unbound(expected, deadline=deadline)
                 if result is None and transport['schema_version'] == 'gateway_input_transport.v2':
                     return expected  # 原发布观察漂移保pending；G0仅独立unpublished+actual fresh完整证据门。
                 return self.queue_unbound(expected, deadline=deadline) if result is None else result
@@ -413,6 +418,10 @@ class CoordinatorInputReceiptSource:
                         # LLM: transport尚未提交，原同次目标观察失配就排完整prepared；不热选另一个target，原队列准入仍独立守P3/会话。
                         # 函数用途: 给发布前的closing/换代或心跳竞争固定下一轮去向，不留下新未绑定欠账。
                         return None
+                    authority = (claim if transport['schema_version'] == 'gateway_input_transport.v2'
+                                 else transport['target']['runtime_authority'])
+                    if not active_input_workspace_matches(expected.prepared_request, authority.get('workspace_ref')):
+                        return _WORKSPACE_CHANGED
                     updated = replace(expected, transport=transport, updated_at=time.time())
                     self._require_budget(deadline)
                     inputs._write_active_turn_ref(self.paths, updated, blocking=False,

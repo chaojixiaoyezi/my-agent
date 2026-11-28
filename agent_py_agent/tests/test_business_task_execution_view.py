@@ -16,10 +16,11 @@ from agent_py_agent.tests.test_mega_business_api_actions import (
 from agent_py_agent.tests.test_mega_business_api_actions import (
     background_http as background_http,
 )
+from agent_py_agent.tests.test_opus60_p1_view_purity import _publish_indexes
 
 
-def active_task(native):
-    services, task = observed_native_task(native)
+def active_task(native, observed=None):
+    services, task = observed if observed is not None else observed_native_task(native)
     runtime, run = seed_observed_runtime(services, task)
     store = services.host.conversation_store
     request_id = 'observed-' + task.task_id
@@ -42,6 +43,7 @@ def active_task(native):
 def test_tasks_use_live_exact_execution_without_rewriting_claim(background_http, monkeypatch):
     client, services, task, _, _ = active_task(background_http)
     store = services.host.conversation_store
+    _publish_indexes(store)
     claim_before = store.claims.load_report(task.target_thread_id)[0]
     assert not claim_before['task_id']
     before = store.session_tasks.require(task.task_id).to_dict()
@@ -79,13 +81,14 @@ def test_old_claim_attempt_is_unknown_and_terminal_task_stays_terminal(backgroun
 
 
 def test_tasks_list_continues_original_index_cursor(background_http):
-    _, task = observed_native_task(background_http)
+    services, task = observed_native_task(background_http)
     for index in range(3):
         status, reply = background_call(background_http, 'tasks.assign', {
             'agent_id': task.target_thread_id,
             'space_id': task.metadata['business_context']['space_id'],
             'instruction': f'独立测试工作 {index}'}, idempotency_key=f'task-page-{index}')
         assert status == 200, reply
+    _publish_indexes(services.host.conversation_store)
     cursor, seen = None, set()
     for _ in range(4):
         params = {'limit': 1, **({'cursor': cursor} if cursor else {})}

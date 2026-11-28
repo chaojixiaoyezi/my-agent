@@ -78,6 +78,8 @@ agent_py_agent/tests/
 |-- test_r3_proposal_cache_pressure_progress.py # 共享缓存满额时提案分页仍能逐片完成预热
 |-- test_r3_skill_proposal_verification.py   # 受控写入夹入外部增删时，暖页仍可读且核对会追平
 |-- test_r3_skill_proposal_http_flights.py   # 相同提案页并发读取、冷建争用和损坏后的重读
+|-- test_r3_coordinator_steer_workspace.py  # 协调器按运行时记录的工作区核对前台和后台插话
+|-- test_r3_tui_chat_style_wire.py  # TUI 默认样式、用户注入和旧发件箱的请求摘要往返
 |-- test_r3_candidate_repair_lane.py         # 真实恢复车道的提交权限、失败分流及公平轮转
 |-- test_r3_agents_migration_quota.py        # 迁移快照、归档和断尾恢复材料的配额
 |-- test_r3_capacity_cold_inventory.py       # 冷盘项目的实际占用、分页续点与并发提交
@@ -3251,6 +3253,7 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/agent/gateway_parts/execution_target.py  # 从原 claim 与 core 身份读取实际执行目标
 |-- agent_py_agent/agent/gateway_parts/execution_control.py  # 控制入口共用精确绑定和原锁内复核
 |-- agent_py_agent/agent/conversation/claim_execution_binding.py  # 后台 core 身份投影到原 claim 的 CAS 发布
+|-- agent_py_agent/agent/conversation/chat_style.py  # CLI 与 Gateway 共用的默认聊天样式正文
 |-- agent_py_agent/tests/test_gateway_execution_target.py  # 等待请求、后台执行与过期控制组合
 |-- agent_py_agent/tests/test_tui_input_ordering.py  # FIFO、重复回执及接回失败重试
 |-- agent_py_agent/tests/test_background_input_recovery.py  # 异常尝试的预留释放与未知提交隔离

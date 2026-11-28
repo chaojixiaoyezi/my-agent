@@ -507,7 +507,7 @@ def test_invalid_client_workspace_fails_before_model_and_transcript(
 
     assert response["ok"] is False
     assert response["error_code"] == "GATEWAY_WORKSPACE_INVALID"
-    assert "当前工作目录不可用" in response["user_error"]
+    assert response["user_error"] == "workspace.cwd 目录不存在或不可访问"
     assert agent.conversation_store.threads.list() == []
 
 
@@ -888,6 +888,12 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
         "thread_id": thread_id, "task_id": f"gateway:{request_id}",
         "reason": "gateway_foreground_turn", "recover_same_task_only": True,
     }
+    if moment == "reclaimed":
+        original = {**read_json_file(path), "lease_epoch": 1}
+        path.write_text(json.dumps(original), encoding="utf-8")
+        claim_request["gateway_execution_identity"] = {
+            "execution_attempt_id": original["execution_attempt_id"], "lease_epoch": original["lease_epoch"],
+        }
     if moment == "returned":
         with conversation_run_lane(ConversationRunLaneRequest(
             store=store, thread_id=thread_id, claim_task_id=claim_request["task_id"],
@@ -903,8 +909,19 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
         "thread_id": thread_id, "task_id": request_id, "reason": "subagent_runner_finished",
     }) is None
     if moment == "reclaimed":
-        replacement = store.claims.acquire(claim_request)
-        assert replacement["claim_id"] != claim["claim_id"]
+        successor = {"execution_attempt_id": "transport-recovery", "lease_epoch": original["lease_epoch"] + 1}
+        assert store.claims.acquire({**claim_request, "gateway_execution_identity": successor}) is None
+        recovered = {**original, **successor, "active_turn_recovery": {
+            "schema_version": "gateway_active_turn_recovery.v1", "cause": "gateway_restart",
+            "request_id": request_id, "dead_execution_attempt_id": original["execution_attempt_id"],
+            "dead_lease_epoch": original["lease_epoch"],
+        }}
+        path.write_text(json.dumps(recovered), encoding="utf-8")
+        context = request_context.GatewayAskRunContext(agent, recovered, path, path.with_suffix(".response"),
+                                                      request_id, None)
+        with request_binding.gateway_conversation_execution_lane(context, thread_id) as replacement:
+            assert replacement["claim_id"] != claim["claim_id"]
+            assert replacement["gateway_execution_identity"] == successor
     target = paths.done if status == "done" else paths.failed
     terminalize_gateway_request_file(
         paths, path, target, request_id, conversation_store=store,

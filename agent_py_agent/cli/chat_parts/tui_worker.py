@@ -143,16 +143,10 @@ def _tui_process_job(
     job: Any,
     turn_adapter: TuiTurnEventAdapter,
 ) -> tuple[str, bool, TuiTurnSummary]:
-    history_ctx = _worker_history_context(cfg)
-    turn_inject = _build_turn_inject(
-        job.inject,
-        history_ctx,
-        inject_complete=bool(getattr(job, "inject_complete", False)),
-    )
     path_ctx = WorkerPathContext(
         cfg=cfg,
         job=job,
-        turn_inject=turn_inject,
+        turn_inject=_worker_turn_inject(cfg, job),
         turn_adapter=turn_adapter,
     )
     with _required_runtime(cfg).turn_console_output(turn_adapter):
@@ -170,6 +164,15 @@ def _tui_process_job(
 # 函数用途: 按明确执行路径决定本轮是否需要附加 CLI 内存历史。
 def _worker_history_context(cfg: TuiWorkerConfig) -> str:
     return "" if cfg.use_gateway else str(cfg.build_history_context() or "")
+
+
+def _worker_turn_inject(cfg: TuiWorkerConfig, job: Any) -> list[str]:
+    # 新任务由实际执行模型的一端展开样式；旧快照保留原来的注入次序。
+    if getattr(job, "cli_chat_style", False) is True:
+        inject_complete = cfg.use_gateway
+    else:
+        inject_complete = bool(getattr(job, "inject_complete", False))
+    return _build_turn_inject(job.inject, _worker_history_context(cfg), inject_complete=inject_complete)
 
 
 # LLM: style 注入与 history context 各追加一次且次序固定；不得把 UI 文案注入模型来控制显示状态。
@@ -200,12 +203,7 @@ def _tui_prepare_gateway_job(cfg: TuiWorkerConfig, job: Any) -> None:
         return
     from .tui_worker_paths import _submit_new_gateway_job
 
-    turn_inject = _build_turn_inject(
-        job.inject,
-        _worker_history_context(cfg),
-        inject_complete=bool(getattr(job, "inject_complete", False)),
-    )
-    _submit_new_gateway_job(cfg, job, turn_inject)
+    _submit_new_gateway_job(cfg, job, _worker_turn_inject(cfg, job))
 
 
 # LLM: 每个 dequeue 精确 begin/finalize 一次；Gateway 观察退出/运输超时只记 unknown，本地确认中断才收口。

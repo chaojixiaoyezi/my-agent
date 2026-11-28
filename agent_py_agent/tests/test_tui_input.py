@@ -1367,10 +1367,13 @@ def test_running_gateway_submit_uses_active_turn_receipt_instead_of_job_queue(fo
     assert entry.text == "继续原任务并改成 JSON"
     assert entry.message_id.startswith("steer-")
     assert entry.expected_turn_id == target
-    assert entry.execution_options.inject == (
-        "遵守项目规则",
-        CHAT_RESPONSE_STYLE_INJECT,
-    )
+    options = entry.execution_options
+    assert options.inject == ("遵守项目规则",)
+    assert options.cli_chat_style is True
+    payload = options.to_payload()
+    assert payload["inject"] == ["遵守项目规则", CHAT_RESPONSE_STYLE_INJECT]
+    assert payload["client_capabilities"]["cli_chat_style"] is True
+    assert type(options).from_payload(payload) == options
     assert entry.execution_options.prompt_files == ("spec.md",)
     assert entry.execution_options.save is False
     assert entry.execution_options.resume_context is True
@@ -1520,6 +1523,81 @@ def test_active_input_outbox_v1_migration_records_tui_execution_defaults() -> No
     assert entry.to_dict()["options_migration"] == "v1_tui_defaults"
 
 
+@pytest.mark.parametrize("known_request_id", ["", "gwreq-original"])
+def test_legacy_outbox_restart_keeps_literal_inject_order_and_exact_ingress(tmp_path, monkeypatch, known_request_id):
+    from agent_py_agent.cli.chat_client_context import (
+        ActiveTurnInputDelivery,
+        ActiveTurnInputResult,
+    )
+    from agent_py_agent.cli.chat_parts.tui_input_delivery import (
+        TuiActiveInputReconciler,
+        tui_active_input_outbox_path,
+    )
+    from agent_py_agent.cli.chat_parts.tui_worker import _worker_turn_inject
+
+    session_id = "legacy-active-session"
+    outbox = tui_active_input_outbox_path(tmp_path, session_id)
+    outbox.parent.mkdir(parents=True)
+    literal_inject = ["第一条用户注入", CHAT_RESPONSE_STYLE_INJECT, "第二条用户注入"]
+    original_options = {
+        "inject": literal_inject, "prompt_files": ["original.md"], "input_media": [], "save": False,
+        "include_prompt": False, "resume_context": True,
+        "client_capabilities": {"tool_approval": True, "rich_transcript": True},
+    }
+    outbox.write_text(json.dumps({
+        "schema_version": "tui_active_input_outbox.v2",
+        "entries": {"steer-old": {
+            "message_id": "steer-old", "expected_turn_id": "gwreq-original-turn",
+            "expected_execution": None, "text": "旧补充原文", "display_text": "旧补充原文",
+            "execution_options": original_options, "request_id": known_request_id,
+            "attempts": 2, "next_attempt_at": 0,
+        }},
+    }, ensure_ascii=False), encoding="utf-8")
+    calls = []
+
+    class Agent:
+        def request_active_turn_input(self, session, **kwargs):
+            calls.append(("POST", session, kwargs))
+            return ActiveTurnInputResult(ActiveTurnInputDelivery.QUEUED, request_id="gwreq-original")
+
+        def request_active_turn_input_status(self, request_id):
+            calls.append(("GET", request_id))
+            return ActiveTurnInputResult(ActiveTurnInputDelivery.QUEUED, request_id=request_id)
+
+    # 驱动真实恢复和单条对账，避免后台线程时序影响测试。
+    monkeypatch.setattr(TuiActiveInputReconciler, "_ensure_worker_started", lambda self: None)
+    params = SimpleNamespace(
+        agent=Agent(), tui_runtime=TuiRuntime(session_id), current_session_id=session_id,
+        paths=SimpleNamespace(root=tmp_path), stop_event=threading.Event(),
+        jobs=Queue(), pending_jobs_ref_for_enqueue=[0], state_lock=threading.Lock(),
+        runtime_inject=["重启后的选项"], prompt_files=["other.md"], args=SimpleNamespace(),
+    )
+    reconciler = tui_actions._ensure_active_input_reconciler(params)
+    entry, = reconciler._read_entries().values()
+    assert entry.execution_options.inject == tuple(literal_inject)
+    assert entry.execution_options.cli_chat_style is False
+    assert entry.execution_options.to_payload() == original_options
+    assert not entry.options_migrated_from_v1
+
+    reconciler._reconcile_one(entry)
+
+    if known_request_id:
+        assert calls == [("GET", known_request_id)]
+    else:
+        assert calls == [("POST", session_id, {
+            "message": "旧补充原文", "message_id": "steer-old", "expected_turn_id": "gwreq-original-turn",
+            "execution_options": entry.execution_options,
+        })]
+    job = params.jobs.get_nowait()
+    assert params.jobs.empty() and reconciler._read_entries() == {}
+    assert job.gateway_request_id == "gwreq-original"
+    assert job.inject_complete and not job.cli_chat_style
+    assert job.inject == literal_inject and job.prompt_files == ["original.md"]
+    assert _worker_turn_inject(
+        SimpleNamespace(use_gateway=False, build_history_context=lambda: ""), job,
+    ) == literal_inject
+
+
 def test_unknown_active_turn_delivery_keeps_receipt_and_starts_same_id_reconciliation(
 ) -> None:
     runtime = TuiRuntime("active-turn-unknown")
@@ -1560,7 +1638,9 @@ def test_unknown_active_turn_delivery_keeps_receipt_and_starts_same_id_reconcili
     assert entry.expected_turn_id == "gwreq-active-unknown"
 
 
-def test_reconciliation_queues_once_only_after_explicit_rejection(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("broken_tail", [None, "missing", "wrong"], ids=["typed", "missing-tail", "wrong-tail"])
+def test_reconciliation_queues_once_only_after_explicit_rejection(monkeypatch, tmp_path, broken_tail) -> None:
+    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
     from agent_py_agent.cli.chat_client_context import (
         ActiveTurnInputDelivery,
         ActiveTurnInputResult,
@@ -1593,10 +1673,24 @@ def test_reconciliation_queues_once_only_after_explicit_rejection(monkeypatch, t
     )
     monkeypatch.setattr(tui_actions, "ACTIVE_TURN_RETRY_INITIAL_SECONDS", 0.05)
 
+    raw_inject = [] if broken_tail == "missing" else ["原始注入"]
+    options = None
+    if broken_tail is not None:
+        if broken_tail == "wrong":
+            raw_inject.append("另一条用户注入")
+        payload = GatewayAskExecutionOptions(
+            inject=tuple(raw_inject), prompt_files=("original.md",), save=False,
+            resume_context=True, tool_approval=True, rich_transcript=True,
+        ).to_payload()
+        payload["client_capabilities"]["cli_chat_style"] = True
+        options = GatewayAskExecutionOptions.from_payload(payload)
+        assert options.cli_chat_style and not options.cli_chat_style_projection_valid
+        assert options.inject == tuple(raw_inject) and options.to_payload() == payload
     assert tui_actions._tui_submit_active_turn_input(
         params,
         "原回合结束后排队",
         display_text="原回合结束后排队",
+        execution_options=options,
     )
     deadline = time.time() + 2.0
     while jobs.empty() and time.time() < deadline:
@@ -1606,8 +1700,16 @@ def test_reconciliation_queues_once_only_after_explicit_rejection(monkeypatch, t
     assert jobs.qsize() == 1
     queued_job = jobs.get_nowait()
     assert queued_job.user == "原回合结束后排队"
-    assert queued_job.inject == ["原始注入", CHAT_RESPONSE_STYLE_INJECT]
+    from agent_py_agent.cli.chat_parts.tui_worker import _worker_turn_inject
+
+    assert queued_job.inject == raw_inject
+    if broken_tail is None:
+        assert queued_job.cli_chat_style is True
     assert queued_job.inject_complete is True
+    expected_inject = raw_inject if broken_tail is not None else [*raw_inject, CHAT_RESPONSE_STYLE_INJECT]
+    assert _worker_turn_inject(
+        SimpleNamespace(use_gateway=False, build_history_context=lambda: ""), queued_job,
+    ) == expected_inject
     assert queued_job.prompt_files == ["original.md"]
     assert queued_job.save is False
     assert queued_job.resume_context is True

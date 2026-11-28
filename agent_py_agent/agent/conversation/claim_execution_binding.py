@@ -38,7 +38,7 @@ def bind_claim_execution(claim: ClaimExecutionBinding):
 #   core原task guard不移动，具体BG producer持原T再取claim；运输/core同次CAS，Compact只换core attempt，Count0原写路不变。
 # LLM: 原CAS成功后仅通知当前actual BG输入句柄；Count0无句柄则不查询资源或新增写。
 # 函数用途: 把本次实际身份保存到原claim并更新本栈输入身份，Compact只允许同run换attempt。
-def publish_claim_runtime_authority(binding: dict[str, str], *, gateway_binding=None) -> None:
+def publish_claim_runtime_authority(binding: dict[str, str], *, gateway_binding=None, workspace_ref=None) -> None:
     claim = _CURRENT_CLAIM.get()
     if claim is None:
         return
@@ -70,6 +70,15 @@ def publish_claim_runtime_authority(binding: dict[str, str], *, gateway_binding=
         previous = current.get("runtime_authority")
         if isinstance(previous, dict) and any(previous.get(key) != payload[key] for key in keys[:-1]):
             raise ValueError("后台执行绑定不能切换任务或运行链")
+        if workspace_ref is not None:
+            record = workspace_ref.to_record()
+            if current.get("workspace_ref") not in (None, record):
+                raise ValueError("后台执行绑定不能切换已冻结的工作目录")
+            # 老 claim 无目录证明不能在 Compact 续跑时借用后来切换的目录。
+            if previous is None or current.get("workspace_ref") == record:
+                current = {**current, "workspace_ref": record}
+        elif "workspace_ref" in current:
+            raise ValueError("后台执行绑定缺少原工作目录的冻结身份")
         if transport is not None:
             previous_transport = current.get("gateway_transport_reference")
             if previous_transport is not None and (

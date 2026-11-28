@@ -13,7 +13,6 @@ from pathlib import Path
 from queue import Full
 from typing import TYPE_CHECKING, Any
 
-from .chat_style import CHAT_RESPONSE_STYLE_INJECT
 from .plain_state import ChatJob
 from .slash_commands import is_show_prompt_command
 from .tui import _tui_handle_command
@@ -109,15 +108,13 @@ def _handle_command_params(params: TuiCreateKeybindingsParams, text: str) -> Tui
 def _tui_execution_options(
     params: TuiCreateKeybindingsParams,
     *,
-    include_chat_style: bool = False,
+    include_chat_style: bool = True,
 ):
     from ...agent.gateway_parts.request_client import GatewayAskExecutionOptions
 
-    inject = tuple(str(item) for item in params.runtime_inject)
-    if include_chat_style:
-        inject = (*inject, CHAT_RESPONSE_STYLE_INJECT)
     return GatewayAskExecutionOptions(
-        inject=inject,
+        inject=tuple(str(item) for item in params.runtime_inject),
+        cli_chat_style=include_chat_style,
         prompt_files=tuple(str(item) for item in params.prompt_files),
         save=not bool(getattr(params.args, "no_save", False)),
         include_prompt=False,
@@ -169,6 +166,7 @@ def _tui_enqueue_job(
         user=text,
         show_prompt=show_prompt,
         inject=list(options.inject),
+        cli_chat_style=options.cli_chat_style and options.cli_chat_style_projection_valid,
         prompt_files=list(options.prompt_files),
         request_id=new_id("chat"),
         system_task=system_task,
@@ -216,6 +214,7 @@ def _tui_attach_gateway_job(
         user=text,
         show_prompt=options.include_prompt,
         inject=list(options.inject),
+        cli_chat_style=options.cli_chat_style and options.cli_chat_style_projection_valid,
         prompt_files=list(options.prompt_files),
         request_id=request_id,
         display_text=display_text,

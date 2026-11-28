@@ -143,8 +143,10 @@ def test_unlimited_quota_owner_control_case_unchanged(tmp_path):
 
 
 # LLM: R17：真实回环HTTP；已登记普通用户在原池入口被宿主拒绝，必须原样返回HostAPIError，不能误报幂等冲突。
-# 函数用途: 验证托管普通用户经非Web /ask 得到准确的HOST_NOT_READY而不是409。
+# 函数用途: 验证托管普通用户经通用 /ask 得到业务范围拒绝且未入队。
 def test_managed_local_user_ask_reports_host_error_not_idempotency_conflict(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
+    from agent_py_agent.agent.gateway_parts.input_identity import http_input_identity
     from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
     from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
     from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
@@ -160,11 +162,15 @@ def test_managed_local_user_ask_reports_host_error_not_idempotency_conflict(tmp_
             'goal': '帮我整理今天的笔记', 'conversation_id': 'r17-tui',
             'metadata': {'message_id': 'r17-message-one'}}, headers={'X-User-Id': 'alice', 'X-Channel': 'local'})
 
-    assert status == 503, body
-    assert body['error_code'] == 'HOST_NOT_READY' != 'IDEMPOTENCY_CONFLICT'
-    assert body['error']['code'] == 'HOST_NOT_READY' and body['error']['outcome'] == 'not_started'
-    assert body['error']['retryable'] is True and body['request_id']
-    assert '/client/business/ui' in body['error']['message']
+    assert status == 403, body
+    assert body['error_code'] == 'MANAGED_USER_BUSINESS_SCOPE_REQUIRED' != 'IDEMPOTENCY_CONFLICT'
+    assert body['error']['code'] == body['error_code'] and body['error']['outcome'] == 'not_started'
+    assert body['error']['retryable'] is False and body['effect_outcome'] == 'not_started'
+    # 注册身份闸在受理前拒绝；按客户端原幂等编号核对确实没有生成持久回执。
+    request_id, _ = http_input_identity(user_id='alice', channel='local', conversation_id='r17-tui',
+                                        message_id='r17-message-one')
+    assert read_gateway_input_receipt(server.paths, request_id) is None
+    assert '/client/business' in body['error']['message']
     assert sorted(path.name for path in server.paths.inbox.glob('*.json')) == queued
 
 

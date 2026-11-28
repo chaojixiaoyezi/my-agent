@@ -509,8 +509,10 @@ def test_error_body_remains_readable_without_retaining_a_connection_socket(path,
         assert connection.sock is None
         try:
             if consume:
-                body = error.read()
-                assert json.loads(body)["ok"] is True if code == 400 else body == b""
+                if code == 400:
+                    assert json.loads(gateway._http_error_detail(error))["ok"] is True
+                else:
+                    assert error.read() == b""
             else:
                 error.close()
             assert sock.fileno() == -1

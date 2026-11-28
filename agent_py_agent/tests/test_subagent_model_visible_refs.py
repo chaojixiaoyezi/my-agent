@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -43,7 +44,7 @@ def test_create_subagents_payload_keeps_current_paths_visible(monkeypatch):
 
     mock_agent = _mock_create_agent()
 
-    def fake_background_start(agent, run_ids):
+    def fake_background_start(agent, run_ids, *, expected_attempt_ids=None, root_id=""):
         return {
             "status": "started",
             "dispatch_mode": "background",
@@ -66,6 +67,7 @@ def test_create_subagents_payload_keeps_current_paths_visible(monkeypatch):
     result = CreateSubagentsTool(mock_agent).execute({"items": [{"goal": "整理资料"}]})
 
     assert result.ok is True
+    assert json.loads(result.output)["auto_start"]["status"] == "started"
     assert "[internal_legacy_subagent_path_hidden]" not in result.output
 
 

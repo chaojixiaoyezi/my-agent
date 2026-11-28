@@ -1267,8 +1267,8 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
     return snapshot, complete
 
 
-def _darwin_zombie_kernel_identity(pid: int) -> tuple[int, str] | None:
-    """点查同一僵尸的完整出生与组；复用原KinfoProc ABI，不缓存存活或关系。"""
+def _darwin_zombie_kernel_identity(pid: int, *, allow_exiting: bool = False) -> tuple[int, str] | None:
+    """核对同一内核记录的出生和组；P_WEXIT 仅供识别身份，不能证明进程已终止。"""
     if sys.platform != "darwin":
         return None
     import ctypes
@@ -1289,8 +1289,10 @@ def _darwin_zombie_kernel_identity(pid: int) -> tuple[int, str] | None:
         if query(mib, 4, ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
             return None
         stamp = value.kp_proc.p_un.p_starttime
+        # Darwin sys/proc.h 的 P_WEXIT 在 SZOMB 之前置位，这段期间 libproc 会返回 ESRCH。
+        exiting = allow_exiting and bool(value.kp_proc.p_flag & 0x00002000)
         if (size.value != ctypes.sizeof(value) or value.kp_proc.p_pid != pid
-                or value.kp_proc.p_stat != b'\x05' or value.kp_eproc.e_pgid <= 0
+                or (value.kp_proc.p_stat != b'\x05' and not exiting) or value.kp_eproc.e_pgid <= 0
                 or stamp.tv_sec <= 0 or not 0 <= stamp.tv_usec < 1000000):
             return None
         return value.kp_eproc.e_pgid, f"{stamp.tv_sec}:{stamp.tv_usec:06d}"
@@ -1299,13 +1301,14 @@ def _darwin_zombie_kernel_identity(pid: int) -> tuple[int, str] | None:
 
 
 def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
-    """从同一个内核记录核对僵尸的组和微秒出生时刻，观察不到时保持未知。"""
+    """核对退出中或未回收组长的组和微秒出生时刻，观察不到时保持未知。"""
     if sys.platform == "darwin":
-        identity = _darwin_zombie_kernel_identity(pid)
+        identity = _darwin_zombie_kernel_identity(pid, allow_exiting=True)
         if identity is None:
             return None
         group, birth = identity
-        token = _cached_host_birth_token(pid, birth, observe_birth=_observed_zombie_birth)
+        token = _cached_host_birth_token(pid, birth, observe_birth=lambda member: _observed_zombie_birth(
+            member, allow_exiting=True))
         return (group, token) if token else None
     try:
         result = subprocess.run(
@@ -1392,44 +1395,50 @@ def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
         if pid in seen:
             continue
         seen.add(pid)
-        if pid == root_pid and (root is None or info(pid) is None):
-            if root_unchanged():
-                snapshot[pid] = root_token
-            else:
-                complete = False
-            # zombie的子进程已换父；原独立组成员仍需逐实例复核，不从ESRCH制造完整关系。
+        if pid == root_pid:
+            # 根只由已核实的出生与组授权。枚举前后用同一身份核对，允许 libproc 在中途转为 ESRCH。
+            if not root_unchanged():
+                return {}, False
             children, observed = native._darwin_members(6, pid)
-            complete = complete and observed and not children
-            continue
-        row = info(pid)
-        if abs(parent) == root_pid or not parent:
-            authority_matches = root_unchanged()
+            if not root_unchanged():
+                return {}, False
+            snapshot[pid] = root_token
+            complete = complete and observed
+            if root is None and children:
+                complete = False
+                continue
+            member_birth = root_birth
         else:
-            authority = info(parent)
-            authority_matches = authority is not None and birth(authority) == parent_birth
-        if (row is None or not authority_matches
-                or parent > 0 and row.prefix[4] != parent
-                or parent < 0 and row.scope[1] != root_pid):
-            complete = False
-            continue
-        token = capture_process_birth_token(pid)
-        kernel_suffix = f"#kb={row.start_sec}:{row.start_usec:06d}"
-        if not token or not token.endswith(kernel_suffix):
-            complete = False
-            continue
-        # 旧指纹投影仍走原入口；若这期间PID已复用，不得把新出生配给旧关系。
-        current = info(pid)
-        if (current is None or birth(current) != birth(row)
-                or current.prefix[4] != row.prefix[4] or current.scope[1] != row.scope[1]):
-            complete = False
-            continue
-        snapshot[pid] = token
-        children, observed = native._darwin_members(6, pid)
-        complete = complete and observed
-        after = info(pid)
-        if after is None or birth(after) != birth(row):
-            complete = False
-            continue
+            row = info(pid)
+            if abs(parent) == root_pid:
+                authority_matches = root_unchanged()
+            else:
+                authority = info(parent)
+                authority_matches = authority is not None and birth(authority) == parent_birth
+            if (row is None or not authority_matches
+                    or parent > 0 and row.prefix[4] != parent
+                    or parent < 0 and row.scope[1] != root_pid):
+                complete = False
+                continue
+            token = capture_process_birth_token(pid)
+            kernel_suffix = f"#kb={row.start_sec}:{row.start_usec:06d}"
+            if not token or not token.endswith(kernel_suffix):
+                complete = False
+                continue
+            # 旧指纹投影仍走原入口；若这期间PID已复用，不得把新出生配给旧关系。
+            current = info(pid)
+            if (current is None or birth(current) != birth(row)
+                    or current.prefix[4] != row.prefix[4] or current.scope[1] != row.scope[1]):
+                complete = False
+                continue
+            snapshot[pid] = token
+            children, observed = native._darwin_members(6, pid)
+            complete = complete and observed
+            after = info(pid)
+            if after is None or birth(after) != birth(row):
+                complete = False
+                continue
+            member_birth = birth(row)
         for child in children:
             if child in queued:
                 continue
@@ -1437,7 +1446,7 @@ def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
                 complete = False
                 break
             queued.add(child)
-            pending.append((child, pid, birth(row)))
+            pending.append((child, pid, member_birth))
     if not root_unchanged():
         # 组长换代时撤销这拍全部关系资格，不将错误树交给原信号出口。
         return {}, False
@@ -1735,8 +1744,14 @@ def capture_process_birth_token(pid: int) -> str:
         kernel_birth = _observed_kernel_birth(pid)
         if kernel_birth:
             return _cached_host_birth_token(pid, kernel_birth, observe_birth=_observed_kernel_birth)
-        # libproc拒读zombie；同一KERN_PROC_PID完整身份可继续命中原host-token投影，
-        # 每次仍实际查内核，不能把旧缓存当作该PID仍存在或仍为同一实例。
+        if sys.platform == "darwin":
+            from ..gateway_parts.multiprocess_native_host_observation import _darwin_info
+
+            # 仅 ESRCH 可转用退出中实例的完整内核身份，其它查询结果仍走原有核验。
+            _row, error = _darwin_info(pid)
+            if error == errno.ESRCH:
+                observed = _darwin_zombie_root_info(pid)
+                return observed[1] if observed is not None else ""
         identity = _darwin_zombie_kernel_identity(pid)
         if identity is not None:
             return _cached_host_birth_token(pid, identity[1], observe_birth=_observed_zombie_birth)
@@ -1867,8 +1882,8 @@ def _observed_kernel_birth(pid: int) -> str | None:
 
 # LLM: zombie的出生身份只来自同一KERN_PROC_PID完整观察；拿不到即None，不借缓存。
 # 函数用途: 重新读取僵尸PID当前的内核微秒出生身份。
-def _observed_zombie_birth(pid: int) -> str | None:
-    identity = _darwin_zombie_kernel_identity(pid)
+def _observed_zombie_birth(pid: int, *, allow_exiting: bool = False) -> str | None:
+    identity = _darwin_zombie_kernel_identity(pid, allow_exiting=allow_exiting)
     return identity[1] if identity is not None else None
 
 

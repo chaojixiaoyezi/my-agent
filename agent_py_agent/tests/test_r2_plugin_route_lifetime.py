@@ -1,5 +1,8 @@
 """用私有 TCP broker 和无网络行为的测试子进程验证插件租约合同。"""
 
+import errno
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -12,10 +15,13 @@ import pytest
 from agent_py_agent.agent import plugin_runtime
 from agent_py_agent.agent.attempt import egress_broker
 from agent_py_agent.agent.attempt.sandbox import AttemptSandboxSpec
+from agent_py_agent.agent.tooling import mcp_transport
 from agent_py_agent.agent.tooling.background_process_launch import BackgroundLaunchError
-from agent_py_agent.agent.tooling.mcp_client import MCPError
+from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPStdioClient
 from agent_py_agent.agent.tooling.mcp_managed_process import ManagedMCPProcess
 from agent_py_agent.agent.tooling.process_registry import ProcessTerminationReceipt
+from agent_py_agent.tests.slo.load import wait_until
+from agent_py_agent.tests.test_mcp_client import _config
 
 # 子进程只读写测试 JSON-RPC 管道，不接触网络。
 _MCP_CHILD = """
@@ -247,3 +253,47 @@ def test_call_failure_with_confirmed_transport_cleanup_releases_lease(harness, m
         harness.client.call_tool("fixture", {}, transport=transport)
     assert result.value is failure
     _assert_routes(harness, leases=0, listeners=0)
+
+@pytest.mark.skipif(os.name != "posix", reason="本例验证 POSIX 管道 EPIPE 和 TERM/KILL 退出证明")
+def test_real_epipe_terminates_original_stdio_tree_with_zero_grace(tmp_path, monkeypatch, record_property):
+    """子进程完成握手后自行关闭 stdin，但保持 stdout 打开并继续运行，排除 EOF 收尾。"""
+    marker = tmp_path / "stdin-closed"
+    child = _MCP_CHILD + """
+    elif message["method"] == "notifications/initialized":
+        import os, signal, threading
+        from pathlib import Path
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        os.close(0)
+        Path(sys.argv[1]).touch()
+        threading.Event().wait()
+"""
+    client = MCPStdioClient(_config(child, args=["-c", child, str(marker)]))
+    cleanups = []
+    terminate_tree = mcp_transport.terminate_process_tree
+
+    def observe_tree(pid, proc, **kwargs):
+        receipt = terminate_tree(pid, proc, **kwargs)
+        cleanups.append((pid, proc, kwargs["grace_seconds"], kwargs["expected_birth_token"], receipt))
+        return receipt
+
+    monkeypatch.setattr(mcp_transport, "terminate_process_tree", observe_tree)
+    try:
+        transport = client.start()
+        process = transport.binding.process
+        wait_until(marker.is_file, 5, 0.01)
+        assert process.poll() is None and transport.is_running()
+        with pytest.raises(MCPError) as raised:
+            client.call_tool("fixture", {}, transport=transport)
+        assert raised.value.code == "MCP_CONNECTION_CLOSED" and raised.value.effect_outcome == "unknown"
+        assert isinstance(raised.value.__cause__, BrokenPipeError) and raised.value.__cause__.errno == errno.EPIPE
+        receipt = transport._receipt
+        assert receipt is not None and receipt.confirmed and not transport.cleanup_unconfirmed()
+        assert receipt.return_code == process.returncode in {-signal.SIGTERM, -signal.SIGKILL}
+        if process.returncode == -signal.SIGKILL:
+            assert receipt.method == "SIGTERM->SIGKILL"
+        record_property("process_return_code", process.returncode)
+        record_property("termination_method", receipt.method)
+        assert client.stop() is receipt and client.stop() is receipt
+        assert cleanups == [(process.pid, process, 0, transport.binding.birth_token, receipt)]
+    finally:
+        client.stop()

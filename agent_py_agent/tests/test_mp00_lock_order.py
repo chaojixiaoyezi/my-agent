@@ -197,12 +197,12 @@ def test_close_claimed_parent_capabilities_retries_on_busy(tmp_path, monkeypatch
             attempts, first_proofs = [], []
 
             @contextmanager
-            def busy_twice(workspace):
+            def busy_twice(workspace, *, blocking=True):
                 attempts.append(True)
                 if len(attempts) <= 2:
                     assert "capability_closeout" not in read_json_file(claim.path)
                     raise coordination.SubagentCreationGuardBusy(str(workspace))
-                with original_guard(workspace):
+                with original_guard(workspace, blocking=blocking):
                     yield
 
             def write(path, payload):
@@ -417,7 +417,7 @@ def test_f1_stop_reads_binding_before_entering_goal_guard(monkeypatch):
 
     held, events = [], []
     stop = ValueError("已进入原 GG，结束锁序探针")
-    linked, scope = object(), object()
+    linked, scope = object(), SimpleNamespace(metadata={})
 
     @contextmanager
     def creation_guard():

@@ -103,6 +103,7 @@ def _submit_new_gateway_job(cfg: Any, job: Any, turn_inject: list[str]):
         content=ChatRequestContent(
             prompt=job.user,
             inject=turn_inject,
+            cli_chat_style=getattr(job, "cli_chat_style", False) is True,
             prompt_files=job.prompt_files,
             input_media=job.input_media,
             save=job.save,

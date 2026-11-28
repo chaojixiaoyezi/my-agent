@@ -16,6 +16,7 @@ from .multiprocess_route import validate_published_route
 from .owner_conversation_store import owner_conversation_store_from_config
 from .request_client import GatewayAskExecutionOptions
 from .request_owner_binding import frozen_request_owner
+from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, active_input_workspace_matches
 
 
 # LLM: 配置只定位原canonical owner库，不授读其它owner/初始化许可；foreign清空原runtime resolver覆盖字段，initialize=False零业务创建。
@@ -33,14 +34,17 @@ def input_owner_store(control, receipt):
     return owner_conversation_store_from_config(config, scoped, initialize=False)
 
 
-# LLM: 图片是每条消息的输入而非执行选项；仅排除媒体后比较完整执行选项，文件、注入、工作区、引用仍不得混入。
+# LLM: 图片是每条消息的输入而非执行选项；仅排除媒体后比较完整执行选项，文件、注入、引用仍不得混入。工作区按具体执行身份另行核对。
 # 函数用途: 判定普通文字或图片输入能否沿原前台安全点接续，媒体验证另由宿主写入边界执行。
 def active_text_options_match(prepared, current=None):
     from dataclasses import replace
 
+    if 'workspace' in prepared and (type(prepared['workspace']) is not dict
+                                    or GATEWAY_WORKSPACE_RECEIPT_KEY not in prepared):
+        return False
     options = GatewayAskExecutionOptions.from_payload(prepared)
-    if (prepared.get('kind') != 'ask' or prepared.get('system_task') or prepared.get('workspace')
-            or options.prompt_files or options.inject
+    if (prepared.get('kind') != 'ask' or prepared.get('system_task')
+            or not options.cli_chat_style_projection_valid or options.prompt_files or options.inject
             or (prepared.get('metadata') or {}).get('quoted_message_references') is not None):
         return False
     return current is None or replace(options, input_media=()) == replace(
@@ -109,7 +113,10 @@ def observe_input_target(control, receipt, scope):
         return 'unknown', None, None
     if target_record(claim_path) != claim or target_record(path) != payload:
         return 'unknown', None, None
-    if not active_text_options_match(receipt.prepared_request, payload):
+    if "workspace" in receipt.prepared_request and target.runtime_authority != payload.get("runtime_authority", {}):
+        return 'unknown', None, None
+    if (not active_text_options_match(receipt.prepared_request, payload)
+            or not active_input_workspace_matches(receipt.prepared_request, target.runtime_authority.get('workspace_ref'))):
         return 'ineligible', None, None
     observation = (store, claim_path, claim, path, payload)
     return 'exact', transport, observation
@@ -221,9 +228,11 @@ def _observe_background_input_target(control, receipt, scope, store, thread, cla
         return 'unknown', None, None
     thread_path = store.storage.thread_path(thread.thread_id)
     thread_raw = target_record(thread_path)
-    if (target_record(claim_path) != claim or target_record(path) != payload or target_record(task_path) != task_raw
-            or not active_text_options_match(receipt.prepared_request, payload)):
+    if target_record(claim_path) != claim or target_record(path) != payload or target_record(task_path) != task_raw:
         return 'unknown', None, None
+    if (not active_text_options_match(receipt.prepared_request, payload)
+            or not active_input_workspace_matches(receipt.prepared_request, claim.get('workspace_ref'))):
+        return 'ineligible', None, None
     return 'exact', transport, (store, claim_path, claim, path, payload, task_path, task_raw, thread_path, thread_raw)
 
 

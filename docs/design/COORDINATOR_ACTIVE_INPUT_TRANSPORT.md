@@ -11,8 +11,10 @@ C只有实际HTTP pool的finish_request区间能创建本次固定元数据sourc
 固定动作：
 
 1. 原fresh同步创建链后才可选择首次运输，fresh不是客户端参数。只在原owner现有Store和原会话绑定内找唯一foreground claim/processing，并复核完整fence、原route/owner/peer与两次原记录；不创建Agent、线程或owner。无binding/claim或稳定canonical终态可证idle，过期running、损坏、中间态及尚未接的BG投影保持unknown。
-2. 明确不适用文字active或已证idle时完整queue_unbound，使用原materializer/完整摘要；未决target/transport不能改选下一回合，owner quarantine不拒绝收件。新媒体/原生引用、文件、inject、workspace、系统任务及不等价选项不被文字guidance吞掉，原worker继续验证与执行。
+2. 已证 idle 或执行选项不同的请求沿原 materializer 排队，保留完整摘要、文件、用户注入及原生引用。目标或运输状态未决时保留原收件回执。带工作区的插话须比对受理回执与活动执行冻结的 cwd、全部根目录和目录身份；一致时可接入本轮，目录不同或已被替换时按完整请求排队。
 3. 首次冻结target后，在同一target T内先写原by_turn预定位，再完整CAS提交canonical transport；预定位不设target_turn_id或ACK，不授权追加。提交前目标事实改变则按原完整prepared排队，不热改下一目标。既有v3漏定位由C原逐行扫描/重放补同一ref，保持deferred；只有共享v4纯读证据与原input/dedupe/prepared/owner/peer/目标/transport完全相同时修binding。没有ACK证明不写consumed；读错/旧版/缺证据不猜成功。
+
+普通 TUI 回车会附带默认聊天样式。新版客户端用 `client_capabilities.cli_chat_style` 标出随请求发送的固定尾项；其前的用户注入保留原顺序，即使内容与默认样式相同也保留。旧客户端缺少此字段。Count0 只有在原轮次和当前输入的完整执行选项均匹配旧版 TUI 默认形状、且两者都只带同一条默认样式时才允许插话。旧协议里，与这一整包逐字段相同的手工请求具有相同语义。协调器收到未标记的非空注入时仍保留完整请求排队。
 
 foreground adapter只接受原current WorkerExecution或实际C业务CoordinatorExecution、同Agent/claim与OriginalRequestWriteSource(background=None)。冷C/HTTP source本身没有此业务执行资格；child/task-local不能继承父邮箱。opaque引用仅沿宿主RunParams参数链传递，Count0 None不增加input IO，不放入模型attrs或持久输出。
 
@@ -48,7 +50,7 @@ C的actual typed只在handle_coordinator_input最外HTTP边界投影503/status=w
 
 只接实际主BG binder/原claim/core callback与原Gateway source；v2完整保存Gateway fence/route、task target及原claim_transport_reference，两组attempt严格分开。v1 request语义不变；业务by_turn是invocation，Gateway T/processing键只取gateway_claim.request_id。C按唯一reference定位，并对原TaskLink/claim/processing/thread全JSON末核，task锁只try；合法raw漂移保pending/deferred，不热选目标，锁忙才按同一预算门外重试。
 
-实际BG安全点只追加等价纯文字，沿原guidance.append_once及reserve→submit→ACK；媒体、files、inject、workspace等不扩大active范围。原ClaimExecutionBinding词法scope覆盖heartbeat.stop之后的原finish；同claim输入接受关闭由原ClaimStore.finish updater内完整expected running CAS线性化，Gateway turn_phase保持open。已成功finish后的短忙只持本栈actual terminal快照续结，不再finish、不释放P3。最终只投影原consumed事实或将严格未append的完整prepared排原inbox，未知预留/提交不重排。
+实际 BG 安全点用原 claim 的执行身份复核工作区，再沿原 guidance.append_once 及 reserve→submit→ACK 追加等价输入。用户指定的文件或额外注入随完整请求排队。原 ClaimExecutionBinding 作用域覆盖 heartbeat.stop 之后的原 finish。同一 claim 在 ClaimStore.finish 内以完整 expected running CAS 关闭输入，Gateway turn_phase 保持 open。finish 后遇短忙时用本栈的终态快照续结。最终只投影原 consumed 事实，或将确认尚未追加的完整 prepared 排入原 inbox。预留或提交未决时保留原回执。
 
 G0未批准、未实现：首拍unknown和旧无transport pending仍deferred，没有新的C扫描、None-as-absence或legacy迁移。late同key原control writer与queued receipt的互斥设计另审。此候选不证明整个BG/F3、物理停止、Count2/native或发布；测试与准确SHA由独立工件记录。
 

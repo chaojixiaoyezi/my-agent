@@ -1,5 +1,6 @@
 """失败前台根的后台再挂载只接受同任务授权，并绑定已确认的失败代次。"""
 
+import json
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -8,10 +9,18 @@ import pytest
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_authority
 from agent_py_agent.agent.conversation import background_claim, runtime
+from agent_py_agent.agent.conversation.claim_execution_binding import (
+    ClaimExecutionBinding,
+    bind_claim_execution,
+    publish_claim_runtime_authority,
+)
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
-from agent_py_agent.agent.runtime_db.operations import RuntimeRecoveryRequiredError
+from agent_py_agent.agent.runtime_db.operations import (
+    RuntimeRecoveryRequiredError,
+    RuntimeStopFenced,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
@@ -19,7 +28,7 @@ from agent_py_agent.tests.test_im_execution_threads import fixture_agent
 from agent_py_agent.tests.test_plan_w2_recovery_budget import _scheduler
 
 
-def _failed_root(tmp_path, *, detached=False):
+def _failed_root(tmp_path, *, detached=False, closeout_payload=None):
     agent, thread = fixture_agent(tmp_path, channel="tui", identity=OwnerIdentity.local_main())
     agent.config = AgentConfig(gateway_workspace=str(tmp_path / "gateway"))
     repo = RuntimeRepository(str(agent.root / "runtime.db"))
@@ -47,7 +56,10 @@ def _failed_root(tmp_path, *, detached=False):
         role="main",
     )
     outcome = repo.settle_agent_run(
-        agent_run_id=record["agent_run_id"], attempt_id=record["attempt_id"], status="failed"
+        agent_run_id=record["agent_run_id"],
+        attempt_id=record["attempt_id"],
+        status="failed",
+        payload=closeout_payload,
     )
     assert outcome["settled"]
     return agent, repo, record, params
@@ -278,5 +290,110 @@ def test_failed_foreground_claim_does_not_start_runner_and_preserves_unconfirmed
         is None
     )
     assert not calls
-    assert (scheduler.store.wakes.pending_one(signal.wake_signal_id) is None) == (canonical_end == "confirmed")
+    assert (scheduler.store.wakes.pending_one(signal.wake_signal_id) is None) == (
+        canonical_end == "confirmed"
+    )
     assert repo.get_agent_run(record["agent_run_id"])["current_attempt_id"] == record["attempt_id"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "applied",
+        "partial",
+        "unknown",
+        "unknown_detached",
+        "ordinary_failure",
+        "late_receipt",
+        "other_invocation",
+        "unbound",
+        "stopped",
+        "expired",
+        "changed_generation",
+    ],
+)
+def test_background_compact_requires_the_same_claim_and_final_overflow(tmp_path, case):
+    payload = {
+        "status": "failed",
+        "runtime_status": "failed"
+        if case in {"ordinary_failure", "late_receipt"}
+        else "context_overflow",
+    }
+    agent, repo, record, params = _failed_root(
+        tmp_path, detached=case == "unknown_detached", closeout_payload=payload
+    )
+    run_id, attempt_id = record["agent_run_id"], record["attempt_id"]
+    thread_id = params.task_attributes["conversation_thread_id"]
+    claims = agent.conversation_store.claims
+    claim = claims.acquire(
+        {"thread_id": thread_id, "task_id": params.task_id, "reason": "background"}
+    )
+    binding = ClaimExecutionBinding(claims, thread_id, claim["claim_id"], claim["claim_scope_id"])
+    if case in {"applied", "partial", "unknown", "unknown_detached"}:
+        with repo.transaction() as conn:
+            conn.execute(
+                "INSERT INTO tool_operations(operation_id, agent_run_id, attempt_id, attempt_generation, "
+                "tool_operation_generation, operation_type, status, handler_started_at, settled_at, "
+                "outcome_json, created_at, updated_at) VALUES('original-op', ?, ?, 1, 1, "
+                "'run_command', 'SUCCEEDED', 1, 2, ?, 1, 2)",
+                (
+                    run_id,
+                    attempt_id,
+                    json.dumps(
+                        {"result": {"handler_executed": True, "effect_outcome": case.split("_")[0]}}
+                    ),
+                ),
+            )
+    elif case == "stopped":
+        assert repo.publish_thread_stop([(thread_id, run_id, attempt_id)], "stop")
+    elif case == "late_receipt":
+        repo.append_event(
+            event_type="agent_run.completed",
+            task_run_id=record["task_run_id"],
+            attempt_id=attempt_id,
+            agent_run_id=run_id,
+            payload={"status": "failed", "runtime_status": "context_overflow"},
+        )
+
+    with bind_claim_execution(binding):
+        if case != "unbound":
+            publish_claim_runtime_authority(
+                {
+                    "invocation_run_id": "different"
+                    if case == "other_invocation"
+                    else params.request_id,
+                    "task_id": params.task_id,
+                    "run_id": "original-turn",
+                    "agent_run_id": run_id,
+                    "attempt_id": attempt_id,
+                }
+            )
+        if case == "expired":
+            live = claims.load(thread_id, claim_scope_id=binding.claim_scope_id)
+            write_json_file_atomic(
+                claims.storage.background_claim_path(binding.claim_scope_id),
+                {**live, "expires_at": 1},
+            )
+        if case == "changed_generation":
+            successor = repo.create_attempt(run_id)
+            with pytest.raises(RuntimeRecoveryRequiredError):
+                repo.create_attempt(run_id, compact_predecessor_attempt_id=attempt_id)
+            assert repo.get_agent_run(run_id)["current_attempt_id"] == successor["attempt_id"]
+        elif case == "applied":
+            resumed = _bind_main_agent_authority(agent, params)
+            assert repo.get_attempt(resumed.attempt_id)["attempt_generation"] == 2
+        else:
+            if case == "stopped":
+                error, evidence = RuntimeStopFenced, "已停止"
+            elif case in {"partial", "unknown", "unknown_detached"}:
+                error, evidence = RuntimeRecoveryRequiredError, "tool_operation"
+            elif case in {"late_receipt", "ordinary_failure"}:
+                error, evidence = RuntimeRecoveryRequiredError, "溢出回执"
+            else:
+                error, evidence = RuntimeRecoveryRequiredError, "没有当前代次"
+            with pytest.raises(error, match=evidence):
+                _bind_main_agent_authority(agent, params)
+            assert len(repo.attempts_for_run(run_id)) == 1
+    if case in {"applied", "partial", "unknown", "unknown_detached"}:
+        op = repo.get_operation("original-op")
+        assert op["attempt_id"] == attempt_id and op["status"] == "SUCCEEDED"

@@ -350,9 +350,9 @@ class TestLocalStorageRecords:
         from agent_py_agent.agent.local_storage.records import LocalRecordInput
 
         store = LocalStore(tmp_path / "data" / "local.db", enable_fts=False)
-        store.upsert_record(
+        record = store.upsert_record(
             LocalRecordInput(source_type="note", source_id="n1", title="t", content="正文内容", record_id="n1")
         )
-        content_path = store.files_dir / "n1.txt"
+        content_path = store.root / record.content_path
         _assert_private_file(content_path)
         assert content_path.read_text(encoding="utf-8") == "正文内容"

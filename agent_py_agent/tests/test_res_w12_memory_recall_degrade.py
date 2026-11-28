@@ -22,6 +22,7 @@ from agent_py_agent.agent.prompting_parts.memory_context import (
     BudgetedMemoryRecords,
     memory_context_text,
 )
+from agent_py_agent.agent.runtime_db.recovery_guard import evict_parked_runtime_connection
 from agent_py_agent.agent.settings.config import AgentConfig
 
 
@@ -95,9 +96,17 @@ def test_corrupt_legacy_rows_degrade_prompt_without_repair(recall_case, caplog, 
     caplog.set_level(logging.WARNING)
     assert isinstance(agent.backend, EchoBackend)
     fd_dir = next((path for path in (Path("/proc/self/fd"), Path("/dev/fd")) if path.is_dir()), None)
-    if fd_dir is not None:
+
+    def fd_count():
+        # 两次取样都先退回该会话插话索引的闲置连接，借用中的连接仍计入 FD。
+        index_path = agent.conversation_store.guidance.ledger.pending_index().path
+        while evict_parked_runtime_connection(index_path):
+            pass
         with os.scandir(fd_dir) as descriptors:
-            fd_before = sum(1 for _ in descriptors)
+            return sum(1 for _ in descriptors)
+
+    if fd_dir is not None:
+        fd_before = fd_count()
     for _ in range(2):
         result = agent.run("sentinel chat still works", save=False)
         assert "sentinel chat still works" in result.response
@@ -112,8 +121,7 @@ def test_corrupt_legacy_rows_degrade_prompt_without_repair(recall_case, caplog, 
     assert agent.memory.path.read_bytes() == payload
     assert not agent.memory._pending_access
     if fd_dir is not None:
-        with os.scandir(fd_dir) as descriptors:
-            fd_delta = sum(1 for _ in descriptors) - fd_before
+        fd_delta = fd_count() - fd_before
         assert fd_delta == 0
 
 

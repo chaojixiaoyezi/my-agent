@@ -15,6 +15,7 @@ from ..conversation.channels import (
     LOCAL_CHAT_CHANNEL,
     LOCAL_CHAT_SOURCE,
 )
+from ..conversation.chat_style import CHAT_RESPONSE_STYLE_INJECT
 from .io import gateway_response_path, new_gateway_request_id, write_gateway_request
 from .paths import GatewayPaths
 
@@ -53,6 +54,13 @@ class GatewayClientContext:
 _SEALED_CHUNK_REPLAY_PROTOCOL = "sealed_v1"
 
 
+def _project_cli_inject(inject: tuple[str, ...] | list[str] | None, *, cli_chat_style: bool) -> list[str]:
+    items = list(inject or ())
+    if cli_chat_style is True:
+        items.append(CHAT_RESPONSE_STYLE_INJECT)
+    return items
+
+
 def supports_sealed_chunk_replay(payload: object) -> bool:
     """核实请求提交方是否声明可从封存重读原流。"""
     capabilities = payload.get("client_capabilities") if isinstance(payload, dict) else None
@@ -76,24 +84,34 @@ class GatewayAskExecutionOptions:
     input_media: tuple[dict, ...] = ()
     tui_streaming: bool = False
     sealed_chunk_replay: bool = False
+    cli_chat_style: bool = False
+    cli_chat_style_projection_valid: bool = True
 
     # LLM: Serialization emits explicit defaults so idempotency digests cover behavior rather than
     # whichever client happened to omit a false/default field.
     # 函数用途: 转成 Gateway `/ask` 可直接传输和持久化的结构化字段；附件只传 refs。
     def to_payload(self, *, include_chunk_replay: bool = True) -> dict[str, object]:
+        capabilities: dict[str, object] = {
+            "tool_approval": self.tool_approval,
+            "rich_transcript": self.rich_transcript,
+            **({"tui_streaming": True} if self.tui_streaming else {}),
+        }
+        if self.cli_chat_style is True:
+            capabilities["cli_chat_style"] = True
+        elif not self.cli_chat_style_projection_valid:
+            # 保留无效来源，重复归一化不能将它变成可直接插话的默认请求。
+            capabilities["cli_chat_style"] = None
+        if include_chunk_replay and self.sealed_chunk_replay is True:
+            capabilities["chunk_replay_protocol"] = _SEALED_CHUNK_REPLAY_PROTOCOL
         payload: dict[str, object] = {
-            "inject": list(self.inject),
+            "inject": _project_cli_inject(
+                self.inject, cli_chat_style=self.cli_chat_style is True and self.cli_chat_style_projection_valid,
+            ),
             "prompt_files": list(self.prompt_files),
             "input_media": list(self.input_media),
             "save": self.save,
             "include_prompt": self.include_prompt,
-            "client_capabilities": {
-                "tool_approval": self.tool_approval,
-                "rich_transcript": self.rich_transcript,
-                **({"tui_streaming": True} if self.tui_streaming else {}),
-                **({"chunk_replay_protocol": _SEALED_CHUNK_REPLAY_PROTOCOL}
-                   if include_chunk_replay and self.sealed_chunk_replay is True else {}),
-            },
+            "client_capabilities": capabilities,
         }
         if self.resume_context is not None:
             payload["resume_context"] = self.resume_context
@@ -109,8 +127,12 @@ class GatewayAskExecutionOptions:
         capabilities = capabilities if isinstance(capabilities, dict) else {}
         raw_resume = raw.get("resume_context")
         resume_context = raw_resume if isinstance(raw_resume, bool) else None
+        inject = _string_tuple(raw.get("inject"))
+        marker = capabilities.get("cli_chat_style", False)
+        # 来源由显式标记声明；固定尾项只核对旧宿主也会收到的投影，显式同文项原样保留。
+        cli_chat_style = marker is True and inject[-1:] == (CHAT_RESPONSE_STYLE_INJECT,)
         return cls(
-            inject=_string_tuple(raw.get("inject")),
+            inject=inject[:-1] if cli_chat_style else inject,
             prompt_files=_string_tuple(raw.get("prompt_files")),
             input_media=_media_tuple(raw.get("input_media")),
             save=raw.get("save") if isinstance(raw.get("save"), bool) else True,
@@ -124,6 +146,8 @@ class GatewayAskExecutionOptions:
             rich_transcript=capabilities.get("rich_transcript") is True,
             tui_streaming=capabilities.get("tui_streaming") is True,
             sealed_chunk_replay=supports_sealed_chunk_replay(raw),
+            cli_chat_style=marker is True,
+            cli_chat_style_projection_valid=marker is False or cli_chat_style,
         )
 
 
@@ -175,6 +199,7 @@ class GatewayAskParams:
     client_message_id: str = ""
     tui_streaming: bool = False
     sealed_chunk_replay: bool = False
+    cli_chat_style: bool = False
 
 
 _DEFAULT_GATEWAY_CLI_SESSION_ID = "default"
@@ -199,7 +224,7 @@ def submit_gateway_ask(
         "id": request_id,
         "kind": "ask",
         "prompt": prompt,
-        "inject": params.inject or [],
+        "inject": _project_cli_inject(params.inject, cli_chat_style=params.cli_chat_style),
         "prompt_files": params.prompt_files or [],
         "input_media": list(params.input_media),
         "save": params.save,
@@ -214,6 +239,7 @@ def submit_gateway_ask(
             "tool_approval": bool(params.interactive_approvals),
             "rich_transcript": bool(params.rich_transcript),
             **({"tui_streaming": True} if params.tui_streaming else {}),
+            **({"cli_chat_style": True} if params.cli_chat_style is True else {}),
             **({"chunk_replay_protocol": _SEALED_CHUNK_REPLAY_PROTOCOL}
                if params.sealed_chunk_replay is True else {}),
         },

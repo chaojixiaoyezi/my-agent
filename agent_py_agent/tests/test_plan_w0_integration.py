@@ -31,6 +31,8 @@ from agent_py_agent.agent.conversation.background_recovery import BackgroundReco
 from agent_py_agent.agent.delivery.execution_view import project_execution_view
 from agent_py_agent.agent.delivery.progress import ProgressDeliveryReceipt
 from agent_py_agent.agent.gateway_parts import recovery, restart_service
+from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import (
     read_json_file,
     write_gateway_request,
@@ -309,14 +311,16 @@ def test_restart_under_load_preserves_request_and_foreground_handoff(tmp_path, m
         successor.get_agent_run(record["agent_run_id"]), params)
     assert rebound.foreground_recovery_handoff_ref == handoff_ref
     assert len(successor.attempts_for_run(record["agent_run_id"])) == 1
-    generation = {**identity, "start_time": "w0-successor"}
+    generation = build_process_identity()
+    write_pid_record(paths.pid, process_identity=generation, started_at=clock.now)
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "status": "running", "started_at": clock.now,
         "process_identity": generation, "restart_request_id": request["request_id"]})
     assert not gateway_readiness(paths, pid=os.getpid(), process_alive=True,
         expected_generation=identity, restart_request_id=request["request_id"]).ready
     notified = handover.announce_restart_completed(agent, successor_marker, requeued=1,
         paths=paths, expected_generation=generation)
-    assert notified["ready_observation"] and notified["notification_results"][0]["status"] == "written"
+    assert notified["ready_observation"]["state"] == "ready", notified
+    assert notified["notification_results"][0]["status"] == "written"
     runtime_mixin._acknowledge_foreground_recovery_notice(agent, rebound, SimpleNamespace(runtime_status="ok"))
     assert successor.main_agent_recovery_block_for_task(params.task_id) is None
     assert recovery.recover_gateway_processing_requests(paths, startup=True, planned_restart=True)["requeued"] == 0

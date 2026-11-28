@@ -250,6 +250,12 @@ def test_non_text_or_inequivalent_options_keep_complete_original_queue(
         _lane,
     ):
         code, status = send(server, **options)
+        if "workspace" in options and "cwd" not in options["workspace"]:
+            assert code == 400 and status["error_code"] == "GATEWAY_WORKSPACE_INVALID", status
+            assert status["effect_outcome"] == "not_started" and status["request_id"]
+            assert inputs.read_gateway_input_receipt(gate.paths, status["request_id"]) is None
+            assert not (gate.paths.inbox / (status["request_id"] + ".json")).exists()
+            return
         assert code == 202 and status["input_state"] == "queued", status
         receipt = inputs.read_gateway_input_receipt(gate.paths, status["request_id"])
         assert getattr(receipt, "transport", None) is None

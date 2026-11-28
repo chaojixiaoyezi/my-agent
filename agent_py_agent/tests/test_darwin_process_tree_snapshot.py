@@ -1,7 +1,12 @@
-"""限定Darwin树关系直接核内核身份；信号出口仅注入替身，不操作用户进程。"""
+"""核验 Darwin 进程树身份；实信号只用于测试创建的独立子进程。"""
 from __future__ import annotations
 
 import errno
+import os
+import select
+import signal
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -11,6 +16,7 @@ from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observat
 from agent_py_agent.agent.tooling import process_registry as registry
 
 ROOT, CHILD, ORPHAN = 41001, 41002, 41003
+P_WEXIT, SRUN, SZOMB = 0x00002000, b"\x02", b"\x05"
 
 
 def _info(pid, parent, group, microsecond=1):
@@ -266,14 +272,15 @@ def test_exact_zombie_probe_preserves_original_date_token_and_never_enumerates_h
 def test_exact_zombie_probe_never_enumerates_host(monkeypatch):
     birth = "1794249600:000123"
     monkeypatch.setattr(registry, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", lambda pid: (ROOT, birth) if pid == ROOT else None)
+    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", lambda pid, *, allow_exiting=False: (ROOT, birth) if pid == ROOT else None)
     monkeypatch.setattr(registry, "_PID_BIRTH_TOKEN_CACHE", {(ROOT, birth): "host:date#kb=" + birth})
     monkeypatch.setattr(registry.subprocess, "run", lambda *a, **k: pytest.fail("不应启动 ps"))
     assert registry._darwin_zombie_root_info(ROOT) == (ROOT, "host:date#kb=" + birth)
     assert registry._darwin_zombie_root_info(CHILD) is None
 
 
-def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(monkeypatch):
+@pytest.fixture
+def kernel_record(monkeypatch, tmp_path):
     # 此处模拟Darwin LP64字节，而不是Windows LLP64的long；产品sizeof硬门保持。
     import builtins
     import ctypes
@@ -284,6 +291,11 @@ def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(monkeypatch):
         multiprocess_takeover_darwin_types as darwin_types,
     )
 
+    # 模拟 Darwin 时不让 Linux 的同号真实 PID 为合成记录提供第二来源。
+    def isolated_path(value):
+        path = str(value)
+        return tmp_path / path[1:] if path == '/proc' or path.startswith('/proc/') else Path(value)
+    monkeypatch.setattr(registry, 'Path', isolated_path)
     real_import = builtins.__import__
     darwin_ctypes = SimpleNamespace(**{key: getattr(ctypes, key) for key in dir(ctypes) if not key.startswith('__')})
     darwin_ctypes.c_long = ctypes.c_int64
@@ -303,7 +315,7 @@ def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(monkeypatch):
     queries, ps = [], []
     def query(mib, count, output, size, *_unused):
         assert count == 4 and tuple(mib) == (1, 14, 1, ROOT)
-        queries.append(ROOT)
+        queries.append((value.kp_proc.p_stat, value.kp_proc.p_flag))
         ctypes.memmove(output, ctypes.byref(value), ctypes.sizeof(value))
         ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = ctypes.sizeof(value)
         return 0
@@ -319,6 +331,11 @@ def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(monkeypatch):
         ps.append(args)
         return SimpleNamespace(returncode=1, stdout='')
     monkeypatch.setattr(registry.subprocess, 'run', empty_ps)
+    return value, queries, ps
+
+
+def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(kernel_record):
+    _, queries, ps = kernel_record
     assert registry._darwin_zombie_root_info(ROOT) == (ROOT, 'host:original#kb=1794249600:000123')
     assert registry.capture_process_birth_token(ROOT) == 'host:original#kb=1794249600:000123'
     assert registry._native_kernel_terminated(ROOT) is True
@@ -356,6 +373,9 @@ def test_zombie_kernel_unknown_never_borrows_cached_identity(monkeypatch, failur
     monkeypatch.setattr(registry.subprocess, 'run', empty_ps)
     assert registry._darwin_zombie_kernel_identity(ROOT) is None
     assert registry._darwin_zombie_root_info(ROOT) is None
+    value.kp_proc.p_stat = SRUN
+    value.kp_proc.p_flag = 0 if failure == 'live' else P_WEXIT
+    assert registry._darwin_zombie_kernel_identity(ROOT, allow_exiting=True) is None
     assert not calls
 
 
@@ -376,3 +396,89 @@ def test_non_darwin_never_queries_darwin_zombie_abi(monkeypatch, platform):
     assert registry._darwin_zombie_kernel_identity(ROOT) is None
     assert registry._darwin_zombie_root_info(ROOT) == (ROOT, 'host:Mon Nov  9 11:00:00 2026')
     assert len(calls) == 1
+
+
+def test_exiting_kernel_identity_does_not_confirm_exit(kernel_record):
+    value, _, ps = kernel_record
+    expected = (ROOT, 'host:original#kb=1794249600:000123')
+    value.kp_proc.p_stat = SRUN
+    value.kp_proc.p_flag = P_WEXIT
+    assert registry._darwin_zombie_root_info(ROOT) == expected
+    assert registry.capture_process_birth_token(ROOT) == expected[1]
+    assert registry._darwin_zombie_kernel_identity(ROOT) is None
+    assert registry._native_kernel_terminated(ROOT) is not True
+    assert not registry._process_is_zombie(ROOT)
+    value.kp_proc.p_stat = SZOMB
+    assert registry._darwin_zombie_root_info(ROOT) == expected
+    assert registry._native_kernel_terminated(ROOT) is True
+    assert ps == []
+
+
+@pytest.mark.parametrize(('edge', 'changed'), [
+    ('group', None), ('group', 'pid'), ('group', 'group'), ('group', 'birth'), ('children', None),
+])
+def test_live_parent_exiting_during_tree_scan_keeps_only_its_group(kernel_record, monkeypatch, edge, changed):
+    value, queries, ps = kernel_record
+    live = True
+    child = _info(CHILD, 1, ROOT, 456)
+    def info(pid):
+        if pid == CHILD:
+            return child, 0
+        return (_info(ROOT, 1, ROOT, 123), 0) if live else (None, errno.ESRCH)
+    def members(kind, pid):
+        nonlocal live
+        if pid == ROOT and kind == (2 if edge == 'group' else 6):
+            live = False
+            value.kp_proc.p_stat = SRUN
+            value.kp_proc.p_flag = P_WEXIT
+        if (kind, pid) == (2, ROOT):
+            return [ROOT, CHILD], True
+        if (kind, pid) == (6, CHILD) and not live:
+            value.kp_proc.p_stat = SZOMB
+            if changed == 'pid':
+                value.kp_proc.p_pid = ORPHAN
+            elif changed == 'group':
+                value.kp_eproc.e_pgid = ORPHAN
+            elif changed == 'birth':
+                value.kp_proc.p_un.p_starttime.tv_usec += 1
+        return [], True
+    births = {ROOT: '1794249600:000123', CHILD: '1794249600:000456'}
+    monkeypatch.setitem(registry._PID_BIRTH_TOKEN_CACHE, (CHILD, births[CHILD]), 'host:child#kb=' + births[CHILD])
+    monkeypatch.setattr(native, 'process_birth', lambda pid: births[pid] if live or pid == CHILD else None)
+    monkeypatch.setattr(native, '_darwin_info', info)
+    monkeypatch.setattr(native, '_darwin_members', members)
+    monkeypatch.setattr(registry.os, 'getpgrp', lambda: ORPHAN, raising=False)
+    snapshot, complete = registry._darwin_process_tree_snapshot(ROOT)
+    if changed is None:
+        assert complete and snapshot == {ROOT: 'host:original#kb=' + births[ROOT], CHILD: 'host:child#kb=' + births[CHILD]}
+    else:
+        assert not complete and snapshot == {}
+    assert (SRUN, P_WEXIT) in queries
+    if edge == 'group':
+        assert (SZOMB, P_WEXIT) in queries
+    assert ps == []
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='验证 Darwin 实际进程退出和内核进程树')
+def test_darwin_zero_grace_termination_confirms_twenty_owned_processes():
+    failures = []
+    for _ in range(20):
+        with subprocess.Popen(
+            [sys.executable, '-c', 'import time; print("ready", flush=True); time.sleep(60)'],
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                assert select.select([process.stdout], [], [], 5)[0]
+                assert process.stdout.readline() == 'ready\n'
+                assert os.getpgid(process.pid) == process.pid
+                birth = registry.capture_process_birth_token(process.pid)
+                assert birth
+                receipt = registry.terminate_process_tree(process.pid, process, grace_seconds=0, expected_birth_token=birth)
+                if (not receipt.confirmed or receipt.method == 'identity_unavailable'
+                        or receipt.return_code != process.poll() or receipt.return_code not in (-signal.SIGTERM, -signal.SIGKILL)):
+                    failures.append((process.pid, receipt, process.returncode))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+    assert not failures, f"{len(failures)}/20 子进程退出回执不符：{failures}"

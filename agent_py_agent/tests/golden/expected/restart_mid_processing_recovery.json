@@ -71,7 +71,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 2,
@@ -92,7 +92,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 1,
@@ -156,7 +156,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 2,
@@ -220,13 +220,13 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "4d637b41db5d58d076e37333b534425622237face95cb1b61c2419e0b4f137ca",
+    "body_hash": "1915927c9503178fda358633a4ae5f5c2cfc9345974435bc114e6d7ac43135dd",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -2037,9 +2037,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",
@@ -2413,7 +2415,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 1,
@@ -2433,7 +2435,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 2,
@@ -2468,7 +2470,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
     "timestamp": 3,
@@ -2478,7 +2480,7 @@
     "ok": true,
     "tool_calls": 0,
     "tool_rounds": 0,
-    "attempts": 3,
+    "attempts": 2,
     "closeout_acknowledged": true
   },
   {
@@ -2488,7 +2490,7 @@
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
     "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 3,
+    "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": "receipt_id#1",
     "timestamp": 1,

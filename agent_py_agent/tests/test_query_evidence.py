@@ -218,10 +218,17 @@ class QueryReplayBackend(BaseBackend):
                                                             ('合法中文不存在', '合法中文', '当前查询仍未找到，来源是否存在未知')])
 def test_fake_llm_original_tool_loop_bounded_baseline_replay(tmp_path, initial, baseline, final):
     agent = SimpleAgent(AgentConfig(enable_tools=True, prompt_files=[], memory_path='memory.jsonl'), tmp_path)
-    (agent.home_paths.owner_home_dir / 'source.txt').write_text('正确键=存在\n')
+    from agent_py_agent.agent.agent_core.run_task_workspace_writer import _run_workspace_request
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.user_space.run_workspace import ensure_run_workspace
+
+    prompt = '检查现有来源，必要时一次有界复查'
+    params = RunParams(task_id='query-replay-task', request_id='query-replay-request', run_id='query-replay-run', save=False)
+    workspace = ensure_run_workspace(_run_workspace_request(agent, params, prompt))
+    (workspace.root / 'source.txt').write_text('正确键=存在\n', encoding='utf-8')
     backend = QueryReplayBackend(initial, baseline, final)
     agent.backend = backend
-    result = agent.run('检查现有来源，必要时一次有界复查', save=False)
+    result = agent.run(prompt, params=params)
     assert result.response == final and result.tool_rounds == 3
     assert len(backend.prompts) == 4
     assert 'query_evidence.v1' in '\n'.join(backend.messages)

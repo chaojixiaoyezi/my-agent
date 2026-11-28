@@ -1,5 +1,6 @@
 """在 Darwin 上用当前测试进程和本测试创建的子进程验证出生身份。"""
 
+import errno
 import locale
 import os
 import select
@@ -201,15 +202,25 @@ def test_darwin_live_identity_survives_libproc_denial_via_sysctl(monkeypatch):
     assert registry.capture_process_birth_token(pid) == expected
 
 
-def test_darwin_unobservable_identity_never_spawns_or_confirms_exit(monkeypatch):
+@pytest.mark.parametrize("error", [errno.ESRCH, errno.EPERM, errno.EIO])
+def test_darwin_unobservable_identity_never_spawns_or_confirms_exit(monkeypatch, error):
     from agent_py_agent.agent.common import heartbeat
 
     pid = os.getpid()
+    observations = []
+
+    def unavailable(_pid, *, allow_exiting=False):
+        observations.append(allow_exiting)
+        return None
+
     monkeypatch.setattr(native, "process_birth", lambda _pid: None)
-    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", lambda _pid: None)
+    monkeypatch.setattr(native, "_darwin_info", lambda _pid: (None, error))
+    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", unavailable)
     monkeypatch.setattr(heartbeat, "_read_darwin_starttime", lambda _pid: None)
     monkeypatch.setattr(subprocess, "run", _reject_ps)
     assert not registry.capture_process_birth_token(pid)
+    # 只有 libproc 确认 ESRCH 才可按退出中身份复核；拒读和 I/O 错误不能取得这项权限。
+    assert (True in observations) == (error == errno.ESRCH)
     assert registry._darwin_zombie_root_info(pid) is None
     assert not registry._same_process(pid, "host:old")
     assert not registry._process_instance_terminated(pid, "host:old")

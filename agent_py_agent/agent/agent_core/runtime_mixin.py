@@ -591,16 +591,18 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
         if params.source == "background_main_agent":
             from ..conversation.background_recovery import failed_root_can_resume
 
-            authorized = ""
-            if row["status"] == "failed" and (
+            authorization = {"authorized_failed_attempt_id": ""}
+            if row["status"] == "failed" and _same_background_claim_attempt(agent, params, row, task_id):
+                authorization = {"compact_predecessor_attempt_id": str(row["current_attempt_id"])}
+            elif row["status"] == "failed" and (
                 business_metadata or _pending_operation_source_metadata(
                     agent, params, owner_id, str(attrs.get("conversation_thread_id") or ""),
                 ) or failed_root_can_resume(agent, thread_id=str(attrs.get("conversation_thread_id") or ""),
                                             task_id=task_id, run_id=str(row["run_id"]),
                                             attempt_id=str(row["current_attempt_id"]), agent_run_id=row["agent_run_id"])
             ):
-                authorized = str(row["current_attempt_id"])
-            attempt = repo.create_attempt(str(row["agent_run_id"]), authorized_failed_attempt_id=authorized)
+                authorization["authorized_failed_attempt_id"] = str(row["current_attempt_id"])
+            attempt = repo.create_attempt(str(row["agent_run_id"]), **authorization)
         else:
             attempt = repo.create_attempt(str(row["agent_run_id"]))
         attempt_id = str(attempt["attempt_id"] or "").strip()
@@ -645,6 +647,31 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
             raise
     bound = replace(params, run_id=authority_run_id, attempt_id=attempt_id)
     return bound
+
+
+def _same_background_claim_attempt(agent, params, row, task_id):
+    """仅核对仍在本栈持有的原后台租约；是否确为可续作的溢出由数据库结算裁决。"""
+    from ..conversation.claim_execution_binding import current_claim_execution
+
+    binding = current_claim_execution()
+    if binding is None or binding.claims is not getattr(getattr(agent, "conversation_store", None), "claims", None):
+        return False
+    attrs = params.task_attributes if isinstance(params.task_attributes, dict) else {}
+    if not binding.claim_id or binding.thread_id != attrs.get("conversation_thread_id"):
+        return False
+    claim, error = binding.claims.load_report(binding.thread_id, claim_scope_id=binding.claim_scope_id)
+    expires = claim.get("expires_at")
+    if (error or claim.get("claim_id") != binding.claim_id or claim.get("thread_id") != binding.thread_id
+            or claim.get("task_id") not in ("", task_id) or claim.get("status") != "running"
+            or claim.get("claim_scope_id", binding.thread_id) != (binding.claim_scope_id or binding.thread_id)
+            or claim.get("cancel_requested", False) is not False or type(expires) not in (int, float)
+            or not time.time() < expires < float("inf")):
+        return False
+    authority = claim.get("runtime_authority")
+    expected = {"schema_version": "conversation_claim_execution.v1", "claim_id": binding.claim_id,
+                "invocation_run_id": params.request_id, "task_id": task_id, "run_id": row["run_id"],
+                "agent_run_id": row["agent_run_id"], "attempt_id": row["current_attempt_id"]}
+    return isinstance(authority, dict) and all(value and authority.get(key) == value for key, value in expected.items())
 
 
 def _pending_operation_source_metadata(agent, params, owner_id, thread_id) -> dict:

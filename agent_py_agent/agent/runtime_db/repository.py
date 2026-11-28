@@ -423,9 +423,8 @@ def _operation_effect(row: sqlite3.Row) -> str:
     return effect
 
 
-def _dead_runner_effect_blocker(conn, row: sqlite3.Row, agent_run_id: str) -> tuple[str, str] | None:
+def _attempt_effect_blocker(conn, agent_run_id, attempt_id, generation) -> tuple[str, str] | None:
     """核对同代次操作和变更记录，保留一个未决证据引用供下次索引读取。"""
-    attempt_id = row["current_attempt_id"]
     mutation = conn.execute(
         "SELECT mutation_id FROM resource_mutations WHERE attempt_id=? AND state != 'STABLE' LIMIT 1",
         (attempt_id,),
@@ -439,11 +438,34 @@ def _dead_runner_effect_blocker(conn, row: sqlite3.Row, agent_run_id: str) -> tu
     )
     with closing(operations):
         for op in operations:
-            if (op["agent_run_id"] != agent_run_id or op["attempt_generation"] != row["attempt_generation"]
+            if (op["agent_run_id"] != agent_run_id or op["attempt_generation"] != generation
                     or (op["status"] != OP_CLAIMED and op["settled_at"] <= 0)
                     or _operation_effect(op) in {SETTLEMENT_UNKNOWN, SETTLEMENT_PARTIAL}):
                 return "tool_operation", str(op["operation_id"])
     return None
+
+
+def _require_background_compact_predecessor(conn, run, agent_run_id, predecessor):
+    """租约对准的旧代必须仍是当前代，且其最终结算确为溢出；停机与未决副作用均阻止续代。"""
+    if run["status"] != "failed" or run["current_attempt_id"] != predecessor:
+        raise RuntimeRecoveryRequiredError("后台压缩的原执行轮已切换，需重新核对恢复身份")
+    require_unfenced_attempt(conn, predecessor)
+    final = conn.execute(
+        "SELECT a.ended_at, e.created_at, e.payload_json FROM agent_attempts a JOIN runtime_events e "
+        "ON e.agent_run_id=a.agent_run_id AND e.attempt_id=a.attempt_id "
+        "WHERE a.agent_run_id=? AND a.attempt_id=? AND a.attempt_generation=? AND a.status='failed' "
+        "AND e.event_type='agent_run.completed' AND e.task_run_id=? ORDER BY e.seq DESC LIMIT 1",
+        (agent_run_id, predecessor, run["current_attempt_generation"], run["task_run_id"]),
+    ).fetchone()
+    try:
+        payload = load_strict_json(final["payload_json"]) if final else None
+    except (TypeError, ValueError, RecursionError):
+        payload = None
+    if (not isinstance(payload, dict) or payload.get("runtime_status") != "context_overflow"
+            or payload.get("status") != "failed" or not final["ended_at"] or final["ended_at"] != final["created_at"]):
+        raise RuntimeRecoveryRequiredError("后台原执行轮缺少已结算的上下文溢出回执，需由原任务核实")
+    if blocker := _attempt_effect_blocker(conn, agent_run_id, predecessor, run["current_attempt_generation"]):
+        raise RuntimeRecoveryRequiredError(f"后台压缩前的 {blocker[0]} 尚未核实，需先核对原执行结果")
 
 
 def _closeout_evidence_revision(
@@ -2535,6 +2557,7 @@ class RuntimeRepository(
         reject_running: bool = False,
         expected_pending_attempt_id: str | None = None,
         authorized_failed_attempt_id: str | None = None,
+        compact_predecessor_attempt_id: str = "",
     ) -> sqlite3.Row:
         """单事务创建新 attempt + 原子取得执行权（R1-03 v5）。
 
@@ -2589,7 +2612,9 @@ class RuntimeRepository(
                 raise KeyError(f"agent_run 不存在: {agent_run_id}")
             status = str(run["status"] or "")
             # 后台核实的授权只属于读取时的准确失败代次；若入事务前发生换代，旧许可不能复活它。
-            if (authorized_failed_attempt_id is not None and status == "failed"
+            if compact_predecessor_attempt_id:
+                _require_background_compact_predecessor(conn, run, agent_run_id, compact_predecessor_attempt_id)
+            elif (authorized_failed_attempt_id is not None and status == "failed"
                     and (not authorized_failed_attempt_id or run["current_attempt_id"] != authorized_failed_attempt_id)):
                 raise RuntimeRecoveryRequiredError("前台执行已失败且没有当前代次的后台续作授权；请由用户新回合接手")
             latest_attempt = conn.execute(
@@ -3543,7 +3568,7 @@ class RuntimeRepository(
         elif row["attempt_status"] != ATTEMPT_STATUS_UNKNOWN or row["ended_at"] <= 0 or not exit_proven:
             blocker = ("executor_exit", "")
         else:
-            blocker = _dead_runner_effect_blocker(conn, row, agent_run_id)
+            blocker = _attempt_effect_blocker(conn, agent_run_id, row["current_attempt_id"], row["attempt_generation"])
         if blocker is not None:
             kind, ref = blocker
             revision = _closeout_evidence_revision(

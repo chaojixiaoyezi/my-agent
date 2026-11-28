@@ -159,7 +159,7 @@
     "timestamp": 2,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "4d637b41db5d58d076e37333b534425622237face95cb1b61c2419e0b4f137ca",
+    "body_hash": "1915927c9503178fda358633a4ae5f5c2cfc9345974435bc114e6d7ac43135dd",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1970,9 +1970,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",
@@ -2352,7 +2354,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "01910e2ffc1936f836f7215b97da13eca66c0f69765dd82355a7bd160aa5db3d",
+    "body_hash": "853205f2276f3ea657db3f597f284bc350c2cc72a09b0ed3605e09cd318c3d34",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -4186,9 +4188,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",
@@ -4667,7 +4671,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "c2bb83987d03097fee00ba7a78532e35db75694928bbcc7eb58dfee6669e9644",
+    "body_hash": "86f759e85cd6f6aa4b0ca47e32462bb8187fff6133c1f8db5be73d7c003a3e72",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -6524,9 +6528,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",

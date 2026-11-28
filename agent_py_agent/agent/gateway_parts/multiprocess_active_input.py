@@ -31,6 +31,16 @@ from .multiprocess_input_reconcile import _identity_bytes
 from .paths import GatewayPaths, gateway_paths_from_root
 from .request_owner_binding import frozen_request_owner
 from .request_transactions import OriginalRequestWriteSource
+from .workspace_scope import active_input_workspace_matches
+
+
+def _workspace_matches(receipt, payload):
+    if 'workspace' not in receipt.prepared_request:
+        return True
+    from .request_binding import gateway_runtime_authority
+
+    authority = gateway_runtime_authority(payload, payload['id'])
+    return active_input_workspace_matches(receipt.prepared_request, authority.get('workspace_ref'))
 
 
 # LLM: 普通Count0只读ContextVar即None，零文件IO；仅原foreground invocation能绑定，不继承BG/child/host source，也不由params字符串创建身份。
@@ -173,6 +183,9 @@ class OriginalPendingTurnInput:
                     or not _request_matches_scope(payload, input_scope(receipt))):
                 raise DataCorruptionError('input transport no longer matches original execution')
             self._require_budget(agent, deadline)
+            if (not finishing and not _workspace_matches(receipt, payload)
+                    and original_input_guidance(agent.conversation_store, receipt) is None):
+                continue
             yield receipt
         self._require_budget(agent, deadline)
 
@@ -290,7 +303,7 @@ class OriginalPendingTurnInput:
     # 函数用途: 保持原固定动作及部分事实，不在已过期时开始下一副作用。
     def _append(self, receipt, agent, *, deadline=None):
         self._require_budget(agent, deadline)
-        self._current()
+        payload, _claim = self._current()
         self._require_receipt(receipt, deadline=deadline)
         from .control_guidance_payload import validate_guidance_media
         from .input_guidance_payload import input_scope
@@ -298,6 +311,8 @@ class OriginalPendingTurnInput:
         validate_guidance_media(agent, input_scope(receipt), receipt.transport['target']['thread_id'])
         row = original_input_guidance(agent.conversation_store, receipt)
         self._require_budget(agent, deadline)
+        if row is None and not _workspace_matches(receipt, payload):
+            return
         if row is None or row.status == 'pending':
             with gateway_transaction_writer('input.transport.guidance'):
                 agent.conversation_store.guidance.append_once(input_guidance_payload(receipt),

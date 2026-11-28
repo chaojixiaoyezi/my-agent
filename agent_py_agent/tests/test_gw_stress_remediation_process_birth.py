@@ -43,6 +43,8 @@ def probe(monkeypatch):
     def birth(_pid):
         return state.births.pop(0) if len(state.births) > 1 else state.births[0]
 
+    # 这些用例观测通用 POSIX 的 ps 单飞路径；Darwin 使用独立的无子进程实现。
+    monkeypatch.setattr(registry, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry, "_IS_WINDOWS", False)
     monkeypatch.setattr(registry, "_native_posix_probe_enabled", lambda: True)
     monkeypatch.setattr(registry, "_native_host_birth_text", lambda _birth: "")
@@ -96,7 +98,7 @@ def test_zombie_identity_is_rechecked_before_publish(probe, monkeypatch):
     probe.births = [None]
     identities = [(_PID, "1792929600:000001"), (_PID, "1792929600:000002")]
     monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity",
-                        lambda _pid: identities.pop(0) if identities else None)
+                        lambda _pid, *, allow_exiting=False: identities.pop(0) if identities else None)
     # ps 期间僵尸被回收且 PID 已属新实例：不发布、返回未知。
     assert registry.capture_process_birth_token(_PID) == ""
     assert not registry._PID_BIRTH_TOKEN_CACHE
