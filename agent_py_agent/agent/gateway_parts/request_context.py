@@ -1135,6 +1135,7 @@ def _gateway_excluded_conversation_ids(agent: object) -> frozenset[str]:
 
 # 只在宿主准备的普通请求中持久化，纳入原 metadata 请求指纹。
 GATEWAY_DELEGATED_SCOPE_KEY = "host_delegated_scope.v1"
+MANAGED_BUSINESS_INGRESS_KEY = "host_managed_business_ingress.v1"
 
 
 class GatewayDelegatedScopeError(ValueError):
@@ -1162,14 +1163,17 @@ def gateway_request_delegated_read_only(request: dict) -> bool:
 
 
 def revalidated_request_workspace(agent, request: dict, *, thread=None):
-    from .managed_workspace_submit import managed_business_ingress_owner
     from .workspace_scope import (
         GATEWAY_WORKSPACE_RECEIPT_KEY,
         GatewayWorkspaceScopeError,
         revalidate_gateway_workspace_receipt,
     )
 
-    managed_personal = managed_business_ingress_owner(request) is not None
+    managed_personal = False
+    if MANAGED_BUSINESS_INGRESS_KEY in request:
+        from .managed_workspace_submit import managed_business_ingress_owner
+
+        managed_personal = managed_business_ingress_owner(request) is not None
     if managed_personal and ("workspace" not in request or GATEWAY_WORKSPACE_RECEIPT_KEY not in request):
         raise GatewayWorkspaceScopeError("原受管请求缺少工作区声明或受理快照。请核对原回执和已接受的请求记录。")
     if GATEWAY_WORKSPACE_RECEIPT_KEY not in request:
