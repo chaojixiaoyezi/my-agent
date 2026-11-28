@@ -19,6 +19,7 @@ import weakref
 from collections import OrderedDict
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from operator import methodcaller
 from pathlib import Path
 
 from ..common.nofollow_fs import (
@@ -768,7 +769,7 @@ class OwnerReadIndex:
 
     # LLM: schema 只包含固定四域 typed 表及来源检查点，不承载领域写事实。
     # 函数用途: 在同一事务中初始化派生数据库。
-    def _initialize(self, connection, binding, *, defer_commit=False):
+    def _initialize(self, connection, binding, publish_schema):
         connection.execute("BEGIN IMMEDIATE")
         try:
             connection.execute(
@@ -803,8 +804,8 @@ class OwnerReadIndex:
             )
             _ensure_keyed_table(connection, "ori_wake_pending")
             _ensure_keyed_table(connection, "ori_pending_approvals")
-            if not defer_commit:
-                connection.commit()
+            if publish_schema is not None:
+                publish_schema(connection)
         except BaseException:
             connection.rollback()
             raise
@@ -936,7 +937,7 @@ class OwnerReadIndex:
         """推进单份覆盖收据，页数据与游标同提交，冲突时低成本重读原事实。"""
         try:
             with _home_advance_lock(self._home), self._database(
-                create=True, write=True, defer_commit=True,
+                create=True, write=True, publish_schema=None,
             ) as connection:
                 if not connection.in_transaction:
                     connection.execute("BEGIN IMMEDIATE")
@@ -1080,7 +1081,7 @@ class OwnerReadIndex:
     # LLM: timeout 为零；无 ATTACH、无全库 VACUUM、无磁盘临时表或磁盘 journal。
     # 函数用途: 提供始终关闭的、带身份检查和执行预算的短 SQLite 连接。
     @contextmanager
-    def _database(self, *, create=False, write=False, deadline=None, defer_commit=False):
+    def _database(self, *, create=False, write=False, deadline=None, publish_schema=methodcaller("commit")):
         from ..io.sqlite_pool import open_budgeted_sqlite
         cache_fd = descriptor = -1
         connection = None
@@ -1162,7 +1163,7 @@ class OwnerReadIndex:
             if held.st_size == 0:
                 if not write:
                     raise _Issue("empty_cache")
-                self._initialize(connection, binding, defer_commit=defer_commit)
+                self._initialize(connection, binding, publish_schema)
             else:
                 metadata = dict(
                     connection.execute("SELECT key,value FROM ori_meta WHERE key IN ('schema','binding')").fetchall()

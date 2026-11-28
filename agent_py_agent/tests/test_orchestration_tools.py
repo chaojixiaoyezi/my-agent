@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -294,7 +295,7 @@ def test_descendant_batch_respects_shared_owner_capacity_atomically(tmp_path):
         ),
         tmp_path,
     )
-    agent.owner_policy = SimpleNamespace(max_subagents=2, max_active_agents=3)
+    agent.owner_policy = replace(agent.owner_policy, max_subagents=2, max_active_agents=3)
     parent = agent.subagents.create_run(goal="父任务", thought="拆分", plan=["执行"])
     agent._current_subagent_run_id = parent.id
 

@@ -515,7 +515,14 @@ def test_tool_execution_seam_calls_both_hooks(monkeypatch, tmp_path):
     monkeypatch.setattr(tool_call_runtime, "_record_passive_verification", lambda agent, call, result: result)
     monkeypatch.setattr(tool_call_runtime, "audit_privileged_tool_call", lambda *args: None)
     monkeypatch.setattr(tool_call_runtime, "trace_runner_tool_call_finished", lambda *args: None)
-    monkeypatch.setattr(tool_call_runtime, "write_boundary_with_runtime_ledger", lambda agent, params, *, for_artifact_reconciliation=False, for_attachment_lookup=False: {})
+    dispatch_flags = []
+
+    def write_boundary(agent, params, *, for_artifact_reconciliation=False, for_attachment_lookup=False,
+                       for_tool_dispatch=False):
+        dispatch_flags.append(for_tool_dispatch)
+        return {}
+
+    monkeypatch.setattr(tool_call_runtime, "write_boundary_with_runtime_ledger", write_boundary)
     monkeypatch.setattr("agent_py_agent.agent.conversation.process_events.process_completion_target", lambda *a: None)
     monkeypatch.setattr("agent_py_agent.agent.agent_core.tool_loop.recovery.runtime_run_scope",
                         lambda *a: types.SimpleNamespace(to_dict=dict))
@@ -540,6 +547,7 @@ def test_tool_execution_seam_calls_both_hooks(monkeypatch, tmp_path):
         tool_call_runtime.ToolCallRuntimeRequest(agent=agent, request=request, call=call))
     assert order == [("baseline", "write_file"), ("handler", "write_file"), ("post", "raw")]
     assert execution.result == "attached"
+    assert dispatch_flags == [True]
 
 
 # 9b 复审 F4 的探针改成的用例：检查程序把宿主路径写进 location，宿主转给模型前必须脱敏。

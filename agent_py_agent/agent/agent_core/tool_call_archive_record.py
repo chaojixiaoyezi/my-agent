@@ -315,8 +315,8 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
     output_record["idempotency_key"] = record.call.idempotency_key
     output_record["execution_states"] = list(record.execution_states)
     # 缓存的输出或工具返回的键不能覆盖本次宿主观测。
-    for name in ("settled_at", "resumed_at"):
-        observed = getattr(record, name, None)
+    for name, observed in (("settled_at", getattr(record, "settled_at", None)),
+                           ("resumed_at", getattr(record, "resumed_at", None))):
         if observed is None:
             output_record.pop(name, None)
         else:

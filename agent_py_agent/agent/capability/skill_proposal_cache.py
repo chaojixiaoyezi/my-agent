@@ -138,6 +138,8 @@ def publishing_proposal(path: Path, *, limit: int, admission, reserved=()):
 
 
 class _ProposalPool(PooledSqlite):
+    _replace_idle_cache = True
+
     def _identity(self) -> tuple[int, int] | None:
         # 库本身匿名且随物理连接销毁；来源目录换 inode 后不能采用原投影。
         try:
@@ -153,5 +155,4 @@ def proposal_projection_pool(directory: Path, initialize: Callable[[sqlite3.Conn
         verify_open=partial(sqlite3.connect, "", check_same_thread=False, cached_statements=0,
                             timeout=0, factory=TrackedSQLiteConnection),
         ensure_schema=initialize,
-        replace_idle_cache=True,
     )

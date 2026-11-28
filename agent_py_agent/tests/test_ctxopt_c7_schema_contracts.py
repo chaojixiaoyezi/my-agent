@@ -39,8 +39,8 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # M01 review: request_credentials adds optional auth_config.body_encoding json|form plus description text (FC1, fa2e6ebf8).
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
-    'create_subagents': 'ef1b9cf22c2f295fd45e0028a813a477a322410abdc9df9c4478a93918e5f5da',
-    'create_subagents_media': 'ce6289c046eeb5401fdcc3e4e2a6e65ca5663f9e0d7b34468c5e8f633c26800b',
+    'create_subagents': '78a392dbcee97fa6b2631a1832d62e19454c75f6bfb813c8c457587644233244',
+    'create_subagents_media': '74b41a075381266c3ae0f25faff043b87d21b2f78fd466a143e0b29af9ab139f',
     'task_progress': 'c86032c3c99ec9d562d658b4b0e9503ee96974f4b6d98eaf309a2218c719b0d1',
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
@@ -88,14 +88,8 @@ def _create_schema_legacy_view(schema):
     props['allowed_tools']['description'] = '一般省略；不完整列表不会剥夺子代理基础读写能力。'
     assert props['model'] == {
         'type': ['string', 'null'],
-        'description': ('仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；'
+        'description': ('仅当用户要求或任务需要独立模型时填写。需要独立选模但未知或未指定模型时先用 user_config/self_map 查看已配置档案。只选当前 owner 与父会话允许的可用配置；'
                         '同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。'
-                        '每个 item 可分别选择；子孙默认继续继承其直接父级。'),
-    }
-    props['model'] = {
-        'type': 'string', 'minLength': 1,
-        'description': ('仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；'
-                        '同名多配置用回执中的 id，未知模型先请用户 /model 新增，不传地址或密钥。'
                         '每个 item 可分别选择；子孙默认继续继承其直接父级。'),
     }
     constraints = props['delegation_constraints']['properties']

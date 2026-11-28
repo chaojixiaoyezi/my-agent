@@ -226,7 +226,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "1915927c9503178fda358633a4ae5f5c2cfc9345974435bc114e6d7ac43135dd",
+    "body_hash": "1f69d42aacd736c2ab553a2789b6cdf28b0d65575750a1707f5233756688ac3e",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -2037,7 +2037,7 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "description": "仅当用户要求或任务需要独立模型时填写。需要独立选模但未知或未指定模型时先用 user_config/self_map 查看已配置档案。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
                         "type": [
                           "string",
                           "null"

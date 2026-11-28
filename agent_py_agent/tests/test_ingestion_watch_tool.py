@@ -1390,18 +1390,15 @@ def test_watch_stream_cannot_open_gateway_port_when_private_access_is_enabled(
 
 
 def test_watch_stream_redirect_is_rechecked_and_request_has_no_gateway_token(owner_home) -> None:
+    from agent.user_space.home_layout import ensure_my_agent_home
+
     source = _start_fake_fetch_server(redirect=True)
     gateway = _start_fake_fetch_server()
     source.redirect_port = gateway.server_address[1]
     config = SimpleNamespace(
         gateway_port=gateway.server_address[1],
     )
-    tool = WatchStreamTool(
-        SimpleNamespace(
-            home_paths=SimpleNamespace(owner_home_dir=str(owner_home), owner_id="u-test"),
-            config=config,
-        )
-    )
+    tool = WatchStreamTool(SimpleNamespace(home_paths=ensure_my_agent_home(owner_home), config=config))
     tool.allow_private_resolution = True
     request = SourceHttpRequest(
         f"http://127.0.0.1:{source.server_address[1]}/redirect", "GET", {}, None

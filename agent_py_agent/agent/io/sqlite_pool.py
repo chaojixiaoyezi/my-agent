@@ -17,6 +17,7 @@ from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..observability import health_metrics
@@ -1460,9 +1461,10 @@ def _without_busy_wait(db):
 class PooledSqlite:
     """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程复用与及时回收。"""
 
+    _replace_idle_cache: ClassVar[bool] = False
+
     def __init__(self, path: Path, *, verify_open: Callable[[], sqlite3.Connection],
-                 ensure_schema: Callable[[sqlite3.Connection], None], replace_idle_cache: bool = False) -> None:
-        self._replace_idle_cache = replace_idle_cache
+                 ensure_schema: Callable[[sqlite3.Connection], None]) -> None:
         self.path = _absolute(path)
         self._verify_open = verify_open
         self._ensure_schema = ensure_schema

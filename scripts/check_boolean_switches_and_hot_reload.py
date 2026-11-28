@@ -113,7 +113,6 @@ SEMANTIC_PARAM_ALLOWLIST: dict[tuple[str, str, str], str] = {
         "request admission propagates index progress to the queue; delivery repair owns its own retry",
     ("agent_py_agent/cli/chat_parts/tui_runtime.py", "TuiRuntime.begin_turn", "defer_assistant_display"): "UI display ordering",
     ("agent_py_agent/cli/chat_parts/tui_runtime.py", "TuiTurnEventAdapter.__init__", "defer_assistant_display"): "UI display ordering",
-    ("agent_py_agent/cli/gateway_worker_runtime.py", "CoordinatorWorkers.close", "defer_native"): "shutdown ordering",
 }
 # Module-level bool constants that are real CLI defaults (overridable by flags), not switches.
 MODCONST_ALLOWLIST: dict[tuple[str, str], str] = {}

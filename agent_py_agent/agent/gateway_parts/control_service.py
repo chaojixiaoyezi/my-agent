@@ -1276,8 +1276,6 @@ def _pending_exact_audit_requests(
 
 
 def _ordinary_input_options_match(prepared: dict, processing: _GatewayRequestRecord | None) -> bool:
-    from dataclasses import replace
-
     from ..conversation.chat_style import CHAT_RESPONSE_STYLE_INJECT
     from .input_target_observation import active_text_options_match
     from .request_client import GatewayAskExecutionOptions
@@ -1292,12 +1290,15 @@ def _ordinary_input_options_match(prepared: dict, processing: _GatewayRequestRec
                 and (incoming.save, incoming.include_prompt, incoming.resume_context)
                 == (current.save, current.include_prompt, current.resume_context))
     # 旧 TUI 没有样式来源位，只有原轮与本次都具有完整的默认 TUI 选项，才沿用已生效的设置。
-    canonical = GatewayAskExecutionOptions(
-        inject=(CHAT_RESPONSE_STYLE_INJECT,), save=incoming.save, resume_context=incoming.resume_context,
-        tool_approval=True, rich_transcript=True, tui_streaming=True, sealed_chunk_replay=True,
-    )
-    return (replace(incoming, input_media=()) == canonical == replace(current, input_media=())
-            and active_text_options_match({**prepared, "inject": []}))
+    for observed in (incoming, current):
+        canonical = GatewayAskExecutionOptions(
+            inject=(CHAT_RESPONSE_STYLE_INJECT,), save=incoming.save, resume_context=incoming.resume_context,
+            input_media=observed.input_media, tool_approval=True, rich_transcript=True,
+            tui_streaming=True, sealed_chunk_replay=True,
+        )
+        if observed != canonical:
+            return False
+    return active_text_options_match({**prepared, "inject": []})
 
 
 # LLM: 普通输入只用真实 claim 选择实际执行者；processing 等待者和活动链接不能冒充执行权，提交时再复核同一代次。
@@ -3853,7 +3854,6 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
 
 def authenticated_control_store(config, home_root, owner):
     """按已认证的 owner 打开规范会话库，外部 owner 不继承宿主的私有目录覆盖。"""
-    from dataclasses import replace
 
     from ..user_space.home_layout import home_paths
     from ..user_space.owner_resolver import (
@@ -3861,15 +3861,12 @@ def authenticated_control_store(config, home_root, owner):
         owner_identity_from_config,
         resolve_owner_home,
     )
-    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
     from .owner_conversation_store import owner_conversation_store_from_config
 
-    base = home_paths(home_root)
-    home = home_paths_with_owner(base, resolve_owner_home(home_root, owner))
-    if owner != owner_identity_from_config(config):
-        fields = resolve_runtime_paths_for_agent(config, base.owner_home_dir, base).paths
-        config = replace(config, **{key: "" for key in fields if hasattr(config, key)})
-    return owner_conversation_store_from_config(config, home, initialize=False)
+    home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
+    # 只有宿主本人沿用其路径覆盖；其他 owner 的会话库由同一解析器从各自的 home 计算。
+    path_config = config if owner == owner_identity_from_config(config) else None
+    return owner_conversation_store_from_config(path_config, home, initialize=False)
 
 
 def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids):

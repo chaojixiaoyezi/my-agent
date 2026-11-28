@@ -127,7 +127,7 @@
     "timestamp": 2,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "5d4e55186e79cb3a8de4b17840ed8eb48717f50b541ccf2114eb8453450b1e7d",
+    "body_hash": "0d18f13399cc70d10f11baf45fe8336157b6556ae270403aef80cc96fad1b1b7",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1893,9 +1893,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。需要独立选模但未知或未指定模型时先用 user_config/self_map 查看已配置档案。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",
@@ -2275,7 +2277,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "ab5d743e507d0cc8cb1f327e2dd0587363bbdc4652b9d6468cd217e6bdc07858",
+    "body_hash": "f378a3670a79b07426db30358248f461354614311d407496004e3e0a6df8b3e1",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -4076,9 +4078,11 @@
                         "type": "string"
                       },
                       "model": {
-                        "description": "仅当用户要求或任务需要独立模型时填写。只认当前 owner 已新增配置；同名多配置用回执中的 id，不传地址或密钥；未知或未指定模型时先用 user_config/self_map 查看已配置档案，或省略 model 以继承父级配置。每个 item 可分别选择；子孙默认继续继承其直接父级。",
-                        "minLength": 1,
-                        "type": "string"
+                        "description": "仅当用户要求或任务需要独立模型时填写。需要独立选模但未知或未指定模型时先用 user_config/self_map 查看已配置档案。只选当前 owner 与父会话允许的可用配置；同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。每个 item 可分别选择；子孙默认继续继承其直接父级。",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "effort": {
                         "description": "仅当用户要求或任务明显需要不同思考深度时填写（例如简单检索用 low、难题用 max）。宿主按模型实际支持的方式换算，模型不支持时按服务商默认运行；每个 item 可分别选择，子孙默认继承直接父级。",

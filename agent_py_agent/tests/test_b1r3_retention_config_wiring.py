@@ -122,7 +122,8 @@ def test_due_maintenance_passes_config_to_readers(tmp_path, cfg, readers):
     options = {"include_global_indexes": False}
     result = owner_maintenance.run_owner_retention_if_due(home, now=200_000, config=cfg, **options)
     assert result.ran and result.retention.applied
-    _assert_readers(readers, cfg, budget_count=3)
+    # 到期维护还通过 _advance_candidate_read_index 给候选读取索引分配同一配置的预算。
+    _assert_readers(readers, cfg, budget_count=4)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert marker["last_attempt_at"] == 200_000
 

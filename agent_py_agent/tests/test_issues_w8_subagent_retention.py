@@ -5,13 +5,14 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation import ConversationStore, agent_transcript
 from agent_py_agent.agent.conversation.agent_transcript import append_agent_transcript_event
 from agent_py_agent.agent.gateway_parts.io import locked_file_transition
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
@@ -205,7 +206,21 @@ def test_no_follow_transcript_directory_and_expired_budget(tmp_path):
     assert hygiene.maintain_subagents_lane(request)["items"] == 0
 
 
-@pytest.mark.parametrize("kind", ["reactivated", "late_wake", "late_pin"])
+def _observe_retirement(monkeypatch, before_retirement):
+    observed = []
+    context = agent_transcript._RETIRE_OBSERVATION
+
+    def bind(observation):
+        observed.append(observation)
+        before_retirement()
+        return context.set(observation)
+
+    monkeypatch.setattr(agent_transcript, "_RETIRE_OBSERVATION", SimpleNamespace(
+        set=bind, get=context.get, reset=context.reset))
+    return observed
+
+
+@pytest.mark.parametrize("kind", ["reactivated", "late_wake", "late_wake_uncovered", "late_pin"])
 def test_retirement_rechecks_protection_after_delayed_commit(tmp_path, monkeypatch, kind):
     from agent_py_agent.agent.memory_store import retention_scan
 
@@ -216,41 +231,62 @@ def test_retirement_rechecks_protection_after_delayed_commit(tmp_path, monkeypat
     monkeypatch.setattr(retention_scan, "current_retention_pins", lambda *a, **kw: (pins, True))
     parent = conversation.threads.create(owner_id="local/main", title="父会话")
 
-    def commit(operation):
+    def before_retirement():
         if kind == "reactivated":
             import sqlite3
             with sqlite3.connect(home.owner_home_dir / "runtime.db") as connection:
                 connection.execute("UPDATE agent_runs SET status='running' WHERE run_id='child'")
-        elif kind == "late_wake":
-            conversation.wakes.raise_signal({"thread_id": parent.thread_id, "reason": "subagent_event", "summary": "晚到唤醒",
-                                            "metadata": {"run_id": "child"}})
+        elif kind in {"late_wake", "late_wake_uncovered"}:
+            signal = conversation.wakes.raise_signal({"thread_id": parent.thread_id, "reason": "subagent_event",
+                                                      "summary": "晚到唤醒", "metadata": {"run_id": "child"}})
+            if kind == "late_wake":
+                from agent_py_agent.agent.common.cache_freshness import CACHE_TRUST_AGE_SECONDS
+
+                # 模拟发布者先完成、队列稳定后另一维护片已覆盖；最终删除门只读复核。
+                stable_at = now - CACHE_TRUST_AGE_SECONDS
+                os.utime(conversation.storage.wake_queue_dir / signal.urgency, (stable_at, stable_at))
+                assert "child" in hygiene._covered_active_wake_ids(home.owner_home_dir, lambda: False)
         else:
             pins.ids.add("child")
-        return operation()
 
-    receipt = hygiene.maintain_subagents_lane(_request(home, now, cursor={"phase": "transcripts"}, commit=commit))
-    assert path.exists() and receipt["deleted_items"] == 0 and receipt["protected"].get("transcript_changed_or_busy") == 1
+    def commit(operation):
+        try:
+            return operation()
+        finally:
+            assert agent_transcript._RETIRE_OBSERVATION.get() is None
+
+    with ThreadPoolExecutor(max_workers=1) as publisher:
+        observed = _observe_retirement(monkeypatch, lambda: publisher.submit(before_retirement).result(timeout=5))
+        receipt = hygiene.maintain_subagents_lane(_request(home, now, cursor={"phase": "transcripts"}, commit=commit))
+    assert len(observed) == 1
+    assert path.exists() and receipt["deleted_items"] == 0
+    if kind == "late_wake_uncovered":
+        assert not receipt["complete"] and receipt["cursor"]["wake_pending"]
+    else:
+        assert receipt["protected"].get("transcript_changed_or_busy") == 1
 
 
 @pytest.mark.parametrize("reactivate", [False, True])
-def test_commit_worker_thread_binds_and_restores_retirement_context(tmp_path, reactivate):
+def test_commit_worker_thread_binds_and_restores_retirement_context(tmp_path, monkeypatch, reactivate):
     import sqlite3
-    from concurrent.futures import ThreadPoolExecutor
-
-    from agent_py_agent.agent.conversation import agent_transcript
 
     home, conversation, now = _home(tmp_path)
     _projection(home, tmp_path, now)
     path = _transcript(conversation, "child", now)
     restored = []
 
-    def worker(operation):
+    def before_retirement():
         if reactivate:
             with sqlite3.connect(home.owner_home_dir / "runtime.db") as connection:
                 connection.execute("UPDATE agent_runs SET status='running' WHERE run_id='child'")
-        value = operation()
-        restored.append(agent_transcript._RETIRE_OBSERVATION.get())
-        return value
+
+    observed = _observe_retirement(monkeypatch, before_retirement)
+
+    def worker(operation):
+        try:
+            return operation()
+        finally:
+            restored.append(agent_transcript._RETIRE_OBSERVATION.get())
 
     def commit(operation):
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -258,4 +294,5 @@ def test_commit_worker_thread_binds_and_restores_retirement_context(tmp_path, re
 
     receipt = hygiene.maintain_subagents_lane(_request(home, now, cursor={"phase": "transcripts"}, commit=commit))
     assert receipt["deleted_items"] == int(not reactivate) and path.exists() == reactivate
-    assert restored == [None] and agent_transcript._RETIRE_OBSERVATION.get() is None
+    assert len(observed) == 1 and restored and all(value is None for value in restored)
+    assert agent_transcript._RETIRE_OBSERVATION.get() is None

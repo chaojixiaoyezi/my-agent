@@ -31,6 +31,7 @@ from agent_py_agent.agent.subagents.cancellation import (
     cleanup_subagent_stops,
     deferrable_stop_error,
     prepare_subagent_stops,
+    prepare_subagent_stops_for_cleanup,
 )
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
@@ -99,7 +100,7 @@ def test_deferred_authority_refusal_is_redone_and_the_whole_tree_converges(main_
     _write(store, _resource_scope(scope, grandchild), "bg-grandchild")
     calls = []
     _refuse_once(monkeypatch, "_close_authority", grandchild.id, calls)
-    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, [_request(agent.subagents.load(child.id))])
     assert batch.unconfirmed and not batch.failed and batch.redo is not None
     assert [row["run_id"] for row in batch.deferred] == [grandchild.id]
     assert agent.subagents.load(grandchild.id).status == "RUNNING"
@@ -130,7 +131,7 @@ def test_frozen_children_are_cleaned_before_the_redo_backoff(main_task, monkeypa
     monkeypatch.setattr(cancellation, "_close_authority", close)
     monkeypatch.setattr(process_resource_stop, "stop_process_session", clean)
     requests = [_request(agent.subagents.load(run_id)) for run_id in (healthy.id, stuck.id)]
-    batch = prepare_subagent_stops(agent, requests, defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, requests)
     assert [row["run_id"] for row in batch.deferred] == [stuck.id]
     events.clear()
     result = cleanup_subagent_stops(batch, redo_window_seconds=0.2)
@@ -152,7 +153,7 @@ def test_default_callers_keep_retryable_refusals_as_failures(main_task, monkeypa
     assert not cleanup_subagent_stops(batch, redo_window_seconds=5.0)["ok"]
     # 开启了 defer 的批次在窗口为 0 时也不重做：仍待重做的步骤如实计入失败。
     calls.clear()
-    deferred = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    deferred = prepare_subagent_stops_for_cleanup(agent, [_request(agent.subagents.load(child.id))])
     result = cleanup_subagent_stops(deferred)
     assert not result["ok"] and "redo_attempts" not in result
     assert [row["run_id"] for row in result["failed"]] == [child.id]
@@ -175,7 +176,7 @@ def test_projection_redo_after_a_committed_cancel_keeps_the_original_record(main
     monkeypatch.setattr(cancellation, "_sync_cancelled_conversation_link", sync)
     monkeypatch.setattr(agent.subagents.actions, "_append_task_work_log",
                         lambda task, message: (logs.append(message), original_log(task, message)))
-    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, [_request(agent.subagents.load(child.id))])
     assert [row["context"] for row in batch.deferred] == ["subagent_stop.projection"]
     first = agent.subagents.load(child.id)
     assert first.status == "CANCELLED"
@@ -193,7 +194,7 @@ def test_redo_never_closes_an_attempt_resumed_after_the_first_freeze(main_task, 
     child = _child(agent, scope)
     calls = []
     _refuse_once(monkeypatch, "_close_authority", child.id, calls)
-    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))], defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, [_request(agent.subagents.load(child.id))])
     assert [row["run_id"] for row in batch.deferred] == [child.id]
     # 另一条路径先停下这一轮，任务随后恢复成新执行轮；旧 stop 的重做不得关闭新执行轮。
     assert cleanup_subagent_stops(prepare_subagent_stops(agent, [_request(agent.subagents.load(child.id))]))["ok"]
@@ -285,7 +286,7 @@ def test_a_projection_pending_exclusive_runner_is_cleaned_after_its_receipt_is_w
     monkeypatch.setattr(cancellation, "_close_projection", projection)
     _exclusive_runner_stops(monkeypatch, agent, runner.id, events)
     requests = [_request(agent.subagents.load(run_id)) for run_id in (healthy.id, runner.id)]
-    batch = prepare_subagent_stops(agent, requests, defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, requests)
     assert [row["context"] for row in batch.deferred] == ["subagent_stop.projection"]
     _record_cleanups(monkeypatch)
     events.clear()
@@ -310,7 +311,7 @@ def test_a_held_runner_is_still_cleaned_when_its_projection_cannot_be_redone(mai
 
     monkeypatch.setattr(cancellation, "_close_projection", projection)
     _exclusive_runner_stops(monkeypatch, agent, runner.id, events)
-    batch = prepare_subagent_stops(agent, [_request(agent.subagents.load(runner.id))], defer_retryable=True)
+    batch = prepare_subagent_stops_for_cleanup(agent, [_request(agent.subagents.load(runner.id))])
     _record_cleanups(monkeypatch)
     result = cleanup_subagent_stops(batch, redo_window_seconds=5.0)
     # 投影永久失败：物理清理照样做，结果如实未确认（投影失败 + 工具退出未证实）。

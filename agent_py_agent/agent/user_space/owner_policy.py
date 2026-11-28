@@ -6,12 +6,12 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..common.fast_dataclass import fast_frozen
+from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.json_io import (
     JsonObjectReadReport,
     locked_json_path,
@@ -435,8 +435,8 @@ def owner_policy_for_new_work(agent: object):
     enabled, egress = owner_network_scope(agent)
     disabled = fixed_owner_disabled_tools(agent)
     disabled.update(network_disabled_tools(enabled))
-    return replace(policy, network_enabled=enabled, network_egress=egress or policy.network_egress,
-                   disabled_tools=tuple(sorted(disabled)), _live_root_network=None)
+    return fast_replace(policy, network_enabled=enabled, network_egress=egress or policy.network_egress,
+                        disabled_tools=tuple(sorted(disabled)), _live_root_network=None)
 
 
 def owner_disk_usage(home: MyAgentHomePaths) -> OwnerDiskUsage:

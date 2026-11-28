@@ -25,7 +25,7 @@ def _reconcile_locked(store: object, directory: Path, initial: dict) -> dict:
     from . import agents_migration as migration
 
     record_path = directory / migration._RECORD_NAME
-    migration._reserve_migration_locks(store.path, record_path)
+    migration._reserve_migration_locks((store.path, record_path))
     with locked_json_path(store.path), locked_json_path(record_path):
         record = migration._read_record(directory)
         if not migration._is_completed(record) or not _matches_cleanup_identity(directory, record, initial):
@@ -114,7 +114,7 @@ def _record_failure_locked(directory: Path, initial: dict, error: Exception) -> 
     from . import agents_migration as migration
 
     record_path = directory / migration._RECORD_NAME
-    migration._reserve_migration_locks(record_path)
+    migration._reserve_migration_locks((record_path,))
     with locked_json_path(record_path):
         latest = migration._read_record(directory)
         if not migration._is_completed(latest) or not _matches_cleanup_identity(directory, latest, initial):

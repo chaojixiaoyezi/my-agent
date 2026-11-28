@@ -64,7 +64,7 @@ def _migration_json_size(payload):
     return len(_encode_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"))
 
 
-def _reserve_migration_locks(*paths):
+def _reserve_migration_locks(paths: tuple[Path, ...]) -> None:
     admission = _MIGRATION_ADMISSION.get()
     if admission is not None:
         locks = [path.with_name(path.name + ".lock") for path in paths]
@@ -508,7 +508,7 @@ def _persist_cleanup_diagnostic_locked(directory: Path, detail: dict[str, object
     path = directory / _RECORD_NAME
     if not path.is_file() or path.is_symlink():
         return
-    _reserve_migration_locks(path)
+    _reserve_migration_locks((path,))
     with locked_json_path(path):
         record = _read_record(directory)
         if record is not None:
@@ -523,7 +523,7 @@ def _persist_cleanup_diagnostic_locked(directory: Path, detail: dict[str, object
 def _run_cleanup(context: _CleanupContext) -> dict[str, object]:
     persona = context.persona
     with _migration_quota(persona.quota_enforcer) as admission:
-        _reserve_migration_locks(context.home_paths.owner_memory_policy_json, persona.path_for("agents"))
+        _reserve_migration_locks((context.home_paths.owner_memory_policy_json, persona.path_for("agents")))
         with locked_json_path(context.home_paths.owner_memory_policy_json), locked_json_path(persona.path_for("agents")):
             return _run_cleanup_locked(context, admission)
 
@@ -919,7 +919,7 @@ def _ensure_snapshot(home_paths: object, directory: Path, migration_id: str) -> 
         _verify_snapshot_manifest(directory, meta_path)
         return {"reused": True, "snapshot_dir": str(directory)}
     snapshot_dir = directory / "snapshot"
-    _reserve_migration_locks(snapshot_dir / _RECORD_NAME)
+    _reserve_migration_locks((snapshot_dir / _RECORD_NAME,))
     _ensure_dir(snapshot_dir)
     files: dict[str, object] = {}
     for name, source in _snapshot_sources(home_paths, directory).items():
@@ -1098,7 +1098,7 @@ def _append_archive_records(path, records):
             changes.append(OwnerQuotaChange(sidecar, kept_bytes))
         admission.check(changes, staging_bytes=kept_bytes)
 
-    _reserve_migration_locks(path)
+    _reserve_migration_locks((path,))
     with locked_json_path(path):
         seal_private_jsonl_tail_unlocked(path, before_repair=reserve_repair)
         size = sum(len(json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8")) + 1 for row in records)

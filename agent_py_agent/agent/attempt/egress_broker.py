@@ -657,7 +657,7 @@ class EgressBroker:
             self._slots.release()
 
     def _serve_request(self, listener: _Listener, conn: socket.socket, reader: _MessageReader,
-                       *, idle_keepalive: bool = False) -> bool:
+                       *, idle_keepalive: bool) -> bool:
         """完成一条消息或隧道，只有响应边界已确认时才允许客户端继续。"""
         started = time.monotonic()
         audit: dict[str, object] = {"event": "egress_tunnel", "route": listener.route.key,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -510,7 +511,7 @@ def _reuse_candidates(manager: Any, params: CreateRunParams, kind: str, identity
     index = creation_run_index(manager)
     if index is None:
         return reversed(_safe_list_runs(manager))
-    run_ids = read_after_pending_commit(index.reusable_ids, params, kind, identity)
+    run_ids = read_after_pending_commit(partial(index.reusable_ids, params, kind, identity))
     report = manager.list_runs_by_ids_report(run_ids)
     if report.load_errors:
         raise RuntimeError("subagent reusable index canonical rows unavailable")

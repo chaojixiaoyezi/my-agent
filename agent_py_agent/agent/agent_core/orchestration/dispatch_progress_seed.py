@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -300,7 +301,7 @@ def _active_direct_cover_owners(agent: object, parent_id: str) -> dict[str, list
 
     index = creation_run_index(manager)
     if index is not None:
-        run_ids = read_after_pending_commit(index.active_child_ids, parent_id)
+        run_ids = read_after_pending_commit(partial(index.active_child_ids, parent_id))
         report = manager.list_runs_by_ids_report(run_ids)
         if report.load_errors:
             raise RuntimeError("subagent covers index canonical rows unavailable")

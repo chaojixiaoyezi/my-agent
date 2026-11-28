@@ -13,6 +13,7 @@ import json
 import re
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from ..capability.runtime_config_reload import capability_config_for_agent
@@ -1140,7 +1141,7 @@ def _next_system_lineage_index(
     parent_id = str(prepared[0].parent_id or "").strip()
     index = creation_run_index(agent.subagents)
     if index is not None:
-        return read_after_pending_commit(index.next_system_index, parent_id, _DEFAULT_DEPTH)
+        return read_after_pending_commit(partial(index.next_system_index, parent_id, _DEFAULT_DEPTH))
     pattern = re.compile(
         rf"^agent-d{_DEFAULT_DEPTH}-.+-(?P<index>[1-9][0-9]*)$"
     )

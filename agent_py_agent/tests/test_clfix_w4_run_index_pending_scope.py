@@ -1,6 +1,8 @@
 """W4: another scope's in-flight canonical commit no longer blocks capacity, selection or recovery reads."""
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 from agent_py_agent.agent.subagents.models import SubAgentTask
@@ -126,7 +128,7 @@ def test_strict_pending_read_respects_lock_deadline_and_cancel(index, monkeypatc
             with index.connect(write=True) as db:
                 db.execute("UPDATE meta SET value=0 WHERE key='complete'")
         with pytest.raises(expected) as error:
-            read_after_pending_commit(index.request_ids, ("root-a",), "", None)
+            read_after_pending_commit(partial(index.request_ids, ("root-a",), "", None))
     if expected is SubagentRunIndexUnavailable:
         assert error.value.pending_canonical_commit == (scope != "partial")
 

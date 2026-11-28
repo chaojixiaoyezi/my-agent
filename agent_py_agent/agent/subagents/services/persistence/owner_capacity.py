@@ -14,12 +14,15 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypeVar
 from weakref import WeakValueDictionary
 
 from ....common.json_io import (
@@ -626,10 +629,13 @@ def _inventory_generation(source):
     return json.dumps(directory_generation(source), separators=(",", ":"))
 
 
-def _capacity_write(commit, operation, *args):
+_WriteResult = TypeVar("_WriteResult")
+
+
+def _capacity_write(commit, operation: Callable[[], _WriteResult]) -> _WriteResult:
     if commit is None:
-        return operation(*args)
-    return commit(lambda: operation(*args))
+        return operation()
+    return commit(operation)
 
 
 def _capacity_maintenance_service(directory, path, commit):
@@ -750,14 +756,14 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
         return True
 
     if commit is None or len(discovered) <= _MIGRATION_PAGE:
-        return _capacity_write(commit, publish, discovered.items(), True)
+        return _capacity_write(commit, partial(publish, discovered.items(), True))
     # 旧预留账可能登记多个分页的项目。每次提交都重验原游标，最后一页才能签发覆盖证明。
     items = iter(discovered.items())
     remaining = len(discovered)
     while remaining:
         page = list(islice(items, _MIGRATION_PAGE))
         remaining -= len(page)
-        if not _capacity_write(commit, publish, page, not remaining):
+        if not _capacity_write(commit, partial(publish, page, not remaining)):
             return False
     return True
 
@@ -917,8 +923,6 @@ def initialize_owner_capacity(service):
 
 
 def _legacy_project_service(directory, path, prepare_inventory_index=True):
-    from functools import partial
-
     from .service import SubAgentPersistenceService
 
     workspace = Path(path)
@@ -1030,7 +1034,7 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
                     pending |= bool(report["loaded"] or report["recovered"] or report["discarded"]
                                     or report.get("inventory_progressed")
                                     or (before and report["offset"] > before[0]))
-            seed_more = _capacity_write(commit, _seed_project_capacity, projection, service.run_index)
+            seed_more = _capacity_write(commit, partial(_seed_project_capacity, projection, service.run_index))
             if on_progress and seed_more:
                 on_progress()
             pending |= seed_more
@@ -1038,7 +1042,7 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
                 SubagentRunIndexUnavailable) as error:
             issue = issue or type(error).__name__
         if issue:
-            if _capacity_write(commit, _set_project_issue, projection, path, issue):
+            if _capacity_write(commit, partial(_set_project_issue, projection, path, issue)):
                 logger.warning("subagent owner inventory deferred: %s", issue)
             stamp = _project_source_stamp(path)
             if stamp is not None and not seed_more:
@@ -1142,7 +1146,7 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None):
             )]
         now = time.time()
         for run_id in run_ids:
-            verdict = _capacity_write(commit, _settle_or_classify_run, service, run_id, now, commit is None)
+            verdict = _capacity_write(commit, partial(_settle_or_classify_run, service, run_id, now, commit is None))
             settled += verdict == "settled"
             if verdict == "unsupervised":
                 count += 1
@@ -1150,7 +1154,7 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None):
                     listed.append(run_id)
         more = len(run_ids) == _MIGRATION_PAGE
         if not more and bool(count) != marked:
-            changed = _capacity_write(commit, _set_unsupervised_issue, projection, path, bool(count))
+            changed = _capacity_write(commit, partial(_set_unsupervised_issue, projection, path, bool(count)))
     except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable, SubagentRunIndexUnavailable) as error:
         logger.warning("subagent capacity supervision deferred: %s", type(error).__name__)
         return False
@@ -1458,7 +1462,7 @@ def _read_capacity_discovery(projection):
 
 def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=None, on_progress=None):
     discovered = (_read_capacity_discovery(projection) if commit is None else
-                  _capacity_write(commit, _read_capacity_discovery, projection))
+                  _capacity_write(commit, partial(_read_capacity_discovery, projection)))
     if not discovered:
         native = native_directory_cursor_supported()
         if native or commit is not None:
@@ -1500,7 +1504,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
                         "WHERE only_row=1 AND after_project=? AND retry_pass=?",
                         (*following, *progress),
                     ).rowcount
-            updated = _capacity_write(commit, publish_cursor, following, progress)
+            updated = _capacity_write(commit, partial(publish_cursor, following, progress))
             if on_progress and updated:
                 on_progress()
             if not updated:

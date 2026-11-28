@@ -160,10 +160,6 @@
       "count": 1,
       "reason": "cold-path: on-demand session listing, reached only on message-count cache misses; delegates the marker's compiler-interned file attribute names (fileno, seek, tell, close)"
     },
-    "agent/gateway_parts/client_session_list.py::_owner_store::dyn_hasattr": {
-      "count": 1,
-      "reason": "cold-path: foreign-owner branch of on-demand session-list and history-by-thread reads in multiprocess mode, once per request; names are the literal runtime-path field keys"
-    },
     "agent/gateway_parts/control_service.py::_cancel_request_execution::thread_ctor": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M21"
@@ -193,15 +189,7 @@
       "reason": "baseline-d9caa95af pending M21"
     },
     "agent/gateway_parts/http_handlers.py::_prepare_http_gateway_input::replace_on_fast_frozen": {
-      "count": 2,
-      "reason": "baseline-d9caa95af pending M21"
-    },
-    "agent/gateway_parts/http_handlers.py::_read_coordinator_client_history::dyn_hasattr": {
       "count": 1,
-      "reason": "baseline-d9caa95af pending M21"
-    },
-    "agent/gateway_parts/http_handlers.py::_read_coordinator_client_history::replace_on_fast_frozen": {
-      "count": 2,
       "reason": "baseline-d9caa95af pending M21"
     },
     "agent/gateway_parts/http_handlers.py::_read_payload_report::read_write_text": {
@@ -235,10 +223,6 @@
     "agent/gateway_parts/http_service.py::GatewayLocalCredentialRequired.__init__::super0": {
       "count": 1,
       "reason": "cold-path: startup error construction preserves cooperative exception MRO"
-    },
-    "agent/gateway_parts/request_entry_admission.py::require_request_execution::dyn_getattr": {
-      "count": 1,
-      "reason": "cold-path: reached only by memory_curator and skill_learning component entries, once per background maintenance operation; the attribute name is the caller's literal"
     },
     "agent/gateway_parts/request_event_routes.py::_ResultView.__getattr__::dyn_getattr": {
       "count": 1,

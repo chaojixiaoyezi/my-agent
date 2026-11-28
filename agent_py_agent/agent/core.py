@@ -702,11 +702,11 @@ class SimpleAgent(
         )
         self.delivery_service = DeliveryService(self.channel_registry)
         if defer_mcp_connect:
-            self.tools = _build_tool_registry(self, config, defer_mcp_connect=True)
+            self.tools = _build_tool_registry(self, config, defer_mcp_connect=defer_mcp_connect)
             mark_restart_startup_phase("mcp_spawn", "deferred")
         else:
             with measure_restart_startup("mcp_spawn"):
-                self.tools = _build_tool_registry(self, config, defer_mcp_connect=False)
+                self.tools = _build_tool_registry(self, config, defer_mcp_connect=defer_mcp_connect)
         self.extensions = load_extension_registry(config.extension_plugins)
         self.extensions.activate_agent(self)
         _register_orchestration_tools(self)
@@ -841,7 +841,10 @@ class SimpleAgent(
         created_before: float | None = None,
     ):
         from .subagents.authorization_gate import OperationRequest, authorize_operation
-        from .subagents.cancellation import CancelSubagentTaskRequest, prepare_subagent_stops
+        from .subagents.cancellation import (
+            CancelSubagentTaskRequest,
+            prepare_subagent_stops_for_cleanup,
+        )
 
         with self.subagents.creation_guard():
             targets = []
@@ -861,7 +864,7 @@ class SimpleAgent(
                         requester_owner=str(getattr(self.home_paths, "owner_id", "") or ""),
                     ), target=target), reason, source="conversation_control",
                 ))
-            return prepare_subagent_stops(self, requests, defer_retryable=True)
+            return prepare_subagent_stops_for_cleanup(self, requests)
 
 
 # LLM: 仅当task_id对应当前活动命名Audit时返回其run_epoch整数，非Audit返回None，链接损坏返回-1。

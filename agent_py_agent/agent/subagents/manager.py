@@ -7,8 +7,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .coordination import (
     active_creation_root,
@@ -365,12 +366,15 @@ def creation_run_index(manager):
     return manager.persistence.run_index
 
 
-def read_after_pending_commit(read, *args):
+_ReadResult = TypeVar("_ReadResult")
+
+
+def read_after_pending_commit(read: Callable[[], _ReadResult]) -> _ReadResult:
     """请求只重读未结提交的索引快照。持锁、取消、到期或坏账仍交回原调用方。"""
     deadline = None
     while True:
         try:
-            return read(*args)
+            return read()
         except SubagentRunIndexUnavailable as exc:
             if not exc.pending_canonical_commit:
                 raise
@@ -412,7 +416,7 @@ def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
     request_key = str(request_key or "").strip()
     identity = manager.persistence._run_index_identity()
     index = creation_run_index(manager)
-    run_ids = (read_after_pending_commit(index.request_ids, scope_ids, request_key, epoch) if limit is None
+    run_ids = (read_after_pending_commit(partial(index.request_ids, scope_ids, request_key, epoch)) if limit is None
                else index.request_ids(scope_ids, request_key, epoch, limit=limit))
     manager.persistence._require_run_index_identity(identity)
     report = manager.list_runs_by_ids_report(run_ids)

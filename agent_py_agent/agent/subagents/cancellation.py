@@ -71,7 +71,7 @@ class FrozenSubagentStop:
 
 
 # LLM: fixed stops 与 failures 来自同一创建事务；失败不能丢掉其它已经关闭和冻结的成员。
-#   deferred/redo 只在调用方要求（defer_retryable）时出现：可重试准入拒绝的原冻结步骤及其重做入口，
+#   deferred/redo 只在锁外清理调用方接管重做时出现：可重试准入拒绝的原冻结步骤及其重做入口，
 #   重做只针对原冻结 run（选择失败时只纳入首次冻结前已创建的 run），不扩大范围。
 # 类用途: 保存一次子树停止的固定批次及准备错误，异步 worker 不再发现新孩子。
 @dataclass(frozen=True)
@@ -122,12 +122,20 @@ def deferrable_stop_error(exc: BaseException) -> bool:
 
 
 # LLM: 调用方已完成 owner/父子授权；本入口再核原版本并在共同 C 内选择后代，任何耗时进程退出都在返回后。
-#   defer_retryable 只由锁外异步清理的调用方开启；默认与原合同一致，可重试拒绝也如实计入 failed。
+#   普通停止把准入拒绝计入 failed；锁外清理入口只重做作用域内已验证的原冻结步骤。
 # 函数用途: 一次固定整个停止范围，先向所有原执行轮发中断，再逐项关闭权限并冻结资源。
 def prepare_subagent_stops(
     agent: object, requests: list[CancelSubagentTaskRequest], *, include_descendants: bool = True,
-    defer_retryable: bool = False,
 ) -> FrozenSubagentStops:
+    return _prepare_subagent_stops(agent, requests, include_descendants, None)
+
+
+def prepare_subagent_stops_for_cleanup(agent: object, requests: list[CancelSubagentTaskRequest]) -> FrozenSubagentStops:
+    """冻结原子树；准入暂拒的步骤随回执交还锁外清理者。"""
+    return _prepare_subagent_stops(agent, requests, True, [])
+
+
+def _prepare_subagent_stops(agent, requests, include_descendants, deferred):
     manager = agent.subagents
     with manager.creation_guard():
         tasks = _stop_scope_tasks(manager, requests, include_descendants)
@@ -148,18 +156,18 @@ def prepare_subagent_stops(
             run_id: signal_runner_attempt(run_id, request.task.runner_active_attempt_id)
             for run_id, request in selected.items()
         }
-        closed, failed, deferred = {}, [], []
+        closed, failed = {}, []
         for run_id, request in selected.items():
             try:
                 closed[run_id] = _close_authority(manager, request)
             except Exception as exc:
-                _note_stop_failure(failed, deferred, defer_retryable, exc, _DeferredStopStep(
+                _note_stop_failure(failed, deferred, exc, _DeferredStopStep(
                     "authority", request, _failure(run_id, exc, "subagent_stop.authority")))
         for run_id, authority in closed.items():
             signals[run_id] = _signal_queued_attempt(run_id, selected[run_id].task.runner_active_attempt_id, authority,
                                                      signals[run_id])
         stops = [_freeze_closed_run(agent, selected[run_id], authority, tasks, set(closed), signals[run_id],
-                                    failed, deferred, defer_retryable)
+                                    failed, deferred)
                  for run_id, authority in closed.items()]
         return _stop_batch(agent, stops, failed, deferred, tasks, set(closed), signals)
 
@@ -181,7 +189,7 @@ def _signal_queued_attempt(run_id: str, active_attempt_id: str | None, authority
 
 # LLM: 与原逐项顺序一致：先按已关闭集合冻结 runner，再写投影，最后冻结进程资源；投影失败不丢 runner 与资源。
 # 函数用途: 为一个已关闭执行权的 run 构造冻结停止项，失败按可否重做分别记账。
-def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, failed, deferred, defer_retryable):
+def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, failed, deferred):
     manager = agent.subagents
     run_id = request.task.id
     runner = freeze_runner_stop(request.task, tasks, closed_ids, kill_process=request.kill_process,
@@ -195,7 +203,7 @@ def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, fai
     try:
         report.update(_close_projection(agent, request, authority, stop_receipt=report["stop_receipt"]))
     except Exception as exc:
-        _note_stop_failure(failed, deferred, defer_retryable, exc, _DeferredStopStep(
+        _note_stop_failure(failed, deferred, exc, _DeferredStopStep(
             "projection", request, _failure(run_id, exc, "subagent_stop.projection"), authority, report))
     resources = None
     if request.kill_process:
@@ -209,8 +217,8 @@ def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, fai
     return FrozenSubagentStop(report, runner, resources)
 
 
-def _note_stop_failure(failed, deferred, defer_retryable, exc, step):
-    if defer_retryable and deferrable_stop_error(exc):
+def _note_stop_failure(failed, deferred, exc, step):
+    if deferred is not None and deferrable_stop_error(exc):
         deferred.append(step)
     else:
         failed.append(step.failure)
@@ -244,11 +252,11 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
                 signals[run_id] = _signal_queued_attempt(run_id, step.request.task.runner_active_attempt_id,
                                                          closed[run_id], signals[run_id])
             except Exception as exc:
-                _note_stop_failure(failed, deferred, True, exc,
+                _note_stop_failure(failed, deferred, exc,
                                    replace(step, failure=_failure(run_id, exc, "subagent_stop.authority")))
         closed_ids = set(closed_ids) | set(closed)
         stops = [_freeze_closed_run(agent, step.request, closed[step.request.task.id], list(tasks), closed_ids,
-                                    signals.get(step.request.task.id, "not_found"), failed, deferred, True)
+                                    signals.get(step.request.task.id, "not_found"), failed, deferred)
                  for step in steps if step.stage == "authority" and step.request.task.id in closed]
         for step in steps:
             if step.stage != "projection":
@@ -258,7 +266,7 @@ def _redo_stop_steps(agent, steps, tasks, closed_ids, signals) -> FrozenSubagent
                 step.report.update(_close_projection(agent, step.request, step.authority,
                                                      stop_receipt=step.report["stop_receipt"]))
             except Exception as exc:
-                _note_stop_failure(failed, deferred, True, exc,
+                _note_stop_failure(failed, deferred, exc,
                                    replace(step, failure=_failure(run_id, exc, "subagent_stop.projection")))
         return _stop_batch(agent, stops, failed, deferred, tasks, closed_ids, signals)
 
