@@ -4616,11 +4616,13 @@ class _GatewayOwnerMaintenanceController:
                 if stage == 'retention':
                     from ..agent.user_space.owner_maintenance import invoke_owner_maintenance
 
-                    report = self._commit_base_maintenance(
-                        lambda: invoke_owner_maintenance(run_owner_retention_if_due, self._base_home,
-                            now=current, config=getattr(self._base_agent, "config", None)),
-                        watermark="retention",
-                    )
+                    def maintain():
+                        report = invoke_owner_maintenance(run_owner_retention_if_due, self._base_home,
+                            now=current, config=getattr(self._base_agent, "config", None))
+                        self._maintain_egress_audit(report, deadline)
+                        return report
+
+                    report = self._commit_base_maintenance(maintain, watermark="retention")
                     reports.append(report)
                 else:
                     from ..agent.gateway_parts.compact_operations import (
@@ -4643,6 +4645,27 @@ class _GatewayOwnerMaintenanceController:
             self._base_yield = exhausted
             if exhausted:
                 self._discovery_debt = True
+
+    def _maintain_egress_audit(self, report: OwnerMaintenanceResult, deadline: float) -> None:
+        """基主正常维护只触发一片宿主审计物理维护。保留裁决不授予共享账删行权限。"""
+        if (not report.ran or report.carried or report.epoch <= 0 or report.status != "success"
+                or report.apply_outcome != "applied" or getattr(report.retention, "legal_hold", None) is not False
+                or time.monotonic() >= deadline):
+            return
+        from ..agent.gateway_parts.multiprocess_mode import current_worker_partition
+
+        home = self._base_home
+        root = getattr(home, "root", None)
+        if (current_worker_partition() is not None or not isinstance(root, Path) or not root.is_absolute()
+                or home.owner_home_dir != root / "owners" / "local" / "main"):
+            return
+
+        from ..agent.attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
+
+        try:
+            EgressAuditStore(root).maintenance_step(owner_id="local/main")
+        except EgressAuditUnavailable as exc:
+            _print_gateway_loop_error("gateway_owner_maintenance.egress_audit", "owner-maintenance", exc)
 
     def _discover_maintenance_owners(self, current, reports, visited, deadline, limit):
         """发现不因超时停摆；无法服务或入FIFO的首项钉住原身份游标，下拍先偿还。"""
