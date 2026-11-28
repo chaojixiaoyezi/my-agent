@@ -530,6 +530,33 @@ class ImmutableJsonIndex:
             reference = node['children'].get(route[depth])
         return None
 
+    def get_many(self, reference, keys, *, check_cancelled=None):
+        """按共享前缀批量点查，只读取请求键经过的分支。"""
+        routes = {key: self._route(key) for key in dict.fromkeys(keys)}
+        values = dict.fromkeys(routes)
+
+        def visit(current, group, depth):
+            if current is None:
+                return
+            if check_cancelled is not None:
+                check_cancelled()
+            node = self._load(current)
+            if "entries" in node:
+                for key in group:
+                    values[key] = node["entries"].get(key)
+                return
+            if depth == 64:
+                raise OSError("immutable index depth exceeds hash width")
+            branches = {}
+            for key in group:
+                branches.setdefault(routes[key][depth], []).append(key)
+            for digit, matching in branches.items():
+                visit(node["children"].get(digit), matching, depth + 1)
+
+        if routes:
+            visit(reference, routes, 0)
+        return values
+
     # LLM: 显式全量遍历按实际历史量收费，不用于热摘要恢复或每轮选源；堆栈始终受64层限制。
     # 函数用途: 逐节点产出全部键值，供显式核验与旧库一次性迁移。
     def items(self, reference):

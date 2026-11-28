@@ -136,7 +136,10 @@ def _read_candidate_row(index, reference, *, staged=None, loaded=None, preserve_
 
 
 def read_candidate_by_id(index, root, identifier):
-    entry = index.get(root, 'row/' + identifier)
+    return read_candidate_entry(index, identifier, index.get(root, 'row/' + identifier))
+
+
+def read_candidate_entry(index, identifier, entry):
     if entry is None:
         return None
     row = _read_candidate_row(index, entry['record'], preserve_raw=False)

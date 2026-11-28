@@ -133,17 +133,17 @@ def test_page_rejects_part_read_when_writer_publishes_and_cleans_old_nodes(tmp_p
     service = candidates.CandidateService(path)
     rows = _rows(48)
     _write(service, rows)
-    read = candidate_ledger.read_candidate_by_id
+    read = candidate_ledger.read_candidate_entry
     injected = []
 
-    def publish_mid_page(index, root, identifier):
+    def publish_mid_page(index, identifier, entry):
         if not injected:
             injected.append(True)
             _write(service, rows[20:])
-        return read(index, root, identifier)
+        return read(index, identifier, entry)
 
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(candidate_ledger, "read_candidate_by_id", publish_mid_page)
+        interrupted.setattr(candidate_ledger, "read_candidate_entry", publish_mid_page)
         with pytest.raises(candidates.CandidateIndexUnavailableError) as changed:
             service.readonly_page(limit=10)
         assert changed.value.error_code == "CANDIDATE_INDEX_CHANGED"
@@ -342,3 +342,77 @@ def test_page_backfill_under_legal_hold_preserves_pending_body_cleanup(tmp_path,
     assert {entry.name: (entry.read_bytes(), entry.stat().st_mtime_ns)
             for entry in directory.glob("*.row")} == body_before
     assert service.readonly_page(limit=4).total == 4
+
+
+def test_page_batches_selected_record_index_paths_and_still_checks_body_digest(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+
+    path = tmp_path / "candidates.jsonl"
+    service = candidates.CandidateService(path)
+    _write(service, _rows(104))
+    root = candidate_ledger.read_manifest(path)["root"]
+    root_name = root["ref"]["ref"]
+    record_reads = []
+    node_reads = Counter()
+    load = ImmutableJsonIndex._load
+    read_body = candidate_ledger._read_candidate_row
+
+    def counted_node(index, reference, **kwargs):
+        node_reads[reference["ref"]["ref"]] += 1
+        return load(index, reference, **kwargs)
+
+    def counted_body(index, reference, **kwargs):
+        record_reads.append(reference["ref"])
+        return read_body(index, reference, **kwargs)
+
+    monkeypatch.setattr(ImmutableJsonIndex, "_load", counted_node)
+    monkeypatch.setattr(candidate_ledger, "_read_candidate_row", counted_body)
+    page = service.readonly_page(limit=51)
+    # 进度、汇总、两个状态排序根及一组身份点查分别访问一次清单根。
+    assert len(page.rows) == len(record_reads) == 51
+    assert node_reads[root_name] == 5
+
+    body_path = candidate_ledger.candidate_records_directory(path) / record_reads[0]
+    data = body_path.read_bytes()
+    body_path.write_bytes(data.replace(b'"', b'!', 1))
+    with pytest.raises(candidates.CandidateStoreCorruptError) as error:
+        service.readonly_page(limit=51)
+    assert "摘要不符" in str(error.value.__cause__)
+
+
+def test_candidate_bulk_lookup_stops_mid_index_scan_before_any_body_read(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.cancellation import (
+        CancellationToken,
+        ToolCancelled,
+        bind_cancellation_token,
+    )
+    from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+
+    service = candidates.CandidateService(tmp_path / "candidates.jsonl")
+    _write(service, _rows(24))
+    token = CancellationToken()
+    loads = []
+    read = ImmutableJsonIndex._load
+    get_many = ImmutableJsonIndex.get_many
+
+    def cancel_on_first_node(index, root, keys, *, check_cancelled):
+        def cancel_on_load(ref):
+            value = read(index, ref)
+            loads.append(ref)
+            token.cancel("stop while looking up page")
+            return value
+
+        with monkeypatch.context() as interrupt:
+            interrupt.setattr(index, "_load", cancel_on_load)
+            return get_many(index, root, keys, check_cancelled=check_cancelled)
+
+    def unexpected_body(*_args, **_kwargs):
+        pytest.fail("取消后读取了候选正文")
+
+    monkeypatch.setattr(ImmutableJsonIndex, "get_many", cancel_on_first_node)
+    monkeypatch.setattr(candidate_ledger, "_read_candidate_row", unexpected_body)
+    with bind_cancellation_token(token), pytest.raises(ToolCancelled, match="stop while looking up page"):
+        service.readonly_page(limit=12)
+    assert len(loads) == 1

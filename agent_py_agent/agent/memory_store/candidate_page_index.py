@@ -288,7 +288,7 @@ def _counts(index, root, total):
 
 
 def read_page(index, header, *, statuses, limit, before, project=None):
-    from .candidate_ledger import read_candidate_by_id
+    from .candidate_ledger import read_candidate_entry
     root, count = header["root"], header["count"]
     if count:
         progress = index.get(root, "page/progress")
@@ -305,10 +305,13 @@ def read_page(index, header, *, statuses, limit, before, project=None):
             raise ValueError("candidate page root does not cover its status")
         refs.append(ref)
     keys = list(islice(merge(*(_descending(index, ref, before) for ref in refs), reverse=True), limit + 1))
+    selected = keys[:limit]
+    entries = index.get_many(root, ("row/" + identifier for _, identifier in selected), check_cancelled=raise_if_cancelled)
     rows = []
-    for key in keys[:limit]:
+    for key in selected:
         raise_if_cancelled()
-        row = read_candidate_by_id(index, root, key[1])
+        identifier = key[1]
+        row = read_candidate_entry(index, identifier, entries["row/" + identifier])
         if row is None or _key(row) != key or row.status not in wanted:
             raise ValueError("candidate sorted index and canonical body disagree")
         rows.append(row if project is None else project(row))
