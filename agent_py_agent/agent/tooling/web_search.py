@@ -578,7 +578,7 @@ def _read_search_response(request: urllib.request.Request, timeout: int) -> str:
 
 
 # LLM: 复用 web_fetch 的逐跳传输：每跳（含重定向）先过同一网络闸（owner 出站策略、Gateway 端口与本机探针、DNS 重绑定），
-#   再按判定的固定 IP 连接、TLS 仍用原主机名；整次预算、取消与 2 MiB 上限保持。结构化失败转回原 provider 失败口径。
+#   再由宿主连接器直连或通过代理连接固定 IP，TLS 仍用原主机名。结构化失败转回原 provider 失败口径。
 # 函数用途: 在 owner 出站策略收窄时读取一次搜索页面。
 def _read_checked_search_response(request: urllib.request.Request, timeout: int, settings: NetworkSafetySettings) -> str:
     resolved_by_host: dict[str, tuple[str, ...]] = {}
@@ -598,7 +598,7 @@ def _read_checked_search_response(request: urllib.request.Request, timeout: int,
         raise ToolCancelled("cancelled")
     if isinstance(status, int):
         raise urllib.error.HTTPError(request.full_url, status, "", None, None)  # type: ignore[arg-type]
-    if "network_safety_gate" in raw.result_envelope:
+    if "network_safety_gate" in raw.result_envelope or code.startswith("EGRESS_UPSTREAM_"):
         raise _SearchEgressDenied(code, raw.output)
     if code == "TOOL_TIMEOUT":
         raise TimeoutError("搜索请求超时")
