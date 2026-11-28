@@ -1161,12 +1161,31 @@ def native_business_context(handler, server):
 
     from ..auth.middleware import _handler_peer_ip
     from ..observability.concurrency_metrics import owner_model_activity_provider
+    from ..user_space.home_layout import home_paths
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .control_service import resolve_gateway_scope_owner
     from .http_handlers import _gateway_control_scope, _request_channel
     base = server.agent if server.agent is not None else getattr(server, 'control_plane', None)
     if base is None:
         raise HostAPIError('HOST_NOT_READY', 503)
+    if server.agent is None:
+        from .control_plane import GatewayControlPlane
+        from .multiprocess_http_transport import require_http_transport
+
+        if type(base) is not GatewayControlPlane:
+            raise HostAPIError('HOST_NOT_READY', 503)
+        require_http_transport(server.drain_runtime, control=base, paths=server.paths)
+        base_home = home_paths(base.home_root)
+    else:
+        base_home = base.home_paths
+
+    def current_owner(scope):
+        if server.agent is None and scope.resolved_owner is None:
+            from .control_service import _scope_request_payload
+            from .request_worker import _resolve_request_owner_from_config
+
+            return _resolve_request_owner_from_config(base.config, _scope_request_payload(scope), base_home.root)
+        return resolve_gateway_scope_owner(base, scope)
     headers = getattr(handler, 'headers', None)
     if headers is None and getattr(handler, '_auth_middleware', None) is not None:
         raise HostAPIError('CAPABILITY_DENIED', 403)
@@ -1175,8 +1194,19 @@ def native_business_context(handler, server):
     conversation = str(headers.get('X-Conversation-Id') or '').strip() if headers is not None else ''
     scope = _gateway_control_scope(handler, {'conversation_id': conversation} if conversation else {},
         user_id=user_id, channel=channel)
-    owner = resolve_gateway_scope_owner(base, scope)
-    home = home_paths_with_owner(base.home_paths, resolve_owner_home(base.home_paths.root, owner))
+    from .managed_workspace_submit import managed_portal_owner, require_managed_portal_principal
+
+    managed_owner_hint = managed_portal_owner(base_home.root, user_id, channel)
+    middleware = getattr(handler, '_auth_middleware', None)
+    managed_owner = None
+    if (managed_owner_hint is not None and middleware is not None and headers is not None
+            and middleware.credential_kind(headers) in {'local', 'deployment'}):
+        require_managed_portal_principal(handler, managed_owner_hint, base_home.root, user_id, channel)
+        managed_owner = managed_owner_hint
+    owner = managed_owner or current_owner(scope)
+    if managed_owner is not None:
+        scope = replace(scope, resolved_owner=owner, all_user_access=False)
+    home = home_paths_with_owner(base_home, resolve_owner_home(base_home.root, owner))
     wired = complete_host_wired(server)
     host = SimpleNamespace(home_paths=home, config=base.config, business_complete_host_wired=wired,
         _business_model_activity_provider=(owner_model_activity_provider(home.owner_home_dir, home.owner_id)
@@ -1203,11 +1233,17 @@ def native_business_context(handler, server):
             include_inflight=include_inflight)
 
     host.business_session_list = business_session_list
-    if getattr(base, 'conversation_store', None) is not None:
+    if managed_owner is not None:
+        from .managed_owner_runtime import managed_owner_config
+        from .owner_conversation_store import owner_conversation_store_from_config
+
+        restricted_config = managed_owner_config(home.root, managed_owner, base.config)
+        host.conversation_store = owner_conversation_store_from_config(restricted_config, home, initialize=False)
+    elif getattr(base, 'conversation_store', None) is not None:
         from .owner_conversation_store import owner_conversation_store
         host.conversation_store = owner_conversation_store(base, home, initialize=False)
     port_source = ('none',)
-    if base.home_paths.owner_id == home.owner_id:
+    if base_home.owner_id == home.owner_id:
         # 只携带同 owner 的原操作只读端口；不把基座工具注册表或执行权暴露到 HTTP 投影。
         host.business_operation_store = getattr(getattr(base, 'tools', None), 'operation_store', None)
         from ..workflows.native_governance import current_workflow_author
@@ -1237,8 +1273,10 @@ def native_business_context(handler, server):
             if (headers is None or not middleware.check_trusted(headers, _handler_peer_ip(handler))
                     or middleware.extract_identity(headers, _handler_peer_ip(handler)) != (user_id, channel)):
                 return False
-        if resolve_gateway_scope_owner(base, scope) != owner:
+        if current_owner(scope) != owner:
             return False
+        if action == 'sessions.submit' or (managed_owner_hint is not None and action in {'sessions.list', 'sessions.space.get'}):
+            require_managed_portal_principal(handler, owner, base_home.root, user_id, channel)
         if owner.owner_kind == 'user':
             from ..plugin_host.owner_context import owner_state
             from ..user_space.local_user_store import LocalUserStore
@@ -1298,6 +1336,15 @@ def native_business_context(handler, server):
             expected_revision=expected_revision, idempotency_key=idempotency_key)
 
     host.business_session_space = business_session_space
+
+    def business_session_submit(params, *, idempotency_key):
+        from .managed_workspace_submit import submit_managed_workspace
+
+        context.check('sessions.submit', {'owner_id': home.owner_id, **params})
+        return submit_managed_workspace(handler, server, base, home, scope, params,
+                                        idempotency_key=idempotency_key)
+
+    host.business_session_submit = business_session_submit
 
     # LLM: 原生管理员判定留在请求闭包，不能被业务RBAC角色或缓存替代。
     # 函数用途: 复用原认证中间件当前管理员裁决。
@@ -1709,11 +1756,26 @@ def handle_client_business(handler, server):
     try:
         if not _native_source(handler):
             return
+        from .http_handlers import _coordinator_business_wait, _request_channel
+
+        waiting = _coordinator_business_wait(server)
+        if waiting:
+            from .managed_workspace_submit import managed_portal_owner
+
+            request = _native_json(handler)
+            action = request.get('action') if type(request) is dict else None
+            user_id, channel = _request_channel(handler)
+            if (action != 'sessions.submit' and (
+                    action not in ('sessions.list', 'sessions.space.get')
+                    or managed_portal_owner(server.control_plane.home_root, user_id, channel) is None)):
+                handler._send_json(503, waiting)
+                return
         context, services = native_business_context(handler, server)
         from .business_ui_http import enforce_browser_request_token
         enforce_browser_request_token(handler, server, context, services)
-        request = _native_json(handler)
-        action = request.get('action') if type(request) is dict else None
+        if not waiting:
+            request = _native_json(handler)
+            action = request.get('action') if type(request) is dict else None
         if type(action) is str and action in _LIST_METHODS:
             # 公平键取认证后解析出的 owner；工人数取本服务器通用池，用于控制预留。
             owner = str(getattr(context, 'owner_id', '') or '')

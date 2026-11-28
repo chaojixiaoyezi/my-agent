@@ -11,6 +11,37 @@ _RESULT = {'type': 'object', 'properties': {
     'required': ['space_id', 'revision', 'source'], 'additionalProperties': False}
 
 
+_SUBMIT_PARAMS = {'type': 'object', 'properties': {
+    'goal': {'type': 'string', 'minLength': 1},
+    'workspace': {},
+    'thread_id': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+    'delegated_scope': {},
+}, 'required': ['goal', 'workspace'], 'additionalProperties': False}
+_SUBMIT_RESULT = {'type': 'object', 'properties': {
+    'owner_id': {'type': 'string', 'minLength': 1},
+    'thread_id': {'type': 'string', 'minLength': 1},
+    'request_id': {'type': 'string', 'minLength': 1},
+    'workspace_path': {'type': 'string', 'minLength': 1},
+    'workspace_roots': {'type': 'array', 'minItems': 1, 'items': {'type': 'string', 'minLength': 1}},
+}, 'required': ['owner_id', 'thread_id', 'request_id', 'workspace_path', 'workspace_roots'],
+   'additionalProperties': False}
+
+
+def _submit_ready(call):
+    return callable(getattr(call.services.host, 'business_session_submit', None))
+
+
+def _submit(call):
+    from ..plugin_host.errors import HostAPIError
+    from .business_api_v13 import v13_require_access
+
+    v13_require_access(call)
+    submit = getattr(call.context.host, 'business_session_submit', None)
+    if not callable(submit):
+        raise HostAPIError('CAPABILITY_DENIED', 403)
+    return submit(call.params, idempotency_key=call.idempotency_key)
+
+
 def _ready(call):
     return (callable(getattr(call.services.host, 'business_session_space', None))
             or getattr(call.services.host, 'conversation_store', None) is not None)
@@ -39,6 +70,8 @@ def _invoke(call):
 
 
 V13_ACTIONS = (
+    V13Action('sessions.submit', 'dispatch', _SUBMIT_PARAMS, _SUBMIT_RESULT, _submit,
+              accepted_result_schema=_SUBMIT_RESULT, ready=_submit_ready, idempotency_required=True),
     V13Action('sessions.space.get', 'read', _PARAMS, _RESULT, _invoke, ready=_ready),
     V13Action('sessions.space.set', 'config', _SET_PARAMS, _RESULT, _invoke, ready=_ready,
               expected_revision_required=True),

@@ -44,7 +44,8 @@ def _owner_store(server, scope):
         if type(control) is not GatewayControlPlane:
             raise ValueError("http_original_control_required")
         require_http_transport(runtime, control=control, paths=paths)
-        owner = _resolve_request_owner_from_config(control.config, _scope_request_payload(scope), control.home_root)
+        owner = (scope.resolved_owner
+                 or _resolve_request_owner_from_config(control.config, _scope_request_payload(scope), control.home_root))
         base_home = home_paths(control.home_root)
         scoped_home = home_paths_with_owner(base_home, resolve_owner_home(control.home_root, owner))
         config = control.config

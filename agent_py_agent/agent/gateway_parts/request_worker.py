@@ -1497,7 +1497,7 @@ def _frozen_worker_owner(agent, request_payload: dict):
 
 # LLM: C/W retain frozen execution/routing; a worker-supplied ExitStack acquires a pooled lease atomically without changing direct lookup callers.
 # 函数用途: 为请求取得唯一owner实例；执行入口传入租用栈，使解析到业务收尾全程受保护。
-def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack | None = None):
+def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack | None = None, *, managed_paths=None):
     """按请求 owner 取作用域 agent(多用户飞书 per-用户隔离)。
 
     本机/单 owner 请求没有远程 channel 身份时走基础 agent。开启后:飞书用户 A/B 各跑在自己
@@ -1514,6 +1514,25 @@ def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack 
             return lease_stack.enter_context(pool.pin(execution.agent))
         return execution.agent
     owner = _frozen_worker_owner(agent, request_payload) or _resolve_request_owner_identity(agent, request_payload)
+    if managed_paths is not None and lease_stack is not None:
+        from ..common.managed_owner_generation import bind_managed_owner_generation
+        from ..plugin_host.errors import HostAPIError
+        from .input_delivery_service import require_gateway_prepared_identity
+        from .managed_owner_runtime import managed_owner_pool_for_agent
+        from .managed_workspace_submit import managed_business_ingress_owner
+
+        try:
+            managed = managed_business_ingress_owner(request_payload)
+            if managed is not None:
+                if managed != owner or not require_gateway_prepared_identity(managed_paths, request_payload):
+                    raise HostAPIError("GATEWAY_WORKSPACE_INVALID", 403, message="受管执行缺少匹配的原受理回执。")
+                pinned = lease_stack.enter_context(managed_owner_pool_for_agent(agent).acquire_pinned(managed))
+                lease_stack.enter_context(bind_managed_owner_generation(pinned._managed_owner_generation))
+                return pinned
+        except HostAPIError as error:
+            rejected = OwnerScopeUnavailableError(error.message)
+            rejected.error_code = error.code
+            raise rejected from error
     return _resolve_request_agent_for_owner(agent, owner, lease_stack)
 
 
@@ -1923,12 +1942,14 @@ def _process_claimed_gateway_request_path_steps(
         )
         return True
     from .request_binding import record_gateway_request_stage
+    from .request_context import MANAGED_BUSINESS_INGRESS_KEY
 
     timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
         at=float(request_payload.get("lease_started_at") or time.time()))
     with ExitStack() as leases:
         try:
-            request_agent = _resolve_request_agent(agent, request_payload, leases)
+            request_agent = _resolve_request_agent(agent, request_payload, leases, **(
+                {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in request_payload else {}))
         except PoolCapacityExceededError:
             return _requeue_owner_capacity(paths, processing_path, request_payload)
         except OwnerScopeUnavailableError as exc:

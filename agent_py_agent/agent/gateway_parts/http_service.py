@@ -332,7 +332,7 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     return
         if (route.access_tier == "credential"
                 and (route.template.startswith("/client/") or route.template in {"/control", "/control-status/*"})
-                and route.template not in {"/client/history", "/client/memory", "/client/private-interaction",
+                and route.template not in {"/client/history", "/client/memory", "/client/private-interaction", "/client/business",
                                            "/client/models", "/client/turn-stop", "/control", "/control-status/*"}
                 and not (route.template == "/control" and self.headers.get("X-My-Agent-Control") == "global-write-v1")):
             waiting = _coordinator_business_wait(_server_instance)

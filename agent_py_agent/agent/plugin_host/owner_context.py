@@ -63,10 +63,10 @@ def restricted_permission() -> RestrictedPermission:
 
 # LLM: 旧池不能把已登记账号带回main配置克隆路径；未登记的原owner保持旧合同。
 # 函数用途: 在原池命中及构造前冷读账号闸门，强制已登记账号改走本域受限工厂。
-def require_unmanaged_pool_owner(config, owner):
+def require_unmanaged_pool_owner(config, owner, *, home_root=None):
     if owner.provider != "local" or owner.owner_kind != "user" or owner.owner_id == "main":
         return
-    root = getattr(config, "my_agent_home", None)
+    root = home_root or getattr(config, "my_agent_home", None)
     if not root:
         return
     try:
@@ -78,8 +78,8 @@ def require_unmanaged_pool_owner(config, owner):
     store = LocalUserStore(root)
     if store.get(uid) is not None:
         store.require_enabled(uid)
-        raise HostAPIError("HOST_NOT_READY", 503, message=(
-            "已登记的普通用户请在 Web 业务界面 /client/business/ui 中使用；本入口不为其创建通用会话，本次未执行。"))
+        raise HostAPIError("MANAGED_USER_BUSINESS_SCOPE_REQUIRED", 403, message=(
+            "已登记的普通用户请通过 /client/business 的 sessions.submit 提交本人工作区；通用会话未入队。"))
 
 
 # LLM: A侧核验后投影的原来源，不含token；本数据本身不是授权凭证。
