@@ -11,6 +11,7 @@ from agent_py_agent.agent.backends.tool_ir import AssistantTurn, CompactionSumma
 from agent_py_agent.agent.conversation import compact_request_budget as budget_module
 from agent_py_agent.agent.conversation.auxiliary_model_call import AuxiliaryModelCallRequest
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+from agent_py_agent.agent.conversation.compact_message_source import summary_source_message
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.memory_archive.compact_semantic_summary import validate_handoff_candidate
 from agent_py_agent.agent.prompting_parts.cache_layout import (
@@ -19,6 +20,7 @@ from agent_py_agent.agent.prompting_parts.cache_layout import (
 )
 from agent_py_agent.agent.tooling.models import ToolModelSpec
 from agent_py_agent.tests._tool_runtime_harness import runtime_snapshot_for_model_specs
+from agent_py_agent.tests.test_compact_request_budget import segment_part
 from agent_py_agent.tests.test_native_tool_ir_compact_and_orphan_sweep import (
     CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR,
     _native_agent,
@@ -61,7 +63,8 @@ def _case(tmp_path, replies):
     })
     agent = _native_agent(tmp_path)
     agent.backend = _ReplayBackend(replies)
-    agent.config.model_context_window_tokens = 120_000
+    # 完整独立请求按实际文本编码计量，给序列化开销留余量并保持失败时的折叠压力。
+    agent.config.model_context_window_tokens = 121_000
     agent.config.memory_compact_trigger_percent = 90
     agent.conversation_store = store
     agent.home_paths = SimpleNamespace(owner_compact_dir=tmp_path / "compact")
@@ -106,8 +109,12 @@ def _assert_surfaces(requests):
     assert _stable_wire(first) == _stable_wire(repair)
     assert independent[1]["tools"] == []
     assert independent[1]["tool_choice"].mode == "none"
-    assert independent[1]["messages"] == first[1]["messages"]
-    assert "上一代已核对来源。" in json.dumps(independent[1]["messages"], ensure_ascii=False)
+    assert independent[1].get("messages") is None
+    start, end, total, history = segment_part(independent[0])
+    assert start == 0 and end == total
+    assert json.loads(history) == [summary_source_message(item) for item in first[1]["messages"]]
+    assert "上一代已核对来源。" in history
+    assert "摘要规则：" in independent[0].partition("历史 JSON 连续片段结束")[2]
     assert prompt_cache_layout(independent[0]) is None
 
 

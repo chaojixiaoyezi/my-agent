@@ -11,7 +11,6 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from contextlib import closing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
@@ -190,6 +189,7 @@ def generate_bounded_compact_response(
     calibration: CompactRequestCalibration | None = None,
     attempt_budget: CompactAttemptBudget | None = None,
     handoff_validator: Callable[[str], tuple[bool, str]] | None = None,
+    serialize_tool_free_history: bool = False,
 ) -> object:
     config = getattr(request.agent, 'config', None)
     interval = float(getattr(config, 'memory_compact_progress_heartbeat_seconds', 5.0))
@@ -212,27 +212,38 @@ def generate_bounded_compact_response(
         attempt = _CompactAttemptContext(single_budget, interrupt_check, preserve_complete_fallback, message_source,
                                          calibration=calibration, attempt_budget=attempt_budget,
                                          handoff_validator=handoff_validator)
-        cached_source = _single_request_source(
-            request, message_source, _SurfaceBudget(single_budget, calibration),
-            preserve_complete=preserve_complete_fallback,
-        )
+        cached_request = request
+        if serialize_tool_free_history:
+            cached_request, _extent = _independent_summary_candidate(request, attempt)
+            cached_source = _SingleRequestSource(None) if cached_request is not None else None
+        else:
+            cached_source = _single_request_source(
+                request, message_source, _SurfaceBudget(single_budget, calibration),
+                preserve_complete=preserve_complete_fallback,
+            )
         result = None
-        require_independent = False
+        independent_switch = None
         if cached_source is not None:
             cached_attempt = replace(
                 attempt, message_source=cached_source.source,
-                reserve_independent=bool(request.tools and handoff_validator is not None and not shared_prefix),
+                reserve_independent=not serialize_tool_free_history and (
+                    shared_prefix or bool(request.tools and (
+                        preserve_complete_fallback or handoff_validator is not None
+                    ))
+                ),
             )
             try:
-                result = _try_cached_compact_requests(request, cached_attempt)
-            except _UseIndependentSummary:
-                require_independent = True
+                result = _try_cached_compact_requests(cached_request, cached_attempt)
+            except _UseIndependentSummary as transition:
+                independent_switch = transition.repair_reason
         # 摘要失败不能携带内部切换异常进入降级判定。
-        if require_independent:
-            return _generate_independent_summary(request, attempt, source_progress)
+        if independent_switch is not None:
+            return _generate_independent_summary(request, attempt, source_progress, repair_reason=independent_switch)
         if result is not None:
             if result.response is not None:
                 return result.response
+            if (cached_attempt.reserve_independent and preserve_complete_fallback and attempt_budget.remaining == 1):
+                return _generate_independent_summary(request, attempt, source_progress)
             if attempt_budget.remaining <= 0:
                 raise _compact_attempt_exhausted(attempt_budget, "cached_fallback")
         if message_source is not None and message_source.preserve_prefix:
@@ -487,6 +498,10 @@ class _CompactAttemptContext:
 class _UseIndependentSummary(Exception):
     """在缓存面的下一次发送前保留末次额度，或在缓存纠正用尽后切换。"""
 
+    def __init__(self, repair_reason: str = "") -> None:
+        super().__init__(repair_reason)
+        self.repair_reason = repair_reason
+
 
 # LLM: Result separates usable text response from a rejected structured tool response retained only for old fallback behavior.
 # 类用途: 把一次 auto/none 请求链的结果交给原有分段候选路径。
@@ -531,6 +546,8 @@ def _try_cached_compact_requests(
 
 # 响应形状纠正共用一次缓存面重试，追加说明后重新计量动态尾部。
 def _generate_cached_summary_response(request, attempt):
+    if attempt.reserve_independent and attempt.attempt_budget.remaining == 1:
+        raise _UseIndependentSummary
     source_range = (("prompt_characters", 0, len(str(request.prompt or "")))
                     if attempt.message_source is None and request.messages is None else None)
     response = _generate_materialized_response(request, attempt.message_source, attempt=attempt,
@@ -541,7 +558,7 @@ def _generate_cached_summary_response(request, attempt):
     text, reason, _shape = _compact_summary_response_facts(response, reject_truncated=True)
     handoff_failure = ""
     if reason in {"EMPTY", "TOOL_CALL"} or (
-        reason == "TRUNCATED" and (attempt.preserve_complete_fallback or attempt.reserve_independent)
+        reason == "TRUNCATED" and (attempt.preserve_complete_fallback or attempt.handoff_validator is not None)
     ):
         compact_summary_response_outcome(response, request=request)
     else:
@@ -553,6 +570,12 @@ def _generate_cached_summary_response(request, attempt):
         reason = "INVALID_HANDOFF"
 
     raise_if_compact_interrupted(attempt.interrupt_check)
+    # 普通严格会话的截断只再发送一次，直接发送完整来源的独立请求。
+    if (attempt.reserve_independent and attempt.preserve_complete_fallback
+            and attempt.handoff_validator is None and reason == "TRUNCATED"):
+        raise _UseIndependentSummary(reason)
+    if attempt.reserve_independent and attempt.attempt_budget.remaining == 1:
+        raise _UseIndependentSummary(reason)
     retry = _cached_compact_repair_request(request, reason)
     budget = _SurfaceBudget(attempt.budget, attempt.calibration)
     if budget.measure(_request_tokens(retry, attempt.message_source)) > budget.tokens:
@@ -567,9 +590,19 @@ def _generate_cached_summary_response(request, attempt):
                                                stage="auxiliary", source_range=source_range)
     raise_if_compact_interrupted(attempt.interrupt_check)
     if attempt.reserve_independent:
-        repaired_text, failure, _ = _compact_summary_response_facts(repaired, reject_truncated=True)
-        if failure or not attempt.handoff_validator(repaired_text)[0]:
-            raise _UseIndependentSummary
+        validator = attempt.handoff_validator
+        repaired_text, failure, _ = _compact_summary_response_facts(
+            repaired, reject_truncated=attempt.preserve_complete_fallback or validator is not None,
+        )
+        if validator is not None:
+            if failure or not validator(repaired_text)[0]:
+                raise _UseIndependentSummary(failure)
+        elif failure == "TRUNCATED" or (
+            attempt.message_source is not None and attempt.message_source.preserve_prefix
+            and failure in {"EMPTY", "TOOL_CALL"}
+        ):
+            compact_summary_response_outcome(repaired, request=retry)
+            raise _UseIndependentSummary(failure)
     elif handoff_failure:
         _, response_failure = compact_summary_response_outcome(repaired, request=retry)
         if response_failure:
@@ -883,30 +916,86 @@ def _request_tokens(request: AuxiliaryModelCallRequest, source=None) -> int:
     return estimate_compact_payload(material)
 
 
-def _generate_independent_summary(request, attempt, source_progress):
-    """直接摘要完整来源；仍超窗时沿用原连续分段合同。"""
-    independent = _summary_only_request(request)
+def _generate_independent_summary(request, attempt, source_progress, *, repair_reason=""):
+    """用同一来源投影生成完整单条文本请求，避免发送无工具目录的原生工具块。"""
     budget = compact_cache_surface_budget(request.agent)
-    source = attempt.message_source
-    if _SurfaceBudget(budget, attempt.calibration).measure(_request_tokens(independent, source)) <= budget:
+    independent_attempt = replace(attempt, budget=budget)
+    independent, extent = _independent_summary_candidate(request, independent_attempt, repair_reason=repair_reason)
+    if independent is not None:
         try:
-            response = _generate_materialized_response(independent, source, attempt=replace(attempt, budget=budget),
-                                                       stage="auxiliary")
-        except ProviderContextWindowError:
+            response = _generate_materialized_response(
+                independent, None, attempt=independent_attempt, stage="auxiliary",
+                source_range=("characters", 0, extent),
+            )
+        except ProviderContextWindowError as exc:
             if attempt.attempt_budget.remaining <= 0:
-                raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary") from None
+                raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary") from exc
             budget = max(1, budget // 2)
         else:
             raise_if_compact_interrupted(attempt.interrupt_check)
-            text, reason, _ = _compact_summary_response_facts(response, reject_truncated=True)
-            if not reason:
-                valid, reason = attempt.handoff_validator(text)
-                if valid:
-                    return response
-            raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary", handoff_failure=reason)
+            return _validate_independent_summary(response, independent, attempt)
+    if attempt.message_source is not None and attempt.message_source.preserve_prefix:
+        # 冻结前缀可以整体重编码，不能按另一组边界分段或缩源。
+        return _prefix_failure_or_tool_reply(attempt)
     return _summarize_or_return_tool_call(
         request, replace(attempt, budget=min(budget, compact_summary_budget(request.agent))), source_progress,
     )
+
+
+def _independent_summary_candidate(request, attempt, *, repair_reason=""):
+    """在完整计量和重读校验通过后，返回可独立发送的同源投影。"""
+    surface = _SurfaceBudget(attempt.budget, attempt.calibration)
+    source = attempt.message_source
+    with CompactTextSource(_summary_text_factory(request, source), attempt.interrupt_check) as text_source:
+        extent = len(text_source)
+        # 字符数÷3 是原始估算的下界。校准在观测点可切换公式，再检查该边界，
+        # 避免按较小输入的比例估算拒绝实际落在追加计量区间的完整来源。
+        raw_lower_bound = (extent + 2) // 3
+        minimum = surface.measure(raw_lower_bound)
+        if surface.calibration is not None and raw_lower_bound < surface.calibration.raw_estimated_tokens:
+            minimum = min(minimum, surface.measure(surface.calibration.raw_estimated_tokens))
+        if minimum > surface.tokens:
+            return None, extent
+        base = _summary_only_request(request, native=source is not None or request.messages is not None)
+        candidate = _segment_request(base, text_source, 0, extent, "", repair_reason)
+        if surface.measure(_request_tokens(candidate)) > surface.tokens:
+            return None, extent
+        text_source.finish()
+        return candidate, extent
+
+
+def _validate_independent_summary(response, request, attempt):
+    text, reason, _ = _compact_summary_response_facts(response, reject_truncated=True)
+    if attempt.handoff_validator is not None:
+        if not reason:
+            valid, reason = attempt.handoff_validator(text)
+            if valid:
+                return response
+        raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary", handoff_failure=reason)
+    _raise_if_preserved_compact_truncation(response, request, replace(attempt, retry=True))
+    if reason == "TOOL_CALL":
+        compact_summary_response_outcome(response, request=request)
+        return _verified_segment_response(response, "")
+    if reason == "EMPTY":
+        raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary")
+    return response
+
+
+def _summary_text_factory(request, message_source):
+    """顺序投影原消息；每一遍都先检查文字可读性，再编码为 JSON。"""
+    if message_source is None and request.messages is None:
+        return lambda: iter((str(request.prompt),))
+
+    def text_message(message):
+        if not text_messages_supported((message,)):
+            raise ConversationCompactError(
+                "分段压缩不能将非文本来源的JSON引用视为完整正文",
+                code="COMPACT_SOURCE_NON_TEXT",
+            )
+        return summary_source_message(message)
+
+    source = message_source if message_source is not None else CompactMessageSource(lambda: iter(request.messages))
+    return source.projected(text_message).json_parts
 
 
 def _summary_only_request(request, *, native=True):
@@ -937,23 +1026,8 @@ def _summarize_segments(
     attempt_budget: CompactAttemptBudget | None = None,
 ) -> object:
     native = message_source is not None or request.messages is not None
-    if message_source is not None:
-        with closing(iter(message_source)) as messages:
-            supported = all(text_messages_supported((item,)) for item in messages)
-    else:
-        supported = request.messages is None or text_messages_supported(request.messages)
-    if not supported:
-        raise ConversationCompactError(
-            "分段压缩不能将非文本来源的JSON引用视为完整正文",
-            code="COMPACT_SOURCE_NON_TEXT",
-        )
     base = _summary_only_request(request, native=native)
-    # 编码进摘要文字的来源去掉 Responses 加密思考密文（summary_source_message），两遍读取同一投影，一致校验不变。
-    factory = (message_source.projected(summary_source_message).json_parts if message_source is not None else
-               (lambda: json.JSONEncoder(ensure_ascii=False).iterencode(
-                   [summary_source_message(message) for message in request.messages])) if native else
-               (lambda: iter((str(request.prompt),))))
-    with CompactTextSource(factory, interrupt_check) as source:
+    with CompactTextSource(_summary_text_factory(request, message_source), interrupt_check) as source:
         return _summarize_source(base, source, budget, interrupt_check, source_progress, preserve_complete_fallback,
                                  calibration=calibration, attempt_budget=attempt_budget)
 

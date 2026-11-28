@@ -913,19 +913,30 @@ def _resolve_generate_with_messages(
     # 函数用途: 发送一次摘要或原有界分段链，拒绝返回的工具调用，保留真实停止和传输异常。
     def _call(prompt: str) -> str:
         compact_messages = list(messages)
-        outgoing_prompt: str = cache_safe_prompt or str(
-            request.task_prompt or "继续当前任务。"
+        task = str(request.task_prompt or "继续当前任务。")
+        outgoing_prompt: str = cache_safe_prompt or task
+        tools = list(request.tools) if request.tools or request.tool_choice is not None else None
+        # 无缓存分叉的活动归档若含原生工具往返，空目录无法消费原生块。
+        # 只将来源内的工具事实序列化，已分开的摘要要求继续位于文本末尾。
+        serialize_tool_free_history = (
+            request.agent is not None and tools == []
+            and getattr(request.tool_choice, "mode", "") == "none"
+            and any(
+                block.get("type") in {"tool_use", "tool_result"}
+                for message in compact_messages if isinstance(message.get("content"), list)
+                for block in message["content"] if isinstance(block, dict)
+            )
         )
         if cache_safe_prompt is None:
-            compact_messages.append(
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": prompt}],
-                }
-            )
-        # 兼容路径继续用 prompt 承载真实任务并在 messages 尾部放 Compact 指令；结构化
-        # 缓存路径的任务已经在完整原生历史里，outgoing_prompt 只携带稳定前缀与动态尾部。
-        tools = list(request.tools) if request.tools or request.tool_choice is not None else None
+            if serialize_tool_free_history:
+                from ..prompting_parts.cache_layout import CacheStructuredPrompt
+
+                compact_messages.insert(0, {"role": "user", "content": [{"type": "text", "text": task}]})
+                outgoing_prompt = CacheStructuredPrompt("", prompt)
+            else:
+                compact_messages.append(
+                    {"role": "user", "content": [{"type": "text", "text": prompt}]}
+                )
         if request.agent is not None:
             from ..conversation.auxiliary_model_call import AuxiliaryModelCallRequest
             from ..conversation.compact_request_budget import generate_bounded_compact_response
@@ -948,6 +959,7 @@ def _resolve_generate_with_messages(
                 preserve_complete_fallback=request.preserve_complete_fallback,
                 calibration=request.calibration,
                 handoff_validator=validate_handoff_candidate,
+                **({"serialize_tool_free_history": True} if serialize_tool_free_history else {}),
             )
         else:
             kwargs: dict[str, object] = {"messages": compact_messages}

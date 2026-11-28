@@ -756,11 +756,12 @@ def test_strict_truncation_has_one_shared_repair_and_preserves_request(monkeypat
         assert result.text == ("完整精简摘要" if second_reason == "ok" else "")
     assert len(calls) == 2
     assert request.messages == original_messages and request.tools == original_tools
-    assert calls[1].messages == calls[0].messages
-    assert calls[1].system_instruction == calls[0].system_instruction
-    assert calls[1].tools == calls[0].tools and calls[1].tool_choice.mode == "none"
+    assert calls[1].messages is None
+    assert calls[1].system_instruction != calls[0].system_instruction
+    assert calls[1].tools == [] and calls[1].tool_choice.mode == "none"
     assert calls[1].agent.backend.max_tokens == 128
-    assert str(calls[1].prompt).startswith("固定前缀")
+    start, end, total, history = segment_part(calls[1].prompt)
+    assert start == 0 and end == total and json.loads(history) == calls[0].messages
     assert "更精炼" in str(calls[1].prompt) and "不完整正文" not in str(calls[1].prompt)
 
 
