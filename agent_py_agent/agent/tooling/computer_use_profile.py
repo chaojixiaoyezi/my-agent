@@ -220,6 +220,11 @@ _COMPUTER_USE_OBSERVATION_CATALOG = {
 }
 
 
+def observation_tool_description(name: str) -> str:
+    """宿主目录和 stdio 注册发布同一段说明，不依赖解释器对 docstring 的缩进处理。"""
+    return _COMPUTER_USE_OBSERVATION_CATALOG[name][0]
+
+
 def _catalog_entries(catalog: Mapping[str, tuple], names: Iterable[str]) -> list[dict[str, Any]]:
     entries = []
     for name in names:
@@ -345,5 +350,6 @@ __all__ = [
     "OBSERVATION_ENV_FLAG",
     "OBSERVE_ONLY_ENV_FLAG",
     "computer_use_mcp_servers",
+    "observation_tool_description",
     "with_computer_use_observation",
 ]

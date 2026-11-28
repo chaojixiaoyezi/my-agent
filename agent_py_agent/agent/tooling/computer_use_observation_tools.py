@@ -22,7 +22,11 @@ from ..plugin_observation import (
     OBSERVATION_SCREENSHOT_META_EXTENSION,
     OBSERVATION_SCREENSHOT_META_VERSION,
 )
-from .computer_use_profile import OBSERVATION_ENV_FLAG, OBSERVE_ONLY_ENV_FLAG
+from .computer_use_profile import (
+    OBSERVATION_ENV_FLAG,
+    OBSERVE_ONLY_ENV_FLAG,
+    observation_tool_description,
+)
 from .screen_observation import OBSERVATION_SCREENSHOT_KEY, ObservationError
 
 OBSERVATION_TOOL_NAMES = ("observe_window", "click_candidate", "type_into_candidate")
@@ -100,12 +104,12 @@ def type_into_candidate(text: str, candidate_id: str = "", clear_existing: bool 
 #   这是档位决定的目录，不是按依赖可用性挑工具。
 # 函数用途: 把观察工具的声明注册进 FastMCP（只为 tools/list）；只看档只注册 observe_window，with_typing 才注册 type_into_candidate。
 def register_observation_tools(server: Any, *, with_typing: bool, observe_only: bool = False) -> None:
-    server.add_tool(observe_window, name="observe_window", description=(observe_window.__doc__ or "").strip())
+    server.add_tool(observe_window, name="observe_window", description=observation_tool_description("observe_window"))
     if observe_only:
         return
-    server.add_tool(click_candidate, name="click_candidate", description=(click_candidate.__doc__ or "").strip())
+    server.add_tool(click_candidate, name="click_candidate", description=observation_tool_description("click_candidate"))
     if with_typing:
-        server.add_tool(type_into_candidate, name="type_into_candidate", description=(type_into_candidate.__doc__ or "").strip())
+        server.add_tool(type_into_candidate, name="type_into_candidate", description=observation_tool_description("type_into_candidate"))
 
 
 _PRE_CLICK_OBSERVATION_NEXT_ACTIONS: dict[str, str] = {
